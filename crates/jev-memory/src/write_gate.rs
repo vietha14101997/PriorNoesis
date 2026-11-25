@@ -3,7 +3,10 @@ use jev_core::git::{
     check_git_ancestry, find_nearest_git_root, verify_commit_reference, AncestryStatus,
 };
 use jev_judgment::{read_noul, DecisionBackend, DecisionRequest};
-use jev_symbol::{clean_symbol_name, AnchorId, AnchorState, LegacyV1Resolver};
+use jev_symbol::{
+    clean_symbol_name, AnchorId, AnchorResolver, AnchorState, LegacyV1Resolver, ResolveError,
+    SymbolKey,
+};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -65,13 +68,23 @@ pub fn normalize_anchor_file(repo_root: &Path, raw_file: &str) -> (PathBuf, Stri
 
 pub fn build_validated_anchors(
     repo_root: &Path,
-    _store_key: &str,
+    store_key: &str,
     anchors_raw: &[(String, Option<String>)],
 ) -> Result<(PathBuf, Vec<MemoryAnchor>), MemoryError> {
-    let mut effective_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let resolver = LegacyV1Resolver::new();
+    build_validated_anchors_with_resolver(repo_root, store_key, anchors_raw, &resolver)
+}
+
+pub fn build_validated_anchors_with_resolver(
+    repo_root: &Path,
+    _store_key: &str,
+    anchors_raw: &[(String, Option<String>)],
+    resolver: &dyn AnchorResolver,
+) -> Result<(PathBuf, Vec<MemoryAnchor>), MemoryError> {
+    let mut effective_root =
+        fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let mut built = Vec::new();
     let mut seen = HashSet::new();
-    let resolver = LegacyV1Resolver::new();
 
     for (raw_f, raw_sym) in anchors_raw {
         let rf = raw_f.trim();
@@ -94,27 +107,56 @@ pub fn build_validated_anchors(
             MemoryError::InvalidInput(format!("Anchored file '{rel_f}' could not be read."))
         })?;
         let sym_opt = (!sym.is_empty()).then_some(sym.as_str());
-        let (fp_opt, res_kind) = resolver
-            .compute_bytes_fingerprint(&abs_p, &bytes, sym_opt)
-            .unwrap_or((None, jev_symbol::ResolutionKind::Missing));
-        if sym_opt.is_some()
-            && matches!(
-                res_kind,
-                jev_symbol::ResolutionKind::Missing | jev_symbol::ResolutionKind::SymbolMissing
-            )
-        {
-            return Err(MemoryError::InvalidInput(format!(
-                "Anchored symbol '{sym}' not found in {rel_f}; refusing invalid anchor (H02)."
-            )));
+        let spec = match resolver.build_anchor_from_bytes(&rel_f, &bytes, sym_opt) {
+            Ok(s) => s,
+            Err(ResolveError::NotFound(_)) => {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Anchored symbol '{sym}' not found in {rel_f}; refusing invalid anchor (H02)."
+                )));
+            }
+            Err(ResolveError::Ambiguous { target, candidates }) => {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Anchored symbol '{target}' is ambiguous or non-durable in {rel_f} ({} candidates); refusing anchor.",
+                    candidates.len()
+                )));
+            }
+            Err(ResolveError::Unavailable(msg)) => {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Anchor verification unavailable for '{rel_f}': {msg}; refusing anchor."
+                )));
+            }
+        };
+        if let Some(ref sh) = spec.signature_hash {
+            if SymbolKey::is_ordinal_sig_hash(sh) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Snapshot-local ordinal discriminator '{sh}' cannot be stored as durable anchor identity."
+                )));
+            }
+        }
+        if let Some(ref ckey) = spec.canonical_key {
+            if SymbolKey::from_canonical_string(ckey)
+                .is_some_and(|k| k.has_ordinal_discriminator())
+            {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Snapshot-local ordinal canonical key '{ckey}' cannot be stored as durable anchor identity."
+                )));
+            }
+        }
+        if let Some(ref fp2) = spec.fp_v2_ast {
+            if !resolver.is_ast_v2_compatible(fp2) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Incompatible AST-v2 fingerprint '{fp2}' for '{rel_f}'."
+                )));
+            }
         }
         built.push(MemoryAnchor {
             anchor_id: String::new(),
             file_path: rel_f,
-            symbol_name: sym_opt.map(|s| s.to_string()),
-            canonical_key: None,
-            signature_hash: None,
-            fp_v1_legacy: fp_opt,
-            fp_v2_ast: None,
+            symbol_name: spec.symbol_name.or_else(|| sym_opt.map(|s| s.to_string())),
+            canonical_key: spec.canonical_key,
+            signature_hash: spec.signature_hash,
+            fp_v1_legacy: spec.fp_v1_legacy,
+            fp_v2_ast: spec.fp_v2_ast,
             last_state: AnchorState::AnchorUnchanged,
         });
     }
@@ -273,21 +315,23 @@ pub fn anchors_compatible_for_corroboration(
             .anchors
             .iter()
             .map(|a| {
-                (
-                    a.file_path.clone(),
-                    clean_symbol_name(a.symbol_name.as_deref()),
-                    a.fp_v1_legacy.clone(),
-                )
+                let id_key = a
+                    .canonical_key
+                    .clone()
+                    .unwrap_or_else(|| clean_symbol_name(a.symbol_name.as_deref()));
+                let eff_fp = a.fp_v2_ast.clone().or_else(|| a.fp_v1_legacy.clone());
+                (a.file_path.clone(), id_key, eff_fp)
             })
             .collect();
         let new_sig: HashSet<(String, String, Option<String>)> = built_anchors
             .iter()
             .map(|a| {
-                (
-                    a.file_path.clone(),
-                    clean_symbol_name(a.symbol_name.as_deref()),
-                    a.fp_v1_legacy.clone(),
-                )
+                let id_key = a
+                    .canonical_key
+                    .clone()
+                    .unwrap_or_else(|| clean_symbol_name(a.symbol_name.as_deref()));
+                let eff_fp = a.fp_v2_ast.clone().or_else(|| a.fp_v1_legacy.clone());
+                (a.file_path.clone(), id_key, eff_fp)
             })
             .collect();
         if ex_sig.is_empty() || ex_sig != new_sig {

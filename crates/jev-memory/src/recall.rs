@@ -10,7 +10,9 @@ use jev_core::git::{
 use jev_core::session::resolve_session_identity;
 use jev_core::{now_unix_secs, DeliveryScope, HostSessionKey, Platform};
 use jev_storage::{CacheDb, LockWaitBudget, StorageManager};
-use jev_symbol::{clean_symbol_name, AnchorState, LegacyV1Resolver};
+use jev_symbol::{
+    clean_symbol_name, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -80,14 +82,33 @@ pub fn anchor_tag_for_state(state: AnchorState) -> &'static str {
 
 /// Multi-anchor disk verification implementing IBC #2 (`PARTIAL_ANCHOR_REMOVED`).
 pub fn verify_shard_against_disk(shard: &MemoryShard, repo_root: &Path) -> (AnchorState, &'static str) {
+    let resolver = LegacyV1Resolver::new();
+    verify_shard_against_disk_with_resolver(shard, repo_root, &resolver)
+}
+
+pub fn verify_shard_against_disk_with_resolver(
+    shard: &MemoryShard,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+) -> (AnchorState, &'static str) {
+    let mut file_cache: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+    verify_shard_against_disk_with_resolver_cached(shard, repo_root, resolver, &mut file_cache)
+}
+
+fn verify_shard_against_disk_with_resolver_cached(
+    shard: &MemoryShard,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+    file_cache: &mut HashMap<PathBuf, Option<Vec<u8>>>,
+) -> (AnchorState, &'static str) {
     if shard.anchors.is_empty() {
         return (AnchorState::AnchorUnchanged, "[NO_CODE_ANCHOR]");
     }
 
-    let resolver = LegacyV1Resolver::new();
     let mut existing_count = 0usize;
     let mut missing_count = 0usize;
     let mut any_modified = false;
+    let mut any_ambiguous = false;
     let mut any_unavailable = false;
 
     for anc in &shard.anchors {
@@ -110,16 +131,27 @@ pub fn verify_shard_against_disk(shard: &MemoryShard, repo_root: &Path) -> (Anch
             continue;
         }
         existing_count += 1;
-        let Ok(bytes) = fs::read(&cand_path) else {
+        let bytes_opt = file_cache
+            .entry(cand_path.clone())
+            .or_insert_with(|| fs::read(&cand_path).ok());
+        let Some(bytes) = bytes_opt.as_deref() else {
             any_unavailable = true;
             continue;
         };
         let sym = clean_symbol_name(anc.symbol_name.as_deref());
         let sym_opt = (!sym.is_empty()).then_some(sym.as_str());
-        let saved_fp = anc.fp_v1_legacy.as_deref();
-        match resolver.verify_anchor(&cand_path, Some(&bytes), sym_opt, saved_fp) {
+        let input = AnchorVerifyInput {
+            rel_path: rel_f,
+            symbol_name: sym_opt,
+            canonical_key: anc.canonical_key.as_deref(),
+            signature_hash: anc.signature_hash.as_deref(),
+            fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
+            fp_v2_ast: anc.fp_v2_ast.as_deref(),
+        };
+        match resolver.verify_anchor_bytes(&input, bytes).state {
             AnchorState::AnchorUnchanged => {}
             AnchorState::CodeModifiedSinceSaved => any_modified = true,
+            AnchorState::AmbiguousTarget => any_ambiguous = true,
             AnchorState::VerificationUnavailable => any_unavailable = true,
             AnchorState::TargetRemoved => missing_count += 1,
             _ => any_modified = true,
@@ -140,6 +172,9 @@ pub fn verify_shard_against_disk(shard: &MemoryShard, repo_root: &Path) -> (Anch
             AnchorState::CodeModifiedSinceSaved,
             "[CODE_MODIFIED_SINCE_SAVED — re-read live function before trusting]",
         );
+    }
+    if any_ambiguous {
+        return (AnchorState::AmbiguousTarget, "[AMBIGUOUS_TARGET]");
     }
     if any_unavailable {
         return (
@@ -206,6 +241,15 @@ pub fn recall_shards(
     storage: &StorageManager,
     query: &RecallQuery,
 ) -> Result<Vec<RecalledShard>, MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    recall_shards_with_resolver(storage, query, &resolver)
+}
+
+pub fn recall_shards_with_resolver(
+    storage: &StorageManager,
+    query: &RecallQuery,
+    resolver: &dyn AnchorResolver,
+) -> Result<Vec<RecalledShard>, MemoryError> {
     let store_ctx = resolve_store_context(&query.repo_root);
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
     let mut candidate_files: HashSet<String> = query.primary_files.keys().cloned().collect();
@@ -232,6 +276,7 @@ pub fn recall_shards(
         conflict: bool,
     }
 
+    let mut file_cache: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
     let mut cands = Vec::new();
     for s in shards {
         if s.status != ShardStatus::Active {
@@ -271,8 +316,12 @@ pub fn recall_shards(
             continue;
         }
 
-        let (anchor_state, anchor_tag) =
-            verify_shard_against_disk(&s, &store_ctx.effective_code_root);
+        let (anchor_state, anchor_tag) = verify_shard_against_disk_with_resolver_cached(
+            &s,
+            &store_ctx.effective_code_root,
+            resolver,
+            &mut file_cache,
+        );
         if anchor_state == AnchorState::TargetRemoved {
             continue;
         }
@@ -508,7 +557,7 @@ pub fn recall_shards(
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
 
-        let mut raw_anchors: Vec<(String, String, String)> = item
+        let mut raw_anchors: Vec<(String, String, String, String, String)> = item
             .shard
             .anchors
             .iter()
@@ -516,7 +565,9 @@ pub fn recall_shards(
                 (
                     a.file_path.clone(),
                     a.symbol_name.clone().unwrap_or_default(),
+                    a.canonical_key.clone().unwrap_or_default(),
                     a.fp_v1_legacy.clone().unwrap_or_default(),
+                    a.fp_v2_ast.clone().unwrap_or_default(),
                 )
             })
             .collect();
@@ -735,6 +786,20 @@ pub fn prepare_hook_session_recall(
     platform: Option<&str>,
     mark_seen: bool,
 ) -> HookRecallResult {
+    let resolver = LegacyV1Resolver::new();
+    prepare_hook_session_recall_with_resolver(
+        storage, repo_root, session_id, platform, mark_seen, &resolver,
+    )
+}
+
+pub fn prepare_hook_session_recall_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    mark_seen: bool,
+    resolver: &dyn AnchorResolver,
+) -> HookRecallResult {
     let ident = resolve_session_identity(session_id, None, None, platform, None, Some(repo_root));
     let cache_db = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK).ok();
     let epoch = cache_db
@@ -763,7 +828,7 @@ pub fn prepare_hook_session_recall(
             limit: MAX_SESSION_PREF_SHARDS,
             ..Default::default()
         };
-        if let Ok(recalled) = recall_shards(storage, &q) {
+        if let Ok(recalled) = recall_shards_with_resolver(storage, &q, resolver) {
             for item in recalled {
                 if item.kind == ShardKind::OwnerPreference && seen_ids.insert(item.id.clone()) {
                     prefs.push(item);
@@ -859,6 +924,21 @@ pub fn prepare_hook_file_recall(
     platform: Option<&str>,
     mark_seen: bool,
 ) -> HookRecallResult {
+    let resolver = LegacyV1Resolver::new();
+    prepare_hook_file_recall_with_resolver(
+        storage, repo_root, file_paths, session_id, platform, mark_seen, &resolver,
+    )
+}
+
+pub fn prepare_hook_file_recall_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    file_paths: &[PathBuf],
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    mark_seen: bool,
+    resolver: &dyn AnchorResolver,
+) -> HookRecallResult {
     let ident = resolve_session_identity(session_id, None, None, platform, None, Some(repo_root));
     let cache_db = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK).ok();
     let epoch = cache_db
@@ -890,7 +970,7 @@ pub fn prepare_hook_file_recall(
             limit: MAX_HOOK_FILE_SHARDS,
             ..Default::default()
         };
-        if let Ok(recalled) = recall_shards(storage, &q) {
+        if let Ok(recalled) = recall_shards_with_resolver(storage, &q, resolver) {
             for h in recalled {
                 let replace = hits_by_id
                     .get(&h.id)

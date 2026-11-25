@@ -103,6 +103,15 @@ pub enum ResolutionMetadataCompleteness {
     Complete,
 }
 
+/// Whether a symbol's canonical `SymbolKey` is durable across revisions or relies on a
+/// snapshot-local ordinal discriminator (`_<idx>`) that MUST NOT be used as durable identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityStability {
+    DurableCanonical,
+    SnapshotOrdinalOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalBinding {
     pub name: String,
@@ -171,6 +180,7 @@ pub struct PythonSymbol {
     pub fingerprint: Option<Fingerprint>,
     pub resolution_fp: String,
     pub resolution_metadata: ResolutionMetadataCompleteness,
+    pub identity_stability: IdentityStability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -960,6 +970,7 @@ impl<'a> Extractor<'a> {
             fingerprint,
             resolution_fp,
             resolution_metadata: ResolutionMetadataCompleteness::ConservativeApproximate,
+            identity_stability: IdentityStability::DurableCanonical,
         });
 
         let mut global_names = Vec::new();
@@ -1118,6 +1129,7 @@ impl<'a> Extractor<'a> {
             fingerprint,
             resolution_fp,
             resolution_metadata: ResolutionMetadataCompleteness::ConservativeApproximate,
+            identity_stability: IdentityStability::DurableCanonical,
         });
 
         let new_scope_id = self.scopes.len();
@@ -1401,8 +1413,9 @@ fn disambiguate_duplicate_symbols(symbols: &mut [PythonSymbol], sig_inputs: &[Sy
         *counts.entry(k).or_insert(0) += 1;
     }
 
-    let mut seen_sigs: HashMap<String, usize> = HashMap::new();
-    for (idx, sym) in symbols.iter_mut().enumerate() {
+    let mut base_sigs: Vec<Option<String>> = vec![None; symbols.len()];
+    let mut sig_group_totals: HashMap<String, usize> = HashMap::new();
+    for (idx, sym) in symbols.iter().enumerate() {
         let k = (sym.container.clone(), sym.name.clone(), sym.kind.clone());
         if counts.get(&k).copied().unwrap_or(0) > 1 {
             let mut h = Hasher::new();
@@ -1430,19 +1443,31 @@ fn disambiguate_duplicate_symbols(symbols: &mut [PythonSymbol], sig_inputs: &[Sy
                 );
             }
             let base_sig = hex::encode(&h.finalize().as_bytes()[..4]);
-            let dup_idx = {
-                let entry = seen_sigs
-                    .entry(format!("{}:{}:{}", sym.qualified_name, sym.kind, base_sig))
-                    .or_insert(0);
-                let cur = *entry;
+            let group_key = format!("{}:{}:{}", sym.qualified_name, sym.kind, base_sig);
+            *sig_group_totals.entry(group_key).or_insert(0) += 1;
+            base_sigs[idx] = Some(base_sig);
+        }
+    }
+
+    let mut seen_sigs: HashMap<String, usize> = HashMap::new();
+    for (idx, sym) in symbols.iter_mut().enumerate() {
+        if let Some(ref base_sig) = base_sigs[idx] {
+            let group_key = format!("{}:{}:{}", sym.qualified_name, sym.kind, base_sig);
+            let total = sig_group_totals.get(&group_key).copied().unwrap_or(1);
+            let cur = {
+                let entry = seen_sigs.entry(group_key).or_insert(0);
+                let c = *entry;
                 *entry += 1;
-                cur
+                c
             };
-            sym.key.sig_hash = Some(if dup_idx == 0 {
-                base_sig
+            sym.key.sig_hash = Some(if cur == 0 {
+                base_sig.clone()
             } else {
-                format!("{base_sig}_{dup_idx}")
+                format!("{base_sig}_{cur}")
             });
+            if total > 1 {
+                sym.identity_stability = IdentityStability::SnapshotOrdinalOnly;
+            }
         }
     }
 }
@@ -1610,6 +1635,12 @@ pub struct PythonAstResolver;
 
 impl SymbolResolver for PythonAstResolver {
     fn resolve(&self, code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError> {
+        if key.has_ordinal_discriminator() {
+            return Err(ResolveError::Ambiguous {
+                target: key.to_canonical_string(),
+                candidates: vec![key.to_canonical_string()],
+            });
+        }
         let path = code_root.join(&key.rel_path);
         if !path.is_file() {
             return Err(ResolveError::NotFound(key.rel_path.clone()));
@@ -1628,7 +1659,7 @@ impl SymbolResolver for PythonAstResolver {
                 Err(ResolveError::NotFound(key.to_canonical_string()))
             };
         }
-        if matches.len() > 1 {
+        if matches.len() > 1 || matches[0].identity_stability == IdentityStability::SnapshotOrdinalOnly {
             let candidates = matches
                 .into_iter()
                 .map(|m| m.key.to_canonical_string())
@@ -1647,6 +1678,12 @@ impl SymbolResolver for PythonAstResolver {
     }
 
     fn fingerprint(&self, key: &SymbolKey, source_bytes: &[u8]) -> Result<Fingerprint, ResolveError> {
+        if key.has_ordinal_discriminator() {
+            return Err(ResolveError::Ambiguous {
+                target: key.to_canonical_string(),
+                candidates: vec![key.to_canonical_string()],
+            });
+        }
         let extraction = extract_python_file(&key.rel_path, source_bytes);
         let matches = find_matching_symbols(&extraction, key);
         if matches.is_empty() {
@@ -1659,7 +1696,7 @@ impl SymbolResolver for PythonAstResolver {
                 Err(ResolveError::NotFound(key.to_canonical_string()))
             };
         }
-        if matches.len() > 1 {
+        if matches.len() > 1 || matches[0].identity_stability == IdentityStability::SnapshotOrdinalOnly {
             let candidates = matches
                 .into_iter()
                 .map(|m| m.key.to_canonical_string())

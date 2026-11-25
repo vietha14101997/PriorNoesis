@@ -1,5 +1,5 @@
 use crate::write_gate::{
-    anchors_compatible_for_corroboration, assign_anchor_ids, build_validated_anchors,
+    anchors_compatible_for_corroboration, assign_anchor_ids, build_validated_anchors_with_resolver,
     classify_evidence, evaluate_supersedes_and_duplicates, is_ephemeral_statement,
     SemanticEvaluation,
 };
@@ -11,7 +11,7 @@ use jev_core::git::{git_snapshot, resolve_store_context};
 use jev_core::now_unix_secs;
 use jev_judgment::DecisionBackend;
 use jev_storage::{LockWaitBudget, StateDb, StorageManager};
-use jev_symbol::AnchorState;
+use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
 use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -472,6 +472,16 @@ pub fn upsert_memory_shard(
     req: &UpsertRequest,
     backend: Option<&dyn DecisionBackend>,
 ) -> Result<UpsertOutcome, MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    upsert_memory_shard_with_resolver(storage, req, backend, &resolver)
+}
+
+pub fn upsert_memory_shard_with_resolver(
+    storage: &StorageManager,
+    req: &UpsertRequest,
+    backend: Option<&dyn DecisionBackend>,
+    resolver: &dyn AnchorResolver,
+) -> Result<UpsertOutcome, MemoryError> {
     let clean_stmt: String = req.statement.split_whitespace().collect::<Vec<_>>().join(" ");
     let stmt_len = clean_stmt.chars().count();
     if !(12..=MAX_STATEMENT_CHARS).contains(&stmt_len) {
@@ -486,8 +496,21 @@ pub fn upsert_memory_shard(
     }
 
     let store_ctx = resolve_store_context(&req.repo_root);
-    let (eff_root, built_anchors) =
-        build_validated_anchors(&store_ctx.effective_code_root, &store_ctx.store_key, &req.anchors_raw)?;
+    let (eff_root, built_anchors) = build_validated_anchors_with_resolver(
+        &store_ctx.effective_code_root,
+        &store_ctx.store_key,
+        &req.anchors_raw,
+        resolver,
+    )?;
+    for anc in &built_anchors {
+        if let Some(ref fp2) = anc.fp_v2_ast {
+            if !resolver.is_ast_v2_compatible(fp2) {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Refusing to persist incompatible AST-v2 fingerprint '{fp2}'."
+                )));
+            }
+        }
+    }
 
     if matches!(req.kind, ShardKind::HiddenInvariant | ShardKind::CostlyDeadEnd)
         && built_anchors.is_empty()

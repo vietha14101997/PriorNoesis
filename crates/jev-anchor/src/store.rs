@@ -1,4 +1,4 @@
-use crate::capsule::{audit_capsule, validate_and_render_capsule, verify_pins, AnchorCapsule, AuditResult};
+use crate::capsule::{audit_capsule, validate_and_render_capsule, verify_pins_with_resolver, AnchorCapsule, AuditResult};
 use crate::meter::AdaptiveMeterState;
 use crate::shadow::ShadowState;
 use crate::transcript::{detect_live_transcript_bytes, scan_antigravity_transcript};
@@ -283,9 +283,45 @@ pub fn persist_validated_capsule(
     source_kind: &str,
     backend: Option<&dyn DecisionBackend>,
 ) -> Result<StoredCapsuleRecord, AnchorError> {
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+    persist_validated_capsule_with_resolver(
+        storage,
+        root,
+        snap,
+        payload,
+        platform,
+        task_id,
+        session_id,
+        role,
+        handoff_flag,
+        verify_pins_flag,
+        force,
+        source_kind,
+        backend,
+        &resolver,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn persist_validated_capsule_with_resolver(
+    storage: &StorageManager,
+    root: &Path,
+    snap: &GitSnapshot,
+    payload: &Value,
+    platform: Platform,
+    task_id: Option<&str>,
+    session_id: Option<&str>,
+    role: Option<&str>,
+    handoff_flag: bool,
+    verify_pins_flag: bool,
+    force: bool,
+    source_kind: &str,
+    backend: Option<&dyn DecisionBackend>,
+    resolver: &dyn jev_symbol::AnchorResolver,
+) -> Result<StoredCapsuleRecord, AnchorError> {
     let (capsule, rendered) = validate_and_render_capsule(payload, snap)?;
     if verify_pins_flag {
-        verify_pins(root, &capsule.pinned_locations)?;
+        verify_pins_with_resolver(root, &capsule.pinned_locations, resolver)?;
     }
 
     let audit = audit_capsule(&capsule, Some(root), backend);

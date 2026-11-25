@@ -1,16 +1,16 @@
-use crate::recall::{format_anchor_display, verify_shard_against_disk};
+use crate::recall::{format_anchor_display, verify_shard_against_disk_with_resolver};
 use crate::store::{load_store_shards, with_namespace_write_tx};
 use crate::write_gate::classify_evidence;
-use crate::{
-    decay_weight, MemoryError, MemoryShard, ShardStatus, TrustTier,
-};
+use crate::{decay_weight, MemoryError, MemoryShard, ShardStatus, TrustTier};
 use jev_core::git::resolve_store_context;
 use jev_core::now_unix_secs;
 use jev_storage::{LockWaitBudget, StorageManager};
-use jev_symbol::{AnchorId, AnchorState, LegacyV1Resolver};
+use jev_symbol::{
+    AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver, SymbolKey,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -42,10 +42,32 @@ pub struct DoctorCandidate {
     pub candidate_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnchorUpgradeReport {
+    pub ok: bool,
+    pub upgraded: usize,
+    pub already_v2: usize,
+    pub skipped_modified: usize,
+    pub skipped_ambiguous: usize,
+    pub skipped_unavailable: usize,
+    pub skipped_missing: usize,
+    pub skipped_unsupported: usize,
+}
+
 pub fn list_shards(
     storage: &StorageManager,
     repo_root: &Path,
     include_all: bool,
+) -> Result<Vec<(MemoryShard, AnchorState, &'static str)>, MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    list_shards_with_resolver(storage, repo_root, include_all, &resolver)
+}
+
+pub fn list_shards_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    include_all: bool,
+    resolver: &dyn AnchorResolver,
 ) -> Result<Vec<(MemoryShard, AnchorState, &'static str)>, MemoryError> {
     let ctx = resolve_store_context(repo_root);
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
@@ -55,7 +77,8 @@ pub fn list_shards(
         if !include_all && s.status != ShardStatus::Active {
             continue;
         }
-        let (vst, vtag) = verify_shard_against_disk(&s, &ctx.effective_code_root);
+        let (vst, vtag) =
+            verify_shard_against_disk_with_resolver(&s, &ctx.effective_code_root, resolver);
         out.push((s, vst, vtag));
     }
     Ok(out)
@@ -64,6 +87,15 @@ pub fn list_shards(
 pub fn status_summary(
     storage: &StorageManager,
     repo_root: &Path,
+) -> Result<MemoryStatusSummary, MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    status_summary_with_resolver(storage, repo_root, &resolver)
+}
+
+pub fn status_summary_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
 ) -> Result<MemoryStatusSummary, MemoryError> {
     let ctx = resolve_store_context(repo_root);
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
@@ -78,7 +110,8 @@ pub fn status_summary(
         *by_status.entry(s.status.as_str().to_string()).or_insert(0) += 1;
         if s.status == ShardStatus::Active {
             *active_by_kind.entry(s.kind.as_str().to_string()).or_insert(0) += 1;
-            let (vst, _) = verify_shard_against_disk(s, &ctx.effective_code_root);
+            let (vst, _) =
+                verify_shard_against_disk_with_resolver(s, &ctx.effective_code_root, resolver);
             match vst {
                 AnchorState::CodeModifiedSinceSaved | AnchorState::PartialAnchorRemoved => {
                     modified_count += 1;
@@ -161,6 +194,15 @@ pub fn purge_shards(
 }
 
 pub fn prune_shards(storage: &StorageManager, repo_root: &Path) -> Result<usize, MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    prune_shards_with_resolver(storage, repo_root, &resolver)
+}
+
+pub fn prune_shards_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+) -> Result<usize, MemoryError> {
     let ctx = resolve_store_context(repo_root);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
@@ -170,7 +212,8 @@ pub fn prune_shards(storage: &StorageManager, repo_root: &Path) -> Result<usize,
         if s.status != ShardStatus::Active {
             continue;
         }
-        let (vst, _) = verify_shard_against_disk(s, &ctx.effective_code_root);
+        let (vst, _) =
+            verify_shard_against_disk_with_resolver(s, &ctx.effective_code_root, resolver);
         let age_days = ((now - s.updated_at).max(0.0)) / 86_400.0;
         if vst == AnchorState::TargetRemoved
             || decay_weight(s.trust, age_days, s.corroboration_count) < 0.12
@@ -205,12 +248,26 @@ pub fn relocate_anchor_file(
     let aid = anchor_id.trim().to_string();
     let rel = new_rel_path.trim().replace('\\', "/");
     with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
+        let existing_ckey: Option<String> = tx
+            .query_row(
+                "SELECT ma.canonical_key FROM memory_anchors ma
+                 JOIN memory_shards ms ON ms.id = ma.shard_id
+                 WHERE ma.anchor_id = ?1 AND ms.store_key = ?2",
+                params![&aid, &ctx.store_key],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let updated_ckey = existing_ckey.map(|ck| match ck.split_once("::") {
+            Some((_, rest)) => format!("{rel}::{rest}"),
+            None => ck,
+        });
         let changed = tx.execute(
             "UPDATE memory_anchors
-             SET file_path = ?2, last_state = 'ANCHOR_UNCHANGED'
+             SET file_path = ?2, canonical_key = COALESCE(?4, canonical_key), last_state = 'ANCHOR_UNCHANGED'
              WHERE anchor_id = ?1
                AND shard_id IN (SELECT id FROM memory_shards WHERE store_key = ?3)",
-            params![&aid, &rel, &ctx.store_key],
+            params![&aid, &rel, &ctx.store_key, &updated_ckey],
         )?;
         if changed > 0 {
             tx.execute(
@@ -242,6 +299,46 @@ pub fn import_shards(
     repo_root: &Path,
     incoming: &[MemoryShard],
 ) -> Result<(usize, usize), MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    import_shards_with_resolver(storage, repo_root, incoming, &resolver)
+}
+
+pub fn import_shards_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    incoming: &[MemoryShard],
+    resolver: &dyn AnchorResolver,
+) -> Result<(usize, usize), MemoryError> {
+    for inc in incoming {
+        for anc in &inc.anchors {
+            if let Some(ref sh) = anc.signature_hash {
+                if SymbolKey::is_ordinal_sig_hash(sh) {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "Refusing import of shard '{}': snapshot-local ordinal signature_hash '{sh}' is not durable.",
+                        inc.id
+                    )));
+                }
+            }
+            if let Some(ref ck) = anc.canonical_key {
+                if SymbolKey::from_canonical_string(ck)
+                    .is_some_and(|k| k.has_ordinal_discriminator())
+                {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "Refusing import of shard '{}': snapshot-local ordinal canonical_key '{ck}' is not durable.",
+                        inc.id
+                    )));
+                }
+            }
+            if let Some(ref fp2) = anc.fp_v2_ast {
+                if !fp2.trim().is_empty() && !resolver.is_ast_v2_compatible(fp2) {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "Refusing import of shard '{}': incompatible AST-v2 fingerprint '{fp2}'.",
+                        inc.id
+                    )));
+                }
+            }
+        }
+    }
     let ctx = resolve_store_context(repo_root);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     let existing = load_store_shards(sdb.conn(), &ctx.store_key)?;
@@ -330,15 +427,139 @@ pub fn import_shards(
     Ok((added, existing.len() + added))
 }
 
+/// Upgrade legacy anchors to AST-v2 on the exact same verified source buffer while preserving `anchor_id` and `fp_v1_legacy`.
+pub fn upgrade_legacy_anchors(
+    storage: &StorageManager,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+) -> Result<AnchorUpgradeReport, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
+
+    let mut report = AnchorUpgradeReport {
+        ok: true,
+        ..Default::default()
+    };
+    let mut file_cache: HashMap<std::path::PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut pending_updates: Vec<(String, String, Option<String>, String)> = Vec::new();
+
+    for s in &shards {
+        if s.status != ShardStatus::Active {
+            continue;
+        }
+        for anc in &s.anchors {
+            if anc
+                .fp_v2_ast
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty())
+            {
+                report.already_v2 += 1;
+                continue;
+            }
+            let rel_f = anc.file_path.trim();
+            if rel_f.is_empty() {
+                report.skipped_unsupported += 1;
+                continue;
+            }
+            let abs_p = ctx.effective_code_root.join(rel_f);
+            if !abs_p.is_file() {
+                report.skipped_missing += 1;
+                continue;
+            }
+            let bytes_opt = file_cache
+                .entry(abs_p.clone())
+                .or_insert_with(|| fs::read(&abs_p).ok());
+            let Some(bytes) = bytes_opt.as_deref() else {
+                report.skipped_unavailable += 1;
+                continue;
+            };
+            let input = AnchorVerifyInput {
+                rel_path: rel_f,
+                symbol_name: anc.symbol_name.as_deref(),
+                canonical_key: anc.canonical_key.as_deref(),
+                signature_hash: anc.signature_hash.as_deref(),
+                fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
+                fp_v2_ast: None,
+            };
+            let ver = resolver.verify_anchor_bytes(&input, bytes);
+            match ver.state {
+                AnchorState::AnchorUnchanged => {
+                    if let Some(upg) = ver.upgrade {
+                        if !resolver.is_ast_v2_compatible(&upg.fp_v2_ast)
+                            || upg
+                                .signature_hash
+                                .as_deref()
+                                .is_some_and(SymbolKey::is_ordinal_sig_hash)
+                            || SymbolKey::from_canonical_string(&upg.canonical_key)
+                                .is_some_and(|k| k.has_ordinal_discriminator())
+                        {
+                            report.skipped_ambiguous += 1;
+                            continue;
+                        }
+                        pending_updates.push((
+                            anc.anchor_id.clone(),
+                            upg.canonical_key,
+                            upg.signature_hash,
+                            upg.fp_v2_ast,
+                        ));
+                    } else {
+                        report.skipped_unsupported += 1;
+                    }
+                }
+                AnchorState::CodeModifiedSinceSaved | AnchorState::PartialAnchorRemoved => {
+                    report.skipped_modified += 1;
+                }
+                AnchorState::AmbiguousTarget => {
+                    report.skipped_ambiguous += 1;
+                }
+                AnchorState::TargetRemoved => {
+                    report.skipped_missing += 1;
+                }
+                AnchorState::VerificationUnavailable | AnchorState::RelocationCandidate => {
+                    report.skipped_unavailable += 1;
+                }
+            }
+        }
+    }
+
+    if !pending_updates.is_empty() {
+        let count = with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, _now| {
+            let mut updated = 0usize;
+            for (aid, ckey, shash, fp2) in &pending_updates {
+                updated += tx.execute(
+                    "UPDATE memory_anchors
+                     SET canonical_key = ?2, signature_hash = ?3, fp_v2_ast = ?4, last_state = 'ANCHOR_UNCHANGED'
+                     WHERE anchor_id = ?1 AND fp_v2_ast IS NULL",
+                    params![aid, ckey, shash, fp2],
+                )?;
+            }
+            Ok((updated, updated > 0))
+        })?;
+        report.upgraded = count;
+    }
+
+    Ok(report)
+}
+
 /// Explicit-only relocation candidate scanner (`jev memory doctor`). NEVER called on hook hot path (ADR-004).
 pub fn doctor_relocations(
     storage: &StorageManager,
     repo_root: &Path,
 ) -> Result<Vec<DoctorCandidate>, MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    doctor_relocations_with_resolver(storage, repo_root, &resolver)
+}
+
+pub fn doctor_relocations_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+) -> Result<Vec<DoctorCandidate>, MemoryError> {
     let ctx = resolve_store_context(repo_root);
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
     let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
-    let resolver = LegacyV1Resolver::new();
     let mut results = Vec::new();
 
     // Collect repo files up to depth 5
@@ -354,20 +575,25 @@ pub fn doctor_relocations(
             if abs_p.is_file() {
                 continue;
             }
-            let Some(ref sym) = anc.symbol_name else {
+            if anc.symbol_name.is_none() && anc.canonical_key.is_none() {
                 continue;
+            }
+            let input = AnchorVerifyInput {
+                rel_path: &anc.file_path,
+                symbol_name: anc.symbol_name.as_deref(),
+                canonical_key: anc.canonical_key.as_deref(),
+                signature_hash: anc.signature_hash.as_deref(),
+                fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
+                fp_v2_ast: anc.fp_v2_ast.as_deref(),
             };
             let mut candidates = Vec::new();
             for (rel, full) in &repo_files {
                 if let Ok(bytes) = fs::read(full) {
-                    if let Ok((Some(fp), _)) =
-                        resolver.compute_bytes_fingerprint(full, &bytes, Some(sym))
+                    if resolver
+                        .matches_relocation_candidate(&input, rel, &bytes)
+                        .is_some()
                     {
-                        if anc.fp_v1_legacy.as_deref() == Some(fp.as_str())
-                            || anc.fp_v1_legacy.is_none()
-                        {
-                            candidates.push(rel.clone());
-                        }
+                        candidates.push(rel.clone());
                     }
                 }
                 if candidates.len() >= 5 {
@@ -378,7 +604,7 @@ pub fn doctor_relocations(
                 results.push(DoctorCandidate {
                     shard_id: s.id.clone(),
                     missing_file: anc.file_path.clone(),
-                    symbol: Some(sym.clone()),
+                    symbol: anc.symbol_name.clone(),
                     candidate_files: candidates,
                 });
             }

@@ -4,18 +4,24 @@ pub mod recall;
 pub mod store;
 pub mod write_gate;
 
-pub use distill::{distill_capsule, DistillItem, DistillSummary};
+pub use distill::{distill_capsule, distill_capsule_with_resolver, DistillItem, DistillSummary};
 pub use maintenance::{
-    doctor_relocations, export_shards, forget_shard, import_shards, list_shards, prune_shards,
-    purge_shards, status_summary, DoctorCandidate, MemoryStatusSummary, PurgeReport,
+    doctor_relocations, doctor_relocations_with_resolver, export_shards, forget_shard,
+    import_shards, import_shards_with_resolver, list_shards, list_shards_with_resolver,
+    prune_shards, prune_shards_with_resolver, purge_shards, relocate_anchor_file, status_summary,
+    status_summary_with_resolver, upgrade_legacy_anchors, AnchorUpgradeReport, DoctorCandidate,
+    MemoryStatusSummary, PurgeReport,
 };
 pub use recall::{
-    mark_shards_delivered, prepare_hook_file_recall, prepare_hook_session_recall, recall_shards,
-    verify_shard_against_disk, DeliveredShardRef, HookRecallResult, RecallQuery, RecalledShard,
+    mark_shards_delivered, prepare_hook_file_recall, prepare_hook_file_recall_with_resolver,
+    prepare_hook_session_recall, prepare_hook_session_recall_with_resolver, recall_shards,
+    recall_shards_with_resolver, verify_shard_against_disk,
+    verify_shard_against_disk_with_resolver, DeliveredShardRef, HookRecallResult, RecallQuery,
+    RecalledShard,
 };
-pub use store::{upsert_memory_shard, UpsertOutcome, UpsertRequest};
+pub use store::{upsert_memory_shard, upsert_memory_shard_with_resolver, UpsertOutcome, UpsertRequest};
 
-use jev_symbol::AnchorState;
+pub use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;

@@ -1,14 +1,16 @@
 use clap::{Args, Subcommand};
 use jev_core::ExitCode;
+use jev_graph::UnifiedSymbolResolver;
 use jev_judgment::DecisionBackend;
 use jev_memory::maintenance::{
-    doctor_relocations, export_shards, forget_shard, import_shards, list_shards, prune_shards,
-    purge_shards, status_summary,
+    doctor_relocations_with_resolver, export_shards, forget_shard, import_shards_with_resolver,
+    list_shards_with_resolver, prune_shards_with_resolver, purge_shards,
+    status_summary_with_resolver, upgrade_legacy_anchors,
 };
-use jev_memory::recall::{format_anchor_display, recall_shards, RecallQuery};
-use jev_memory::store::{upsert_memory_shard, UpsertRequest};
+use jev_memory::recall::{format_anchor_display, recall_shards_with_resolver, RecallQuery};
+use jev_memory::store::{upsert_memory_shard_with_resolver, UpsertRequest};
 use jev_memory::write_gate::normalize_anchor_file;
-use jev_memory::{distill_capsule, MemoryShard, ShardKind, ShardScope};
+use jev_memory::{distill_capsule_with_resolver, MemoryShard, ShardKind, ShardScope};
 use jev_storage::StorageManager;
 use jev_symbol::clean_symbol_name;
 use serde_json::json;
@@ -134,6 +136,13 @@ pub enum MemoryCommands {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
     },
+    /// Upgrade legacy anchors to AST-v2 on verified source buffers while preserving AnchorId
+    UpgradeAnchors {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(long = "allow-python-bridge")]
+        allow_python_bridge: bool,
+    },
 }
 
 pub fn handle_memory(
@@ -193,7 +202,8 @@ pub fn handle_memory(
                 skip_durability_gate: false,
             };
             let eff_backend = if no_jev { None } else { backend };
-            match upsert_memory_shard(&storage, &req, eff_backend) {
+            let resolver = UnifiedSymbolResolver::new();
+            match upsert_memory_shard_with_resolver(&storage, &req, eff_backend, &resolver) {
                 Ok(res) => {
                     if compact {
                         let sup_s = if res.superseded_ids.is_empty() {
@@ -249,7 +259,8 @@ pub fn handle_memory(
             let cap = parsed.get("capsule").filter(|v| v.is_object()).unwrap_or(&parsed);
             let storage = StorageManager::new(Some(&repo));
             let eff_backend = if no_jev { None } else { backend };
-            match distill_capsule(&storage, &repo, cap, &evidence, eff_backend) {
+            let resolver = UnifiedSymbolResolver::new();
+            match distill_capsule_with_resolver(&storage, &repo, cap, &evidence, eff_backend, &resolver) {
                 Ok(summary) => {
                     if compact {
                         println!(
@@ -305,7 +316,8 @@ pub fn handle_memory(
                 limit: top,
                 ..Default::default()
             };
-            match recall_shards(&storage, &q) {
+            let resolver = UnifiedSymbolResolver::new();
+            match recall_shards_with_resolver(&storage, &q, &resolver) {
                 Ok(items) => {
                     if as_json {
                         println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "shards": items})).unwrap_or_default());
@@ -334,7 +346,8 @@ pub fn handle_memory(
         }
         MemoryCommands::List { repo, all, json: as_json } => {
             let storage = StorageManager::new(Some(&repo));
-            match list_shards(&storage, &repo, all) {
+            let resolver = UnifiedSymbolResolver::new();
+            match list_shards_with_resolver(&storage, &repo, all, &resolver) {
                 Ok(items) => {
                     if as_json {
                         let out: Vec<_> = items
@@ -366,7 +379,8 @@ pub fn handle_memory(
         }
         MemoryCommands::Status { repo } => {
             let storage = StorageManager::new(Some(&repo));
-            match status_summary(&storage, &repo) {
+            let resolver = UnifiedSymbolResolver::new();
+            match status_summary_with_resolver(&storage, &repo, &resolver) {
                 Ok(st) => {
                     println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
                     ExitCode::Ok
@@ -405,7 +419,8 @@ pub fn handle_memory(
         }
         MemoryCommands::Prune { repo } => {
             let storage = StorageManager::new(Some(&repo));
-            match prune_shards(&storage, &repo) {
+            let resolver = UnifiedSymbolResolver::new();
+            match prune_shards_with_resolver(&storage, &repo, &resolver) {
                 Ok(cnt) => {
                     println!("{}", json!({"ok": true, "archived_count": cnt}));
                     ExitCode::Ok
@@ -461,7 +476,8 @@ pub fn handle_memory(
                 }
             }
             let storage = StorageManager::new(Some(&repo));
-            match import_shards(&storage, &repo, &incoming) {
+            let resolver = UnifiedSymbolResolver::new();
+            match import_shards_with_resolver(&storage, &repo, &incoming, &resolver) {
                 Ok((added, total)) => {
                     println!("{}", json!({"ok": true, "imported_new": added, "total": total}));
                     ExitCode::Ok
@@ -474,9 +490,27 @@ pub fn handle_memory(
         }
         MemoryCommands::Doctor { repo } => {
             let storage = StorageManager::new(Some(&repo));
-            match doctor_relocations(&storage, &repo) {
+            let resolver = UnifiedSymbolResolver::new();
+            match doctor_relocations_with_resolver(&storage, &repo, &resolver) {
                 Ok(cands) => {
                     println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "relocation_candidates": cands})).unwrap_or_default());
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::UpgradeAnchors {
+            repo,
+            allow_python_bridge,
+        } => {
+            let storage = StorageManager::new(Some(&repo));
+            let resolver = UnifiedSymbolResolver::with_python_bridge(allow_python_bridge);
+            match upgrade_legacy_anchors(&storage, &repo, &resolver) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                     ExitCode::Ok
                 }
                 Err(e) => {

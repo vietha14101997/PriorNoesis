@@ -1,5 +1,6 @@
 use crate::{
-    AnchorState, Fingerprint, ResolveError, ResolvedSymbol, SymbolKey, SymbolResolver,
+    AnchorResolver, AnchorState, AnchorVerification, AnchorVerifyInput, Fingerprint, ResolveError,
+    ResolvedAnchorSpec, ResolvedSymbol, SymbolKey, SymbolResolver,
 };
 use regex::Regex;
 use sha1::{Digest, Sha1};
@@ -609,6 +610,81 @@ impl SymbolResolver for LegacyV1Resolver {
         match self.compute_bytes_fingerprint(Path::new(&key.rel_path), source_bytes, sym.as_deref())? {
             (Some(fp), _) => Ok(Fingerprint::LegacyV1(fp)),
             (None, _) => Err(ResolveError::NotFound(key.to_canonical_string())),
+        }
+    }
+}
+
+impl AnchorResolver for LegacyV1Resolver {
+    fn build_anchor_from_bytes(
+        &self,
+        rel_path: &str,
+        source_bytes: &[u8],
+        symbol_hint: Option<&str>,
+    ) -> Result<ResolvedAnchorSpec, ResolveError> {
+        let sym = clean_symbol_name(symbol_hint);
+        let sym_opt = (!sym.is_empty()).then_some(sym.as_str());
+        let (fp_opt, res_kind) =
+            self.compute_bytes_fingerprint(Path::new(rel_path), source_bytes, sym_opt)?;
+        if sym_opt.is_some() && matches!(res_kind, ResolutionKind::Missing | ResolutionKind::SymbolMissing) {
+            return Err(ResolveError::NotFound(sym));
+        }
+        Ok(ResolvedAnchorSpec {
+            symbol_name: sym_opt.map(ToString::to_string),
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: fp_opt,
+            fp_v2_ast: None,
+        })
+    }
+
+    fn verify_anchor_bytes(
+        &self,
+        input: &AnchorVerifyInput<'_>,
+        source_bytes: &[u8],
+    ) -> AnchorVerification {
+        if input
+            .fp_v2_ast
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return AnchorVerification {
+                state: AnchorState::VerificationUnavailable,
+                upgrade: None,
+            };
+        }
+        let state = self.verify_anchor(
+            Path::new(input.rel_path),
+            Some(source_bytes),
+            input.symbol_name,
+            input.fp_v1_legacy,
+        );
+        AnchorVerification {
+            state,
+            upgrade: None,
+        }
+    }
+
+    fn is_ast_v2_compatible(&self, _raw_fp_v2: &str) -> bool {
+        false
+    }
+
+    fn matches_relocation_candidate(
+        &self,
+        input: &AnchorVerifyInput<'_>,
+        candidate_rel_path: &str,
+        candidate_bytes: &[u8],
+    ) -> Option<Option<String>> {
+        let sym = input.symbol_name.map(str::trim).filter(|s| !s.is_empty())?;
+        let (Some(fp), ResolutionKind::Symbol) = self
+            .compute_bytes_fingerprint(Path::new(candidate_rel_path), candidate_bytes, Some(sym))
+            .ok()?
+        else {
+            return None;
+        };
+        if input.fp_v1_legacy.is_none() || input.fp_v1_legacy == Some(fp.as_str()) {
+            Some(None)
+        } else {
+            None
         }
     }
 }

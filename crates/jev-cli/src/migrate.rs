@@ -5,7 +5,8 @@ use jev_core::{now_unix_secs, ExitCode, Platform};
 use jev_memory::store::bump_revision;
 use jev_memory::{MemoryAnchor, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier};
 use jev_storage::{LockWaitBudget, StateDb, StorageManager};
-use jev_symbol::{AnchorId, AnchorState, LegacyV1Resolver};
+use jev_graph::UnifiedSymbolResolver;
+use jev_symbol::{AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput};
 use rusqlite::{params, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -267,7 +268,7 @@ fn run_migrate_inner(
     no_python_bridge: bool,
     now: f64,
 ) -> Result<Value, String> {
-    let resolver = LegacyV1Resolver::with_python_bridge(!no_python_bridge);
+    let resolver = UnifiedSymbolResolver::with_python_bridge(!no_python_bridge);
     let mut shards_migrated = 0usize;
     let mut shards_skipped = 0usize;
     let mut shards_rebound = 0usize;
@@ -391,22 +392,46 @@ fn run_migrate_inner(
                             .map_err(|e| e.to_string())?;
                             for (aid, fp_rel, sym, saved_fp, _) in anc_rows {
                                 let abs_path = code_root.join(&fp_rel);
-                                let bytes_opt =
-                                    abs_path.is_file().then(|| fs::read(&abs_path).ok()).flatten();
-                                let vstate = resolver.verify_anchor(
-                                    &abs_path,
-                                    bytes_opt.as_deref(),
-                                    sym.as_deref(),
-                                    saved_fp.as_deref(),
-                                );
+                                let (vstate, upg_opt) = if let Some(bytes) = abs_path
+                                    .is_file()
+                                    .then(|| fs::read(&abs_path).ok())
+                                    .flatten()
+                                {
+                                    let input = AnchorVerifyInput {
+                                        rel_path: &fp_rel,
+                                        symbol_name: sym.as_deref(),
+                                        canonical_key: None,
+                                        signature_hash: None,
+                                        fp_v1_legacy: saved_fp.as_deref(),
+                                        fp_v2_ast: None,
+                                    };
+                                    let ver = resolver.verify_anchor_bytes(&input, &bytes);
+                                    let upg = if ver.state == AnchorState::AnchorUnchanged {
+                                        ver.upgrade.filter(|u| resolver.is_ast_v2_compatible(&u.fp_v2_ast))
+                                    } else {
+                                        None
+                                    };
+                                    (ver.state, upg)
+                                } else {
+                                    (AnchorState::TargetRemoved, None)
+                                };
                                 let last_s = serde_json::to_string(&vstate)
                                     .unwrap_or_else(|_| "\"VERIFICATION_UNAVAILABLE\"".to_string())
                                     .trim_matches('"')
                                     .to_string();
+                                let (ckey, shash, fp2) = match upg_opt {
+                                    Some(u) => (Some(u.canonical_key), u.signature_hash, Some(u.fp_v2_ast)),
+                                    None => (None, None, None),
+                                };
                                 // Preserve existing anchor_id during rebind (P0-01 stability)!
                                 tx.execute(
-                                    "UPDATE memory_anchors SET last_state = ?2 WHERE anchor_id = ?1",
-                                    params![&aid, &last_s],
+                                    "UPDATE memory_anchors
+                                     SET canonical_key = COALESCE(?3, canonical_key),
+                                         signature_hash = COALESCE(?4, signature_hash),
+                                         fp_v2_ast = COALESCE(?5, fp_v2_ast),
+                                         last_state = ?2
+                                     WHERE anchor_id = ?1",
+                                    params![&aid, &last_s, &ckey, &shash, &fp2],
                                 )
                                 .map_err(|e| e.to_string())?;
                             }
@@ -474,19 +499,47 @@ fn run_migrate_inner(
                             .get("fingerprint")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
-                        let vstate = if let Some(ref code_root) = code_root_opt {
-                            let abs_path = code_root.join(fp_rel);
-                            let bytes_opt =
-                                abs_path.is_file().then(|| fs::read(&abs_path).ok()).flatten();
-                            resolver.verify_anchor(
-                                &abs_path,
-                                bytes_opt.as_deref(),
-                                sym.as_deref(),
-                                saved_fp.as_deref(),
-                            )
-                        } else {
-                            AnchorState::VerificationUnavailable
-                        };
+                        let (vstate, canonical_key, signature_hash, fp_v2_ast) =
+                            if let Some(ref code_root) = code_root_opt {
+                                let abs_path = code_root.join(fp_rel);
+                                if let Some(bytes) = abs_path
+                                    .is_file()
+                                    .then(|| fs::read(&abs_path).ok())
+                                    .flatten()
+                                {
+                                    let input = AnchorVerifyInput {
+                                        rel_path: fp_rel,
+                                        symbol_name: sym.as_deref(),
+                                        canonical_key: None,
+                                        signature_hash: None,
+                                        fp_v1_legacy: saved_fp.as_deref(),
+                                        fp_v2_ast: None,
+                                    };
+                                    let ver = resolver.verify_anchor_bytes(&input, &bytes);
+                                    if ver.state == AnchorState::AnchorUnchanged {
+                                        if let Some(upg) = ver.upgrade {
+                                            if resolver.is_ast_v2_compatible(&upg.fp_v2_ast) {
+                                                (
+                                                    ver.state,
+                                                    Some(upg.canonical_key),
+                                                    upg.signature_hash,
+                                                    Some(upg.fp_v2_ast),
+                                                )
+                                            } else {
+                                                (ver.state, None, None, None)
+                                            }
+                                        } else {
+                                            (ver.state, None, None, None)
+                                        }
+                                    } else {
+                                        (ver.state, None, None, None)
+                                    }
+                                } else {
+                                    (AnchorState::TargetRemoved, None, None, None)
+                                }
+                            } else {
+                                (AnchorState::VerificationUnavailable, None, None, None)
+                            };
                         if vstate == AnchorState::VerificationUnavailable {
                             anchors_unavailable += 1;
                         }
@@ -501,10 +554,10 @@ fn run_migrate_inner(
                             .0,
                             file_path: fp_rel.to_string(),
                             symbol_name: sym,
-                            canonical_key: None,
-                            signature_hash: None,
+                            canonical_key,
+                            signature_hash,
                             fp_v1_legacy: saved_fp,
-                            fp_v2_ast: None,
+                            fp_v2_ast,
                             last_state: vstate,
                         });
                     }
@@ -550,14 +603,17 @@ fn run_migrate_inner(
                     tx.execute(
                         "INSERT INTO memory_anchors
                          (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state)
-                         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, NULL, ?7)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                         params![
                             &anc.anchor_id,
                             sid,
                             idx as i64,
                             &anc.file_path,
                             &anc.symbol_name,
+                            &anc.canonical_key,
+                            &anc.signature_hash,
                             &anc.fp_v1_legacy,
+                            &anc.fp_v2_ast,
                             last_s,
                         ],
                     )

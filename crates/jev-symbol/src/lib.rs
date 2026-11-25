@@ -54,6 +54,18 @@ impl SymbolKey {
             sig_hash,
         })
     }
+
+    /// Returns `true` if `sig_hash` carries a snapshot-local ordinal suffix (`<hash>_<idx>`).
+    pub fn is_ordinal_sig_hash(sig_hash: &str) -> bool {
+        sig_hash.trim().contains('_')
+    }
+
+    /// Returns `true` if this key relies on a snapshot-local ordinal discriminator.
+    pub fn has_ordinal_discriminator(&self) -> bool {
+        self.sig_hash
+            .as_deref()
+            .is_some_and(Self::is_ordinal_sig_hash)
+    }
 }
 
 /// Durable identity of a Memory Anchor (`anc_<blake3>`).
@@ -105,7 +117,53 @@ pub enum Fingerprint {
     },
 }
 
+/// Parsed AST-v2 version metadata (`ast-v2:<lang>:<normalizer_ver>:<grammar_epoch>:<32hex>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstV2Meta {
+    pub lang: String,
+    pub normalizer_ver: u16,
+    pub grammar_epoch: u32,
+    pub hash_hex: String,
+}
+
 impl Fingerprint {
+    pub fn parse_ast_v2(raw: &str) -> Option<AstV2Meta> {
+        let trimmed = raw.trim();
+        let mut parts = trimmed.split(':');
+        let Some("ast-v2") = parts.next() else {
+            return None;
+        };
+        let lang = parts.next()?.to_string();
+        let normalizer_ver = parts.next()?.parse::<u16>().ok()?;
+        let grammar_epoch = parts.next()?.parse::<u32>().ok()?;
+        let hash_hex = parts.next()?;
+        if parts.next().is_some()
+            || hash_hex.len() != 32
+            || !hash_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(AstV2Meta {
+            lang,
+            normalizer_ver,
+            grammar_epoch,
+            hash_hex: hash_hex.to_string(),
+        })
+    }
+
+    pub fn ast_v2_compatible(
+        saved: &str,
+        expected_lang: &str,
+        expected_norm: u16,
+        expected_epoch: u32,
+    ) -> bool {
+        Self::parse_ast_v2(saved).is_some_and(|m| {
+            m.lang == expected_lang
+                && m.normalizer_ver == expected_norm
+                && m.grammar_epoch == expected_epoch
+        })
+    }
+
     pub fn classify_raw(raw: &str) -> FingerprintKind {
         let trimmed = raw.trim();
         if trimmed.starts_with("sha1:") {
@@ -180,4 +238,67 @@ pub enum ResolveError {
 pub trait SymbolResolver {
     fn resolve(&self, code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError>;
     fn fingerprint(&self, key: &SymbolKey, source_bytes: &[u8]) -> Result<Fingerprint, ResolveError>;
+}
+
+/// Inputs required to verify an existing MemoryAnchor against an in-memory source buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct AnchorVerifyInput<'a> {
+    pub rel_path: &'a str,
+    pub symbol_name: Option<&'a str>,
+    pub canonical_key: Option<&'a str>,
+    pub signature_hash: Option<&'a str>,
+    pub fp_v1_legacy: Option<&'a str>,
+    pub fp_v2_ast: Option<&'a str>,
+}
+
+/// Anchor metadata extracted from a single verified source buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAnchorSpec {
+    pub symbol_name: Option<String>,
+    pub canonical_key: Option<String>,
+    pub signature_hash: Option<String>,
+    pub fp_v1_legacy: Option<String>,
+    pub fp_v2_ast: Option<String>,
+}
+
+/// Durable AST-v2 upgrade metadata produced ONLY when legacy verification succeeds on the same buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorUpgrade {
+    pub canonical_key: String,
+    pub signature_hash: Option<String>,
+    pub fp_v2_ast: String,
+}
+
+/// Result of verifying an anchor against `source_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorVerification {
+    pub state: AnchorState,
+    pub upgrade: Option<AnchorUpgrade>,
+}
+
+/// Unified anchor verification & build contract (ADR-004) without `tree-sitter` in `jev-symbol`.
+pub trait AnchorResolver: SymbolResolver + Send + Sync {
+    fn build_anchor_from_bytes(
+        &self,
+        rel_path: &str,
+        source_bytes: &[u8],
+        symbol_hint: Option<&str>,
+    ) -> Result<ResolvedAnchorSpec, ResolveError>;
+
+    fn verify_anchor_bytes(
+        &self,
+        input: &AnchorVerifyInput<'_>,
+        source_bytes: &[u8],
+    ) -> AnchorVerification;
+
+    fn is_ast_v2_compatible(&self, raw_fp_v2: &str) -> bool;
+
+    /// Returns `Some(updated_canonical_key)` when `candidate_bytes` at `candidate_rel_path`
+    /// matches the missing anchor's identity/fingerprint.
+    fn matches_relocation_candidate(
+        &self,
+        input: &AnchorVerifyInput<'_>,
+        candidate_rel_path: &str,
+        candidate_bytes: &[u8],
+    ) -> Option<Option<String>>;
 }

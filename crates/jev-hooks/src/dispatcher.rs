@@ -20,8 +20,10 @@ use jev_core::git::{find_nearest_git_root, git_snapshot};
 use jev_core::session::resolve_session_identity;
 use jev_core::{estimate_tokens, now_unix_secs, HostSessionKey, Platform};
 use jev_memory::recall::{
-    mark_shards_delivered, prepare_hook_file_recall, prepare_hook_session_recall, DeliveredShardRef,
+    mark_shards_delivered, prepare_hook_file_recall_with_resolver,
+    prepare_hook_session_recall_with_resolver, DeliveredShardRef,
 };
+use jev_memory::{AnchorResolver, LegacyV1Resolver};
 use jev_storage::{CacheDb, LockWaitBudget, StorageManager};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -168,6 +170,15 @@ fn resolve_workspace_root_from_hint(hint: Option<&str>) -> PathBuf {
 }
 
 pub fn prepare_hook_response(raw_stdin: &str, storage: &StorageManager) -> HookPreparedOutput {
+    let resolver = LegacyV1Resolver::new();
+    prepare_hook_response_with_resolver(raw_stdin, storage, &resolver)
+}
+
+pub fn prepare_hook_response_with_resolver(
+    raw_stdin: &str,
+    storage: &StorageManager,
+    resolver: &dyn AnchorResolver,
+) -> HookPreparedOutput {
     if raw_stdin.trim().is_empty() {
         return HookPreparedOutput {
             stdout_json: "{}".to_string(),
@@ -519,12 +530,13 @@ pub fn prepare_hook_response(raw_stdin: &str, storage: &StorageManager) -> HookP
         let mut agy_pref_epoch = None;
         if should_pref_recall {
             let sid_opt = (session_id != "default").then_some(session_id.as_str());
-            let res = prepare_hook_session_recall(
+            let res = prepare_hook_session_recall_with_resolver(
                 storage,
                 &root,
                 sid_opt,
                 Some(ident.platform.as_str()),
                 false,
+                resolver,
             );
             if !res.banner.is_empty() {
                 emit_items.push(PendingHookItem {
@@ -648,13 +660,14 @@ pub fn prepare_hook_response(raw_stdin: &str, storage: &StorageManager) -> HookP
         let accessed_files = extract_accessed_file_paths(&payload, &root);
         if !accessed_files.is_empty() {
             let sid_opt = (session_id != "default").then_some(session_id.as_str());
-            let res = prepare_hook_file_recall(
+            let res = prepare_hook_file_recall_with_resolver(
                 storage,
                 &root,
                 &accessed_files,
                 sid_opt,
                 Some(ident.platform.as_str()),
                 false,
+                resolver,
             );
             if !res.banner.is_empty() {
                 pending_items.push(PendingHookItem {

@@ -1,15 +1,17 @@
 use clap::{Args, Subcommand};
 use jev_anchor::capsule::{format_drift_banner, infer_default_pins};
 use jev_anchor::store::{
-    clear_capsule_and_shadow, load_meter, persist_validated_capsule, resolve_effective_capsule,
+    clear_capsule_and_shadow, load_meter, persist_validated_capsule_with_resolver,
+    resolve_effective_capsule,
 };
 use jev_anchor::transcript::{detect_live_transcript_bytes, scan_antigravity_transcript, transcript_delta_tokens};
 use jev_anchor::{MAX_EVICTED_ITEM_CHARS, SOFT_BLOAT_TOKEN_BUDGET};
 use jev_core::git::git_snapshot;
 use jev_core::session::resolve_session_identity;
 use jev_core::{estimate_tokens, now_unix_secs, ExitCode};
+use jev_graph::UnifiedSymbolResolver;
 use jev_judgment::DecisionBackend;
-use jev_memory::distill_capsule;
+use jev_memory::distill_capsule_with_resolver;
 use jev_storage::{LockWaitBudget, StorageManager};
 use serde_json::json;
 use std::io::Read;
@@ -190,7 +192,8 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             );
             let storage = StorageManager::new(Some(&root));
             let eff_b = if no_jev { None } else { backend };
-            match persist_validated_capsule(
+            let resolver = UnifiedSymbolResolver::new();
+            match persist_validated_capsule_with_resolver(
                 &storage,
                 &root,
                 &snap,
@@ -204,6 +207,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 force,
                 "manual_json",
                 eff_b,
+                &resolver,
             ) {
                 Ok(rec) => {
                     print_saved_receipt(&rec, compact);
@@ -274,7 +278,8 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             });
             let storage = StorageManager::new(Some(&root));
             let eff_b = if audit { backend } else { None };
-            match persist_validated_capsule(
+            let resolver = UnifiedSymbolResolver::new();
+            match persist_validated_capsule_with_resolver(
                 &storage,
                 &root,
                 &snap,
@@ -288,6 +293,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 force,
                 "manual_quick",
                 eff_b,
+                &resolver,
             ) {
                 Ok(rec) => {
                     print_saved_receipt(&rec, compact);
@@ -516,7 +522,8 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                                 .or_else(|| (!snap.head_sha.is_empty()).then(|| snap.head_sha.clone()))
                                 .unwrap_or_else(|| "anchor_clear_distill".to_string());
                             let eff_b = if no_jev { None } else { backend };
-                            if let Ok(sum) = distill_capsule(&storage, &root, &cap_val, &ev, eff_b) {
+                            let resolver = UnifiedSymbolResolver::new();
+                            if let Ok(sum) = distill_capsule_with_resolver(&storage, &root, &cap_val, &ev, eff_b, &resolver) {
                                 distill_summary = Some(sum);
                             }
                         }

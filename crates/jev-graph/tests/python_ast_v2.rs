@@ -532,10 +532,17 @@ else:
                 }
                 let parsed = SymbolKey::from_canonical_string(sk)
                     .expect("canonical key must parse");
-                let resolved = resolver
-                    .resolve(tmp.path(), &parsed)
-                    .expect("linked binding key must resolve unambiguously");
-                assert_eq!(resolved.key.to_canonical_string(), *sk);
+                if binding.name == "Config" {
+                    assert!(
+                        matches!(resolver.resolve(tmp.path(), &parsed), Err(ResolveError::Ambiguous { .. })),
+                        "snapshot-local ordinal identity '{sk}' must not resolve as durable"
+                    );
+                } else {
+                    let resolved = resolver
+                        .resolve(tmp.path(), &parsed)
+                        .expect("linked durable binding key must resolve unambiguously");
+                    assert_eq!(resolved.key.to_canonical_string(), *sk);
+                }
                 checked_links += 1;
             }
         }

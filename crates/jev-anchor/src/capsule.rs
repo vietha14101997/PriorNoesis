@@ -2,7 +2,7 @@ use crate::{AnchorError, AUDIT_THRESHOLDS, MAX_CAPSULE_CHARS, MAX_EVICTED_ITEM_C
 use jev_core::estimate_tokens;
 use jev_core::git::{list_dirty_files, GitSnapshot};
 use jev_judgment::{read_noul, DecisionBackend, DecisionRequest};
-use jev_symbol::{clean_symbol_name, LegacyV1Resolver, ResolutionKind};
+use jev_symbol::{clean_symbol_name, AnchorResolver, LegacyV1Resolver, ResolveError};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -187,6 +187,14 @@ pub fn validate_and_render_capsule(
 /// Deterministic pre-save pin verification (`--verify-pins`, default ON in v2.0).
 pub fn verify_pins(repo_root: &Path, pins: &[String]) -> Result<(), AnchorError> {
     let resolver = LegacyV1Resolver::new();
+    verify_pins_with_resolver(repo_root, pins, &resolver)
+}
+
+pub fn verify_pins_with_resolver(
+    repo_root: &Path,
+    pins: &[String],
+    resolver: &dyn AnchorResolver,
+) -> Result<(), AnchorError> {
     for pin in pins {
         if let Some(cap) = PIN_FILE_RE.captures(pin.trim()) {
             let rel = cap.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -218,12 +226,25 @@ pub fn verify_pins(repo_root: &Path, pins: &[String]) -> Result<(), AnchorError>
                 let raw_sym = sym_cap.get(1).map(|m| m.as_str()).unwrap_or("");
                 let sym = clean_symbol_name(Some(raw_sym));
                 if !sym.is_empty() {
-                    if let Ok((_, ResolutionKind::SymbolMissing)) =
-                        resolver.compute_bytes_fingerprint(&full, &bytes, Some(&sym))
-                    {
-                        return Err(AnchorError::PinVerificationFailed(format!(
-                            "Pinned symbol '{sym}' not found in '{rel}'"
-                        )));
+                    if let Err(err) = resolver.build_anchor_from_bytes(rel, &bytes, Some(&sym)) {
+                        match err {
+                            ResolveError::NotFound(_) => {
+                                return Err(AnchorError::PinVerificationFailed(format!(
+                                    "Pinned symbol '{sym}' not found in '{rel}'"
+                                )));
+                            }
+                            ResolveError::Ambiguous { candidates, .. } => {
+                                return Err(AnchorError::PinVerificationFailed(format!(
+                                    "Pinned symbol '{sym}' in '{rel}' is ambiguous ({} candidates)",
+                                    candidates.len()
+                                )));
+                            }
+                            ResolveError::Unavailable(msg) => {
+                                return Err(AnchorError::PinVerificationFailed(format!(
+                                    "Pinned symbol '{sym}' in '{rel}' unavailable: {msg}"
+                                )));
+                            }
+                        }
                     }
                 }
             }

@@ -335,7 +335,8 @@ fn cmd_hook() -> ExitCode {
         return ExitCode::Ok;
     }
     let storage = jev_storage::StorageManager::new(None);
-    let prepared = jev_hooks::prepare_hook_response(&raw_stdin, &storage);
+    let resolver = jev_graph::UnifiedSymbolResolver::new();
+    let prepared = jev_hooks::prepare_hook_response_with_resolver(&raw_stdin, &storage, &resolver);
     let mut out = std::io::stdout().lock();
     if writeln!(out, "{}", prepared.stdout_json).is_ok() && out.flush().is_ok() {
         if let Some(plan) = prepared.commit_plan {

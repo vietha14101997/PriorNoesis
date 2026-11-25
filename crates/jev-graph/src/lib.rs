@@ -2,6 +2,9 @@
 pub mod ast_v2;
 #[cfg(feature = "lang-python")]
 pub mod python;
+pub mod unified;
+
+pub use unified::UnifiedSymbolResolver;
 
 use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};

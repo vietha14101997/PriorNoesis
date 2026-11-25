@@ -1,10 +1,10 @@
-use crate::store::{upsert_memory_shard, UpsertRequest};
+use crate::store::{upsert_memory_shard_with_resolver, UpsertRequest};
 use crate::write_gate::{is_ephemeral_statement, normalize_anchor_file};
 use crate::{MemoryError, ShardKind, TrustTier, MAX_STATEMENT_CHARS};
 use jev_core::git::discover_child_git_repos;
 use jev_judgment::{read_noul, DecisionBackend, DecisionRequest};
 use jev_storage::StorageManager;
-use jev_symbol::{LegacyV1Resolver, ResolutionKind};
+use jev_symbol::{AnchorResolver, LegacyV1Resolver};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -42,7 +42,11 @@ pub struct DistillSummary {
     pub items: Vec<DistillItem>,
 }
 
-fn extract_anchors_from_text(text: &str, repo_root: &Path) -> Vec<(String, Option<String>)> {
+fn extract_anchors_from_text_with_resolver(
+    text: &str,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+) -> Vec<(String, Option<String>)> {
     let mut files = Vec::new();
     for cap in PATH_IN_TEXT_RE.captures_iter(text) {
         let cand = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
@@ -83,19 +87,16 @@ fn extract_anchors_from_text(text: &str, repo_root: &Path) -> Vec<(String, Optio
         }
     }
 
-    let resolver = LegacyV1Resolver::new();
     let mut out = Vec::new();
     let single_file = files.len() == 1;
     for f in files.into_iter().take(3) {
-        let (_, _, abs_p) = normalize_anchor_file(repo_root, &f);
+        let (_, rel_f, abs_p) = normalize_anchor_file(repo_root, &f);
         let mut resolved_sym = None;
         if single_file && !syms.is_empty() {
             if let Ok(bytes) = fs::read(&abs_p) {
                 for cs in syms.iter().take(3) {
-                    if let Ok((_, ResolutionKind::Symbol)) =
-                        resolver.compute_bytes_fingerprint(&abs_p, &bytes, Some(cs))
-                    {
-                        resolved_sym = Some(cs.clone());
+                    if let Ok(spec) = resolver.build_anchor_from_bytes(&rel_f, &bytes, Some(cs)) {
+                        resolved_sym = spec.symbol_name.or_else(|| Some(cs.clone()));
                         break;
                     }
                 }
@@ -113,6 +114,18 @@ pub fn distill_capsule(
     evidence: &str,
     backend: Option<&dyn DecisionBackend>,
 ) -> Result<DistillSummary, MemoryError> {
+    let resolver = LegacyV1Resolver::new();
+    distill_capsule_with_resolver(storage, repo_root, capsule, evidence, backend, &resolver)
+}
+
+pub fn distill_capsule_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    capsule: &Value,
+    evidence: &str,
+    backend: Option<&dyn DecisionBackend>,
+    resolver: &dyn AnchorResolver,
+) -> Result<DistillSummary, MemoryError> {
     struct Cand {
         kind: ShardKind,
         statement: String,
@@ -127,7 +140,7 @@ pub fn distill_capsule(
                 raw_candidates.push(Cand {
                     kind: ShardKind::OwnerPreference,
                     statement: txt.chars().take(MAX_STATEMENT_CHARS).collect(),
-                    anchors: extract_anchors_from_text(txt, repo_root),
+                    anchors: extract_anchors_from_text_with_resolver(txt, repo_root, resolver),
                 });
             }
         }
@@ -136,7 +149,7 @@ pub fn distill_capsule(
     if let Some(arr) = capsule.get("pinned_locations").and_then(|v| v.as_array()) {
         for item in arr {
             let txt = item.as_str().unwrap_or("").trim();
-            let anchors = extract_anchors_from_text(txt, repo_root);
+            let anchors = extract_anchors_from_text_with_resolver(txt, repo_root, resolver);
             let low = txt.to_ascii_lowercase();
             let has_expl = [" — ", " -- ", " - "].iter().any(|s| txt.contains(s))
                 || [
@@ -163,7 +176,7 @@ pub fn distill_capsule(
     if let Some(arr) = capsule.get("dead_ends").and_then(|v| v.as_array()) {
         for item in arr {
             let txt = item.as_str().unwrap_or("").trim();
-            let anchors = extract_anchors_from_text(txt, repo_root);
+            let anchors = extract_anchors_from_text_with_resolver(txt, repo_root, resolver);
             if !anchors.is_empty() && txt.chars().count() >= 20 && !is_ephemeral_statement(txt) {
                 raw_candidates.push(Cand {
                     kind: ShardKind::CostlyDeadEnd,
@@ -283,7 +296,7 @@ pub fn distill_capsule(
             trust_override,
             skip_durability_gate: true,
         };
-        match upsert_memory_shard(storage, &ureq, eval_backend) {
+        match upsert_memory_shard_with_resolver(storage, &ureq, eval_backend, resolver) {
             Ok(res) => {
                 if res.action == "created" {
                     saved += 1;
