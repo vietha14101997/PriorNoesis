@@ -1,29 +1,48 @@
 {
   "phase": "2A.2",
-  "git_head_sha": "2deeba9f77685485ebc47955a505b1d9b6f6ca56",
-  "git_tree_sha": "aa4954be2e58d52b124e49aa197d9b8bd54a8659",
+  "git_head_sha": "611048678f966fdbcd0aeffba066e88b0a6091db",
+  "git_tree_sha": "7baab49531a0b42cb8cff6912f38d9bd84114319",
   "binary": "/Users/os_hanv/JEV_Suite/JEV-Suite/target/release/jev",
   "results": {
     "silent_hook_claude_python": {
       "runs": 200,
-      "median_ms": 11.55,
-      "p95_ms": 15.04,
-      "min_ms": 9.68,
-      "max_ms": 498.25
+      "median_ms": 10.7,
+      "p95_ms": 12.28,
+      "min_ms": 9.25,
+      "max_ms": 467.8,
+      "corpus": {
+        "active_shards": 0
+      }
     },
     "memory_recall_1000_ts": {
       "runs": 20,
-      "median_ms": 31.59,
-      "p95_ms": 33.84,
-      "min_ms": 30.94,
-      "max_ms": 35.15
+      "median_ms": 31.47,
+      "p95_ms": 31.92,
+      "min_ms": 30.06,
+      "max_ms": 32.1,
+      "corpus": {
+        "total_shards": 1000,
+        "active_shards": 1000,
+        "active_anchors": 1000,
+        "ast_v2_anchors": 0,
+        "target_file_shards": 50,
+        "recalled_top_k": 5
+      }
     },
     "memory_recall_1000_python_ast_v2": {
       "runs": 20,
-      "median_ms": 17.47,
-      "p95_ms": 18.81,
-      "min_ms": 16.7,
-      "max_ms": 21.62
+      "median_ms": 17.05,
+      "p95_ms": 17.53,
+      "min_ms": 16.64,
+      "max_ms": 17.53,
+      "corpus": {
+        "total_shards": 1000,
+        "active_shards": 1000,
+        "active_anchors": 1000,
+        "ast_v2_anchors": 1000,
+        "target_file_shards": 50,
+        "recalled_top_k": 5
+      }
     }
   }
 }
