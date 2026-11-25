@@ -1,7 +1,7 @@
 # Phase 2A.3 — Differential Edge Parity & Unresolved Breakdown Report
 
-- **Code Commit (`HEAD`):** `ea436a4f8a932d65c95f86b8dd04ac5905ee47dd`
-- **Tree SHA (`HEAD^{tree}`):** `9c66e6da52631d8324e5dc36c0e77f9a0e5cef1f`
+- **Code Commit (`HEAD`):** `92c0855731a88977079642dd24bea952c62c09a5`
+- **Tree SHA (`HEAD^{tree}`):** `ef2a6cd7d9149f64202945a23f3823f9ecd9d78d`
 
 ## Reference Fixtures & SHA-256 Checksums
 
