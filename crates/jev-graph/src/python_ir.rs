@@ -1408,6 +1408,9 @@ enum ExportLookup {
         candidates: Vec<String>,
         evidence_files: Vec<String>,
     },
+    UnknownWildcard {
+        evidence_files: Vec<String>,
+    },
     Cycle,
     NotFound,
 }
@@ -1738,6 +1741,12 @@ fn resolve_module_export(
                     evidence_files,
                 }
             }
+            ExportLookup::UnknownWildcard { mut evidence_files } => {
+                if !evidence_files.contains(&target_rel_path.to_string()) {
+                    evidence_files.insert(0, target_rel_path.to_string());
+                }
+                ExportLookup::UnknownWildcard { evidence_files }
+            }
             other => other,
         }
     };
@@ -1754,7 +1763,8 @@ fn resolve_module_export(
                     match &lookup {
                         ExportLookup::Symbol { evidence_files, .. }
                         | ExportLookup::Module { evidence_files, .. }
-                        | ExportLookup::Ambiguous { evidence_files, .. } => {
+                        | ExportLookup::Ambiguous { evidence_files, .. }
+                        | ExportLookup::UnknownWildcard { evidence_files } => {
                             dep_evidence_files.extend(evidence_files.iter().cloned());
                         }
                         _ => {}
@@ -1803,6 +1813,11 @@ fn resolve_module_export(
                 );
                 match &mut lookup {
                     ExportLookup::NotFound => continue,
+                    ExportLookup::UnknownWildcard { evidence_files } => {
+                        dep_evidence_files.extend(evidence_files.iter().cloned());
+                        has_unresolved_wildcard_since_uncond = true;
+                        continue;
+                    }
                     ExportLookup::Symbol {
                         via_reexport,
                         via_wildcard,
@@ -1855,7 +1870,8 @@ fn resolve_module_export(
                     match &lookup {
                         ExportLookup::Symbol { evidence_files, .. }
                         | ExportLookup::Module { evidence_files, .. }
-                        | ExportLookup::Ambiguous { evidence_files, .. } => {
+                        | ExportLookup::Ambiguous { evidence_files, .. }
+                        | ExportLookup::UnknownWildcard { evidence_files } => {
                             dep_evidence_files.extend(evidence_files.iter().cloned());
                         }
                         _ => {}
@@ -1874,8 +1890,17 @@ fn resolve_module_export(
     if active_candidates.is_empty()
         || active_candidates
             .iter()
-            .all(|c| matches!(c, ExportLookup::NotFound))
+            .all(|c| matches!(c, ExportLookup::NotFound | ExportLookup::UnknownWildcard { .. }))
     {
+        if has_unresolved_wildcard_since_uncond
+            || active_candidates
+                .iter()
+                .any(|c| matches!(c, ExportLookup::UnknownWildcard { .. }))
+        {
+            return ExportLookup::UnknownWildcard {
+                evidence_files: dep_evidence_files.into_iter().collect(),
+            };
+        }
         return ExportLookup::NotFound;
     }
 
@@ -1914,7 +1939,13 @@ fn resolve_module_export(
             ExportLookup::NotFound => {
                 distinct_keys.insert(format!("<unresolved:{export_name}>"));
             }
+            ExportLookup::UnknownWildcard { .. } => {
+                distinct_keys.insert(format!("<unresolved_wildcard:{export_name}>"));
+            }
         }
+    }
+    if has_unresolved_wildcard_since_uncond {
+        distinct_keys.insert(format!("<unresolved_wildcard:{export_name}>"));
     }
 
     if has_cycle && active_candidates.len() == 1 && !has_unresolved_wildcard_since_uncond {
@@ -1960,53 +1991,126 @@ fn resolve_module_export(
     }
 }
 
+struct CollectedPublicExports {
+    exports: BTreeMap<String, ExportLookup>,
+    has_unknown_wildcard_surface: bool,
+    dependency_files: BTreeSet<String>,
+}
+
+fn collect_public_export_names_and_surface(
+    files: &BTreeMap<String, FileIrCacheEntry>,
+    mod_index: &ModuleIndex,
+    target_rel_path: &str,
+    depth: usize,
+    visited: &mut BTreeSet<String>,
+    out_names: &mut BTreeSet<String>,
+    out_deps: &mut BTreeSet<String>,
+) -> bool {
+    if depth > MAX_EXPORT_DEPTH || !visited.insert(target_rel_path.to_string()) {
+        // Depth limit / cycle must NOT be treated as proven absence
+        return true;
+    }
+    let Some(entry) = files.get(target_rel_path) else {
+        return true;
+    };
+    out_deps.insert(target_rel_path.to_string());
+    let parsed = &entry.parsed;
+
+    if let Some(all) = &parsed.static_all_exports {
+        out_names.extend(all.iter().cloned());
+        return false;
+    }
+
+    for sym in &parsed.extraction.symbols {
+        if sym.container.is_none() && !sym.name.starts_with('_') {
+            out_names.insert(sym.name.clone());
+        }
+    }
+    for alias in parsed.module_aliases.keys() {
+        if !alias.starts_with('_') {
+            out_names.insert(alias.clone());
+        }
+    }
+    let mut has_unknown = false;
+    for imp in parsed.scoped_imports.iter().filter(|i| i.scope_id == 0) {
+        if imp.module.is_none() && imp.relative_level == 0 {
+            for (orig, alias) in &imp.names {
+                let b = alias
+                    .as_deref()
+                    .unwrap_or_else(|| orig.split('.').next().unwrap_or(orig));
+                if !b.starts_with('_') {
+                    out_names.insert(b.to_string());
+                }
+            }
+            continue;
+        }
+        for (orig, alias) in &imp.names {
+            if orig == "*" {
+                let src_opt = resolve_import_module(
+                    target_rel_path,
+                    imp.relative_level,
+                    imp.module.as_deref(),
+                )
+                .and_then(|bm| mod_index.resolve_module(&bm))
+                .filter(|sf| files.contains_key(*sf));
+                if let Some(src_file) = src_opt {
+                    let mut branch_visited = visited.clone();
+                    if collect_public_export_names_and_surface(
+                        files,
+                        mod_index,
+                        src_file,
+                        depth + 1,
+                        &mut branch_visited,
+                        out_names,
+                        out_deps,
+                    ) {
+                        has_unknown = true;
+                    }
+                } else {
+                    has_unknown = true;
+                }
+            } else {
+                let b = alias.as_deref().unwrap_or(orig.as_str());
+                if !b.starts_with('_') {
+                    out_names.insert(b.to_string());
+                }
+            }
+        }
+    }
+    has_unknown
+}
+
 fn collect_public_exports(
     files: &BTreeMap<String, FileIrCacheEntry>,
     mod_index: &ModuleIndex,
     target_rel_path: &str,
-) -> BTreeMap<String, ExportLookup> {
-    let mut out = BTreeMap::new();
-    let Some(entry) = files.get(target_rel_path) else {
-        return out;
-    };
-    let parsed = &entry.parsed;
+) -> CollectedPublicExports {
+    let mut candidate_names = BTreeSet::new();
+    let mut visited_files = BTreeSet::new();
+    let mut dependency_files = BTreeSet::new();
+    let has_unknown_wildcard_surface = collect_public_export_names_and_surface(
+        files,
+        mod_index,
+        target_rel_path,
+        0,
+        &mut visited_files,
+        &mut candidate_names,
+        &mut dependency_files,
+    );
 
-    let candidate_names: BTreeSet<String> = match &parsed.static_all_exports {
-        Some(all) => all.clone(),
-        None => {
-            let mut names = BTreeSet::new();
-            for sym in &parsed.extraction.symbols {
-                if sym.container.is_none() && !sym.name.starts_with('_') {
-                    names.insert(sym.name.clone());
-                }
-            }
-            for alias in parsed.module_aliases.keys() {
-                if !alias.starts_with('_') {
-                    names.insert(alias.clone());
-                }
-            }
-            for imp in parsed.scoped_imports.iter().filter(|i| i.scope_id == 0) {
-                for (orig, alias) in &imp.names {
-                    if orig != "*" {
-                        let b = alias.as_deref().unwrap_or(orig.as_str());
-                        if !b.starts_with('_') {
-                            names.insert(b.to_string());
-                        }
-                    }
-                }
-            }
-            names
-        }
-    };
-
+    let mut exports = BTreeMap::new();
     for name in candidate_names {
         let mut visited = BTreeSet::new();
         let res = resolve_module_export(files, mod_index, target_rel_path, &name, 0, &mut visited);
         if !matches!(res, ExportLookup::NotFound) {
-            out.insert(name, res);
+            exports.insert(name, res);
         }
     }
-    out
+    CollectedPublicExports {
+        exports,
+        has_unknown_wildcard_surface,
+        dependency_files,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2145,8 +2249,20 @@ fn resolve_import_env(
         for (orig, alias) in &imp.names {
             if orig == "*" {
                 if let Some(base_file) = base_file_opt {
-                    let exports = collect_public_exports(files, mod_index, base_file);
-                    for (exp_name, lookup) in exports {
+                    let collected = collect_public_exports(files, mod_index, base_file);
+                    for df in &collected.dependency_files {
+                        if df != &parsed.rel_path {
+                            forward_file_deps.insert(df.clone());
+                        }
+                    }
+                    if collected.has_unknown_wildcard_surface && imp.scope_id == 0 {
+                        env.unresolved_wildcards.push((
+                            imp.byte_offset,
+                            imp.is_conditional,
+                            base_mod.clone(),
+                        ));
+                    }
+                    for (exp_name, lookup) in collected.exports {
                         match lookup {
                             ExportLookup::Symbol {
                                 canonical_key,
@@ -2200,7 +2316,15 @@ fn resolve_import_env(
                                         target: LocalNameTarget::OrdinalTarget { candidates },
                                     });
                             }
-                            ExportLookup::Ambiguous { candidates, .. } if imp.scope_id == 0 => {
+                            ExportLookup::Ambiguous {
+                                candidates,
+                                evidence_files,
+                            } if imp.scope_id == 0 => {
+                                for ef in &evidence_files {
+                                    if ef != &parsed.rel_path {
+                                        forward_file_deps.insert(ef.clone());
+                                    }
+                                }
                                 env.module_wildcards
                                     .entry(exp_name)
                                     .or_default()
@@ -2208,6 +2332,27 @@ fn resolve_import_env(
                                         byte_offset: imp.byte_offset,
                                         is_conditional: imp.is_conditional,
                                         target: LocalNameTarget::Ambiguous { candidates },
+                                    });
+                            }
+                            ExportLookup::UnknownWildcard { evidence_files }
+                                if imp.scope_id == 0 =>
+                            {
+                                for ef in &evidence_files {
+                                    if ef != &parsed.rel_path {
+                                        forward_file_deps.insert(ef.clone());
+                                    }
+                                }
+                                env.module_wildcards
+                                    .entry(exp_name.clone())
+                                    .or_default()
+                                    .push(ModuleWildcardEntry {
+                                        byte_offset: imp.byte_offset,
+                                        is_conditional: imp.is_conditional,
+                                        target: LocalNameTarget::Ambiguous {
+                                            candidates: vec![format!(
+                                                "<unresolved_wildcard:{exp_name}>"
+                                            )],
+                                        },
                                     });
                             }
                             _ => {}
@@ -2416,6 +2561,23 @@ fn resolve_import_env(
                         kind: UnresolvedRefKind::Import,
                         raw_target: submod,
                         reason: UnresolvedRefReason::ReExportCycle,
+                    });
+                }
+                ExportLookup::UnknownWildcard { evidence_files } => {
+                    for ef in &evidence_files {
+                        if ef != &parsed.rel_path {
+                            forward_file_deps.insert(ef.clone());
+                        }
+                    }
+                    env.by_binding_key.insert(bkey, LocalNameTarget::Unbound);
+                    unresolved_module_deps.insert(submod.clone());
+                    unresolved.insert(UnresolvedReference {
+                        file: parsed.rel_path.clone(),
+                        enclosing_symbol: Some(src_sym.clone()),
+                        line: imp.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: submod,
+                        reason: UnresolvedRefReason::WildcardSourceUnavailable,
                     });
                 }
                 ExportLookup::NotFound => {

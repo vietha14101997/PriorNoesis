@@ -1458,3 +1458,241 @@ fn p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression() {
     }));
     assert_inc_eq_full(&inc, &sources);
 }
+
+#[test]
+fn p2a3_h7_recursive_unresolved_wildcard_and_direct_wildcard_closure() {
+    let base_sources = BTreeMap::from([
+        ("a.py".to_string(), b"def run():\n    return 'a'\n".to_vec()),
+        ("b.py".to_string(), b"def run():\n    return 'b'\n".to_vec()),
+        (
+            "mid.py".to_string(),
+            b"from external_mod import *\n".to_vec(),
+        ),
+        ("mid2.py".to_string(), b"from mid import *\n".to_vec()),
+        (
+            "mid_clean.py".to_string(),
+            b"def other():\n    return 0\n".to_vec(),
+        ),
+        (
+            "mid_all_excl.py".to_string(),
+            b"__all__ = ['other']\nfrom external_mod import *\n".to_vec(),
+        ),
+        (
+            "mid_all_incl.py".to_string(),
+            b"__all__ = ['run']\nfrom external_mod import *\n".to_vec(),
+        ),
+        // Scenario A: GPT exact 1-hop recursive unresolved wildcard reproducer
+        (
+            "fac_1hop.py".to_string(),
+            b"from a import run\nfrom mid import *\n".to_vec(),
+        ),
+        (
+            "cons_1hop.py".to_string(),
+            b"from fac_1hop import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Scenario B: 2-hop recursive unresolved wildcard (mid2 -> mid -> external_mod)
+        (
+            "fac_2hop.py".to_string(),
+            b"from a import run\nfrom mid2 import *\n".to_vec(),
+        ),
+        (
+            "cons_2hop.py".to_string(),
+            b"from fac_2hop import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Scenario C: static __all__ includes `run` from unknown wildcard
+        (
+            "fac_all_incl.py".to_string(),
+            b"from a import run\nfrom mid_all_incl import *\n".to_vec(),
+        ),
+        (
+            "cons_all_incl.py".to_string(),
+            b"from fac_all_incl import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Scenario D: Proven-absent controls
+        (
+            "fac_clean.py".to_string(),
+            b"from a import run\nfrom mid_clean import *\n".to_vec(),
+        ),
+        (
+            "cons_clean.py".to_string(),
+            b"from fac_clean import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        (
+            "fac_all_excl.py".to_string(),
+            b"from a import run\nfrom mid_all_excl import *\n".to_vec(),
+        ),
+        (
+            "cons_all_excl.py".to_string(),
+            b"from fac_all_excl import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Scenario E: Unconditional overwrite after recursive unknown wildcard
+        (
+            "fac_overwrite.py".to_string(),
+            b"from mid import *\nfrom b import run\n".to_vec(),
+        ),
+        (
+            "cons_overwrite.py".to_string(),
+            b"from fac_overwrite import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Scenario F: Direct-wildcard consumers
+        (
+            "dir_cons.py".to_string(),
+            b"from a import *\nfrom mid import *\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        (
+            "dir_cons_all_excl.py".to_string(),
+            b"from a import *\nfrom mid_all_excl import *\ndef execute():\n    return run()\n"
+                .to_vec(),
+        ),
+        (
+            "dir_cons_all_incl.py".to_string(),
+            b"from a import *\nfrom mid_all_incl import *\ndef execute():\n    return run()\n"
+                .to_vec(),
+        ),
+    ]);
+
+    let ir = PythonGraphBuilder::build_full_from_map(&base_sources)
+        .unwrap()
+        .into_graph();
+    ir.validate_invariants().unwrap();
+
+    // Scenarios A, B, C must fail closed (no false Calls or symbol-level ImportsFrom)
+    for (cons_file, fac_file) in [
+        ("cons_1hop.py", "fac_1hop.py"),
+        ("cons_2hop.py", "fac_2hop.py"),
+        ("cons_all_incl.py", "fac_all_incl.py"),
+    ] {
+        let exec_key = format!("{cons_file}::execute#function");
+        let mod_key = format!("{cons_file}::<module>#module");
+        let fac_mod_key = format!("{fac_file}::<module>#module");
+        assert!(
+            !ir.edges
+                .iter()
+                .any(|e| e.src == exec_key && e.relation == RelationKind::Calls),
+            "unexpected Calls edge for fail-closed consumer {cons_file}"
+        );
+        assert!(
+            !ir.edges.iter().any(|e| {
+                e.src == mod_key
+                    && e.relation == RelationKind::ImportsFrom
+                    && e.dst != fac_mod_key
+            }),
+            "unexpected symbol-level ImportsFrom edge in {cons_file}"
+        );
+        assert!(
+            ir.unresolved_references.iter().any(|u| {
+                u.file == cons_file
+                    && u.kind == UnresolvedRefKind::Import
+                    && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+            }),
+            "expected Import AmbiguousTarget in {cons_file}"
+        );
+        assert!(
+            ir.unresolved_references.iter().any(|u| {
+                u.file == cons_file
+                    && u.kind == UnresolvedRefKind::Call
+                    && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+            }),
+            "expected Call AmbiguousTarget in {cons_file}"
+        );
+    }
+
+    // Scenarios D & E: proven-absent controls and unconditional overwrite resolve cleanly
+    for (cons_file, expected_dst) in [
+        ("cons_clean.py", "a.py::run#function"),
+        ("cons_all_excl.py", "a.py::run#function"),
+        ("cons_overwrite.py", "b.py::run#function"),
+    ] {
+        let exec_key = format!("{cons_file}::execute#function");
+        assert!(
+            ir.edges.iter().any(|e| {
+                e.src == exec_key && e.dst == expected_dst && e.relation == RelationKind::Calls
+            }),
+            "expected {exec_key} -> {expected_dst}"
+        );
+    }
+
+    // Scenario F: Direct-wildcard consumers
+    for dir_file in ["dir_cons.py", "dir_cons_all_incl.py"] {
+        let exec_key = format!("{dir_file}::execute#function");
+        assert!(
+            !ir.edges
+                .iter()
+                .any(|e| e.src == exec_key && e.relation == RelationKind::Calls),
+            "unexpected Calls edge in direct-wildcard fail-closed {dir_file}"
+        );
+        assert!(
+            ir.unresolved_references.iter().any(|u| {
+                u.file == dir_file
+                    && u.kind == UnresolvedRefKind::Call
+                    && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+            }),
+            "expected Call AmbiguousTarget in {dir_file}"
+        );
+    }
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "dir_cons_all_excl.py::execute#function"
+            && e.dst == "a.py::run#function"
+            && e.relation == RelationKind::Calls
+    }));
+
+    // Scenario G1 (Independent builder 1): external_mod.py appears WITH `def run()`
+    let mut sources_with_run = base_sources.clone();
+    let mut inc_with_run = PythonGraphBuilder::build_full_from_map(&sources_with_run).unwrap();
+    let ext_with_run = b"def run():\n    return 'external'\n".to_vec();
+    sources_with_run.insert("external_mod.py".to_string(), ext_with_run.clone());
+    inc_with_run
+        .apply_changes(
+            &BTreeMap::from([("external_mod.py".to_string(), ext_with_run)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    let ir_with_run = inc_with_run.graph();
+    ir_with_run.validate_invariants().unwrap();
+
+    for cons_file in ["cons_1hop.py", "cons_2hop.py", "cons_all_incl.py"] {
+        let exec_key = format!("{cons_file}::execute#function");
+        assert!(
+            ir_with_run.edges.iter().any(|e| {
+                e.src == exec_key
+                    && e.dst == "external_mod.py::run#function"
+                    && e.relation == RelationKind::Calls
+            }),
+            "expected {exec_key} -> external_mod.py::run#function after external_mod appears"
+        );
+    }
+    // Direct-wildcard consumer must NEVER falsely retain a.py::run#function
+    assert!(!ir_with_run.edges.iter().any(|e| {
+        e.src == "dir_cons.py::execute#function"
+            && e.dst == "a.py::run#function"
+            && e.relation == RelationKind::Calls
+    }));
+    assert_inc_eq_full(&inc_with_run, &sources_with_run);
+
+    // Scenario G2 (Independent builder 2): external_mod.py appears WITHOUT `run`
+    let mut sources_without_run = base_sources;
+    let mut inc_without_run = PythonGraphBuilder::build_full_from_map(&sources_without_run).unwrap();
+    let ext_without_run = b"def unrelated():\n    return 42\n".to_vec();
+    sources_without_run.insert("external_mod.py".to_string(), ext_without_run.clone());
+    inc_without_run
+        .apply_changes(
+            &BTreeMap::from([("external_mod.py".to_string(), ext_without_run)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    let ir_without_run = inc_without_run.graph();
+    ir_without_run.validate_invariants().unwrap();
+
+    for cons_file in ["cons_1hop.py", "cons_2hop.py", "dir_cons.py"] {
+        let exec_key = format!("{cons_file}::execute#function");
+        assert!(
+            ir_without_run.edges.iter().any(|e| {
+                e.src == exec_key
+                    && e.dst == "a.py::run#function"
+                    && e.relation == RelationKind::Calls
+            }),
+            "expected {exec_key} -> a.py::run#function when external_mod lacks run"
+        );
+    }
+    assert_inc_eq_full(&inc_without_run, &sources_without_run);
+}
