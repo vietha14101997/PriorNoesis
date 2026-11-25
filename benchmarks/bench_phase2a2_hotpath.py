@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import statistics
 import subprocess
 import tempfile
@@ -51,6 +52,52 @@ def git_out(args: list[str]) -> str:
     ).stdout.strip()
 
 
+def inspect_corpus(db_path: Path, target_file: str) -> dict[str, int]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        total_shards = conn.execute("SELECT COUNT(*) FROM memory_shards").fetchone()[0]
+        active_shards = conn.execute(
+            "SELECT COUNT(*) FROM memory_shards WHERE status = 'active'"
+        ).fetchone()[0]
+        active_anchors = conn.execute(
+            """
+            SELECT COUNT(*) FROM memory_anchors ma
+            JOIN memory_shards ms ON ms.id = ma.shard_id
+            WHERE ms.status = 'active'
+            """
+        ).fetchone()[0]
+        ast_v2_anchors = conn.execute(
+            """
+            SELECT COUNT(*) FROM memory_anchors ma
+            JOIN memory_shards ms ON ms.id = ma.shard_id
+            WHERE ms.status = 'active' AND ma.fp_v2_ast IS NOT NULL
+            """
+        ).fetchone()[0]
+        target_file_shards = conn.execute(
+            """
+            SELECT COUNT(DISTINCT ms.id) FROM memory_shards ms
+            JOIN memory_anchors ma ON ma.shard_id = ms.id
+            WHERE ms.status = 'active' AND ma.file_path = ?
+            """,
+            (target_file,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "total_shards": int(total_shards),
+        "active_shards": int(active_shards),
+        "active_anchors": int(active_anchors),
+        "ast_v2_anchors": int(ast_v2_anchors),
+        "target_file_shards": int(target_file_shards),
+    }
+
+
+def verify_recalled_top_k(cmd: list[str], env: dict[str, str]) -> int:
+    proc = subprocess.run(cmd, text=True, capture_output=True, env=env, check=True)
+    payload = json.loads(proc.stdout)
+    return len(payload.get("shards", []))
+
+
 def main() -> None:
     if not JEV_BIN.is_file():
         raise SystemExit(f"Release binary not found: {JEV_BIN}. Run `cargo build --release -p jev-cli` first.")
@@ -88,7 +135,10 @@ def main() -> None:
                 "tool_response": {"stdout": "ok"},
             })
             hook_samples.append(run_timed([str(JEV_BIN), "hook"], hook_env, stdin_text=payload))
-        results["silent_hook_claude_python"] = summarize(hook_samples)
+        results["silent_hook_claude_python"] = {
+            **summarize(hook_samples),
+            "corpus": {"active_shards": 0},
+        }
 
         # 2. Memory recall 1,000 TS shards
         ts_data = tmp / "data_ts_1000"
@@ -108,13 +158,18 @@ def main() -> None:
                 ],
                 env=ts_env, capture_output=True, check=True,
             )
-        results["memory_recall_1000_ts"] = summarize([
-            run_timed(
-                [str(JEV_BIN), "--offline", "memory", "recall", "--repo", str(repo), "--file", "mod_0.ts", "--top", "5", "--json"],
-                ts_env,
-            )
-            for _ in range(20)
-        ])
+        ts_recall_cmd = [
+            str(JEV_BIN), "--offline", "memory", "recall",
+            "--repo", str(repo), "--file", "mod_0.ts", "--top", "5", "--json",
+        ]
+        ts_corpus = inspect_corpus(ts_data / "state.sqlite", "mod_0.ts")
+        assert ts_corpus["active_shards"] == 1000, f"expected 1000 active TS shards, got {ts_corpus}"
+        assert ts_corpus["target_file_shards"] == 50, f"expected 50 target TS shards, got {ts_corpus}"
+        ts_corpus["recalled_top_k"] = verify_recalled_top_k(ts_recall_cmd, ts_env)
+        results["memory_recall_1000_ts"] = {
+            **summarize([run_timed(ts_recall_cmd, ts_env) for _ in range(20)]),
+            "corpus": ts_corpus,
+        }
 
         # 3. Memory recall 1,000 Python AST-v2 shards
         py_data = tmp / "data_py_1000"
@@ -134,13 +189,19 @@ def main() -> None:
                 ],
                 env=py_env, capture_output=True, check=True,
             )
-        results["memory_recall_1000_python_ast_v2"] = summarize([
-            run_timed(
-                [str(JEV_BIN), "--offline", "memory", "recall", "--repo", str(repo), "--file", "py_mod_0.py", "--top", "5", "--json"],
-                py_env,
-            )
-            for _ in range(20)
-        ])
+        py_recall_cmd = [
+            str(JEV_BIN), "--offline", "memory", "recall",
+            "--repo", str(repo), "--file", "py_mod_0.py", "--top", "5", "--json",
+        ]
+        py_corpus = inspect_corpus(py_data / "state.sqlite", "py_mod_0.py")
+        assert py_corpus["active_shards"] == 1000, f"expected 1000 active Python shards, got {py_corpus}"
+        assert py_corpus["ast_v2_anchors"] == 1000, f"expected 1000 AST-v2 anchors, got {py_corpus}"
+        assert py_corpus["target_file_shards"] == 50, f"expected 50 target Python shards, got {py_corpus}"
+        py_corpus["recalled_top_k"] = verify_recalled_top_k(py_recall_cmd, py_env)
+        results["memory_recall_1000_python_ast_v2"] = {
+            **summarize([run_timed(py_recall_cmd, py_env) for _ in range(20)]),
+            "corpus": py_corpus,
+        }
 
         out = {
             "phase": "2A.2",

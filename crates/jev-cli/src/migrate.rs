@@ -6,7 +6,7 @@ use jev_memory::store::bump_revision;
 use jev_memory::{MemoryAnchor, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier};
 use jev_storage::{LockWaitBudget, StateDb, StorageManager};
 use jev_graph::UnifiedSymbolResolver;
-use jev_symbol::{AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput};
+use jev_symbol::{AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput, SymbolKey};
 use rusqlite::{params, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -257,6 +257,31 @@ fn build_legacy_dir_map(
     Ok(map)
 }
 
+struct RebindAnchorRow {
+    anchor_id: String,
+    file_path: String,
+    symbol_name: Option<String>,
+    fp_v1_legacy: Option<String>,
+    last_state: String,
+    canonical_key: Option<String>,
+    signature_hash: Option<String>,
+    fp_v2_ast: Option<String>,
+}
+
+fn parse_optional_journal_text<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Option<&'a str>>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.as_str()))),
+        Some(other) => Err(format!(
+            "Invalid journal type for '{key}': expected string or null, got {other}"
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_migrate_inner(
     sdb: &mut StateDb,
@@ -347,23 +372,27 @@ fn run_migrate_inner(
                                 shards_rebound += 1;
                                 continue;
                             }
-                            let anc_rows = {
+                            let anc_rows: Vec<RebindAnchorRow> = {
                                 let mut stmt = sdb
                                     .conn()
                                     .prepare(
-                                        "SELECT anchor_id, file_path, symbol_name, fp_v1_legacy, last_state
+                                        "SELECT anchor_id, file_path, symbol_name, fp_v1_legacy, last_state,
+                                                canonical_key, signature_hash, fp_v2_ast
                                          FROM memory_anchors WHERE shard_id = ?1 ORDER BY anchor_idx ASC",
                                     )
                                     .map_err(|e| e.to_string())?;
                                 let rows = stmt
                                     .query_map(params![sid], |r| {
-                                        Ok((
-                                            r.get::<_, String>(0)?,
-                                            r.get::<_, String>(1)?,
-                                            r.get::<_, Option<String>>(2)?,
-                                            r.get::<_, Option<String>>(3)?,
-                                            r.get::<_, String>(4)?,
-                                        ))
+                                        Ok(RebindAnchorRow {
+                                            anchor_id: r.get(0)?,
+                                            file_path: r.get(1)?,
+                                            symbol_name: r.get(2)?,
+                                            fp_v1_legacy: r.get(3)?,
+                                            last_state: r.get(4)?,
+                                            canonical_key: r.get(5)?,
+                                            signature_hash: r.get(6)?,
+                                            fp_v2_ast: r.get(7)?,
+                                        })
                                     })
                                     .map_err(|e| e.to_string())?;
                                 rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
@@ -371,8 +400,14 @@ fn run_migrate_inner(
 
                             let before_anchors: Vec<Value> = anc_rows
                                 .iter()
-                                .map(|(aid, _, _, _, lstate)| {
-                                    json!({"anchor_id": aid, "last_state": lstate})
+                                .map(|a| {
+                                    json!({
+                                        "anchor_id": a.anchor_id,
+                                        "last_state": a.last_state,
+                                        "canonical_key": a.canonical_key,
+                                        "signature_hash": a.signature_hash,
+                                        "fp_v2_ast": a.fp_v2_ast,
+                                    })
                                 })
                                 .collect();
                             let before_state_json = json!({
@@ -390,24 +425,32 @@ fn run_migrate_inner(
                                 params![sid, &store_key],
                             )
                             .map_err(|e| e.to_string())?;
-                            for (aid, fp_rel, sym, saved_fp, _) in anc_rows {
-                                let abs_path = code_root.join(&fp_rel);
+                            for row in anc_rows {
+                                let abs_path = code_root.join(&row.file_path);
                                 let (vstate, upg_opt) = if let Some(bytes) = abs_path
                                     .is_file()
                                     .then(|| fs::read(&abs_path).ok())
                                     .flatten()
                                 {
                                     let input = AnchorVerifyInput {
-                                        rel_path: &fp_rel,
-                                        symbol_name: sym.as_deref(),
+                                        rel_path: &row.file_path,
+                                        symbol_name: row.symbol_name.as_deref(),
                                         canonical_key: None,
                                         signature_hash: None,
-                                        fp_v1_legacy: saved_fp.as_deref(),
+                                        fp_v1_legacy: row.fp_v1_legacy.as_deref(),
                                         fp_v2_ast: None,
                                     };
                                     let ver = resolver.verify_anchor_bytes(&input, &bytes);
                                     let upg = if ver.state == AnchorState::AnchorUnchanged {
-                                        ver.upgrade.filter(|u| resolver.is_ast_v2_compatible(&u.fp_v2_ast))
+                                        ver.upgrade.filter(|u| {
+                                            resolver.is_ast_v2_compatible(&u.fp_v2_ast)
+                                                && !u
+                                                    .signature_hash
+                                                    .as_deref()
+                                                    .is_some_and(SymbolKey::is_ordinal_sig_hash)
+                                                && !SymbolKey::from_canonical_string(&u.canonical_key)
+                                                    .is_some_and(|k| k.has_ordinal_discriminator())
+                                        })
                                     } else {
                                         None
                                     };
@@ -419,21 +462,33 @@ fn run_migrate_inner(
                                     .unwrap_or_else(|_| "\"VERIFICATION_UNAVAILABLE\"".to_string())
                                     .trim_matches('"')
                                     .to_string();
-                                let (ckey, shash, fp2) = match upg_opt {
-                                    Some(u) => (Some(u.canonical_key), u.signature_hash, Some(u.fp_v2_ast)),
-                                    None => (None, None, None),
-                                };
                                 // Preserve existing anchor_id during rebind (P0-01 stability)!
-                                tx.execute(
-                                    "UPDATE memory_anchors
-                                     SET canonical_key = COALESCE(?3, canonical_key),
-                                         signature_hash = COALESCE(?4, signature_hash),
-                                         fp_v2_ast = COALESCE(?5, fp_v2_ast),
-                                         last_state = ?2
-                                     WHERE anchor_id = ?1",
-                                    params![&aid, &last_s, &ckey, &shash, &fp2],
-                                )
-                                .map_err(|e| e.to_string())?;
+                                if let Some(u) = upg_opt {
+                                    tx.execute(
+                                        "UPDATE memory_anchors
+                                         SET canonical_key = ?3,
+                                             signature_hash = ?4,
+                                             fp_v2_ast = ?5,
+                                             last_state = ?2
+                                         WHERE anchor_id = ?1",
+                                        params![
+                                            &row.anchor_id,
+                                            &last_s,
+                                            &u.canonical_key,
+                                            &u.signature_hash,
+                                            &u.fp_v2_ast,
+                                        ],
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                } else {
+                                    tx.execute(
+                                        "UPDATE memory_anchors
+                                         SET last_state = ?2
+                                         WHERE anchor_id = ?1",
+                                        params![&row.anchor_id, &last_s],
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                }
                             }
                             tx.execute(
                                 "INSERT INTO migration_items
@@ -518,7 +573,16 @@ fn run_migrate_inner(
                                     let ver = resolver.verify_anchor_bytes(&input, &bytes);
                                     if ver.state == AnchorState::AnchorUnchanged {
                                         if let Some(upg) = ver.upgrade {
-                                            if resolver.is_ast_v2_compatible(&upg.fp_v2_ast) {
+                                            if resolver.is_ast_v2_compatible(&upg.fp_v2_ast)
+                                                && !upg
+                                                    .signature_hash
+                                                    .as_deref()
+                                                    .is_some_and(SymbolKey::is_ordinal_sig_hash)
+                                                && !SymbolKey::from_canonical_string(
+                                                    &upg.canonical_key,
+                                                )
+                                                .is_some_and(|k| k.has_ordinal_discriminator())
+                                            {
                                                 (
                                                     ver.state,
                                                     Some(upg.canonical_key),
@@ -1001,9 +1065,13 @@ fn run_rollback(storage: &StorageManager, run_id: &str, export_v2: Option<&Path>
                     }
                     if let Some(anc_arr) = before_val.get("anchors").and_then(|v| v.as_array()) {
                         for anc in anc_arr {
+                            let Some(obj) = anc.as_object() else {
+                                eprintln!("{}", json!({"ok": false, "message": format!("Invalid anchor journal entry for {item_id}")}));
+                                return ExitCode::BadRequest;
+                            };
                             if let (Some(aid), Some(prev_state)) = (
-                                anc.get("anchor_id").and_then(|v| v.as_str()),
-                                anc.get("last_state").and_then(|v| v.as_str()),
+                                obj.get("anchor_id").and_then(|v| v.as_str()),
+                                obj.get("last_state").and_then(|v| v.as_str()),
                             ) {
                                 if let Err(e) = tx.execute(
                                     "UPDATE memory_anchors SET last_state = ?2 WHERE anchor_id = ?1",
@@ -1011,6 +1079,54 @@ fn run_rollback(storage: &StorageManager, run_id: &str, export_v2: Option<&Path>
                                 ) {
                                     eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
                                     return ExitCode::BadRequest;
+                                }
+                                let ckey_opt = match parse_optional_journal_text(obj, "canonical_key") {
+                                    Ok(v) => v,
+                                    Err(msg) => {
+                                        eprintln!("{}", json!({"ok": false, "message": msg}));
+                                        return ExitCode::BadRequest;
+                                    }
+                                };
+                                if let Some(ckey) = ckey_opt {
+                                    if let Err(e) = tx.execute(
+                                        "UPDATE memory_anchors SET canonical_key = ?2 WHERE anchor_id = ?1",
+                                        params![aid, ckey],
+                                    ) {
+                                        eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                                        return ExitCode::BadRequest;
+                                    }
+                                }
+                                let shash_opt = match parse_optional_journal_text(obj, "signature_hash") {
+                                    Ok(v) => v,
+                                    Err(msg) => {
+                                        eprintln!("{}", json!({"ok": false, "message": msg}));
+                                        return ExitCode::BadRequest;
+                                    }
+                                };
+                                if let Some(shash) = shash_opt {
+                                    if let Err(e) = tx.execute(
+                                        "UPDATE memory_anchors SET signature_hash = ?2 WHERE anchor_id = ?1",
+                                        params![aid, shash],
+                                    ) {
+                                        eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                                        return ExitCode::BadRequest;
+                                    }
+                                }
+                                let fp2_opt = match parse_optional_journal_text(obj, "fp_v2_ast") {
+                                    Ok(v) => v,
+                                    Err(msg) => {
+                                        eprintln!("{}", json!({"ok": false, "message": msg}));
+                                        return ExitCode::BadRequest;
+                                    }
+                                };
+                                if let Some(fp2) = fp2_opt {
+                                    if let Err(e) = tx.execute(
+                                        "UPDATE memory_anchors SET fp_v2_ast = ?2 WHERE anchor_id = ?1",
+                                        params![aid, fp2],
+                                    ) {
+                                        eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                                        return ExitCode::BadRequest;
+                                    }
                                 }
                             }
                         }

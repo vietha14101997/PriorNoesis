@@ -37,11 +37,36 @@ impl SymbolKey {
     }
 
     pub fn from_canonical_string(raw: &str) -> Option<Self> {
-        let (rel_path, rest) = raw.split_once("::")?;
-        let mut hash_parts = rest.splitn(3, '#');
+        let trimmed = raw.trim();
+        let (rel_path, rest) = trimmed.split_once("::")?;
+        if rel_path.is_empty()
+            || rel_path.chars().any(|c| c.is_control())
+            || rest.contains("::")
+        {
+            return None;
+        }
+        let mut hash_parts = rest.split('#');
         let sym_part = hash_parts.next()?;
-        let kind = hash_parts.next()?.to_string();
-        let sig_hash = hash_parts.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+        let kind = hash_parts.next()?;
+        let sig_hash_opt = hash_parts.next();
+        if hash_parts.next().is_some() {
+            return None;
+        }
+        if sym_part.is_empty()
+            || kind.is_empty()
+            || sym_part.chars().any(char::is_whitespace)
+            || kind.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        if let Some(sh) = sig_hash_opt {
+            if sh.is_empty() || sh.chars().any(char::is_whitespace) {
+                return None;
+            }
+        }
+        if !sym_part.split('.').all(|seg| !seg.is_empty()) {
+            return None;
+        }
         let (container, name) = match sym_part.rsplit_once('.') {
             Some((c, n)) => (Some(c.to_string()), n.to_string()),
             None => (None, sym_part.to_string()),
@@ -50,8 +75,8 @@ impl SymbolKey {
             rel_path: rel_path.to_string(),
             container,
             name,
-            kind,
-            sig_hash,
+            kind: kind.to_string(),
+            sig_hash: sig_hash_opt.map(ToString::to_string),
         })
     }
 

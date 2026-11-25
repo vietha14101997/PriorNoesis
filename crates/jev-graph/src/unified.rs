@@ -86,83 +86,24 @@ enum PythonMatch<'a> {
     UniqueDurable(&'a PythonSymbol),
     Ambiguous(Vec<String>),
     OrdinalNotDurable(Vec<String>),
+    InvalidCanonicalKey(String),
     ParseUnavailable,
     NotFound,
 }
 
 #[cfg(feature = "lang-python")]
-fn match_python_symbols<'a>(
+fn normalize_rel_path(p: &str) -> String {
+    p.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+#[cfg(feature = "lang-python")]
+fn finalize_python_matches<'a>(
     extraction: &'a PythonFileExtraction,
-    rel_path: &str,
-    symbol_hint: Option<&str>,
-    canonical_key: Option<&str>,
-    signature_hash: Option<&str>,
+    matches: Vec<&'a PythonSymbol>,
 ) -> PythonMatch<'a> {
-    if signature_hash
-        .map(str::trim)
-        .is_some_and(SymbolKey::is_ordinal_sig_hash)
-    {
-        return PythonMatch::OrdinalNotDurable(
-            canonical_key.map(|k| vec![k.to_string()]).unwrap_or_default(),
-        );
-    }
-
-    let parsed_ckey = canonical_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(SymbolKey::from_canonical_string);
-
-    if parsed_ckey
-        .as_ref()
-        .is_some_and(SymbolKey::has_ordinal_discriminator)
-    {
-        return PythonMatch::OrdinalNotDurable(vec![canonical_key.unwrap_or("").to_string()]);
-    }
-
-    let lookup_key = if let Some(ck) = parsed_ckey {
-        ck
-    } else if let Some(raw_sym) = symbol_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw_sym.contains("::") {
-            let Some(ck) = SymbolKey::from_canonical_string(raw_sym) else {
-                return PythonMatch::NotFound;
-            };
-            if ck.has_ordinal_discriminator() {
-                return PythonMatch::OrdinalNotDurable(vec![raw_sym.to_string()]);
-            }
-            ck
-        } else {
-            let cleaned = clean_symbol_name(Some(raw_sym));
-            let trimmed = cleaned.trim_start_matches('.');
-            let (container, name) = match trimmed.rsplit_once('.') {
-                Some((c, n)) => (Some(c.to_string()), n.to_string()),
-                None => (None, trimmed.to_string()),
-            };
-            SymbolKey {
-                rel_path: rel_path.to_string(),
-                container,
-                name,
-                kind: String::new(),
-                sig_hash: signature_hash
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string),
-            }
-        }
-    } else {
-        return PythonMatch::NotFound;
-    };
-
-    let matches: Vec<&PythonSymbol> = extraction
-        .symbols
-        .iter()
-        .filter(|sym| {
-            sym.name == lookup_key.name
-                && (lookup_key.container.is_none() || sym.container == lookup_key.container)
-                && (lookup_key.kind.is_empty() || sym.kind == lookup_key.kind)
-                && (lookup_key.sig_hash.is_none() || sym.key.sig_hash == lookup_key.sig_hash)
-        })
-        .collect();
-
     if matches.is_empty() {
         return if extraction.parse_status != ParseStatus::Ok {
             PythonMatch::ParseUnavailable
@@ -189,6 +130,101 @@ fn match_python_symbols<'a>(
     PythonMatch::UniqueDurable(sym)
 }
 
+#[cfg(feature = "lang-python")]
+fn match_python_by_canonical_key<'a>(
+    extraction: &'a PythonFileExtraction,
+    expected_rel_path: &str,
+    raw_canonical_key: &str,
+    expected_sig_col: Option<Option<&str>>,
+) -> PythonMatch<'a> {
+    if expected_sig_col
+        .flatten()
+        .map(str::trim)
+        .is_some_and(SymbolKey::is_ordinal_sig_hash)
+    {
+        return PythonMatch::OrdinalNotDurable(vec![raw_canonical_key.to_string()]);
+    }
+
+    let Some(ck) = SymbolKey::from_canonical_string(raw_canonical_key) else {
+        return PythonMatch::InvalidCanonicalKey(format!(
+            "malformed canonical_key '{raw_canonical_key}'"
+        ));
+    };
+
+    if ck.has_ordinal_discriminator() {
+        return PythonMatch::OrdinalNotDurable(vec![raw_canonical_key.to_string()]);
+    }
+
+    if normalize_rel_path(&ck.rel_path) != normalize_rel_path(expected_rel_path) {
+        return PythonMatch::InvalidCanonicalKey(format!(
+            "canonical_key path '{}' mismatches '{expected_rel_path}'",
+            ck.rel_path
+        ));
+    }
+
+    if let Some(sig_col) = expected_sig_col {
+        let norm_col = sig_col.map(str::trim).filter(|s| !s.is_empty());
+        if ck.sig_hash.as_deref() != norm_col {
+            return PythonMatch::InvalidCanonicalKey(format!(
+                "contradictory signature metadata: canonical_key {:?} vs signature_hash {:?}",
+                ck.sig_hash, norm_col
+            ));
+        }
+    }
+
+    let matches: Vec<&PythonSymbol> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.name == ck.name
+                && sym.container == ck.container
+                && sym.kind == ck.kind
+                && (ck.sig_hash.is_none() || sym.key.sig_hash == ck.sig_hash)
+        })
+        .collect();
+
+    finalize_python_matches(extraction, matches)
+}
+
+#[cfg(feature = "lang-python")]
+fn match_python_by_hint<'a>(
+    extraction: &'a PythonFileExtraction,
+    symbol_hint: Option<&str>,
+    signature_hash: Option<&str>,
+) -> PythonMatch<'a> {
+    let sig_col = signature_hash.map(str::trim).filter(|s| !s.is_empty());
+    if sig_col.is_some_and(SymbolKey::is_ordinal_sig_hash) {
+        return PythonMatch::OrdinalNotDurable(Vec::new());
+    }
+
+    let Some(raw_sym) = symbol_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PythonMatch::NotFound;
+    };
+
+    let cleaned = clean_symbol_name(Some(raw_sym));
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() {
+        return PythonMatch::NotFound;
+    }
+
+    let (container, name) = match trimmed.rsplit_once('.') {
+        Some((c, n)) => (Some(c.to_string()), n.to_string()),
+        None => (None, trimmed.to_string()),
+    };
+
+    let matches: Vec<&PythonSymbol> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.name == name
+                && (container.is_none() || sym.container == container)
+                && (sig_col.is_none() || sym.key.sig_hash.as_deref() == sig_col)
+        })
+        .collect();
+
+    finalize_python_matches(extraction, matches)
+}
+
 impl SymbolResolver for UnifiedSymbolResolver {
     fn resolve(&self, code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError> {
         #[cfg(feature = "lang-python")]
@@ -207,12 +243,11 @@ impl SymbolResolver for UnifiedSymbolResolver {
                 std::fs::read(&path).map_err(|e| ResolveError::Unavailable(e.to_string()))?;
             let extraction = self.extract_cached(&key.rel_path, &bytes);
             let ckey_str = key.to_canonical_string();
-            return match match_python_symbols(
+            return match match_python_by_canonical_key(
                 &extraction,
                 &key.rel_path,
-                None,
-                Some(&ckey_str),
-                key.sig_hash.as_deref(),
+                &ckey_str,
+                Some(key.sig_hash.as_deref()),
             ) {
                 PythonMatch::UniqueDurable(sym) => Ok(ResolvedSymbol {
                     key: sym.key.clone(),
@@ -225,6 +260,7 @@ impl SymbolResolver for UnifiedSymbolResolver {
                         candidates,
                     })
                 }
+                PythonMatch::InvalidCanonicalKey(msg) => Err(ResolveError::Unavailable(msg)),
                 PythonMatch::ParseUnavailable => Err(ResolveError::Unavailable(format!(
                     "parse_error in {}",
                     key.rel_path
@@ -246,12 +282,11 @@ impl SymbolResolver for UnifiedSymbolResolver {
             }
             let extraction = self.extract_cached(&key.rel_path, source_bytes);
             let ckey_str = key.to_canonical_string();
-            return match match_python_symbols(
+            return match match_python_by_canonical_key(
                 &extraction,
                 &key.rel_path,
-                None,
-                Some(&ckey_str),
-                key.sig_hash.as_deref(),
+                &ckey_str,
+                Some(key.sig_hash.as_deref()),
             ) {
                 PythonMatch::UniqueDurable(sym) => sym.fingerprint.clone().ok_or_else(|| {
                     ResolveError::Unavailable(format!("parse_error in {ckey_str}"))
@@ -262,6 +297,7 @@ impl SymbolResolver for UnifiedSymbolResolver {
                         candidates,
                     })
                 }
+                PythonMatch::InvalidCanonicalKey(msg) => Err(ResolveError::Unavailable(msg)),
                 PythonMatch::ParseUnavailable => Err(ResolveError::Unavailable(format!(
                     "parse_error in {}",
                     key.rel_path
@@ -288,7 +324,12 @@ impl AnchorResolver for UnifiedSymbolResolver {
         #[cfg(feature = "lang-python")]
         if Self::is_python_path(rel_path) {
             let extraction = self.extract_cached(rel_path, source_bytes);
-            return match match_python_symbols(&extraction, rel_path, Some(&cleaned), None, None) {
+            let matched = if cleaned.contains("::") {
+                match_python_by_canonical_key(&extraction, rel_path, &cleaned, None)
+            } else {
+                match_python_by_hint(&extraction, Some(&cleaned), None)
+            };
+            return match matched {
                 PythonMatch::UniqueDurable(sym) => {
                     let fp_v2_str = sym
                         .fingerprint
@@ -333,6 +374,7 @@ impl AnchorResolver for UnifiedSymbolResolver {
                     ),
                     candidates,
                 }),
+                PythonMatch::InvalidCanonicalKey(msg) => Err(ResolveError::Unavailable(msg)),
                 PythonMatch::ParseUnavailable => Err(ResolveError::Unavailable(format!(
                     "parse_error while resolving '{cleaned}' in {rel_path}"
                 ))),
@@ -376,13 +418,32 @@ impl AnchorResolver for UnifiedSymbolResolver {
             #[cfg(feature = "lang-python")]
             if Self::is_python_path(input.rel_path) {
                 let extraction = self.extract_cached(input.rel_path, source_bytes);
-                let state = match match_python_symbols(
-                    &extraction,
-                    input.rel_path,
-                    input.symbol_name,
-                    input.canonical_key,
-                    input.signature_hash,
-                ) {
+                let matched = match input.canonical_key {
+                    Some(raw_ck) => match_python_by_canonical_key(
+                        &extraction,
+                        input.rel_path,
+                        raw_ck,
+                        Some(input.signature_hash),
+                    ),
+                    None => {
+                        let hint = input.symbol_name.map(str::trim).unwrap_or("");
+                        if hint.contains("::") {
+                            match_python_by_canonical_key(
+                                &extraction,
+                                input.rel_path,
+                                hint,
+                                Some(input.signature_hash),
+                            )
+                        } else {
+                            match_python_by_hint(
+                                &extraction,
+                                input.symbol_name,
+                                input.signature_hash,
+                            )
+                        }
+                    }
+                };
+                let state = match matched {
                     PythonMatch::UniqueDurable(sym) => {
                         let cur_v2 = sym.fingerprint.as_ref().map(Fingerprint::as_storage_string);
                         if cur_v2.as_deref() == Some(saved_v2) {
@@ -394,7 +455,9 @@ impl AnchorResolver for UnifiedSymbolResolver {
                     PythonMatch::Ambiguous(_) | PythonMatch::OrdinalNotDurable(_) => {
                         AnchorState::AmbiguousTarget
                     }
-                    PythonMatch::ParseUnavailable => AnchorState::VerificationUnavailable,
+                    PythonMatch::InvalidCanonicalKey(_) | PythonMatch::ParseUnavailable => {
+                        AnchorState::VerificationUnavailable
+                    }
                     PythonMatch::NotFound => AnchorState::CodeModifiedSinceSaved,
                 };
                 return AnchorVerification {
@@ -411,10 +474,11 @@ impl AnchorResolver for UnifiedSymbolResolver {
         // Priority 2: Legacy Python anchor verification + single-buffer AST-v2 upgrade.
         #[cfg(feature = "lang-python")]
         if Self::is_python_path(input.rel_path)
-            && input
-                .symbol_name
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
+            && (input.canonical_key.is_some()
+                || input
+                    .symbol_name
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()))
         {
             let legacy_state = self.legacy.verify_anchor(
                 Path::new(input.rel_path),
@@ -429,13 +493,32 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 };
             }
             let extraction = self.extract_cached(input.rel_path, source_bytes);
-            return match match_python_symbols(
-                &extraction,
-                input.rel_path,
-                input.symbol_name,
-                input.canonical_key,
-                input.signature_hash,
-            ) {
+            let matched = match input.canonical_key {
+                Some(raw_ck) => match_python_by_canonical_key(
+                    &extraction,
+                    input.rel_path,
+                    raw_ck,
+                    Some(input.signature_hash),
+                ),
+                None => {
+                    let hint = input.symbol_name.map(str::trim).unwrap_or("");
+                    if hint.contains("::") {
+                        match_python_by_canonical_key(
+                            &extraction,
+                            input.rel_path,
+                            hint,
+                            Some(input.signature_hash),
+                        )
+                    } else {
+                        match_python_by_hint(
+                            &extraction,
+                            input.symbol_name,
+                            input.signature_hash,
+                        )
+                    }
+                }
+            };
+            return match matched {
                 PythonMatch::UniqueDurable(sym) => {
                     let Some(fp_v2_str) =
                         sym.fingerprint.as_ref().map(Fingerprint::as_storage_string)
@@ -466,7 +549,9 @@ impl AnchorResolver for UnifiedSymbolResolver {
                         upgrade: None,
                     }
                 }
-                PythonMatch::ParseUnavailable | PythonMatch::NotFound => AnchorVerification {
+                PythonMatch::InvalidCanonicalKey(_)
+                | PythonMatch::ParseUnavailable
+                | PythonMatch::NotFound => AnchorVerification {
                     state: AnchorState::VerificationUnavailable,
                     upgrade: None,
                 },
@@ -506,16 +591,45 @@ impl AnchorResolver for UnifiedSymbolResolver {
                     return None;
                 }
                 let extraction = self.extract_cached(candidate_rel_path, candidate_bytes);
+                if let Some(raw_ck) = input.canonical_key {
+                    let ck = SymbolKey::from_canonical_string(raw_ck)?;
+                    if ck.has_ordinal_discriminator() {
+                        return None;
+                    }
+                    let norm_sig = input
+                        .signature_hash
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if ck.sig_hash.as_deref() != norm_sig {
+                        return None;
+                    }
+                    let matches: Vec<&PythonSymbol> = extraction
+                        .symbols
+                        .iter()
+                        .filter(|s| {
+                            s.identity_stability == IdentityStability::DurableCanonical
+                                && !s.has_parse_error
+                                && s.name == ck.name
+                                && s.container == ck.container
+                                && s.kind == ck.kind
+                                && (ck.sig_hash.is_none() || s.key.sig_hash == ck.sig_hash)
+                                && s.fingerprint
+                                    .as_ref()
+                                    .map(Fingerprint::as_storage_string)
+                                    .as_deref()
+                                    == Some(saved_v2)
+                        })
+                        .collect();
+                    if matches.len() == 1 {
+                        return Some(Some(matches[0].key.to_canonical_string()));
+                    }
+                    return None;
+                }
+
                 let target_sym = input
-                    .canonical_key
-                    .and_then(SymbolKey::from_canonical_string)
-                    .map(|k| k.name)
-                    .or_else(|| {
-                        input
-                            .symbol_name
-                            .map(|s| clean_symbol_name(Some(s)))
-                            .filter(|s| !s.is_empty())
-                    });
+                    .symbol_name
+                    .map(|s| clean_symbol_name(Some(s)))
+                    .filter(|s| !s.is_empty());
                 let matches: Vec<&PythonSymbol> = extraction
                     .symbols
                     .iter()

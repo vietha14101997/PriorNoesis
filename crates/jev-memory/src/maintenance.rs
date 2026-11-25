@@ -52,6 +52,22 @@ pub struct AnchorUpgradeReport {
     pub skipped_unavailable: usize,
     pub skipped_missing: usize,
     pub skipped_unsupported: usize,
+    #[serde(default)]
+    pub skipped_stale_cas: usize,
+}
+
+struct PendingAnchorUpgrade {
+    anchor_id: String,
+    shard_id: String,
+    expected_file_path: String,
+    expected_symbol_name: Option<String>,
+    expected_fp_v1_legacy: Option<String>,
+    expected_canonical_key: Option<String>,
+    expected_signature_hash: Option<String>,
+    expected_fp_v2_ast: Option<String>,
+    new_canonical_key: String,
+    new_signature_hash: Option<String>,
+    new_fp_v2_ast: String,
 }
 
 pub fn list_shards(
@@ -442,7 +458,7 @@ pub fn upgrade_legacy_anchors(
         ..Default::default()
     };
     let mut file_cache: HashMap<std::path::PathBuf, Option<Vec<u8>>> = HashMap::new();
-    let mut pending_updates: Vec<(String, String, Option<String>, String)> = Vec::new();
+    let mut pending_updates: Vec<PendingAnchorUpgrade> = Vec::new();
 
     for s in &shards {
         if s.status != ShardStatus::Active {
@@ -498,12 +514,19 @@ pub fn upgrade_legacy_anchors(
                             report.skipped_ambiguous += 1;
                             continue;
                         }
-                        pending_updates.push((
-                            anc.anchor_id.clone(),
-                            upg.canonical_key,
-                            upg.signature_hash,
-                            upg.fp_v2_ast,
-                        ));
+                        pending_updates.push(PendingAnchorUpgrade {
+                            anchor_id: anc.anchor_id.clone(),
+                            shard_id: s.id.clone(),
+                            expected_file_path: anc.file_path.clone(),
+                            expected_symbol_name: anc.symbol_name.clone(),
+                            expected_fp_v1_legacy: anc.fp_v1_legacy.clone(),
+                            expected_canonical_key: anc.canonical_key.clone(),
+                            expected_signature_hash: anc.signature_hash.clone(),
+                            expected_fp_v2_ast: anc.fp_v2_ast.clone(),
+                            new_canonical_key: upg.canonical_key,
+                            new_signature_hash: upg.signature_hash,
+                            new_fp_v2_ast: upg.fp_v2_ast,
+                        });
                     } else {
                         report.skipped_unsupported += 1;
                     }
@@ -525,19 +548,55 @@ pub fn upgrade_legacy_anchors(
     }
 
     if !pending_updates.is_empty() {
-        let count = with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, _now| {
+        let (updated, stale) = with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, _now| {
             let mut updated = 0usize;
-            for (aid, ckey, shash, fp2) in &pending_updates {
-                updated += tx.execute(
+            let mut stale = 0usize;
+            for p in &pending_updates {
+                let changed = tx.execute(
                     "UPDATE memory_anchors
-                     SET canonical_key = ?2, signature_hash = ?3, fp_v2_ast = ?4, last_state = 'ANCHOR_UNCHANGED'
-                     WHERE anchor_id = ?1 AND fp_v2_ast IS NULL",
-                    params![aid, ckey, shash, fp2],
+                     SET canonical_key = ?2,
+                         signature_hash = ?3,
+                         fp_v2_ast = ?4,
+                         last_state = 'ANCHOR_UNCHANGED'
+                     WHERE anchor_id = ?1
+                       AND shard_id = ?5
+                       AND file_path = ?6
+                       AND symbol_name IS ?7
+                       AND fp_v1_legacy IS ?8
+                       AND canonical_key IS ?9
+                       AND signature_hash IS ?10
+                       AND fp_v2_ast IS ?11
+                       AND EXISTS (
+                           SELECT 1 FROM memory_shards ms
+                           WHERE ms.id = memory_anchors.shard_id
+                             AND ms.store_key = ?12
+                             AND ms.status = 'active'
+                       )",
+                    params![
+                        &p.anchor_id,
+                        &p.new_canonical_key,
+                        &p.new_signature_hash,
+                        &p.new_fp_v2_ast,
+                        &p.shard_id,
+                        &p.expected_file_path,
+                        &p.expected_symbol_name,
+                        &p.expected_fp_v1_legacy,
+                        &p.expected_canonical_key,
+                        &p.expected_signature_hash,
+                        &p.expected_fp_v2_ast,
+                        &ctx.store_key,
+                    ],
                 )?;
+                if changed == 1 {
+                    updated += 1;
+                } else {
+                    stale += 1;
+                }
             }
-            Ok((updated, updated > 0))
+            Ok(((updated, stale), updated > 0))
         })?;
-        report.upgraded = count;
+        report.upgraded = updated;
+        report.skipped_stale_cas = stale;
     }
 
     Ok(report)
