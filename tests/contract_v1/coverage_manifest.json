@@ -12,7 +12,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 2,
@@ -24,7 +28,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint"
+      ]
     },
     {
       "idx": 3,
@@ -36,7 +44,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "devin_2_5s_dedup_and_codex_5s_compact_dedup"
+      ]
     },
     {
       "idx": 4,
@@ -48,7 +60,9 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_4",
+      "v2_rust_tests": []
     },
     {
       "idx": 5,
@@ -60,7 +74,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "adaptive_meter_4_tier_and_audit_fail_closed_on_refusal"
+      ]
     },
     {
       "idx": 6,
@@ -72,7 +90,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint"
+      ]
     },
     {
       "idx": 7,
@@ -84,7 +106,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 8,
@@ -96,7 +122,9 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_4",
+      "v2_rust_tests": []
     },
     {
       "idx": 9,
@@ -108,7 +136,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 10,
@@ -120,7 +153,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint"
+      ]
     },
     {
       "idx": 11,
@@ -132,7 +169,9 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_4",
+      "v2_rust_tests": []
     },
     {
       "idx": 12,
@@ -144,7 +183,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "cache_wipe_never_loses_memory_shards_or_manual_capsules"
+      ]
     },
     {
       "idx": 13,
@@ -156,7 +199,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 14,
@@ -168,7 +216,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "devin_2_5s_dedup_and_codex_5s_compact_dedup"
+      ]
     },
     {
       "idx": 15,
@@ -180,7 +232,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "adaptive_meter_4_tier_and_audit_fail_closed_on_refusal"
+      ]
     },
     {
       "idx": 16,
@@ -192,7 +248,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 17,
@@ -204,7 +265,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 18,
@@ -216,7 +282,9 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08"
+      "intentional_note": "Check IBC-01/08",
+      "status": "deferred_phase_4",
+      "v2_rust_tests": []
     },
     {
       "idx": 19,
@@ -228,7 +296,9 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08"
+      "intentional_note": "Check IBC-01/08",
+      "status": "deferred_phase_4",
+      "v2_rust_tests": []
     },
     {
       "idx": 20,
@@ -240,7 +310,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 21,
@@ -252,7 +326,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 22,
@@ -264,7 +343,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 23,
@@ -276,7 +360,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 24,
@@ -288,7 +377,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "devin_2_5s_dedup_and_codex_5s_compact_dedup"
+      ]
     },
     {
       "idx": 25,
@@ -300,7 +393,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 26,
@@ -312,7 +410,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 27,
@@ -324,7 +427,9 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08"
+      "intentional_note": "Check IBC-01/08",
+      "status": "deferred_phase_4",
+      "v2_rust_tests": []
     },
     {
       "idx": 28,
@@ -336,7 +441,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 29,
@@ -348,7 +458,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 30,
@@ -360,7 +475,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 31,
@@ -372,7 +492,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint"
+      ]
     },
     {
       "idx": 32,
@@ -384,7 +508,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "devin_2_5s_dedup_and_codex_5s_compact_dedup"
+      ]
     },
     {
       "idx": 33,
@@ -396,7 +524,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "adaptive_meter_4_tier_and_audit_fail_closed_on_refusal"
+      ]
     },
     {
       "idx": 34,
@@ -408,7 +540,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint",
+        "worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones"
+      ]
     },
     {
       "idx": 35,
@@ -420,7 +557,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-anchor + jev-hooks",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "devin_2_5s_dedup_and_codex_5s_compact_dedup"
+      ]
     },
     {
       "idx": 36,
@@ -432,7 +573,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "read_box_compact_format_batch_and_session_identity_precedence"
+      ]
     },
     {
       "idx": 37,
@@ -444,7 +589,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "read_box_compact_format_batch_and_session_identity_precedence"
+      ]
     },
     {
       "idx": 38,
@@ -456,7 +605,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "circuit_breaker_trips_redacts_secret_and_resets_on_verify"
+      ]
     },
     {
       "idx": 39,
@@ -468,7 +621,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "retry_after_above_five_seconds_honored_up_to_cap"
+      ]
     },
     {
       "idx": 40,
@@ -480,7 +637,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "noul_band_is_fail_closed"
+      ]
     },
     {
       "idx": 41,
@@ -492,7 +653,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "read_box_compact_format_batch_and_session_identity_precedence"
+      ]
     },
     {
       "idx": 42,
@@ -504,7 +669,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "policy_before_cache_blocks_even_warm_cache_and_scrubs_secrets",
+        "outbound_policy_matrix_r2_01_to_r2_07_and_r05"
+      ]
     },
     {
       "idx": 43,
@@ -516,7 +686,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "read_box_compact_format_batch_and_session_identity_precedence"
+      ]
     },
     {
       "idx": 44,
@@ -528,7 +702,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "policy_before_cache_blocks_even_warm_cache_and_scrubs_secrets",
+        "outbound_policy_matrix_r2_01_to_r2_07_and_r05"
+      ]
     },
     {
       "idx": 45,
@@ -540,7 +719,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "read_box_compact_format_batch_and_session_identity_precedence"
+      ]
     },
     {
       "idx": 46,
@@ -552,7 +735,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-judgment + jev-client",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "read_box_compact_format_batch_and_session_identity_precedence"
+      ]
     },
     {
       "idx": 47,
@@ -564,7 +751,9 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 48,
@@ -576,7 +765,9 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 49,
@@ -588,7 +779,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 50,
@@ -600,7 +793,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 51,
@@ -612,7 +807,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 52,
@@ -624,7 +821,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08"
+      "intentional_note": "Check IBC-01/08",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 53,
@@ -636,7 +835,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 54,
@@ -648,7 +849,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 55,
@@ -660,7 +863,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "Check IBC-01/08"
+      "intentional_note": "Check IBC-01/08",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 56,
@@ -672,7 +877,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "Check IBC-06 (directories)"
+      "intentional_note": "Check IBC-06 (directories)",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 57,
@@ -684,7 +891,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 58,
@@ -696,7 +905,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 59,
@@ -708,7 +919,9 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "deferred_phase_3",
+      "v2_rust_tests": []
     },
     {
       "idx": 60,
@@ -720,7 +933,12 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id",
+        "indexed_recall_scales_across_200_shards_with_conflict_partners"
+      ]
     },
     {
       "idx": 61,
@@ -732,7 +950,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "cross_worktree_sharing_and_git_evidence_merge_rename_ancestry"
+      ]
     },
     {
       "idx": 62,
@@ -744,7 +966,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "unified_write_gate_checks_empty_store_and_single_call_with_candidates"
+      ]
     },
     {
       "idx": 63,
@@ -756,7 +982,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "hook_file_recall_fail_open_without_lifecycle_tracked_and_dedups_when_tracked"
+      ]
     },
     {
       "idx": 64,
@@ -768,7 +998,12 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id",
+        "indexed_recall_scales_across_200_shards_with_conflict_partners"
+      ]
     },
     {
       "idx": 65,
@@ -780,7 +1015,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "cross_worktree_sharing_and_git_evidence_merge_rename_ancestry"
+      ]
     },
     {
       "idx": 66,
@@ -792,7 +1031,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "unified_write_gate_checks_empty_store_and_single_call_with_candidates"
+      ]
     },
     {
       "idx": 67,
@@ -804,7 +1047,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id",
+        "indexed_recall_scales_across_200_shards_with_conflict_partners"
+      ]
     },
     {
       "idx": 68,
@@ -816,7 +1064,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id",
+        "indexed_recall_scales_across_200_shards_with_conflict_partners"
+      ]
     },
     {
       "idx": 69,
@@ -828,7 +1081,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group"
+      ]
     },
     {
       "idx": 70,
@@ -840,7 +1097,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group"
+      ]
     },
     {
       "idx": 71,
@@ -852,7 +1113,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverified"
+      ]
     },
     {
       "idx": 72,
@@ -864,7 +1129,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverified"
+      ]
     },
     {
       "idx": 73,
@@ -876,7 +1145,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverified"
+      ]
     },
     {
       "idx": 74,
@@ -888,7 +1161,11 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "cross_worktree_sharing_and_git_evidence_merge_rename_ancestry"
+      ]
     },
     {
       "idx": 75,
@@ -900,7 +1177,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group"
+      ]
     },
     {
       "idx": 76,
@@ -912,7 +1193,11 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group"
+      ]
     },
     {
       "idx": 77,
@@ -924,7 +1209,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "hook_file_recall_fail_open_without_lifecycle_tracked_and_dedups_when_tracked"
+      ]
     },
     {
       "idx": 78,
@@ -936,7 +1225,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id",
+        "indexed_recall_scales_across_200_shards_with_conflict_partners"
+      ]
     },
     {
       "idx": 79,
@@ -948,7 +1242,17 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-memory + jev-symbol",
-      "intentional_note": ""
+      "intentional_note": "",
+      "status": "passed",
+      "v2_rust_tests": [
+        "two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id",
+        "indexed_recall_scales_across_200_shards_with_conflict_partners"
+      ]
     }
-  ]
+  ],
+  "status_summary": {
+    "passed": 60,
+    "deferred_phase_4": 6,
+    "deferred_phase_3": 13
+  }
 }

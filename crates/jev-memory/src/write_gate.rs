@@ -15,6 +15,14 @@ static COMMIT_SHA_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{7,40}$").expect("valid regex"));
 static TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9_]{2,}").expect("valid regex"));
+static EPHEMERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:run\s+(?:pytest|unittest|npm|pnpm|cargo|bash|python)|commit\s+and\s+push|waiting\s+for|todo\b|next:\s)")
+        .expect("valid regex")
+});
+
+pub fn is_ephemeral_statement(text: &str) -> bool {
+    EPHEMERAL_RE.is_match(text.trim())
+}
 
 static NEG_WORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
@@ -57,7 +65,7 @@ pub fn normalize_anchor_file(repo_root: &Path, raw_file: &str) -> (PathBuf, Stri
 
 pub fn build_validated_anchors(
     repo_root: &Path,
-    store_key: &str,
+    _store_key: &str,
     anchors_raw: &[(String, Option<String>)],
 ) -> Result<(PathBuf, Vec<MemoryAnchor>), MemoryError> {
     let mut effective_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
@@ -99,9 +107,8 @@ pub fn build_validated_anchors(
                 "Anchored symbol '{sym}' not found in {rel_f}; refusing invalid anchor (H02)."
             )));
         }
-        let anc_id = AnchorId::generate(store_key, &rel_f, sym_opt, built.len()).0;
         built.push(MemoryAnchor {
-            anchor_id: anc_id,
+            anchor_id: String::new(),
             file_path: rel_f,
             symbol_name: sym_opt.map(|s| s.to_string()),
             canonical_key: None,
@@ -113,6 +120,21 @@ pub fn build_validated_anchors(
     }
 
     Ok((effective_root, built))
+}
+
+pub fn assign_anchor_ids(shard_id: &str, store_key: &str, anchors: &mut [MemoryAnchor]) {
+    for (idx, anc) in anchors.iter_mut().enumerate() {
+        if anc.anchor_id.is_empty() {
+            anc.anchor_id = AnchorId::generate(
+                shard_id,
+                store_key,
+                &anc.file_path,
+                anc.symbol_name.as_deref(),
+                idx,
+            )
+            .0;
+        }
+    }
 }
 
 pub fn parse_commit_evidence(evidence: Option<&str>) -> Option<String> {
@@ -282,13 +304,17 @@ pub fn anchors_compatible_for_corroboration(
     built_anchors.is_empty() && existing.anchors.is_empty()
 }
 
+#[derive(Debug, Clone)]
 pub struct SemanticEvaluation {
     pub dup_id: Option<String>,
     pub sup_ids: Vec<String>,
     pub conflict_ids: Vec<String>,
+    pub rejected_non_durable: bool,
+    pub semantic_verified: bool,
+    pub jev_calls: u32,
 }
 
-/// Lock-free semantic duplicate/supersedes evaluation (ADR-005).
+/// Lock-free semantic duplicate/supersedes/durability evaluation in ONE request (ADR-005).
 pub fn evaluate_supersedes_and_duplicates(
     statement: &str,
     kind: ShardKind,
@@ -296,19 +322,23 @@ pub fn evaluate_supersedes_and_duplicates(
     repo_root: &Path,
     backend: Option<&dyn DecisionBackend>,
     dup_eligible_ids: &HashSet<String>,
+    check_durability: bool,
 ) -> SemanticEvaluation {
-    if candidate_existing.is_empty() {
+    if candidate_existing.is_empty() && (!check_durability || backend.is_none()) {
         return SemanticEvaluation {
             dup_id: None,
             sup_ids: Vec::new(),
             conflict_ids: Vec::new(),
+            rejected_non_durable: false,
+            semantic_verified: false,
+            jev_calls: 0,
         };
     }
 
     let exact_new: String = statement.split_whitespace().collect::<Vec<_>>().join(" ");
     let norm_new = exact_new.to_ascii_lowercase();
 
-    // R01-B: Case-sensitive exact match ONLY when scope, fingerprint & ancestry are compatible
+    // R01-B: Case-sensitive exact match fast path ONLY when scope, fingerprint & ancestry are compatible
     for ex in candidate_existing {
         let exact_ex: String = ex.statement.split_whitespace().collect::<Vec<_>>().join(" ");
         if exact_new == exact_ex && dup_eligible_ids.contains(&ex.id) {
@@ -316,6 +346,9 @@ pub fn evaluate_supersedes_and_duplicates(
                 dup_id: Some(ex.id.clone()),
                 sup_ids: Vec::new(),
                 conflict_ids: Vec::new(),
+                rejected_non_durable: false,
+                semantic_verified: true,
+                jev_calls: 0,
             };
         }
     }
@@ -339,6 +372,9 @@ pub fn evaluate_supersedes_and_duplicates(
             dup_id: None,
             sup_ids: Vec::new(),
             conflict_ids: local_conflicts,
+            rejected_non_durable: false,
+            semantic_verified: false,
+            jev_calls: 0,
         };
     };
 
@@ -369,6 +405,23 @@ pub fn evaluate_supersedes_and_duplicates(
         );
     }
 
+    if check_durability {
+        questions.insert(
+            "new_durable".to_string(),
+            json!({
+                "type": "noul",
+                "instructions": "Does `new_shard` capture a durable owner preference, cross-module/schema invariant, or costly technical trap that future engineers would NOT immediately know just from a function signature?",
+            }),
+        );
+        questions.insert(
+            "new_ephemeral".to_string(),
+            json!({
+                "type": "noul",
+                "instructions": "Is `new_shard` merely temporary task status, an action item, or a trivial syntax observation?",
+            }),
+        );
+    }
+
     let req = DecisionRequest {
         state: json!({
             "new_shard": {"kind": kind.as_str(), "statement": statement},
@@ -388,8 +441,27 @@ pub fn evaluate_supersedes_and_duplicates(
             dup_id: None,
             sup_ids: Vec::new(),
             conflict_ids: local_conflicts,
+            rejected_non_durable: false,
+            semantic_verified: false,
+            jev_calls: 1,
         };
     };
+
+    if check_durability {
+        let p_dur = read_noul(resp.as_value(), "new_durable");
+        let p_eph = read_noul(resp.as_value(), "new_ephemeral");
+        let is_durable = matches!((p_dur, p_eph), (Some(pd), Some(pe)) if pd >= 0.65 && pe <= 0.35);
+        if !is_durable {
+            return SemanticEvaluation {
+                dup_id: None,
+                sup_ids: Vec::new(),
+                conflict_ids: local_conflicts,
+                rejected_non_durable: true,
+                semantic_verified: true,
+                jev_calls: 1,
+            };
+        }
+    }
 
     let mut dup_id: Option<String> = None;
     let mut sup_ids = Vec::new();
@@ -424,5 +496,8 @@ pub fn evaluate_supersedes_and_duplicates(
         dup_id,
         sup_ids,
         conflict_ids,
+        rejected_non_durable: false,
+        semantic_verified: true,
+        jev_calls: 1,
     }
 }

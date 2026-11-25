@@ -1,5 +1,8 @@
 use jev_judgment::{DecisionBackend, DecisionRequest, DecisionResponse, JudgmentError};
-use jev_memory::maintenance::{doctor_relocations, import_shards, purge_shards};
+use jev_memory::maintenance::{
+    doctor_relocations, forget_shard, import_shards, prune_shards, purge_shards,
+    relocate_anchor_file,
+};
 use jev_memory::recall::{
     mark_shards_delivered, prepare_hook_file_recall, recall_shards, verify_shard_against_disk,
     RecallQuery,
@@ -56,7 +59,9 @@ impl DecisionBackend for FakeContradictBackend {
         Ok(DecisionResponse::from_value(json!({
             "answers": {
                 "dup_0": {"type": "noul", "noul": 0.1},
-                "sup_0": {"type": "noul", "noul": 0.9}
+                "sup_0": {"type": "noul", "noul": 0.9},
+                "new_durable": {"type": "noul", "noul": 0.9},
+                "new_ephemeral": {"type": "noul", "noul": 0.05}
             }
         })))
     }
@@ -85,6 +90,7 @@ fn multi_anchor_partial_removal_and_doctor_relocation() {
             scope: Some(ShardScope::Repository),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         None,
     )
@@ -127,6 +133,7 @@ fn concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_gro
                 scope: Some(ShardScope::Repository),
                 owner_confirmed: false,
                 trust_override: None,
+                skip_durability_gate: false,
             },
             None,
         )
@@ -147,6 +154,7 @@ fn concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_gro
                 scope: Some(ShardScope::Repository),
                 owner_confirmed: false,
                 trust_override: None,
+                skip_durability_gate: false,
             },
             None,
         )
@@ -192,6 +200,7 @@ fn jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverifi
             scope: Some(ShardScope::Repository),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         None,
     )
@@ -211,6 +220,7 @@ fn jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverifi
             scope: Some(ShardScope::Repository),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         Some(&backend),
     )
@@ -260,6 +270,7 @@ fn hook_file_recall_fail_open_without_lifecycle_tracked_and_dedups_when_tracked(
             scope: Some(ShardScope::Repository),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         None,
     )
@@ -320,6 +331,7 @@ fn cross_worktree_sharing_and_git_evidence_merge_rename_ancestry() {
             scope: Some(ShardScope::RevisionBound),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         None,
     )
@@ -359,6 +371,7 @@ fn cross_worktree_sharing_and_git_evidence_merge_rename_ancestry() {
             scope: Some(ShardScope::Repository),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         None,
     )
@@ -378,8 +391,298 @@ fn cross_worktree_sharing_and_git_evidence_merge_rename_ancestry() {
             scope: Some(ShardScope::Repository),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         None,
     );
     assert!(bad_sym.is_err());
+}
+
+#[test]
+fn two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(&tmp);
+    let repo = tmp.path().join("repo_same_sym");
+    init_git_repo(&repo);
+
+    let r1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "processOrder must never retry when auth token is expired".to_string(),
+            anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let r2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "processOrder must preserve session identity across redirects".to_string(),
+            anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    assert_ne!(r1.shard.id, r2.shard.id);
+    assert_ne!(r1.shard.anchors[0].anchor_id, r2.shard.anchors[0].anchor_id);
+
+    let mut prim = HashMap::new();
+    prim.insert("app.ts".to_string(), HashSet::from(["processorder".to_string()]));
+    let recalled = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: prim,
+            include_preferences: false,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recalled.len(), 2);
+
+    // Relocation updates file_path in-place while preserving anchor_id
+    let orig_aid = r1.shard.anchors[0].anchor_id.clone();
+    assert!(relocate_anchor_file(&storage, &repo, &orig_aid, "src/app.ts").unwrap());
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let new_fp: String = sdb
+        .conn()
+        .query_row(
+            "SELECT file_path FROM memory_anchors WHERE anchor_id = ?1",
+            rusqlite::params![&orig_aid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_fp, "src/app.ts");
+}
+
+#[test]
+fn forget_and_prune_bump_namespace_revision() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(&tmp);
+    let repo = tmp.path().join("repo_rev");
+    init_git_repo(&repo);
+
+    let r1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "app.ts processOrder trims whitespace first".to_string(),
+            anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let r2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "helper.ts help returns constant 1".to_string(),
+            anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let rev_before: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+            rusqlite::params![&r1.store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    assert!(forget_shard(&storage, &repo, &r1.shard.id).unwrap());
+    let rev_after_forget: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+            rusqlite::params![&r1.store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rev_after_forget, rev_before + 1);
+
+    // Delete helper.ts so prune_shards archives r2 and bumps revision
+    fs::remove_file(repo.join("helper.ts")).unwrap();
+    let archived = prune_shards(&storage, &repo).unwrap();
+    assert_eq!(archived, 1);
+    let rev_after_prune: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+            rusqlite::params![&r2.store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rev_after_prune, rev_after_forget + 1);
+}
+
+#[test]
+fn indexed_recall_scales_across_200_shards_with_conflict_partners() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(&tmp);
+    let repo = tmp.path().join("repo_200");
+    init_git_repo(&repo);
+    for i in 0..20 {
+        fs::write(repo.join(format!("mod_{i}.ts")), "export function f() { return 1; }\n").unwrap();
+    }
+    for i in 0..200 {
+        let f = format!("mod_{}.ts", i % 20);
+        upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: format!("mod_{} invariant #{i} must stay pure", i % 20),
+                anchors_raw: vec![(f, Some("f".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+    }
+
+    let mut prim = HashMap::new();
+    prim.insert("mod_3.ts".to_string(), HashSet::from(["f".to_string()]));
+    let recalled = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo,
+            primary_files: prim,
+            include_preferences: false,
+            limit: 15,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recalled.len(), 10);
+    assert!(recalled.iter().all(|r| r.anchor_display.contains("mod_3.ts")));
+}
+
+#[test]
+fn unified_write_gate_checks_empty_store_and_single_call_with_candidates() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(&tmp);
+    let repo = tmp.path().join("repo_gate");
+    init_git_repo(&repo);
+
+    // Deterministic ephemeral rejection
+    let eph_err = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "todo: run pytest after fixing tests".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    );
+    assert!(eph_err.is_err());
+
+    struct CountingNonDurableBackend(std::sync::atomic::AtomicUsize);
+    impl DecisionBackend for CountingNonDurableBackend {
+        fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(req.questions.contains_key("new_durable"));
+            assert!(req.questions.contains_key("new_ephemeral"));
+            Ok(DecisionResponse::from_value(json!({
+                "answers": {
+                    "new_durable": {"type": "noul", "noul": 0.2},
+                    "new_ephemeral": {"type": "noul", "noul": 0.85}
+                }
+            })))
+        }
+    }
+
+    // Even when store is EMPTY, backend MUST be called once and reject non-durable!
+    let reject_backend = CountingNonDurableBackend(std::sync::atomic::AtomicUsize::new(0));
+    let non_dur = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "We checked the logs for a moment today".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        Some(&reject_backend),
+    );
+    assert!(non_dur.is_err());
+    assert_eq!(reject_backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // With candidates, durability + dup/sup happen in ONE single JEV call!
+    let pass_backend = FakeContradictBackend;
+    let ok_res = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo,
+            kind: ShardKind::OwnerPreference,
+            statement: "Always validate schema invariants before commit".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        Some(&pass_backend),
+    )
+    .unwrap();
+    assert_eq!(ok_res.jev_calls, 1);
+    assert_eq!(ok_res.shard.evidence_meta["semantic_verified"], true);
 }

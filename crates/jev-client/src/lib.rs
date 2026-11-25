@@ -14,8 +14,8 @@ use jev_core::policy::evaluate_outbound_policy;
 use jev_core::secrets::{load_key_and_provider, sanitize_text, scrub_payload_secrets, SecretApiKey};
 use jev_core::{estimate_tokens, now_unix_secs};
 use jev_judgment::{
-    validate_response, DecisionBackend, DecisionRequest, DecisionResponse, JudgmentError,
-    ValidationMode,
+    validate_and_sanitize_response, DecisionBackend, DecisionRequest, DecisionResponse,
+    JudgmentError, ValidationMode,
 };
 use jev_storage::{LockWaitBudget, StorageManager};
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,8 @@ pub struct ClientConfig {
     pub budget_limits: Option<BudgetLimits>,
     pub task_session_key: String,
     pub use_cache: bool,
+    pub validation_mode: ValidationMode,
+    pub estimated_request_nano_usd: i64,
 }
 
 impl Default for ClientConfig {
@@ -148,6 +150,8 @@ impl Default for ClientConfig {
             budget_limits: None,
             task_session_key: "default".to_string(),
             use_cache: true,
+            validation_mode: ValidationMode::Strict,
+            estimated_request_nano_usd: 5_000_000,
         }
     }
 }
@@ -495,49 +499,31 @@ impl DecisionBackend for JevClient {
         let body_bytes = serde_json::to_vec(&payload)
             .map_err(|e| JudgmentError::BadRequest(format!("Failed serializing payload: {e}")))?;
 
-        // 6. Atomic Budget Reservation (if limits configured)
+        // 6. Fail-closed StateDb open when budget limits are active (P0-04)
         let est_tokens = estimate_tokens(&String::from_utf8_lossy(&body_bytes)) as i64;
-        let mut state_db = self
-            .storage
-            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
-            .ok();
-        let reservation = match (&self.config.budget_limits, &mut state_db) {
-            (Some(limits), Some(sdb)) => Some(BudgetManager::reserve(
-                sdb,
-                &self.config.task_session_key,
-                limits,
-                1,
-                est_tokens,
-                NanoUsd(5_000_000),
-                120.0,
-            )?),
-            _ => None,
+        let mut state_db = if self.config.budget_limits.is_some() {
+            Some(
+                self.storage
+                    .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+                    .map_err(|e| {
+                        JudgmentError::PolicyBlocked(format!(
+                            "Budget enforcement failed closed (state DB unavailable): {e}"
+                        ))
+                    })?,
+            )
+        } else {
+            None
         };
 
-        if let (Some(ref tok), Some(ref sdb)) = (&reservation, &state_db) {
-            BudgetManager::mark_in_flight(sdb, &tok.reservation_id)?;
-        }
-
-        let http_res = self.request_json(
-            HttpMethod::Post,
+        let resp_val = match self.execute_decide_attempts(
             &self.provider.decide_url(),
-            Some(body_bytes),
-            extra_headers,
-        );
-
-        let (resp_val, http_calls) = match http_res {
-            Ok(pair) => pair,
+            &body_bytes,
+            &extra_headers,
+            est_tokens,
+            state_db.as_mut(),
+        ) {
+            Ok(v) => v,
             Err(e) => {
-                // Settle actual billable attempts if IN_FLIGHT
-                if let (Some(ref tok), Some(ref mut sdb)) = (&reservation, &mut state_db) {
-                    let _ = BudgetManager::settle(
-                        sdb,
-                        &tok.reservation_id,
-                        1,
-                        est_tokens,
-                        NanoUsd(0),
-                    );
-                }
                 if self.config.record_telemetry && self.config.caller != "batch_worker" {
                     if let Some(ref cdb) = cache_db {
                         let repo_hint = req.repo_paths.first().map(|p| p.to_string_lossy().into_owned());
@@ -556,21 +542,10 @@ impl DecisionBackend for JevClient {
             }
         };
 
-        // Settle actual usage idempotently
-        if let (Some(ref tok), Some(ref mut sdb)) = (&reservation, &mut state_db) {
-            let (act_tok, act_nano) = extract_usage_cost(&resp_val, est_tokens);
-            let _ = BudgetManager::settle(
-                sdb,
-                &tok.reservation_id,
-                http_calls as i64,
-                act_tok,
-                act_nano,
-            );
-        }
-
-        // 7. Request-aware strict validation before caching
-        let violations = validate_response(req, &resp_val, ValidationMode::Strict);
-        if violations.is_empty() && self.config.use_cache {
+        // 7. Request-aware fail-closed validation & per-question sanitization (P0-05)
+        let sanitized =
+            validate_and_sanitize_response(req, &resp_val, self.config.validation_mode)?;
+        if sanitized.violations.is_empty() && self.config.use_cache {
             if let Some(ref cdb) = cache_db {
                 cache::store_cached_response(
                     cdb,
@@ -578,9 +553,22 @@ impl DecisionBackend for JevClient {
                     &self.provider.name,
                     &model,
                     &policy_eval.policy_scope_hash,
-                    &resp_val,
+                    &sanitized.value,
                 );
             }
+        } else if !sanitized.violations.is_empty()
+            && sanitized.valid_or_refusal_count == 0
+            && self.config.validation_mode == ValidationMode::Strict
+        {
+            let summary = sanitized
+                .violations
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(JudgmentError::TransientError(format!(
+                "JEV response failed strict validation: {summary}"
+            )));
         }
 
         if self.config.record_telemetry && self.config.caller != "batch_worker" {
@@ -598,11 +586,241 @@ impl DecisionBackend for JevClient {
             }
         }
 
-        Ok(DecisionResponse::from_value(resp_val))
+        Ok(DecisionResponse::from_value(sanitized.value))
     }
 }
 
-fn extract_usage_cost(resp: &Value, fallback_tokens: i64) -> (i64, NanoUsd) {
+impl JevClient {
+    fn execute_decide_attempts(
+        &self,
+        url: &str,
+        body_bytes: &[u8],
+        extra_headers: &BTreeMap<String, String>,
+        est_tokens: i64,
+        mut state_db: Option<&mut jev_storage::StateDb>,
+    ) -> Result<Value, JudgmentError> {
+        let secret = self.api_key.expose();
+        let est_nano = NanoUsd(self.config.estimated_request_nano_usd.max(1));
+
+        for attempt in 0..=self.config.max_retries {
+            let reservation = match (&self.config.budget_limits, state_db.as_deref_mut()) {
+                (Some(limits), Some(sdb)) => {
+                    let tok = BudgetManager::reserve(
+                        sdb,
+                        &self.config.task_session_key,
+                        limits,
+                        1,
+                        est_tokens,
+                        est_nano,
+                        120.0,
+                    )?;
+                    BudgetManager::mark_in_flight(sdb, &tok.reservation_id)?;
+                    Some(tok)
+                }
+                _ => None,
+            };
+
+            let http_req = HttpRequest {
+                method: HttpMethod::Post,
+                url: url.to_string(),
+                body: Some(body_bytes.to_vec()),
+                extra_headers: extra_headers.clone(),
+                timeout: self.config.timeout,
+            };
+
+            match self.transport.execute(&http_req, &self.api_key) {
+                Ok(resp) => {
+                    if (200..300).contains(&resp.status) {
+                        let txt = String::from_utf8_lossy(&resp.body);
+                        let parsed_res: Result<Value, JudgmentError> = if txt.trim().is_empty() {
+                            Ok(json!({}))
+                        } else {
+                            serde_json::from_str::<Value>(&txt)
+                                .map(|v| if v.is_object() { v } else { json!({ "data": v }) })
+                                .map_err(|e| {
+                                    JudgmentError::TransientError(format!(
+                                        "Invalid JSON response from server: {e}"
+                                    ))
+                                })
+                        };
+                        match parsed_res {
+                            Ok(parsed) => {
+                                if let (Some(ref tok), Some(sdb)) =
+                                    (&reservation, state_db.as_deref_mut())
+                                {
+                                    let (act_tok, act_nano) =
+                                        extract_usage_cost(&parsed, est_tokens, est_nano);
+                                    BudgetManager::settle(
+                                        sdb,
+                                        &tok.reservation_id,
+                                        1,
+                                        act_tok,
+                                        act_nano,
+                                    )?;
+                                }
+                                return Ok(parsed);
+                            }
+                            Err(e) => {
+                                // Server returned 2xx with unreadable body -> cost uncertain -> UNKNOWN
+                                if let (Some(ref tok), Some(sdb)) =
+                                    (&reservation, state_db.as_deref())
+                                {
+                                    let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+
+                    let msg = extract_error_message(&resp.body, secret)
+                        .unwrap_or_else(|| format!("HTTP {}", resp.status));
+                    let status = resp.status;
+
+                    if matches!(status, 401..=403) {
+                        if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
+                        {
+                            let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
+                            let _ = BudgetManager::settle(
+                                sdb,
+                                &tok.reservation_id,
+                                1,
+                                act_tok,
+                                act_nano,
+                            );
+                        }
+                        let full = format!("API key unavailable (HTTP {status}): {msg}");
+                        if let Ok(cdb) = self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
+                            breaker::trip_circuit_breaker(
+                                &cdb,
+                                &self.key_file,
+                                &self.provider.name,
+                                &self.provider.base_url,
+                                Some(status),
+                                &full,
+                            );
+                        }
+                        return Err(JudgmentError::KeyUnavailable(full));
+                    }
+
+                    if status == 429 {
+                        if is_exhausted_429(&msg) {
+                            if let (Some(ref tok), Some(sdb)) =
+                                (&reservation, state_db.as_deref_mut())
+                            {
+                                let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
+                                let _ = BudgetManager::settle(
+                                    sdb,
+                                    &tok.reservation_id,
+                                    1,
+                                    act_tok,
+                                    act_nano,
+                                );
+                            }
+                            let full =
+                                format!("API key quota/credit exhausted (HTTP 429): {msg}");
+                            if let Ok(cdb) =
+                                self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+                            {
+                                breaker::trip_circuit_breaker(
+                                    &cdb,
+                                    &self.key_file,
+                                    &self.provider.name,
+                                    &self.provider.base_url,
+                                    Some(status),
+                                    &full,
+                                );
+                            }
+                            return Err(JudgmentError::KeyUnavailable(full));
+                        }
+                        if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
+                        {
+                            let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
+                            let _ = BudgetManager::settle(
+                                sdb,
+                                &tok.reservation_id,
+                                1,
+                                act_tok,
+                                act_nano,
+                            );
+                        }
+                        if attempt < self.config.max_retries {
+                            let mut delay = (1u64 << attempt) as f64;
+                            if let Some(ra) = resp.headers.get("retry-after") {
+                                if let Ok(parsed_ra) = ra.trim().parse::<f64>() {
+                                    if parsed_ra > 0.0 && parsed_ra.is_finite() {
+                                        delay = parsed_ra.min(MAX_RETRY_AFTER_SEC);
+                                    }
+                                }
+                            }
+                            self.sleeper.sleep(Duration::from_secs_f64(delay));
+                            continue;
+                        }
+                        return Err(JudgmentError::RateLimited(format!(
+                            "Rate limited after retries (HTTP 429): {msg}"
+                        )));
+                    }
+
+                    if matches!(status, 400 | 413 | 415 | 422) {
+                        if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
+                        {
+                            let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
+                            let _ = BudgetManager::settle(
+                                sdb,
+                                &tok.reservation_id,
+                                1,
+                                act_tok,
+                                act_nano,
+                            );
+                        }
+                        return Err(JudgmentError::BadRequest(format!(
+                            "Invalid request (HTTP {status}): {msg}"
+                        )));
+                    }
+
+                    // Server 5xx or unexpected status: request may have incurred cost -> mark UNKNOWN
+                    if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
+                        let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                    }
+                    if status >= 500 {
+                        if attempt < self.config.max_retries {
+                            let delay = (1u64 << attempt) as f64;
+                            self.sleeper.sleep(Duration::from_secs_f64(delay));
+                            continue;
+                        }
+                        return Err(JudgmentError::TransientError(format!(
+                            "Server error (HTTP {status}): {msg}"
+                        )));
+                    }
+                    return Err(JudgmentError::TransientError(format!(
+                        "Unexpected HTTP {status}: {msg}"
+                    )));
+                }
+                Err(JudgmentError::TransientError(reason)) => {
+                    // Timeout / network error after send -> hold reservation as UNKNOWN (ADR-005)!
+                    if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
+                        let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                    }
+                    let clean = sanitize_text(&reason, secret);
+                    if attempt < self.config.max_retries {
+                        let delay = (1u64 << attempt) as f64;
+                        self.sleeper.sleep(Duration::from_secs_f64(delay));
+                        continue;
+                    }
+                    return Err(JudgmentError::TransientError(clean));
+                }
+                Err(other) => {
+                    if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
+                        let _ = BudgetManager::release(sdb, &tok.reservation_id);
+                    }
+                    return Err(other);
+                }
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+}
+
+fn extract_usage_cost(resp: &Value, fallback_tokens: i64, fallback_nano: NanoUsd) -> (i64, NanoUsd) {
     let usage = resp.get("usage").and_then(|v| v.as_object());
     let toks = usage
         .and_then(|u| u.get("input_tokens"))
@@ -614,8 +832,17 @@ fn extract_usage_cost(resp: &Value, fallback_tokens: i64) -> (i64, NanoUsd) {
         .and_then(|v| v.as_f64())
         .filter(|f| f.is_finite() && *f >= 0.0)
         .map(|usd| (usd * 1_000_000_000.0).round() as i64)
-        .unwrap_or(0);
+        .unwrap_or(fallback_nano.0);
     (toks, NanoUsd(nano))
+}
+
+fn extract_error_usage_cost(body: &[u8]) -> (i64, NanoUsd) {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+        if parsed.get("usage").and_then(|v| v.as_object()).is_some() {
+            return extract_usage_cost(&parsed, 0, NanoUsd(0));
+        }
+    }
+    (0, NanoUsd(0))
 }
 
 fn payload_has_images(payload: &Value) -> bool {

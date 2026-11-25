@@ -3,6 +3,7 @@ pub mod legacy_v1;
 pub use legacy_v1::{clean_symbol_name, LegacyV1Resolver, ResolutionKind};
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use thiserror::Error;
 
 /// Ephemeral integer node address inside one CSR graph generation.
@@ -60,8 +61,16 @@ impl SymbolKey {
 pub struct AnchorId(pub String);
 
 impl AnchorId {
-    pub fn generate(store_key: &str, rel_path: &str, symbol: Option<&str>, anchor_idx: usize) -> Self {
+    pub fn generate(
+        shard_id: &str,
+        store_key: &str,
+        rel_path: &str,
+        symbol: Option<&str>,
+        anchor_idx: usize,
+    ) -> Self {
         let mut hasher = blake3::Hasher::new();
+        hasher.update(shard_id.as_bytes());
+        hasher.update(b"|");
         hasher.update(store_key.as_bytes());
         hasher.update(b"|");
         hasher.update(rel_path.as_bytes());
@@ -72,6 +81,16 @@ impl AnchorId {
         let hash = hasher.finalize();
         Self(format!("anc_{}", hex::encode(&hash.as_bytes()[..8])))
     }
+}
+
+/// Classification of stored fingerprint strings to prevent cross-family comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FingerprintKind {
+    LegacySha1,
+    LegacyFileSha1,
+    TemporaryPythonIndentV1,
+    AstV2,
+    Unknown,
 }
 
 /// Versioned structural fingerprint contract (v1 legacy vs AST-v2 128-bit).
@@ -87,6 +106,27 @@ pub enum Fingerprint {
 }
 
 impl Fingerprint {
+    pub fn classify_raw(raw: &str) -> FingerprintKind {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("sha1:") {
+            FingerprintKind::LegacySha1
+        } else if trimmed.starts_with("file_sha1:") {
+            FingerprintKind::LegacyFileSha1
+        } else if trimmed.starts_with("py-v1-rust:") {
+            FingerprintKind::TemporaryPythonIndentV1
+        } else if trimmed.starts_with("ast-v2:") {
+            FingerprintKind::AstV2
+        } else {
+            FingerprintKind::Unknown
+        }
+    }
+
+    pub fn family_compatible(saved: &str, current: &str) -> bool {
+        let k1 = Self::classify_raw(saved);
+        let k2 = Self::classify_raw(current);
+        k1 != FingerprintKind::Unknown && k1 == k2
+    }
+
     pub fn as_storage_string(&self) -> String {
         match self {
             Self::LegacyV1(s) => s.clone(),
@@ -127,12 +167,17 @@ pub struct ResolvedSymbol {
 pub enum ResolveError {
     #[error("symbol target not found: {0}")]
     NotFound(String),
+    #[error("ambiguous symbol target '{target}' ({} candidates)", candidates.len())]
+    Ambiguous {
+        target: String,
+        candidates: Vec<String>,
+    },
     #[error("verification unavailable: {0}")]
     Unavailable(String),
 }
 
 /// Shared contract implemented by LegacyV1Resolver (Phase 1) and Native AST Resolver (Phase 2+).
 pub trait SymbolResolver {
-    fn resolve(&self, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError>;
+    fn resolve(&self, code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError>;
     fn fingerprint(&self, key: &SymbolKey, source_bytes: &[u8]) -> Result<Fingerprint, ResolveError>;
 }

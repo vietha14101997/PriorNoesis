@@ -1,5 +1,5 @@
 use crate::recall::{format_anchor_display, verify_shard_against_disk};
-use crate::store::load_store_shards;
+use crate::store::{load_store_shards, with_namespace_write_tx};
 use crate::write_gate::classify_evidence;
 use crate::{
     decay_weight, MemoryError, MemoryShard, ShardStatus, TrustTier,
@@ -7,8 +7,8 @@ use crate::{
 use jev_core::git::resolve_store_context;
 use jev_core::now_unix_secs;
 use jev_storage::{LockWaitBudget, StorageManager};
-use jev_symbol::{AnchorState, LegacyV1Resolver};
-use rusqlite::{params, TransactionBehavior};
+use jev_symbol::{AnchorId, AnchorState, LegacyV1Resolver};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -107,13 +107,16 @@ pub fn forget_shard(
     shard_id: &str,
 ) -> Result<bool, MemoryError> {
     let ctx = resolve_store_context(repo_root);
-    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
-    let changed = sdb.conn().execute(
-        "UPDATE memory_shards SET status = 'forgotten', updated_at = ?3
-         WHERE id = ?1 AND store_key = ?2 AND status != 'forgotten'",
-        params![shard_id.trim(), &ctx.store_key, now_unix_secs()],
-    )?;
-    Ok(changed > 0)
+    let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let sid = shard_id.trim().to_string();
+    with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
+        let changed = tx.execute(
+            "UPDATE memory_shards SET status = 'forgotten', updated_at = ?3
+             WHERE id = ?1 AND store_key = ?2 AND status != 'forgotten'",
+            params![&sid, &ctx.store_key, now],
+        )?;
+        Ok((changed > 0, changed > 0))
+    })
 }
 
 pub fn purge_shards(
@@ -124,11 +127,7 @@ pub fn purge_shards(
 ) -> Result<PurgeReport, MemoryError> {
     let ctx = resolve_store_context(repo_root);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
-    let now = now_unix_secs();
-    let deleted = {
-        let tx = sdb
-            .conn_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, _now| {
         let count = if let Some(sid) = shard_id {
             tx.execute(
                 "DELETE FROM memory_shards WHERE id = ?1 AND store_key = ?2",
@@ -140,15 +139,8 @@ pub fn purge_shards(
                 params![&ctx.store_key],
             )?
         };
-        tx.execute(
-            "INSERT INTO memory_store_revisions (store_key, revision, updated_at)
-             VALUES (?1, 1, ?2)
-             ON CONFLICT(store_key) DO UPDATE SET revision = revision + 1, updated_at = ?2",
-            params![&ctx.store_key, now],
-        )?;
-        tx.commit()?;
-        count
-    };
+        Ok((count, count > 0))
+    })?;
 
     let warning = if secure {
         sdb.secure_vacuum()?;
@@ -189,17 +181,46 @@ pub fn prune_shards(storage: &StorageManager, repo_root: &Path) -> Result<usize,
     if to_archive.is_empty() {
         return Ok(0);
     }
-    let tx = sdb
-        .conn_mut()
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for sid in &to_archive {
-        tx.execute(
-            "UPDATE memory_shards SET status = 'archived', updated_at = ?2 WHERE id = ?1",
-            params![sid, now],
+    with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, ts| {
+        let mut archived = 0usize;
+        for sid in &to_archive {
+            archived += tx.execute(
+                "UPDATE memory_shards SET status = 'archived', updated_at = ?2 WHERE id = ?1 AND status = 'active'",
+                params![sid, ts],
+            )?;
+        }
+        Ok((archived, archived > 0))
+    })
+}
+
+/// Update an anchor's relative `file_path` in-place during relocation while preserving `anchor_id` (P0-01).
+pub fn relocate_anchor_file(
+    storage: &StorageManager,
+    repo_root: &Path,
+    anchor_id: &str,
+    new_rel_path: &str,
+) -> Result<bool, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let aid = anchor_id.trim().to_string();
+    let rel = new_rel_path.trim().replace('\\', "/");
+    with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
+        let changed = tx.execute(
+            "UPDATE memory_anchors
+             SET file_path = ?2, last_state = 'ANCHOR_UNCHANGED'
+             WHERE anchor_id = ?1
+               AND shard_id IN (SELECT id FROM memory_shards WHERE store_key = ?3)",
+            params![&aid, &rel, &ctx.store_key],
         )?;
-    }
-    tx.commit()?;
-    Ok(to_archive.len())
+        if changed > 0 {
+            tx.execute(
+                "UPDATE memory_shards SET updated_at = ?2
+                 WHERE id IN (SELECT shard_id FROM memory_anchors WHERE anchor_id = ?1)",
+                params![&aid, now],
+            )?;
+        }
+        Ok((changed > 0, changed > 0))
+    })
 }
 
 pub fn export_shards(
@@ -225,88 +246,87 @@ pub fn import_shards(
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     let existing = load_store_shards(sdb.conn(), &ctx.store_key)?;
     let existing_ids: HashSet<String> = existing.iter().map(|s| s.id.clone()).collect();
-    let now = now_unix_secs();
-
-    let tx = sdb
-        .conn_mut()
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut added = 0usize;
-
-    for inc in incoming {
-        if existing_ids.contains(&inc.id) {
-            continue;
-        }
-        // Section 5: Re-verify provenance on import; never trust unverified high-trust labels from external JSONL
-        let anchor_files: HashSet<String> = inc.anchors.iter().map(|a| a.file_path.clone()).collect();
-        let (reverified_trust, mut re_meta) = classify_evidence(
-            &ctx.effective_code_root,
-            Some(&inc.evidence_raw),
-            &anchor_files,
-            false,
-        );
-        if reverified_trust != inc.trust {
-            if let Some(obj) = re_meta.as_object_mut() {
-                obj.insert(
-                    "imported_original_trust".to_string(),
-                    serde_json::Value::String(inc.trust.as_str().to_string()),
-                );
+    let added = with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
+        let mut added = 0usize;
+        for inc in incoming {
+            if existing_ids.contains(&inc.id) {
+                continue;
             }
-        }
-        let meta_s = serde_json::to_string(&re_meta)?;
-        tx.execute(
-            "INSERT INTO memory_shards
-             (id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
-              evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                &inc.id,
-                &ctx.store_key,
-                inc.kind.as_str(),
-                &inc.statement,
-                inc.scope.as_str(),
-                reverified_trust.as_str(),
-                inc.status.as_str(),
-                &inc.source_commit,
-                &inc.recorded_branch,
-                &inc.evidence_raw,
-                &meta_s,
-                inc.corroboration_count,
-                inc.version,
-                &inc.superseded_by,
-                inc.created_at,
-                now,
-            ],
-        )?;
-        for (idx, anc) in inc.anchors.iter().enumerate() {
+            // Section 5: Re-verify provenance on import; never trust unverified high-trust labels from external JSONL
+            let anchor_files: HashSet<String> = inc.anchors.iter().map(|a| a.file_path.clone()).collect();
+            let (reverified_trust, mut re_meta) = classify_evidence(
+                &ctx.effective_code_root,
+                Some(&inc.evidence_raw),
+                &anchor_files,
+                false,
+            );
+            if reverified_trust != inc.trust {
+                if let Some(obj) = re_meta.as_object_mut() {
+                    obj.insert(
+                        "imported_original_trust".to_string(),
+                        serde_json::Value::String(inc.trust.as_str().to_string()),
+                    );
+                }
+            }
+            let meta_s = serde_json::to_string(&re_meta)?;
             tx.execute(
-                "INSERT OR IGNORE INTO memory_anchors
-                 (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ANCHOR_UNCHANGED')",
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
+                  evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
-                    &anc.anchor_id,
                     &inc.id,
-                    idx as i64,
-                    &anc.file_path,
-                    &anc.symbol_name,
-                    &anc.canonical_key,
-                    &anc.signature_hash,
-                    &anc.fp_v1_legacy,
-                    &anc.fp_v2_ast,
+                    &ctx.store_key,
+                    inc.kind.as_str(),
+                    &inc.statement,
+                    inc.scope.as_str(),
+                    reverified_trust.as_str(),
+                    inc.status.as_str(),
+                    &inc.source_commit,
+                    &inc.recorded_branch,
+                    &inc.evidence_raw,
+                    &meta_s,
+                    inc.corroboration_count,
+                    inc.version,
+                    &inc.superseded_by,
+                    inc.created_at,
+                    now,
                 ],
             )?;
+            for (idx, anc) in inc.anchors.iter().enumerate() {
+                let anc_id = if anc.anchor_id.trim().is_empty() {
+                    AnchorId::generate(
+                        &inc.id,
+                        &ctx.store_key,
+                        &anc.file_path,
+                        anc.symbol_name.as_deref(),
+                        idx,
+                    )
+                    .0
+                } else {
+                    anc.anchor_id.clone()
+                };
+                tx.execute(
+                    "INSERT INTO memory_anchors
+                     (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ANCHOR_UNCHANGED')",
+                    params![
+                        &anc_id,
+                        &inc.id,
+                        idx as i64,
+                        &anc.file_path,
+                        &anc.symbol_name,
+                        &anc.canonical_key,
+                        &anc.signature_hash,
+                        &anc.fp_v1_legacy,
+                        &anc.fp_v2_ast,
+                    ],
+                )?;
+            }
+            added += 1;
         }
-        added += 1;
-    }
-
-    if added > 0 {
-        tx.execute(
-            "INSERT INTO memory_store_revisions (store_key, revision, updated_at)
-             VALUES (?1, 1, ?2)
-             ON CONFLICT(store_key) DO UPDATE SET revision = revision + 1, updated_at = ?2",
-            params![&ctx.store_key, now],
-        )?;
-    }
-    tx.commit()?;
+        Ok((added, added > 0))
+    })?;
     Ok((added, existing.len() + added))
 }
 

@@ -200,7 +200,10 @@ fn dispatch_memory(
         memory_cmd::handle_memory(args, None)
     } else {
         let storage = jev_storage::StorageManager::new(None);
-        let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "memory");
+        let cfg = match make_client_cfg(offline, key_file, provider, base_url, timeout, "memory", None) {
+            Ok(c) => c,
+            Err(e) => return print_judgment_err(&e),
+        };
         let client = jev_client::JevClient::new(cfg, storage).ok();
         let backend_ref = client.as_ref().map(|c| c as &dyn jev_judgment::DecisionBackend);
         memory_cmd::handle_memory(args, backend_ref)
@@ -232,7 +235,10 @@ fn dispatch_anchor(
         anchor_cmd::handle_anchor(args, None)
     } else {
         let storage = jev_storage::StorageManager::new(None);
-        let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "anchor");
+        let cfg = match make_client_cfg(offline, key_file, provider, base_url, timeout, "anchor", None) {
+            Ok(c) => c,
+            Err(e) => return print_judgment_err(&e),
+        };
         let client = jev_client::JevClient::new(cfg, storage).ok();
         let backend_ref = client.as_ref().map(|c| c as &dyn jev_judgment::DecisionBackend);
         anchor_cmd::handle_anchor(args, backend_ref)
@@ -482,16 +488,29 @@ fn make_client_cfg(
     base_url: Option<String>,
     timeout: f64,
     caller: &str,
-) -> jev_client::ClientConfig {
-    jev_client::ClientConfig {
+    repo_hint: Option<&std::path::Path>,
+) -> Result<jev_client::ClientConfig, jev_judgment::JudgmentError> {
+    let paths = ResolvedPaths::resolve(repo_hint);
+    let budget_limits = jev_client::BudgetLimits::load_from_env_and_config(&paths.config_dir)?;
+    let ident = jev_core::session::resolve_session_identity(None, None, None, None, None, repo_hint);
+    let task_session_key = match ident.task_id {
+        Some(tid) => format!("{}|{tid}", ident.platform.as_str()),
+        None => match ident.session_id {
+            Some(sid) => format!("{}|{sid}", ident.platform.as_str()),
+            None => format!("{}|ws:{}", ident.platform.as_str(), ident.workspace_id),
+        },
+    };
+    Ok(jev_client::ClientConfig {
         key_file,
         provider,
         base_url,
         timeout: std::time::Duration::from_secs_f64(timeout.max(0.1)),
         offline,
         caller: caller.to_string(),
+        budget_limits,
+        task_session_key,
         ..Default::default()
-    }
+    })
 }
 
 #[cfg(feature = "online")]
@@ -517,7 +536,10 @@ fn cmd_verify_online(
     timeout: f64,
 ) -> ExitCode {
     let storage = jev_storage::StorageManager::new(None);
-    let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "cli");
+    let cfg = match make_client_cfg(offline, key_file, provider, base_url, timeout, "cli", None) {
+        Ok(c) => c,
+        Err(e) => return print_judgment_err(&e),
+    };
     let client = match jev_client::JevClient::new(cfg, storage) {
         Ok(c) => c,
         Err(e) => return print_judgment_err(&e),
@@ -574,7 +596,18 @@ fn cmd_decide_online(
     };
 
     let storage = jev_storage::StorageManager::new(args.repo.as_deref());
-    let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "cli");
+    let cfg = match make_client_cfg(
+        offline,
+        key_file,
+        provider,
+        base_url,
+        timeout,
+        "cli",
+        args.repo.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(e) => return print_judgment_err(&e),
+    };
     let client = match jev_client::JevClient::new(cfg, storage) {
         Ok(c) => c,
         Err(e) => return print_judgment_err(&e),
@@ -722,7 +755,18 @@ fn cmd_batch_online(
     }
 
     let storage = jev_storage::StorageManager::new(args.repo.as_deref());
-    let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "batch_worker");
+    let cfg = match make_client_cfg(
+        offline,
+        key_file,
+        provider,
+        base_url,
+        timeout,
+        "batch_worker",
+        args.repo.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(e) => return print_judgment_err(&e),
+    };
     let client = match jev_client::JevClient::new(cfg, storage) {
         Ok(c) => Arc::new(c),
         Err(e) => return print_judgment_err(&e),

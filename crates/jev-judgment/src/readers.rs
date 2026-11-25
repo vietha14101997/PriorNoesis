@@ -1,7 +1,29 @@
-use crate::{DecisionRequest, NoulBand, ValidationMode};
+use crate::{DecisionRequest, JudgmentError, NoulBand, ValidationMode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponseValidationError {
+    EnvelopeInvalid(String),
+    QuestionViolation { qid: String, reason: String },
+}
+
+impl std::fmt::Display for ResponseValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EnvelopeInvalid(msg) => write!(f, "{msg}"),
+            Self::QuestionViolation { qid, reason } => write!(f, "{qid}: {reason}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SanitizedResponse {
+    pub value: Value,
+    pub violations: Vec<ResponseValidationError>,
+    pub valid_or_refusal_count: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChoiceAnswer {
@@ -224,49 +246,114 @@ pub fn find_refusals(resp: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Request-aware validation of a full response against original questions.
-pub fn validate_response(req: &DecisionRequest, resp: &Value, mode: ValidationMode) -> Vec<String> {
+/// Request-aware validation and fail-closed sanitization of a full response against original questions.
+pub fn validate_and_sanitize_response(
+    req: &DecisionRequest,
+    resp: &Value,
+    mode: ValidationMode,
+) -> Result<SanitizedResponse, JudgmentError> {
     if mode == ValidationMode::Off {
-        return Vec::new();
+        return Ok(SanitizedResponse {
+            value: resp.clone(),
+            violations: Vec::new(),
+            valid_or_refusal_count: req.questions.len(),
+        });
     }
-    let mut violations = Vec::new();
-    let Some(answers) = unwrap_answers(resp) else {
-        violations.push("Response missing 'answers' object".to_string());
-        return violations;
+    let Some(resp_obj) = resp.as_object() else {
+        return Err(JudgmentError::TransientError(
+            "Invalid JEV response envelope: expected JSON object".to_string(),
+        ));
     };
+    let Some(answers) = resp_obj.get("answers").and_then(|v| v.as_object()) else {
+        return Err(JudgmentError::TransientError(
+            "Invalid JEV response envelope: missing 'answers' object".to_string(),
+        ));
+    };
+
+    let mut sanitized = resp.clone();
+    let mut violations = Vec::new();
+    let mut valid_or_refusal_count = 0usize;
+
+    // Strip any unrequested answer keys so caller never sees hallucinated/extra QIDs.
+    if let Some(san_answers) = sanitized.get_mut("answers").and_then(|v| v.as_object_mut()) {
+        san_answers.retain(|k, _| req.questions.contains_key(k));
+    }
+
     for (qid, qspec) in &req.questions {
-        let Some(ans) = answers.get(qid).and_then(|v| v.as_object()) else {
+        let Some(raw_ans) = answers.get(qid) else {
+            continue;
+        };
+        let Some(ans) = raw_ans.as_object() else {
+            let reason = "answer is not a JSON object".to_string();
+            violations.push(ResponseValidationError::QuestionViolation {
+                qid: qid.clone(),
+                reason: reason.clone(),
+            });
+            sanitized["answers"][qid] = json!({"type": "invalid_answer", "violation": reason});
             continue;
         };
         let atype = ans.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if atype == "refusal" {
+            valid_or_refusal_count += 1;
             continue;
         }
-        match atype {
-            "noul" => {
-                if read_noul(resp, qid).is_none() {
-                    violations.push(format!("{qid}: invalid noul value"));
-                }
-            }
-            "choice" => {
-                if read_choice_validated(resp, qid, Some(qspec)).is_none() {
-                    violations.push(format!("{qid}: choice answer outside criteria bounds"));
-                }
-            }
-            "score" => {
-                if read_score_validated(resp, qid, Some(qspec)).is_none() {
-                    violations.push(format!("{qid}: score answer outside criteria bounds"));
-                }
-            }
-            "box" => {
-                if read_box(resp, qid).is_none() {
-                    violations.push(format!("{qid}: invalid box coordinates"));
-                }
-            }
-            other => violations.push(format!("{qid}: unknown answer type '{other}'")),
+        let expected = qspec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !expected.is_empty() && atype != expected {
+            let reason = format!("expected answer type '{expected}', got '{atype}'");
+            violations.push(ResponseValidationError::QuestionViolation {
+                qid: qid.clone(),
+                reason: reason.clone(),
+            });
+            sanitized["answers"][qid] = json!({"type": "invalid_answer", "violation": reason});
+            continue;
+        }
+        let failure_reason = match atype {
+            "noul" => read_noul(resp, qid)
+                .is_none()
+                .then(|| "invalid noul value".to_string()),
+            "choice" => read_choice_validated(resp, qid, Some(qspec))
+                .is_none()
+                .then(|| "choice answer outside criteria bounds".to_string()),
+            "score" => read_score_validated(resp, qid, Some(qspec))
+                .is_none()
+                .then(|| "score answer outside criteria bounds".to_string()),
+            "box" => read_box(resp, qid)
+                .is_none()
+                .then(|| "invalid box coordinates".to_string()),
+            other => Some(format!("unknown answer type '{other}'")),
+        };
+        if let Some(reason) = failure_reason {
+            violations.push(ResponseValidationError::QuestionViolation {
+                qid: qid.clone(),
+                reason: reason.clone(),
+            });
+            sanitized["answers"][qid] = json!({"type": "invalid_answer", "violation": reason});
+        } else {
+            valid_or_refusal_count += 1;
         }
     }
-    violations
+
+    if !violations.is_empty() {
+        let v_msgs: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
+        sanitized["_jev_validation"] = json!({
+            "degraded": true,
+            "violations": v_msgs,
+        });
+    }
+
+    Ok(SanitizedResponse {
+        value: sanitized,
+        violations,
+        valid_or_refusal_count,
+    })
+}
+
+/// Request-aware validation of a full response against original questions.
+pub fn validate_response(req: &DecisionRequest, resp: &Value, mode: ValidationMode) -> Vec<String> {
+    match validate_and_sanitize_response(req, resp, mode) {
+        Ok(san) => san.violations.into_iter().map(|v| v.to_string()).collect(),
+        Err(e) => vec![e.to_string()],
+    }
 }
 
 pub fn extract_questions_map(obj: &Value) -> Option<(Map<String, Value>, Option<String>)> {
@@ -289,7 +376,14 @@ pub fn format_decide_compact(resp: &Value, req_questions: Option<&Map<String, Va
     let empty_map = Map::new();
     let answers = unwrap_answers(resp).unwrap_or(&empty_map);
     let refusals = find_refusals(resp);
-    let status = if !refusals.is_empty() {
+    let is_degraded = resp
+        .get("_jev_validation")
+        .and_then(|v| v.get("degraded"))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    let status = if is_degraded {
+        format!("JEV DEGRADED | {} answers | refusals={}", answers.len(), refusals.len())
+    } else if !refusals.is_empty() {
         format!("JEV WARN | {} answers | refusals={}", answers.len(), refusals.len())
     } else {
         format!("JEV OK | {} answers", answers.len())
@@ -358,6 +452,13 @@ pub fn format_decide_compact(resp: &Value, req_questions: Option<&Map<String, Va
                 }
                 None => lines.push(format!("  {qid}: INVALID_BOX")),
             },
+            "invalid_answer" => {
+                let reason = obj
+                    .get("violation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("validation failed");
+                lines.push(format!("  {qid}: INVALID_ANSWER ({reason})"));
+            }
             _ => lines.push(format!("  {qid}: UNKNOWN_ANSWER")),
         }
     }

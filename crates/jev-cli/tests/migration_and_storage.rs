@@ -51,6 +51,7 @@ fn cache_wipe_never_loses_memory_shards_or_manual_capsules() {
             scope: Some(ShardScope::Repository),
             owner_confirmed: false,
             trust_override: None,
+            skip_durability_gate: false,
         },
         None,
     )
@@ -226,4 +227,215 @@ fn v1_migration_idempotency_and_post_cutover_online_backup() {
     assert_eq!(rb_json["mode"], "post_cutover_safe_downgrade");
     assert!(std::path::Path::new(rb_json["online_backup"].as_str().unwrap()).is_file());
     assert!(exp_file.is_file());
+}
+
+#[test]
+fn v1_to_v2_migration_recall_e2e_multi_shard_rebind_and_scoped_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let (storage, data_dir, cache_dir) = setup_dirs(&tmp);
+    let repo = tmp.path().join("my_repo");
+    fs::create_dir_all(&repo).unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "init", "-b", "main"]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.email", "t@e.com"]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.name", "T"]).output().unwrap();
+    fs::write(repo.join("app.ts"), "export function refresh() { return 1; }\n").unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "add", "."]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "commit", "-m", "init"]).output().unwrap();
+
+    // Pre-existing v2 shard that MUST survive pre-cutover rollback of a later migration run!
+    let pre = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Pre-existing v2 rule that must survive rollback".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let legacy_dir_name = format!("repo_{}", ctx.store_digest);
+    let v1_mem = tmp.path().join("v1_mem");
+    let v1_anc = tmp.path().join("v1_anc");
+    fs::create_dir_all(v1_mem.join(&legacy_dir_name)).unwrap();
+    fs::create_dir_all(v1_mem.join("repo_deadbeef12345678")).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+
+    let fp = jev_symbol::legacy_v1::brace_symbol_fingerprint(
+        "export function refresh() { return 1; }\n",
+        "refresh",
+    )
+    .unwrap();
+
+    // Two shards anchored to the SAME symbol `app.ts::refresh` (P0-01)
+    fs::write(
+        v1_mem.join(&legacy_dir_name).join("shards.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "id": "mem_v1_a",
+                "kind": "HIDDEN_INVARIANT",
+                "statement": "refresh must not retry on expired token",
+                "scope": "repository",
+                "trust": "TENTATIVE",
+                "status": "active",
+                "anchors": [{"file": "app.ts", "symbol": "refresh", "fingerprint": fp}],
+                "created_at": 100.0,
+                "updated_at": 100.0
+            }),
+            json!({
+                "id": "mem_v1_b",
+                "kind": "COSTLY_DEAD_END",
+                "statement": "refresh must preserve session identity",
+                "scope": "repository",
+                "trust": "TENTATIVE",
+                "status": "active",
+                "anchors": [{"file": "app.ts", "symbol": "refresh", "fingerprint": fp}],
+                "created_at": 101.0,
+                "updated_at": 101.0
+            })
+        ),
+    )
+    .unwrap();
+
+    // Orphan/renamed store with unknown digest
+    fs::write(
+        v1_mem.join("repo_deadbeef12345678/shards.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "id": "mem_v1_orphan",
+                "kind": "HIDDEN_INVARIANT",
+                "statement": "orphan shard rebound via explicit --map-store",
+                "scope": "repository",
+                "trust": "TENTATIVE",
+                "status": "active",
+                "anchors": [{"file": "app.ts", "symbol": "refresh", "fingerprint": fp}],
+                "created_at": 102.0,
+                "updated_at": 102.0
+            })
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_jev");
+    // Run migrate from a DIFFERENT CWD (`tmp.path()`) with `--repo` (P0-02)
+    let mig_out = Command::new(bin)
+        .current_dir(tmp.path())
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "migrate",
+            "--from-v1",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(mig_out.status.success(), "{}", String::from_utf8_lossy(&mig_out.stderr));
+    let mig_json: serde_json::Value = serde_json::from_slice(&mig_out.stdout).unwrap();
+    assert_eq!(mig_json["summary"]["shards_migrated"], 3);
+    assert_eq!(mig_json["summary"]["unmapped_stores"], json!(["repo_deadbeef12345678"]));
+    let run_id = mig_json["run_id"].as_str().unwrap().to_string();
+
+    // Recall via CLI MUST return both canonical shards [ANCHOR_UNCHANGED]
+    let rec_out = Command::new(bin)
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "memory",
+            "recall",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--file",
+            "app.ts",
+            "--symbol",
+            "refresh",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rec_out.status.success());
+    let rec_json: serde_json::Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    let shards = rec_json["shards"].as_array().unwrap();
+    assert_eq!(shards.len(), 2);
+    assert!(shards.iter().all(|s| s["verification_state"] == "ANCHOR_UNCHANGED"));
+
+    // Record orphan anchor_id before rebind, then rebind with --map-store
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let orphan_aid_before: String = sdb
+        .conn()
+        .query_row(
+            "SELECT anchor_id FROM memory_anchors WHERE shard_id = 'mem_v1_orphan'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let rebind_out = Command::new(bin)
+        .current_dir(tmp.path())
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "migrate",
+            "--from-v1",
+            "--map-store",
+            &format!("repo_deadbeef12345678={}", repo.display()),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(rebind_out.status.success(), "{}", String::from_utf8_lossy(&rebind_out.stderr));
+    let rebind_json: serde_json::Value = serde_json::from_slice(&rebind_out.stdout).unwrap();
+    assert_eq!(rebind_json["summary"]["shards_rebound"], 1);
+    let orphan_aid_after: String = sdb
+        .conn()
+        .query_row(
+            "SELECT anchor_id FROM memory_anchors WHERE shard_id = 'mem_v1_orphan'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(orphan_aid_before, orphan_aid_after);
+
+    // Pre-cutover rollback of `run_id` removes its 3 migrated shards while keeping `pre`!
+    let rb_out = Command::new(bin)
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args(["migrate", "--rollback", &run_id])
+        .output()
+        .unwrap();
+    assert!(rb_out.status.success(), "{}", String::from_utf8_lossy(&rb_out.stderr));
+    let rb_json: serde_json::Value = serde_json::from_slice(&rb_out.stdout).unwrap();
+    assert_eq!(rb_json["mode"], "pre_cutover_rollback");
+    assert_eq!(rb_json["removed_v2_shards"], 3);
+
+    let pre_still_there: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_shards WHERE id = ?1",
+            rusqlite::params![&pre.shard.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pre_still_there, 1);
 }

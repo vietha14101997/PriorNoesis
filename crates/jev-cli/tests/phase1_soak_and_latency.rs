@@ -40,8 +40,10 @@ fn hook_cli_latency_p95_under_50ms_and_16_thread_soak() {
         let st = Arc::clone(&storage);
         let rp = repo.clone();
         handles.push(std::thread::spawn(move || {
+            let mut local_ok = 0usize;
+            let mut local_retries = 0u32;
             for iter in 0..5 {
-                let _ = upsert_memory_shard(
+                let outcome = upsert_memory_shard(
                     &st,
                     &UpsertRequest {
                         repo_root: rp.clone(),
@@ -53,9 +55,13 @@ fn hook_cli_latency_p95_under_50ms_and_16_thread_soak() {
                         scope: Some(ShardScope::Repository),
                         owner_confirmed: false,
                         trust_override: None,
+                        skip_durability_gate: false,
                     },
                     None,
-                );
+                )
+                .expect("16-thread soak upsert must succeed without silent failure");
+                local_ok += 1;
+                local_retries += outcome.cas_retries;
                 let payload = json!({
                     "hook_event_name": "PostToolUse",
                     "session_id": format!("soak-{tid}"),
@@ -70,19 +76,69 @@ fn hook_cli_latency_p95_under_50ms_and_16_thread_soak() {
                     jev_hooks::commit_emitted(&st, &plan);
                 }
             }
+            (local_ok, local_retries)
         }));
     }
+    let mut total_ok = 0usize;
+    let mut total_cas_retries = 0u32;
     for h in handles {
-        h.join().unwrap();
+        let (ok, retries) = h.join().unwrap();
+        total_ok += ok;
+        total_cas_retries += retries;
     }
+    assert_eq!(total_ok, 80, "all 80 concurrent upserts must succeed");
 
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
     let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
     assert!(sdb.integrity_check().unwrap());
     assert!(cdb.integrity_check().unwrap());
+    let persisted: i64 = sdb
+        .conn()
+        .query_row("SELECT COUNT(*) FROM memory_shards", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(persisted, 80);
+    println!("16-thread soak: 80/80 upserts ok (total_cas_retries={total_cas_retries})");
+
+    // 1b. Multi-process CLI concurrency: 6 parallel `jev memory remember` child processes
+    let bin = env!("CARGO_BIN_EXE_jev");
+    let mut proc_children = Vec::new();
+    for p in 0..6 {
+        let child = Command::new(bin)
+            .env("JEV_CONFIG_DIR", &cfg_dir)
+            .env("JEV_DATA_DIR", &data_dir)
+            .env("JEV_CACHE_DIR", &cache_dir)
+            .args([
+                "--offline",
+                "memory",
+                "remember",
+                "--repo",
+                &repo.to_string_lossy(),
+                "--kind",
+                "HIDDEN_INVARIANT",
+                "--file",
+                "lib.rs",
+                "--symbol",
+                "run",
+                "--statement",
+                &format!("Multi-process invariant {p} must keep lib.rs pure"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        proc_children.push(child);
+    }
+    for ch in proc_children {
+        let out = ch.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let persisted_after_mp: i64 = sdb
+        .conn()
+        .query_row("SELECT COUNT(*) FROM memory_shards", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(persisted_after_mp, 86);
 
     // 2. 200 sequential `jev hook` CLI invocations measuring end-to-end process latency
-    let bin = env!("CARGO_BIN_EXE_jev");
     let mut times_ms = Vec::with_capacity(200);
     for i in 0..200 {
         let payload = json!({

@@ -1,5 +1,5 @@
 use crate::store::{upsert_memory_shard, UpsertRequest};
-use crate::write_gate::normalize_anchor_file;
+use crate::write_gate::{is_ephemeral_statement, normalize_anchor_file};
 use crate::{MemoryError, ShardKind, TrustTier, MAX_STATEMENT_CHARS};
 use jev_core::git::discover_child_git_repos;
 use jev_judgment::{read_noul, DecisionBackend, DecisionRequest};
@@ -13,10 +13,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
-static EPHEMERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:run\s+(?:pytest|unittest|npm|pnpm|cargo|bash|python)|commit\s+and\s+push|waiting\s+for|todo\b|next:\s)")
-        .expect("valid regex")
-});
 static PATH_IN_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:^|[\s`'\"(])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_-]+\.(?:py|pyi|mjs|cjs|js|jsx|ts|tsx|go|rs|sh|json|yaml|yml|toml|sql))(?:[:#]L?\d+)?"#)
         .expect("valid regex")
@@ -127,7 +123,7 @@ pub fn distill_capsule(
     if let Some(arr) = capsule.get("user_constraints").and_then(|v| v.as_array()) {
         for item in arr {
             let txt = item.as_str().unwrap_or("").trim();
-            if txt.chars().count() >= 15 && !EPHEMERAL_RE.is_match(txt) {
+            if txt.chars().count() >= 15 && !is_ephemeral_statement(txt) {
                 raw_candidates.push(Cand {
                     kind: ShardKind::OwnerPreference,
                     statement: txt.chars().take(MAX_STATEMENT_CHARS).collect(),
@@ -154,7 +150,7 @@ pub fn distill_capsule(
                 ]
                 .iter()
                 .any(|kw| low.contains(kw));
-            if !anchors.is_empty() && has_expl && !EPHEMERAL_RE.is_match(txt) {
+            if !anchors.is_empty() && has_expl && !is_ephemeral_statement(txt) {
                 raw_candidates.push(Cand {
                     kind: ShardKind::HiddenInvariant,
                     statement: txt.chars().take(MAX_STATEMENT_CHARS).collect(),
@@ -168,7 +164,7 @@ pub fn distill_capsule(
         for item in arr {
             let txt = item.as_str().unwrap_or("").trim();
             let anchors = extract_anchors_from_text(txt, repo_root);
-            if !anchors.is_empty() && txt.chars().count() >= 20 && !EPHEMERAL_RE.is_match(txt) {
+            if !anchors.is_empty() && txt.chars().count() >= 20 && !is_ephemeral_statement(txt) {
                 raw_candidates.push(Cand {
                     kind: ShardKind::CostlyDeadEnd,
                     statement: txt.chars().take(MAX_STATEMENT_CHARS).collect(),
@@ -285,6 +281,7 @@ pub fn distill_capsule(
             scope: None,
             owner_confirmed: false,
             trust_override,
+            skip_durability_gate: true,
         };
         match upsert_memory_shard(storage, &ureq, eval_backend) {
             Ok(res) => {

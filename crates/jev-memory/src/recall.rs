@@ -1,4 +1,4 @@
-use crate::store::load_store_shards;
+use crate::store::load_recall_candidate_shards;
 use crate::write_gate::{has_polarity_conflict, jaccard, normalize_anchor_file};
 use crate::{
     decay_weight, MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
@@ -208,7 +208,15 @@ pub fn recall_shards(
 ) -> Result<Vec<RecalledShard>, MemoryError> {
     let store_ctx = resolve_store_context(&query.repo_root);
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
-    let shards = load_store_shards(sdb.conn(), &store_ctx.store_key)?;
+    let mut candidate_files: HashSet<String> = query.primary_files.keys().cloned().collect();
+    candidate_files.extend(query.neighbor_files.iter().cloned());
+    candidate_files.extend(query.community_files.iter().cloned());
+    let shards = load_recall_candidate_shards(
+        sdb.conn(),
+        &store_ctx.store_key,
+        &candidate_files,
+        query.include_preferences,
+    )?;
     if shards.is_empty() {
         return Ok(Vec::new());
     }

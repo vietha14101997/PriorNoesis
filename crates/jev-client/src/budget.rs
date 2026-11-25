@@ -3,12 +3,154 @@ use jev_core::now_unix_secs;
 use jev_judgment::JudgmentError;
 use jev_storage::StateDb;
 use rusqlite::{params, TransactionBehavior};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_RES_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default)]
 pub struct BudgetLimits {
     pub max_requests: Option<i64>,
     pub max_input_tokens: Option<i64>,
     pub max_cost_nano_usd: Option<NanoUsd>,
+}
+
+impl BudgetLimits {
+    /// Load optional budget limits from `config_dir/config.toml` `[budget]` + env overrides.
+    pub fn load_from_env_and_config(config_dir: &Path) -> Result<Option<Self>, JudgmentError> {
+        let mut limits = Self::default();
+        let cfg_path = config_dir.join("config.toml");
+        if cfg_path.is_file() {
+            let raw = std::fs::read_to_string(&cfg_path).map_err(|e| {
+                JudgmentError::BadRequest(format!(
+                    "Failed reading budget config {}: {e}",
+                    cfg_path.display()
+                ))
+            })?;
+            let mut in_budget = false;
+            for (idx, line) in raw.lines().enumerate() {
+                let no_comment = line.split('#').next().unwrap_or("").trim();
+                if no_comment.is_empty() {
+                    continue;
+                }
+                if no_comment.starts_with('[') && no_comment.ends_with(']') {
+                    in_budget = no_comment.eq_ignore_ascii_case("[budget]");
+                    continue;
+                }
+                if !in_budget {
+                    continue;
+                }
+                let Some((k, v)) = no_comment.split_once('=') else {
+                    return Err(JudgmentError::BadRequest(format!(
+                        "Malformed [budget] line {} in {}",
+                        idx + 1,
+                        cfg_path.display()
+                    )));
+                };
+                let key = k.trim();
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                match key {
+                    "max_requests" => {
+                        let parsed = val.parse::<i64>().map_err(|_| {
+                            JudgmentError::BadRequest(format!(
+                                "Invalid budget.max_requests '{val}' in {}",
+                                cfg_path.display()
+                            ))
+                        })?;
+                        if parsed < 0 {
+                            return Err(JudgmentError::BadRequest(
+                                "budget.max_requests cannot be negative".to_string(),
+                            ));
+                        }
+                        limits.max_requests = Some(parsed);
+                    }
+                    "max_input_tokens" => {
+                        let parsed = val.parse::<i64>().map_err(|_| {
+                            JudgmentError::BadRequest(format!(
+                                "Invalid budget.max_input_tokens '{val}' in {}",
+                                cfg_path.display()
+                            ))
+                        })?;
+                        if parsed < 0 {
+                            return Err(JudgmentError::BadRequest(
+                                "budget.max_input_tokens cannot be negative".to_string(),
+                            ));
+                        }
+                        limits.max_input_tokens = Some(parsed);
+                    }
+                    "max_cost_usd" => {
+                        let parsed = val.parse::<f64>().map_err(|_| {
+                            JudgmentError::BadRequest(format!(
+                                "Invalid budget.max_cost_usd '{val}' in {}",
+                                cfg_path.display()
+                            ))
+                        })?;
+                        if !parsed.is_finite() || parsed < 0.0 {
+                            return Err(JudgmentError::BadRequest(
+                                "budget.max_cost_usd must be a non-negative finite number".to_string(),
+                            ));
+                        }
+                        limits.max_cost_nano_usd =
+                            Some(NanoUsd((parsed * 1_000_000_000.0).round() as i64));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Ok(raw) = std::env::var("JEV_MAX_REQUESTS") {
+            let val = raw.trim();
+            if !val.is_empty() {
+                let parsed = val.parse::<i64>().map_err(|_| {
+                    JudgmentError::BadRequest(format!("Invalid JEV_MAX_REQUESTS '{val}'"))
+                })?;
+                if parsed < 0 {
+                    return Err(JudgmentError::BadRequest(
+                        "JEV_MAX_REQUESTS cannot be negative".to_string(),
+                    ));
+                }
+                limits.max_requests = Some(parsed);
+            }
+        }
+        if let Ok(raw) = std::env::var("JEV_MAX_INPUT_TOKENS") {
+            let val = raw.trim();
+            if !val.is_empty() {
+                let parsed = val.parse::<i64>().map_err(|_| {
+                    JudgmentError::BadRequest(format!("Invalid JEV_MAX_INPUT_TOKENS '{val}'"))
+                })?;
+                if parsed < 0 {
+                    return Err(JudgmentError::BadRequest(
+                        "JEV_MAX_INPUT_TOKENS cannot be negative".to_string(),
+                    ));
+                }
+                limits.max_input_tokens = Some(parsed);
+            }
+        }
+        if let Ok(raw) = std::env::var("JEV_MAX_COST_USD") {
+            let val = raw.trim();
+            if !val.is_empty() {
+                let parsed = val.parse::<f64>().map_err(|_| {
+                    JudgmentError::BadRequest(format!("Invalid JEV_MAX_COST_USD '{val}'"))
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(JudgmentError::BadRequest(
+                        "JEV_MAX_COST_USD must be a non-negative finite number".to_string(),
+                    ));
+                }
+                limits.max_cost_nano_usd =
+                    Some(NanoUsd((parsed * 1_000_000_000.0).round() as i64));
+            }
+        }
+
+        if limits.max_requests.is_none()
+            && limits.max_input_tokens.is_none()
+            && limits.max_cost_nano_usd.is_none()
+        {
+            Ok(None)
+        } else {
+            Ok(Some(limits))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +258,8 @@ impl BudgetManager {
             }
         }
 
-        let seed = format!("{task_session_key}|{}|{}", now, std::process::id());
+        let seq = NEXT_RES_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seed = format!("{task_session_key}|{}|{}|{seq}", now, std::process::id());
         let res_id = format!("res_{}", hex::encode(&blake3::hash(seed.as_bytes()).as_bytes()[..8]));
 
         tx.execute(
@@ -157,6 +300,23 @@ impl BudgetManager {
         if changed == 0 {
             return Err(JudgmentError::TransientError(format!(
                 "Cannot transition reservation {reservation_id} to IN_FLIGHT"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn mark_unknown(state_db: &StateDb, reservation_id: &str) -> Result<(), JudgmentError> {
+        let changed = state_db
+            .conn()
+            .execute(
+                "UPDATE jev_budget_reservations SET state = 'UNKNOWN'
+                 WHERE reservation_id = ?1 AND state = 'IN_FLIGHT'",
+                params![reservation_id],
+            )
+            .map_err(|e| JudgmentError::TransientError(e.to_string()))?;
+        if changed == 0 {
+            return Err(JudgmentError::TransientError(format!(
+                "Cannot transition reservation {reservation_id} to UNKNOWN"
             )));
         }
         Ok(())
@@ -238,6 +398,19 @@ impl BudgetManager {
             .query_row(
                 "SELECT COALESCE(requests_used, 0), COALESCE(input_tokens_used, 0), COALESCE(cost_nano_usd_used, 0)
                  FROM jev_budget_ledger WHERE task_session_key = ?1",
+                params![task_session_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, 0, 0))
+    }
+
+    pub fn held_totals(state_db: &StateDb, task_session_key: &str) -> (i64, i64, i64) {
+        state_db
+            .conn()
+            .query_row(
+                "SELECT COALESCE(SUM(reserved_requests), 0), COALESCE(SUM(reserved_tokens), 0), COALESCE(SUM(reserved_nano_usd), 0)
+                 FROM jev_budget_reservations
+                 WHERE task_session_key = ?1 AND state IN ('RESERVED', 'IN_FLIGHT', 'UNKNOWN')",
                 params![task_session_key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

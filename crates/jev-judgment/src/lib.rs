@@ -5,7 +5,8 @@ pub use linter::{lint_questions, LintIssue, LintReport};
 pub use readers::{
     extract_questions_map, find_refusals, format_decide_compact, noul_band, read_box,
     read_choice, read_choice_validated, read_noul, read_score, read_score_validated,
-    validate_response, BoxAnswer, ChoiceAnswer, ScoreAnswer,
+    validate_and_sanitize_response, validate_response, BoxAnswer, ChoiceAnswer,
+    ResponseValidationError, SanitizedResponse, ScoreAnswer,
 };
 
 use jev_core::ExitCode;

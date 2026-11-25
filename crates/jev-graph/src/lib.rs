@@ -1,4 +1,11 @@
+use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Ephemeral integer file address inside one CSR graph generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -29,8 +36,305 @@ pub struct FileCapability {
     pub unresolved_references: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphNodeRef {
+    pub id: NodeId,
+    pub file_id: FileId,
+    pub canonical_key: String,
+    pub name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdgeRef {
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub relation: RelationKind,
+    pub confidence: Confidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub node_id: NodeId,
+    pub score: f32,
+}
+
 /// Abstraction over graph snapshot views (`MmapCsrView` in v2.0; extensible to `BasePlusDeltaView`).
 pub trait GraphIndexView {
+    fn generation_id(&self) -> &str;
+    fn source_revision(&self) -> Option<&str>;
     fn node_count(&self) -> usize;
     fn edge_count(&self) -> usize;
+    fn lookup_symbol(&self, canonical_key: &str) -> Option<GraphNodeRef>;
+    fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef>;
+    fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
+    fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
+    fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit>;
+    fn file_capability(&self, rel_path: &str) -> Option<FileCapability>;
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CsrValidationError {
+    #[error("offset array '{array}' length {actual} != expected {expected}")]
+    InvalidOffsetLength {
+        array: &'static str,
+        actual: usize,
+        expected: usize,
+    },
+    #[error("offset array '{array}' does not start at 0 (got {first})")]
+    NonZeroStartOffset { array: &'static str, first: u32 },
+    #[error("offset array '{array}' is not monotonic at index {index}: {prev} > {next}")]
+    NonMonotonicOffset {
+        array: &'static str,
+        index: usize,
+        prev: u32,
+        next: u32,
+    },
+    #[error("offset array '{array}' final element {last} != edge count {edge_count}")]
+    OffsetEdgeCountMismatch {
+        array: &'static str,
+        last: u32,
+        edge_count: usize,
+    },
+    #[error("node_file_ids length {actual} != node_count {expected}")]
+    NodeFileIdLengthMismatch { actual: usize, expected: usize },
+    #[error("node {node} references out-of-bounds file_id {file_id} (file_count={file_count})")]
+    FileIdOutOfBounds {
+        node: usize,
+        file_id: u32,
+        file_count: usize,
+    },
+    #[error("edge list '{array}' at index {index} has out-of-bounds node {node} (node_count={node_count})")]
+    NodeIdOutOfBounds {
+        array: &'static str,
+        index: usize,
+        node: u32,
+        node_count: usize,
+    },
+    #[error("string range ({start}, {end}) out of bounds for arena length {arena_len}")]
+    StringRangeOutOfBounds {
+        start: u32,
+        end: u32,
+        arena_len: usize,
+    },
+    #[error("outgoing edge count ({out_len}) != incoming edge count ({in_len})")]
+    AdjacencyCountMismatch { out_len: usize, in_len: usize },
+    #[error("outgoing and incoming adjacency multisets do not match")]
+    AdjacencyMismatch,
+}
+
+fn check_offsets(array: &'static str, offsets: &[u32], node_count: usize, edge_count: usize) -> Result<(), CsrValidationError> {
+    if offsets.len() != node_count + 1 {
+        return Err(CsrValidationError::InvalidOffsetLength {
+            array,
+            actual: offsets.len(),
+            expected: node_count + 1,
+        });
+    }
+    if offsets[0] != 0 {
+        return Err(CsrValidationError::NonZeroStartOffset {
+            array,
+            first: offsets[0],
+        });
+    }
+    for i in 0..node_count {
+        if offsets[i] > offsets[i + 1] {
+            return Err(CsrValidationError::NonMonotonicOffset {
+                array,
+                index: i,
+                prev: offsets[i],
+                next: offsets[i + 1],
+            });
+        }
+    }
+    let last = offsets[node_count];
+    if (last as usize) != edge_count {
+        return Err(CsrValidationError::OffsetEdgeCountMismatch {
+            array,
+            last,
+            edge_count,
+        });
+    }
+    Ok(())
+}
+
+/// Business-level CSR structural invariant validator (to run after `rkyv::access()`).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_csr_invariants(
+    node_count: usize,
+    file_count: usize,
+    out_offsets: &[u32],
+    out_targets: &[u32],
+    in_offsets: &[u32],
+    in_sources: &[u32],
+    node_file_ids: &[u32],
+    string_ranges: &[(u32, u32)],
+    string_arena_len: usize,
+) -> Result<(), CsrValidationError> {
+    check_offsets("out_offsets", out_offsets, node_count, out_targets.len())?;
+    check_offsets("in_offsets", in_offsets, node_count, in_sources.len())?;
+
+    if out_targets.len() != in_sources.len() {
+        return Err(CsrValidationError::AdjacencyCountMismatch {
+            out_len: out_targets.len(),
+            in_len: in_sources.len(),
+        });
+    }
+
+    if node_file_ids.len() != node_count {
+        return Err(CsrValidationError::NodeFileIdLengthMismatch {
+            actual: node_file_ids.len(),
+            expected: node_count,
+        });
+    }
+    for (node, &fid) in node_file_ids.iter().enumerate() {
+        if (fid as usize) >= file_count {
+            return Err(CsrValidationError::FileIdOutOfBounds {
+                node,
+                file_id: fid,
+                file_count,
+            });
+        }
+    }
+
+    for (idx, &t) in out_targets.iter().enumerate() {
+        if (t as usize) >= node_count {
+            return Err(CsrValidationError::NodeIdOutOfBounds {
+                array: "out_targets",
+                index: idx,
+                node: t,
+                node_count,
+            });
+        }
+    }
+    for (idx, &s) in in_sources.iter().enumerate() {
+        if (s as usize) >= node_count {
+            return Err(CsrValidationError::NodeIdOutOfBounds {
+                array: "in_sources",
+                index: idx,
+                node: s,
+                node_count,
+            });
+        }
+    }
+
+    for &(start, end) in string_ranges {
+        if start > end || (end as usize) > string_arena_len {
+            return Err(CsrValidationError::StringRangeOutOfBounds {
+                start,
+                end,
+                arena_len: string_arena_len,
+            });
+        }
+    }
+
+    let mut out_pairs: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for src in 0..node_count {
+        let s = out_offsets[src] as usize;
+        let e = out_offsets[src + 1] as usize;
+        for &dst in &out_targets[s..e] {
+            *out_pairs.entry((src as u32, dst)).or_insert(0) += 1;
+        }
+    }
+    let mut in_pairs: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for dst in 0..node_count {
+        let s = in_offsets[dst] as usize;
+        let e = in_offsets[dst + 1] as usize;
+        for &src in &in_sources[s..e] {
+            *in_pairs.entry((src, dst as u32)).or_insert(0) += 1;
+        }
+    }
+    if out_pairs != in_pairs {
+        return Err(CsrValidationError::AdjacencyMismatch);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csr_validator_accepts_valid_and_rejects_corrupted_arrays() {
+        // 3 nodes, edges: 0->1, 0->2, 1->2
+        assert!(validate_csr_invariants(
+            3,
+            2,
+            &[0, 2, 3, 3],
+            &[1, 2, 2],
+            &[0, 0, 1, 3],
+            &[0, 0, 1],
+            &[0, 0, 1],
+            &[(0, 4), (4, 10)],
+            10,
+        )
+        .is_ok());
+
+        // Non-monotonic offsets
+        assert!(matches!(
+            validate_csr_invariants(
+                3,
+                2,
+                &[0, 3, 2, 3],
+                &[1, 2, 2],
+                &[0, 0, 1, 3],
+                &[0, 0, 1],
+                &[0, 0, 1],
+                &[],
+                0,
+            ),
+            Err(CsrValidationError::NonMonotonicOffset { .. })
+        ));
+
+        // Out-of-bounds target node
+        assert!(matches!(
+            validate_csr_invariants(
+                3,
+                2,
+                &[0, 2, 3, 3],
+                &[1, 9, 2],
+                &[0, 0, 1, 3],
+                &[0, 0, 1],
+                &[0, 0, 1],
+                &[],
+                0,
+            ),
+            Err(CsrValidationError::NodeIdOutOfBounds { .. })
+        ));
+
+        // Out-of-bounds string range
+        assert!(matches!(
+            validate_csr_invariants(
+                3,
+                2,
+                &[0, 2, 3, 3],
+                &[1, 2, 2],
+                &[0, 0, 1, 3],
+                &[0, 0, 1],
+                &[0, 0, 1],
+                &[(5, 12)],
+                10,
+            ),
+            Err(CsrValidationError::StringRangeOutOfBounds { .. })
+        ));
+
+        // Mismatched incoming/outgoing edges
+        assert!(matches!(
+            validate_csr_invariants(
+                3,
+                2,
+                &[0, 2, 3, 3],
+                &[1, 2, 2],
+                &[0, 0, 1, 3],
+                &[0, 1, 1],
+                &[0, 0, 1],
+                &[],
+                0,
+            ),
+            Err(CsrValidationError::AdjacencyMismatch)
+        ));
+    }
 }

@@ -1,0 +1,59 @@
+{
+  "binary": "/Users/os_hanv/JEV_Suite/JEV-Suite/target/release/jev",
+  "results": {
+    "silent_hook_claude": {
+      "runs": 200,
+      "median_ms": 13.47,
+      "p95_ms": 16.8,
+      "min_ms": 11.37,
+      "max_ms": 558.7
+    },
+    "anchor_quick_save_compact": {
+      "runs": 20,
+      "median_ms": 28.53,
+      "p95_ms": 33.63,
+      "min_ms": 26.51,
+      "max_ms": 38.44
+    },
+    "jev_lint_strict": {
+      "runs": 20,
+      "median_ms": 8.49,
+      "p95_ms": 9.39,
+      "min_ms": 7.88,
+      "max_ms": 9.76
+    },
+    "memory_recall_10": {
+      "runs": 20,
+      "median_ms": 7.79,
+      "p95_ms": 10.37,
+      "min_ms": 7.21,
+      "max_ms": 11.06
+    },
+    "memory_recall_100": {
+      "runs": 20,
+      "median_ms": 10.6,
+      "p95_ms": 12.09,
+      "min_ms": 9.82,
+      "max_ms": 13.85
+    },
+    "memory_recall_1000": {
+      "runs": 20,
+      "median_ms": 37.02,
+      "p95_ms": 38.85,
+      "min_ms": 35.63,
+      "max_ms": 39.48
+    }
+  },
+  "vs_python_v1_3_3": {
+    "anchor_quick_save_compact": {
+      "python_p95_ms": 144.34,
+      "rust_p95_ms": 33.63,
+      "speedup_p95_x": 4.29
+    },
+    "jev_lint_strict": {
+      "python_p95_ms": 149.39,
+      "rust_p95_ms": 9.39,
+      "speedup_p95_x": 15.91
+    }
+  }
+}

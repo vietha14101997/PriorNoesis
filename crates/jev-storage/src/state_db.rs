@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS memory_links (
     link_type           TEXT NOT NULL CHECK (link_type IN ('conflicts_with','supersedes_candidate','superseded_by')),
     PRIMARY KEY (src_shard_id, dst_shard_id, link_type)
 );
+CREATE INDEX IF NOT EXISTS idx_mem_links_dst ON memory_links(dst_shard_id);
 
 CREATE TABLE IF NOT EXISTS anchor_capsules (
     scope_key           TEXT PRIMARY KEY,
@@ -105,7 +106,7 @@ CREATE TABLE IF NOT EXISTS migration_runs (
     run_id              TEXT PRIMARY KEY,
     source_version      TEXT NOT NULL,
     backup_dir          TEXT NOT NULL,
-    status              TEXT NOT NULL CHECK (status IN ('in_progress','completed','rolled_back')),
+    status              TEXT NOT NULL CHECK (status IN ('in_progress','completed','rolled_back','failed')),
     summary_json        TEXT NOT NULL,
     started_at          REAL NOT NULL,
     finished_at         REAL
@@ -171,12 +172,34 @@ impl StateDb {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if user_ver >= 1 {
+        if user_ver >= 2 {
             return Ok(());
         }
-        self.conn
-            .execute_batch(STATE_SCHEMA_V1)
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        if user_ver == 0 {
+            self.conn
+                .execute_batch(STATE_SCHEMA_V1)
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        } else {
+            self.conn
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_mem_links_dst ON memory_links(dst_shard_id);
+                     CREATE TABLE IF NOT EXISTS migration_runs_v2 (
+                         run_id              TEXT PRIMARY KEY,
+                         source_version      TEXT NOT NULL,
+                         backup_dir          TEXT NOT NULL,
+                         status              TEXT NOT NULL CHECK (status IN ('in_progress','completed','rolled_back','failed')),
+                         summary_json        TEXT NOT NULL,
+                         started_at          REAL NOT NULL,
+                         finished_at         REAL
+                     );
+                     INSERT OR IGNORE INTO migration_runs_v2
+                     SELECT run_id, source_version, backup_dir, status, summary_json, started_at, finished_at
+                     FROM migration_runs;
+                     DROP TABLE migration_runs;
+                     ALTER TABLE migration_runs_v2 RENAME TO migration_runs;",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        }
         let current_ver: i64 = self
             .conn
             .query_row(
@@ -185,16 +208,16 @@ impl StateDb {
                 |row| row.get(0),
             )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if current_ver < 1 {
+        if current_ver < 2 {
             self.conn
                 .execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
                     params![now_unix_secs()],
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
         self.conn
-            .execute_batch("PRAGMA user_version = 1;")
+            .execute_batch("PRAGMA user_version = 2;")
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         Ok(())
     }

@@ -1,4 +1,6 @@
-use crate::{AnchorState, Fingerprint, ResolveError, ResolvedSymbol, SymbolKey, SymbolResolver};
+use crate::{
+    AnchorState, Fingerprint, ResolveError, ResolvedSymbol, SymbolKey, SymbolResolver,
+};
 use regex::Regex;
 use sha1::{Digest, Sha1};
 use std::io::Write;
@@ -462,9 +464,11 @@ impl LegacyV1Resolver {
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        let saved_trimmed = saved_fp.map(str::trim).filter(|s| !s.is_empty());
+
         // If saved fingerprint is a legacy Python CPython ast.dump sha1 and bridge is disabled,
         // we cannot verify byte-for-byte without Python bridge unless file-level or upgraded.
-        if let Some(sfp) = saved_fp {
+        if let Some(sfp) = saved_trimmed {
             if (ext == "py" || ext == "pyi")
                 && sfp.starts_with("sha1:")
                 && !self.allow_python_bridge
@@ -475,9 +479,17 @@ impl LegacyV1Resolver {
         }
 
         match self.compute_bytes_fingerprint(path, bytes, symbol) {
-            Ok((Some(cur_fp), _)) => match saved_fp {
-                Some(sfp) if !sfp.is_empty() && sfp != cur_fp => AnchorState::CodeModifiedSinceSaved,
-                _ => AnchorState::AnchorUnchanged,
+            Ok((Some(cur_fp), _)) => match saved_trimmed {
+                Some(sfp) => {
+                    if !Fingerprint::family_compatible(sfp, &cur_fp) {
+                        AnchorState::VerificationUnavailable
+                    } else if sfp != cur_fp {
+                        AnchorState::CodeModifiedSinceSaved
+                    } else {
+                        AnchorState::AnchorUnchanged
+                    }
+                }
+                None => AnchorState::VerificationUnavailable,
             },
             Ok((None, ResolutionKind::SymbolMissing)) => AnchorState::CodeModifiedSinceSaved,
             Ok((None, ResolutionKind::Missing)) => AnchorState::TargetRemoved,
@@ -488,14 +500,90 @@ impl LegacyV1Resolver {
 }
 
 impl SymbolResolver for LegacyV1Resolver {
-    fn resolve(&self, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError> {
-        let path = Path::new(&key.rel_path);
+    fn resolve(&self, code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError> {
+        let path = code_root.join(&key.rel_path);
         if !path.is_file() {
             return Err(ResolveError::NotFound(key.rel_path.clone()));
         }
-        let content = std::fs::read_to_string(path)
+        let content = std::fs::read_to_string(&path)
             .map_err(|e| ResolveError::Unavailable(e.to_string()))?;
         let leaf = key.name.rsplit('.').next().unwrap_or(&key.name);
+        if leaf.is_empty() {
+            return Err(ResolveError::NotFound(key.to_canonical_string()));
+        }
+
+        let def_pat = Regex::new(&format!(
+            r"\b(?:async\s+def|def|class|function|fn|func|struct)\s+{}\b",
+            regex::escape(leaf)
+        ))
+        .map_err(|e| ResolveError::Unavailable(e.to_string()))?;
+
+        let mut def_lines: Vec<(u32, String)> = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            if def_pat.is_match(line) {
+                def_lines.push(((idx + 1) as u32, line.to_string()));
+            }
+        }
+
+        // If container is given, prefer matches inside a matching class/struct/impl block.
+        if def_lines.len() > 1 {
+            if let Some(ref container) = key.container {
+                if !container.is_empty() {
+                    let c_pat = Regex::new(&format!(
+                        r"\b(?:class|struct|impl)\s+{}\b",
+                        regex::escape(container)
+                    ))
+                    .ok();
+                    if let Some(cp) = c_pat {
+                        let lines_vec: Vec<&str> = content.lines().collect();
+                        let mut active_container_indent: Option<usize> = None;
+                        let mut filtered = Vec::new();
+                        for (idx, line) in lines_vec.iter().enumerate() {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let indent = line.len() - line.trim_start().len();
+                            if cp.is_match(line) {
+                                active_container_indent = Some(indent);
+                                continue;
+                            }
+                            if let Some(ci) = active_container_indent {
+                                if indent <= ci && !trimmed.starts_with('}') {
+                                    active_container_indent = None;
+                                } else if def_pat.is_match(line) {
+                                    filtered.push(((idx + 1) as u32, (*line).to_string()));
+                                }
+                            }
+                        }
+                        if !filtered.is_empty() {
+                            def_lines = filtered;
+                        }
+                    }
+                }
+            }
+        }
+
+        if def_lines.len() > 1 {
+            let candidates = def_lines
+                .into_iter()
+                .map(|(ln, txt)| format!("{}:L{ln} ({})", key.rel_path, txt.trim()))
+                .collect();
+            return Err(ResolveError::Ambiguous {
+                target: key.to_canonical_string(),
+                candidates,
+            });
+        }
+
+        if let Some((ln, _)) = def_lines.into_iter().next() {
+            return Ok(ResolvedSymbol {
+                key: key.clone(),
+                start_line: ln,
+                end_line: ln,
+            });
+        }
+
+        // Fallback for non-keyword declarations (e.g., const foo = ...)
         for (idx, line) in content.lines().enumerate() {
             if line.contains(leaf) {
                 let ln = (idx + 1) as u32;
@@ -573,5 +661,62 @@ export async function processOrder(id: string) {
 "#;
         let fp3 = brace_symbol_fingerprint(src3, "processOrder").unwrap();
         assert_ne!(fp1, fp3);
+    }
+
+    #[test]
+    fn missing_or_mismatched_saved_fp_returns_verification_unavailable() {
+        let resolver = LegacyV1Resolver::new();
+        let src = b"def greet():\n    return 'hi'\n";
+        assert_eq!(
+            resolver.verify_anchor(Path::new("a.py"), Some(src), Some("greet"), None),
+            AnchorState::VerificationUnavailable
+        );
+        assert_eq!(
+            resolver.verify_anchor(Path::new("a.py"), Some(src), Some("greet"), Some("")),
+            AnchorState::VerificationUnavailable
+        );
+        assert_eq!(
+            resolver.verify_anchor(
+                Path::new("a.py"),
+                Some(src),
+                Some("greet"),
+                Some("ast-v2:python:1:1:00112233445566778899aabbccddeeff")
+            ),
+            AnchorState::VerificationUnavailable
+        );
+        assert_eq!(
+            resolver.verify_anchor(Path::new("a.py"), Some(src), Some("missing_fn"), None),
+            AnchorState::CodeModifiedSinceSaved
+        );
+    }
+
+    #[test]
+    fn symbol_resolver_uses_explicit_code_root_and_detects_ambiguity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("mod.py"),
+            "class A:\n    def run(self):\n        return 1\n\nclass B:\n    def run(self):\n        return 2\n",
+        )
+        .unwrap();
+        let resolver = LegacyV1Resolver::new();
+        let amb_key = SymbolKey {
+            rel_path: "mod.py".to_string(),
+            container: None,
+            name: "run".to_string(),
+            kind: "method".to_string(),
+            sig_hash: None,
+        };
+        let err = resolver.resolve(tmp.path(), &amb_key).unwrap_err();
+        assert!(matches!(err, ResolveError::Ambiguous { .. }));
+
+        let scoped_key = SymbolKey {
+            rel_path: "mod.py".to_string(),
+            container: Some("B".to_string()),
+            name: "run".to_string(),
+            kind: "method".to_string(),
+            sig_hash: None,
+        };
+        let resolved = resolver.resolve(tmp.path(), &scoped_key).unwrap();
+        assert_eq!(resolved.start_line, 6);
     }
 }

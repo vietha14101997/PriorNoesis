@@ -190,6 +190,7 @@ pub fn handle_memory(
                 scope: parsed_scope,
                 owner_confirmed,
                 trust_override: None,
+                skip_durability_gate: false,
             };
             let eff_backend = if no_jev { None } else { backend };
             match upsert_memory_shard(&storage, &req, eff_backend) {

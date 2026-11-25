@@ -375,3 +375,158 @@ fn read_box_compact_format_batch_and_session_identity_precedence() {
     assert_eq!(id2.session_source, "explicit");
     std::env::remove_var("ANTIGRAVITY_CONVERSATION_ID");
 }
+
+#[test]
+fn budget_fail_closed_on_db_error_timeout_unknown_missing_usage_and_per_attempt_retry() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let (mut storage, key_file, _) = setup_test_env(&tmp);
+
+    // 1. Fail-closed if state DB path is a directory (cannot open) while budget limits are set
+    let bad_state_path = tmp.path().join("bad_state_dir");
+    fs::create_dir_all(&bad_state_path).unwrap();
+    storage.paths.state_db_file = bad_state_path;
+
+    let transport = Arc::new(MockTransport::default());
+    let cfg_bad_db = ClientConfig {
+        key_file: Some(key_file.clone()),
+        use_cache: false,
+        budget_limits: Some(BudgetLimits {
+            max_requests: Some(5),
+            max_input_tokens: None,
+            max_cost_nano_usd: None,
+        }),
+        task_session_key: "fail_closed_db".to_string(),
+        ..Default::default()
+    };
+    let client_bad_db = JevClient::with_transport(
+        cfg_bad_db,
+        storage,
+        transport.clone(),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .unwrap();
+    let err_db = client_bad_db.decide(&simple_req(None, vec![])).unwrap_err();
+    assert!(matches!(err_db, JudgmentError::PolicyBlocked(_)));
+    assert_eq!(transport.call_count(), 0);
+
+    // 2. Timeout -> reservation becomes UNKNOWN (held against budget!); retry consumes second reservation; missing usage settles conservatively!
+    let tmp2 = TempDir::new().unwrap();
+    let (storage2, key_file2, _) = setup_test_env(&tmp2);
+    let transport2 = Arc::new(MockTransport::default());
+    transport2.push_response(Err(JudgmentError::TransientError("timeout".to_string())));
+    // Second attempt succeeds WITHOUT usage.cost -> settles conservatively to estimated_request_nano_usd!
+    transport2.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q1":{"type":"noul","noul":0.77}}}"#.to_vec(),
+    }));
+
+    let cfg2 = ClientConfig {
+        key_file: Some(key_file2),
+        max_retries: 1,
+        use_cache: false,
+        budget_limits: Some(BudgetLimits {
+            max_requests: Some(2),
+            max_input_tokens: None,
+            max_cost_nano_usd: Some(NanoUsd(10_000_000)),
+        }),
+        estimated_request_nano_usd: 5_000_000,
+        task_session_key: "timeout_retry_sess".to_string(),
+        ..Default::default()
+    };
+    let client2 = JevClient::with_transport(
+        cfg2,
+        storage2.clone(),
+        transport2.clone(),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .unwrap();
+    let ok = client2.decide(&simple_req(None, vec![])).unwrap();
+    assert_eq!(read_noul(ok.as_value(), "q1"), Some(0.77));
+    assert_eq!(transport2.call_count(), 2);
+
+    let sdb2 = storage2.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let (_used_r, _used_t, used_nano) = BudgetManager::ledger_totals(&sdb2, "timeout_retry_sess");
+    let (held_r, _held_t, held_nano) = BudgetManager::held_totals(&sdb2, "timeout_retry_sess");
+    assert_eq!(used_nano, 5_000_000);
+    assert_eq!(held_r, 1);
+    assert_eq!(held_nano, 5_000_000);
+
+    // Third call MUST be blocked because used (5M) + held UNKNOWN (5M) + est (5M) > 10M!
+    let over = client2.decide(&simple_req(None, vec![])).unwrap_err();
+    assert!(matches!(over, JudgmentError::PolicyBlocked(_)));
+    assert_eq!(transport2.call_count(), 2);
+}
+
+#[test]
+fn budget_config_loads_toml_and_env_and_fails_closed_on_invalid() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "[budget]\nmax_requests = 7\nmax_cost_usd = 0.25\n",
+    )
+    .unwrap();
+    let loaded = BudgetLimits::load_from_env_and_config(&cfg_dir).unwrap().unwrap();
+    assert_eq!(loaded.max_requests, Some(7));
+    assert_eq!(loaded.max_cost_nano_usd, Some(NanoUsd(250_000_000)));
+
+    std::env::set_var("JEV_MAX_REQUESTS", "not_a_number");
+    assert!(BudgetLimits::load_from_env_and_config(&cfg_dir).is_err());
+    std::env::remove_var("JEV_MAX_REQUESTS");
+}
+
+#[test]
+fn request_aware_validator_fails_closed_strips_unrequested_and_marks_partial_degraded() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let (storage, key_file, _) = setup_test_env(&tmp);
+    let transport = Arc::new(MockTransport::default());
+    let sleeper = Arc::new(RecordingSleeper::default());
+
+    let mut q = serde_json::Map::new();
+    q.insert("q_ok".to_string(), json!({"type": "noul", "instructions": "Valid?"}));
+    q.insert(
+        "q_bad".to_string(),
+        json!({"type": "choice", "criteria": {"a": "A", "b": "B"}}),
+    );
+    let req = DecisionRequest {
+        state: json!({"x": 1}),
+        questions: q,
+        model: None,
+        assets: None,
+        long_context: false,
+        repo_paths: vec![],
+        data_classes: vec![],
+    };
+
+    // 1. All-invalid response -> Err(TransientError), NOT cached!
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q_ok":{"type":"noul","noul":5.0},"q_bad":{"type":"choice","choice":"invented"}}}"#.to_vec(),
+    }));
+    let cfg = ClientConfig {
+        key_file: Some(key_file),
+        max_retries: 0,
+        use_cache: true,
+        ..Default::default()
+    };
+    let client = JevClient::with_transport(cfg, storage, transport.clone(), sleeper).unwrap();
+    assert!(client.decide(&req).is_err());
+
+    // 2. Partial response: q_ok valid, q_bad invalid, q_extra unrequested -> q_bad sanitized, q_extra stripped, _jev_validation.degraded=true, NOT cached!
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q_ok":{"type":"noul","noul":0.88},"q_bad":{"type":"choice","choice":"invented"},"q_extra":{"type":"noul","noul":0.5}}}"#.to_vec(),
+    }));
+    let partial = client.decide(&req).unwrap();
+    assert_eq!(read_noul(partial.as_value(), "q_ok"), Some(0.88));
+    assert!(jev_judgment::read_choice(partial.as_value(), "q_bad").is_none());
+    assert!(partial.as_value()["answers"].get("q_extra").is_none());
+    assert_eq!(partial.as_value()["_jev_validation"]["degraded"], true);
+}

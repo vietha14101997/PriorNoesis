@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Workspace Tests
+        run: cargo test --workspace --tests
+
+      - name: Clippy Strict Gate
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Offline Build (jev-offline)
+        run: cargo build --release -p jev-cli --no-default-features --features tier1a-langs,tier1b-langs
+
+      - name: Zero-Network Dependency Audit (jev-offline)
+        run: |
+          if cargo tree -p jev-cli --no-default-features --features tier1a-langs,tier1b-langs | grep -E 'jev-client|reqwest|hyper|rustls|tokio|curl|gix-transport|gix-protocol'; then
+            echo "ERROR: Forbidden network dependency detected in jev-offline!"
+            exit 1
+          fi
+          echo "OFFLINE_TREE_CLEAN"
+
+      - name: License & Advisory Audit (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+      - name: Verify Docs Snapshot Checksums
+        run: |
+          cd docs
+          shasum -a 256 -c docs_snapshot_manifest.sha256 || sha256sum -c docs_snapshot_manifest.sha256
