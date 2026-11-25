@@ -1,0 +1,72 @@
+{
+  "component": "jev-graph::python",
+  "differential_symbol_parity": {
+    "python_auth_graphify_0_9_112": {
+      "expected_callables": 7,
+      "matched": 7
+    },
+    "python_auth_ground_truth": {
+      "actual": 7,
+      "exact_match": true,
+      "expected": 7
+    },
+    "v133_scripts_graphify_0_9_112": {
+      "expected_callables": 248,
+      "matched": 248,
+      "native_nested_functions": 9,
+      "native_total_symbols": 248
+    }
+  },
+  "environment": {
+    "arch": "aarch64",
+    "build_profile": "release",
+    "cpu": "Apple M1 Pro",
+    "os": "macos",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "git_head_sha": "1c08fb0af9458f0c80d431bf1235f11f3a94419f",
+  "git_tree_sha": "1006b75348ad3cf9627587d99effb3406ffe5ec6",
+  "phase": "2A.1",
+  "workloads": {
+    "jev_suite_v133_scripts": {
+      "bytes": 396114,
+      "files": 4,
+      "imports": 63,
+      "loc": 9458,
+      "parse_errors": 0,
+      "scopes": 252,
+      "symbols": 248,
+      "timing": {
+        "kib_per_sec_median": 3634,
+        "loc_per_sec_median": 88857,
+        "max_ms": 108.221,
+        "measured_iterations": 100,
+        "median_ms": 106.441,
+        "min_ms": 102.114,
+        "p95_ms": 107.732,
+        "symbols_per_sec_median": 2330,
+        "warmup_iterations": 10
+      }
+    },
+    "python_auth": {
+      "bytes": 593,
+      "files": 3,
+      "imports": 2,
+      "loc": 26,
+      "parse_errors": 0,
+      "scopes": 10,
+      "symbols": 7,
+      "timing": {
+        "kib_per_sec_median": 3206,
+        "loc_per_sec_median": 143945,
+        "max_ms": 0.381,
+        "measured_iterations": 500,
+        "median_ms": 0.181,
+        "min_ms": 0.163,
+        "p95_ms": 0.308,
+        "symbols_per_sec_median": 38754,
+        "warmup_iterations": 20
+      }
+    }
+  }
+}

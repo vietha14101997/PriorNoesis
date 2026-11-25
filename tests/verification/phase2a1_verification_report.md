@@ -1,26 +1,24 @@
-# Phase 2A.1 — Verification Gate Evidence Report (Python Native AST Engine)
+# Phase 2A.1 Hardening — Verification Gate Evidence Report (Python Native AST Engine)
 
-- **Verified Code Commit (`HEAD`):** `f8484cd2d11e69d32b96ca6533e9f4bd967d7d24`
-- **Verified Tree SHA (`HEAD^{tree}`):** `eb3d84066c58931337a7346bacbb1e89ae3afc84`
+- **Verified Code Commit (`HEAD`):** `1c08fb0af9458f0c80d431bf1235f11f3a94419f`
+- **Verified Tree SHA (`HEAD^{tree}`):** `1006b75348ad3cf9627587d99effb3406ffe5ec6`
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `clippy 0.1.100`, `tree-sitter 0.25.10`, `tree-sitter-python 0.25.0`
-- **Full Gate Log:** [`phase2a1_gate_log.txt`](phase2a1_gate_log.txt) (produced by `bash scripts/run_phase2a1_gate.sh`)
+- **Full Gate Log:** [`phase2a1_gate_log.txt`](phase2a1_gate_log.txt) (produced by `bash scripts/run_phase2a1_gate.sh` with `JEV_REQUIRE_EXTERNAL_FIXTURES=1`)
+- **Differential Report:** [`phase2a1_differential_report.md`](phase2a1_differential_report.md)
+- **Native Benchmark JSON:** [`../../benchmarks/phase2a1_python_ast_results.json`](../../benchmarks/phase2a1_python_ast_results.json)
 
 ---
 
-## 1. Scope Implemented (`jev-graph`, `lang-python`)
+## 1. Phase 2A.1 Hardening Finding Closure
 
-1. **Canonical AST-v2 Serializer (`crates/jev-graph/src/ast_v2.rs`):**
-   - Pre-order walk over Tree-sitter AST with explicit length-prefixed frames (`HDR`, `N(`, `F`, `L`, `P`, `D`, `)N`).
-   - Preserves `node_kind`, parent–child nesting, `field_name`, order, identifiers/operators/literals, decorators, and allowlisted `# type:` pragmas; strips ordinary comments, whitespace/formatting, and leading class/function docstrings.
-   - Parse-error invariant (ADR-004): `has_parse_error_in_subtree_or_scope` returns `VerificationUnavailable` if the symbol subtree or any enclosing non-module scope contains `ERROR`/`MISSING`, without poisoning unrelated clean top-level siblings.
-   - `ast_v2_metadata_compatible` enforces matching `lang`, `normalizer_ver`, and `grammar_epoch` (`ast-v2:python:1:1:<32hex>`).
-2. **Python Extractor, LEGB Scope & `PythonAstResolver` (`crates/jev-graph/src/python.rs`):**
-   - Extracts classes, functions, methods, async functions, nested definitions, decorators, parameters, return annotations, base classes, docstrings, imports, local bindings (`inferred_call` / `type_hint`), `resolution_fp`, and `FileCapability`.
-   - True Python LEGB scope lookup (`resolve_local_name` skips enclosing `ScopeKind::Class` scopes).
-   - Disambiguates duplicate/overloaded definitions (`@property` + `@x.setter`, `@overload`) with deterministic `sig_hash`; unqualified ambiguous lookups return `AmbiguousTarget` / `ResolveError::Ambiguous`.
-   - Implements `jev_symbol::SymbolResolver` (`PythonAstResolver`) bound to explicit `code_root`.
-3. **Suite Tests (`crates/jev-graph/tests/python_ast_v2.rs`):**
-   - 8/8 tests covering `python_auth` golden fixture, `py_indent_shift_{a,b}.py`, `py_return_type_swap_{a,b}.py`, `syntax_error_mid_edit.py`, comment/formatting/docstring invariance vs pragma/decorator/async/framing sensitivity, LEGB + overloads + ambiguity, epoch/family mismatch, and deterministic parsing of all frozen v1.3.3 Python scripts.
+| Finding ID | Severity | Hardening Change | Regression / Evidence |
+|---|---|---|---|
+| `P0-AST-01` | P0 | Strict docstring allowlist (`""`, `"r"`, `"R"`, `"u"`, `"U"`, no `interpolation`, conservative `parenthesized_expression`, and matching `extract_block_docstring` / `strip_string_quotes` in `python.rs`) | `p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects` |
+| `P0-SYM-01` | P0 | `Extractor::binding_symbol_links` syncs post-disambiguation `SymbolKey` onto every linked `LocalBinding.symbol_key` | `p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys` |
+| `P1-SCOPE-01` | P1 | Static lexical approximation with `NameResolution` (`Resolved`/`Ambiguous`/`Unresolved`), lexical ownership vs availability (`UnboundBeforeDefinition`), `resolve_local_name_at_byte`, `global`/`nonlocal`, destructuring, conditional ambiguity | `p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity` |
+| `P1-SYM-02` | P1 | Structured `PythonParam` (`/`, `*`, `*args`, `**kwargs`, defaults) + literal-safe AST token hashing (`hash_canonical_ast_tokens`) in `sig_hash` & `resolution_fp` | `p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace` |
+| `P1-IR-01` | P1 (DEFERRED) | Added `ResolutionMetadataCompleteness::ConservativeApproximate` marker on `PythonSymbol` for Phase 2A.3 conservative invalidation | `p1_ir_01_conservative_resolution_metadata_marker` |
+| `VG-2A1-01` | Gate | JSON-driven symbol differential tests (`ground_truth.json`, `python_auth.graph.json`, `jev_suite_v133_scripts.graph.json`), `JEV_REQUIRE_EXTERNAL_FIXTURES=1` strict gate, release native benchmark | `vg_2a1_01_*` + `benchmarks/phase2a1_python_ast_results.json` |
 
 ---
 
@@ -28,10 +26,20 @@
 
 | Gate | Command | Result |
 |---|---|---|
-| `[1/7]` Workspace & Python AST-v2 Tests | `cargo test --workspace --tests` | **PASS** (50/50 tests passed, 0 failed) |
-| `[2/7]` Strict Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (0 errors) |
-| `[3/7]` ADR-004 Boundary Check | `cargo tree -p jev-symbol \| grep tree-sitter` | **JEV_SYMBOL_TREE_SITTER_FREE** (0 matches) |
-| `[4/7]` Online & Offline Release Builds | `cargo build --release -p jev-cli` (+ `--no-default-features --features tier1a-langs,tier1b-langs`) | **PASS** |
-| `[5/7]` Zero-Network Dependency Audit | `cargo tree` forbidden-crate grep on `jev-offline` | **OFFLINE_TREE_CLEAN** (0 matches) |
-| `[6/7]` License Audit | `cargo deny check licenses` | **PASS** (`licenses ok`) |
-| `[7/7]` Docs & Frozen Baseline Checksums | `shasum -a 256 -c` | **PASS** (27/27 docs + 32/32 baseline OK) |
+| `[1/8]` Workspace & Python AST-v2 Tests | `JEV_REQUIRE_EXTERNAL_FIXTURES=1 cargo test --workspace --tests` | **PASS** (57/57 tests passed, 0 failed, 0 skipped) |
+| `[2/8]` Strict Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (0 errors) |
+| `[3/8]` ADR-004 Boundary Check | `cargo tree -p jev-symbol \| grep tree-sitter` | **JEV_SYMBOL_TREE_SITTER_FREE** (0 matches) |
+| `[4/8]` Online & Offline Release Builds | `cargo build --release -p jev-cli` (+ `--no-default-features --features tier1a-langs,tier1b-langs`) | **PASS** |
+| `[5/8]` Zero-Network Dependency Audit | `cargo tree` forbidden-crate grep on `jev-offline` | **OFFLINE_TREE_CLEAN** (0 matches) |
+| `[6/8]` License Audit | `cargo deny check licenses` | **PASS** (`licenses ok`) |
+| `[7/8]` Docs & Frozen Baseline Checksums | `shasum -a 256 -c` | **PASS** (27/27 docs + 32/32 baseline OK) |
+| `[8/8]` Native Extraction Benchmark & Differential | `cargo run --release -p jev-graph --example bench_python_ast` | **PASS** (100% symbol recall on `python_auth` & `v133` scripts) |
+
+---
+
+## 3. Native Extraction Benchmark Summary (`Apple M1 Pro`, `release`)
+
+| Workload | Files | Bytes | LOC | Symbols | Median | p95 | Throughput (median) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `python_auth` | 3 | 593 | 26 | 7 | `0.181 ms` | `0.308 ms` | `143,945 LOC/s`, `38,754 symbols/s` |
+| `jev_suite_v133_scripts` | 4 | 396,114 | 9,458 | 248 | `106.441 ms` | `107.732 ms` | `88,857 LOC/s`, `2,330 symbols/s` |
