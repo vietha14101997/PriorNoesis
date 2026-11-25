@@ -1,0 +1,10 @@
+[package]
+name = "jev-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jev-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,7 @@
+{
+  "expected_anchor_state": "PARTIAL_ANCHOR_REMOVED",
+  "anchors": [
+    {"file": "a.py", "symbol": "alpha_invariant", "exists": true},
+    {"file": "b.py", "symbol": "beta_invariant", "exists": false}
+  ]
+}

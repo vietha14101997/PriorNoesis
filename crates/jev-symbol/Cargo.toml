@@ -1,0 +1,11 @@
+[package]
+name = "jev-symbol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# INVARIANT (ADR-004): jev-symbol MUST NOT depend on tree-sitter.
+[dependencies]
+jev-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

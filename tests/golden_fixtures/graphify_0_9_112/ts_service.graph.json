@@ -1,0 +1,253 @@
+{
+  "directed": false,
+  "graph": {
+    "graphify_version": "0.9.112",
+    "schema_version": 1
+  },
+  "hyperedges": [],
+  "links": [
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "call",
+      "relation": "calls",
+      "source": "service_runauth",
+      "source_file": "service.ts",
+      "source_location": "L4",
+      "target": "validator_defaultvalidator",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports",
+      "source": "service",
+      "source_file": "service.ts",
+      "source_location": "L1",
+      "target": "validator_defaultvalidator",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports",
+      "source": "service_test",
+      "source_file": "service.test.ts",
+      "source_location": "L1",
+      "target": "service_runauth",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports_from",
+      "source": "service",
+      "source_file": "service.ts",
+      "source_location": "L1",
+      "target": "validator",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports_from",
+      "source": "service_test",
+      "source_file": "service.test.ts",
+      "source_location": "L1",
+      "target": "service",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "type",
+      "relation": "implements",
+      "source": "validator_defaultvalidator",
+      "source_file": "validator.ts",
+      "source_location": "L5",
+      "target": "validator_tokenvalidator",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "service",
+      "source_file": "service.ts",
+      "source_location": "L3",
+      "target": "service_runauth",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "validator",
+      "source_file": "validator.ts",
+      "source_location": "L1",
+      "target": "validator_tokenvalidator",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "validator",
+      "source_file": "validator.ts",
+      "source_location": "L5",
+      "target": "validator_defaultvalidator",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "method",
+      "source": "validator_defaultvalidator",
+      "source_file": "validator.ts",
+      "source_location": "L6",
+      "target": "validator_defaultvalidator_verify",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "method",
+      "source": "validator_tokenvalidator",
+      "source_file": "validator.ts",
+      "source_location": "L2",
+      "target": "validator_tokenvalidator_verify",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "INFERRED",
+      "confidence_score": 0.85,
+      "context": "call",
+      "relation": "calls",
+      "source": "service_runauth",
+      "source_file": "service.ts",
+      "source_location": "L5",
+      "target": "validator_defaultvalidator_verify",
+      "weight": 1.0
+    }
+  ],
+  "multigraph": false,
+  "nodes": [
+    {
+      "_callable": true,
+      "_callable_class": true,
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "DefaultValidator",
+      "file_type": "code",
+      "id": "validator_defaultvalidator",
+      "label": "DefaultValidator",
+      "metadata": {
+        "type_path": "DefaultValidator"
+      },
+      "norm_label": "defaultvalidator",
+      "source_file": "validator.ts",
+      "source_location": "L5"
+    },
+    {
+      "_callable": true,
+      "_callable_class": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "validator.ts",
+      "file_type": "code",
+      "id": "validator_tokenvalidator",
+      "label": "TokenValidator",
+      "metadata": {
+        "type_path": "TokenValidator"
+      },
+      "norm_label": "tokenvalidator",
+      "source_file": "validator.ts",
+      "source_location": "L1"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "DefaultValidator",
+      "file_type": "code",
+      "id": "service_runauth",
+      "label": "runAuth()",
+      "norm_label": "runauth()",
+      "source_file": "service.ts",
+      "source_location": "L3"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "DefaultValidator",
+      "file_type": "code",
+      "id": "validator_defaultvalidator_verify",
+      "label": ".verify()",
+      "norm_label": ".verify()",
+      "source_file": "validator.ts",
+      "source_location": "L6"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "validator.ts",
+      "file_type": "code",
+      "id": "validator_tokenvalidator_verify",
+      "label": ".verify()",
+      "norm_label": ".verify()",
+      "source_file": "validator.ts",
+      "source_location": "L2"
+    },
+    {
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "DefaultValidator",
+      "file_type": "code",
+      "id": "service",
+      "label": "service.ts",
+      "norm_label": "service.ts",
+      "source_file": "service.ts",
+      "source_location": "L1"
+    },
+    {
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "DefaultValidator",
+      "file_type": "code",
+      "id": "service_test",
+      "label": "service.test.ts",
+      "norm_label": "service.test.ts",
+      "source_file": "service.test.ts",
+      "source_location": "L1"
+    },
+    {
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "validator.ts",
+      "file_type": "code",
+      "id": "validator",
+      "label": "validator.ts",
+      "norm_label": "validator.ts",
+      "source_file": "validator.ts",
+      "source_location": "L1"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+target/
+.DS_Store
+*.tmp
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/__pycache__/
+*.pyc
+.env

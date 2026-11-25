@@ -1,0 +1,13 @@
+{
+  "repo": "ts_service",
+  "symbols": [
+    {"file": "validator.ts", "name": "TokenValidator"},
+    {"file": "validator.ts", "name": "DefaultValidator"},
+    {"file": "validator.ts", "name": "DefaultValidator.verify"},
+    {"file": "service.ts", "name": "runAuth"}
+  ],
+  "edges": [
+    {"source": "service.ts::runAuth", "target": "validator.ts::DefaultValidator.verify", "relation": "calls"},
+    {"source": "service.test.ts", "target": "service.ts::runAuth", "relation": "calls"}
+  ]
+}

@@ -1,0 +1,13 @@
+[package]
+name = "jev-anchor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jev-core.workspace = true
+jev-judgment.workspace = true
+jev-storage.workspace = true
+jev-symbol.workspace = true
+serde.workspace = true
+thiserror.workspace = true

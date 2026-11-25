@@ -1,0 +1,12 @@
+{
+  "repo": "rust_mini",
+  "symbols": [
+    {"file": "verifier.rs", "name": "Verifier"},
+    {"file": "verifier.rs", "name": "StrictVerifier"},
+    {"file": "verifier.rs", "name": "StrictVerifier::verify"},
+    {"file": "lib.rs", "name": "check_payload"}
+  ],
+  "edges": [
+    {"source": "lib.rs::check_payload", "target": "verifier.rs::StrictVerifier::verify", "relation": "calls"}
+  ]
+}

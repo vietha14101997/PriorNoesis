@@ -1,0 +1,18 @@
+{
+  "repo": "python_auth",
+  "symbols": [
+    {"file": "handlers.py", "name": "JsonHandler"},
+    {"file": "handlers.py", "name": "JsonHandler.process"},
+    {"file": "handlers.py", "name": "create_handler"},
+    {"file": "handlers.py", "name": "validate_token"},
+    {"file": "auth.py", "name": "AuthService"},
+    {"file": "auth.py", "name": "AuthService.authenticate"},
+    {"file": "tests/test_auth.py", "name": "test_authenticate_valid"}
+  ],
+  "edges": [
+    {"source": "auth.py::AuthService.authenticate", "target": "handlers.py::validate_token", "relation": "calls"},
+    {"source": "handlers.py::validate_token", "target": "handlers.py::create_handler", "relation": "calls"},
+    {"source": "handlers.py::validate_token", "target": "handlers.py::JsonHandler.process", "relation": "calls"},
+    {"source": "tests/test_auth.py::test_authenticate_valid", "target": "auth.py::AuthService.authenticate", "relation": "calls"}
+  ]
+}

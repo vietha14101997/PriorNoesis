@@ -1,0 +1,324 @@
+{
+  "directed": false,
+  "graph": {
+    "graphify_version": "0.9.112",
+    "schema_version": 1
+  },
+  "hyperedges": [],
+  "links": [
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "call",
+      "relation": "calls",
+      "source": "auth_authservice_authenticate",
+      "source_file": "auth.py",
+      "source_location": "L8",
+      "target": "handlers_validate_token",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "call",
+      "relation": "calls",
+      "source": "handlers_create_handler",
+      "source_file": "handlers.py",
+      "source_location": "L7",
+      "target": "handlers_jsonhandler",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "call",
+      "relation": "calls",
+      "source": "handlers_validate_token",
+      "source_file": "handlers.py",
+      "source_location": "L11",
+      "target": "handlers_create_handler",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "call",
+      "relation": "calls",
+      "source": "tests_test_auth_test_authenticate_valid",
+      "source_file": "tests/test_auth.py",
+      "source_location": "L5",
+      "target": "auth_authservice",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports",
+      "source": "auth",
+      "source_file": "auth.py",
+      "source_location": "L1",
+      "target": "handlers_validate_token",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports",
+      "source": "tests_test_auth",
+      "source_file": "tests/test_auth.py",
+      "source_location": "L1",
+      "target": "auth_authservice",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports_from",
+      "source": "auth",
+      "source_file": "auth.py",
+      "source_location": "L1",
+      "target": "handlers",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports_from",
+      "source": "tests_test_auth",
+      "source_file": "tests/test_auth.py",
+      "source_location": "L1",
+      "target": "auth",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "auth",
+      "source_file": "auth.py",
+      "source_location": "L4",
+      "target": "auth_authservice",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "handlers",
+      "source_file": "handlers.py",
+      "source_location": "L1",
+      "target": "handlers_jsonhandler",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "handlers",
+      "source_file": "handlers.py",
+      "source_location": "L10",
+      "target": "handlers_validate_token",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "handlers",
+      "source_file": "handlers.py",
+      "source_location": "L6",
+      "target": "handlers_create_handler",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "tests_test_auth",
+      "source_file": "tests/test_auth.py",
+      "source_location": "L4",
+      "target": "tests_test_auth_test_authenticate_valid",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "method",
+      "source": "auth_authservice",
+      "source_file": "auth.py",
+      "source_location": "L5",
+      "target": "auth_authservice_authenticate",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "method",
+      "source": "handlers_jsonhandler",
+      "source_file": "handlers.py",
+      "source_location": "L2",
+      "target": "handlers_jsonhandler_process",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "INFERRED",
+      "confidence_score": 0.85,
+      "context": "call",
+      "relation": "calls",
+      "source": "tests_test_auth_test_authenticate_valid",
+      "source_file": "tests/test_auth.py",
+      "source_location": "L6",
+      "target": "auth_authservice_authenticate",
+      "weight": 1.0
+    }
+  ],
+  "multigraph": false,
+  "nodes": [
+    {
+      "_callable": true,
+      "_callable_class": true,
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "auth.py",
+      "file_type": "code",
+      "id": "auth_authservice",
+      "label": "AuthService",
+      "metadata": {
+        "type_path": "AuthService"
+      },
+      "norm_label": "authservice",
+      "source_file": "auth.py",
+      "source_location": "L4"
+    },
+    {
+      "_callable": true,
+      "_callable_class": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "handlers.py",
+      "file_type": "code",
+      "id": "handlers_jsonhandler",
+      "label": "JsonHandler",
+      "metadata": {
+        "type_path": "JsonHandler"
+      },
+      "norm_label": "jsonhandler",
+      "source_file": "handlers.py",
+      "source_location": "L1"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "_py_return_type": "JsonHandler",
+      "community": 1,
+      "community_name": "handlers.py",
+      "file_type": "code",
+      "id": "handlers_create_handler",
+      "label": "create_handler()",
+      "norm_label": "create_handler()",
+      "source_file": "handlers.py",
+      "source_location": "L6"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "auth.py",
+      "file_type": "code",
+      "id": "auth_authservice_authenticate",
+      "label": ".authenticate()",
+      "norm_label": ".authenticate()",
+      "source_file": "auth.py",
+      "source_location": "L5"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "auth.py",
+      "file_type": "code",
+      "id": "tests_test_auth_test_authenticate_valid",
+      "label": "test_authenticate_valid()",
+      "norm_label": "test_authenticate_valid()",
+      "source_file": "tests/test_auth.py",
+      "source_location": "L4"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "handlers.py",
+      "file_type": "code",
+      "id": "handlers_jsonhandler_process",
+      "label": ".process()",
+      "norm_label": ".process()",
+      "source_file": "handlers.py",
+      "source_location": "L2"
+    },
+    {
+      "_callable": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "handlers.py",
+      "file_type": "code",
+      "id": "handlers_validate_token",
+      "label": "validate_token()",
+      "norm_label": "validate_token()",
+      "source_file": "handlers.py",
+      "source_location": "L10"
+    },
+    {
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "auth.py",
+      "file_type": "code",
+      "id": "auth",
+      "label": "auth.py",
+      "norm_label": "auth.py",
+      "source_file": "auth.py",
+      "source_location": "L1"
+    },
+    {
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "auth.py",
+      "file_type": "code",
+      "id": "tests_test_auth",
+      "label": "test_auth.py",
+      "norm_label": "test_auth.py",
+      "source_file": "tests/test_auth.py",
+      "source_location": "L1"
+    },
+    {
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "handlers.py",
+      "file_type": "code",
+      "id": "handlers",
+      "label": "handlers.py",
+      "norm_label": "handlers.py",
+      "source_file": "handlers.py",
+      "source_location": "L1"
+    }
+  ]
+}

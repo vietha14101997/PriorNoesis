@@ -1,0 +1,51 @@
+{
+  "anchor_hook_silent_claude": {
+    "runs": 10,
+    "median_ms": 145.58,
+    "p95_ms": 157.21,
+    "min_ms": 130.67,
+    "max_ms": 157.21
+  },
+  "anchor_quick_save_compact": {
+    "runs": 10,
+    "median_ms": 133.41,
+    "p95_ms": 144.34,
+    "min_ms": 122.8,
+    "max_ms": 144.34
+  },
+  "jev_lint_strict": {
+    "runs": 10,
+    "median_ms": 120.05,
+    "p95_ms": 149.39,
+    "min_ms": 116.65,
+    "max_ms": 149.39
+  },
+  "memory_recall_10_shards": {
+    "runs": 10,
+    "median_ms": 138.58,
+    "p95_ms": 187.12,
+    "min_ms": 129.48,
+    "max_ms": 187.12
+  },
+  "memory_recall_100_shards": {
+    "runs": 10,
+    "median_ms": 263.5,
+    "p95_ms": 291.43,
+    "min_ms": 241.92,
+    "max_ms": 291.43
+  },
+  "memory_recall_1000_shards": {
+    "runs": 10,
+    "median_ms": 3005.49,
+    "p95_ms": 3165.49,
+    "min_ms": 2922.66,
+    "max_ms": 3165.49
+  },
+  "locate_no_jev_disk_fallback": {
+    "runs": 5,
+    "median_ms": 547.0,
+    "p95_ms": 1946.44,
+    "min_ms": 539.3,
+    "max_ms": 1946.44
+  }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "jev-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jev-anchor.workspace = true
+jev-core.workspace = true
+jev-memory.workspace = true
+jev-storage.workspace = true
+serde.workspace = true
+thiserror.workspace = true

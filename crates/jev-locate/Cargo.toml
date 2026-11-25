@@ -1,0 +1,13 @@
+[package]
+name = "jev-locate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jev-core.workspace = true
+jev-graph.workspace = true
+jev-judgment.workspace = true
+jev-storage.workspace = true
+serde.workspace = true
+thiserror.workspace = true

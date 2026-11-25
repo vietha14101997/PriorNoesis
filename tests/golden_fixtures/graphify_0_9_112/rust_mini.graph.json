@@ -1,0 +1,239 @@
+{
+  "directed": false,
+  "graph": {
+    "graphify_version": "0.9.112",
+    "schema_version": 1
+  },
+  "hyperedges": [],
+  "links": [
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports_from",
+      "source": "lib",
+      "source_file": "lib.rs",
+      "source_location": "L11",
+      "target": "super",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports_from",
+      "source": "lib",
+      "source_file": "lib.rs",
+      "source_location": "L2",
+      "target": "verifier",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "context": "import",
+      "relation": "imports_from",
+      "source": "lib",
+      "source_file": "lib.rs",
+      "source_location": "L2",
+      "target": "verifier_strictverifier",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "lib",
+      "source_file": "lib.rs",
+      "source_location": "L13",
+      "target": "lib_test_check_payload",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "lib",
+      "source_file": "lib.rs",
+      "source_location": "L4",
+      "target": "lib_check_payload",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "verifier",
+      "source_file": "verifier.rs",
+      "source_location": "L1",
+      "target": "verifier_verifier",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "contains",
+      "source": "verifier",
+      "source_file": "verifier.rs",
+      "source_location": "L5",
+      "target": "verifier_strictverifier",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "implements",
+      "source": "verifier_strictverifier",
+      "source_file": "verifier.rs",
+      "source_location": "L7",
+      "target": "verifier_verifier",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "method",
+      "source": "verifier_strictverifier",
+      "source_file": "verifier.rs",
+      "source_location": "L8",
+      "target": "verifier_strictverifier_verify",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "relation": "method",
+      "source": "verifier_verifier",
+      "source_file": "verifier.rs",
+      "source_location": "L2",
+      "target": "verifier_verifier_verify",
+      "weight": 1.0
+    },
+    {
+      "_origin": "ast",
+      "confidence": "INFERRED",
+      "confidence_score": 0.85,
+      "context": "macro_argument_call",
+      "relation": "calls",
+      "source": "lib_test_check_payload",
+      "source_file": "lib.rs",
+      "source_location": "L14",
+      "target": "lib_check_payload",
+      "weight": 1.0
+    }
+  ],
+  "multigraph": false,
+  "nodes": [
+    {
+      "_origin": "ast",
+      "_rust_declaration_count": 1,
+      "community": 0,
+      "community_name": "StrictVerifier",
+      "file_type": "code",
+      "id": "verifier_strictverifier",
+      "label": "StrictVerifier",
+      "norm_label": "strictverifier",
+      "source_file": "verifier.rs",
+      "source_location": "L5"
+    },
+    {
+      "_origin": "ast",
+      "_rust_declaration_count": 1,
+      "community": 0,
+      "community_name": "StrictVerifier",
+      "file_type": "code",
+      "id": "verifier_verifier",
+      "label": "Verifier",
+      "norm_label": "verifier",
+      "source_file": "verifier.rs",
+      "source_location": "L1"
+    },
+    {
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "StrictVerifier",
+      "file_type": "code",
+      "id": "verifier",
+      "label": "verifier.rs",
+      "norm_label": "verifier.rs",
+      "source_file": "verifier.rs",
+      "source_location": "L1"
+    },
+    {
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "StrictVerifier",
+      "file_type": "code",
+      "id": "verifier_strictverifier_verify",
+      "label": ".verify()",
+      "norm_label": ".verify()",
+      "source_file": "verifier.rs",
+      "source_location": "L8"
+    },
+    {
+      "_origin": "ast",
+      "community": 0,
+      "community_name": "StrictVerifier",
+      "file_type": "code",
+      "id": "verifier_verifier_verify",
+      "label": ".verify()",
+      "norm_label": ".verify()",
+      "source_file": "verifier.rs",
+      "source_location": "L2"
+    },
+    {
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "lib.rs",
+      "file_type": "code",
+      "id": "lib",
+      "label": "lib.rs",
+      "norm_label": "lib.rs",
+      "source_file": "lib.rs",
+      "source_location": "L1"
+    },
+    {
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "lib.rs",
+      "file_type": "code",
+      "id": "lib_check_payload",
+      "label": "check_payload()",
+      "norm_label": "check_payload()",
+      "source_file": "lib.rs",
+      "source_location": "L4"
+    },
+    {
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "lib.rs",
+      "file_type": "code",
+      "id": "lib_test_check_payload",
+      "label": "test_check_payload()",
+      "norm_label": "test_check_payload()",
+      "source_file": "lib.rs",
+      "source_location": "L13"
+    },
+    {
+      "community": 1,
+      "community_name": "lib.rs",
+      "external": true,
+      "file_type": "concept",
+      "id": "super",
+      "label": "super",
+      "norm_label": "super",
+      "source_file": "",
+      "type": "external"
+    }
+  ]
+}

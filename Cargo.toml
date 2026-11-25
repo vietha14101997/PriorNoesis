@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jev-core",
+    "crates/jev-storage",
+    "crates/jev-symbol",
+    "crates/jev-judgment",
+    "crates/jev-client",
+    "crates/jev-graph",
+    "crates/jev-locate",
+    "crates/jev-memory",
+    "crates/jev-anchor",
+    "crates/jev-hooks",
+    "crates/jev-cli",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+blake3 = "1.5"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+jev-core = { path = "crates/jev-core" }
+jev-storage = { path = "crates/jev-storage" }
+jev-symbol = { path = "crates/jev-symbol" }
+jev-judgment = { path = "crates/jev-judgment" }
+jev-client = { path = "crates/jev-client" }
+jev-graph = { path = "crates/jev-graph" }
+jev-locate = { path = "crates/jev-locate" }
+jev-memory = { path = "crates/jev-memory" }
+jev-anchor = { path = "crates/jev-anchor" }
+jev-hooks = { path = "crates/jev-hooks" }
