@@ -1,8 +1,10 @@
 use crate::ast_v2::{
-    ast_v2_metadata_compatible, compute_python_ast_v2, has_parse_error_in_subtree_or_scope,
-    is_python_docstring_stmt, AST_V2_NORMALIZER_VER, PYTHON_GRAMMAR_EPOCH,
+    ast_v2_metadata_compatible, compute_python_ast_v2, extract_python_docstring_literal_node,
+    hash_canonical_ast_tokens, has_parse_error_in_subtree_or_scope, AST_V2_NORMALIZER_VER,
+    PYTHON_GRAMMAR_EPOCH,
 };
 use crate::FileCapability;
+use blake3::Hasher;
 use jev_symbol::{
     AnchorState, Fingerprint, ResolveError, ResolvedSymbol, SymbolKey, SymbolResolver,
 };
@@ -56,6 +58,51 @@ pub enum BindingKind {
     Class,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PythonParamKind {
+    PositionalOnly,
+    PositionalOrKeyword,
+    VarPositional,
+    KeywordOnly,
+    VarKeyword,
+}
+
+impl PythonParamKind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::PositionalOnly => b'P',
+            Self::PositionalOrKeyword => b'N',
+            Self::VarPositional => b'V',
+            Self::KeywordOnly => b'K',
+            Self::VarKeyword => b'W',
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonParam {
+    pub name: String,
+    pub kind: PythonParamKind,
+    pub annotation: Option<String>,
+    pub has_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_canonical_hash: Option<String>,
+}
+
+/// Completeness of `resolution_fp` for reverse-dependency invalidation.
+///
+/// Phase 2A.1 emits `ConservativeApproximate` for every symbol. Phase 2A.3's incremental
+/// graph builder MUST enforce conservative reverse-dependency invalidation whenever this
+/// marker is `ConservativeApproximate` (never skip invalidation solely on `resolution_fp`
+/// equality without proving safety).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionMetadataCompleteness {
+    ConservativeApproximate,
+    Complete,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalBinding {
     pub name: String,
@@ -63,6 +110,9 @@ pub struct LocalBinding {
     pub type_hint: Option<String>,
     pub inferred_call: Option<String>,
     pub defined_line: u32,
+    pub defined_byte: usize,
+    pub is_conditional: bool,
+    pub is_overload: bool,
     pub symbol_key: Option<String>,
 }
 
@@ -75,6 +125,27 @@ pub struct PythonScope {
     pub start_line: u32,
     pub end_line: u32,
     pub bindings: Vec<LocalBinding>,
+    pub global_names: Vec<String>,
+    pub nonlocal_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnresolvedReason {
+    NotFound,
+    UnboundBeforeDefinition {
+        scope_id: usize,
+        first_binding_line: u32,
+        first_binding_byte: usize,
+    },
+    DeclaredGlobalNotFound,
+    DeclaredNonlocalNotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameResolution<'a> {
+    Resolved(&'a LocalBinding),
+    Ambiguous(Vec<&'a LocalBinding>),
+    Unresolved(UnresolvedReason),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,16 +158,19 @@ pub struct PythonSymbol {
     pub is_async: bool,
     pub decorators: Vec<String>,
     pub parameters: Vec<String>,
+    pub param_specs: Vec<PythonParam>,
     pub return_annotation: Option<String>,
     pub base_classes: Vec<String>,
     pub docstring: Option<String>,
     pub start_line: u32,
+    pub def_line: u32,
     pub end_line: u32,
     pub start_byte: usize,
     pub end_byte: usize,
     pub has_parse_error: bool,
     pub fingerprint: Option<Fingerprint>,
     pub resolution_fp: String,
+    pub resolution_metadata: ResolutionMetadataCompleteness,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,25 +184,218 @@ pub struct PythonFileExtraction {
     pub parse_error_count: u32,
 }
 
-impl PythonFileExtraction {
-    /// True Python LEGB scope lookup: checks `scope_id`, then walks parent scopes
-    /// skipping any intermediate `ScopeKind::Class` scope (methods do not close over class bodies).
-    pub fn resolve_local_name(&self, scope_id: usize, name: &str) -> Option<&LocalBinding> {
-        let start = self.scopes.get(scope_id)?;
-        if let Some(hit) = start.bindings.iter().rev().find(|b| b.name == name) {
-            return Some(hit);
+#[derive(Debug, Clone, Copy)]
+enum AvailabilityFilter {
+    MaxByte(usize),
+    MaxLine(u32),
+    All,
+}
+
+impl AvailabilityFilter {
+    fn allows(self, b: &LocalBinding) -> bool {
+        match self {
+            Self::MaxByte(byte) => b.defined_byte <= byte,
+            Self::MaxLine(line) => b.defined_line <= line,
+            Self::All => true,
         }
+    }
+}
+
+fn collapse_candidates<'a>(matching: Vec<&'a LocalBinding>) -> NameResolution<'a> {
+    if matching.is_empty() {
+        return NameResolution::Unresolved(UnresolvedReason::NotFound);
+    }
+    let mut active: Vec<&'a LocalBinding> = Vec::new();
+    for b in matching {
+        if !b.is_conditional && !b.is_overload {
+            active.clear();
+            active.push(b);
+        } else {
+            active.push(b);
+        }
+    }
+    if active.len() == 1 {
+        NameResolution::Resolved(active[0])
+    } else {
+        NameResolution::Ambiguous(active)
+    }
+}
+
+impl PythonFileExtraction {
+    /// Static lexical scope approximation (NOT a full Python runtime LEGB/CFG interpreter).
+    ///
+    /// Supported:
+    /// - Lexical ownership vs availability: if a `Function` or `Module` scope owns a local
+    ///   binding for `name` (declared anywhere in that scope), references before the first
+    ///   binding return `Unresolved(UnboundBeforeDefinition)` and NEVER fall back to outer/global.
+    /// - `global` and `nonlocal` declarations.
+    /// - Enclosing `ScopeKind::Class` body skipping for nested functions/methods.
+    /// - Conditional (`if`/`elif`/`else`/`try`/`match`/loops) and `@overload` ambiguity reporting.
+    /// - Exact byte-offset ordering (`ref_byte`) for same-line multi-statement disambiguation.
+    ///
+    /// Unsupported (explicitly out of scope for 2A.1):
+    /// - Comprehension scopes, walrus (`:=`), `del`, dynamic `exec`/`globals()`, full CFG dominance.
+    pub fn resolve_local_name_at_byte(
+        &self,
+        scope_id: usize,
+        name: &str,
+        ref_byte: usize,
+    ) -> NameResolution<'_> {
+        self.resolve_local_name_impl(scope_id, name, AvailabilityFilter::MaxByte(ref_byte))
+    }
+
+    /// Line-based convenience wrapper around `resolve_local_name_at_byte`.
+    /// Prefer `resolve_local_name_at_byte` when multiple statements share one line.
+    pub fn resolve_local_name_at(
+        &self,
+        scope_id: usize,
+        name: &str,
+        ref_line: u32,
+    ) -> NameResolution<'_> {
+        self.resolve_local_name_impl(scope_id, name, AvailabilityFilter::MaxLine(ref_line))
+    }
+
+    fn resolve_in_module(&self, name: &str, filter: AvailabilityFilter) -> Option<NameResolution<'_>> {
+        let mod_scope = self.scopes.first()?;
+        let all_for_name: Vec<&LocalBinding> =
+            mod_scope.bindings.iter().filter(|b| b.name == name).collect();
+        if all_for_name.is_empty() {
+            return None;
+        }
+        let avail: Vec<&LocalBinding> = all_for_name
+            .iter()
+            .copied()
+            .filter(|b| filter.allows(b))
+            .collect();
+        if avail.is_empty() {
+            let first = all_for_name[0];
+            return Some(NameResolution::Unresolved(
+                UnresolvedReason::UnboundBeforeDefinition {
+                    scope_id: mod_scope.id,
+                    first_binding_line: first.defined_line,
+                    first_binding_byte: first.defined_byte,
+                },
+            ));
+        }
+        Some(collapse_candidates(avail))
+    }
+
+    fn resolve_local_name_impl(
+        &self,
+        scope_id: usize,
+        name: &str,
+        filter: AvailabilityFilter,
+    ) -> NameResolution<'_> {
+        let Some(start) = self.scopes.get(scope_id) else {
+            return NameResolution::Unresolved(UnresolvedReason::NotFound);
+        };
+
+        if start.global_names.iter().any(|g| g == name) {
+            let mod_filter = if start.kind == ScopeKind::Function {
+                AvailabilityFilter::All
+            } else {
+                filter
+            };
+            return self
+                .resolve_in_module(name, mod_filter)
+                .unwrap_or(NameResolution::Unresolved(
+                    UnresolvedReason::DeclaredGlobalNotFound,
+                ));
+        }
+
+        if start.nonlocal_names.iter().any(|n| n == name) {
+            let mut cur_parent = start.parent;
+            while let Some(pid) = cur_parent {
+                let Some(scope) = self.scopes.get(pid) else {
+                    break;
+                };
+                if scope.kind == ScopeKind::Module {
+                    break;
+                }
+                if scope.kind == ScopeKind::Function {
+                    if scope.global_names.iter().any(|g| g == name) {
+                        break;
+                    }
+                    let matching: Vec<&LocalBinding> =
+                        scope.bindings.iter().filter(|b| b.name == name).collect();
+                    if !matching.is_empty() {
+                        return collapse_candidates(matching);
+                    }
+                }
+                cur_parent = scope.parent;
+            }
+            return NameResolution::Unresolved(UnresolvedReason::DeclaredNonlocalNotFound);
+        }
+
+        let start_all: Vec<&LocalBinding> =
+            start.bindings.iter().filter(|b| b.name == name).collect();
+        if !start_all.is_empty() {
+            let avail: Vec<&LocalBinding> = start_all
+                .iter()
+                .copied()
+                .filter(|b| filter.allows(b))
+                .collect();
+            if avail.is_empty() {
+                if matches!(start.kind, ScopeKind::Function | ScopeKind::Module) {
+                    let first = start_all[0];
+                    return NameResolution::Unresolved(UnresolvedReason::UnboundBeforeDefinition {
+                        scope_id: start.id,
+                        first_binding_line: first.defined_line,
+                        first_binding_byte: first.defined_byte,
+                    });
+                }
+            } else {
+                return collapse_candidates(avail);
+            }
+        }
+
         let mut cur_parent = start.parent;
         while let Some(pid) = cur_parent {
-            let scope = self.scopes.get(pid)?;
+            let Some(scope) = self.scopes.get(pid) else {
+                break;
+            };
             if scope.kind != ScopeKind::Class {
-                if let Some(hit) = scope.bindings.iter().rev().find(|b| b.name == name) {
-                    return Some(hit);
+                if scope.global_names.iter().any(|g| g == name) {
+                    return self
+                        .resolve_in_module(name, AvailabilityFilter::All)
+                        .unwrap_or(NameResolution::Unresolved(
+                            UnresolvedReason::DeclaredGlobalNotFound,
+                        ));
+                }
+                let matching: Vec<&LocalBinding> =
+                    scope.bindings.iter().filter(|b| b.name == name).collect();
+                if !matching.is_empty() {
+                    if scope.kind == ScopeKind::Module {
+                        let avail: Vec<&LocalBinding> = matching
+                            .iter()
+                            .copied()
+                            .filter(|b| {
+                                if start.kind == ScopeKind::Module {
+                                    filter.allows(b)
+                                } else {
+                                    true
+                                }
+                            })
+                            .collect();
+                        if avail.is_empty() {
+                            let first = matching[0];
+                            return NameResolution::Unresolved(
+                                UnresolvedReason::UnboundBeforeDefinition {
+                                    scope_id: scope.id,
+                                    first_binding_line: first.defined_line,
+                                    first_binding_byte: first.defined_byte,
+                                },
+                            );
+                        }
+                        return collapse_candidates(avail);
+                    }
+                    return collapse_candidates(matching);
                 }
             }
             cur_parent = scope.parent;
         }
-        None
+
+        NameResolution::Unresolved(UnresolvedReason::NotFound)
     }
 }
 
@@ -136,6 +403,12 @@ fn node_text(node: Node<'_>, source: &[u8]) -> String {
     std::str::from_utf8(&source[node.start_byte()..node.end_byte()])
         .unwrap_or("")
         .to_string()
+}
+
+fn canonical_node_hash(node: Node<'_>, source: &[u8]) -> String {
+    let mut hasher = Hasher::new();
+    hash_canonical_ast_tokens(node, source, &mut hasher);
+    hex::encode(&hasher.finalize().as_bytes()[..16])
 }
 
 fn count_parse_errors(node: Node<'_>) -> u32 {
@@ -154,7 +427,7 @@ fn count_parse_errors(node: Node<'_>) -> u32 {
 
 fn strip_string_quotes(raw: &str) -> String {
     let mut s = raw.trim();
-    for prefix in ["r", "u", "b", "f", "fr", "rf", "br", "rb", "R", "U", "B", "F"] {
+    for prefix in ["r", "u", "R", "U"] {
         if let Some(rest) = s.strip_prefix(prefix) {
             if rest.starts_with('"') || rest.starts_with('\'') {
                 s = rest;
@@ -176,9 +449,23 @@ fn extract_block_docstring(block_node: Node<'_>, source: &[u8]) -> Option<String
         if child.kind() == "comment" {
             continue;
         }
-        if is_python_docstring_stmt(child) {
-            let raw = node_text(child.named_child(0)?, source);
-            let cleaned = strip_string_quotes(&raw);
+        if let Some(lit) = extract_python_docstring_literal_node(child, source) {
+            let cleaned = match lit.kind() {
+                "concatenated_string" => {
+                    let mut parts = Vec::new();
+                    let mut c = lit.walk();
+                    for part in lit.named_children(&mut c) {
+                        if part.kind() == "string" {
+                            let seg = strip_string_quotes(&node_text(part, source));
+                            if !seg.is_empty() {
+                                parts.push(seg);
+                            }
+                        }
+                    }
+                    parts.join(" ")
+                }
+                _ => strip_string_quotes(&node_text(lit, source)),
+            };
             return (!cleaned.is_empty()).then_some(cleaned);
         }
         break;
@@ -186,29 +473,79 @@ fn extract_block_docstring(block_node: Node<'_>, source: &[u8]) -> Option<String
     None
 }
 
-fn extract_parameters(params_node: Node<'_>, source: &[u8]) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
+fn extract_parameters(params_node: Node<'_>, source: &[u8]) -> Vec<PythonParam> {
+    let mut out: Vec<PythonParam> = Vec::new();
+    let mut seen_kw_sep = false;
     let mut cursor = params_node.walk();
     for child in params_node.named_children(&mut cursor) {
         match child.kind() {
+            "positional_separator" => {
+                for p in &mut out {
+                    if p.kind == PythonParamKind::PositionalOrKeyword {
+                        p.kind = PythonParamKind::PositionalOnly;
+                    }
+                }
+            }
+            "keyword_separator" => {
+                seen_kw_sep = true;
+            }
             "identifier" => {
-                out.push((node_text(child, source), None));
+                let name = node_text(child, source);
+                if !name.is_empty() {
+                    out.push(PythonParam {
+                        name,
+                        kind: if seen_kw_sep {
+                            PythonParamKind::KeywordOnly
+                        } else {
+                            PythonParamKind::PositionalOrKeyword
+                        },
+                        annotation: None,
+                        has_default: false,
+                        annotation_canonical_hash: None,
+                    });
+                }
             }
             "typed_parameter" => {
                 let mut pname = String::new();
-                let mut ptype = child
-                    .child_by_field_name("type")
-                    .map(|t| node_text(t, source).trim().to_string());
+                let mut kind = if seen_kw_sep {
+                    PythonParamKind::KeywordOnly
+                } else {
+                    PythonParamKind::PositionalOrKeyword
+                };
+                let type_node = child.child_by_field_name("type").or_else(|| {
+                    let mut c2 = child.walk();
+                    let found = child.named_children(&mut c2).find(|s| s.kind() == "type");
+                    found
+                });
+                let ptype = type_node.map(|t| node_text(t, source).trim().to_string());
+                let ptype_hash = type_node.map(|t| canonical_node_hash(t, source));
+
                 let mut c2 = child.walk();
                 for sub in child.named_children(&mut c2) {
-                    if sub.kind() == "identifier" && pname.is_empty() {
-                        pname = node_text(sub, source);
-                    } else if sub.kind() == "type" && ptype.is_none() {
-                        ptype = Some(node_text(sub, source).trim().to_string());
+                    match sub.kind() {
+                        "identifier" if pname.is_empty() => {
+                            pname = node_text(sub, source);
+                        }
+                        "list_splat_pattern" if pname.is_empty() => {
+                            pname = node_text(sub, source).trim_start_matches('*').trim().to_string();
+                            kind = PythonParamKind::VarPositional;
+                            seen_kw_sep = true;
+                        }
+                        "dictionary_splat_pattern" if pname.is_empty() => {
+                            pname = node_text(sub, source).trim_start_matches('*').trim().to_string();
+                            kind = PythonParamKind::VarKeyword;
+                        }
+                        _ => {}
                     }
                 }
                 if !pname.is_empty() {
-                    out.push((pname, ptype));
+                    out.push(PythonParam {
+                        name: pname,
+                        kind,
+                        annotation: ptype,
+                        has_default: false,
+                        annotation_canonical_hash: ptype_hash,
+                    });
                 }
             }
             "default_parameter" | "typed_default_parameter" => {
@@ -216,18 +553,52 @@ fn extract_parameters(params_node: Node<'_>, source: &[u8]) -> Vec<(String, Opti
                     .child_by_field_name("name")
                     .map(|n| node_text(n, source))
                     .unwrap_or_default();
-                let ptype = child
-                    .child_by_field_name("type")
-                    .map(|t| node_text(t, source).trim().to_string());
+                let type_node = child.child_by_field_name("type");
+                let ptype = type_node.map(|t| node_text(t, source).trim().to_string());
+                let ptype_hash = type_node.map(|t| canonical_node_hash(t, source));
                 if !pname.is_empty() {
-                    out.push((pname, ptype));
+                    out.push(PythonParam {
+                        name: pname,
+                        kind: if seen_kw_sep {
+                            PythonParamKind::KeywordOnly
+                        } else {
+                            PythonParamKind::PositionalOrKeyword
+                        },
+                        annotation: ptype,
+                        has_default: true,
+                        annotation_canonical_hash: ptype_hash,
+                    });
                 }
             }
-            "list_splat_pattern" | "dictionary_splat_pattern" => {
-                let raw = node_text(child, source);
-                let clean = raw.trim_start_matches('*').trim().to_string();
+            "list_splat_pattern" => {
+                let clean = node_text(child, source)
+                    .trim_start_matches('*')
+                    .trim()
+                    .to_string();
+                seen_kw_sep = true;
                 if !clean.is_empty() {
-                    out.push((clean, None));
+                    out.push(PythonParam {
+                        name: clean,
+                        kind: PythonParamKind::VarPositional,
+                        annotation: None,
+                        has_default: false,
+                        annotation_canonical_hash: None,
+                    });
+                }
+            }
+            "dictionary_splat_pattern" => {
+                let clean = node_text(child, source)
+                    .trim_start_matches('*')
+                    .trim()
+                    .to_string();
+                if !clean.is_empty() {
+                    out.push(PythonParam {
+                        name: clean,
+                        kind: PythonParamKind::VarKeyword,
+                        annotation: None,
+                        has_default: false,
+                        annotation_canonical_hash: None,
+                    });
                 }
             }
             _ => {}
@@ -238,7 +609,6 @@ fn extract_parameters(params_node: Node<'_>, source: &[u8]) -> Vec<(String, Opti
 
 fn extract_return_callee_hints(block_node: Node<'_>, source: &[u8]) -> Vec<String> {
     fn walk_stmt(node: Node<'_>, source: &[u8], out: &mut Vec<String>) {
-        // Do not descend into nested function/class definitions
         if matches!(node.kind(), "function_definition" | "class_definition") {
             return;
         }
@@ -266,43 +636,136 @@ fn extract_return_callee_hints(block_node: Node<'_>, source: &[u8]) -> Vec<Strin
     hints
 }
 
+fn update_len_prefixed(h: &mut Hasher, bytes: &[u8]) {
+    h.update(&(bytes.len() as u32).to_le_bytes());
+    h.update(bytes);
+}
+
 fn compute_resolution_fp(
     kind: &str,
     qualified_name: &str,
-    decorators: &[String],
-    parameters: &[String],
-    return_annotation: Option<&str>,
+    decorator_hashes: &[String],
+    param_specs: &[PythonParam],
+    return_annotation_hash: Option<&str>,
     base_classes: &[String],
     return_hints: &[String],
 ) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [kind, qualified_name, return_annotation.unwrap_or("")] {
-        h.update(&(part.len() as u32).to_le_bytes());
-        h.update(part.as_bytes());
+    let mut h = Hasher::new();
+    for part in [kind, qualified_name, return_annotation_hash.unwrap_or("")] {
+        update_len_prefixed(&mut h, part.as_bytes());
     }
-    for slice in [decorators, parameters, base_classes, return_hints] {
+    h.update(&(param_specs.len() as u32).to_le_bytes());
+    for p in param_specs {
+        h.update(&[p.kind.tag(), u8::from(p.has_default)]);
+        update_len_prefixed(&mut h, p.name.as_bytes());
+        update_len_prefixed(
+            &mut h,
+            p.annotation_canonical_hash.as_deref().unwrap_or("").as_bytes(),
+        );
+    }
+    for slice in [decorator_hashes, base_classes, return_hints] {
         h.update(&(slice.len() as u32).to_le_bytes());
         for item in slice {
-            h.update(&(item.len() as u32).to_le_bytes());
-            h.update(item.as_bytes());
+            update_len_prefixed(&mut h, item.as_bytes());
         }
     }
     hex::encode(&h.finalize().as_bytes()[..16])
+}
+
+struct SymbolSigInputs {
+    decorator_hashes: Vec<String>,
+    return_annotation_hash: Option<String>,
+}
+
+fn collect_scope_declarations(
+    node: Node<'_>,
+    source: &[u8],
+    global_names: &mut Vec<String>,
+    nonlocal_names: &mut Vec<String>,
+) {
+    if matches!(node.kind(), "function_definition" | "class_definition") {
+        return;
+    }
+    match node.kind() {
+        "global_statement" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if ch.kind() == "identifier" {
+                    let name = node_text(ch, source);
+                    if !name.is_empty() && !global_names.contains(&name) {
+                        global_names.push(name);
+                    }
+                }
+            }
+            return;
+        }
+        "nonlocal_statement" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if ch.kind() == "identifier" {
+                    let name = node_text(ch, source);
+                    if !name.is_empty() && !nonlocal_names.contains(&name) {
+                        nonlocal_names.push(name);
+                    }
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for ch in node.named_children(&mut cursor) {
+        collect_scope_declarations(ch, source, global_names, nonlocal_names);
+    }
+}
+
+fn collect_assignment_target_names(node: Node<'_>, source: &[u8], out: &mut Vec<String>) {
+    match node.kind() {
+        "identifier" => {
+            let name = node_text(node, source);
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+        "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                collect_assignment_target_names(ch, source, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct Extractor<'a> {
     rel_path: &'a str,
     source: &'a [u8],
     symbols: Vec<PythonSymbol>,
+    sig_inputs: Vec<SymbolSigInputs>,
     imports: Vec<PythonImport>,
     scopes: Vec<PythonScope>,
     container_stack: Vec<(String, ScopeKind)>,
     scope_stack: Vec<usize>,
+    branch_depth_stack: Vec<usize>,
+    binding_symbol_links: Vec<(usize, usize, usize)>,
 }
 
 impl<'a> Extractor<'a> {
     fn current_scope_id(&self) -> usize {
         *self.scope_stack.last().unwrap_or(&0)
+    }
+
+    fn is_conditional(&self) -> bool {
+        self.branch_depth_stack.last().copied().unwrap_or(0) > 0
+    }
+
+    fn current_scope_declares_outer(&self, name: &str) -> bool {
+        self.scopes
+            .get(self.current_scope_id())
+            .is_some_and(|sc| {
+                sc.global_names.iter().any(|g| g == name)
+                    || sc.nonlocal_names.iter().any(|n| n == name)
+            })
     }
 
     fn current_container(&self) -> Option<String> {
@@ -319,11 +782,12 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn push_binding(&mut self, binding: LocalBinding) {
+    fn push_binding(&mut self, binding: LocalBinding) -> Option<(usize, usize)> {
         let sid = self.current_scope_id();
-        if let Some(scope) = self.scopes.get_mut(sid) {
-            scope.bindings.push(binding);
-        }
+        let scope = self.scopes.get_mut(sid)?;
+        let idx = scope.bindings.len();
+        scope.bindings.push(binding);
+        Some((sid, idx))
     }
 
     fn walk_block_or_module(&mut self, node: Node<'_>) {
@@ -331,16 +795,28 @@ impl<'a> Extractor<'a> {
         for child in node.named_children(&mut cursor) {
             match child.kind() {
                 "decorated_definition" => self.visit_decorated(child),
-                "class_definition" => self.visit_class(child, child, Vec::new()),
-                "function_definition" => self.visit_function(child, child, Vec::new()),
+                "class_definition" => self.visit_class(child, child, Vec::new(), Vec::new()),
+                "function_definition" => self.visit_function(child, child, Vec::new(), Vec::new()),
                 "import_statement" => self.visit_import(child),
                 "import_from_statement" => self.visit_import_from(child),
                 "expression_statement" => self.visit_expr_stmt(child),
                 "if_statement" | "for_statement" | "while_statement" | "try_statement"
                 | "with_statement" | "match_statement" | "elif_clause" | "else_clause"
-                | "except_clause" | "finally_clause" | "case_clause" | "block" => {
+                | "except_clause" | "finally_clause" | "case_clause" => {
+                    let is_branch = !matches!(child.kind(), "with_statement");
+                    if is_branch {
+                        if let Some(d) = self.branch_depth_stack.last_mut() {
+                            *d += 1;
+                        }
+                    }
                     self.walk_block_or_module(child);
+                    if is_branch {
+                        if let Some(d) = self.branch_depth_stack.last_mut() {
+                            *d = d.saturating_sub(1);
+                        }
+                    }
                 }
+                "block" => self.walk_block_or_module(child),
                 _ => {}
             }
         }
@@ -348,6 +824,7 @@ impl<'a> Extractor<'a> {
 
     fn visit_decorated(&mut self, dec_node: Node<'_>) {
         let mut decorators = Vec::new();
+        let mut decorator_hashes = Vec::new();
         let mut inner_def = None;
         let mut cursor = dec_node.walk();
         for child in dec_node.named_children(&mut cursor) {
@@ -360,6 +837,7 @@ impl<'a> Extractor<'a> {
                         .to_string();
                     if !txt.is_empty() {
                         decorators.push(txt);
+                        decorator_hashes.push(canonical_node_hash(child, self.source));
                     }
                 }
                 "class_definition" | "function_definition" => {
@@ -370,14 +848,20 @@ impl<'a> Extractor<'a> {
         }
         if let Some(def_node) = inner_def {
             if def_node.kind() == "class_definition" {
-                self.visit_class(def_node, dec_node, decorators);
+                self.visit_class(def_node, dec_node, decorators, decorator_hashes);
             } else {
-                self.visit_function(def_node, dec_node, decorators);
+                self.visit_function(def_node, dec_node, decorators, decorator_hashes);
             }
         }
     }
 
-    fn visit_class(&mut self, cls_node: Node<'_>, span_node: Node<'_>, decorators: Vec<String>) {
+    fn visit_class(
+        &mut self,
+        cls_node: Node<'_>,
+        span_node: Node<'_>,
+        decorators: Vec<String>,
+        decorator_hashes: Vec<String>,
+    ) {
         let Some(name_node) = cls_node.child_by_field_name("name") else {
             return;
         };
@@ -420,7 +904,7 @@ impl<'a> Extractor<'a> {
         let resolution_fp = compute_resolution_fp(
             "class",
             &qualified_name,
-            &decorators,
+            &decorator_hashes,
             &[],
             None,
             &base_classes,
@@ -428,17 +912,32 @@ impl<'a> Extractor<'a> {
         );
 
         let start_line = (span_node.start_position().row + 1) as u32;
+        let def_line = (cls_node.start_position().row + 1) as u32;
         let end_line = (span_node.end_position().row + 1) as u32;
+        let defined_byte = span_node.start_byte();
+        let is_conditional = self.is_conditional();
 
-        self.push_binding(LocalBinding {
-            name: name.clone(),
-            kind: BindingKind::Class,
-            type_hint: None,
-            inferred_call: None,
-            defined_line: start_line,
-            symbol_key: Some(key.to_canonical_string()),
+        let sym_idx = self.symbols.len();
+        if !self.current_scope_declares_outer(&name) {
+            if let Some((sid, bidx)) = self.push_binding(LocalBinding {
+                name: name.clone(),
+                kind: BindingKind::Class,
+                type_hint: None,
+                inferred_call: None,
+                defined_line: start_line,
+                defined_byte,
+                is_conditional,
+                is_overload: false,
+                symbol_key: None,
+            }) {
+                self.binding_symbol_links.push((sid, bidx, sym_idx));
+            }
+        }
+
+        self.sig_inputs.push(SymbolSigInputs {
+            decorator_hashes,
+            return_annotation_hash: None,
         });
-
         self.symbols.push(PythonSymbol {
             key,
             qualified_name,
@@ -448,17 +947,26 @@ impl<'a> Extractor<'a> {
             is_async: false,
             decorators,
             parameters: Vec::new(),
+            param_specs: Vec::new(),
             return_annotation: None,
             base_classes,
             docstring,
             start_line,
+            def_line,
             end_line,
             start_byte: span_node.start_byte(),
             end_byte: span_node.end_byte(),
             has_parse_error,
             fingerprint,
             resolution_fp,
+            resolution_metadata: ResolutionMetadataCompleteness::ConservativeApproximate,
         });
+
+        let mut global_names = Vec::new();
+        let mut nonlocal_names = Vec::new();
+        if let Some(b) = body_node {
+            collect_scope_declarations(b, self.source, &mut global_names, &mut nonlocal_names);
+        }
 
         let new_scope_id = self.scopes.len();
         self.scopes.push(PythonScope {
@@ -469,19 +977,29 @@ impl<'a> Extractor<'a> {
             start_line,
             end_line,
             bindings: Vec::new(),
+            global_names,
+            nonlocal_names,
         });
         self.container_stack.push((name, ScopeKind::Class));
         self.scope_stack.push(new_scope_id);
+        self.branch_depth_stack.push(0);
 
         if let Some(b) = body_node {
             self.walk_block_or_module(b);
         }
 
+        self.branch_depth_stack.pop();
         self.scope_stack.pop();
         self.container_stack.pop();
     }
 
-    fn visit_function(&mut self, fn_node: Node<'_>, span_node: Node<'_>, decorators: Vec<String>) {
+    fn visit_function(
+        &mut self,
+        fn_node: Node<'_>,
+        span_node: Node<'_>,
+        decorators: Vec<String>,
+        decorator_hashes: Vec<String>,
+    ) {
         let Some(name_node) = fn_node.child_by_field_name("name") else {
             return;
         };
@@ -499,15 +1017,16 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        let param_pairs = fn_node
+        let param_specs = fn_node
             .child_by_field_name("parameters")
             .map(|p| extract_parameters(p, self.source))
             .unwrap_or_default();
-        let parameters: Vec<String> = param_pairs.iter().map(|(n, _)| n.clone()).collect();
-        let return_annotation = fn_node
-            .child_by_field_name("return_type")
+        let parameters: Vec<String> = param_specs.iter().map(|p| p.name.clone()).collect();
+        let return_node = fn_node.child_by_field_name("return_type");
+        let return_annotation = return_node
             .map(|r| node_text(r, self.source).trim().to_string())
             .filter(|s| !s.is_empty());
+        let return_annotation_hash = return_node.map(|r| canonical_node_hash(r, self.source));
 
         let body_node = fn_node.child_by_field_name("body");
         let docstring = body_node.and_then(|b| extract_block_docstring(b, self.source));
@@ -540,25 +1059,43 @@ impl<'a> Extractor<'a> {
         let resolution_fp = compute_resolution_fp(
             &kind,
             &qualified_name,
-            &decorators,
-            &parameters,
-            return_annotation.as_deref(),
+            &decorator_hashes,
+            &param_specs,
+            return_annotation_hash.as_deref(),
             &[],
             &return_hints,
         );
 
         let start_line = (span_node.start_position().row + 1) as u32;
+        let def_line = (fn_node.start_position().row + 1) as u32;
         let end_line = (span_node.end_position().row + 1) as u32;
+        let defined_byte = span_node.start_byte();
+        let is_conditional = self.is_conditional();
+        let is_overload = decorators
+            .iter()
+            .any(|d| d == "overload" || d.ends_with(".overload"));
 
-        self.push_binding(LocalBinding {
-            name: name.clone(),
-            kind: BindingKind::Function,
-            type_hint: return_annotation.clone(),
-            inferred_call: None,
-            defined_line: start_line,
-            symbol_key: Some(key.to_canonical_string()),
+        let sym_idx = self.symbols.len();
+        if !self.current_scope_declares_outer(&name) {
+            if let Some((sid, bidx)) = self.push_binding(LocalBinding {
+                name: name.clone(),
+                kind: BindingKind::Function,
+                type_hint: return_annotation.clone(),
+                inferred_call: None,
+                defined_line: start_line,
+                defined_byte,
+                is_conditional,
+                is_overload,
+                symbol_key: None,
+            }) {
+                self.binding_symbol_links.push((sid, bidx, sym_idx));
+            }
+        }
+
+        self.sig_inputs.push(SymbolSigInputs {
+            decorator_hashes,
+            return_annotation_hash,
         });
-
         self.symbols.push(PythonSymbol {
             key,
             qualified_name,
@@ -568,30 +1105,42 @@ impl<'a> Extractor<'a> {
             is_async,
             decorators,
             parameters,
+            param_specs: param_specs.clone(),
             return_annotation,
             base_classes: Vec::new(),
             docstring,
             start_line,
+            def_line,
             end_line,
             start_byte: span_node.start_byte(),
             end_byte: span_node.end_byte(),
             has_parse_error,
             fingerprint,
             resolution_fp,
+            resolution_metadata: ResolutionMetadataCompleteness::ConservativeApproximate,
         });
 
         let new_scope_id = self.scopes.len();
         let mut bindings = Vec::new();
-        for (pname, ptype) in param_pairs {
+        for p in param_specs {
             bindings.push(LocalBinding {
-                name: pname,
+                name: p.name,
                 kind: BindingKind::Parameter,
-                type_hint: ptype,
+                type_hint: p.annotation,
                 inferred_call: None,
-                defined_line: start_line,
+                defined_line: def_line,
+                defined_byte: fn_node.start_byte(),
+                is_conditional: false,
+                is_overload: false,
                 symbol_key: None,
             });
         }
+        let mut global_names = Vec::new();
+        let mut nonlocal_names = Vec::new();
+        if let Some(b) = body_node {
+            collect_scope_declarations(b, self.source, &mut global_names, &mut nonlocal_names);
+        }
+
         self.scopes.push(PythonScope {
             id: new_scope_id,
             parent: Some(self.current_scope_id()),
@@ -600,20 +1149,26 @@ impl<'a> Extractor<'a> {
             start_line,
             end_line,
             bindings,
+            global_names,
+            nonlocal_names,
         });
         self.container_stack.push((name, ScopeKind::Function));
         self.scope_stack.push(new_scope_id);
+        self.branch_depth_stack.push(0);
 
         if let Some(b) = body_node {
             self.walk_block_or_module(b);
         }
 
+        self.branch_depth_stack.pop();
         self.scope_stack.pop();
         self.container_stack.pop();
     }
 
     fn visit_import(&mut self, node: Node<'_>) {
         let line = (node.start_position().row + 1) as u32;
+        let defined_byte = node.start_byte();
+        let is_conditional = self.is_conditional();
         let mut names = Vec::new();
         let mut cursor = node.walk();
         for ch in node.named_children(&mut cursor) {
@@ -622,14 +1177,19 @@ impl<'a> Extractor<'a> {
                     let mod_name = node_text(ch, self.source);
                     let bound = mod_name.split('.').next().unwrap_or(&mod_name).to_string();
                     names.push((mod_name.clone(), None));
-                    self.push_binding(LocalBinding {
-                        name: bound,
-                        kind: BindingKind::Import,
-                        type_hint: None,
-                        inferred_call: None,
-                        defined_line: line,
-                        symbol_key: None,
-                    });
+                    if !self.current_scope_declares_outer(&bound) {
+                        self.push_binding(LocalBinding {
+                            name: bound,
+                            kind: BindingKind::Import,
+                            type_hint: None,
+                            inferred_call: None,
+                            defined_line: line,
+                            defined_byte,
+                            is_conditional,
+                            is_overload: false,
+                            symbol_key: None,
+                        });
+                    }
                 }
                 "aliased_import" => {
                     let orig = ch
@@ -644,14 +1204,19 @@ impl<'a> Extractor<'a> {
                         .unwrap_or_else(|| orig.split('.').next().unwrap_or(&orig).to_string());
                     if !orig.is_empty() {
                         names.push((orig, alias));
-                        self.push_binding(LocalBinding {
-                            name: bound,
-                            kind: BindingKind::Import,
-                            type_hint: None,
-                            inferred_call: None,
-                            defined_line: line,
-                            symbol_key: None,
-                        });
+                        if !self.current_scope_declares_outer(&bound) {
+                            self.push_binding(LocalBinding {
+                                name: bound,
+                                kind: BindingKind::Import,
+                                type_hint: None,
+                                inferred_call: None,
+                                defined_line: line,
+                                defined_byte,
+                                is_conditional,
+                                is_overload: false,
+                                symbol_key: None,
+                            });
+                        }
                     }
                 }
                 _ => {}
@@ -667,6 +1232,8 @@ impl<'a> Extractor<'a> {
 
     fn visit_import_from(&mut self, node: Node<'_>) {
         let line = (node.start_position().row + 1) as u32;
+        let defined_byte = node.start_byte();
+        let is_conditional = self.is_conditional();
         let mut relative_level = 0usize;
         let mut module: Option<String> = None;
         let mut names = Vec::new();
@@ -689,14 +1256,19 @@ impl<'a> Extractor<'a> {
                 "dotted_name" => {
                     let item = node_text(ch, self.source);
                     names.push((item.clone(), None));
-                    self.push_binding(LocalBinding {
-                        name: item,
-                        kind: BindingKind::Import,
-                        type_hint: None,
-                        inferred_call: None,
-                        defined_line: line,
-                        symbol_key: None,
-                    });
+                    if !self.current_scope_declares_outer(&item) {
+                        self.push_binding(LocalBinding {
+                            name: item,
+                            kind: BindingKind::Import,
+                            type_hint: None,
+                            inferred_call: None,
+                            defined_line: line,
+                            defined_byte,
+                            is_conditional,
+                            is_overload: false,
+                            symbol_key: None,
+                        });
+                    }
                 }
                 "aliased_import" => {
                     let orig = ch
@@ -709,14 +1281,19 @@ impl<'a> Extractor<'a> {
                     let bound = alias.clone().unwrap_or_else(|| orig.clone());
                     if !orig.is_empty() {
                         names.push((orig, alias));
-                        self.push_binding(LocalBinding {
-                            name: bound,
-                            kind: BindingKind::Import,
-                            type_hint: None,
-                            inferred_call: None,
-                            defined_line: line,
-                            symbol_key: None,
-                        });
+                        if !self.current_scope_declares_outer(&bound) {
+                            self.push_binding(LocalBinding {
+                                name: bound,
+                                kind: BindingKind::Import,
+                                type_hint: None,
+                                inferred_call: None,
+                                defined_line: line,
+                                defined_byte,
+                                is_conditional,
+                                is_overload: false,
+                                symbol_key: None,
+                            });
+                        }
                     }
                 }
                 "wildcard_import" => {
@@ -733,50 +1310,91 @@ impl<'a> Extractor<'a> {
         });
     }
 
+    fn visit_assignment_node(&mut self, assign_node: Node<'_>) {
+        let line = (assign_node.start_position().row + 1) as u32;
+        let defined_byte = assign_node.start_byte();
+        let is_conditional = self.is_conditional();
+        let left = assign_node.child_by_field_name("left");
+        let right = assign_node.child_by_field_name("right");
+        let type_hint = assign_node
+            .child_by_field_name("type")
+            .map(|t| node_text(t, self.source).trim().to_string());
+        let inferred_call = right.and_then(|r| {
+            if r.kind() == "call" {
+                r.child_by_field_name("function")
+                    .map(|f| node_text(f, self.source).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        });
+
+        if let Some(lhs) = left {
+            if lhs.kind() == "identifier" {
+                let name = node_text(lhs, self.source);
+                if !name.is_empty() && !self.current_scope_declares_outer(&name) {
+                    self.push_binding(LocalBinding {
+                        name,
+                        kind: if type_hint.is_some() {
+                            BindingKind::AnnotatedVar
+                        } else {
+                            BindingKind::LocalVar
+                        },
+                        type_hint,
+                        inferred_call,
+                        defined_line: line,
+                        defined_byte,
+                        is_conditional,
+                        is_overload: false,
+                        symbol_key: None,
+                    });
+                }
+            } else {
+                let mut targets = Vec::new();
+                collect_assignment_target_names(lhs, self.source, &mut targets);
+                for name in targets {
+                    if !self.current_scope_declares_outer(&name) {
+                        self.push_binding(LocalBinding {
+                            name,
+                            kind: BindingKind::LocalVar,
+                            type_hint: None,
+                            inferred_call: None,
+                            defined_line: line,
+                            defined_byte,
+                            is_conditional,
+                            is_overload: false,
+                            symbol_key: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(rhs) = right {
+            if rhs.kind() == "assignment" {
+                self.visit_assignment_node(rhs);
+            }
+        }
+    }
+
     fn visit_expr_stmt(&mut self, expr_stmt: Node<'_>) {
         let mut cursor = expr_stmt.walk();
         for ch in expr_stmt.named_children(&mut cursor) {
             if ch.kind() == "assignment" {
-                let line = (ch.start_position().row + 1) as u32;
-                let left = ch.child_by_field_name("left");
-                let right = ch.child_by_field_name("right");
-                let type_hint = ch
-                    .child_by_field_name("type")
-                    .map(|t| node_text(t, self.source).trim().to_string());
-                let inferred_call = right.and_then(|r| {
-                    if r.kind() == "call" {
-                        r.child_by_field_name("function")
-                            .map(|f| node_text(f, self.source).trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(lhs) = left {
-                    if lhs.kind() == "identifier" {
-                        let name = node_text(lhs, self.source);
-                        if !name.is_empty() {
-                            self.push_binding(LocalBinding {
-                                name,
-                                kind: if type_hint.is_some() {
-                                    BindingKind::AnnotatedVar
-                                } else {
-                                    BindingKind::LocalVar
-                                },
-                                type_hint,
-                                inferred_call,
-                                defined_line: line,
-                                symbol_key: None,
-                            });
-                        }
-                    }
-                }
+                self.visit_assignment_node(ch);
             }
         }
     }
 }
 
-fn disambiguate_duplicate_symbols(symbols: &mut [PythonSymbol]) {
+/// Disambiguate duplicate `(container, name, kind)` symbols within one file.
+///
+/// Signatures include `is_async`, AST-canonicalized `decorators`, structured `param_specs`
+/// (kind, name, default flag, literal-safe canonical annotation hash), and canonicalized
+/// `return_annotation`. When two symbols have identical signatures (for example, conditional
+/// `if/else` definitions), an occurrence ordinal (`_1`, `_2`, ...) is appended; this ordinal
+/// guarantees snapshot-local identity only, not durable cross-revision identity.
+fn disambiguate_duplicate_symbols(symbols: &mut [PythonSymbol], sig_inputs: &[SymbolSigInputs]) {
     let mut counts: HashMap<(Option<String>, String, String), usize> = HashMap::new();
     for sym in symbols.iter() {
         let k = (sym.container.clone(), sym.name.clone(), sym.kind.clone());
@@ -784,23 +1402,38 @@ fn disambiguate_duplicate_symbols(symbols: &mut [PythonSymbol]) {
     }
 
     let mut seen_sigs: HashMap<String, usize> = HashMap::new();
-    for sym in symbols.iter_mut() {
+    for (idx, sym) in symbols.iter_mut().enumerate() {
         let k = (sym.container.clone(), sym.name.clone(), sym.kind.clone());
         if counts.get(&k).copied().unwrap_or(0) > 1 {
-            let mut h = blake3::Hasher::new();
-            for d in &sym.decorators {
-                h.update(d.as_bytes());
-                h.update(b"|");
+            let mut h = Hasher::new();
+            h.update(&[u8::from(sym.is_async)]);
+            if let Some(inp) = sig_inputs.get(idx) {
+                h.update(&(inp.decorator_hashes.len() as u32).to_le_bytes());
+                for dh in &inp.decorator_hashes {
+                    update_len_prefixed(&mut h, dh.as_bytes());
+                }
+                h.update(&(sym.param_specs.len() as u32).to_le_bytes());
+                for p in &sym.param_specs {
+                    h.update(&[p.kind.tag(), u8::from(p.has_default)]);
+                    update_len_prefixed(&mut h, p.name.as_bytes());
+                    update_len_prefixed(
+                        &mut h,
+                        p.annotation_canonical_hash.as_deref().unwrap_or("").as_bytes(),
+                    );
+                }
+                update_len_prefixed(
+                    &mut h,
+                    inp.return_annotation_hash
+                        .as_deref()
+                        .unwrap_or("")
+                        .as_bytes(),
+                );
             }
-            for p in &sym.parameters {
-                h.update(p.as_bytes());
-                h.update(b",");
-            }
-            h.update(b"->");
-            h.update(sym.return_annotation.as_deref().unwrap_or("").as_bytes());
             let base_sig = hex::encode(&h.finalize().as_bytes()[..4]);
             let dup_idx = {
-                let entry = seen_sigs.entry(format!("{}:{}:{}", sym.qualified_name, sym.kind, base_sig)).or_insert(0);
+                let entry = seen_sigs
+                    .entry(format!("{}:{}:{}", sym.qualified_name, sym.kind, base_sig))
+                    .or_insert(0);
                 let cur = *entry;
                 *entry += 1;
                 cur
@@ -845,10 +1478,15 @@ pub fn extract_python_file(rel_path: &str, source_bytes: &[u8]) -> PythonFileExt
     let parse_error_count = count_parse_errors(root);
     let total_lines = String::from_utf8_lossy(source_bytes).lines().count().max(1) as u32;
 
+    let mut mod_global = Vec::new();
+    let mut mod_nonlocal = Vec::new();
+    collect_scope_declarations(root, source_bytes, &mut mod_global, &mut mod_nonlocal);
+
     let mut extractor = Extractor {
         rel_path,
         source: source_bytes,
         symbols: Vec::new(),
+        sig_inputs: Vec::new(),
         imports: Vec::new(),
         scopes: vec![PythonScope {
             id: 0,
@@ -858,13 +1496,29 @@ pub fn extract_python_file(rel_path: &str, source_bytes: &[u8]) -> PythonFileExt
             start_line: 1,
             end_line: total_lines,
             bindings: Vec::new(),
+            global_names: mod_global,
+            nonlocal_names: mod_nonlocal,
         }],
         container_stack: Vec::new(),
         scope_stack: vec![0],
+        branch_depth_stack: vec![0],
+        binding_symbol_links: Vec::new(),
     };
 
     extractor.walk_block_or_module(root);
-    disambiguate_duplicate_symbols(&mut extractor.symbols);
+    disambiguate_duplicate_symbols(&mut extractor.symbols, &extractor.sig_inputs);
+
+    // Sync canonical post-disambiguation SymbolKey onto every linked LocalBinding.
+    for (scope_id, binding_idx, sym_idx) in extractor.binding_symbol_links {
+        if let (Some(scope), Some(sym)) = (
+            extractor.scopes.get_mut(scope_id),
+            extractor.symbols.get(sym_idx),
+        ) {
+            if let Some(binding) = scope.bindings.get_mut(binding_idx) {
+                binding.symbol_key = Some(sym.key.to_canonical_string());
+            }
+        }
+    }
 
     let parse_status = if parse_error_count == 0 {
         ParseStatus::Ok

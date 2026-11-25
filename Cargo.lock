@@ -1110,6 +1110,7 @@ dependencies = [
  "jev-storage",
  "jev-symbol",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tree-sitter",

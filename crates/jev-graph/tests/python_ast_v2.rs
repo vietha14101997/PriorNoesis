@@ -1,8 +1,10 @@
 use jev_graph::python::{
-    extract_python_file, verify_python_symbol_ast_v2, BindingKind, ParseStatus, PythonAstResolver,
-    ScopeKind,
+    extract_python_file, verify_python_symbol_ast_v2, BindingKind, NameResolution, ParseStatus,
+    PythonAstResolver, PythonParamKind, ResolutionMetadataCompleteness, ScopeKind,
+    UnresolvedReason,
 };
 use jev_symbol::{AnchorState, ResolveError, SymbolKey, SymbolResolver};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
@@ -12,6 +14,10 @@ fn repo_root() -> PathBuf {
         .parent()
         .unwrap()
         .to_path_buf()
+}
+
+fn require_external_fixtures() -> bool {
+    std::env::var("JEV_REQUIRE_EXTERNAL_FIXTURES").as_deref() == Ok("1")
 }
 
 #[test]
@@ -32,7 +38,12 @@ fn extracts_python_auth_golden_fixture_symbols_and_capability() {
     let h_names: Vec<&str> = h_ext.symbols.iter().map(|s| s.qualified_name.as_str()).collect();
     assert_eq!(
         h_names,
-        vec!["JsonHandler", "JsonHandler.process", "create_handler", "validate_token"]
+        vec![
+            "JsonHandler",
+            "JsonHandler.process",
+            "create_handler",
+            "validate_token"
+        ]
     );
     let create_sym = h_ext
         .symbols
@@ -48,7 +59,11 @@ fn extracts_python_auth_golden_fixture_symbols_and_capability() {
         .iter()
         .find(|sc| sc.kind == ScopeKind::Function && sc.name == "validate_token")
         .unwrap();
-    let handler_bind = h_ext.resolve_local_name(val_scope.id, "handler").unwrap();
+    let NameResolution::Resolved(handler_bind) =
+        h_ext.resolve_local_name_at(val_scope.id, "handler", val_scope.end_line)
+    else {
+        panic!("expected handler binding to resolve");
+    };
     assert_eq!(handler_bind.kind, BindingKind::LocalVar);
     assert_eq!(handler_bind.inferred_call.as_deref(), Some("create_handler"));
 
@@ -67,36 +82,56 @@ fn extracts_python_auth_golden_fixture_symbols_and_capability() {
 #[test]
 fn mutation_py_indent_shift_changes_ast_v2_fingerprint() {
     let root = repo_root();
-    let a = std::fs::read(root.join("tests/golden_fixtures/mutations/py_indent_shift_a.py")).unwrap();
-    let b = std::fs::read(root.join("tests/golden_fixtures/mutations/py_indent_shift_b.py")).unwrap();
+    let a =
+        std::fs::read(root.join("tests/golden_fixtures/mutations/py_indent_shift_a.py")).unwrap();
+    let b =
+        std::fs::read(root.join("tests/golden_fixtures/mutations/py_indent_shift_b.py")).unwrap();
 
     let ext_a = extract_python_file("py_indent_shift.py", &a);
     let ext_b = extract_python_file("py_indent_shift.py", &b);
-    let fp_a = ext_a.symbols[0].fingerprint.as_ref().unwrap().as_storage_string();
-    let fp_b = ext_b.symbols[0].fingerprint.as_ref().unwrap().as_storage_string();
+    let fp_a = ext_a.symbols[0]
+        .fingerprint
+        .as_ref()
+        .unwrap()
+        .as_storage_string();
+    let fp_b = ext_b.symbols[0]
+        .fingerprint
+        .as_ref()
+        .unwrap()
+        .as_storage_string();
 
     assert!(fp_a.starts_with("ast-v2:python:1:1:"));
-    assert_ne!(fp_a, fp_b, "indentation shift alters control flow and MUST change ast-v2");
+    assert_ne!(
+        fp_a, fp_b,
+        "indentation shift alters control flow and MUST change ast-v2"
+    );
 }
 
 #[test]
 fn mutation_py_return_type_swap_changes_ast_v2_and_resolution_fp() {
     let root = repo_root();
-    let a = std::fs::read(root.join("tests/golden_fixtures/mutations/py_return_type_swap_a.py")).unwrap();
-    let b = std::fs::read(root.join("tests/golden_fixtures/mutations/py_return_type_swap_b.py")).unwrap();
+    let a = std::fs::read(root.join("tests/golden_fixtures/mutations/py_return_type_swap_a.py"))
+        .unwrap();
+    let b = std::fs::read(root.join("tests/golden_fixtures/mutations/py_return_type_swap_b.py"))
+        .unwrap();
 
     let ext_a = extract_python_file("ret.py", &a);
     let ext_b = extract_python_file("ret.py", &b);
 
     assert_ne!(ext_a.symbols[0].fingerprint, ext_b.symbols[0].fingerprint);
-    assert_ne!(ext_a.symbols[0].resolution_fp, ext_b.symbols[0].resolution_fp);
+    assert_ne!(
+        ext_a.symbols[0].resolution_fp,
+        ext_b.symbols[0].resolution_fp
+    );
 }
 
 #[test]
 fn mutation_syntax_error_mid_edit_is_verification_unavailable() {
     let root = repo_root();
-    let broken =
-        std::fs::read(root.join("tests/golden_fixtures/mutations/syntax_error_mid_edit.py")).unwrap();
+    let broken = std::fs::read(
+        root.join("tests/golden_fixtures/mutations/syntax_error_mid_edit.py"),
+    )
+    .unwrap();
     let ext = extract_python_file("syntax_error_mid_edit.py", &broken);
     assert_ne!(ext.parse_status, ParseStatus::Ok);
     assert!(ext.parse_error_count > 0);
@@ -259,16 +294,24 @@ def parse(x: str) -> str: ...
     assert_eq!(inner_m.container.as_deref(), Some("Outer.Inner"));
     assert_eq!(inner_m.kind, "method");
 
-    // True Python LEGB: inside Outer.Inner.method, `GLOBAL_VAL` resolves to module scope,
-    // while `CLASS_ATTR` inside enclosing `Outer` class scope is NOT visible lexically!
     let method_scope = ext
         .scopes
         .iter()
         .find(|sc| sc.kind == ScopeKind::Function && sc.name == "method")
         .unwrap();
-    assert!(ext.resolve_local_name(method_scope.id, "x").is_some());
-    assert!(ext.resolve_local_name(method_scope.id, "GLOBAL_VAL").is_some());
-    assert!(ext.resolve_local_name(method_scope.id, "CLASS_ATTR").is_none());
+    assert!(matches!(
+        ext.resolve_local_name_at(method_scope.id, "x", method_scope.end_line),
+        NameResolution::Resolved(_)
+    ));
+    assert!(matches!(
+        ext.resolve_local_name_at(method_scope.id, "GLOBAL_VAL", method_scope.end_line),
+        NameResolution::Resolved(_)
+    ));
+    assert!(matches!(
+        ext.resolve_local_name_at(method_scope.id, "CLASS_ATTR", method_scope.end_line),
+        NameResolution::Unresolved(UnresolvedReason::NotFound)
+    ));
+
     // Overloads & property/setter get distinct sig_hashes
     let vals: Vec<_> = ext.symbols.iter().filter(|s| s.name == "val").collect();
     assert_eq!(vals.len(), 2);
@@ -302,7 +345,7 @@ def parse(x: str) -> str: ...
     assert_eq!(resolved.key, exact_key);
     assert_eq!(resolved.start_line, vals[0].start_line);
 
-    // Verify LEGB skips Class scope when outer function defines `outer_var` and class defines `class_var`
+    // Verify skipping Class scope when outer function defines `outer_var` and class defines `class_var`
     let legb_src = br#"
 def outer_fn():
     outer_var = 1
@@ -317,8 +360,14 @@ def outer_fn():
         .iter()
         .find(|sc| sc.kind == ScopeKind::Function && sc.name == "inner_m")
         .unwrap();
-    assert!(legb_ext.resolve_local_name(inner_m_scope.id, "outer_var").is_some());
-    assert!(legb_ext.resolve_local_name(inner_m_scope.id, "class_var").is_none());
+    assert!(matches!(
+        legb_ext.resolve_local_name_at(inner_m_scope.id, "outer_var", inner_m_scope.end_line),
+        NameResolution::Resolved(_)
+    ));
+    assert!(matches!(
+        legb_ext.resolve_local_name_at(inner_m_scope.id, "class_var", inner_m_scope.end_line),
+        NameResolution::Unresolved(UnresolvedReason::NotFound)
+    ));
 }
 
 #[test]
@@ -332,7 +381,11 @@ fn epoch_and_family_mismatch_returns_verification_unavailable() {
         sig_hash: None,
     };
     let ext = extract_python_file("hello.py", src);
-    let fp = ext.symbols[0].fingerprint.as_ref().unwrap().as_storage_string();
+    let fp = ext.symbols[0]
+        .fingerprint
+        .as_ref()
+        .unwrap()
+        .as_storage_string();
 
     assert_eq!(
         verify_python_symbol_ast_v2("hello.py", src, &key, Some(&fp)),
@@ -358,12 +411,438 @@ fn epoch_and_family_mismatch_returns_verification_unavailable() {
 }
 
 #[test]
+fn p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects() {
+    // 1. Plain, raw, unicode, concatenated plain docstrings stay invariant
+    let plain_a = b"def f():\n    \"\"\"doc A\"\"\"\n    return 1\n";
+    let plain_b = b"def f():\n    r\"\"\"doc B\"\"\"\n    return 1\n";
+    let plain_u = b"def f():\n    u\"doc C\"\n    return 1\n";
+    let concat_plain = b"def f():\n    \"doc1 \" \"doc2\"\n    return 1\n";
+    let paren_plain = b"def f():\n    (\"paren doc\")\n    return 1\n";
+
+    let ext_a = extract_python_file("d.py", plain_a);
+    let ext_b = extract_python_file("d.py", plain_b);
+    let ext_u = extract_python_file("d.py", plain_u);
+    let ext_c = extract_python_file("d.py", concat_plain);
+    let ext_p = extract_python_file("d.py", paren_plain);
+
+    assert_eq!(ext_a.symbols[0].docstring.as_deref(), Some("doc A"));
+    assert_eq!(ext_b.symbols[0].docstring.as_deref(), Some("doc B"));
+    assert_eq!(ext_u.symbols[0].docstring.as_deref(), Some("doc C"));
+    assert_eq!(ext_c.symbols[0].docstring.as_deref(), Some("doc1 doc2"));
+    assert_eq!(ext_p.symbols[0].docstring.as_deref(), Some("paren doc"));
+
+    assert_eq!(ext_a.symbols[0].fingerprint, ext_b.symbols[0].fingerprint);
+    assert_eq!(ext_a.symbols[0].fingerprint, ext_u.symbols[0].fingerprint);
+    assert_eq!(ext_a.symbols[0].fingerprint, ext_c.symbols[0].fingerprint);
+    assert_eq!(ext_a.symbols[0].fingerprint, ext_p.symbols[0].fingerprint);
+
+    // 2. F-string with side effect MUST NOT be stripped as docstring
+    let fstr_a = b"def f():\n    f\"{side_effect()}\"\n    return 1\n";
+    let fstr_b = b"def f():\n    f\"{other_effect()}\"\n    return 1\n";
+    let ext_fa = extract_python_file("d.py", fstr_a);
+    let ext_fb = extract_python_file("d.py", fstr_b);
+    assert_eq!(ext_fa.symbols[0].docstring, None);
+    assert_ne!(ext_a.symbols[0].fingerprint, ext_fa.symbols[0].fingerprint);
+    assert_ne!(
+        ext_fa.symbols[0].fingerprint,
+        ext_fb.symbols[0].fingerprint
+    );
+
+    // 3. Bytes literal (b"raw") and f-string without interpolation are NOT CPython docstrings
+    let bytes_lit = b"def f():\n    b\"raw bytes\"\n    return 1\n";
+    let ext_bytes = extract_python_file("d.py", bytes_lit);
+    assert_eq!(ext_bytes.symbols[0].docstring, None);
+    assert_ne!(
+        ext_a.symbols[0].fingerprint,
+        ext_bytes.symbols[0].fingerprint
+    );
+
+    // 4. Concatenated string containing an f-string segment MUST NOT be stripped
+    let concat_fstr = b"def f():\n    \"doc1 \" f\"{side_effect()}\"\n    return 1\n";
+    let ext_cf = extract_python_file("d.py", concat_fstr);
+    assert_eq!(ext_cf.symbols[0].docstring, None);
+    assert_ne!(ext_c.symbols[0].fingerprint, ext_cf.symbols[0].fingerprint);
+
+    // 5. Parenthesized 1-tuple ("doc",) and (f"{x()}") MUST NOT be stripped
+    let paren_tuple = b"def f():\n    (\"doc\",)\n    return 1\n";
+    let paren_fstr = b"def f():\n    (f\"{side_effect()}\")\n    return 1\n";
+    let ext_pt = extract_python_file("d.py", paren_tuple);
+    let ext_pf = extract_python_file("d.py", paren_fstr);
+    assert_eq!(ext_pt.symbols[0].docstring, None);
+    assert_eq!(ext_pf.symbols[0].docstring, None);
+    assert_ne!(ext_a.symbols[0].fingerprint, ext_pt.symbols[0].fingerprint);
+    assert_ne!(ext_a.symbols[0].fingerprint, ext_pf.symbols[0].fingerprint);
+}
+
+#[test]
+fn p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys() {
+    let src = br#"
+from typing import overload
+
+class PropOwner:
+    @property
+    def val(self) -> int:
+        return 1
+
+    @val.setter
+    def val(self, v: int) -> None:
+        self._v = v
+
+@overload
+def parse(x: int) -> bool: ...
+
+@overload
+def parse(x: str) -> bool: ...
+
+if True:
+    class Config:
+        pass
+else:
+    class Config:
+        pass
+"#;
+    let ext = extract_python_file("integrity.py", src);
+    let sym_keys: BTreeSet<String> = ext
+        .symbols
+        .iter()
+        .map(|s| s.key.to_canonical_string())
+        .collect();
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("integrity.py"), src).unwrap();
+    let resolver = PythonAstResolver;
+
+    let mut checked_links = 0usize;
+    for scope in &ext.scopes {
+        for binding in &scope.bindings {
+            if let Some(ref sk) = binding.symbol_key {
+                assert!(
+                    sym_keys.contains(sk),
+                    "dangling LocalBinding.symbol_key '{}' not found in symbols {:?}",
+                    sk,
+                    sym_keys
+                );
+                // Also verify sig_hash is present for disambiguated bindings
+                if matches!(binding.name.as_str(), "val" | "parse" | "Config") {
+                    assert!(
+                        sk.matches('#').count() >= 2,
+                        "expected disambiguated sig_hash in '{}'",
+                        sk
+                    );
+                }
+                let parsed = SymbolKey::from_canonical_string(sk)
+                    .expect("canonical key must parse");
+                let resolved = resolver
+                    .resolve(tmp.path(), &parsed)
+                    .expect("linked binding key must resolve unambiguously");
+                assert_eq!(resolved.key.to_canonical_string(), *sk);
+                checked_links += 1;
+            }
+        }
+    }
+    assert!(checked_links >= 7);
+}
+
+#[test]
+fn p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity() {
+    // 1. Lexical ownership vs availability + same-line byte offset
+    let src_own = br#"
+x = 10
+
+def bad():
+    y = x
+    x = 20
+    return y
+
+def same_line_bad():
+    y = x; x = 20
+
+def same_line_ok():
+    x = 20; y = x
+"#;
+    let ext_own = extract_python_file("own.py", src_own);
+    let bad_sc = ext_own
+        .scopes
+        .iter()
+        .find(|s| s.name == "bad")
+        .unwrap();
+    let y_eq_x_line = 5;
+    assert!(matches!(
+        ext_own.resolve_local_name_at(bad_sc.id, "x", y_eq_x_line),
+        NameResolution::Unresolved(UnresolvedReason::UnboundBeforeDefinition { .. })
+    ));
+
+    let same_bad_sc = ext_own
+        .scopes
+        .iter()
+        .find(|s| s.name == "same_line_bad")
+        .unwrap();
+    let src_own_str = std::str::from_utf8(src_own).unwrap();
+    let byte_y_bad = src_own_str.find("y = x; x = 20").unwrap();
+    assert!(matches!(
+        ext_own.resolve_local_name_at_byte(same_bad_sc.id, "x", byte_y_bad),
+        NameResolution::Unresolved(UnresolvedReason::UnboundBeforeDefinition { .. })
+    ));
+
+    let same_ok_sc = ext_own
+        .scopes
+        .iter()
+        .find(|s| s.name == "same_line_ok")
+        .unwrap();
+    let byte_y_ok = src_own_str.rfind("y = x").unwrap();
+    assert!(matches!(
+        ext_own.resolve_local_name_at_byte(same_ok_sc.id, "x", byte_y_ok),
+        NameResolution::Resolved(b) if b.defined_line == same_ok_sc.end_line
+    ));
+
+    // 2. global / nonlocal / destructuring / conditional ambiguity
+    let src_lex = br#"
+g = 1
+
+def outer():
+    g = 2
+    n = 3
+    def inner():
+        global g
+        nonlocal n
+        g = 99
+        n = 88
+        return g + n
+    a, [b, *rest] = make_pair()
+    if True:
+        h = 1
+    else:
+        h = 2
+    after_branch = h
+    h = 3
+    after_uncond = h
+"#;
+    let ext_lex = extract_python_file("lex.py", src_lex);
+    let inner_sc = ext_lex.scopes.iter().find(|s| s.name == "inner").unwrap();
+    let outer_sc = ext_lex.scopes.iter().find(|s| s.name == "outer").unwrap();
+
+    // `global g` resolves to module scope (line 2), NOT outer's `g = 2`
+    assert!(matches!(
+        ext_lex.resolve_local_name_at(inner_sc.id, "g", inner_sc.end_line),
+        NameResolution::Resolved(b) if b.defined_line == 2
+    ));
+    // `nonlocal n` resolves to outer's `n = 3`
+    assert!(matches!(
+        ext_lex.resolve_local_name_at(inner_sc.id, "n", inner_sc.end_line),
+        NameResolution::Resolved(b) if b.defined_line == 6
+    ));
+    // Destructuring binds `a`, `b`, `rest` with inferred_call == None
+    for unpacked in ["a", "b", "rest"] {
+        assert!(matches!(
+            ext_lex.resolve_local_name_at(outer_sc.id, unpacked, 14),
+            NameResolution::Resolved(b) if b.inferred_call.is_none()
+        ));
+    }
+    // Conditional if/else bindings yield Ambiguous; subsequent unconditional assignment resolves!
+    assert!(matches!(
+        ext_lex.resolve_local_name_at(outer_sc.id, "h", 18),
+        NameResolution::Ambiguous(cands) if cands.len() == 2
+    ));
+    assert!(matches!(
+        ext_lex.resolve_local_name_at(outer_sc.id, "h", 20),
+        NameResolution::Resolved(b) if b.defined_line == 19
+    ));
+}
+
+#[test]
+fn p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace() {
+    let order_a = br#"
+from typing import overload, Literal
+
+@overload
+def parse(x: int | str) -> bool: ...
+
+@overload
+def parse(x: Literal["a | b"]) -> bool: ...
+
+@overload
+def parse(x: Literal["   "]) -> bool: ...
+"#;
+    let order_b_ws_changed = br#"
+from typing import overload, Literal
+
+@overload
+def parse(x: Literal["   "]) -> bool: ...
+
+@overload
+def parse(x: int|str) -> bool: ...
+
+@overload
+def parse(x: Literal["a | b"]) -> bool: ...
+"#;
+    let literal_ws_mutated = br#"
+from typing import overload, Literal
+
+@overload
+def parse(x: int | str) -> bool: ...
+
+@overload
+def parse(x: Literal["a|b"]) -> bool: ...
+
+@overload
+def parse(x: Literal[" "]) -> bool: ...
+"#;
+
+    let ext_a = extract_python_file("ov.py", order_a);
+    let ext_b = extract_python_file("ov.py", order_b_ws_changed);
+    let ext_m = extract_python_file("ov.py", literal_ws_mutated);
+
+    let sig_map = |ext: &jev_graph::python::PythonFileExtraction| -> BTreeMap<String, String> {
+        ext.symbols
+            .iter()
+            .map(|s| {
+                (
+                    s.param_specs[0].annotation.clone().unwrap(),
+                    s.key.sig_hash.clone().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    let map_a = sig_map(&ext_a);
+    let map_b = sig_map(&ext_b);
+    let map_m = sig_map(&ext_m);
+
+    // Distinct sig_hashes for all 3 overloads
+    assert_eq!(map_a.values().collect::<BTreeSet<_>>().len(), 3);
+    // Outer formatting whitespace (`int | str` vs `int|str`) and reordering preserve sig_hashes
+    assert_eq!(map_a["int | str"], map_b["int|str"]);
+    assert_eq!(map_a["Literal[\"a | b\"]"], map_b["Literal[\"a | b\"]"]);
+    assert_eq!(map_a["Literal[\"   \"]"], map_b["Literal[\"   \"]"]);
+    // Interior whitespace inside string literals MUST change sig_hash
+    assert_ne!(map_a["Literal[\"a | b\"]"], map_m["Literal[\"a|b\"]"]);
+    assert_ne!(map_a["Literal[\"   \"]"], map_m["Literal[\" \"]"]);
+
+    // Parameter kinds (/, *, *args, **kwargs, default) produce distinct sig_hashes
+    let kinds_src = br#"
+def k(a: int, /, b: int = 1, *, c: int, *args: str, **kwargs: bytes): ...
+def k(a: int, b: int = 1, *, c: int, *args: str, **kwargs: bytes): ...
+"#;
+    let ext_k = extract_python_file("kinds.py", kinds_src);
+    assert_eq!(ext_k.symbols[0].param_specs[0].kind, PythonParamKind::PositionalOnly);
+    assert_eq!(ext_k.symbols[0].param_specs[1].kind, PythonParamKind::PositionalOrKeyword);
+    assert!(ext_k.symbols[0].param_specs[1].has_default);
+    assert_eq!(ext_k.symbols[0].param_specs[2].kind, PythonParamKind::KeywordOnly);
+    assert_eq!(ext_k.symbols[0].param_specs[3].kind, PythonParamKind::VarPositional);
+    assert_eq!(ext_k.symbols[0].param_specs[4].kind, PythonParamKind::VarKeyword);
+    assert_ne!(ext_k.symbols[0].key.sig_hash, ext_k.symbols[1].key.sig_hash);
+}
+
+#[test]
+fn p1_ir_01_conservative_resolution_metadata_marker() {
+    let a = b"def make():\n    obj = JsonHandler()\n    return obj\n";
+    let b = b"def make():\n    obj = XmlHandler()\n    return obj\n";
+    let ext_a = extract_python_file("ir.py", a);
+    let ext_b = extract_python_file("ir.py", b);
+    assert_eq!(
+        ext_a.symbols[0].resolution_metadata,
+        ResolutionMetadataCompleteness::ConservativeApproximate
+    );
+    assert_eq!(
+        ext_b.symbols[0].resolution_metadata,
+        ResolutionMetadataCompleteness::ConservativeApproximate
+    );
+    assert_ne!(ext_a.symbols[0].fingerprint, ext_b.symbols[0].fingerprint);
+}
+
+#[test]
+fn vg_2a1_01_differential_symbol_parity_python_auth_ground_truth_and_graphify() {
+    let root = repo_root();
+    let repo_dir = root.join("tests/golden_fixtures/sample_repos/python_auth");
+
+    // 1. Compare directly against ground_truth.json (all 7 symbols including tests/test_auth.py)
+    let gt: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_dir.join("ground_truth.json")).unwrap(),
+    )
+    .unwrap();
+
+    let mut expected_gt = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    for item in gt["symbols"].as_array().unwrap() {
+        let f = item["file"].as_str().unwrap().to_string();
+        let n = item["name"].as_str().unwrap().to_string();
+        files.insert(f.clone());
+        expected_gt.insert((f, n));
+    }
+    assert_eq!(expected_gt.len(), 7);
+
+    let mut actual_by_file = BTreeMap::new();
+    let mut actual_gt = BTreeSet::new();
+    for rel in &files {
+        let bytes = std::fs::read(repo_dir.join(rel)).unwrap();
+        let ext = extract_python_file(rel, &bytes);
+        assert_eq!(ext.parse_status, ParseStatus::Ok);
+        for sym in &ext.symbols {
+            actual_gt.insert((rel.clone(), sym.qualified_name.clone()));
+        }
+        actual_by_file.insert(rel.clone(), ext);
+    }
+    assert_eq!(
+        actual_gt, expected_gt,
+        "100% symbol parity required against python_auth/ground_truth.json"
+    );
+
+    // 2. Compare directly against Graphify 0.9.112 python_auth.graph.json
+    let graph: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            root.join("tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut matched_callable = 0usize;
+    for node in graph["nodes"].as_array().unwrap() {
+        if node.get("_callable").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let sfile = node["source_file"].as_str().unwrap();
+        let loc_line: u32 = node["source_location"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches('L')
+            .parse()
+            .unwrap();
+        let label = node["label"].as_str().unwrap();
+        let clean_name = label.trim_start_matches('.').trim_end_matches("()");
+        let ext = &actual_by_file[sfile];
+        let hit = ext
+            .symbols
+            .iter()
+            .find(|s| s.name == clean_name && s.def_line == loc_line)
+            .unwrap_or_else(|| {
+                panic!("missed Graphify node {sfile}:{clean_name}@L{loc_line}")
+            });
+        if let Some(ret) = node.get("_py_return_type").and_then(|v| v.as_str()) {
+            assert_eq!(hit.return_annotation.as_deref(), Some(ret));
+        }
+        matched_callable += 1;
+    }
+    assert_eq!(matched_callable, 7);
+}
+
+#[test]
 fn real_world_v133_python_scripts_parse_cleanly_and_deterministically() {
     let scripts_dir = repo_root()
         .parent()
         .unwrap()
         .join("jev-suite-installer/scripts");
     if !scripts_dir.is_dir() {
+        if require_external_fixtures() {
+            panic!(
+                "JEV_REQUIRE_EXTERNAL_FIXTURES=1 but missing {}",
+                scripts_dir.display()
+            );
+        }
+        eprintln!(
+            "SKIPPED_EXTERNAL_FIXTURE: missing {}",
+            scripts_dir.display()
+        );
         return;
     }
     let mut checked = 0usize;
@@ -386,4 +865,80 @@ fn real_world_v133_python_scripts_parse_cleanly_and_deterministically() {
         checked += 1;
     }
     assert!(checked >= 4);
+}
+
+#[test]
+fn vg_2a1_01_differential_symbol_parity_v133_scripts_against_graphify() {
+    let scripts_dir = repo_root()
+        .parent()
+        .unwrap()
+        .join("jev-suite-installer/scripts");
+    if !scripts_dir.is_dir() {
+        if require_external_fixtures() {
+            panic!(
+                "JEV_REQUIRE_EXTERNAL_FIXTURES=1 but missing {}",
+                scripts_dir.display()
+            );
+        }
+        eprintln!(
+            "SKIPPED_EXTERNAL_FIXTURE: missing {}",
+            scripts_dir.display()
+        );
+        return;
+    }
+
+    let graph: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            repo_root().join("tests/golden_fixtures/graphify_0_9_112/jev_suite_v133_scripts.graph.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut extracted = BTreeMap::new();
+    for ent in std::fs::read_dir(&scripts_dir).unwrap() {
+        let p = ent.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) != Some("py") {
+            continue;
+        }
+        let fname = p.file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&p).unwrap();
+        extracted.insert(fname.clone(), extract_python_file(&fname, &bytes));
+    }
+
+    let mut expected_count = 0usize;
+    let mut matched = 0usize;
+    for node in graph["nodes"].as_array().unwrap() {
+        let sfile = node
+            .get("source_file")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !sfile.ends_with(".py") {
+            continue;
+        }
+        if node.get("_callable").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        expected_count += 1;
+        let loc_line: u32 = node["source_location"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches('L')
+            .parse()
+            .unwrap();
+        let label = node["label"].as_str().unwrap();
+        let clean_name = label.trim_start_matches('.').trim_end_matches("()");
+        let ext = &extracted[sfile];
+        if ext
+            .symbols
+            .iter()
+            .any(|s| s.name == clean_name && s.def_line == loc_line)
+        {
+            matched += 1;
+        } else {
+            panic!("missed Graphify v1.3.3 callable node {sfile}:{clean_name}@L{loc_line}");
+        }
+    }
+    assert_eq!(expected_count, 248);
+    assert_eq!(matched, expected_count);
 }

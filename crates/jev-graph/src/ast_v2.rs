@@ -89,18 +89,135 @@ pub fn is_allowlisted_python_pragma(comment_text: &str) -> Option<String> {
     }
 }
 
-/// Detect Python docstring statement (`expression_statement` whose sole named child is a string literal).
-pub fn is_python_docstring_stmt(node: Node<'_>) -> bool {
+fn has_interpolation_descendant(node: Node<'_>) -> bool {
+    if node.kind() == "interpolation" {
+        return true;
+    }
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            if has_interpolation_descendant(cursor.node()) {
+                return true;
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn is_plain_python_string_node(node: Node<'_>, source: &[u8]) -> bool {
+    match node.kind() {
+        "string" => {
+            if has_interpolation_descendant(node) {
+                return false;
+            }
+            let Some(raw) = source.get(node.start_byte()..node.end_byte()) else {
+                return false;
+            };
+            let Some(quote_idx) = raw.iter().position(|b| *b == b'"' || *b == b'\'') else {
+                return false;
+            };
+            let prefix = &raw[..quote_idx];
+            matches!(prefix, b"" | b"r" | b"R" | b"u" | b"U")
+        }
+        "concatenated_string" => {
+            let mut cursor = node.walk();
+            let mut count = 0usize;
+            for ch in node.named_children(&mut cursor) {
+                if ch.kind() == "comment" {
+                    continue;
+                }
+                count += 1;
+                if !is_plain_python_string_node(ch, source) {
+                    return false;
+                }
+            }
+            count > 0
+        }
+        _ => false,
+    }
+}
+
+/// Extract the underlying plain Python `str` literal node if `node` is a valid docstring
+/// statement (no `f`/`b`/`t` prefixes, no interpolation, and conservative parenthesized handling).
+pub(crate) fn extract_python_docstring_literal_node<'a>(
+    node: Node<'a>,
+    source: &[u8],
+) -> Option<Node<'a>> {
     if node.kind() != "expression_statement" {
-        return false;
+        return None;
     }
-    if node.named_child_count() != 1 {
-        return false;
+    let mut cursor = node.walk();
+    let exprs: Vec<Node<'a>> = node
+        .named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect();
+    if exprs.len() != 1 {
+        return None;
     }
-    matches!(
-        node.named_child(0).map(|c| c.kind()),
-        Some("string" | "concatenated_string")
-    )
+    let expr = exprs[0];
+    match expr.kind() {
+        "string" | "concatenated_string" => {
+            is_plain_python_string_node(expr, source).then_some(expr)
+        }
+        "parenthesized_expression" => {
+            let mut c_all = expr.walk();
+            if expr.children(&mut c_all).any(|c| c.kind() == ",") {
+                return None;
+            }
+            let mut c_named = expr.walk();
+            let inners: Vec<Node<'a>> = expr
+                .named_children(&mut c_named)
+                .filter(|c| c.kind() != "comment")
+                .collect();
+            if inners.len() != 1 {
+                return None;
+            }
+            let inner = inners[0];
+            (matches!(inner.kind(), "string" | "concatenated_string")
+                && is_plain_python_string_node(inner, source))
+            .then_some(inner)
+        }
+        _ => None,
+    }
+}
+
+/// Detect Python docstring statement (`expression_statement` whose sole expression is a plain `str`
+/// literal without `f`/`b`/`t` prefixes or interpolation).
+pub fn is_python_docstring_stmt(node: Node<'_>, source: &[u8]) -> bool {
+    extract_python_docstring_literal_node(node, source).is_some()
+}
+
+/// Hash AST tokens for signature/type/decorator canonicalization, ignoring formatting whitespace
+/// and comments while preserving significant whitespace inside string literals.
+pub(crate) fn hash_canonical_ast_tokens(node: Node<'_>, source: &[u8], hasher: &mut Hasher) {
+    if node.kind() == "comment" {
+        return;
+    }
+    if node.child_count() == 0 {
+        let tok = &source[node.start_byte()..node.end_byte()];
+        if !matches!(node.kind(), "string_content" | "escape_sequence")
+            && tok.iter().all(|b| b.is_ascii_whitespace())
+        {
+            return;
+        }
+        write_frame(hasher, b"T", node.kind().as_bytes());
+        write_frame(hasher, b"V", tok);
+        return;
+    }
+    write_frame(hasher, b"N(", node.kind().as_bytes());
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            hash_canonical_ast_tokens(cursor.node(), source, hasher);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    hasher.update(b")N");
 }
 
 fn serialize_node(
@@ -149,7 +266,7 @@ fn serialize_node(
         let mut emitted_non_doc_stmt = false;
         for (fname, child) in children_vec {
             if !skipped_docstring && child.kind() != "comment" {
-                if is_python_docstring_stmt(child) {
+                if is_python_docstring_stmt(child, source) {
                     skipped_docstring = true;
                     continue;
                 }
