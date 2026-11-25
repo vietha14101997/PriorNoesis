@@ -1,21 +1,21 @@
 {
-  "git_head_sha": "feaecb29d38950790ad4b5367266c8e8bed8c41f",
-  "git_tree_sha": "00a05ab8578b03433bf76f773dd3cbceda5da4bc",
+  "git_head_sha": "ea436a4f8a932d65c95f86b8dd04ac5905ee47dd",
+  "git_tree_sha": "9c66e6da52631d8324e5dc36c0e77f9a0e5cef1f",
   "jev_suite_installer_scripts": {
     "edges": 621,
     "extracted_edges": 618,
     "files": 4,
     "full_build": {
-      "max_ms": 302.881,
-      "median_ms": 296.707,
-      "min_ms": 296.06,
-      "p95_ms": 302.881,
+      "max_ms": 306.048,
+      "median_ms": 294.316,
+      "min_ms": 289.502,
+      "p95_ms": 306.048,
       "raw_samples_ms": [
-        302.881,
-        299.665,
-        296.707,
-        296.06,
-        296.506
+        306.048,
+        296.972,
+        293.638,
+        289.502,
+        294.316
       ],
       "runs": 5
     },
@@ -31,24 +31,28 @@
     "nodes": 10,
     "unresolved_references": 0
   },
+  "summary_conventions": {
+    "median": "conventional_even_average",
+    "p95": "nearest_rank_ceil_p_n_minus_1"
+  },
   "synthetic_50_module_repo": {
     "core_mutation": {
       "timing": {
-        "max_ms": 1.009,
-        "median_ms": 0.944,
-        "min_ms": 0.837,
-        "p95_ms": 1.009,
+        "max_ms": 1.021,
+        "median_ms": 0.859,
+        "min_ms": 0.83,
+        "p95_ms": 1.021,
         "raw_samples_ms": [
-          0.945,
-          0.881,
-          0.872,
-          0.837,
-          0.923,
-          0.958,
-          1.009,
-          0.883,
-          0.944,
-          0.977
+          0.914,
+          0.856,
+          0.861,
+          0.903,
+          0.83,
+          1.021,
+          0.887,
+          0.833,
+          0.853,
+          0.83
         ],
         "runs": 10
       },
@@ -61,21 +65,21 @@
     },
     "core_no_op": {
       "timing": {
-        "max_ms": 0.464,
-        "median_ms": 0.369,
-        "min_ms": 0.344,
-        "p95_ms": 0.464,
+        "max_ms": 0.401,
+        "median_ms": 0.359,
+        "min_ms": 0.333,
+        "p95_ms": 0.401,
         "raw_samples_ms": [
-          0.464,
-          0.373,
-          0.369,
-          0.354,
-          0.348,
-          0.361,
-          0.372,
+          0.362,
           0.371,
-          0.364,
-          0.344
+          0.384,
+          0.34,
+          0.333,
+          0.401,
+          0.356,
+          0.354,
+          0.395,
+          0.334
         ],
         "runs": 10
       },
@@ -88,42 +92,42 @@
     },
     "files": 50,
     "full_build": {
-      "max_ms": 4.928,
-      "median_ms": 4.297,
-      "min_ms": 4.215,
-      "p95_ms": 4.928,
+      "max_ms": 4.396,
+      "median_ms": 4.171,
+      "min_ms": 3.941,
+      "p95_ms": 4.396,
       "raw_samples_ms": [
-        4.245,
-        4.215,
-        4.285,
-        4.246,
-        4.297,
-        4.312,
-        4.252,
-        4.405,
-        4.369,
-        4.928
+        3.945,
+        3.941,
+        4.101,
+        4.197,
+        4.145,
+        4.393,
+        4.396,
+        3.977,
+        4.389,
+        4.255
       ],
       "runs": 10
     },
     "incremental_equals_full_verified": true,
     "leaf_mutation": {
       "timing": {
-        "max_ms": 0.511,
-        "median_ms": 0.463,
-        "min_ms": 0.432,
-        "p95_ms": 0.511,
+        "max_ms": 0.564,
+        "median_ms": 0.469,
+        "min_ms": 0.424,
+        "p95_ms": 0.564,
         "raw_samples_ms": [
-          0.458,
-          0.452,
-          0.473,
+          0.551,
           0.511,
-          0.45,
-          0.432,
-          0.44,
+          0.564,
+          0.438,
+          0.424,
+          0.437,
+          0.47,
+          0.53,
           0.468,
-          0.465,
-          0.463
+          0.447
         ],
         "runs": 10
       },
