@@ -1,9 +1,20 @@
 #[cfg(feature = "lang-python")]
 pub mod ast_v2;
+pub mod ir;
 #[cfg(feature = "lang-python")]
 pub mod python;
+#[cfg(feature = "lang-python")]
+pub mod python_ir;
 pub mod unified;
 
+pub use ir::{
+    EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr,
+    IncrementalUpdateReport, InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError,
+    IrNode, IrResolutionCompleteness, NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind,
+    UnresolvedRefReason, UnresolvedReference,
+};
+#[cfg(feature = "lang-python")]
+pub use python_ir::PythonGraphBuilder;
 pub use unified::UnifiedSymbolResolver;
 
 use jev_symbol::NodeId;
@@ -15,7 +26,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum RelationKind {
     Calls = 0,
@@ -26,7 +37,7 @@ pub enum RelationKind {
     RationaleFor = 5,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Confidence {
     Extracted = 0,

@@ -1,0 +1,473 @@
+use crate::{Confidence, FileCapability, RelationKind};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeIdentityKind {
+    Module,
+    Symbol,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrIdentityStability {
+    DurableCanonical,
+    SnapshotOrdinalOnly,
+}
+
+#[cfg(feature = "lang-python")]
+impl From<crate::python::IdentityStability> for IrIdentityStability {
+    fn from(value: crate::python::IdentityStability) -> Self {
+        match value {
+            crate::python::IdentityStability::DurableCanonical => Self::DurableCanonical,
+            crate::python::IdentityStability::SnapshotOrdinalOnly => Self::SnapshotOrdinalOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrResolutionCompleteness {
+    ConservativeApproximate,
+    Complete,
+}
+
+#[cfg(feature = "lang-python")]
+impl From<crate::python::ResolutionMetadataCompleteness> for IrResolutionCompleteness {
+    fn from(value: crate::python::ResolutionMetadataCompleteness) -> Self {
+        match value {
+            crate::python::ResolutionMetadataCompleteness::ConservativeApproximate => {
+                Self::ConservativeApproximate
+            }
+            crate::python::ResolutionMetadataCompleteness::Complete => Self::Complete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IrNode {
+    pub canonical_key: String,
+    pub file_path: String,
+    pub module_name: String,
+    pub container: Option<String>,
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub identity_kind: NodeIdentityKind,
+    pub identity_stability: IrIdentityStability,
+    pub has_parse_error: bool,
+    pub ast_v2_fp: Option<String>,
+    pub resolution_fp: String,
+    pub docstring: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeProvenanceKind {
+    // Extracted (direct syntactic / lexical / explicit import)
+    ExplicitImportModule,
+    ExplicitFromImportSymbol,
+    RelativeImportModule,
+    RelativeFromImportSymbol,
+    LexicalDirectCall,
+    ImportedDirectCall,
+    ModuleQualifiedCall,
+    SelfDirectMethodCall,
+    ExplicitClassBase,
+    LexicalSymbolReference,
+    ImportedSymbolReference,
+    DecoratorReference,
+    TypeAnnotationReference,
+    DocstringRationale,
+
+    // Inferred (static inference — never promoted to Extracted)
+    ReExportChainImport,
+    WildcardImportResolution,
+    ConstructorBindingMethodDispatch,
+    TypeAnnotationMethodDispatch,
+    ReturnTypeMethodDispatch,
+    InferredReturnCalleeMethodDispatch,
+    InheritedMethodDispatch,
+    SuperMethodDispatch,
+    LocalCallableAlias,
+    OverloadImplementationDispatch,
+}
+
+impl EdgeProvenanceKind {
+    pub const fn expected_confidence(self) -> Confidence {
+        match self {
+            Self::ExplicitImportModule
+            | Self::ExplicitFromImportSymbol
+            | Self::RelativeImportModule
+            | Self::RelativeFromImportSymbol
+            | Self::LexicalDirectCall
+            | Self::ImportedDirectCall
+            | Self::ModuleQualifiedCall
+            | Self::SelfDirectMethodCall
+            | Self::ExplicitClassBase
+            | Self::LexicalSymbolReference
+            | Self::ImportedSymbolReference
+            | Self::DecoratorReference
+            | Self::TypeAnnotationReference
+            | Self::DocstringRationale => Confidence::Extracted,
+
+            Self::ReExportChainImport
+            | Self::WildcardImportResolution
+            | Self::ConstructorBindingMethodDispatch
+            | Self::TypeAnnotationMethodDispatch
+            | Self::ReturnTypeMethodDispatch
+            | Self::InferredReturnCalleeMethodDispatch
+            | Self::InheritedMethodDispatch
+            | Self::SuperMethodDispatch
+            | Self::LocalCallableAlias
+            | Self::OverloadImplementationDispatch => Confidence::Inferred,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EdgeProvenance {
+    pub kind: EdgeProvenanceKind,
+    pub site_file: String,
+    pub site_line: u32,
+    pub evidence: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IrEdge {
+    pub src: String,
+    pub dst: String,
+    pub relation: RelationKind,
+    pub confidence: Confidence,
+    pub provenance: EdgeProvenance,
+}
+
+impl IrEdge {
+    pub fn new(
+        src: impl Into<String>,
+        dst: impl Into<String>,
+        relation: RelationKind,
+        kind: EdgeProvenanceKind,
+        site_file: impl Into<String>,
+        site_line: u32,
+        evidence: Vec<String>,
+    ) -> Self {
+        Self {
+            src: src.into(),
+            dst: dst.into(),
+            relation,
+            confidence: kind.expected_confidence(),
+            provenance: EdgeProvenance {
+                kind,
+                site_file: site_file.into(),
+                site_line,
+                evidence,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnresolvedRefKind {
+    Import,
+    Call,
+    Inheritance,
+    Reference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnresolvedRefReason {
+    ExternalOrMissingModule,
+    SymbolNotFoundInModule,
+    UnboundName,
+    DynamicReceiver,
+    DynamicCallee,
+    AmbiguousTarget { candidates: Vec<String> },
+    SnapshotOrdinalOnlyTarget { candidates: Vec<String> },
+    ParseErrorInSite,
+    WildcardSourceUnavailable,
+    ReExportCycle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct UnresolvedReference {
+    pub file: String,
+    pub enclosing_symbol: Option<String>,
+    pub line: u32,
+    pub kind: UnresolvedRefKind,
+    pub raw_target: String,
+    pub reason: UnresolvedRefReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIrSummary {
+    pub rel_path: String,
+    pub module_name: String,
+    pub content_blake3: String,
+    pub body_fp: String,
+    pub resolution_fp: String,
+    pub resolution_completeness: IrResolutionCompleteness,
+    pub has_wildcard_import: bool,
+    pub parse_error_count: u32,
+    pub capability: FileCapability,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReverseDependencyIndex {
+    pub forward_deps: BTreeMap<String, BTreeSet<String>>,
+    pub reverse_deps: BTreeMap<String, BTreeSet<String>>,
+    pub unresolved_module_waiters: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ReverseDependencyIndex {
+    pub fn rebuild_from_forward(&mut self) {
+        self.reverse_deps.clear();
+        for (file, deps) in &self.forward_deps {
+            for dep in deps {
+                if dep != file {
+                    self.reverse_deps
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert(file.clone());
+                }
+            }
+        }
+    }
+
+    pub fn direct_dependents(&self, rel_path: &str) -> BTreeSet<String> {
+        self.reverse_deps.get(rel_path).cloned().unwrap_or_default()
+    }
+
+    pub fn direct_dependencies(&self, rel_path: &str) -> BTreeSet<String> {
+        self.forward_deps.get(rel_path).cloned().unwrap_or_default()
+    }
+
+    pub fn transitive_dependents(&self, rel_path: &str) -> BTreeSet<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for dep in self.direct_dependents(rel_path) {
+            if dep != rel_path && visited.insert(dep.clone()) {
+                queue.push_back(dep);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(nexts) = self.reverse_deps.get(&cur) {
+                for nxt in nexts {
+                    if nxt != rel_path && visited.insert(nxt.clone()) {
+                        queue.push_back(nxt.clone());
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    pub fn waiters_for_modules(&self, module_names: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for m in module_names {
+            if let Some(waiters) = self.unresolved_module_waiters.get(m) {
+                out.extend(waiters.iter().cloned());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvalidationReason {
+    FileAdded,
+    FileDeleted,
+    FileContentChanged,
+    ResolutionSurfaceChanged,
+    ConservativeApproximateMetadata,
+    ParseStatusChanged,
+    WildcardImportPresent,
+    MissingModuleAppeared,
+    TransitiveReverseDependent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInvalidationRecord {
+    pub file: String,
+    pub reasons: BTreeSet<InvalidationReason>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncrementalUpdateReport {
+    pub reparsed_files: BTreeSet<String>,
+    pub reresolved_files: BTreeSet<String>,
+    pub removed_files: BTreeSet<String>,
+    pub unchanged_reused_files: BTreeSet<String>,
+    pub invalidations: Vec<FileInvalidationRecord>,
+    pub conservative_fallback_triggered: bool,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum IrInvariantError {
+    #[error("dangling edge source node: {src}")]
+    DanglingEdgeSource { src: String },
+    #[error("dangling edge target node: {dst}")]
+    DanglingEdgeTarget { dst: String },
+    #[error("edge {src} -> {dst} confidence {actual:?} mismatches provenance {provenance:?} (expected {expected:?})")]
+    ConfidenceProvenanceMismatch {
+        src: String,
+        dst: String,
+        actual: Confidence,
+        expected: Confidence,
+        provenance: EdgeProvenanceKind,
+    },
+    #[error("extracted edge {src} -> {dst} targets SnapshotOrdinalOnly node")]
+    ExtractedEdgeToOrdinalTarget { src: String, dst: String },
+    #[error("reverse dependency mismatch between '{file}' and '{target}'")]
+    ReverseDepMismatch { file: String, target: String },
+    #[error("unresolved reference count mismatch for '{file}': capability={capability_count}, actual={actual_count}")]
+    UnresolvedCountMismatch {
+        file: String,
+        capability_count: u32,
+        actual_count: usize,
+    },
+    #[error("P1-IR-01 conservative invalidation violated: '{changed_file}' missed reverse dependent '{missed_dependent}'")]
+    ConservativeInvalidationViolated {
+        changed_file: String,
+        missed_dependent: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphIr {
+    pub files: BTreeMap<String, FileIrSummary>,
+    pub nodes: BTreeMap<String, IrNode>,
+    pub edges: BTreeSet<IrEdge>,
+    pub unresolved_references: BTreeSet<UnresolvedReference>,
+    pub dependencies: ReverseDependencyIndex,
+}
+
+impl GraphIr {
+    pub fn node(&self, canonical_key: &str) -> Option<&IrNode> {
+        self.nodes.get(canonical_key)
+    }
+
+    pub fn nodes_in_file(&self, rel_path: &str) -> Vec<&IrNode> {
+        self.nodes
+            .values()
+            .filter(|n| n.file_path == rel_path)
+            .collect()
+    }
+
+    pub fn outgoing_edges(&self, src_key: &str) -> Vec<&IrEdge> {
+        self.edges.iter().filter(|e| e.src == src_key).collect()
+    }
+
+    pub fn incoming_edges(&self, dst_key: &str) -> Vec<&IrEdge> {
+        self.edges.iter().filter(|e| e.dst == dst_key).collect()
+    }
+
+    pub fn edges_from_file(&self, rel_path: &str) -> Vec<&IrEdge> {
+        self.edges
+            .iter()
+            .filter(|e| e.provenance.site_file == rel_path)
+            .collect()
+    }
+
+    pub fn unresolved_in_file(&self, rel_path: &str) -> Vec<&UnresolvedReference> {
+        self.unresolved_references
+            .iter()
+            .filter(|u| u.file == rel_path)
+            .collect()
+    }
+
+    /// Verify all structural, epistemic confidence, ordinal-target, and reverse-dependency invariants.
+    pub fn validate_invariants(&self) -> Result<(), IrInvariantError> {
+        for edge in &self.edges {
+            if !self.nodes.contains_key(&edge.src) {
+                return Err(IrInvariantError::DanglingEdgeSource {
+                    src: edge.src.clone(),
+                });
+            }
+            let Some(dst_node) = self.nodes.get(&edge.dst) else {
+                return Err(IrInvariantError::DanglingEdgeTarget {
+                    dst: edge.dst.clone(),
+                });
+            };
+            let expected = edge.provenance.kind.expected_confidence();
+            if edge.confidence != expected {
+                return Err(IrInvariantError::ConfidenceProvenanceMismatch {
+                    src: edge.src.clone(),
+                    dst: edge.dst.clone(),
+                    actual: edge.confidence,
+                    expected,
+                    provenance: edge.provenance.kind,
+                });
+            }
+            if edge.confidence == Confidence::Extracted
+                && dst_node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
+            {
+                return Err(IrInvariantError::ExtractedEdgeToOrdinalTarget {
+                    src: edge.src.clone(),
+                    dst: edge.dst.clone(),
+                });
+            }
+        }
+
+        for (file, deps) in &self.dependencies.forward_deps {
+            for target in deps {
+                if file == target {
+                    return Err(IrInvariantError::ReverseDepMismatch {
+                        file: file.clone(),
+                        target: target.clone(),
+                    });
+                }
+                let has_rev = self
+                    .dependencies
+                    .reverse_deps
+                    .get(target)
+                    .is_some_and(|revs| revs.contains(file));
+                if !has_rev {
+                    return Err(IrInvariantError::ReverseDepMismatch {
+                        file: file.clone(),
+                        target: target.clone(),
+                    });
+                }
+            }
+        }
+        for (target, revs) in &self.dependencies.reverse_deps {
+            for file in revs {
+                let has_fwd = self
+                    .dependencies
+                    .forward_deps
+                    .get(file)
+                    .is_some_and(|deps| deps.contains(target));
+                if !has_fwd {
+                    return Err(IrInvariantError::ReverseDepMismatch {
+                        file: file.clone(),
+                        target: target.clone(),
+                    });
+                }
+            }
+        }
+
+        for (rel_path, summary) in &self.files {
+            let actual_count = self
+                .unresolved_references
+                .iter()
+                .filter(|u| u.file == *rel_path)
+                .count();
+            if summary.capability.unresolved_references as usize != actual_count {
+                return Err(IrInvariantError::UnresolvedCountMismatch {
+                    file: rel_path.clone(),
+                    capability_count: summary.capability.unresolved_references,
+                    actual_count,
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
