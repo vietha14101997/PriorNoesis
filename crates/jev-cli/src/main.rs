@@ -16,6 +16,14 @@ use std::process;
 struct Cli {
     #[arg(long, global = true, help = "Disable all network operations")]
     offline: bool,
+    #[arg(long, global = true, help = "Override private API key file path")]
+    key_file: Option<PathBuf>,
+    #[arg(long, global = true, help = "Override provider (openrouter|typesafe)")]
+    provider: Option<String>,
+    #[arg(long, global = true, help = "Override API base URL")]
+    base_url: Option<String>,
+    #[arg(long, global = true, default_value_t = 30.0, help = "HTTP timeout in seconds")]
+    timeout: f64,
     #[command(subcommand)]
     command: Commands,
 }
@@ -24,8 +32,14 @@ struct Cli {
 enum Commands {
     /// Inspect runtime capabilities and build mode
     Doctor,
+    /// Verify API key validity and credit
+    Verify,
     /// Offline check of questions/payload for schema errors & anti-patterns
     Lint(LintArgs),
+    /// Send a single decision payload (JSON file or stdin)
+    Decide(DecideArgs),
+    /// Process JSONL items concurrently with fail-fast
+    Batch(BatchArgs),
     /// Inspect or configure machine-level outbound data policy
     Policy(PolicyArgs),
 }
@@ -36,6 +50,44 @@ struct LintArgs {
     input: Option<PathBuf>,
     #[arg(long, help = "Exit 12 on design warnings as well as schema errors")]
     strict: bool,
+}
+
+#[derive(Args)]
+struct DecideArgs {
+    #[arg(short = 'i', long = "input", help = "Path to JSON payload file (default: stdin)")]
+    input: Option<PathBuf>,
+    #[arg(long, help = "Source repository path for outbound policy check")]
+    repo: Option<PathBuf>,
+    #[arg(long = "data-class", help = "Payload data class(es) for policy check")]
+    data_class: Vec<String>,
+    #[arg(long = "long-context", help = "Enable 262k long context on TypeSafe provider")]
+    long_context: bool,
+    #[arg(long, help = "Emit concise agent-facing summary instead of full JSON")]
+    compact: bool,
+}
+
+#[derive(Args)]
+struct BatchArgs {
+    #[arg(short = 'i', long = "input", help = "Path to input JSONL file")]
+    input: PathBuf,
+    #[arg(short = 'q', long = "questions", help = "Path to shared questions JSON file")]
+    questions: Option<PathBuf>,
+    #[arg(short = 'm', long = "model", help = "Override model for rows without explicit model")]
+    model: Option<String>,
+    #[arg(short = 'o', long = "output", help = "Path to output JSONL file (default: stdout)")]
+    output: Option<PathBuf>,
+    #[arg(short = 'w', long = "workers", default_value_t = 8, help = "Concurrent workers (1..32)")]
+    workers: usize,
+    #[arg(long, help = "Source repository path for outbound policy check")]
+    repo: Option<PathBuf>,
+    #[arg(long = "data-class", help = "Payload data class(es) for policy check")]
+    data_class: Vec<String>,
+    #[arg(long = "long-context", help = "Enable 262k long context on TypeSafe provider")]
+    long_context: bool,
+    #[arg(long = "fail-on-error", help = "Exit non-zero if any row fails")]
+    fail_on_error: bool,
+    #[arg(long, help = "Emit concise 1-line summary to stderr")]
+    compact: bool,
 }
 
 #[derive(Args)]
@@ -87,6 +139,12 @@ fn main() {
 
 fn run(cli: Cli) -> ExitCode {
     let online_compiled = cfg!(feature = "online");
+    let offline_flag = cli.offline;
+    let key_file = cli.key_file.clone();
+    let provider = cli.provider.clone();
+    let base_url = cli.base_url.clone();
+    let timeout = cli.timeout;
+
     match cli.command {
         Commands::Doctor => {
             let paths = ResolvedPaths::resolve(None);
@@ -94,7 +152,7 @@ fn run(cli: Cli) -> ExitCode {
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "online_compiled": online_compiled,
-                "offline_flag": cli.offline,
+                "offline_flag": offline_flag,
                 "judgment_available": true,
                 "paths": {
                     "config_dir": paths.config_dir,
@@ -106,8 +164,55 @@ fn run(cli: Cli) -> ExitCode {
             ExitCode::Ok
         }
         Commands::Lint(args) => cmd_lint(args),
-        Commands::Policy(args) => cmd_policy(args, cli.offline),
+        Commands::Policy(args) => cmd_policy(args, offline_flag),
+        Commands::Verify => {
+            #[cfg(feature = "online")]
+            {
+                cmd_verify_online(offline_flag, key_file, provider, base_url, timeout)
+            }
+            #[cfg(not(feature = "online"))]
+            {
+                let _ = (key_file, provider, base_url, timeout);
+                emit_offline_blocked("verify")
+            }
+        }
+        Commands::Decide(args) => {
+            #[cfg(feature = "online")]
+            {
+                cmd_decide_online(args, offline_flag, key_file, provider, base_url, timeout)
+            }
+            #[cfg(not(feature = "online"))]
+            {
+                let _ = (args, key_file, provider, base_url, timeout);
+                emit_offline_blocked("decide")
+            }
+        }
+        Commands::Batch(args) => {
+            #[cfg(feature = "online")]
+            {
+                cmd_batch_online(args, offline_flag, key_file, provider, base_url, timeout)
+            }
+            #[cfg(not(feature = "online"))]
+            {
+                let _ = (args, key_file, provider, base_url, timeout);
+                emit_offline_blocked("batch")
+            }
+        }
     }
+}
+
+#[cfg(not(feature = "online"))]
+fn emit_offline_blocked(cmd: &str) -> ExitCode {
+    eprintln!(
+        "{}",
+        json!({
+            "ok": false,
+            "error_code": "POLICY_BLOCKED",
+            "http_status": serde_json::Value::Null,
+            "message": format!("Command '{cmd}' is disabled in jev-offline (zero-network build)."),
+        })
+    );
+    ExitCode::PolicyBlocked
 }
 
 fn read_json_input(path: Option<&PathBuf>) -> Result<serde_json::Value, String> {
@@ -229,4 +334,303 @@ fn cmd_policy(args: PolicyArgs, offline_flag: bool) -> ExitCode {
             }
         }
     }
+}
+
+#[cfg(feature = "online")]
+fn make_client_cfg(
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+    caller: &str,
+) -> jev_client::ClientConfig {
+    jev_client::ClientConfig {
+        key_file,
+        provider,
+        base_url,
+        timeout: std::time::Duration::from_secs_f64(timeout.max(0.1)),
+        offline,
+        caller: caller.to_string(),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "online")]
+fn print_judgment_err(err: &jev_judgment::JudgmentError) -> ExitCode {
+    eprintln!(
+        "{}",
+        json!({
+            "ok": false,
+            "error_code": err.error_code(),
+            "http_status": serde_json::Value::Null,
+            "message": err.to_string(),
+        })
+    );
+    err.exit_code()
+}
+
+#[cfg(feature = "online")]
+fn cmd_verify_online(
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    let storage = jev_storage::StorageManager::new(None);
+    let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "cli");
+    let client = match jev_client::JevClient::new(cfg, storage) {
+        Ok(c) => c,
+        Err(e) => return print_judgment_err(&e),
+    };
+    match client.verify() {
+        Ok(res) => {
+            println!("{res}");
+            ExitCode::Ok
+        }
+        Err(e) => print_judgment_err(&e),
+    }
+}
+
+#[cfg(feature = "online")]
+fn cmd_decide_online(
+    args: DecideArgs,
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    use jev_judgment::{find_refusals, format_decide_compact, DecisionBackend, DecisionRequest};
+    let payload = match read_json_input(args.input.as_ref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error_code": "BAD_REQUEST", "message": format!("Failed to read JSON payload: {e}")})
+            );
+            return ExitCode::BadRequest;
+        }
+    };
+    let Some(obj) = payload.as_object() else {
+        eprintln!(
+            "{}",
+            json!({"ok": false, "error_code": "BAD_REQUEST", "message": "Payload must be a JSON object."})
+        );
+        return ExitCode::BadRequest;
+    };
+    let Some(state) = obj.get("state").cloned() else {
+        eprintln!(
+            "{}",
+            json!({"ok": false, "error_code": "BAD_REQUEST", "message": "Payload must include 'state' and 'questions'."})
+        );
+        return ExitCode::BadRequest;
+    };
+    let Some(questions) = obj.get("questions").and_then(|v| v.as_object()).cloned() else {
+        eprintln!(
+            "{}",
+            json!({"ok": false, "error_code": "BAD_REQUEST", "message": "Payload must include 'state' and 'questions'."})
+        );
+        return ExitCode::BadRequest;
+    };
+
+    let storage = jev_storage::StorageManager::new(args.repo.as_deref());
+    let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "cli");
+    let client = match jev_client::JevClient::new(cfg, storage) {
+        Ok(c) => c,
+        Err(e) => return print_judgment_err(&e),
+    };
+    let req = DecisionRequest {
+        state,
+        questions: questions.clone(),
+        model: obj.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        assets: obj.get("assets").cloned(),
+        long_context: args.long_context
+            || obj.get("long_context").and_then(|v| v.as_bool()).unwrap_or(false),
+        repo_paths: args.repo.into_iter().collect(),
+        data_classes: args.data_class,
+    };
+
+    match client.decide(&req) {
+        Ok(resp) => {
+            let refusals = find_refusals(&resp.raw);
+            if !refusals.is_empty() {
+                eprintln!(
+                    "{}",
+                    json!({"warning": "refusal_detected", "questions": refusals})
+                );
+            }
+            if args.compact {
+                println!("{}", format_decide_compact(&resp.raw, Some(&questions)));
+            } else {
+                println!("{}", serde_json::to_string(&resp.raw).unwrap_or_default());
+            }
+            ExitCode::Ok
+        }
+        Err(e) => print_judgment_err(&e),
+    }
+}
+
+#[cfg(feature = "online")]
+fn cmd_batch_online(
+    args: BatchArgs,
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    use jev_client::batch::{run_batch, BatchRow};
+    use jev_judgment::{extract_questions_map, DecisionRequest};
+    use std::sync::Arc;
+
+    let (shared_q, shared_model) = if let Some(ref qpath) = args.questions {
+        let qraw = match read_json_input(Some(qpath)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"ok": false, "error_code": "BAD_REQUEST", "message": format!("Invalid --questions file: {e}")})
+                );
+                return ExitCode::BadRequest;
+            }
+        };
+        match extract_questions_map(&qraw) {
+            Some((qm, m)) if !qm.is_empty() => (Some(qm), m),
+            _ => {
+                eprintln!(
+                    "{}",
+                    json!({"ok": false, "error_code": "BAD_REQUEST", "message": "Questions file must contain a non-empty questions object."})
+                );
+                return ExitCode::BadRequest;
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let effective_model = args.model.or(shared_model);
+    let raw_lines = match std::fs::read_to_string(&args.input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error_code": "BAD_REQUEST", "message": format!("Invalid JSONL input: {e}")})
+            );
+            return ExitCode::BadRequest;
+        }
+    };
+
+    let mut rows = Vec::new();
+    for (idx, line) in raw_lines.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error_code": "BAD_REQUEST", "message": format!("Invalid JSON on line {}", idx + 1)})
+            );
+            return ExitCode::BadRequest;
+        };
+        let Some(obj) = val.as_object() else {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error_code": "BAD_REQUEST", "message": format!("Line {} must be a JSON object", idx + 1)})
+            );
+            return ExitCode::BadRequest;
+        };
+        let Some(state) = obj.get("state").cloned() else {
+            eprintln!(
+                "{}",
+                json!({"ok": false, "error_code": "BAD_REQUEST", "message": format!("Line {} missing 'state'", idx + 1)})
+            );
+            return ExitCode::BadRequest;
+        };
+        let questions = match obj.get("questions").and_then(|v| v.as_object()).cloned() {
+            Some(q) => q,
+            None => match shared_q.clone() {
+                Some(sq) => sq,
+                None => {
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "BAD_REQUEST", "message": format!("Line {} missing 'questions'", idx + 1)})
+                    );
+                    return ExitCode::BadRequest;
+                }
+            },
+        };
+        let row_id = obj.get("id").cloned().unwrap_or_else(|| json!(idx));
+        rows.push(BatchRow {
+            idx,
+            id: row_id,
+            request: DecisionRequest {
+                state,
+                questions,
+                model: obj
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| effective_model.clone()),
+                assets: obj.get("assets").cloned(),
+                long_context: args.long_context
+                    || obj.get("long_context").and_then(|v| v.as_bool()).unwrap_or(false),
+                repo_paths: args.repo.clone().into_iter().collect(),
+                data_classes: args.data_class.clone(),
+            },
+        });
+    }
+
+    let storage = jev_storage::StorageManager::new(args.repo.as_deref());
+    let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "batch_worker");
+    let client = match jev_client::JevClient::new(cfg, storage) {
+        Ok(c) => Arc::new(c),
+        Err(e) => return print_judgment_err(&e),
+    };
+
+    let outcome = run_batch(client, rows, args.workers, args.fail_on_error);
+    let mut out_text = String::new();
+    for rec in &outcome.records {
+        out_text.push_str(&serde_json::to_string(rec).unwrap_or_default());
+        out_text.push('\n');
+    }
+    if let Some(ref opath) = args.output {
+        if let Err(e) = std::fs::write(opath, &out_text) {
+            eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+            return ExitCode::BadRequest;
+        }
+    } else if !out_text.is_empty() {
+        print!("{out_text}");
+    }
+
+    if let Some((_, ref ec, Some(ref msg))) = outcome.abort_error {
+        eprintln!("{}", json!({"ok": false, "error_code": ec, "message": msg}));
+    }
+    if args.compact {
+        let tag = if outcome.stats.failed > 0 || outcome.stats.refusals > 0 || outcome.abort_error.is_some() {
+            "JEV_BATCH WARN"
+        } else {
+            "JEV_BATCH OK"
+        };
+        let out_hint = args
+            .output
+            .as_ref()
+            .map(|p| format!(" | out={}", p.display()))
+            .unwrap_or_default();
+        eprintln!(
+            "{tag} | ok={}/{} failed={} refusals={} cost=${:.6} ({}s){out_hint}",
+            outcome.stats.succeeded,
+            outcome.stats.total,
+            outcome.stats.failed,
+            outcome.stats.refusals,
+            outcome.stats.total_cost,
+            outcome.stats.elapsed_sec
+        );
+    } else {
+        eprintln!("{}", json!({ "stats": outcome.stats }));
+    }
+
+    outcome.exit_code
 }

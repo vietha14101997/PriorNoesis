@@ -5,8 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
+hex.workspace = true
 jev-core.workspace = true
 jev-judgment.workspace = true
 jev-storage.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+secrecy.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
