@@ -1,71 +1,88 @@
-# Phase 2A.3 — Graph IR & Cross-File Resolution Verification Report
+# Phase 2A.3 Hardening Verification Report — Cross-File Python Graph IR
 
-- **Verified Code Commit (`HEAD`):** `e26a7208cfffc6159b5dda488beaddecbe72a65f`
-- **Verified Tree SHA (`HEAD^{tree}`):** `3f5100fb73ea652ee9641ed22d4af7609103052f`
-- **Phase 2A.1 Acceptance Tag:** `v2.0-phase2a1-accepted` → `9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f`
-- **Phase 2A.2 Acceptance Tag:** `v2.0-phase2a2-accepted` → `611048678f966fdbcd0aeffba066e88b0a6091db`
-- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `clippy 0.1.100`, `tree-sitter 0.25.10`, `tree-sitter-python 0.25.0`
-- **Full Gate Log:** [`phase2a3_gate_log.txt`](phase2a3_gate_log.txt) (produced by `bash scripts/run_phase2a3_gate.sh` with `JEV_REQUIRE_EXTERNAL_FIXTURES=1`)
-- **Graph IR Benchmark JSON:** [`../../benchmarks/phase2a3_graph_ir_results.json`](../../benchmarks/phase2a3_graph_ir_results.json)
+**Status:** HARDENING VERIFIED (awaiting Phase 2A.3 Final Acceptance)
+**Code Commit (`HEAD`):** `feaecb29d38950790ad4b5367266c8e8bed8c41f`
+**Code Tree SHA:** `00a05ab8578b03433bf76f773dd3cbceda5da4bc`
+**Prior Acceptance Baseline:** `v2.0-phase2a1-accepted` (`9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f`), `v2.0-phase2a2-accepted` (`611048678f966fdbcd0aeffba066e88b0a6091db`)
 
 ---
 
-## 1. Architecture & Scope Discipline
+## 1. Hardening Closure Matrix (6/6 Consensus Findings)
 
-- **Canonical Graph IR (`crates/jev-graph/src/ir.rs`):**
-  - Feature-agnostic IR structures (`GraphIr`, `IrNode`, `IrEdge`, `EdgeProvenance`, `EdgeProvenanceKind`, `UnresolvedReference`, `FileIrSummary`, `ReverseDependencyIndex`, `IncrementalUpdateReport`, `InvalidationReason`, `IrInvariantError`) backed strictly by `BTreeMap`/`BTreeSet` for deterministic ordering and byte-for-byte reproducible serialization.
-  - Compiles cleanly both with `lang-python` enabled and with `cargo check -p jev-graph --no-default-features`.
-  - Enforces structural + epistemic invariants via `GraphIr::validate_invariants()`: no dangling edges, `edge.confidence == edge.provenance.kind.expected_confidence()`, no `Confidence::Extracted` edge targeting `IrIdentityStability::SnapshotOrdinalOnly`, exact `forward_deps` ↔ `reverse_deps` transpose, and exact per-file `capability.unresolved_references` count.
-- **Python Cross-File Resolver & Incremental Builder (`crates/jev-graph/src/python_ir.rs`):**
-  - `PythonGraphBuilder` (`build_full_from_map`, `build_full_from_dir`, `apply_changes`, `sync_dir`) performs per-file syntax site extraction + `body_fp` / `resolution_fp` hashing, workspace `ModuleIndex` resolution (`.py` preferred over `.pyi`, `__init__.py` package resolution, `src/` fallback), and order-independent cross-file resolution.
-  - **Out-of-scope items strictly excluded:** No `rkyv`, no `mmap`, no `snapshots/gen-*.jev` / `manifest.json` / `build.lock`, no Leiden clustering, no TS/JS/Rust graph extractors, and no `jev-locate` runtime rewiring.
-
----
-
-## 2. Epistemic Honesty, Provenance & Fail-Closed Matrix
-
-| Category | Provenance / Reason | Confidence | Enforcement & Verification |
-|---|---|---|---|
-| **Direct Syntactic / Lexical / Explicit Import** | `ExplicitImportModule`, `ExplicitFromImportSymbol`, `RelativeImportModule`, `RelativeFromImportSymbol`, `LexicalDirectCall`, `ImportedDirectCall`, `ModuleQualifiedCall`, `SelfDirectMethodCall`, `ExplicitClassBase`, `LexicalSymbolReference`, `ImportedSymbolReference`, `DecoratorReference`, `TypeAnnotationReference` | `Confidence::Extracted` | `p2a3_python_auth_golden_ground_truth_and_provenance`, `p2a3_imports_relative_aliases_reexports_wildcards_and_cycles` |
-| **Static Inference** | `ReExportChainImport`, `WildcardImportResolution`, `ConstructorBindingMethodDispatch`, `TypeAnnotationMethodDispatch`, `ReturnTypeMethodDispatch`, `InferredReturnCalleeMethodDispatch`, `InheritedMethodDispatch`, `SuperMethodDispatch`, `LocalCallableAlias` (`RelationKind::IndirectCall`), `OverloadImplementationDispatch` | `Confidence::Inferred` | `p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed`, `p2a3_inheritance_mro_super_self_and_overloads` |
-| **Unresolved / Dynamic / Non-Durable** | `ExternalOrMissingModule`, `SymbolNotFoundInModule`, `UnboundName`, `DynamicReceiver`, `DynamicCallee`, `AmbiguousTarget`, `SnapshotOrdinalOnlyTarget`, `ParseErrorInSite`, `WildcardSourceUnavailable`, `ReExportCycle` | **No edge emitted** (`unresolved_references`) | `p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed`, `p2a3_imports_relative_aliases_reexports_wildcards_and_cycles` |
+| Finding | Summary | Implementation Location(s) | Regression / Verification Evidence | Status |
+|---|---|---|---|---|
+| **P0-INC-2A3-01** | Module resolution precedence invalidation (`.py` vs `.pyi`, root vs `src/`, submodule add/remove, re-export chains, waiter expansion) | `crates/jev-graph/src/ir.rs:293` (`InvalidationReason::ModuleResolutionPrecedenceChanged`), `crates/jev-graph/src/python_ir.rs:4611-4756` (`apply_changes` old/new `ModuleIndex` diff + transitive `waiters`) | `p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports` (`crates/jev-graph/tests/graph_ir_cross_file.rs:651`) | FIXED & VERIFIED |
+| **P0-RES-2A3-01** | Scoped import binding identity `(defined_byte, bound_name)` + fail-closed `Ambiguous`/`Unresolved` + module-scope export isolation | `crates/jev-graph/src/python_ir.rs:385` (`RawScopedImport`), `:1904` (`ScopedImportEnv`), `:1462` (`resolve_module_export`), `:1847` (`collect_public_exports`) | `p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation` (`crates/jev-graph/tests/graph_ir_cross_file.rs:819`) | FIXED & VERIFIED |
+| **P1-MRO-2A3-01** | Python C3 linearization, anti-shadowing transparent base check, `super()` dispatch, and hierarchy `dependency_files` propagation | `crates/jev-graph/src/python_ir.rs:2698` (`is_safe_transparent_base`), `:2833` (`c3_merge`), `:2861` (`compute_c3_mro`), `:3078` (`lookup_class_method`) | `p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation` (`crates/jev-graph/tests/graph_ir_cross_file.rs:922`) | FIXED & VERIFIED |
+| **P1-IR-01 (Option B)** | `compute_module_body_fp` reuses `ast_v2` `AstTokenClass` / `classify_python_ast_node` / `is_allowlisted_python_pragma`; `ast_v2.rs` has **visibility-only** (`pub(crate)`) changes (`L193-L202`), zero hash/epoch/API change | `crates/jev-graph/src/ast_v2.rs:193-202`, `crates/jev-graph/src/python_ir.rs:220` (`compute_module_body_fp`), `:1238` | `p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation` (`crates/jev-graph/tests/graph_ir_cross_file.rs:1017`) | FIXED & VERIFIED |
+| **VG-2A3-01** | Differential parity report against frozen `python_auth/ground_truth.json` and Graphify 0.9.112 baselines | `crates/jev-graph/examples/bench_graph_ir.rs` (`--diff-out`), `scripts/run_phase2a3_gate.sh` | `tests/verification/phase2a3_differential_report.md` | FIXED & VERIFIED |
+| **VG-2A3-02** | Separated 4-workload Graph IR benchmark (`full_build`, `leaf_mutation`, `core_mutation`, `core_no_op`) | `crates/jev-graph/examples/bench_graph_ir.rs`, `scripts/run_phase2a3_gate.sh` | `benchmarks/phase2a3_graph_ir_results.json` | FIXED & VERIFIED |
 
 ---
 
-## 3. `P1-IR-01` Conservative Invalidation & Incremental Equivalence
+## 2. Pre/Post Reproducer Summary
 
-- **Executable Builder Invariant (`verify_p1_ir_01_postcondition` in `crates/jev-graph/src/python_ir.rs`):**
-  - Whenever a file carries `IrResolutionCompleteness::ConservativeApproximate` and either `body_fp` or `resolution_fp` changes, `evaluate_reverse_invalidation` records `InvalidationReason::ConservativeApproximateMetadata` and forces full transitive reverse-dependency invalidation.
-  - `apply_changes` asserts after re-resolution that every surviving transitive reverse dependent of any `ConservativeApproximate` file with changed `body_fp` was re-resolved, returning `Err(IrInvariantError::ConservativeInvalidationViolated { .. })` otherwise, then runs `self.graph.validate_invariants()?`.
-- **Mutation & Equivalence Tests (`crates/jev-graph/tests/graph_ir_cross_file.rs`):**
-  - `p2a3_p1_ir_01_conservative_invalidation_and_mutation_tests`: verifies unannotated local-var return mutation (`ImplA` → `ImplB`), module-level alias mutation (`ACTIVE = ImplA` → `ACTIVE = ImplB`), and pure ordinary comment edit reuse (`unchanged_reused_files`), asserting `inc.graph() == full.graph()`.
-  - `p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle`: 6-step mutation lifecycle (3-hop return-type change, adding previously missing module waking `unresolved_module_waiters`, mid-edit syntax error, syntax repair, unique → `SnapshotOrdinalOnly` transition, module rename/delete) with `inc.graph() == full.graph()` and `validate_invariants().is_ok()` after every step.
-  - `p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence`: full build + incremental edit equivalence on `../jev-suite-installer/scripts`.
-
----
-
-## 4. Verification Gate Results (`scripts/run_phase2a3_gate.sh`)
-
-| Gate | Command / Check | Result |
-|---|---|---|
-| `[1/9]` Acceptance Tags | `v2.0-phase2a1-accepted` (`9c06a2f`) & `v2.0-phase2a2-accepted` (`6110486`) | **TAGS_VERIFIED** |
-| `[2/9]` Workspace Tests | `JEV_REQUIRE_EXTERNAL_FIXTURES=1 cargo test --workspace --tests` | **PASS** (77/77 tests passed, 0 failed, 0 skipped; 8/8 in `graph_ir_cross_file`) |
-| `[3/9]` Strict Clippy & No-Default | `cargo clippy --workspace --all-targets -- -D warnings` + `cargo check -p jev-graph --no-default-features` | **PASS** (0 errors) |
-| `[4/9]` ADR-004 Boundary | `cargo tree` on `jev-symbol`, `jev-memory`, `jev-anchor`, `jev-hooks` | **ADR004_BOUNDARIES_CLEAN** |
-| `[5/9]` Online & Offline Builds | `cargo build --release -p jev-cli` (+ `--no-default-features --features tier1a-langs,tier1b-langs`) | **PASS** |
-| `[6/9]` Zero-Network Audit | `cargo tree` forbidden-crate grep on `jev-offline` | **OFFLINE_TREE_CLEAN** |
-| `[7/9]` License Audit | `cargo deny check licenses` | **PASS** (`licenses ok`) |
-| `[8/9]` Checksums | `shasum -a 256 -c` on `docs/` and `../jev-suite-installer/` | **PASS** |
-| `[9/9]` Graph IR Benchmark | `cargo run --release -p jev-graph --example bench_graph_ir` | **PASS** (see §5) |
+- **P0-INC-2A3-01 (`.py` vs `.pyi` & root vs `src/` precedence):**
+  - *Before:* Adding `service.py` alongside `service.pyi` (or root `pkg/mod.py` alongside `src/pkg/mod.py`) updated `ModuleIndex`, but existing resolved importers kept stale edges unless manually invalidated.
+  - *After:* `apply_changes` (`crates/jev-graph/src/python_ir.rs:4611`) diffs old vs. new `ModuleIndex`, emits `InvalidationReason::ModuleResolutionPrecedenceChanged`, invalidates old lookup dependents, parent packages, unresolved waiters, and transitive re-export chains, and produces incremental graphs identical to full rebuild (`p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports`).
+- **P0-RES-2A3-01 (Lexical import binding identity):**
+  - *Before:* Function-local/nested imports could collide on bare name or leak into module exports.
+  - *After:* `ScopedImportEnv` (`crates/jev-graph/src/python_ir.rs:1904`) keys bindings by `(defined_byte, bound_name)`, keeps `Unresolved`/`Ambiguous` fail-closed (wildcard fallback only on `UnresolvedReason::NotFound`), and restricts `resolve_module_export` / `collect_public_exports` to `scope_id == 0` (`p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation`).
 
 ---
 
-## 5. Graph IR Benchmark (`release`, Apple M1 Pro)
+## 3. Workspace Test & 9-Gate Verification Summary
 
-| Corpus / Workload | Files | Nodes | Edges | Runs | Median | p95 | Equivalence / Notes |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `python_auth` (golden ground truth) | 3 | 10 | 11 (`6` calls) | 1 | — | — | `unresolved_references = 0` |
-| `jev-suite-installer/scripts` (full build) | 4 | 252 | 621 (`618` extracted, `3` inferred) | 5 | `289.619 ms` | **`299.440 ms`** | `unresolved_references = 2252` (stdlib/external) |
-| Synthetic 50-module repo (full build) | 50 | — | — | 10 | `4.050 ms` | **`4.321 ms`** | `incremental_equals_full_verified = true` |
-| Synthetic 50-module repo (leaf incremental) | 50 | — | — | 10 | `0.421 ms` | **`0.469 ms`** | Re-parses & re-resolves only `mod_48.py` |
-| Synthetic 50-module repo (core conservative) | 50 | — | — | 10 | `0.786 ms` | **`0.939 ms`** | Full 49-importer transitive invalidation (`P1-IR-01`) |
+Executed via `bash scripts/run_phase2a3_gate.sh > tests/verification/phase2a3_gate_log.txt 2>&1` against code commit `feaecb29d38950790ad4b5367266c8e8bed8c41f` (exit code `0`, `=== ALL PHASE 2A.3 VERIFICATION GATES PASSED ===`):
+
+- **[1/9] Acceptance Tags:** `v2.0-phase2a1-accepted -> 9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f`, `v2.0-phase2a2-accepted -> 611048678f966fdbcd0aeffba066e88b0a6091db`.
+- **[2/9] Workspace Tests (81/81 passed, 0 failed, 0 skipped):**
+  - `contract_v1_anchor_hooks`: 4/4
+  - `migration_and_storage`: 5/5
+  - `phase1_soak_and_latency`: 1/1
+  - `phase2a2_unified_resolver`: 11/11
+  - `contract_v1_jev_client`: 11/11
+  - `jev-core`: 4/4
+  - `jev-graph` (lib): 1/1
+  - `graph_ir_cross_file`: 12/12 (includes `p2a3_h1`..`p2a3_h4`)
+  - `python_ast_v2`: 16/16
+  - `jev-judgment`: 3/3
+  - `jev-memory` (lib): 1/1
+  - `contract_v1_memory`: 9/9
+  - `jev-symbol` (lib): 3/3
+- **[3/9] Strict Clippy & Feature Check:** `cargo clippy` + `cargo check -p jev-graph --no-default-features` — PASS.
+- **[4/9] ADR-004 Boundaries:** `ADR004_BOUNDARIES_CLEAN`.
+- **[5/9] Online & Offline Release Builds:** PASS.
+- **[6/9] Offline Tree Hygiene:** `OFFLINE_TREE_CLEAN`.
+- **[7/9] License Audit:** `licenses ok`.
+- **[8/9] Docs & Frozen v1.3.3 Baseline Checksums:** PASS.
+- **[9/9] Differential Report & Benchmark:** PASS.
+
+---
+
+## 4. Differential Parity Summary (`VG-2A3-01`)
+
+Full details in `tests/verification/phase2a3_differential_report.md`:
+
+- **`python_auth` vs `ground_truth.json`:** `calls` Ref=4, JEV=6, Matched=4, Missing=0, Extra=2 (P=0.6667, R=1.0000, F1=0.8000); `imports_from` Ref=0, JEV=4; `inherits` 0/0; `references` Ref=0, JEV=1. Unresolved references: `0`.
+- **`python_auth` vs Graphify 0.9.112:** `calls` Graphify=5, JEV=6, Matched=5, Missing=0, Extra=1 (P=0.8333, R=1.0000, F1=0.9091); `imports_from` 4/4 (P=1.0000, R=1.0000, F1=1.0000); `references` 0 vs 1.
+- **`jev-suite-installer/scripts` vs Graphify 0.9.112:** `calls` Graphify=433, JEV=444, Matched=426, Missing=7, Extra=18 (P=0.9595, R=0.9838, F1=0.9715); `indirect_call` 24 vs 0; `inherits` 6/6 (P=1.0000, R=1.0000, F1=1.0000); `rationale_for` 92 vs 0; `references` 6 vs 14 (Matched=6, Extra=8, R=1.0000). Unresolved references: `2253` (`Call × DynamicReceiver`: 1520, `Call × DynamicCallee`: 463, `Call × UnboundName`: 102, `Call × AmbiguousTarget`: 95, `Import × ExternalOrMissingModule`: 72, `Inheritance × UnboundName`: 1).
+
+---
+
+## 5. Benchmark Summary (`VG-2A3-02`)
+
+Full JSON in `benchmarks/phase2a3_graph_ir_results.json` (`git_head_sha`: `feaecb29d38950790ad4b5367266c8e8bed8c41f`, `git_tree_sha`: `00a05ab8578b03433bf76f773dd3cbceda5da4bc`):
+
+### Corpus Metrics
+- **`python_auth`:** `files=3`, `nodes=10`, `edges=11`, `calls_edges=6`, `unresolved_references=0`.
+- **`jev_suite_installer_scripts` (5 runs):** `files=4`, `nodes=252`, `edges=621` (`extracted=618`, `inferred=3`), `unresolved_references=2253`; `full_build` `min=296.060 ms`, `median=296.707 ms`, `p95=302.881 ms`, `max=302.881 ms`.
+
+### Synthetic 50-Module Repo (`warmup_runs=3`, 10 measured runs, `incremental_equals_full_verified=true`)
+
+| Workload | Min (ms) | Median (ms) | P95 (ms) | Max (ms) | Incremental Stats |
+|---|---:|---:|---:|---:|---|
+| `full_build` | 4.215 | 4.297 | 4.928 | 4.928 | full rebuild (50 files) |
+| `leaf_mutation` | 0.432 | 0.463 | 0.511 | 0.511 | `reparsed=1, reresolved=1, reused=49, affected_importers=0, conservative=true` |
+| `core_mutation` | 0.837 | 0.944 | 1.009 | 1.009 | `reparsed=1, reresolved=50, reused=0, conservative=true` |
+| `core_no_op` | 0.344 | 0.369 | 0.464 | 0.464 | `reparsed=0, reresolved=0, reused=50, conservative=false` |

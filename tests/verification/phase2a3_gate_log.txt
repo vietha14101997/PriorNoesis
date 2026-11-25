@@ -1,7 +1,7 @@
 === JEV Suite v2.0 Phase 2A.3 Verification Gate ===
-timestamp_utc: 2026-11-25T17:05:57Z
-git_head_sha: e26a7208cfffc6159b5dda488beaddecbe72a65f
-git_tree_sha: 3f5100fb73ea652ee9641ed22d4af7609103052f
+timestamp_utc: 2026-11-25T17:38:40Z
+git_head_sha: feaecb29d38950790ad4b5367266c8e8bed8c41f
+git_tree_sha: 00a05ab8578b03433bf76f773dd3cbceda5da4bc
 JEV_REQUIRE_EXTERNAL_FIXTURES: 1
 rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
 cargo: cargo 1.100.0 (3acc79c0c 2026-11-05)
@@ -11,7 +11,7 @@ clippy: clippy 0.1.100 (0ef1bc3860 2026-11-09)
 TAGS_VERIFIED: v2.0-phase2a1-accepted -> 9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f | v2.0-phase2a2-accepted -> 611048678f966fdbcd0aeffba066e88b0a6091db
 
 --- [2/9] cargo test --workspace --tests ---
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.34s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
      Running unittests src/lib.rs (target/debug/build/jev-anchor/f24692278816e657/out/jev_anchor-f24692278816e657)
 
 running 0 tests
@@ -32,7 +32,7 @@ test devin_2_5s_dedup_and_codex_5s_compact_dedup ... ok
 test worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones ... ok
 test antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
 
      Running tests/migration_and_storage.rs (target/debug/build/jev-cli/096c4f7a799d1da5/out/migration_and_storage-096c4f7a799d1da5)
 
@@ -43,14 +43,14 @@ test cache_wipe_never_loses_memory_shards_or_manual_capsules ... ok
 test partial_migration_failure_and_rebind_rollback_via_durable_journal ... ok
 test v1_to_v2_migration_recall_e2e_multi_shard_rebind_and_scoped_rollback ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
 
      Running tests/phase1_soak_and_latency.rs (target/debug/build/jev-cli/7399211a4cdaa22d/out/phase1_soak_and_latency-7399211a4cdaa22d)
 
 running 1 test
 test hook_cli_latency_p95_under_50ms_and_16_thread_soak ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.44s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.24s
 
      Running tests/phase2a2_unified_resolver.rs (target/debug/build/jev-cli/e48f5ee75d8f0791/out/phase2a2_unified_resolver-e48f5ee75d8f0791)
 
@@ -58,8 +58,8 @@ running 11 tests
 test p2a2_ast_v2_version_compatibility_enforced_before_durable_write_and_on_read ... ok
 test p2a2_ordinal_discriminator_refused_as_durable_identity_on_write_verify_and_upgrade ... ok
 test p2a2_h1_rebind_rollback_restores_null_nonnull_and_legacy_journal ... ok
-test p2a2_anchor_pin_verification_and_hook_file_recall_use_unified_resolver ... ok
 test p2a2_doctor_relocation_uses_ast_v2_and_preserves_anchor_id_and_updates_canonical_key ... ok
+test p2a2_anchor_pin_verification_and_hook_file_recall_use_unified_resolver ... ok
 test p2a2_h2_strict_canonical_identity_transitions_mismatch_malformed_and_contradictory_sig ... ok
 test p2a2_overload_and_property_disambiguation_and_ambiguous_fail_closed ... ok
 test p2a2_python_ast_v2_remember_recall_invariance_mutation_and_parse_error ... ok
@@ -67,7 +67,7 @@ test p2a2_single_buffer_legacy_upgrade_preserves_anchor_id_and_fails_closed_on_d
 test p2a2_h3_upgrade_legacy_anchors_row_level_cas_prevents_stale_overwrite ... ok
 test p2a2_h4_cpython_v133_legacy_migration_and_upgrade_e2e ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.21s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.94s
 
      Running unittests src/lib.rs (target/debug/build/jev-client/3a24f3fab6bcd916/out/jev_client-3a24f3fab6bcd916)
 
@@ -78,29 +78,29 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/contract_v1_jev_client.rs (target/debug/build/jev-client/1d83f05f995c07c1/out/contract_v1_jev_client-1d83f05f995c07c1)
 
 running 11 tests
-test budget_config_loads_toml_and_env_and_fails_closed_on_invalid ... ok
-test budget_fail_closed_on_db_error_timeout_unknown_missing_usage_and_per_attempt_retry ... ok
-test budget_sql_error_fails_closed_and_4xx_without_usage_holds_unknown ... ok
-test budget_in_flight_ttl_expiry_transitions_to_unknown_and_settle_is_idempotent ... ok
-test circuit_breaker_trips_redacts_secret_and_resets_on_verify ... ok
-test outbound_policy_matrix_r2_01_to_r2_07_and_r05 ... ok
 test policy_before_cache_blocks_even_warm_cache_and_scrubs_secrets ... ok
+test budget_in_flight_ttl_expiry_transitions_to_unknown_and_settle_is_idempotent ... ok
 test read_box_compact_format_batch_and_session_identity_precedence ... ok
+test circuit_breaker_trips_redacts_secret_and_resets_on_verify ... ok
+test budget_sql_error_fails_closed_and_4xx_without_usage_holds_unknown ... ok
+test budget_fail_closed_on_db_error_timeout_unknown_missing_usage_and_per_attempt_retry ... ok
+test outbound_policy_matrix_r2_01_to_r2_07_and_r05 ... ok
+test budget_config_loads_toml_and_env_and_fails_closed_on_invalid ... ok
 test request_aware_validator_fails_closed_strips_unrequested_and_marks_partial_degraded ... ok
 test request_aware_validator_full_6_case_matrix ... ok
 test retry_after_above_five_seconds_honored_up_to_cap ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
 
      Running unittests src/lib.rs (target/debug/build/jev-core/4b535cf95bd00c05/out/jev_core-4b535cf95bd00c05)
 
 running 4 tests
-test tests::estimate_tokens_matches_v133 ... ok
 test tests::exit_codes_match_v133_contract ... ok
 test paths::tests::home_as_workspace_routes_cache_outside_home ... ok
+test tests::estimate_tokens_matches_v133 ... ok
 test secrets::tests::scrubs_api_keys_and_bearer_tokens ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
      Running unittests src/lib.rs (target/debug/build/jev-graph/62cf8907475abe18/out/jev_graph-62cf8907475abe18)
 
@@ -111,32 +111,36 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
      Running tests/graph_ir_cross_file.rs (target/debug/build/jev-graph/2e3c9d5bc5973b80/out/graph_ir_cross_file-2e3c9d5bc5973b80)
 
-running 8 tests
-test p2a3_inheritance_mro_super_self_and_overloads ... ok
-test p2a3_determinism_across_file_ordering ... ok
+running 12 tests
 test p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed ... ok
-test p2a3_python_auth_golden_ground_truth_and_provenance ... ok
 test p2a3_imports_relative_aliases_reexports_wildcards_and_cycles ... ok
+test p2a3_determinism_across_file_ordering ... ok
+test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
+test p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation ... ok
 test p2a3_p1_ir_01_conservative_invalidation_and_mutation_tests ... ok
+test p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports ... ok
+test p2a3_inheritance_mro_super_self_and_overloads ... ok
 test p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle ... ok
+test p2a3_python_auth_golden_ground_truth_and_provenance ... ok
+test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
 test p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.40s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.47s
 
      Running tests/python_ast_v2.rs (target/debug/build/jev-graph/1654a17d949d225d/out/python_ast_v2-1654a17d949d225d)
 
 running 16 tests
+test mutation_py_indent_shift_changes_ast_v2_fingerprint ... ok
+test epoch_and_family_mismatch_returns_verification_unavailable ... ok
 test mutation_py_return_type_swap_changes_ast_v2_and_resolution_fp ... ok
 test mutation_syntax_error_mid_edit_is_verification_unavailable ... ok
+test p1_ir_01_conservative_resolution_metadata_marker ... ok
 test extracts_python_auth_golden_fixture_symbols_and_capability ... ok
 test p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects ... ok
-test p1_ir_01_conservative_resolution_metadata_marker ... ok
 test ast_v2_invariance_comments_formatting_docstrings_and_sensitivity_pragmas_decorators_framing ... ok
-test p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity ... ok
-test epoch_and_family_mismatch_returns_verification_unavailable ... ok
-test p0_ast_01_r1_whitespace_only_literals_and_formatting_policy ... ok
-test mutation_py_indent_shift_changes_ast_v2_fingerprint ... ok
 test p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace ... ok
+test p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity ... ok
+test p0_ast_01_r1_whitespace_only_literals_and_formatting_policy ... ok
 test vg_2a1_01_differential_symbol_parity_python_auth_ground_truth_and_graphify ... ok
 test scope_resolution_legb_nested_containers_overloads_and_ambiguity ... ok
 test p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys ... ok
@@ -158,7 +162,7 @@ test readers::tests::noul_band_is_fail_closed ... ok
 test readers::tests::request_aware_choice_and_score_bounds ... ok
 test linter::tests::unpaired_choice_warns_until_paired_with_noul ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
 
      Running unittests src/lib.rs (target/debug/build/jev-locate/1b78f65f0770abbd/out/jev_locate-1b78f65f0770abbd)
 
@@ -176,17 +180,17 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/contract_v1_memory.rs (target/debug/build/jev-memory/cd4ad6c8589c26db/out/contract_v1_memory-cd4ad6c8589c26db)
 
 running 9 tests
-test concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group ... ok
-test cross_worktree_sharing_and_git_evidence_merge_rename_ancestry ... ok
-test forget_and_prune_bump_namespace_revision ... ok
 test hook_file_recall_fail_open_without_lifecycle_tracked_and_dedups_when_tracked ... ok
-test indexed_recall_scales_across_200_shards_with_conflict_partners ... ok
+test forget_and_prune_bump_namespace_revision ... ok
 test jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverified ... ok
 test multi_anchor_partial_removal_and_doctor_relocation ... ok
 test two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id ... ok
+test cross_worktree_sharing_and_git_evidence_merge_rename_ancestry ... ok
+test concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group ... ok
+test indexed_recall_scales_across_200_shards_with_conflict_partners ... ok
 test unified_write_gate_checks_empty_store_and_single_call_with_candidates ... ok
 
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.43s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.63s
 
      Running unittests src/lib.rs (target/debug/build/jev-storage/4d30f841ec22144a/out/jev_storage-4d30f841ec22144a)
 
@@ -205,6 +209,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 
 --- [3/9] cargo clippy --workspace --all-targets -- -D warnings & --no-default-features check ---
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
 warning: unused dependency `jev-locate`
   --> crates/jev-cli/Cargo.toml:28:1
    |
@@ -248,7 +253,7 @@ warning: unused dependency `jev-core`
    = note: `cargo::unused_dependencies` is set to `warn` by default
 help: consider removing the dependency on `jev-core`
 warning: `jev-symbol` (manifest) generated 1 warning
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.33s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.53s
 warning: unused import: `AnchorUpgrade`
  --> crates/jev-graph/src/unified.rs:2:53
   |
@@ -267,15 +272,12 @@ warning: unused dependency `jev-storage`
    = note: `cargo::unused_dependencies` is set to `warn` by default
 help: consider removing the dependency on `jev-storage`
 warning: `jev-graph` (manifest) generated 1 warning
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.17s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s
 
 --- [4/9] ADR-004 check: jev-symbol/jev-memory/jev-anchor/jev-hooks MUST NOT depend on tree-sitter ---
 ADR004_BOUNDARIES_CLEAN
 
 --- [5/9] Online & Offline release builds ---
-   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
-   Compiling jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
-   Compiling jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
 warning: unused dependency `jev-locate`
   --> crates/jev-cli/Cargo.toml:28:1
    |
@@ -285,10 +287,7 @@ warning: unused dependency `jev-locate`
    = note: `cargo::unused_dependencies` is set to `warn` by default
 help: consider removing the dependency on `jev-locate`
 warning: `jev-cli` (manifest) generated 1 warning
-    Finished `release` profile [optimized] target(s) in 7.48s
-   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
-   Compiling jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
-   Compiling jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
+    Finished `release` profile [optimized] target(s) in 0.24s
 warning: unused dependency `jev-locate`
   --> crates/jev-cli/Cargo.toml:28:1
    |
@@ -298,7 +297,7 @@ warning: unused dependency `jev-locate`
    = note: `cargo::unused_dependencies` is set to `warn` by default
 help: consider removing the dependency on `jev-locate`
 warning: `jev-cli` (manifest) generated 1 warning
-    Finished `release` profile [optimized] target(s) in 6.77s
+    Finished `release` profile [optimized] target(s) in 0.13s
 
 --- [6/9] Zero-network dependency audit (jev-offline) ---
 OFFLINE_TREE_CLEAN
@@ -372,28 +371,34 @@ tests/test_jev_client.py: OK
 tests/test_locate.py: OK
 tests/test_memory_sidecar.py: OK
 
---- [9/9] Phase 2A.3 Graph IR benchmark ---
-   Compiling jev-symbol v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-symbol)
+--- [9/9] Phase 2A.3 Graph IR benchmark & differential report ---
    Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
-    Finished `release` profile [optimized] target(s) in 4.82s
-     Running `target/release/examples/bench_graph_ir --out /Users/os_hanv/JEV_Suite/JEV-Suite/benchmarks/phase2a3_graph_ir_results.json`
+    Finished `release` profile [optimized] target(s) in 1.37s
+     Running `target/release/examples/bench_graph_ir --out /Users/os_hanv/JEV_Suite/JEV-Suite/benchmarks/phase2a3_graph_ir_results.json --diff-out /Users/os_hanv/JEV_Suite/JEV-Suite/tests/verification/phase2a3_differential_report.md`
 {
-  "git_head_sha": "e26a7208cfffc6159b5dda488beaddecbe72a65f",
-  "git_tree_sha": "3f5100fb73ea652ee9641ed22d4af7609103052f",
+  "git_head_sha": "feaecb29d38950790ad4b5367266c8e8bed8c41f",
+  "git_tree_sha": "00a05ab8578b03433bf76f773dd3cbceda5da4bc",
   "jev_suite_installer_scripts": {
     "edges": 621,
     "extracted_edges": 618,
     "files": 4,
     "full_build": {
-      "max_ms": 299.44,
-      "median_ms": 289.619,
-      "min_ms": 282.581,
-      "p95_ms": 299.44,
+      "max_ms": 302.881,
+      "median_ms": 296.707,
+      "min_ms": 296.06,
+      "p95_ms": 302.881,
+      "raw_samples_ms": [
+        302.881,
+        299.665,
+        296.707,
+        296.06,
+        296.506
+      ],
       "runs": 5
     },
     "inferred_edges": 3,
     "nodes": 252,
-    "unresolved_references": 2252
+    "unresolved_references": 2253
   },
   "phase": "2A.3",
   "python_auth": {
@@ -404,29 +409,110 @@ tests/test_memory_sidecar.py: OK
     "unresolved_references": 0
   },
   "synthetic_50_module_repo": {
+    "core_mutation": {
+      "timing": {
+        "max_ms": 1.009,
+        "median_ms": 0.944,
+        "min_ms": 0.837,
+        "p95_ms": 1.009,
+        "raw_samples_ms": [
+          0.945,
+          0.881,
+          0.872,
+          0.837,
+          0.923,
+          0.958,
+          1.009,
+          0.883,
+          0.944,
+          0.977
+        ],
+        "runs": 10
+      },
+      "verified_counts": {
+        "conservative": true,
+        "reparsed": 1,
+        "reresolved": 50,
+        "reused": 0
+      }
+    },
+    "core_no_op": {
+      "timing": {
+        "max_ms": 0.464,
+        "median_ms": 0.369,
+        "min_ms": 0.344,
+        "p95_ms": 0.464,
+        "raw_samples_ms": [
+          0.464,
+          0.373,
+          0.369,
+          0.354,
+          0.348,
+          0.361,
+          0.372,
+          0.371,
+          0.364,
+          0.344
+        ],
+        "runs": 10
+      },
+      "verified_counts": {
+        "conservative": false,
+        "reparsed": 0,
+        "reresolved": 0,
+        "reused": 50
+      }
+    },
     "files": 50,
     "full_build": {
-      "max_ms": 4.321,
-      "median_ms": 4.05,
-      "min_ms": 3.764,
-      "p95_ms": 4.321,
-      "runs": 10
-    },
-    "incremental_core_conservative_invalidation": {
-      "max_ms": 0.939,
-      "median_ms": 0.786,
-      "min_ms": 0.292,
-      "p95_ms": 0.939,
+      "max_ms": 4.928,
+      "median_ms": 4.297,
+      "min_ms": 4.215,
+      "p95_ms": 4.928,
+      "raw_samples_ms": [
+        4.245,
+        4.215,
+        4.285,
+        4.246,
+        4.297,
+        4.312,
+        4.252,
+        4.405,
+        4.369,
+        4.928
+      ],
       "runs": 10
     },
     "incremental_equals_full_verified": true,
-    "incremental_leaf_edit": {
-      "max_ms": 0.469,
-      "median_ms": 0.421,
-      "min_ms": 0.376,
-      "p95_ms": 0.469,
-      "runs": 10
-    }
+    "leaf_mutation": {
+      "timing": {
+        "max_ms": 0.511,
+        "median_ms": 0.463,
+        "min_ms": 0.432,
+        "p95_ms": 0.511,
+        "raw_samples_ms": [
+          0.458,
+          0.452,
+          0.473,
+          0.511,
+          0.45,
+          0.432,
+          0.44,
+          0.468,
+          0.465,
+          0.463
+        ],
+        "runs": 10
+      },
+      "verified_counts": {
+        "affected_importers": 0,
+        "conservative": true,
+        "reparsed": 1,
+        "reresolved": 1,
+        "reused": 49
+      }
+    },
+    "warmup_runs": 3
   }
 }
 
