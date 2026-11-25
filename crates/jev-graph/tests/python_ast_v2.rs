@@ -942,3 +942,107 @@ fn vg_2a1_01_differential_symbol_parity_v133_scripts_against_graphify() {
     assert_eq!(expected_count, 248);
     assert_eq!(matched, expected_count);
 }
+
+#[test]
+fn p0_ast_01_r1_whitespace_only_literals_and_formatting_policy() {
+    let fp = |src: &[u8]| -> String {
+        extract_python_file("lit.py", src).symbols[0]
+            .fingerprint
+            .as_ref()
+            .unwrap()
+            .as_storage_string()
+    };
+
+    // 1. Plain string whitespace-only delimiter
+    assert_ne!(
+        fp(b"def delimiter():\n    return \" \"\n"),
+        fp(b"def delimiter():\n    return \"  \"\n")
+    );
+    // 2. Bytes literal whitespace-only
+    assert_ne!(
+        fp(b"def delimiter():\n    return b\" \"\n"),
+        fp(b"def delimiter():\n    return b\"  \"\n")
+    );
+    // 3. Raw string whitespace-only
+    assert_ne!(
+        fp(b"def delimiter():\n    return r\" \"\n"),
+        fp(b"def delimiter():\n    return r\"  \"\n")
+    );
+    // 4. Multiline string whitespace-only
+    assert_ne!(
+        fp(b"def delimiter():\n    return \"\"\" \n \"\"\"\n"),
+        fp(b"def delimiter():\n    return \"\"\"  \n  \"\"\"\n")
+    );
+    assert_ne!(
+        fp(b"def delimiter():\n    return \"\"\"\n\"\"\"\n"),
+        fp(b"def delimiter():\n    return \"\"\"\n\n\"\"\"\n")
+    );
+    // 5. F-string literal fragments vs formatting inside interpolation
+    assert_ne!(
+        fp(b"def fmt(x):\n    return f\" {x} \"\n"),
+        fp(b"def fmt(x):\n    return f\"  {x}  \"\n")
+    );
+    assert_eq!(
+        fp(b"def fmt(x):\n    return f\" { x } \"\n"),
+        fp(b"def fmt(x):\n    return f\" {x} \"\n")
+    );
+    // 6. Strings with escape sequences / escape interpolations
+    assert_ne!(
+        fp(b"def esc():\n    return \" \\n \"\n"),
+        fp(b"def esc():\n    return \"  \\n  \"\n")
+    );
+    assert_ne!(
+        fp(b"def esc():\n    return \"abc\\ndef\"\n"),
+        fp(b"def esc():\n    return \"xyz\\ndef\"\n")
+    );
+    assert_ne!(
+        fp(b"def fesc():\n    return f\"{{a}} \"\n"),
+        fp(b"def fesc():\n    return f\"{{a}}  \"\n")
+    );
+    // 7. F-string format_specifier whitespace vs nested expression formatting
+    assert_ne!(
+        fp(b"def spec(x):\n    return f\"{x: }\"\n"),
+        fp(b"def spec(x):\n    return f\"{x:  }\"\n")
+    );
+    assert_ne!(
+        fp(b"def spec(x):\n    return f\"{x:02d}\"\n"),
+        fp(b"def spec(x):\n    return f\"{x:04d}\"\n")
+    );
+    assert_eq!(
+        fp(b"def spec(x, width):\n    return f\"{x: >{ width }}\"\n"),
+        fp(b"def spec(x, width):\n    return f\"{x: >{width}}\"\n")
+    );
+    // 8. line_continuation formatting remains invariant
+    assert_eq!(
+        fp(b"def add(x):\n    return x + 1\n"),
+        fp(b"def add(x):\n    return x + \\\n        1\n")
+    );
+    // 9. Canonical sig_hash parity for whitespace-only Literal[...] annotations
+    let sig_a = br#"
+from typing import overload, Literal
+
+@overload
+def f(x: Literal[" "]) -> int: ...
+@overload
+def f(x: Literal["  "]) -> int: ...
+@overload
+def f(x: Literal[" \n "]) -> int: ...
+@overload
+def f(x: Literal["  \n  "]) -> int: ...
+@overload
+def f(x: Literal[b" "]) -> int: ...
+@overload
+def f(x: Literal[b"  "]) -> int: ...
+"#;
+    let ext_sig = extract_python_file("sig.py", sig_a);
+    let hashes: BTreeSet<String> = ext_sig
+        .symbols
+        .iter()
+        .map(|s| s.key.sig_hash.clone().unwrap())
+        .collect();
+    assert_eq!(
+        hashes.len(),
+        6,
+        "all 6 whitespace-only Literal[...] overloads must produce distinct sig_hashes"
+    );
+}

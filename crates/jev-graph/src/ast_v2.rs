@@ -190,34 +190,77 @@ pub fn is_python_docstring_stmt(node: Node<'_>, source: &[u8]) -> bool {
     extract_python_docstring_literal_node(node, source).is_some()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AstTokenClass {
+    FormattingTrivia,
+    AtomicLiteralPayload,
+    InterleavedLiteralContainer,
+    SyntacticNode,
+}
+
+fn classify_python_ast_node(node: Node<'_>) -> AstTokenClass {
+    match node.kind() {
+        "line_continuation" | "newline" | "indent" | "dedent" => AstTokenClass::FormattingTrivia,
+        "string_content" => AstTokenClass::AtomicLiteralPayload,
+        "format_specifier" => AstTokenClass::InterleavedLiteralContainer,
+        _ => AstTokenClass::SyntacticNode,
+    }
+}
+
 /// Hash AST tokens for signature/type/decorator canonicalization, ignoring formatting whitespace
-/// and comments while preserving significant whitespace inside string literals.
+/// and comments while preserving significant whitespace inside string literals and format specifiers.
 pub(crate) fn hash_canonical_ast_tokens(node: Node<'_>, source: &[u8], hasher: &mut Hasher) {
     if node.kind() == "comment" {
         return;
     }
-    if node.child_count() == 0 {
-        let tok = &source[node.start_byte()..node.end_byte()];
-        if !matches!(node.kind(), "string_content" | "escape_sequence")
-            && tok.iter().all(|b| b.is_ascii_whitespace())
-        {
-            return;
+    match classify_python_ast_node(node) {
+        AstTokenClass::FormattingTrivia => {}
+        AstTokenClass::AtomicLiteralPayload => {
+            write_frame(hasher, b"T", node.kind().as_bytes());
+            write_frame(hasher, b"V", &source[node.start_byte()..node.end_byte()]);
         }
-        write_frame(hasher, b"T", node.kind().as_bytes());
-        write_frame(hasher, b"V", tok);
-        return;
-    }
-    write_frame(hasher, b"N(", node.kind().as_bytes());
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            hash_canonical_ast_tokens(cursor.node(), source, hasher);
-            if !cursor.goto_next_sibling() {
-                break;
+        AstTokenClass::InterleavedLiteralContainer => {
+            write_frame(hasher, b"N(", node.kind().as_bytes());
+            let mut cursor_byte = node.start_byte();
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    let child = cursor.node();
+                    if child.start_byte() > cursor_byte {
+                        write_frame(hasher, b"V", &source[cursor_byte..child.start_byte()]);
+                    }
+                    hash_canonical_ast_tokens(child, source, hasher);
+                    cursor_byte = child.end_byte().max(cursor_byte);
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
             }
+            if node.end_byte() > cursor_byte {
+                write_frame(hasher, b"V", &source[cursor_byte..node.end_byte()]);
+            }
+            hasher.update(b")N");
+        }
+        AstTokenClass::SyntacticNode => {
+            if node.child_count() == 0 {
+                let tok = &source[node.start_byte()..node.end_byte()];
+                write_frame(hasher, b"T", node.kind().as_bytes());
+                write_frame(hasher, b"V", tok);
+                return;
+            }
+            write_frame(hasher, b"N(", node.kind().as_bytes());
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    hash_canonical_ast_tokens(cursor.node(), source, hasher);
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            hasher.update(b")N");
         }
     }
-    hasher.update(b")N");
 }
 
 fn serialize_node(
@@ -236,14 +279,49 @@ fn serialize_node(
         return;
     }
 
+    match classify_python_ast_node(node) {
+        AstTokenClass::FormattingTrivia => return,
+        AstTokenClass::AtomicLiteralPayload => {
+            write_frame(hasher, b"N(", node.kind().as_bytes());
+            write_frame(hasher, b"F", field_name.unwrap_or("").as_bytes());
+            write_frame(hasher, b"L", &source[node.start_byte()..node.end_byte()]);
+            hasher.update(b")N");
+            return;
+        }
+        AstTokenClass::InterleavedLiteralContainer => {
+            write_frame(hasher, b"N(", node.kind().as_bytes());
+            write_frame(hasher, b"F", field_name.unwrap_or("").as_bytes());
+            let mut cursor_byte = node.start_byte();
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    let fname = cursor.field_name();
+                    let child = cursor.node();
+                    if child.start_byte() > cursor_byte {
+                        write_frame(hasher, b"L", &source[cursor_byte..child.start_byte()]);
+                    }
+                    serialize_node(child, fname, source, hasher, false);
+                    cursor_byte = child.end_byte().max(cursor_byte);
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            if node.end_byte() > cursor_byte {
+                write_frame(hasher, b"L", &source[cursor_byte..node.end_byte()]);
+            }
+            hasher.update(b")N");
+            return;
+        }
+        AstTokenClass::SyntacticNode => {}
+    }
+
     write_frame(hasher, b"N(", node.kind().as_bytes());
     write_frame(hasher, b"F", field_name.unwrap_or("").as_bytes());
 
     if node.child_count() == 0 {
         let tok = &source[node.start_byte()..node.end_byte()];
-        if !tok.iter().all(|b| b.is_ascii_whitespace()) {
-            write_frame(hasher, b"L", tok);
-        }
+        write_frame(hasher, b"L", tok);
         hasher.update(b")N");
         return;
     }
@@ -265,14 +343,19 @@ fn serialize_node(
         let mut skipped_docstring = false;
         let mut emitted_non_doc_stmt = false;
         for (fname, child) in children_vec {
-            if !skipped_docstring && child.kind() != "comment" {
+            if !skipped_docstring
+                && child.kind() != "comment"
+                && !matches!(classify_python_ast_node(child), AstTokenClass::FormattingTrivia)
+            {
                 if is_python_docstring_stmt(child, source) {
                     skipped_docstring = true;
                     continue;
                 }
                 skipped_docstring = true;
             }
-            if child.kind() != "comment" && !matches!(child.kind(), "newline" | "indent" | "dedent") {
+            if child.kind() != "comment"
+                && !matches!(classify_python_ast_node(child), AstTokenClass::FormattingTrivia)
+            {
                 emitted_non_doc_stmt = true;
             }
             serialize_node(child, fname, source, hasher, false);
