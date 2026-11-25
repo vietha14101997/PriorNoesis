@@ -24,8 +24,8 @@
     "os": "macos",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
   },
-  "git_head_sha": "1c08fb0af9458f0c80d431bf1235f11f3a94419f",
-  "git_tree_sha": "1006b75348ad3cf9627587d99effb3406ffe5ec6",
+  "git_head_sha": "9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f",
+  "git_tree_sha": "e7a10aee78c9f2aa50c34ce6c6a02ab7a67e70c1",
   "phase": "2A.1",
   "workloads": {
     "jev_suite_v133_scripts": {
@@ -37,14 +37,14 @@
       "scopes": 252,
       "symbols": 248,
       "timing": {
-        "kib_per_sec_median": 3634,
-        "loc_per_sec_median": 88857,
-        "max_ms": 108.221,
+        "kib_per_sec_median": 3579,
+        "loc_per_sec_median": 87513,
+        "max_ms": 109.539,
         "measured_iterations": 100,
-        "median_ms": 106.441,
-        "min_ms": 102.114,
-        "p95_ms": 107.732,
-        "symbols_per_sec_median": 2330,
+        "median_ms": 108.076,
+        "min_ms": 103.586,
+        "p95_ms": 109.098,
+        "symbols_per_sec_median": 2295,
         "warmup_iterations": 10
       }
     },
@@ -57,14 +57,14 @@
       "scopes": 10,
       "symbols": 7,
       "timing": {
-        "kib_per_sec_median": 3206,
-        "loc_per_sec_median": 143945,
-        "max_ms": 0.381,
+        "kib_per_sec_median": 3137,
+        "loc_per_sec_median": 140826,
+        "max_ms": 0.505,
         "measured_iterations": 500,
-        "median_ms": 0.181,
-        "min_ms": 0.163,
-        "p95_ms": 0.308,
-        "symbols_per_sec_median": 38754,
+        "median_ms": 0.185,
+        "min_ms": 0.164,
+        "p95_ms": 0.341,
+        "symbols_per_sec_median": 37915,
         "warmup_iterations": 20
       }
     }

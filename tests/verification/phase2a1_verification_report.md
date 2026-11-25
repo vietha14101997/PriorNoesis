@@ -1,7 +1,7 @@
 # Phase 2A.1 Hardening — Verification Gate Evidence Report (Python Native AST Engine)
 
-- **Verified Code Commit (`HEAD`):** `1c08fb0af9458f0c80d431bf1235f11f3a94419f`
-- **Verified Tree SHA (`HEAD^{tree}`):** `1006b75348ad3cf9627587d99effb3406ffe5ec6`
+- **Verified Code Commit (`HEAD`):** `9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f`
+- **Verified Tree SHA (`HEAD^{tree}`):** `e7a10aee78c9f2aa50c34ce6c6a02ab7a67e70c1`
 - **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `clippy 0.1.100`, `tree-sitter 0.25.10`, `tree-sitter-python 0.25.0`
 - **Full Gate Log:** [`phase2a1_gate_log.txt`](phase2a1_gate_log.txt) (produced by `bash scripts/run_phase2a1_gate.sh` with `JEV_REQUIRE_EXTERNAL_FIXTURES=1`)
 - **Differential Report:** [`phase2a1_differential_report.md`](phase2a1_differential_report.md)
@@ -14,6 +14,7 @@
 | Finding ID | Severity | Hardening Change | Regression / Evidence |
 |---|---|---|---|
 | `P0-AST-01` | P0 | Strict docstring allowlist (`""`, `"r"`, `"R"`, `"u"`, `"U"`, no `interpolation`, conservative `parenthesized_expression`, and matching `extract_block_docstring` / `strip_string_quotes` in `python.rs`) | `p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects` |
+| `P0-AST-01-R1` | P0 | Unified `AstTokenClass` (`FormattingTrivia`, `AtomicLiteralPayload`, `InterleavedLiteralContainer`, `SyntacticNode`) shared by `serialize_node` and `hash_canonical_ast_tokens`; preserves whitespace-only literals (`" "`, `"  "`, `b" "`, `r" "`, multiline, f-string fragments, `format_specifier`, escape-bearing strings) while keeping `line_continuation` invariant | `p0_ast_01_r1_whitespace_only_literals_and_formatting_policy` |
 | `P0-SYM-01` | P0 | `Extractor::binding_symbol_links` syncs post-disambiguation `SymbolKey` onto every linked `LocalBinding.symbol_key` | `p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys` |
 | `P1-SCOPE-01` | P1 | Static lexical approximation with `NameResolution` (`Resolved`/`Ambiguous`/`Unresolved`), lexical ownership vs availability (`UnboundBeforeDefinition`), `resolve_local_name_at_byte`, `global`/`nonlocal`, destructuring, conditional ambiguity | `p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity` |
 | `P1-SYM-02` | P1 | Structured `PythonParam` (`/`, `*`, `*args`, `**kwargs`, defaults) + literal-safe AST token hashing (`hash_canonical_ast_tokens`) in `sig_hash` & `resolution_fp` | `p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace` |
@@ -26,7 +27,7 @@
 
 | Gate | Command | Result |
 |---|---|---|
-| `[1/8]` Workspace & Python AST-v2 Tests | `JEV_REQUIRE_EXTERNAL_FIXTURES=1 cargo test --workspace --tests` | **PASS** (57/57 tests passed, 0 failed, 0 skipped) |
+| `[1/8]` Workspace & Python AST-v2 Tests | `JEV_REQUIRE_EXTERNAL_FIXTURES=1 cargo test --workspace --tests` | **PASS** (58/58 tests passed, 0 failed, 0 skipped) |
 | `[2/8]` Strict Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (0 errors) |
 | `[3/8]` ADR-004 Boundary Check | `cargo tree -p jev-symbol \| grep tree-sitter` | **JEV_SYMBOL_TREE_SITTER_FREE** (0 matches) |
 | `[4/8]` Online & Offline Release Builds | `cargo build --release -p jev-cli` (+ `--no-default-features --features tier1a-langs,tier1b-langs`) | **PASS** |
@@ -41,5 +42,5 @@
 
 | Workload | Files | Bytes | LOC | Symbols | Median | p95 | Throughput (median) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `python_auth` | 3 | 593 | 26 | 7 | `0.181 ms` | `0.308 ms` | `143,945 LOC/s`, `38,754 symbols/s` |
-| `jev_suite_v133_scripts` | 4 | 396,114 | 9,458 | 248 | `106.441 ms` | `107.732 ms` | `88,857 LOC/s`, `2,330 symbols/s` |
+| `python_auth` | 3 | 593 | 26 | 7 | `0.185 ms` | `0.341 ms` | `140,826 LOC/s`, `37,915 symbols/s` |
+| `jev_suite_v133_scripts` | 4 | 396,114 | 9,458 | 248 | `108.076 ms` | `109.098 ms` | `87,513 LOC/s`, `2,295 symbols/s` |
