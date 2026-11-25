@@ -290,6 +290,7 @@ pub enum InvalidationReason {
     ParseStatusChanged,
     WildcardImportPresent,
     MissingModuleAppeared,
+    ModuleResolutionPrecedenceChanged,
     TransitiveReverseDependent,
 }
 

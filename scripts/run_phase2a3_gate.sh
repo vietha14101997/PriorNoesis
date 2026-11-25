@@ -76,9 +76,10 @@ else
 fi
 
 echo ""
-echo "--- [9/9] Phase 2A.3 Graph IR benchmark ---"
+echo "--- [9/9] Phase 2A.3 Graph IR benchmark & differential report ---"
 cargo run --release -p jev-graph --example bench_graph_ir -- \
-    --out "$ROOT_DIR/benchmarks/phase2a3_graph_ir_results.json"
+    --out "$ROOT_DIR/benchmarks/phase2a3_graph_ir_results.json" \
+    --diff-out "$ROOT_DIR/tests/verification/phase2a3_differential_report.md"
 
 echo ""
 echo "=== ALL PHASE 2A.3 VERIFICATION GATES PASSED ==="

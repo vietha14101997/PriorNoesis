@@ -640,3 +640,482 @@ fn p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence() {
     assert_eq!(inc.graph(), full.graph());
     inc.graph().validate_invariants().unwrap();
 }
+
+fn assert_inc_eq_full(inc: &PythonGraphBuilder, sources: &BTreeMap<String, Vec<u8>>) {
+    let full = PythonGraphBuilder::build_full_from_map(sources).unwrap();
+    assert_eq!(inc.graph(), full.graph());
+    inc.graph().validate_invariants().unwrap();
+}
+
+#[test]
+fn p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports() {
+    // (a) .pyi -> add .py -> delete .py (bidirectional)
+    let mut sources = BTreeMap::from([
+        (
+            "service.pyi".to_string(),
+            b"def ping() -> int: ...\n".to_vec(),
+        ),
+        (
+            "consumer.py".to_string(),
+            b"from service import ping\n\ndef run():\n    ping()\n".to_vec(),
+        ),
+    ]);
+    let mut inc = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+    assert!(inc.graph().edges.iter().any(|e| {
+        e.src == "consumer.py::run#function" && e.dst == "service.pyi::ping#function"
+    }));
+
+    sources.insert(
+        "service.py".to_string(),
+        b"def ping() -> int:\n    return 1\n".to_vec(),
+    );
+    let rep_add_py = inc
+        .apply_changes(
+            &BTreeMap::from([("service.py".to_string(), sources["service.py"].clone())]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(rep_add_py.reresolved_files.contains("consumer.py"));
+    assert!(rep_add_py.invalidations.iter().any(|r| {
+        r.file == "consumer.py"
+            && r.reasons
+                .contains(&InvalidationReason::ModuleResolutionPrecedenceChanged)
+    }));
+    assert!(inc.graph().edges.iter().any(|e| {
+        e.src == "consumer.py::run#function" && e.dst == "service.py::ping#function"
+    }));
+    assert!(!inc.graph().edges.iter().any(|e| {
+        e.src == "consumer.py::run#function" && e.dst.starts_with("service.pyi::")
+    }));
+    assert_inc_eq_full(&inc, &sources);
+
+    sources.remove("service.py");
+    inc.apply_changes(&BTreeMap::new(), &BTreeSet::from(["service.py".to_string()]))
+        .unwrap();
+    assert!(inc.graph().edges.iter().any(|e| {
+        e.src == "consumer.py::run#function" && e.dst == "service.pyi::ping#function"
+    }));
+    assert_inc_eq_full(&inc, &sources);
+
+    // (b) src/pkg/mod.py -> add pkg/mod.py -> delete pkg/mod.py (bidirectional)
+    let mut src_sources = BTreeMap::from([
+        (
+            "src/pkg/mod.py".to_string(),
+            b"def op() -> int:\n    return 1\n".to_vec(),
+        ),
+        (
+            "app.py".to_string(),
+            b"from pkg.mod import op\n\ndef main():\n    op()\n".to_vec(),
+        ),
+    ]);
+    let mut src_inc = PythonGraphBuilder::build_full_from_map(&src_sources).unwrap();
+    assert!(src_inc.graph().edges.iter().any(|e| {
+        e.src == "app.py::main#function" && e.dst == "src/pkg/mod.py::op#function"
+    }));
+    src_sources.insert(
+        "pkg/mod.py".to_string(),
+        b"def op() -> int:\n    return 2\n".to_vec(),
+    );
+    src_inc
+        .apply_changes(
+            &BTreeMap::from([("pkg/mod.py".to_string(), src_sources["pkg/mod.py"].clone())]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(src_inc.graph().edges.iter().any(|e| {
+        e.src == "app.py::main#function" && e.dst == "pkg/mod.py::op#function"
+    }));
+    assert!(!src_inc.graph().edges.iter().any(|e| {
+        e.src == "app.py::main#function" && e.dst.starts_with("src/pkg/mod.py::")
+    }));
+    assert_inc_eq_full(&src_inc, &src_sources);
+
+    src_sources.remove("pkg/mod.py");
+    src_inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::from(["pkg/mod.py".to_string()]))
+        .unwrap();
+    assert!(src_inc.graph().edges.iter().any(|e| {
+        e.src == "app.py::main#function" && e.dst == "src/pkg/mod.py::op#function"
+    }));
+    assert_inc_eq_full(&src_inc, &src_sources);
+
+    // (c) pkg/__init__.py symbol shadowed by adding pkg/sub.py, then restored by deleting pkg/sub.py
+    let mut pkg_sources = BTreeMap::from([
+        (
+            "pkg/__init__.py".to_string(),
+            b"def sub() -> int:\n    return 1\n".to_vec(),
+        ),
+        (
+            "use_pkg.py".to_string(),
+            b"from pkg import sub\n".to_vec(),
+        ),
+    ]);
+    let mut pkg_inc = PythonGraphBuilder::build_full_from_map(&pkg_sources).unwrap();
+    assert!(pkg_inc.graph().edges.iter().any(|e| {
+        e.src == "use_pkg.py::<module>#module" && e.dst == "pkg/__init__.py::sub#function"
+    }));
+    pkg_sources.insert("pkg/sub.py".to_string(), b"def helper():\n    pass\n".to_vec());
+    pkg_inc
+        .apply_changes(
+            &BTreeMap::from([("pkg/sub.py".to_string(), pkg_sources["pkg/sub.py"].clone())]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(pkg_inc.graph().edges.iter().any(|e| {
+        e.src == "use_pkg.py::<module>#module" && e.dst == "pkg/sub.py::<module>#module"
+    }));
+    assert_inc_eq_full(&pkg_inc, &pkg_sources);
+
+    pkg_sources.remove("pkg/sub.py");
+    pkg_inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::from(["pkg/sub.py".to_string()]))
+        .unwrap();
+    assert!(pkg_inc.graph().edges.iter().any(|e| {
+        e.src == "use_pkg.py::<module>#module" && e.dst == "pkg/__init__.py::sub#function"
+    }));
+    assert_inc_eq_full(&pkg_inc, &pkg_sources);
+
+    // (d) & (e) Re-export chain precedence (.pyi -> .py) AND missing module appearing via re-export
+    let mut re_sources = BTreeMap::from([
+        (
+            "svc.pyi".to_string(),
+            b"def check() -> int: ...\n".to_vec(),
+        ),
+        (
+            "reexporter.py".to_string(),
+            b"from svc import check\nfrom later_mod import later_fn\n".to_vec(),
+        ),
+        (
+            "caller.py".to_string(),
+            b"from reexporter import check, later_fn\n\ndef go():\n    check()\n    later_fn()\n"
+                .to_vec(),
+        ),
+    ]);
+    let mut re_inc = PythonGraphBuilder::build_full_from_map(&re_sources).unwrap();
+    re_sources.insert("svc.py".to_string(), b"def check() -> int:\n    return 1\n".to_vec());
+    re_sources.insert(
+        "later_mod.py".to_string(),
+        b"def later_fn() -> int:\n    return 2\n".to_vec(),
+    );
+    re_inc
+        .apply_changes(
+            &BTreeMap::from([
+                ("svc.py".to_string(), re_sources["svc.py"].clone()),
+                ("later_mod.py".to_string(), re_sources["later_mod.py"].clone()),
+            ]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(re_inc.graph().edges.iter().any(|e| {
+        e.src == "caller.py::go#function" && e.dst == "svc.py::check#function"
+    }));
+    assert!(re_inc.graph().edges.iter().any(|e| {
+        e.src == "caller.py::go#function" && e.dst == "later_mod.py::later_fn#function"
+    }));
+    assert_inc_eq_full(&re_inc, &re_sources);
+}
+
+#[test]
+fn p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation() {
+    let sources = BTreeMap::from([
+        ("mod_a.py".to_string(), b"def run():\n    return 1\n".to_vec()),
+        ("mod_b.py".to_string(), b"def run():\n    return 2\n".to_vec()),
+        ("mod_star.py".to_string(), b"def star_fn():\n    return 3\n".to_vec()),
+        (
+            "mod_hidden.py".to_string(),
+            b"def hidden():\n    from mod_a import run as secret\n    return secret()\n"
+                .to_vec(),
+        ),
+        (
+            "test_scopes.py".to_string(),
+            b"from mod_star import *\n\ndef f1():\n    from mod_a import run\n    run()\n\ndef f2():\n    from mod_b import run\n    run()\n\ndef rebind_seq():\n    from mod_a import run\n    run()\n    from mod_b import run\n    run()\n\ndef cond_ambig(flag: bool):\n    if flag:\n        from mod_a import run\n    else:\n        from mod_b import run\n    run()\n\ndef partial_unres(flag: bool):\n    if flag:\n        from mod_a import run\n    else:\n        from missing_mod import run\n    run()\n\ndef shadow_local():\n    from mod_a import run\n    def inner():\n        def run():\n            pass\n        run()\n\ndef unbound_before_def():\n    run()\n    from mod_a import run\n\ndef star_unbound_before_def():\n    star_fn()\n    star_fn = 1\n\ndef closure_owner():\n    from mod_a import run\n    def nested():\n        run()\n\ndef missing_global():\n    global no_such_global\n    no_such_global()\n"
+                .to_vec(),
+        ),
+        (
+            "leak_check.py".to_string(),
+            b"from mod_hidden import secret\nfrom mod_hidden import *\n\ndef use_leak():\n    secret()\n"
+                .to_vec(),
+        ),
+    ]);
+
+    let builder = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+    let ir = builder.graph();
+    ir.validate_invariants().unwrap();
+
+    // Same alias in different functions -> distinct targets
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "test_scopes.py::f1#function"
+            && e.dst == "mod_a.py::run#function"
+            && e.relation == RelationKind::Calls
+    }));
+    assert!(!ir.edges.iter().any(|e| {
+        e.src == "test_scopes.py::f1#function" && e.dst == "mod_b.py::run#function"
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "test_scopes.py::f2#function"
+            && e.dst == "mod_b.py::run#function"
+            && e.relation == RelationKind::Calls
+    }));
+
+    // Byte-position rebinding within one scope
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "test_scopes.py::rebind_seq#function"
+            && e.dst == "mod_a.py::run#function"
+            && e.provenance.site_line == 13
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "test_scopes.py::rebind_seq#function"
+            && e.dst == "mod_b.py::run#function"
+            && e.provenance.site_line == 15
+    }));
+
+    // Conditional ambiguity & partial unresolved candidates MUST fail closed (0 Calls edges)
+    for fn_name in ["cond_ambig", "partial_unres"] {
+        let src_k = format!("test_scopes.py::{fn_name}#function");
+        assert!(!ir.edges.iter().any(|e| e.src == src_k && e.relation == RelationKind::Calls));
+        assert!(ir.unresolved_references.iter().any(|u| {
+            u.enclosing_symbol.as_deref() == Some(src_k.as_str())
+                && u.kind == UnresolvedRefKind::Call
+                && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+        }));
+    }
+
+    // Lexical shadowing -> local inner.run
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "test_scopes.py::shadow_local.inner#function"
+            && e.dst == "test_scopes.py::shadow_local.inner.run#function"
+    }));
+
+    // UnboundBeforeDefinition & DeclaredGlobalNotFound -> fail closed (never leak wildcard!)
+    for fn_name in [
+        "unbound_before_def",
+        "star_unbound_before_def",
+        "missing_global",
+    ] {
+        let src_k = format!("test_scopes.py::{fn_name}#function");
+        assert!(!ir.edges.iter().any(|e| e.src == src_k && e.relation == RelationKind::Calls));
+        assert!(ir.unresolved_references.iter().any(|u| {
+            u.enclosing_symbol.as_deref() == Some(src_k.as_str())
+                && u.kind == UnresolvedRefKind::Call
+                && u.reason == UnresolvedRefReason::UnboundName
+        }));
+    }
+
+    // Closure ownership -> resolves outer function's import binding
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "test_scopes.py::closure_owner.nested#function"
+            && e.dst == "mod_a.py::run#function"
+    }));
+
+    // Function-local import MUST NOT leak through direct or wildcard module export
+    assert!(!ir.edges.iter().any(|e| {
+        e.provenance.site_file == "leak_check.py" && e.dst == "mod_a.py::run#function"
+    }));
+    assert!(ir.unresolved_references.iter().any(|u| {
+        u.file == "leak_check.py"
+            && u.kind == UnresolvedRefKind::Import
+            && u.reason == UnresolvedRefReason::SymbolNotFoundInModule
+    }));
+}
+
+#[test]
+fn p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation() {
+    // 1. BFS-vs-C3: D(B, C) where B(A) and A.run, C.run -> C3 selects A.run (BFS would pick C.run!)
+    let mut sources = BTreeMap::from([
+        (
+            "hier.py".to_string(),
+            b"class A:\n    def run(self):\n        pass\n\nclass B(A):\n    pass\n\nclass C:\n    def run(self):\n        pass\n\nclass D(B, C):\n    def go(self):\n        self.run()\n        super().run()\n\nclass Base:\n    def m(self):\n        pass\n\nclass Left(Base):\n    pass\n\nclass Right(Base):\n    def m(self):\n        pass\n\nclass Bottom(Left, Right):\n    def call_m(self):\n        self.m()\n\nclass X(A, B):\n    pass\n"
+                .to_vec(),
+        ),
+        (
+            "bad_mro.py".to_string(),
+            b"class P:\n    pass\nclass Q:\n    pass\nclass R1(P, Q):\n    def f(self):\n        pass\nclass R2(Q, P):\n    pass\nclass Inconsistent(R1, R2):\n    def test(self):\n        self.f()\n"
+                .to_vec(),
+        ),
+        (
+            "unres_base.py".to_string(),
+            b"class KnownBase:\n    def run(self):\n        pass\n\nclass Child(UnknownBase, KnownBase):\n    def own(self):\n        pass\n    def test(self):\n        self.own()\n        self.run()\n"
+                .to_vec(),
+        ),
+        (
+            "shadow.py".to_string(),
+            b"class Generic:\n    def run(self):\n        pass\n\nclass Sub(Generic):\n    def test(self):\n        self.run()\n"
+                .to_vec(),
+        ),
+    ]);
+
+    let mut inc = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+    let ir = inc.graph();
+    ir.validate_invariants().unwrap();
+
+    // C3 selects A.run for D(B, C)
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "hier.py::D.go#method"
+            && e.dst == "hier.py::A.run#method"
+            && e.confidence == Confidence::Inferred
+            && e.provenance.kind == EdgeProvenanceKind::InheritedMethodDispatch
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "hier.py::D.go#method"
+            && e.dst == "hier.py::A.run#method"
+            && e.confidence == Confidence::Inferred
+            && e.provenance.kind == EdgeProvenanceKind::SuperMethodDispatch
+    }));
+    assert!(!ir.edges.iter().any(|e| {
+        e.src == "hier.py::D.go#method" && e.dst == "hier.py::C.run#method"
+    }));
+
+    // Diamond selects Right.m for Bottom(Left, Right)
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "hier.py::Bottom.call_m#method"
+            && e.dst == "hier.py::Right.m#method"
+            && e.confidence == Confidence::Inferred
+    }));
+
+    // Inconsistent C3 hierarchy fails closed on inherited lookup
+    assert!(!ir.edges.iter().any(|e| {
+        e.src == "bad_mro.py::Inconsistent.test#method" && e.relation == RelationKind::Calls
+    }));
+    assert!(ir.unresolved_references.iter().any(|u| {
+        u.enclosing_symbol.as_deref() == Some("bad_mro.py::Inconsistent.test#method")
+            && u.reason == UnresolvedRefReason::DynamicReceiver
+    }));
+
+    // Unresolved direct base does NOT silently skip to KnownBase, while Child.own still resolves
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "unres_base.py::Child.test#method"
+            && e.dst == "unres_base.py::Child.own#method"
+    }));
+    assert!(!ir.edges.iter().any(|e| {
+        e.src == "unres_base.py::Child.test#method"
+            && e.dst == "unres_base.py::KnownBase.run#method"
+    }));
+
+    // Anti-shadowing: repo `class Generic` is NOT skipped!
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "shadow.py::Sub.test#method" && e.dst == "shadow.py::Generic.run#method"
+    }));
+
+    // Base-order mutation D(B, C) -> D(C, B) switches to C.run and incremental == full
+    let updated_hier = String::from_utf8(sources["hier.py"].clone())
+        .unwrap()
+        .replace("class D(B, C):", "class D(C, B):")
+        .into_bytes();
+    sources.insert("hier.py".to_string(), updated_hier.clone());
+    inc.apply_changes(
+        &BTreeMap::from([("hier.py".to_string(), updated_hier)]),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(inc.graph().edges.iter().any(|e| {
+        e.src == "hier.py::D.go#method" && e.dst == "hier.py::C.run#method"
+    }));
+    assert_inc_eq_full(&inc, &sources);
+}
+
+#[test]
+fn p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation() {
+    let literal_pairs: [(&str, &str, &str); 6] = [
+        (
+            "str_ws",
+            "def tok() -> str:\n    return \" \"\n",
+            "def tok() -> str:\n    return \"  \"\n",
+        ),
+        (
+            "bytes_ws",
+            "def tok() -> bytes:\n    return b\" \"\n",
+            "def tok() -> bytes:\n    return b\"  \"\n",
+        ),
+        (
+            "multiline",
+            "def tok() -> str:\n    return \"\"\" \n\"\"\"\n",
+            "def tok() -> str:\n    return \"\"\"  \n\"\"\"\n",
+        ),
+        (
+            "escape_bearing",
+            "def tok() -> str:\n    return \"a\\t b\"\n",
+            "def tok() -> str:\n    return \"a\\t  b\"\n",
+        ),
+        (
+            "fstring_lit",
+            "def tok(x: int) -> str:\n    return f\" {x} \"\n",
+            "def tok(x: int) -> str:\n    return f\"  {x} \"\n",
+        ),
+        (
+            "fstring_fmt",
+            "def tok(x: int) -> str:\n    return f\"{x: >5}\"\n",
+            "def tok(x: int) -> str:\n    return f\"{x:  >5}\"\n",
+        ),
+    ];
+
+    for (label, src_a, src_b) in literal_pairs {
+        let mut sources = BTreeMap::from([
+            ("lit.py".to_string(), src_a.as_bytes().to_vec()),
+            (
+                "user.py".to_string(),
+                b"from lit import tok\n\ndef run():\n    tok()\n".to_vec(),
+            ),
+        ]);
+        let mut inc = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+        let fp_a = inc.graph().files["lit.py"].body_fp.clone();
+
+        sources.insert("lit.py".to_string(), src_b.as_bytes().to_vec());
+        let rep = inc
+            .apply_changes(
+                &BTreeMap::from([("lit.py".to_string(), src_b.as_bytes().to_vec())]),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let fp_b = inc.graph().files["lit.py"].body_fp.clone();
+
+        assert_ne!(
+            fp_a, fp_b,
+            "P0-AST-01-R1 collision in module body_fp for {label}"
+        );
+        assert!(
+            rep.conservative_fallback_triggered && rep.reresolved_files.contains("user.py"),
+            "expected conservative invalidation of user.py for {label}"
+        );
+        assert_inc_eq_full(&inc, &sources);
+    }
+
+    // Formatting/comment invariance vs # type: pragma sensitivity
+    let mut sources = BTreeMap::from([
+        (
+            "lit.py".to_string(),
+            b"def tok(x):\n    return x\n".to_vec(),
+        ),
+        (
+            "user.py".to_string(),
+            b"from lit import tok\n\ndef run():\n    tok(1)\n".to_vec(),
+        ),
+    ]);
+    let mut inc = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+    let fp0 = inc.graph().files["lit.py"].body_fp.clone();
+
+    let commented = b"# ordinary comment\ndef tok(x):\n\n    return x\n".to_vec();
+    sources.insert("lit.py".to_string(), commented.clone());
+    let rep_c = inc
+        .apply_changes(
+            &BTreeMap::from([("lit.py".to_string(), commented)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(inc.graph().files["lit.py"].body_fp, fp0);
+    assert!(!rep_c.conservative_fallback_triggered);
+    assert!(rep_c.unchanged_reused_files.contains("user.py"));
+    assert_inc_eq_full(&inc, &sources);
+
+    let pragma = b"# type: ignore\ndef tok(x):\n    return x\n".to_vec();
+    sources.insert("lit.py".to_string(), pragma.clone());
+    let rep_p = inc
+        .apply_changes(
+            &BTreeMap::from([("lit.py".to_string(), pragma)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_ne!(inc.graph().files["lit.py"].body_fp, fp0);
+    assert!(rep_p.conservative_fallback_triggered);
+    assert!(rep_p.reresolved_files.contains("user.py"));
+    assert_inc_eq_full(&inc, &sources);
+}

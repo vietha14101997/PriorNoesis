@@ -191,14 +191,14 @@ pub fn is_python_docstring_stmt(node: Node<'_>, source: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AstTokenClass {
+pub(crate) enum AstTokenClass {
     FormattingTrivia,
     AtomicLiteralPayload,
     InterleavedLiteralContainer,
     SyntacticNode,
 }
 
-fn classify_python_ast_node(node: Node<'_>) -> AstTokenClass {
+pub(crate) fn classify_python_ast_node(node: Node<'_>) -> AstTokenClass {
     match node.kind() {
         "line_continuation" | "newline" | "indent" | "dedent" => AstTokenClass::FormattingTrivia,
         "string_content" => AstTokenClass::AtomicLiteralPayload,
