@@ -1,4 +1,14 @@
-use std::path::PathBuf;
+pub mod cache_db;
+pub mod locks;
+pub mod state_db;
+
+pub use cache_db::{CacheDb, TelemetrySummary};
+pub use locks::AdvisoryFileLock;
+pub use state_db::StateDb;
+
+use jev_core::paths::{ensure_private_dir, ResolvedPaths};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
 
 /// Resolved 3-tier OS paths (Config / Durable Data / Rebuildable Cache).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6,6 +16,27 @@ pub struct StoragePaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub state_db_file: PathBuf,
+    pub cache_db_file: PathBuf,
+    pub backups_dir: PathBuf,
+    pub migrations_dir: PathBuf,
+    pub graphs_dir: PathBuf,
+}
+
+impl StoragePaths {
+    pub fn resolve(workspace: Option<&Path>) -> Self {
+        let r = ResolvedPaths::resolve(workspace);
+        Self {
+            config_dir: r.config_dir,
+            data_dir: r.data_dir,
+            cache_dir: r.cache_dir,
+            state_db_file: r.state_db_file,
+            cache_db_file: r.cache_db_file,
+            backups_dir: r.backups_dir,
+            migrations_dir: r.migrations_dir,
+            graphs_dir: r.graphs_dir,
+        }
+    }
 }
 
 /// SQLite durability classification per ADR-002.
@@ -28,4 +59,73 @@ impl LockWaitBudget {
     pub const DEFAULT_SILENT_HOOK: Self = Self::SilentHookMs(25);
     pub const DEFAULT_RECALL: Self = Self::RecallMs(100);
     pub const DEFAULT_EXPLICIT_WRITE: Self = Self::ExplicitWriteMs(3000);
+
+    pub fn millis(self) -> u64 {
+        match self {
+            Self::SilentHookMs(ms) | Self::RecallMs(ms) | Self::ExplicitWriteMs(ms) => ms,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("SQLite lock wait budget exceeded ({budget_ms} ms): {message}")]
+    BusyTimeout { budget_ms: u64, message: String },
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("path error: {0}")]
+    Path(#[from] jev_core::paths::PathError),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl StorageError {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::BusyTimeout { .. })
+    }
+
+    pub fn map_sqlite(err: rusqlite::Error, budget_ms: u64) -> Self {
+        match &err {
+            rusqlite::Error::SqliteFailure(ffi, _)
+                if ffi.code == rusqlite::ErrorCode::DatabaseBusy
+                    || ffi.code == rusqlite::ErrorCode::DatabaseLocked =>
+            {
+                Self::BusyTimeout {
+                    budget_ms,
+                    message: err.to_string(),
+                }
+            }
+            _ => Self::Sqlite(err),
+        }
+    }
+}
+
+/// Manages split `state.sqlite` (Durable) and `cache.sqlite` (Rebuildable) databases.
+#[derive(Debug, Clone)]
+pub struct StorageManager {
+    pub paths: StoragePaths,
+}
+
+impl StorageManager {
+    pub fn new(workspace: Option<&Path>) -> Self {
+        Self {
+            paths: StoragePaths::resolve(workspace),
+        }
+    }
+
+    pub fn from_paths(paths: StoragePaths) -> Self {
+        Self { paths }
+    }
+
+    pub fn open_state_db(&self, budget: LockWaitBudget) -> Result<StateDb, StorageError> {
+        ensure_private_dir(&self.paths.data_dir)?;
+        StateDb::open(&self.paths.state_db_file, budget)
+    }
+
+    pub fn open_cache_db(&self, budget: LockWaitBudget) -> Result<CacheDb, StorageError> {
+        ensure_private_dir(&self.paths.cache_dir)?;
+        CacheDb::open(&self.paths.cache_db_file, budget)
+    }
 }

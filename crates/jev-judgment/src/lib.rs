@@ -1,4 +1,17 @@
+pub mod linter;
+pub mod readers;
+
+pub use linter::{lint_questions, LintIssue, LintReport};
+pub use readers::{
+    extract_questions_map, find_refusals, format_decide_compact, noul_band, read_box,
+    read_choice, read_choice_validated, read_noul, read_score, read_score_validated,
+    validate_response, BoxAnswer, ChoiceAnswer, ScoreAnswer,
+};
+
+use jev_core::ExitCode;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,33 +37,89 @@ pub enum ValidationMode {
     Off,
 }
 
-/// Fail-closed noul band classifier: `>= high` -> Yes, `<= low` -> No, middle/None/NaN -> Unsure.
-pub fn noul_band(prob: Option<f64>, low: f64, high: f64) -> NoulBand {
-    match prob {
-        Some(p) if p.is_finite() && (0.0..=1.0).contains(&p) => {
-            if p >= high {
-                NoulBand::Yes
-            } else if p <= low {
-                NoulBand::No
-            } else {
-                NoulBand::Unsure
-            }
+#[derive(Debug, Error)]
+pub enum JudgmentError {
+    #[error("{0}")]
+    KeyMissing(String),
+    #[error("{0}")]
+    KeyUnavailable(String),
+    #[error("{0}")]
+    RateLimited(String),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    TransientError(String),
+    #[error("{0}")]
+    PolicyBlocked(String),
+}
+
+impl JudgmentError {
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::KeyMissing(_) => ExitCode::KeyMissing,
+            Self::KeyUnavailable(_) => ExitCode::KeyUnavailable,
+            Self::RateLimited(_) => ExitCode::RateLimited,
+            Self::BadRequest(_) => ExitCode::BadRequest,
+            Self::TransientError(_) => ExitCode::TransientError,
+            Self::PolicyBlocked(_) => ExitCode::PolicyBlocked,
         }
-        _ => NoulBand::Unsure,
+    }
+
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::KeyMissing(_) => "KEY_MISSING",
+            Self::KeyUnavailable(_) => "KEY_UNAVAILABLE",
+            Self::RateLimited(_) => "RATE_LIMITED",
+            Self::BadRequest(_) => "BAD_REQUEST",
+            Self::TransientError(_) => "TRANSIENT_ERROR",
+            Self::PolicyBlocked(_) => "POLICY_BLOCKED",
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionRequest {
+    pub state: Value,
+    pub questions: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Value>,
+    #[serde(default)]
+    pub long_context: bool,
+    #[serde(default)]
+    pub repo_paths: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    pub data_classes: Vec<String>,
+}
 
-    #[test]
-    fn noul_band_is_fail_closed() {
-        assert_eq!(noul_band(Some(0.83), 0.30, 0.70), NoulBand::Yes);
-        assert_eq!(noul_band(Some(0.51), 0.30, 0.70), NoulBand::Unsure);
-        assert_eq!(noul_band(Some(0.20), 0.30, 0.70), NoulBand::No);
-        assert_eq!(noul_band(None, 0.30, 0.70), NoulBand::Unsure);
-        assert_eq!(noul_band(Some(f64::NAN), 0.30, 0.70), NoulBand::Unsure);
-        assert_eq!(noul_band(Some(1.5), 0.30, 0.70), NoulBand::Unsure);
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionResponse {
+    pub raw: Value,
+}
+
+impl DecisionResponse {
+    pub fn from_value(raw: Value) -> Self {
+        Self { raw }
+    }
+
+    pub fn as_value(&self) -> &Value {
+        &self.raw
+    }
+}
+
+/// Shared trait decoupling `jev-memory`, `jev-anchor`, `jev-locate` from `jev-client` (ADR-006).
+pub trait DecisionBackend: Send + Sync {
+    fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError>;
+}
+
+/// Zero-network offline backend that always fails closed with `PolicyBlocked`.
+pub struct OfflineBackend;
+
+impl DecisionBackend for OfflineBackend {
+    fn decide(&self, _req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+        Err(JudgmentError::PolicyBlocked(
+            "JEV network calls disabled in offline mode.".to_string(),
+        ))
     }
 }

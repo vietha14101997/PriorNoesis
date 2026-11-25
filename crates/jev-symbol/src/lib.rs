@@ -1,3 +1,7 @@
+pub mod legacy_v1;
+
+pub use legacy_v1::{clean_symbol_name, LegacyV1Resolver, ResolutionKind};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -15,9 +19,60 @@ pub struct SymbolKey {
     pub sig_hash: Option<String>,
 }
 
+impl SymbolKey {
+    pub fn to_canonical_string(&self) -> String {
+        let sym_part = match &self.container {
+            Some(c) if !c.is_empty() => format!("{c}.{}", self.name),
+            _ => self.name.clone(),
+        };
+        let mut out = format!("{}::{}#{}", self.rel_path, sym_part, self.kind);
+        if let Some(sh) = &self.sig_hash {
+            if !sh.is_empty() {
+                out.push('#');
+                out.push_str(sh);
+            }
+        }
+        out
+    }
+
+    pub fn from_canonical_string(raw: &str) -> Option<Self> {
+        let (rel_path, rest) = raw.split_once("::")?;
+        let mut hash_parts = rest.splitn(3, '#');
+        let sym_part = hash_parts.next()?;
+        let kind = hash_parts.next()?.to_string();
+        let sig_hash = hash_parts.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+        let (container, name) = match sym_part.rsplit_once('.') {
+            Some((c, n)) => (Some(c.to_string()), n.to_string()),
+            None => (None, sym_part.to_string()),
+        };
+        Some(Self {
+            rel_path: rel_path.to_string(),
+            container,
+            name,
+            kind,
+            sig_hash,
+        })
+    }
+}
+
 /// Durable identity of a Memory Anchor (`anc_<blake3>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AnchorId(pub String);
+
+impl AnchorId {
+    pub fn generate(store_key: &str, rel_path: &str, symbol: Option<&str>, anchor_idx: usize) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(store_key.as_bytes());
+        hasher.update(b"|");
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"|");
+        hasher.update(symbol.unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        hasher.update(anchor_idx.to_string().as_bytes());
+        let hash = hasher.finalize();
+        Self(format!("anc_{}", hex::encode(&hash.as_bytes()[..8])))
+    }
+}
 
 /// Versioned structural fingerprint contract (v1 legacy vs AST-v2 128-bit).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +84,23 @@ pub enum Fingerprint {
         grammar_epoch: u32,
         blake3_128: [u8; 16],
     },
+}
+
+impl Fingerprint {
+    pub fn as_storage_string(&self) -> String {
+        match self {
+            Self::LegacyV1(s) => s.clone(),
+            Self::AstV2 {
+                lang,
+                normalizer_ver,
+                grammar_epoch,
+                blake3_128,
+            } => format!(
+                "ast-v2:{lang}:{normalizer_ver}:{grammar_epoch}:{}",
+                hex::encode(blake3_128)
+            ),
+        }
+    }
 }
 
 /// All 7 anchor verification states defined in ADR-004.
