@@ -4,9 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["lang-python"]
+tier1a-langs = ["lang-python"]
+lang-python = ["dep:tree-sitter", "dep:tree-sitter-python"]
+
 [dependencies]
+blake3.workspace = true
+hex.workspace = true
 jev-core.workspace = true
 jev-storage.workspace = true
 jev-symbol.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

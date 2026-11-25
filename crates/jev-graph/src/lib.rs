@@ -1,3 +1,8 @@
+#[cfg(feature = "lang-python")]
+pub mod ast_v2;
+#[cfg(feature = "lang-python")]
+pub mod python;
+
 use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

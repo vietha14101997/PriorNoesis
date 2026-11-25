@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = ["online", "tier1a-langs", "tier1b-langs"]
 online = ["dep:jev-client"]
-tier1a-langs = []
+tier1a-langs = ["jev-graph/tier1a-langs"]
 tier1b-langs = []
 tier2-langs = []
 daemon-experimental = []
