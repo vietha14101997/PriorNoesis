@@ -291,3 +291,95 @@ fn hook_file_recall_fail_open_without_lifecycle_tracked_and_dedups_when_tracked(
     assert!(r4.suppressed_count >= 1);
     let _ = (HashMap::<String, HashSet<String>>::new(), MemoryShard::clone);
 }
+
+#[test]
+fn cross_worktree_sharing_and_git_evidence_merge_rename_ancestry() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(&tmp);
+    let repo = tmp.path().join("main_repo");
+    let root_sha = init_git_repo(&repo);
+
+    // Linked worktree with arbitrary folder name (no "worktrees" in path)
+    let wt = tmp.path().join("custom_wt_folder");
+    Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "worktree", "add", "-b", "feat/x", &wt.to_string_lossy()])
+        .output()
+        .unwrap();
+
+    // Save in main repo with root_sha evidence (touches app.ts) -> REFERENCE_CONFIRMED
+    let res_main = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "app.ts processOrder trims input safely".to_string(),
+            anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+            evidence: Some(format!("commit:{root_sha}")),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::RevisionBound),
+            owner_confirmed: false,
+            trust_override: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_main.shard.trust, TrustTier::ReferenceConfirmed);
+
+    // Recall from linked worktree MUST see the same store via $GIT_COMMON_DIR!
+    let mut prim = HashMap::new();
+    prim.insert("app.ts".to_string(), HashSet::new());
+    let recalled = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: wt.clone(),
+            primary_files: prim,
+            include_preferences: false,
+            limit: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recalled.len(), 1);
+    assert_eq!(recalled[0].applicability, "APPLICABLE");
+
+    // Non-Git plain directory fallback
+    let plain = tmp.path().join("plain_dir");
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(plain.join("note.txt"), "hello\n").unwrap();
+    let res_plain = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: plain.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Always format plain_dir notes in UTF-8".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_plain.shard.trust, TrustTier::Tentative);
+
+    // Invalid symbol rejected (H02)
+    let bad_sym = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo,
+            kind: ShardKind::HiddenInvariant,
+            statement: "nonexistentSymbol must fail validation".to_string(),
+            anchors_raw: vec![("app.ts".to_string(), Some("nonexistentSymbol".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+        },
+        None,
+    );
+    assert!(bad_sym.is_err());
+}

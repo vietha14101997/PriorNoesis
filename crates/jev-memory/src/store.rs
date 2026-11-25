@@ -292,10 +292,20 @@ pub fn upsert_memory_shard(
         // Phase C: Optimistic CAS commit (`BEGIN IMMEDIATE`)
         let now = now_unix_secs();
         let budget_ms = sdb.budget_ms();
-        let tx = sdb
+        let tx = match sdb
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| jev_storage::StorageError::map_sqlite(e, budget_ms))?;
+        {
+            Ok(t) => t,
+            Err(e) => {
+                let se = jev_storage::StorageError::map_sqlite(e, budget_ms);
+                if se.is_busy() && _attempt + 1 < MAX_CAS_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+                return Err(se.into());
+            }
+        };
 
         tx.execute(
             "INSERT OR IGNORE INTO memory_store_revisions (store_key, revision, updated_at)

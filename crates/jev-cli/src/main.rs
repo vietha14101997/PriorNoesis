@@ -1,4 +1,6 @@
+mod anchor_cmd;
 mod memory_cmd;
+mod migrate;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jev_core::paths::ResolvedPaths;
@@ -46,6 +48,12 @@ enum Commands {
     Policy(PolicyArgs),
     /// Code-anchored long-term Memory Sidecar (`/memory`)
     Memory(memory_cmd::MemoryArgs),
+    /// Working memory Anchor Capsule & bloat meter (`/anchor`)
+    Anchor(anchor_cmd::AnchorArgs),
+    /// Internal lifecycle hook handler (stdin JSON, always exits 0)
+    Hook,
+    /// Migrate v1.3.x data to v2.0 SQLite or roll back safely
+    Migrate(migrate::MigrateArgs),
 }
 
 #[derive(Args)]
@@ -169,59 +177,166 @@ fn run(cli: Cli) -> ExitCode {
         }
         Commands::Lint(args) => cmd_lint(args),
         Commands::Policy(args) => cmd_policy(args, offline_flag),
-        Commands::Memory(args) => {
-            #[cfg(feature = "online")]
-            {
-                if offline_flag {
-                    memory_cmd::handle_memory(args, None)
-                } else {
-                    let storage = jev_storage::StorageManager::new(None);
-                    let cfg = make_client_cfg(offline_flag, key_file, provider, base_url, timeout, "memory");
-                    let client = jev_client::JevClient::new(cfg, storage).ok();
-                    let backend_ref = client.as_ref().map(|c| c as &dyn jev_judgment::DecisionBackend);
-                    memory_cmd::handle_memory(args, backend_ref)
-                }
-            }
-            #[cfg(not(feature = "online"))]
-            {
-                let _ = (key_file, provider, base_url, timeout);
-                memory_cmd::handle_memory(args, None)
-            }
-        }
-        Commands::Verify => {
-            #[cfg(feature = "online")]
-            {
-                cmd_verify_online(offline_flag, key_file, provider, base_url, timeout)
-            }
-            #[cfg(not(feature = "online"))]
-            {
-                let _ = (key_file, provider, base_url, timeout);
-                emit_offline_blocked("verify")
-            }
-        }
-        Commands::Decide(args) => {
-            #[cfg(feature = "online")]
-            {
-                cmd_decide_online(args, offline_flag, key_file, provider, base_url, timeout)
-            }
-            #[cfg(not(feature = "online"))]
-            {
-                let _ = (args, key_file, provider, base_url, timeout);
-                emit_offline_blocked("decide")
-            }
-        }
-        Commands::Batch(args) => {
-            #[cfg(feature = "online")]
-            {
-                cmd_batch_online(args, offline_flag, key_file, provider, base_url, timeout)
-            }
-            #[cfg(not(feature = "online"))]
-            {
-                let _ = (args, key_file, provider, base_url, timeout);
-                emit_offline_blocked("batch")
-            }
+        Commands::Memory(args) => dispatch_memory(args, offline_flag, key_file, provider, base_url, timeout),
+        Commands::Anchor(args) => dispatch_anchor(args, offline_flag, key_file, provider, base_url, timeout),
+        Commands::Hook => cmd_hook(),
+        Commands::Migrate(args) => migrate::handle_migrate(args),
+        Commands::Verify => dispatch_verify(offline_flag, key_file, provider, base_url, timeout),
+        Commands::Decide(args) => dispatch_decide(args, offline_flag, key_file, provider, base_url, timeout),
+        Commands::Batch(args) => dispatch_batch(args, offline_flag, key_file, provider, base_url, timeout),
+    }
+}
+
+#[cfg(feature = "online")]
+fn dispatch_memory(
+    args: memory_cmd::MemoryArgs,
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    if offline {
+        memory_cmd::handle_memory(args, None)
+    } else {
+        let storage = jev_storage::StorageManager::new(None);
+        let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "memory");
+        let client = jev_client::JevClient::new(cfg, storage).ok();
+        let backend_ref = client.as_ref().map(|c| c as &dyn jev_judgment::DecisionBackend);
+        memory_cmd::handle_memory(args, backend_ref)
+    }
+}
+
+#[cfg(not(feature = "online"))]
+fn dispatch_memory(
+    args: memory_cmd::MemoryArgs,
+    _offline: bool,
+    _key_file: Option<PathBuf>,
+    _provider: Option<String>,
+    _base_url: Option<String>,
+    _timeout: f64,
+) -> ExitCode {
+    memory_cmd::handle_memory(args, None)
+}
+
+#[cfg(feature = "online")]
+fn dispatch_anchor(
+    args: anchor_cmd::AnchorArgs,
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    if offline {
+        anchor_cmd::handle_anchor(args, None)
+    } else {
+        let storage = jev_storage::StorageManager::new(None);
+        let cfg = make_client_cfg(offline, key_file, provider, base_url, timeout, "anchor");
+        let client = jev_client::JevClient::new(cfg, storage).ok();
+        let backend_ref = client.as_ref().map(|c| c as &dyn jev_judgment::DecisionBackend);
+        anchor_cmd::handle_anchor(args, backend_ref)
+    }
+}
+
+#[cfg(not(feature = "online"))]
+fn dispatch_anchor(
+    args: anchor_cmd::AnchorArgs,
+    _offline: bool,
+    _key_file: Option<PathBuf>,
+    _provider: Option<String>,
+    _base_url: Option<String>,
+    _timeout: f64,
+) -> ExitCode {
+    anchor_cmd::handle_anchor(args, None)
+}
+
+#[cfg(feature = "online")]
+fn dispatch_verify(
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    cmd_verify_online(offline, key_file, provider, base_url, timeout)
+}
+
+#[cfg(not(feature = "online"))]
+fn dispatch_verify(
+    _offline: bool,
+    _key_file: Option<PathBuf>,
+    _provider: Option<String>,
+    _base_url: Option<String>,
+    _timeout: f64,
+) -> ExitCode {
+    emit_offline_blocked("verify")
+}
+
+#[cfg(feature = "online")]
+fn dispatch_decide(
+    args: DecideArgs,
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    cmd_decide_online(args, offline, key_file, provider, base_url, timeout)
+}
+
+#[cfg(not(feature = "online"))]
+fn dispatch_decide(
+    _args: DecideArgs,
+    _offline: bool,
+    _key_file: Option<PathBuf>,
+    _provider: Option<String>,
+    _base_url: Option<String>,
+    _timeout: f64,
+) -> ExitCode {
+    emit_offline_blocked("decide")
+}
+
+#[cfg(feature = "online")]
+fn dispatch_batch(
+    args: BatchArgs,
+    offline: bool,
+    key_file: Option<PathBuf>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    timeout: f64,
+) -> ExitCode {
+    cmd_batch_online(args, offline, key_file, provider, base_url, timeout)
+}
+
+#[cfg(not(feature = "online"))]
+fn dispatch_batch(
+    _args: BatchArgs,
+    _offline: bool,
+    _key_file: Option<PathBuf>,
+    _provider: Option<String>,
+    _base_url: Option<String>,
+    _timeout: f64,
+) -> ExitCode {
+    emit_offline_blocked("batch")
+}
+
+fn cmd_hook() -> ExitCode {
+    use std::io::Write;
+    let mut raw_stdin = String::new();
+    if std::io::stdin().read_to_string(&mut raw_stdin).is_err() {
+        println!("{{}}");
+        return ExitCode::Ok;
+    }
+    let storage = jev_storage::StorageManager::new(None);
+    let prepared = jev_hooks::prepare_hook_response(&raw_stdin, &storage);
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{}", prepared.stdout_json).is_ok() && out.flush().is_ok() {
+        if let Some(plan) = prepared.commit_plan {
+            jev_hooks::commit_emitted(&storage, &plan);
         }
     }
+    ExitCode::Ok
 }
 
 #[cfg(not(feature = "online"))]

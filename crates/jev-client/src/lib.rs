@@ -506,7 +506,7 @@ impl DecisionBackend for JevClient {
                 sdb,
                 &self.config.task_session_key,
                 limits,
-                (1 + self.config.max_retries) as i64,
+                1,
                 est_tokens,
                 NanoUsd(5_000_000),
                 120.0,

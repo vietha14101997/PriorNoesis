@@ -225,3 +225,153 @@ fn budget_in_flight_ttl_expiry_transitions_to_unknown_and_settle_is_idempotent()
     assert_eq!((reqs, toks, nano), (1, 100, 4_500_000));
     let _ = HttpMethod::Get;
 }
+
+#[test]
+fn outbound_policy_matrix_r2_01_to_r2_07_and_r05() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let (storage, key_file, policy_file) = setup_test_env(&tmp);
+    let repo = tmp.path().join("pol_repo");
+    fs::create_dir_all(&repo).unwrap();
+    std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "init", "-b", "main"]).output().unwrap();
+    std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.email", "t@e.com"]).output().unwrap();
+    std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.name", "T"]).output().unwrap();
+    fs::write(repo.join("a.py"), "x = 1\n").unwrap();
+    std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "add", "."]).output().unwrap();
+    std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "commit", "-m", "init"]).output().unwrap();
+
+    let transport = Arc::new(MockTransport::default());
+    let sleeper = Arc::new(RecordingSleeper::default());
+    let cfg = ClientConfig {
+        key_file: Some(key_file),
+        use_cache: false,
+        ..Default::default()
+    };
+    let client = JevClient::with_transport(cfg, storage, transport.clone(), sleeper).unwrap();
+    let req = simple_req(Some(repo.clone()), vec!["source_code".to_string()]);
+
+    // R2-03: Repo online + machine network_ceiling=offline -> 0 HTTP
+    fs::write(repo.join(".jevpolicy.json"), json!({"version": 1, "network": "online"}).to_string()).unwrap();
+    fs::write(&policy_file, json!({"version": 1, "default_unconfigured_repo": "offline", "network_ceiling": "offline"}).to_string()).unwrap();
+    assert!(matches!(client.decide(&req), Err(JudgmentError::PolicyBlocked(_))));
+    assert_eq!(transport.call_count(), 0);
+
+    // R2-04: $GIT_COMMON_DIR/jevpolicy.json protects linked worktree
+    fs::remove_file(repo.join(".jevpolicy.json")).unwrap();
+    fs::write(&policy_file, json!({"version": 1, "default_unconfigured_repo": "online"}).to_string()).unwrap();
+    let wt = tmp.path().join("wt_branch");
+    std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "worktree", "add", "-b", "feat/x", &wt.to_string_lossy()]).output().unwrap();
+    fs::write(repo.join(".git/jevpolicy.json"), json!({"version": 1, "network": "offline"}).to_string()).unwrap();
+    let wt_req = simple_req(Some(wt), vec!["source_code".to_string()]);
+    assert!(matches!(client.decide(&wt_req), Err(JudgmentError::PolicyBlocked(_))));
+    assert_eq!(transport.call_count(), 0);
+    fs::remove_file(repo.join(".git/jevpolicy.json")).unwrap();
+
+    // R2-05: Malformed repo JSON + broken symlink -> 0 HTTP
+    fs::write(repo.join(".jevpolicy.json"), "{bad json").unwrap();
+    assert!(matches!(client.decide(&req), Err(JudgmentError::PolicyBlocked(_))));
+    fs::remove_file(repo.join(".jevpolicy.json")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent.json"), repo.join(".jevpolicy.json")).unwrap();
+        assert!(matches!(client.decide(&req), Err(JudgmentError::PolicyBlocked(_))));
+        fs::remove_file(repo.join(".jevpolicy.json")).unwrap();
+    }
+
+    // R2-07 & R05: Restricted deny + allow_repo_exceptions=false + unclassified blocked
+    fs::write(
+        repo.join(".jevpolicy.json"),
+        json!({"version": 1, "network": "restricted", "allow": ["classification"], "deny": ["source_code"]}).to_string(),
+    )
+    .unwrap();
+    assert!(matches!(client.decide(&req), Err(JudgmentError::PolicyBlocked(_))));
+    let unclassified = simple_req(Some(repo.clone()), vec![]);
+    assert!(matches!(client.decide(&unclassified), Err(JudgmentError::PolicyBlocked(_))));
+
+    fs::write(
+        &policy_file,
+        json!({"version": 1, "default_unconfigured_repo": "offline", "allow_repo_exceptions": false}).to_string(),
+    )
+    .unwrap();
+    let cls_req = simple_req(Some(repo), vec!["classification".to_string()]);
+    assert!(matches!(client.decide(&cls_req), Err(JudgmentError::PolicyBlocked(_))));
+    assert_eq!(transport.call_count(), 0);
+}
+
+#[test]
+fn read_box_compact_format_batch_and_session_identity_precedence() {
+    let _g = ENV_LOCK.lock().unwrap();
+    // R04: read_box rejects OOB, inverted, bool confidence
+    for bad in [
+        json!({"type": "box", "box": {"top": -0.1, "bottom": 0.5, "left": 0.1, "right": 0.5}, "confidence": 0.9}),
+        json!({"type": "box", "box": {"top": 0.8, "bottom": 0.2, "left": 0.1, "right": 0.5}, "confidence": 0.9}),
+        json!({"type": "box", "box": {"top": 0.1, "bottom": 0.5, "left": 0.7, "right": 0.3}, "confidence": 0.9}),
+        json!({"type": "box", "box": {"top": 0.1, "bottom": 0.5, "left": 0.1, "right": 0.5}, "confidence": true}),
+    ] {
+        assert!(jev_judgment::read_box(&json!({"answers": {"b": bad}}), "b").is_none());
+    }
+    let good = json!({"answers": {"b": {"type": "box", "box": {"top": 0.1, "bottom": 0.5, "left": 0.2, "right": 0.8}, "confidence": 0.95}}});
+    let b = jev_judgment::read_box(&good, "b").unwrap();
+    assert!((b.top - 0.1).abs() < 1e-9 && (b.right - 0.8).abs() < 1e-9);
+
+    // format_decide_compact all 4 types + REFUSAL + [uncertain]
+    let resp = json!({
+        "answers": {
+            "q_noul": {"type": "noul", "noul": 0.912},
+            "q_choice": {"type": "choice", "choice": "a", "probabilities": {"a": 0.82, "b": 0.18}, "confidence": 0.82},
+            "q_score": {"type": "score", "score": 1.0, "confidence": 0.40},
+            "q_box": {"type": "box", "box": {"top": 0.1, "bottom": 0.5, "left": 0.2, "right": 0.8}, "confidence": 0.9},
+            "q_ref": {"type": "refusal", "reason": "policy_safety"}
+        }
+    });
+    let cmp = jev_judgment::format_decide_compact(&resp, None);
+    assert!(cmp.contains("JEV WARN"));
+    assert!(cmp.contains("noul=0.912"));
+    assert!(cmp.contains("choice=a (p=0.820; alt=b:0.18)"));
+    assert!(cmp.contains("score=1.00 (conf=0.40) [uncertain]"));
+    assert!(cmp.contains("q_ref: REFUSAL"));
+
+    // Concurrent 8-worker batch with budget cap
+    let tmp = TempDir::new().unwrap();
+    let (storage, key_file, _) = setup_test_env(&tmp);
+    let transport = Arc::new(MockTransport::default());
+    for _ in 0..4 {
+        transport.push_response(Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: br#"{"answers":{"q1":{"type":"noul","noul":0.8}},"usage":{"input_tokens":10,"cost":0.001}}"#.to_vec(),
+        }));
+    }
+    let cfg = ClientConfig {
+        key_file: Some(key_file),
+        use_cache: false,
+        budget_limits: Some(BudgetLimits {
+            max_requests: Some(2),
+            max_input_tokens: None,
+            max_cost_nano_usd: None,
+        }),
+        task_session_key: "batch_cap_test".to_string(),
+        ..Default::default()
+    };
+    let client = Arc::new(JevClient::with_transport(cfg, storage, transport, Arc::new(RecordingSleeper::default())).unwrap());
+    let rows = (0..4)
+        .map(|i| jev_client::batch::BatchRow {
+            idx: i,
+            id: json!(i),
+            request: simple_req(None, vec![]),
+        })
+        .collect();
+    let out = jev_client::batch::run_batch(client, rows, 4, true);
+    assert_eq!(out.stats.succeeded, 2);
+    assert_eq!(out.exit_code, ExitCode::PolicyBlocked);
+
+    // Session identity precedence
+    std::env::set_var("ANTIGRAVITY_CONVERSATION_ID", "agy-99");
+    let id1 = jev_core::session::resolve_session_identity(None, None, None, None, None, None);
+    assert_eq!(id1.session_id.as_deref(), Some("agy-99"));
+    assert_eq!(id1.session_source, "native:antigravity");
+    let id2 = jev_core::session::resolve_session_identity(Some("exp-1"), None, None, None, None, None);
+    assert_eq!(id2.session_id.as_deref(), Some("exp-1"));
+    assert_eq!(id2.session_source, "explicit");
+    std::env::remove_var("ANTIGRAVITY_CONVERSATION_ID");
+}

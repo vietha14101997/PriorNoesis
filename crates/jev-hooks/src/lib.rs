@@ -1,3 +1,9 @@
+pub mod adapters;
+pub mod dispatcher;
+
+pub use adapters::{detect_hook_host, format_hook_response, normalize_lifecycle_event, HookHost};
+pub use dispatcher::{commit_emitted, prepare_hook_response, HookCommitPlan, HookPreparedOutput};
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

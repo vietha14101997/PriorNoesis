@@ -18,6 +18,7 @@ daemon-experimental = []
 
 [dependencies]
 clap.workspace = true
+directories.workspace = true
 jev-anchor.workspace = true
 jev-client = { workspace = true, optional = true }
 jev-core.workspace = true
@@ -28,4 +29,9 @@ jev-locate.workspace = true
 jev-memory.workspace = true
 jev-storage.workspace = true
 jev-symbol.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true

@@ -280,6 +280,7 @@ fn inspect_single_git(git_root: &Path, include_dirty: bool) -> (String, String, 
     let mut head_short = String::new();
     let mut head_full = String::new();
     let mut dirty = 0usize;
+    let mut gix_ok = false;
 
     if let Ok((repo_path, _)) = gix_discover::upwards(git_root) {
         let (git_dir, _) = repo_path.into_repository_and_work_tree_directories();
@@ -290,6 +291,7 @@ fn inspect_single_git(git_root: &Path, include_dirty: bool) -> (String, String, 
         );
         // Read HEAD from git_dir (per-worktree HEAD!)
         if let Ok(head_txt) = fs::read_to_string(git_dir.join("HEAD")) {
+            gix_ok = true;
             let t = head_txt.trim();
             if let Some(ref_name) = t.strip_prefix("ref: ") {
                 let ref_name = ref_name.trim();
@@ -310,7 +312,7 @@ fn inspect_single_git(git_root: &Path, include_dirty: bool) -> (String, String, 
         }
     }
 
-    if head_short.is_empty() {
+    if !gix_ok {
         if let Ok(out) = Command::new("git")
             .args(["-C", &git_root.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
             .output()
@@ -355,9 +357,10 @@ fn inspect_single_git(git_root: &Path, include_dirty: bool) -> (String, String, 
 
 /// Capture git state for a workspace root. Set `include_dirty = false` on hot hook paths to avoid spawning `git status`.
 pub fn git_snapshot(root: &Path, include_dirty: bool) -> GitSnapshot {
-    let root_str = root.to_string_lossy().into_owned();
-    if root.join(".git").exists() {
-        let (branch, head_sha, head_full_sha, dirty_count) = inspect_single_git(root, include_dirty);
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_str = canon.to_string_lossy().into_owned();
+    if canon.join(".git").exists() {
+        let (branch, head_sha, head_full_sha, dirty_count) = inspect_single_git(&canon, include_dirty);
         return GitSnapshot {
             repo_root: root_str.clone(),
             state_key: format!("{root_str}::{branch}"),
@@ -370,7 +373,7 @@ pub fn git_snapshot(root: &Path, include_dirty: bool) -> GitSnapshot {
         };
     }
 
-    let sub_candidates = discover_child_git_repos(root, 2);
+    let sub_candidates = discover_child_git_repos(&canon, 2);
     if !sub_candidates.is_empty() {
         let mut sub_repos = Vec::new();
         for (rel_name, sroot) in sub_candidates.into_iter().take(12) {

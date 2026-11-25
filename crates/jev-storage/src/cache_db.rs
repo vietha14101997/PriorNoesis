@@ -161,6 +161,13 @@ impl CacheDb {
     }
 
     fn migrate(&mut self) -> Result<(), StorageError> {
+        let user_ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        if user_ver >= 1 {
+            return Ok(());
+        }
         self.conn
             .execute_batch(CACHE_SCHEMA_V1)
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
@@ -180,6 +187,9 @@ impl CacheDb {
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
+        self.conn
+            .execute_batch("PRAGMA user_version = 1;")
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         Ok(())
     }
 

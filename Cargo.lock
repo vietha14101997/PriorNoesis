@@ -997,11 +997,20 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "jev-anchor"
 version = "2.0.0-alpha.0"
 dependencies = [
+ "blake3",
+ "directories",
+ "hex",
  "jev-core",
  "jev-judgment",
  "jev-storage",
  "jev-symbol",
+ "regex",
+ "rusqlite",
  "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
  "thiserror",
 ]
 
@@ -1010,6 +1019,7 @@ name = "jev-cli"
 version = "2.0.0-alpha.0"
 dependencies = [
  "clap",
+ "directories",
  "jev-anchor",
  "jev-client",
  "jev-core",
@@ -1020,7 +1030,9 @@ dependencies = [
  "jev-memory",
  "jev-storage",
  "jev-symbol",
+ "rusqlite",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1075,11 +1087,18 @@ dependencies = [
 name = "jev-hooks"
 version = "2.0.0-alpha.0"
 dependencies = [
+ "blake3",
+ "hex",
  "jev-anchor",
  "jev-core",
  "jev-memory",
  "jev-storage",
+ "regex",
+ "rusqlite",
  "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
  "thiserror",
 ]
 

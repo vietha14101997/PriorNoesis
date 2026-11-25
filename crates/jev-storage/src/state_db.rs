@@ -120,27 +120,60 @@ pub struct StateDb {
 impl StateDb {
     pub fn open(path: &Path, budget: LockWaitBudget) -> Result<Self, StorageError> {
         let budget_ms = budget.millis();
-        let conn = Connection::open(path).map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
-        conn.busy_timeout(Duration::from_millis(budget_ms))
-            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;",
-        )
-        .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
-
-        let mut db = Self { conn, budget_ms };
-        db.migrate()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let mut last_err = None;
+        for attempt in 0..5 {
+            let conn = Connection::open(path).map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
+            conn.busy_timeout(Duration::from_millis(budget_ms))
+                .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
+            match conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = FULL;
+                 PRAGMA foreign_keys = ON;",
+            ) {
+                Ok(()) => {
+                    let mut db = Self { conn, budget_ms };
+                    match db.migrate() {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                            }
+                            return Ok(db);
+                        }
+                        Err(e) if e.is_busy() && budget_ms >= 100 && attempt < 4 => {
+                            last_err = Some(e);
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => {
+                    let se = StorageError::map_sqlite(e, budget_ms);
+                    if se.is_busy() && budget_ms >= 100 && attempt < 4 {
+                        last_err = Some(se);
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    return Err(se);
+                }
+            }
         }
-        Ok(db)
+        Err(last_err.unwrap_or_else(|| StorageError::BusyTimeout {
+            budget_ms,
+            message: "database busy during open".to_string(),
+        }))
     }
 
     fn migrate(&mut self) -> Result<(), StorageError> {
+        let user_ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        if user_ver >= 1 {
+            return Ok(());
+        }
         self.conn
             .execute_batch(STATE_SCHEMA_V1)
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
@@ -160,6 +193,9 @@ impl StateDb {
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
+        self.conn
+            .execute_batch("PRAGMA user_version = 1;")
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         Ok(())
     }
 
