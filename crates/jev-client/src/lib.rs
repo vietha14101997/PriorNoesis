@@ -679,7 +679,8 @@ impl JevClient {
                     if matches!(status, 401..=403) {
                         if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
                         {
-                            let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
+                            let (act_tok, act_nano) =
+                                extract_explicit_usage_cost(&resp.body).unwrap_or((0, NanoUsd(0)));
                             let _ = BudgetManager::settle(
                                 sdb,
                                 &tok.reservation_id,
@@ -707,7 +708,8 @@ impl JevClient {
                             if let (Some(ref tok), Some(sdb)) =
                                 (&reservation, state_db.as_deref_mut())
                             {
-                                let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
+                                let (act_tok, act_nano) = extract_explicit_usage_cost(&resp.body)
+                                    .unwrap_or((0, NanoUsd(0)));
                                 let _ = BudgetManager::settle(
                                     sdb,
                                     &tok.reservation_id,
@@ -734,7 +736,8 @@ impl JevClient {
                         }
                         if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
                         {
-                            let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
+                            let (act_tok, act_nano) =
+                                extract_explicit_usage_cost(&resp.body).unwrap_or((0, NanoUsd(0)));
                             let _ = BudgetManager::settle(
                                 sdb,
                                 &tok.reservation_id,
@@ -763,14 +766,20 @@ impl JevClient {
                     if matches!(status, 400 | 413 | 415 | 422) {
                         if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
                         {
-                            let (act_tok, act_nano) = extract_error_usage_cost(&resp.body);
-                            let _ = BudgetManager::settle(
-                                sdb,
-                                &tok.reservation_id,
-                                1,
-                                act_tok,
-                                act_nano,
-                            );
+                            if let Some((act_tok, act_nano)) =
+                                extract_explicit_usage_cost(&resp.body)
+                            {
+                                let _ = BudgetManager::settle(
+                                    sdb,
+                                    &tok.reservation_id,
+                                    1,
+                                    act_tok,
+                                    act_nano,
+                                );
+                            } else {
+                                // Billing unconfirmed by provider on 4xx -> hold conservative reservation as UNKNOWN
+                                let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                            }
                         }
                         return Err(JudgmentError::BadRequest(format!(
                             "Invalid request (HTTP {status}): {msg}"
@@ -836,13 +845,19 @@ fn extract_usage_cost(resp: &Value, fallback_tokens: i64, fallback_nano: NanoUsd
     (toks, NanoUsd(nano))
 }
 
-fn extract_error_usage_cost(body: &[u8]) -> (i64, NanoUsd) {
-    if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
-        if parsed.get("usage").and_then(|v| v.as_object()).is_some() {
-            return extract_usage_cost(&parsed, 0, NanoUsd(0));
-        }
-    }
-    (0, NanoUsd(0))
+fn extract_explicit_usage_cost(body: &[u8]) -> Option<(i64, NanoUsd)> {
+    let parsed = serde_json::from_slice::<Value>(body).ok()?;
+    let usage = parsed.get("usage")?.as_object()?;
+    let cost_usd = usage
+        .get("cost")
+        .and_then(|v| v.as_f64())
+        .filter(|f| f.is_finite() && *f >= 0.0)?;
+    let toks = usage
+        .get("input_tokens")
+        .and_then(|v| v.as_f64())
+        .map(|f| f as i64)
+        .unwrap_or(0);
+    Some((toks, NanoUsd((cost_usd * 1_000_000_000.0).round() as i64)))
 }
 
 fn payload_has_images(payload: &Value) -> bool {

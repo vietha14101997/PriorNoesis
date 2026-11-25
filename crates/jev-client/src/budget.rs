@@ -2,12 +2,15 @@ use crate::NanoUsd;
 use jev_core::now_unix_secs;
 use jev_judgment::JudgmentError;
 use jev_storage::StateDb;
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_RES_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Pre-call budget limits. `max_cost_nano_usd` acts as an estimated reservation guard
+/// until actual provider `usage.cost` is settled (not a hard cap if a single call's actual
+/// cost exceeds the per-request estimate).
 #[derive(Debug, Clone, Default)]
 pub struct BudgetLimits {
     pub max_requests: Option<i64>,
@@ -223,6 +226,8 @@ impl BudgetManager {
                 params![task_session_key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
+            .optional()
+            .map_err(|e| JudgmentError::PolicyBlocked(format!("Budget ledger query failed closed: {e}")))?
             .unwrap_or((0, 0, 0));
 
         let (held_reqs, held_toks, held_nano): (i64, i64, i64) = tx
@@ -233,7 +238,9 @@ impl BudgetManager {
                 params![task_session_key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .unwrap_or((0, 0, 0));
+            .map_err(|e| {
+                JudgmentError::PolicyBlocked(format!("Budget reservation query failed closed: {e}"))
+            })?;
 
         if let Some(max_r) = limits.max_requests {
             if used_reqs + held_reqs + est_requests > max_r {
@@ -354,7 +361,8 @@ impl BudgetManager {
                 params![reservation_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()
+            .map_err(|e| JudgmentError::TransientError(e.to_string()))?;
         let Some((task_key, state)) = row else {
             return Ok(false);
         };

@@ -117,6 +117,7 @@ pub fn handle_migrate(args: MigrateArgs) -> ExitCode {
 
     match run_migrate_inner(
         &mut sdb,
+        &run_id,
         &v1_mem_dir,
         &v1_anc_dir,
         &legacy_dir_map,
@@ -255,8 +256,10 @@ fn build_legacy_dir_map(
     Ok(map)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_migrate_inner(
     sdb: &mut StateDb,
+    run_id: &str,
     v1_mem_dir: &Path,
     v1_anc_dir: &Path,
     legacy_dir_map: &HashMap<String, StoreContext>,
@@ -347,7 +350,7 @@ fn run_migrate_inner(
                                 let mut stmt = sdb
                                     .conn()
                                     .prepare(
-                                        "SELECT anchor_id, file_path, symbol_name, fp_v1_legacy
+                                        "SELECT anchor_id, file_path, symbol_name, fp_v1_legacy, last_state
                                          FROM memory_anchors WHERE shard_id = ?1 ORDER BY anchor_idx ASC",
                                     )
                                     .map_err(|e| e.to_string())?;
@@ -358,11 +361,24 @@ fn run_migrate_inner(
                                             r.get::<_, String>(1)?,
                                             r.get::<_, Option<String>>(2)?,
                                             r.get::<_, Option<String>>(3)?,
+                                            r.get::<_, String>(4)?,
                                         ))
                                     })
                                     .map_err(|e| e.to_string())?;
                                 rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
                             };
+
+                            let before_anchors: Vec<Value> = anc_rows
+                                .iter()
+                                .map(|(aid, _, _, _, lstate)| {
+                                    json!({"anchor_id": aid, "last_state": lstate})
+                                })
+                                .collect();
+                            let before_state_json = json!({
+                                "store_key": prev_sk,
+                                "anchors": before_anchors,
+                            })
+                            .to_string();
 
                             let tx = sdb
                                 .conn_mut()
@@ -373,7 +389,7 @@ fn run_migrate_inner(
                                 params![sid, &store_key],
                             )
                             .map_err(|e| e.to_string())?;
-                            for (aid, fp_rel, sym, saved_fp) in anc_rows {
+                            for (aid, fp_rel, sym, saved_fp, _) in anc_rows {
                                 let abs_path = code_root.join(&fp_rel);
                                 let bytes_opt =
                                     abs_path.is_file().then(|| fs::read(&abs_path).ok()).flatten();
@@ -394,6 +410,13 @@ fn run_migrate_inner(
                                 )
                                 .map_err(|e| e.to_string())?;
                             }
+                            tx.execute(
+                                "INSERT INTO migration_items
+                                 (run_id, item_type, item_id, operation, store_key, before_state_json)
+                                 VALUES (?1, 'shard', ?2, 'rebind', ?3, ?4)",
+                                params![run_id, sid, &store_key, &before_state_json],
+                            )
+                            .map_err(|e| format!("Failed recording migration journal for rebind {sid}: {e}"))?;
                             bump_revision(&tx, &prev_sk, now).map_err(|e| e.to_string())?;
                             bump_revision(&tx, &store_key, now).map_err(|e| e.to_string())?;
                             tx.commit().map_err(|e| e.to_string())?;
@@ -540,6 +563,13 @@ fn run_migrate_inner(
                     )
                     .map_err(|e| format!("Failed inserting migrated anchor {} for {sid}: {e}", anc.anchor_id))?;
                 }
+                tx.execute(
+                    "INSERT INTO migration_items
+                     (run_id, item_type, item_id, operation, store_key, before_state_json)
+                     VALUES (?1, 'shard', ?2, 'insert', ?3, NULL)",
+                    params![run_id, sid, &store_key],
+                )
+                .map_err(|e| format!("Failed recording migration journal for {sid}: {e}"))?;
                 bump_revision(&tx, &store_key, now).map_err(|e| e.to_string())?;
                 tx.commit()
                     .map_err(|e| format!("Failed committing migrated shard {sid}: {e}"))?;
@@ -599,53 +629,65 @@ fn run_migrate_inner(
                 .get("state_key")
                 .and_then(|v| v.as_str())
                 .unwrap_or(scope_key);
-            sdb.conn()
-                .execute(
-                    "INSERT INTO anchor_capsules
-                     (scope_key, platform, repo_root, worktree_id, branch, task_id, session_id, role,
-                      handoff, needs_reinject, revision, source_kind, capsule_json, rendered_markdown,
-                      git_snapshot_json, jev_audit_json, injected_sessions, saved_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-                    params![
-                        scope_key,
-                        Platform::Cli.as_str(),
-                        repo_root,
-                        state_key,
-                        snap.get("branch").and_then(|v| v.as_str()),
-                        obj.get("task_id").and_then(|v| v.as_str()),
-                        obj.get("session_id").and_then(|v| v.as_str()),
-                        obj.get("agent_role").and_then(|v| v.as_str()),
-                        if obj.get("handoff_ready").and_then(|v| v.as_bool()) == Some(true) {
-                            1
-                        } else {
-                            0
-                        },
-                        if obj.get("needs_reinject").and_then(|v| v.as_bool()) == Some(true) {
-                            1
-                        } else {
-                            0
-                        },
-                        obj.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
-                        obj.get("source_kind")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("migrated_v1"),
-                        obj.get("capsule")
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "{}".to_string()),
-                        obj.get("rendered_markdown")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(""),
-                        snap.to_string(),
-                        obj.get("jev_audit")
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "{}".to_string()),
-                        obj.get("injected_sessions")
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "[]".to_string()),
-                        obj.get("saved_at").and_then(|v| v.as_f64()).unwrap_or(now),
-                    ],
-                )
-                .map_err(|e| format!("Failed inserting migrated capsule {scope_key}: {e}"))?;
+            let tx = sdb
+                .conn_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| format!("Failed starting capsule migration tx for {scope_key}: {e}"))?;
+            tx.execute(
+                "INSERT INTO anchor_capsules
+                 (scope_key, platform, repo_root, worktree_id, branch, task_id, session_id, role,
+                  handoff, needs_reinject, revision, source_kind, capsule_json, rendered_markdown,
+                  git_snapshot_json, jev_audit_json, injected_sessions, saved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    scope_key,
+                    Platform::Cli.as_str(),
+                    repo_root,
+                    state_key,
+                    snap.get("branch").and_then(|v| v.as_str()),
+                    obj.get("task_id").and_then(|v| v.as_str()),
+                    obj.get("session_id").and_then(|v| v.as_str()),
+                    obj.get("agent_role").and_then(|v| v.as_str()),
+                    if obj.get("handoff_ready").and_then(|v| v.as_bool()) == Some(true) {
+                        1
+                    } else {
+                        0
+                    },
+                    if obj.get("needs_reinject").and_then(|v| v.as_bool()) == Some(true) {
+                        1
+                    } else {
+                        0
+                    },
+                    obj.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
+                    obj.get("source_kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("migrated_v1"),
+                    obj.get("capsule")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_string()),
+                    obj.get("rendered_markdown")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                    snap.to_string(),
+                    obj.get("jev_audit")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_string()),
+                    obj.get("injected_sessions")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "[]".to_string()),
+                    obj.get("saved_at").and_then(|v| v.as_f64()).unwrap_or(now),
+                ],
+            )
+            .map_err(|e| format!("Failed inserting migrated capsule {scope_key}: {e}"))?;
+            tx.execute(
+                "INSERT INTO migration_items
+                 (run_id, item_type, item_id, operation, store_key, before_state_json)
+                 VALUES (?1, 'capsule', ?2, 'insert', NULL, NULL)",
+                params![run_id, scope_key],
+            )
+            .map_err(|e| format!("Failed recording migration journal for capsule {scope_key}: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("Failed committing migrated capsule {scope_key}: {e}"))?;
             migrated_capsule_keys.push(scope_key.to_string());
             capsules_migrated += 1;
         }
@@ -806,38 +848,49 @@ fn run_rollback(storage: &StorageManager, run_id: &str, export_v2: Option<&Path>
         return ExitCode::Ok;
     }
 
-    // Scoped pre-cutover rollback: remove ONLY shards & capsules created by this `run_id`.
-    let migrated_shard_ids: Vec<String> = summary_val
-        .get("migrated_shard_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let migrated_capsule_keys: Vec<String> = summary_val
-        .get("migrated_capsule_keys")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let affected_store_keys: Vec<String> = summary_val
-        .get("affected_store_keys")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Scoped pre-cutover / failed / crashed rollback: prefer durable `migration_items` journal.
+    type JournalRow = (String, String, String, Option<String>, Option<String>);
+    let journal_rows: Vec<JournalRow> = {
+        let mut stmt = match sdb.conn().prepare(
+            "SELECT item_type, item_id, operation, store_key, before_state_json
+             FROM migration_items WHERE run_id = ?1",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                return ExitCode::BadRequest;
+            }
+        };
+        let rows = match stmt.query_map(params![run_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                return ExitCode::BadRequest;
+            }
+        };
+        match rows.collect::<Result<Vec<_>, _>>() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                return ExitCode::BadRequest;
+            }
+        }
+    };
 
     let now = now_unix_secs();
     let mut removed_v2_shards = 0usize;
     let mut removed_v2_capsules = 0usize;
+    let mut reverted_rebinds = 0usize;
+    let mut rev_stores: BTreeSet<String> = BTreeSet::new();
+
     let tx = match sdb
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -848,28 +901,128 @@ fn run_rollback(storage: &StorageManager, run_id: &str, export_v2: Option<&Path>
             return ExitCode::BadRequest;
         }
     };
-    for sid in &migrated_shard_ids {
-        match tx.execute("DELETE FROM memory_shards WHERE id = ?1", params![sid]) {
-            Ok(n) => removed_v2_shards += n,
-            Err(e) => {
-                eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
-                return ExitCode::BadRequest;
+
+    if !journal_rows.is_empty() {
+        for (item_type, item_id, operation, cur_sk_opt, before_opt) in journal_rows {
+            match (item_type.as_str(), operation.as_str()) {
+                ("shard", "insert") => {
+                    match tx.execute("DELETE FROM memory_shards WHERE id = ?1", params![&item_id]) {
+                        Ok(n) => removed_v2_shards += n,
+                        Err(e) => {
+                            eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                            return ExitCode::BadRequest;
+                        }
+                    }
+                    if let Some(sk) = cur_sk_opt {
+                        rev_stores.insert(sk);
+                    }
+                }
+                ("shard", "rebind") => {
+                    let Some(before_raw) = before_opt else {
+                        eprintln!("{}", json!({"ok": false, "message": format!("Missing before_state_json for rebind {item_id}")}));
+                        return ExitCode::BadRequest;
+                    };
+                    let before_val: Value = match serde_json::from_str(&before_raw) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("{}", json!({"ok": false, "message": format!("Invalid before_state_json for {item_id}: {e}")}));
+                            return ExitCode::BadRequest;
+                        }
+                    };
+                    let Some(prev_sk) = before_val.get("store_key").and_then(|v| v.as_str()) else {
+                        eprintln!("{}", json!({"ok": false, "message": format!("Missing previous store_key in journal for {item_id}")}));
+                        return ExitCode::BadRequest;
+                    };
+                    match tx.execute(
+                        "UPDATE memory_shards SET store_key = ?2 WHERE id = ?1",
+                        params![&item_id, prev_sk],
+                    ) {
+                        Ok(n) => reverted_rebinds += n,
+                        Err(e) => {
+                            eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                            return ExitCode::BadRequest;
+                        }
+                    }
+                    if let Some(anc_arr) = before_val.get("anchors").and_then(|v| v.as_array()) {
+                        for anc in anc_arr {
+                            if let (Some(aid), Some(prev_state)) = (
+                                anc.get("anchor_id").and_then(|v| v.as_str()),
+                                anc.get("last_state").and_then(|v| v.as_str()),
+                            ) {
+                                if let Err(e) = tx.execute(
+                                    "UPDATE memory_anchors SET last_state = ?2 WHERE anchor_id = ?1",
+                                    params![aid, prev_state],
+                                ) {
+                                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                                    return ExitCode::BadRequest;
+                                }
+                            }
+                        }
+                    }
+                    rev_stores.insert(prev_sk.to_string());
+                    if let Some(sk) = cur_sk_opt {
+                        rev_stores.insert(sk);
+                    }
+                }
+                ("capsule", "insert") => {
+                    match tx.execute("DELETE FROM anchor_capsules WHERE scope_key = ?1", params![&item_id]) {
+                        Ok(n) => removed_v2_capsules += n,
+                        Err(e) => {
+                            eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                            return ExitCode::BadRequest;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let migrated_shard_ids: Vec<String> = summary_val
+            .get("migrated_shard_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let migrated_capsule_keys: Vec<String> = summary_val
+            .get("migrated_capsule_keys")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(arr) = summary_val.get("affected_store_keys").and_then(|v| v.as_array()) {
+            for x in arr {
+                if let Some(sk) = x.as_str() {
+                    rev_stores.insert(sk.to_string());
+                }
+            }
+        }
+        for sid in &migrated_shard_ids {
+            match tx.execute("DELETE FROM memory_shards WHERE id = ?1", params![sid]) {
+                Ok(n) => removed_v2_shards += n,
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    return ExitCode::BadRequest;
+                }
+            }
+        }
+        for skey in &migrated_capsule_keys {
+            match tx.execute("DELETE FROM anchor_capsules WHERE scope_key = ?1", params![skey]) {
+                Ok(n) => removed_v2_capsules += n,
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    return ExitCode::BadRequest;
+                }
             }
         }
     }
-    for skey in &migrated_capsule_keys {
-        match tx.execute(
-            "DELETE FROM anchor_capsules WHERE scope_key = ?1",
-            params![skey],
-        ) {
-            Ok(n) => removed_v2_capsules += n,
-            Err(e) => {
-                eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
-                return ExitCode::BadRequest;
-            }
-        }
-    }
-    for sk in &affected_store_keys {
+
+    for sk in &rev_stores {
         if let Err(e) = bump_revision(&tx, sk, now) {
             eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
             return ExitCode::BadRequest;
@@ -918,6 +1071,7 @@ fn run_rollback(storage: &StorageManager, run_id: &str, export_v2: Option<&Path>
             "backup_dir": backup_dir,
             "removed_v2_shards": removed_v2_shards,
             "removed_v2_capsules": removed_v2_capsules,
+            "reverted_rebinds": reverted_rebinds,
             "restored_v1_dirs": restored_v1_dirs,
         }))
         .unwrap_or_default()

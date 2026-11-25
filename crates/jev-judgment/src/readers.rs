@@ -281,6 +281,12 @@ pub fn validate_and_sanitize_response(
 
     for (qid, qspec) in &req.questions {
         let Some(raw_ans) = answers.get(qid) else {
+            let reason = "missing answer".to_string();
+            violations.push(ResponseValidationError::QuestionViolation {
+                qid: qid.clone(),
+                reason: reason.clone(),
+            });
+            sanitized["answers"][qid] = json!({"type": "invalid_answer", "violation": reason});
             continue;
         };
         let Some(ans) = raw_ans.as_object() else {

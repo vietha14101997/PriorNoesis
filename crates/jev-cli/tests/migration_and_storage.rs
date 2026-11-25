@@ -439,3 +439,224 @@ fn v1_to_v2_migration_recall_e2e_multi_shard_rebind_and_scoped_rollback() {
         .unwrap();
     assert_eq!(pre_still_there, 1);
 }
+
+#[test]
+fn partial_migration_failure_and_rebind_rollback_via_durable_journal() {
+    let tmp = TempDir::new().unwrap();
+    let (storage, data_dir, cache_dir) = setup_dirs(&tmp);
+    let repo = tmp.path().join("repo_partial");
+    fs::create_dir_all(&repo).unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "init", "-b", "main"]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.email", "t@e.com"]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.name", "T"]).output().unwrap();
+    fs::write(repo.join("app.ts"), "export function refresh() { return 1; }\n").unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "add", "."]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "commit", "-m", "init"]).output().unwrap();
+
+    // Pre-existing v2 shard MUST survive partial failure rollback
+    let pre = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Pre-existing rule surviving partial migration rollback".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let legacy_dir_name = format!("repo_{}", ctx.store_digest);
+    let v1_mem = tmp.path().join("v1_mem");
+    let v1_anc = tmp.path().join("v1_anc");
+    fs::create_dir_all(v1_mem.join(&legacy_dir_name)).unwrap();
+    fs::create_dir_all(v1_mem.join("repo_deadbeef12345678")).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+
+    let fp = jev_symbol::legacy_v1::brace_symbol_fingerprint(
+        "export function refresh() { return 1; }\n",
+        "refresh",
+    )
+    .unwrap();
+
+    // Shards A and B are valid; line 3 is corrupt JSON -> migration fails mid-way!
+    fs::write(
+        v1_mem.join(&legacy_dir_name).join("shards.jsonl"),
+        format!(
+            "{}\n{}\n{{corrupt json line\n",
+            json!({
+                "id": "mem_part_a",
+                "kind": "HIDDEN_INVARIANT",
+                "statement": "partial shard A before failure",
+                "scope": "repository",
+                "trust": "TENTATIVE",
+                "status": "active",
+                "anchors": [{"file": "app.ts", "symbol": "refresh", "fingerprint": fp}],
+                "created_at": 100.0,
+                "updated_at": 100.0
+            }),
+            json!({
+                "id": "mem_part_b",
+                "kind": "COSTLY_DEAD_END",
+                "statement": "partial shard B before failure",
+                "scope": "repository",
+                "trust": "TENTATIVE",
+                "status": "active",
+                "anchors": [{"file": "app.ts", "symbol": "refresh", "fingerprint": fp}],
+                "created_at": 101.0,
+                "updated_at": 101.0
+            })
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_jev");
+    let fail_out = Command::new(bin)
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "migrate",
+            "--from-v1",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail_out.stderr).unwrap();
+    let failed_run_id = fail_json["run_id"].as_str().unwrap().to_string();
+
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let partial_cnt: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_shards WHERE id IN ('mem_part_a', 'mem_part_b')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(partial_cnt, 2);
+
+    // Rollback of the FAILED run MUST delete A and B via durable `migration_items` journal!
+    let rb_fail_run = Command::new(bin)
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args(["migrate", "--rollback", &failed_run_id])
+        .output()
+        .unwrap();
+    assert!(rb_fail_run.status.success(), "{}", String::from_utf8_lossy(&rb_fail_run.stderr));
+    let rb_json: serde_json::Value = serde_json::from_slice(&rb_fail_run.stdout).unwrap();
+    assert_eq!(rb_json["removed_v2_shards"], 2);
+
+    let after_rb_cnt: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_shards WHERE id IN ('mem_part_a', 'mem_part_b')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after_rb_cnt, 0);
+    let pre_cnt: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_shards WHERE id = ?1",
+            rusqlite::params![&pre.shard.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pre_cnt, 1);
+
+    // Now test rebind rollback: fix shards.jsonl, migrate unmapped orphan, then rebind + rollback rebind!
+    fs::remove_file(v1_mem.join(&legacy_dir_name).join("shards.jsonl")).unwrap();
+    fs::write(
+        v1_mem.join("repo_deadbeef12345678/shards.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "id": "mem_rebind_test",
+                "kind": "HIDDEN_INVARIANT",
+                "statement": "orphan shard to test rebind rollback",
+                "scope": "repository",
+                "trust": "TENTATIVE",
+                "status": "active",
+                "anchors": [{"file": "app.ts", "symbol": "refresh", "fingerprint": fp}],
+                "created_at": 102.0,
+                "updated_at": 102.0
+            })
+        ),
+    )
+    .unwrap();
+
+    let mig_unmapped = Command::new(bin)
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "migrate",
+            "--from-v1",
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(mig_unmapped.status.success());
+
+    let mig_rebind = Command::new(bin)
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "migrate",
+            "--from-v1",
+            "--map-store",
+            &format!("repo_deadbeef12345678={}", repo.display()),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(mig_rebind.status.success());
+    let rebind_run_id = serde_json::from_slice::<serde_json::Value>(&mig_rebind.stdout).unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rb_rebind = Command::new(bin)
+        .env("JEV_CONFIG_DIR", tmp.path().join("cfg"))
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args(["migrate", "--rollback", &rebind_run_id])
+        .output()
+        .unwrap();
+    assert!(rb_rebind.status.success(), "{}", String::from_utf8_lossy(&rb_rebind.stderr));
+    let rb_rebind_json: serde_json::Value = serde_json::from_slice(&rb_rebind.stdout).unwrap();
+    assert_eq!(rb_rebind_json["reverted_rebinds"], 1);
+    assert_eq!(rb_rebind_json["removed_v2_shards"], 0);
+    let reverted_sk: String = sdb
+        .conn()
+        .query_row(
+            "SELECT store_key FROM memory_shards WHERE id = 'mem_rebind_test'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reverted_sk, "unmapped::v1::repo_deadbeef12345678");
+}

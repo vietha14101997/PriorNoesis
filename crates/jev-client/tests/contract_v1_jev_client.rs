@@ -530,3 +530,166 @@ fn request_aware_validator_fails_closed_strips_unrequested_and_marks_partial_deg
     assert!(partial.as_value()["answers"].get("q_extra").is_none());
     assert_eq!(partial.as_value()["_jev_validation"]["degraded"], true);
 }
+
+#[test]
+fn budget_sql_error_fails_closed_and_4xx_without_usage_holds_unknown() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let (storage, key_file, _) = setup_test_env(&tmp);
+
+    // 1. Corrupt ledger row (`requests_used` is text instead of integer) -> reserve MUST fail closed!
+    {
+        let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO jev_budget_ledger (task_session_key, requests_used, input_tokens_used, cost_nano_usd_used, updated_at)
+                 VALUES ('corrupt_sess', 'not_an_int', 0, 0, 1.0)",
+                [],
+            )
+            .unwrap();
+        let limits = BudgetLimits {
+            max_requests: Some(5),
+            max_input_tokens: None,
+            max_cost_nano_usd: None,
+        };
+        let err = BudgetManager::reserve(&mut sdb, "corrupt_sess", &limits, 1, 10, NanoUsd(100), 60.0)
+            .unwrap_err();
+        assert!(matches!(err, JudgmentError::PolicyBlocked(_)));
+    }
+
+    // 2. HTTP 400 without `usage` -> held as UNKNOWN; HTTP 400 WITH explicit `usage.cost` -> settled to exact cost!
+    let transport = Arc::new(MockTransport::default());
+    transport.push_response(Ok(HttpResponse {
+        status: 400,
+        headers: BTreeMap::new(),
+        body: br#"{"error":{"message":"bad payload"}}"#.to_vec(),
+    }));
+    transport.push_response(Ok(HttpResponse {
+        status: 400,
+        headers: BTreeMap::new(),
+        body: br#"{"error":{"message":"bad payload"},"usage":{"input_tokens":50,"cost":0.002}}"#.to_vec(),
+    }));
+    let cfg = ClientConfig {
+        key_file: Some(key_file),
+        max_retries: 0,
+        use_cache: false,
+        budget_limits: Some(BudgetLimits {
+            max_requests: Some(5),
+            max_input_tokens: None,
+            max_cost_nano_usd: Some(NanoUsd(20_000_000)),
+        }),
+        estimated_request_nano_usd: 5_000_000,
+        task_session_key: "4xx_billing_sess".to_string(),
+        ..Default::default()
+    };
+    let client = JevClient::with_transport(
+        cfg,
+        storage.clone(),
+        transport,
+        Arc::new(RecordingSleeper::default()),
+    )
+    .unwrap();
+
+    assert!(matches!(client.decide(&simple_req(None, vec![])), Err(JudgmentError::BadRequest(_))));
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    assert_eq!(BudgetManager::held_totals(&sdb, "4xx_billing_sess").2, 5_000_000);
+    assert_eq!(BudgetManager::ledger_totals(&sdb, "4xx_billing_sess").2, 0);
+
+    assert!(matches!(client.decide(&simple_req(None, vec![])), Err(JudgmentError::BadRequest(_))));
+    assert_eq!(BudgetManager::held_totals(&sdb, "4xx_billing_sess").2, 5_000_000);
+    assert_eq!(BudgetManager::ledger_totals(&sdb, "4xx_billing_sess").2, 2_000_000);
+}
+
+#[test]
+fn request_aware_validator_full_6_case_matrix() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let (storage, key_file, _) = setup_test_env(&tmp);
+    let transport = Arc::new(MockTransport::default());
+
+    let mut q = serde_json::Map::new();
+    q.insert("q1".to_string(), json!({"type": "noul", "instructions": "Q1?"}));
+    q.insert("q2".to_string(), json!({"type": "noul", "instructions": "Q2?"}));
+    let req = DecisionRequest {
+        state: json!({"x": 1}),
+        questions: q,
+        model: None,
+        assets: None,
+        long_context: false,
+        repo_paths: vec![],
+        data_classes: vec![],
+    };
+    let cfg = ClientConfig {
+        key_file: Some(key_file),
+        max_retries: 0,
+        use_cache: true,
+        ..Default::default()
+    };
+    let client = JevClient::with_transport(
+        cfg,
+        storage,
+        transport.clone(),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .unwrap();
+
+    // Case 4: All missing -> Err, not cached
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{}}"#.to_vec(),
+    }));
+    assert!(client.decide(&req).is_err());
+
+    // Case 5: All invalid -> Err, not cached
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q1":{"type":"noul","noul":2.0},"q2":{"type":"noul","noul":-1.0}}}"#.to_vec(),
+    }));
+    assert!(client.decide(&req).is_err());
+
+    // Case 2: 1 valid + 1 missing -> Ok, degraded, not cached
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q1":{"type":"noul","noul":0.9}}}"#.to_vec(),
+    }));
+    let c2 = client.decide(&req).unwrap();
+    assert_eq!(c2.as_value()["_jev_validation"]["degraded"], true);
+    assert_eq!(c2.as_value()["answers"]["q2"]["type"], "invalid_answer");
+
+    // Case 3: 1 valid + 1 invalid + extra -> Ok, degraded, extra stripped, not cached
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q1":{"type":"noul","noul":0.8},"q2":{"type":"noul","noul":9.0},"extra":{"type":"noul","noul":0.5}}}"#.to_vec(),
+    }));
+    let c3 = client.decide(&req).unwrap();
+    assert_eq!(c3.as_value()["_jev_validation"]["degraded"], true);
+    assert!(c3.as_value()["answers"].get("extra").is_none());
+
+    // Case 6: Valid refusal preserved
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q1":{"type":"refusal","reason":"unsafe"},"q2":{"type":"noul","noul":0.7}}}"#.to_vec(),
+    }));
+    let c6 = client.decide(&req).unwrap();
+    assert_eq!(jev_judgment::find_refusals(c6.as_value()), vec!["q1"]);
+
+    // Case 1: 2 valid answers -> Ok, cached (2nd call hits cache -> call_count stays 6)
+    let mut req_cache = req;
+    req_cache.state = json!({"x": 2});
+    transport.push_response(Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: br#"{"answers":{"q1":{"type":"noul","noul":0.4},"q2":{"type":"noul","noul":0.6}}}"#.to_vec(),
+    }));
+    let calls_before = transport.call_count();
+    let c1a = client.decide(&req_cache).unwrap();
+    let c1b = client.decide(&req_cache).unwrap();
+    assert_eq!(read_noul(c1a.as_value(), "q1"), Some(0.4));
+    assert_eq!(read_noul(c1b.as_value(), "q2"), Some(0.6));
+    assert_eq!(transport.call_count(), calls_before + 1);
+}
