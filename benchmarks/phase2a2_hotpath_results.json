@@ -1,0 +1,29 @@
+{
+  "phase": "2A.2",
+  "git_head_sha": "2deeba9f77685485ebc47955a505b1d9b6f6ca56",
+  "git_tree_sha": "aa4954be2e58d52b124e49aa197d9b8bd54a8659",
+  "binary": "/Users/os_hanv/JEV_Suite/JEV-Suite/target/release/jev",
+  "results": {
+    "silent_hook_claude_python": {
+      "runs": 200,
+      "median_ms": 11.55,
+      "p95_ms": 15.04,
+      "min_ms": 9.68,
+      "max_ms": 498.25
+    },
+    "memory_recall_1000_ts": {
+      "runs": 20,
+      "median_ms": 31.59,
+      "p95_ms": 33.84,
+      "min_ms": 30.94,
+      "max_ms": 35.15
+    },
+    "memory_recall_1000_python_ast_v2": {
+      "runs": 20,
+      "median_ms": 17.47,
+      "p95_ms": 18.81,
+      "min_ms": 16.7,
+      "max_ms": 21.62
+    }
+  }
+}
