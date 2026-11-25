@@ -1,0 +1,400 @@
+use crate::recall::{format_anchor_display, verify_shard_against_disk};
+use crate::store::load_store_shards;
+use crate::write_gate::classify_evidence;
+use crate::{
+    decay_weight, MemoryError, MemoryShard, ShardStatus, TrustTier,
+};
+use jev_core::git::resolve_store_context;
+use jev_core::now_unix_secs;
+use jev_storage::{LockWaitBudget, StorageManager};
+use jev_symbol::{AnchorState, LegacyV1Resolver};
+use rusqlite::{params, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryStatusSummary {
+    pub ok: bool,
+    pub code_root: String,
+    pub store_key: String,
+    pub total_shards: usize,
+    pub by_status: BTreeMap<String, usize>,
+    pub active_by_kind: BTreeMap<String, usize>,
+    pub code_modified_shards: usize,
+    pub missing_target_shards: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PurgeReport {
+    pub ok: bool,
+    pub deleted_shards: usize,
+    pub secure: bool,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCandidate {
+    pub shard_id: String,
+    pub missing_file: String,
+    pub symbol: Option<String>,
+    pub candidate_files: Vec<String>,
+}
+
+pub fn list_shards(
+    storage: &StorageManager,
+    repo_root: &Path,
+    include_all: bool,
+) -> Result<Vec<(MemoryShard, AnchorState, &'static str)>, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
+    let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
+    let mut out = Vec::new();
+    for s in shards {
+        if !include_all && s.status != ShardStatus::Active {
+            continue;
+        }
+        let (vst, vtag) = verify_shard_against_disk(&s, &ctx.effective_code_root);
+        out.push((s, vst, vtag));
+    }
+    Ok(out)
+}
+
+pub fn status_summary(
+    storage: &StorageManager,
+    repo_root: &Path,
+) -> Result<MemoryStatusSummary, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
+    let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
+
+    let mut by_status = BTreeMap::new();
+    let mut active_by_kind = BTreeMap::new();
+    let mut modified_count = 0usize;
+    let mut missing_count = 0usize;
+
+    for s in &shards {
+        *by_status.entry(s.status.as_str().to_string()).or_insert(0) += 1;
+        if s.status == ShardStatus::Active {
+            *active_by_kind.entry(s.kind.as_str().to_string()).or_insert(0) += 1;
+            let (vst, _) = verify_shard_against_disk(s, &ctx.effective_code_root);
+            match vst {
+                AnchorState::CodeModifiedSinceSaved | AnchorState::PartialAnchorRemoved => {
+                    modified_count += 1;
+                }
+                AnchorState::TargetRemoved => missing_count += 1,
+                _ => {}
+            }
+        }
+    }
+
+    Ok(MemoryStatusSummary {
+        ok: true,
+        code_root: ctx.effective_code_root.to_string_lossy().into_owned(),
+        store_key: ctx.store_key,
+        total_shards: shards.len(),
+        by_status,
+        active_by_kind,
+        code_modified_shards: modified_count,
+        missing_target_shards: missing_count,
+    })
+}
+
+pub fn forget_shard(
+    storage: &StorageManager,
+    repo_root: &Path,
+    shard_id: &str,
+) -> Result<bool, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let changed = sdb.conn().execute(
+        "UPDATE memory_shards SET status = 'forgotten', updated_at = ?3
+         WHERE id = ?1 AND store_key = ?2 AND status != 'forgotten'",
+        params![shard_id.trim(), &ctx.store_key, now_unix_secs()],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn purge_shards(
+    storage: &StorageManager,
+    repo_root: &Path,
+    shard_id: Option<&str>,
+    secure: bool,
+) -> Result<PurgeReport, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let now = now_unix_secs();
+    let deleted = {
+        let tx = sdb
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = if let Some(sid) = shard_id {
+            tx.execute(
+                "DELETE FROM memory_shards WHERE id = ?1 AND store_key = ?2",
+                params![sid.trim(), &ctx.store_key],
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM memory_shards WHERE store_key = ?1",
+                params![&ctx.store_key],
+            )?
+        };
+        tx.execute(
+            "INSERT INTO memory_store_revisions (store_key, revision, updated_at)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(store_key) DO UPDATE SET revision = revision + 1, updated_at = ?2",
+            params![&ctx.store_key, now],
+        )?;
+        tx.commit()?;
+        count
+    };
+
+    let warning = if secure {
+        sdb.secure_vacuum()?;
+        Some(
+            "SQLite secure_delete + WAL TRUNCATE + VACUUM completed; physical SSD wear-leveling and external OS/cloud backups cannot be forensically guaranteed."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    Ok(PurgeReport {
+        ok: true,
+        deleted_shards: deleted,
+        secure,
+        warning,
+    })
+}
+
+pub fn prune_shards(storage: &StorageManager, repo_root: &Path) -> Result<usize, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
+    let now = now_unix_secs();
+    let mut to_archive = Vec::new();
+    for s in &shards {
+        if s.status != ShardStatus::Active {
+            continue;
+        }
+        let (vst, _) = verify_shard_against_disk(s, &ctx.effective_code_root);
+        let age_days = ((now - s.updated_at).max(0.0)) / 86_400.0;
+        if vst == AnchorState::TargetRemoved
+            || decay_weight(s.trust, age_days, s.corroboration_count) < 0.12
+        {
+            to_archive.push(s.id.clone());
+        }
+    }
+    if to_archive.is_empty() {
+        return Ok(0);
+    }
+    let tx = sdb
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for sid in &to_archive {
+        tx.execute(
+            "UPDATE memory_shards SET status = 'archived', updated_at = ?2 WHERE id = ?1",
+            params![sid, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(to_archive.len())
+}
+
+pub fn export_shards(
+    storage: &StorageManager,
+    repo_root: &Path,
+    include_all: bool,
+) -> Result<Vec<MemoryShard>, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
+    let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
+    Ok(shards
+        .into_iter()
+        .filter(|s| include_all || s.status == ShardStatus::Active)
+        .collect())
+}
+
+pub fn import_shards(
+    storage: &StorageManager,
+    repo_root: &Path,
+    incoming: &[MemoryShard],
+) -> Result<(usize, usize), MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let existing = load_store_shards(sdb.conn(), &ctx.store_key)?;
+    let existing_ids: HashSet<String> = existing.iter().map(|s| s.id.clone()).collect();
+    let now = now_unix_secs();
+
+    let tx = sdb
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut added = 0usize;
+
+    for inc in incoming {
+        if existing_ids.contains(&inc.id) {
+            continue;
+        }
+        // Section 5: Re-verify provenance on import; never trust unverified high-trust labels from external JSONL
+        let anchor_files: HashSet<String> = inc.anchors.iter().map(|a| a.file_path.clone()).collect();
+        let (reverified_trust, mut re_meta) = classify_evidence(
+            &ctx.effective_code_root,
+            Some(&inc.evidence_raw),
+            &anchor_files,
+            false,
+        );
+        if reverified_trust != inc.trust {
+            if let Some(obj) = re_meta.as_object_mut() {
+                obj.insert(
+                    "imported_original_trust".to_string(),
+                    serde_json::Value::String(inc.trust.as_str().to_string()),
+                );
+            }
+        }
+        let meta_s = serde_json::to_string(&re_meta)?;
+        tx.execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
+              evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                &inc.id,
+                &ctx.store_key,
+                inc.kind.as_str(),
+                &inc.statement,
+                inc.scope.as_str(),
+                reverified_trust.as_str(),
+                inc.status.as_str(),
+                &inc.source_commit,
+                &inc.recorded_branch,
+                &inc.evidence_raw,
+                &meta_s,
+                inc.corroboration_count,
+                inc.version,
+                &inc.superseded_by,
+                inc.created_at,
+                now,
+            ],
+        )?;
+        for (idx, anc) in inc.anchors.iter().enumerate() {
+            tx.execute(
+                "INSERT OR IGNORE INTO memory_anchors
+                 (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ANCHOR_UNCHANGED')",
+                params![
+                    &anc.anchor_id,
+                    &inc.id,
+                    idx as i64,
+                    &anc.file_path,
+                    &anc.symbol_name,
+                    &anc.canonical_key,
+                    &anc.signature_hash,
+                    &anc.fp_v1_legacy,
+                    &anc.fp_v2_ast,
+                ],
+            )?;
+        }
+        added += 1;
+    }
+
+    if added > 0 {
+        tx.execute(
+            "INSERT INTO memory_store_revisions (store_key, revision, updated_at)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(store_key) DO UPDATE SET revision = revision + 1, updated_at = ?2",
+            params![&ctx.store_key, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok((added, existing.len() + added))
+}
+
+/// Explicit-only relocation candidate scanner (`jev memory doctor`). NEVER called on hook hot path (ADR-004).
+pub fn doctor_relocations(
+    storage: &StorageManager,
+    repo_root: &Path,
+) -> Result<Vec<DoctorCandidate>, MemoryError> {
+    let ctx = resolve_store_context(repo_root);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
+    let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
+    let resolver = LegacyV1Resolver::new();
+    let mut results = Vec::new();
+
+    // Collect repo files up to depth 5
+    let mut repo_files = Vec::new();
+    collect_files(&ctx.effective_code_root, &ctx.effective_code_root, 0, 5, &mut repo_files);
+
+    for s in shards {
+        if s.status != ShardStatus::Active {
+            continue;
+        }
+        for anc in &s.anchors {
+            let abs_p = ctx.effective_code_root.join(&anc.file_path);
+            if abs_p.is_file() {
+                continue;
+            }
+            let Some(ref sym) = anc.symbol_name else {
+                continue;
+            };
+            let mut candidates = Vec::new();
+            for (rel, full) in &repo_files {
+                if let Ok(bytes) = fs::read(full) {
+                    if let Ok((Some(fp), _)) =
+                        resolver.compute_bytes_fingerprint(full, &bytes, Some(sym))
+                    {
+                        if anc.fp_v1_legacy.as_deref() == Some(fp.as_str())
+                            || anc.fp_v1_legacy.is_none()
+                        {
+                            candidates.push(rel.clone());
+                        }
+                    }
+                }
+                if candidates.len() >= 5 {
+                    break;
+                }
+            }
+            if !candidates.is_empty() {
+                results.push(DoctorCandidate {
+                    shard_id: s.id.clone(),
+                    missing_file: anc.file_path.clone(),
+                    symbol: Some(sym.clone()),
+                    candidate_files: candidates,
+                });
+            }
+        }
+    }
+    let _ = (TrustTier::Tentative, format_anchor_display);
+    Ok(results)
+}
+
+fn collect_files(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) {
+    if depth > max_depth || out.len() >= 2000 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(cur) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if p.is_dir() {
+            collect_files(root, &p, depth + 1, max_depth, out);
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), p));
+            }
+        }
+    }
+}

@@ -1,0 +1,488 @@
+use clap::{Args, Subcommand};
+use jev_core::ExitCode;
+use jev_judgment::DecisionBackend;
+use jev_memory::maintenance::{
+    doctor_relocations, export_shards, forget_shard, import_shards, list_shards, prune_shards,
+    purge_shards, status_summary,
+};
+use jev_memory::recall::{format_anchor_display, recall_shards, RecallQuery};
+use jev_memory::store::{upsert_memory_shard, UpsertRequest};
+use jev_memory::write_gate::normalize_anchor_file;
+use jev_memory::{distill_capsule, MemoryShard, ShardKind, ShardScope};
+use jev_storage::StorageManager;
+use jev_symbol::clean_symbol_name;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+#[derive(Args)]
+pub struct MemoryArgs {
+    #[command(subcommand)]
+    pub cmd: MemoryCommands,
+}
+
+#[derive(Subcommand)]
+pub enum MemoryCommands {
+    /// Save, corroborate, or supersede a long-term MemoryShard
+    Remember {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(short = 'k', long = "kind")]
+        kind: String,
+        #[arg(short = 's', long = "statement")]
+        statement: String,
+        #[arg(short = 'f', long = "file")]
+        file: Vec<String>,
+        #[arg(short = 'y', long = "symbol")]
+        symbol: Vec<String>,
+        #[arg(short = 'e', long = "evidence", default_value = "user_explicit")]
+        evidence: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long = "supersedes")]
+        supersedes: Vec<String>,
+        #[arg(long = "owner-confirmed")]
+        owner_confirmed: bool,
+        #[arg(long = "no-jev")]
+        no_jev: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Distill verified durable items from an Anchor Capsule JSON
+    Distill {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(short = 'i', long = "input")]
+        input: PathBuf,
+        #[arg(short = 'e', long = "evidence", default_value = "manual_distill")]
+        evidence: String,
+        #[arg(long = "no-jev")]
+        no_jev: bool,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Query active MemoryShards by file/symbol/goal
+    Recall {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(short = 'f', long = "file")]
+        file: Vec<String>,
+        #[arg(short = 'y', long = "symbol")]
+        symbol: Vec<String>,
+        #[arg(short = 'g', long = "goal", default_value = "")]
+        goal: String,
+        #[arg(long = "include-preferences")]
+        include_preferences: bool,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List shards for the current repository
+    List {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show Memory Sidecar store stats and code-drift counts
+    Status {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Mark a shard ID as forgotten (soft delete)
+    Forget {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// Hard-delete shards from state.sqlite (with optional --secure vacuum)
+    Purge {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        secure: bool,
+    },
+    /// Archive shards whose target files were deleted or decayed past threshold
+    Prune {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Export shards to JSONL for backup or cross-machine sharing
+    Export {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Import shards from a JSONL backup (re-verifies provenance)
+    Import {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+        #[arg(short = 'i', long = "input")]
+        input: PathBuf,
+    },
+    /// Scan for relocation candidates for missing anchored files
+    Doctor {
+        #[arg(short = 'r', long = "repo", default_value = ".")]
+        repo: PathBuf,
+    },
+}
+
+pub fn handle_memory(
+    args: MemoryArgs,
+    backend: Option<&dyn DecisionBackend>,
+) -> ExitCode {
+    match args.cmd {
+        MemoryCommands::Remember {
+            repo,
+            kind,
+            statement,
+            file,
+            symbol,
+            evidence,
+            scope,
+            supersedes,
+            owner_confirmed,
+            no_jev,
+            compact,
+        } => {
+            let parsed_kind = match ShardKind::parse_strict(&kind) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "error_code": "INVALID_SHARD", "message": e.to_string()}));
+                    return ExitCode::BadRequest;
+                }
+            };
+            let parsed_scope = match scope {
+                Some(ref s) => match ShardScope::parse_strict(s) {
+                    Ok(sc) => Some(sc),
+                    Err(e) => {
+                        eprintln!("{}", json!({"ok": false, "error_code": "INVALID_SHARD", "message": e.to_string()}));
+                        return ExitCode::BadRequest;
+                    }
+                },
+                None => None,
+            };
+            let mut anchors_raw = Vec::new();
+            for (idx, f) in file.iter().enumerate() {
+                let sym = symbol
+                    .get(idx)
+                    .or_else(|| (symbol.len() == 1).then(|| &symbol[0]))
+                    .cloned();
+                anchors_raw.push((f.clone(), sym));
+            }
+            let storage = StorageManager::new(Some(&repo));
+            let req = UpsertRequest {
+                repo_root: repo,
+                kind: parsed_kind,
+                statement,
+                anchors_raw,
+                evidence: Some(evidence),
+                explicit_supersedes: supersedes,
+                scope: parsed_scope,
+                owner_confirmed,
+                trust_override: None,
+            };
+            let eff_backend = if no_jev { None } else { backend };
+            match upsert_memory_shard(&storage, &req, eff_backend) {
+                Ok(res) => {
+                    if compact {
+                        let sup_s = if res.superseded_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | superseded={}", res.superseded_ids.join(","))
+                        };
+                        println!(
+                            "MEMORY_SAVED | {} | {} | {} | trust={}{sup_s}",
+                            res.action,
+                            res.shard.id,
+                            res.shard.kind.as_str(),
+                            res.shard.trust.as_str()
+                        );
+                        if !res.conflicts_with.is_empty() {
+                            println!(
+                                "WARN: UNRESOLVED_CONFLICT with {} (both kept active)",
+                                res.conflicts_with.join(",")
+                            );
+                        }
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    }
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "error_code": "INVALID_SHARD", "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Distill {
+            repo,
+            input,
+            evidence,
+            no_jev,
+            compact,
+        } => {
+            let raw = match std::fs::read_to_string(&input) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+                    return ExitCode::BadRequest;
+                }
+            };
+            let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+                    return ExitCode::BadRequest;
+                }
+            };
+            let cap = parsed.get("capsule").filter(|v| v.is_object()).unwrap_or(&parsed);
+            let storage = StorageManager::new(Some(&repo));
+            let eff_backend = if no_jev { None } else { backend };
+            match distill_capsule(&storage, &repo, cap, &evidence, eff_backend) {
+                Ok(summary) => {
+                    if compact {
+                        println!(
+                            "MEMORY_DISTILLED | saved={} corroborated={} skipped={} evaluated={} | status={}",
+                            summary.saved, summary.corroborated, summary.skipped, summary.evaluated, summary.status
+                        );
+                        if !summary.verified {
+                            println!("WARN: distilled without live JEV verification (TENTATIVE)");
+                        }
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "summary": summary})).unwrap_or_default());
+                    }
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Recall {
+            repo,
+            file,
+            symbol,
+            goal,
+            include_preferences,
+            top,
+            json: as_json,
+        } => {
+            let syms_set: HashSet<String> = symbol
+                .iter()
+                .map(|s| {
+                    clean_symbol_name(Some(s))
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut prim_map = HashMap::new();
+            for f in &file {
+                let (_, rel_f, _) = normalize_anchor_file(&repo, f);
+                prim_map.insert(rel_f, syms_set.clone());
+            }
+            let inc_prefs = include_preferences || prim_map.is_empty();
+            let storage = StorageManager::new(Some(&repo));
+            let q = RecallQuery {
+                repo_root: repo,
+                primary_files: prim_map,
+                goal_text: goal,
+                include_preferences: inc_prefs,
+                limit: top,
+                ..Default::default()
+            };
+            match recall_shards(&storage, &q) {
+                Ok(items) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "shards": items})).unwrap_or_default());
+                    } else if items.is_empty() {
+                        println!("No matching active MemoryShards.");
+                    } else {
+                        for (idx, it) in items.iter().enumerate() {
+                            println!(
+                                "{}. [{}] `{}` {} (`{}`): {}",
+                                idx + 1,
+                                it.id,
+                                it.kind.as_str(),
+                                it.verification_tag,
+                                it.anchor_display,
+                                it.statement
+                            );
+                        }
+                    }
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::List { repo, all, json: as_json } => {
+            let storage = StorageManager::new(Some(&repo));
+            match list_shards(&storage, &repo, all) {
+                Ok(items) => {
+                    if as_json {
+                        let out: Vec<_> = items
+                            .into_iter()
+                            .map(|(s, st, tag)| json!({"shard": s, "verification_state": st, "verification_tag": tag}))
+                            .collect();
+                        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "shards": out})).unwrap_or_default());
+                    } else {
+                        println!("# Memory Sidecar ({} shards)", items.len());
+                        for (s, _, tag) in items {
+                            println!(
+                                "- `{}` [{}] `{}` {} ({}): {}",
+                                s.id,
+                                s.status.as_str(),
+                                s.kind.as_str(),
+                                tag,
+                                format_anchor_display(&s),
+                                s.statement
+                            );
+                        }
+                    }
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Status { repo } => {
+            let storage = StorageManager::new(Some(&repo));
+            match status_summary(&storage, &repo) {
+                Ok(st) => {
+                    println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Forget { repo, id } => {
+            let storage = StorageManager::new(Some(&repo));
+            match forget_shard(&storage, &repo, &id) {
+                Ok(removed) => {
+                    println!("{}", json!({"ok": true, "id": id, "forgotten": removed}));
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Purge { repo, id, secure } => {
+            let storage = StorageManager::new(Some(&repo));
+            match purge_shards(&storage, &repo, id.as_deref(), secure) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Prune { repo } => {
+            let storage = StorageManager::new(Some(&repo));
+            match prune_shards(&storage, &repo) {
+                Ok(cnt) => {
+                    println!("{}", json!({"ok": true, "archived_count": cnt}));
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Export { repo, output, all } => {
+            let storage = StorageManager::new(Some(&repo));
+            match export_shards(&storage, &repo, all) {
+                Ok(shards) => {
+                    let mut out_txt = String::new();
+                    for s in &shards {
+                        out_txt.push_str(&serde_json::to_string(s).unwrap_or_default());
+                        out_txt.push('\n');
+                    }
+                    if let Some(op) = output {
+                        if let Err(e) = std::fs::write(&op, &out_txt) {
+                            eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                            return ExitCode::BadRequest;
+                        }
+                        println!("{}", json!({"ok": true, "exported": shards.len(), "output": op}));
+                    } else {
+                        print!("{out_txt}");
+                    }
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Import { repo, input } => {
+            let raw = match std::fs::read_to_string(&input) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    return ExitCode::BadRequest;
+                }
+            };
+            let mut incoming = Vec::new();
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(sh) = serde_json::from_str::<MemoryShard>(t) {
+                    incoming.push(sh);
+                }
+            }
+            let storage = StorageManager::new(Some(&repo));
+            match import_shards(&storage, &repo, &incoming) {
+                Ok((added, total)) => {
+                    println!("{}", json!({"ok": true, "imported_new": added, "total": total}));
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+        MemoryCommands::Doctor { repo } => {
+            let storage = StorageManager::new(Some(&repo));
+            match doctor_relocations(&storage, &repo) {
+                Ok(cands) => {
+                    println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "relocation_candidates": cands})).unwrap_or_default());
+                    ExitCode::Ok
+                }
+                Err(e) => {
+                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    ExitCode::BadRequest
+                }
+            }
+        }
+    }
+}

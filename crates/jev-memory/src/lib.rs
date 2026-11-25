@@ -1,8 +1,31 @@
+pub mod distill;
+pub mod maintenance;
+pub mod recall;
+pub mod store;
+pub mod write_gate;
+
+pub use distill::{distill_capsule, DistillItem, DistillSummary};
+pub use maintenance::{
+    doctor_relocations, export_shards, forget_shard, import_shards, list_shards, prune_shards,
+    purge_shards, status_summary, DoctorCandidate, MemoryStatusSummary, PurgeReport,
+};
+pub use recall::{
+    mark_shards_delivered, prepare_hook_file_recall, prepare_hook_session_recall, recall_shards,
+    verify_shard_against_disk, DeliveredShardRef, HookRecallResult, RecallQuery, RecalledShard,
+};
+pub use store::{upsert_memory_shard, UpsertOutcome, UpsertRequest};
+
+use jev_symbol::AnchorState;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
 
 pub const VERIFIED_HALF_LIFE_DAYS: f64 = 90.0;
 pub const TENTATIVE_HALF_LIFE_DAYS: f64 = 14.0;
 pub const MAX_STATEMENT_CHARS: usize = 320;
+pub const MAX_LOCATE_SHARDS: usize = 5;
+pub const MAX_HOOK_FILE_SHARDS: usize = 3;
+pub const MAX_SESSION_PREF_SHARDS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -12,11 +35,51 @@ pub enum ShardKind {
     CostlyDeadEnd,
 }
 
+impl ShardKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerPreference => "OWNER_PREFERENCE",
+            Self::HiddenInvariant => "HIDDEN_INVARIANT",
+            Self::CostlyDeadEnd => "COSTLY_DEAD_END",
+        }
+    }
+
+    pub fn parse_strict(s: &str) -> Result<Self, MemoryError> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "OWNER_PREFERENCE" => Ok(Self::OwnerPreference),
+            "HIDDEN_INVARIANT" => Ok(Self::HiddenInvariant),
+            "COSTLY_DEAD_END" => Ok(Self::CostlyDeadEnd),
+            other => Err(MemoryError::InvalidInput(format!(
+                "Invalid kind '{other}'; expected OWNER_PREFERENCE, HIDDEN_INVARIANT, or COSTLY_DEAD_END."
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShardScope {
     Repository,
     RevisionBound,
+}
+
+impl ShardScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repository => "repository",
+            Self::RevisionBound => "revision_bound",
+        }
+    }
+
+    pub fn parse_strict(s: &str) -> Result<Self, MemoryError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "repository" => Ok(Self::Repository),
+            "revision_bound" => Ok(Self::RevisionBound),
+            other => Err(MemoryError::InvalidInput(format!(
+                "Invalid scope '{other}'; expected repository or revision_bound."
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +92,24 @@ pub enum TrustTier {
 }
 
 impl TrustTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tentative => "TENTATIVE",
+            Self::ReferenceConfirmed => "REFERENCE_CONFIRMED",
+            Self::OwnerConfirmed => "OWNER_CONFIRMED",
+            Self::EvidenceVerified => "EVIDENCE_VERIFIED",
+        }
+    }
+
+    pub fn parse_lossy(s: &str) -> Self {
+        match s.trim() {
+            "REFERENCE_CONFIRMED" => Self::ReferenceConfirmed,
+            "OWNER_CONFIRMED" => Self::OwnerConfirmed,
+            "EVIDENCE_VERIFIED" => Self::EvidenceVerified,
+            _ => Self::Tentative,
+        }
+    }
+
     pub fn authority_rank(self) -> u8 {
         match self {
             Self::OwnerConfirmed | Self::EvidenceVerified => 3,
@@ -45,6 +126,85 @@ impl TrustTier {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardStatus {
+    Active,
+    Superseded,
+    Archived,
+    Forgotten,
+}
+
+impl ShardStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Archived => "archived",
+            Self::Forgotten => "forgotten",
+        }
+    }
+
+    pub fn parse_lossy(s: &str) -> Self {
+        match s.trim() {
+            "superseded" => Self::Superseded,
+            "archived" => Self::Archived,
+            "forgotten" => Self::Forgotten,
+            _ => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryAnchor {
+    pub anchor_id: String,
+    pub file_path: String,
+    pub symbol_name: Option<String>,
+    pub canonical_key: Option<String>,
+    pub signature_hash: Option<String>,
+    pub fp_v1_legacy: Option<String>,
+    pub fp_v2_ast: Option<String>,
+    pub last_state: AnchorState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryShard {
+    pub id: String,
+    pub store_key: String,
+    pub kind: ShardKind,
+    pub statement: String,
+    pub scope: ShardScope,
+    pub trust: TrustTier,
+    pub status: ShardStatus,
+    pub source_commit: Option<String>,
+    pub recorded_branch: Option<String>,
+    pub evidence_raw: String,
+    pub evidence_meta: Value,
+    pub corroboration_count: u32,
+    pub version: u32,
+    pub superseded_by: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
+    pub anchors: Vec<MemoryAnchor>,
+    pub conflicts_with: Vec<String>,
+    pub supersedes_candidates: Vec<String>,
+    pub supersedes: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum MemoryError {
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("storage error: {0}")]
+    Storage(#[from] jev_storage::StorageError),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("optimistic concurrency retry exhausted")]
+    CasConflictExhausted,
 }
 
 /// Time-decay retrieval weight preserved from v1.3.3 (`memory.py:797-804`).

@@ -1,3 +1,5 @@
+mod memory_cmd;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jev_core::paths::ResolvedPaths;
 use jev_core::policy::{
@@ -42,6 +44,8 @@ enum Commands {
     Batch(BatchArgs),
     /// Inspect or configure machine-level outbound data policy
     Policy(PolicyArgs),
+    /// Code-anchored long-term Memory Sidecar (`/memory`)
+    Memory(memory_cmd::MemoryArgs),
 }
 
 #[derive(Args)]
@@ -165,6 +169,25 @@ fn run(cli: Cli) -> ExitCode {
         }
         Commands::Lint(args) => cmd_lint(args),
         Commands::Policy(args) => cmd_policy(args, offline_flag),
+        Commands::Memory(args) => {
+            #[cfg(feature = "online")]
+            {
+                if offline_flag {
+                    memory_cmd::handle_memory(args, None)
+                } else {
+                    let storage = jev_storage::StorageManager::new(None);
+                    let cfg = make_client_cfg(offline_flag, key_file, provider, base_url, timeout, "memory");
+                    let client = jev_client::JevClient::new(cfg, storage).ok();
+                    let backend_ref = client.as_ref().map(|c| c as &dyn jev_judgment::DecisionBackend);
+                    memory_cmd::handle_memory(args, backend_ref)
+                }
+            }
+            #[cfg(not(feature = "online"))]
+            {
+                let _ = (key_file, provider, base_url, timeout);
+                memory_cmd::handle_memory(args, None)
+            }
+        }
         Commands::Verify => {
             #[cfg(feature = "online")]
             {
