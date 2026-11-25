@@ -1,0 +1,52 @@
+{
+  "git_head_sha": "e26a7208cfffc6159b5dda488beaddecbe72a65f",
+  "git_tree_sha": "3f5100fb73ea652ee9641ed22d4af7609103052f",
+  "jev_suite_installer_scripts": {
+    "edges": 621,
+    "extracted_edges": 618,
+    "files": 4,
+    "full_build": {
+      "max_ms": 299.44,
+      "median_ms": 289.619,
+      "min_ms": 282.581,
+      "p95_ms": 299.44,
+      "runs": 5
+    },
+    "inferred_edges": 3,
+    "nodes": 252,
+    "unresolved_references": 2252
+  },
+  "phase": "2A.3",
+  "python_auth": {
+    "calls_edges": 6,
+    "edges": 11,
+    "files": 3,
+    "nodes": 10,
+    "unresolved_references": 0
+  },
+  "synthetic_50_module_repo": {
+    "files": 50,
+    "full_build": {
+      "max_ms": 4.321,
+      "median_ms": 4.05,
+      "min_ms": 3.764,
+      "p95_ms": 4.321,
+      "runs": 10
+    },
+    "incremental_core_conservative_invalidation": {
+      "max_ms": 0.939,
+      "median_ms": 0.786,
+      "min_ms": 0.292,
+      "p95_ms": 0.939,
+      "runs": 10
+    },
+    "incremental_equals_full_verified": true,
+    "incremental_leaf_edit": {
+      "max_ms": 0.469,
+      "median_ms": 0.421,
+      "min_ms": 0.376,
+      "p95_ms": 0.469,
+      "runs": 10
+    }
+  }
+}
