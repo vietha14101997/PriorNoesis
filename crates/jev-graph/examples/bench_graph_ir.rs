@@ -28,12 +28,91 @@ fn cmd_stdout(cmd: &str, args: &[&str], cwd: Option<&Path>) -> String {
     }
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(val);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
         return 0.0;
     }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
+}
+
+fn nearest_rank_percentile(sorted: &[f64], p: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let rank = (p * n as f64).ceil() as usize;
+    let idx = rank.clamp(1, n) - 1;
+    sorted[idx]
 }
 
 fn round3(v: f64) -> f64 {
@@ -47,8 +126,8 @@ fn summarize(samples_ms: &[f64]) -> Value {
     json!({
         "runs": sorted.len(),
         "min_ms": round3(sorted[0]),
-        "median_ms": round3(percentile(&sorted, 0.50)),
-        "p95_ms": round3(percentile(&sorted, 0.95)),
+        "median_ms": round3(median(&sorted)),
+        "p95_ms": round3(nearest_rank_percentile(&sorted, 0.95)),
         "max_ms": round3(*sorted.last().unwrap()),
         "raw_samples_ms": raw_rounded,
     })
@@ -167,30 +246,43 @@ fn normalize_graphify_edges_by_rel(raw: &Value) -> BTreeMap<String, BTreeSet<(St
     out
 }
 
-fn prf1(pred: &BTreeSet<(String, String)>, gold: &BTreeSet<(String, String)>) -> (usize, usize, usize, usize, usize, f64, f64, f64) {
+fn prf1_display(
+    pred: &BTreeSet<(String, String)>,
+    gold: &BTreeSet<(String, String)>,
+) -> (usize, usize, usize, usize, usize, String, String, String) {
     let tp = pred.intersection(gold).count();
     let missing = gold.difference(pred).count();
     let extra = pred.difference(gold).count();
-    let p = if pred.is_empty() {
-        if gold.is_empty() { 1.0 } else { 0.0 }
+    let prec_str = if pred.is_empty() {
+        "N/A".to_string()
     } else {
-        tp as f64 / pred.len() as f64
+        format!("{:.4}", tp as f64 / pred.len() as f64)
     };
-    let r = if gold.is_empty() {
-        1.0
+    let rec_str = if gold.is_empty() {
+        "N/A".to_string()
     } else {
-        tp as f64 / gold.len() as f64
+        format!("{:.4}", tp as f64 / gold.len() as f64)
     };
-    let f1 = if p + r > 0.0 { 2.0 * p * r / (p + r) } else { 0.0 };
+    let f1_str = if pred.is_empty() || gold.is_empty() {
+        "N/A".to_string()
+    } else {
+        let p = tp as f64 / pred.len() as f64;
+        let r = tp as f64 / gold.len() as f64;
+        if p + r > 0.0 {
+            format!("{:.4}", 2.0 * p * r / (p + r))
+        } else {
+            "0.0000".to_string()
+        }
+    };
     (
         gold.len(),
         pred.len(),
         tp,
         missing,
         extra,
-        (p * 10000.0).round() / 10000.0,
-        (r * 10000.0).round() / 10000.0,
-        (f1 * 10000.0).round() / 10000.0,
+        prec_str,
+        rec_str,
+        f1_str,
     )
 }
 
@@ -278,7 +370,9 @@ fn main() {
         .unwrap()
         .into_graph();
     let auth_jev_edges = normalize_ir_edges_by_rel(&auth_ir);
-    let gt_raw: Value = serde_json::from_str(&fs::read_to_string(&gt_path).unwrap()).unwrap();
+    let gt_bytes = fs::read(&gt_path).unwrap();
+    let gt_sha256 = sha256_hex(&gt_bytes);
+    let gt_raw: Value = serde_json::from_slice(&gt_bytes).unwrap();
     let mut gt_edges: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     for e in gt_raw["edges"].as_array().unwrap() {
         gt_edges
@@ -289,8 +383,9 @@ fn main() {
                 e["target"].as_str().unwrap().to_string(),
             ));
     }
-    let graphify_auth_raw: Value =
-        serde_json::from_str(&fs::read_to_string(&graphify_auth_path).unwrap()).unwrap();
+    let graphify_auth_bytes = fs::read(&graphify_auth_path).unwrap();
+    let graphify_auth_sha256 = sha256_hex(&graphify_auth_bytes);
+    let graphify_auth_raw: Value = serde_json::from_slice(&graphify_auth_bytes).unwrap();
     let graphify_auth_edges = normalize_graphify_edges_by_rel(&graphify_auth_raw);
 
     // 2. jev-suite-installer/scripts corpus + differential comparisons
@@ -307,8 +402,9 @@ fn main() {
         .unwrap()
         .into_graph();
     let scripts_jev_edges = normalize_ir_edges_by_rel(&scripts_ir);
-    let graphify_scripts_raw: Value =
-        serde_json::from_str(&fs::read_to_string(&graphify_scripts_path).unwrap()).unwrap();
+    let graphify_scripts_bytes = fs::read(&graphify_scripts_path).unwrap();
+    let graphify_scripts_sha256 = sha256_hex(&graphify_scripts_bytes);
+    let graphify_scripts_raw: Value = serde_json::from_slice(&graphify_scripts_bytes).unwrap();
     let graphify_scripts_edges = normalize_graphify_edges_by_rel(&graphify_scripts_raw);
 
     let (auth_unres_map, auth_unres_total) = unresolved_breakdown(&auth_ir);
@@ -321,52 +417,110 @@ fn main() {
         let mut md = String::new();
         md.push_str("# Phase 2A.3 — Differential Edge Parity & Unresolved Breakdown Report\n\n");
         md.push_str(&format!("- **Code Commit (`HEAD`):** `{git_head}`\n"));
-        md.push_str(&format!("- **Tree SHA (`HEAD^{{tree}}`):** `{git_tree}`\n"));
-        md.push_str("- **Normalization & Matching Policy:** Matches `benchmarks/differential/normalize_and_compare.py` (`(src_file::src_qualified_name, dst_file::dst_qualified_name)` per `RelationKind`; Graphify `imports` + `imports_from` unified as `imports_from`; Graphify `.method()` reconstructed via `method` link to `Class.method`; module nodes normalized as `<module>`; AST containment links `contains`/`method`/`defines` excluded; Graphify is a differential reference, NOT ground truth).\n\n");
+        md.push_str(&format!("- **Tree SHA (`HEAD^{{tree}}`):** `{git_tree}`\n\n"));
 
-        md.push_str("## 1. `python_auth` vs Human `ground_truth.json` (Track 2)\n\n");
-        md.push_str("| Relation | Ref | JEV | Matched | Missing | Extra | Precision | Recall | F1 |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("## Reference Fixtures & SHA-256 Checksums\n\n");
+        md.push_str("| Role | Path | SHA-256 |\n|---|---|---|\n");
+        md.push_str(&format!(
+            "| Human `ground_truth.json` (`python_auth`) | `tests/golden_fixtures/sample_repos/python_auth/ground_truth.json` | `{gt_sha256}` |\n"
+        ));
+        md.push_str(&format!(
+            "| Graphify 0.9.112 (`python_auth`) | `tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json` | `{graphify_auth_sha256}` |\n"
+        ));
+        md.push_str(&format!(
+            "| Graphify 0.9.112 (`jev-suite-installer/scripts`) | `tests/golden_fixtures/graphify_0_9_112/jev_suite_v133_scripts.graph.json` | `{graphify_scripts_sha256}` |\n\n"
+        ));
+
+        md.push_str("## Graph IR-Specific Normalization Adaptations\n\n");
+        md.push_str("This report adapts the generic `benchmarks/differential/normalize_and_compare.py` comparator for Phase 2A.3 Graph IR semantics (it is **not** identical to `normalize_and_compare.py`):\n\n");
+        md.push_str("1. **Relation mapping:** Graphify `imports` and `imports_from` are unified as `imports_from` to match `RelationKind::ImportsFrom` (whereas `normalize_and_compare.py` keeps raw relation strings separate).\n");
+        md.push_str("2. **Method & module normalization:** Graphify `.method()` labels are reconstructed to `Class.method` via `method` links, and module nodes are normalized to `<module>` (`source_file::<module>`), whereas `normalize_and_compare.py` uses raw `source_file::label.rstrip(\"()\")`.\n");
+        md.push_str("3. **AST containment filtering:** Graphify AST structural links (`contains`, `method`, `defines`) are excluded from semantic edge parity tables (whereas `normalize_and_compare.py` retains all link relations).\n");
+        md.push_str("4. **Zero-denominator & coverage conventions:** Unannotated or zero-denominator cells report `N/A` rather than `1.0000` (whereas `normalize_and_compare.py` scores empty-gold + non-empty-pred recall as `0.0`, `0/0` as `1.0`, and restricts `ground_truth` output to annotated relations). Graphify 0.9.112 is a differential reference, **not** ground truth.\n\n");
+
+        md.push_str("## 1. `python_auth` vs Human `ground_truth.json` (Track 2 — Raw Annotation Agreement)\n\n");
+        md.push_str("| Relation | Coverage | Ref | JEV | Matched | Missing | Extra | Precision | Recall | F1 |\n");
+        md.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        let empty_set = BTreeSet::new();
         for rel in ["calls", "imports_from", "inherits", "references"] {
-            let empty = BTreeSet::new();
-            let g = gt_edges.get(rel).unwrap_or(&empty);
-            let p = auth_jev_edges.get(rel).unwrap_or(&empty);
-            let (rc, jc, tp, m, ex, prec, rec, f1) = prf1(p, g);
-            md.push_str(&format!("| `{rel}` | {rc} | {jc} | {tp} | {m} | {ex} | {prec:.4} | {rec:.4} | {f1:.4} |\n"));
+            let g = gt_edges.get(rel).unwrap_or(&empty_set);
+            let p = auth_jev_edges.get(rel).unwrap_or(&empty_set);
+            let (rc, jc, tp, m, ex, prec, rec, f1) = prf1_display(p, g);
+            let cov = match rel {
+                "calls" => "Annotated (non-exhaustive on constructors)",
+                "inherits" if rc == 0 && jc == 0 => "Unannotated in Reference (empty-set agreement)",
+                _ => "Unannotated in Reference",
+            };
+            md.push_str(&format!(
+                "| `{rel}` | {cov} | {rc} | {jc} | {tp} | {m} | {ex} | {prec} | {rec} | {f1} |\n"
+            ));
         }
-        md.push_str("\n- **Classification of 2 extra `calls` edges in `python_auth`:** `handlers.py::create_handler -> handlers.py::JsonHandler` and `tests/test_auth.py::test_authenticate_valid -> auth.py::AuthService` are valid constructor instantiation calls present in source (and also emitted by Graphify 0.9.112); `ground_truth.json` is non-exhaustive on constructor calls.\n\n");
+        let gt_calls = gt_edges.get("calls").unwrap_or(&empty_set);
+        let jev_calls = auth_jev_edges.get("calls").unwrap_or(&empty_set);
+        let extra_gt_calls: Vec<String> = jev_calls
+            .difference(gt_calls)
+            .map(|(s, t)| format!("`{s} -> {t}`"))
+            .collect();
+        let missing_gt_calls: Vec<String> = gt_calls
+            .difference(jev_calls)
+            .map(|(s, t)| format!("`{s} -> {t}`"))
+            .collect();
+        md.push_str("\n- **Reviewed Semantic Assessment (distinct from raw annotation agreement):** ");
+        md.push_str(&format!(
+            "`ground_truth.json` annotates {} `calls` edges (missing={}, extra={}: [{}]). ",
+            gt_calls.len(),
+            missing_gt_calls.len(),
+            extra_gt_calls.len(),
+            extra_gt_calls.join(", ")
+        ));
+        md.push_str("The extra `calls` edges are constructor instantiation calls emitted from source (and also present in Graphify 0.9.112); `imports_from` and `references` are unannotated in `ground_truth.json`, so their raw Precision/F1 reflects unannotated reference coverage rather than false positives.\n\n");
 
         md.push_str("## 2. `python_auth` vs Graphify 0.9.112 (Track 1)\n\n");
-        md.push_str("| Relation | Graphify | JEV | Matched | Missing | Extra | Precision | Recall | F1 |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("| Relation | Coverage | Graphify | JEV | Matched | Missing | Extra | Precision | Recall | F1 |\n");
+        md.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         let all_auth_rels: BTreeSet<String> = auth_jev_edges
             .keys()
             .chain(graphify_auth_edges.keys())
             .cloned()
             .collect();
         for rel in all_auth_rels {
-            let empty = BTreeSet::new();
-            let g = graphify_auth_edges.get(&rel).unwrap_or(&empty);
-            let p = auth_jev_edges.get(&rel).unwrap_or(&empty);
-            let (rc, jc, tp, m, ex, prec, rec, f1) = prf1(p, g);
-            md.push_str(&format!("| `{rel}` | {rc} | {jc} | {tp} | {m} | {ex} | {prec:.4} | {rec:.4} | {f1:.4} |\n"));
+            let g = graphify_auth_edges.get(&rel).unwrap_or(&empty_set);
+            let p = auth_jev_edges.get(&rel).unwrap_or(&empty_set);
+            let (rc, jc, tp, m, ex, prec, rec, f1) = prf1_display(p, g);
+            let cov = "Supported (Phase 2A.3)";
+            md.push_str(&format!(
+                "| `{rel}` | {cov} | {rc} | {jc} | {tp} | {m} | {ex} | {prec} | {rec} | {f1} |\n"
+            ));
         }
-        md.push_str("\n- Note: JEV's extra `calls` edge `handlers.py::validate_token -> handlers.py::JsonHandler.process` is a verified `ground_truth.json` edge (`ReturnTypeMethodDispatch`, `Confidence::Inferred`) missed by Graphify 0.9.112.\n\n");
+        let g_auth_calls = graphify_auth_edges.get("calls").unwrap_or(&empty_set);
+        let extra_g_calls: Vec<String> = jev_calls
+            .difference(g_auth_calls)
+            .map(|(s, t)| format!("`{s} -> {t}`"))
+            .collect();
+        md.push_str(&format!(
+            "\n- **Reviewed Semantic Assessment:** JEV vs Graphify `calls` extra edges: [{}].\n\n",
+            extra_g_calls.join(", ")
+        ));
 
         md.push_str("## 3. `jev-suite-installer/scripts` vs Graphify 0.9.112 (Track 1)\n\n");
-        md.push_str("| Relation | Graphify | JEV | Matched | Missing | Extra | Precision | Recall | F1 |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("| Relation | Coverage | Graphify | JEV | Matched | Missing | Extra | Precision | Recall | F1 |\n");
+        md.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         let all_scripts_rels: BTreeSet<String> = scripts_jev_edges
             .keys()
             .chain(graphify_scripts_edges.keys())
             .cloned()
             .collect();
         for rel in all_scripts_rels {
-            let empty = BTreeSet::new();
-            let g = graphify_scripts_edges.get(&rel).unwrap_or(&empty);
-            let p = scripts_jev_edges.get(&rel).unwrap_or(&empty);
-            let (rc, jc, tp, m, ex, prec, rec, f1) = prf1(p, g);
-            md.push_str(&format!("| `{rel}` | {rc} | {jc} | {tp} | {m} | {ex} | {prec:.4} | {rec:.4} | {f1:.4} |\n"));
+            let g = graphify_scripts_edges.get(&rel).unwrap_or(&empty_set);
+            let p = scripts_jev_edges.get(&rel).unwrap_or(&empty_set);
+            let (rc, jc, tp, m, ex, prec, rec, f1) = prf1_display(p, g);
+            let cov = match rel.as_str() {
+                "indirect_call" | "rationale_for" => "Unsupported / Deferred (Phase 2A.3)",
+                _ => "Supported (Phase 2A.3)",
+            };
+            md.push_str(&format!(
+                "| `{rel}` | {cov} | {rc} | {jc} | {tp} | {m} | {ex} | {prec} | {rec} | {f1} |\n"
+            ));
         }
 
         md.push_str("\n## 4. `UnresolvedReference` Breakdown (`UnresolvedRefKind × UnresolvedRefReason`)\n\n");
@@ -476,6 +630,10 @@ fn main() {
         "phase": "2A.3",
         "git_head_sha": git_head,
         "git_tree_sha": git_tree,
+        "summary_conventions": {
+            "median": "conventional_even_average",
+            "p95": "nearest_rank_ceil_p_n_minus_1",
+        },
         "python_auth": {
             "files": auth_ir.files.len(),
             "nodes": auth_ir.nodes.len(),

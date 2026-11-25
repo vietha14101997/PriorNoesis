@@ -1119,3 +1119,342 @@ fn p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidati
     assert!(rep_p.reresolved_files.contains("user.py"));
     assert_inc_eq_full(&inc, &sources);
 }
+
+#[test]
+fn p2a3_h5_conditional_reexport_and_wildcard_fail_closed() {
+    let mut sources = BTreeMap::from([
+        ("a.py".to_string(), b"def run():\n    return 1\n".to_vec()),
+        ("b.py".to_string(), b"def run():\n    return 2\n".to_vec()),
+        (
+            "shared.py".to_string(),
+            b"def run():\n    return 3\n".to_vec(),
+        ),
+        (
+            "sub1.py".to_string(),
+            b"from shared import run\n".to_vec(),
+        ),
+        (
+            "sub2.py".to_string(),
+            b"from shared import run\n".to_vec(),
+        ),
+        (
+            "config.py".to_string(),
+            b"FLAG = True\nOTHER_FLAG = False\n".to_vec(),
+        ),
+        // Case 1: Conditional wildcard with 2 distinct targets
+        (
+            "fac_wc_ab.py".to_string(),
+            b"from config import FLAG\nif FLAG:\n    from a import *\nelse:\n    from b import *\n"
+                .to_vec(),
+        ),
+        (
+            "cons_wc_ab.py".to_string(),
+            b"from fac_wc_ab import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Case 2a & 2b: Conditional wildcard with partial unresolved candidate (both branch orders)
+        (
+            "fac_wc_unres1.py".to_string(),
+            b"from config import FLAG\nif FLAG:\n    from a import *\nelse:\n    from missing_mod import *\n"
+                .to_vec(),
+        ),
+        (
+            "cons_wc_unres1.py".to_string(),
+            b"from fac_wc_unres1 import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        (
+            "fac_wc_unres2.py".to_string(),
+            b"from config import FLAG\nif FLAG:\n    from missing_mod import *\nelse:\n    from a import *\n"
+                .to_vec(),
+        ),
+        (
+            "cons_wc_unres2.py".to_string(),
+            b"from fac_wc_unres2 import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Case 3: Singleton conditional explicit, singleton conditional wildcard, multi-branch conditional same target
+        (
+            "fac_sing_exp.py".to_string(),
+            b"from config import FLAG\nif FLAG:\n    from a import run\n".to_vec(),
+        ),
+        (
+            "cons_sing_exp.py".to_string(),
+            b"from fac_sing_exp import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        (
+            "fac_sing_wc.py".to_string(),
+            b"from config import FLAG\nif FLAG:\n    from a import *\n".to_vec(),
+        ),
+        (
+            "cons_sing_wc.py".to_string(),
+            b"from fac_sing_wc import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        (
+            "fac_multi_cond_same.py".to_string(),
+            b"from config import FLAG, OTHER_FLAG\nif FLAG:\n    from a import run\nelif OTHER_FLAG:\n    from a import run\n"
+                .to_vec(),
+        ),
+        (
+            "cons_multi_cond_same.py".to_string(),
+            b"from fac_multi_cond_same import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Case 4: GPT required ordering reproducer (conditional explicit AFTER conditional wildcard MUST NOT clear)
+        (
+            "fac_cond_order.py".to_string(),
+            b"from config import FLAG, OTHER_FLAG\nfrom a import run\nif FLAG:\n    from b import *\nif OTHER_FLAG:\n    from a import run\n"
+                .to_vec(),
+        ),
+        (
+            "cons_cond_order.py".to_string(),
+            b"from fac_cond_order import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        (
+            "fac_cond_order_unres.py".to_string(),
+            b"from config import FLAG, OTHER_FLAG\nfrom a import run\nif FLAG:\n    from missing_mod import *\nif OTHER_FLAG:\n    from a import run\n"
+                .to_vec(),
+        ),
+        (
+            "cons_cond_order_unres.py".to_string(),
+            b"from fac_cond_order_unres import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Case 5: Diamond conditional re-export (must report AmbiguousTarget, NOT false ReExportCycle)
+        (
+            "fac_diamond.py".to_string(),
+            b"from config import FLAG\nif FLAG:\n    from sub1 import *\nelse:\n    from sub2 import *\n"
+                .to_vec(),
+        ),
+        (
+            "cons_diamond.py".to_string(),
+            b"from fac_diamond import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        // Case 6: Positive controls (unconditional overwrite & unconditional + conditional diamond same target)
+        (
+            "fac_uncond_override.py".to_string(),
+            b"from config import FLAG\nif FLAG:\n    from a import run\nfrom b import run\n".to_vec(),
+        ),
+        (
+            "cons_uncond_override.py".to_string(),
+            b"from fac_uncond_override import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+        (
+            "fac_uncond_diamond.py".to_string(),
+            b"from config import FLAG\nfrom shared import run\nif FLAG:\n    from sub1 import *\n"
+                .to_vec(),
+        ),
+        (
+            "cons_uncond_diamond.py".to_string(),
+            b"from fac_uncond_diamond import run\ndef execute():\n    return run()\n".to_vec(),
+        ),
+    ]);
+
+    let mut inc = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+    let ir = inc.graph();
+    ir.validate_invariants().unwrap();
+
+    let fail_closed_consumers = [
+        ("cons_wc_ab.py", "fac_wc_ab.py"),
+        ("cons_wc_unres1.py", "fac_wc_unres1.py"),
+        ("cons_wc_unres2.py", "fac_wc_unres2.py"),
+        ("cons_sing_exp.py", "fac_sing_exp.py"),
+        ("cons_sing_wc.py", "fac_sing_wc.py"),
+        ("cons_multi_cond_same.py", "fac_multi_cond_same.py"),
+        ("cons_cond_order.py", "fac_cond_order.py"),
+        ("cons_cond_order_unres.py", "fac_cond_order_unres.py"),
+        ("cons_diamond.py", "fac_diamond.py"),
+    ];
+
+    for (cons_file, fac_file) in fail_closed_consumers {
+        let exec_key = format!("{cons_file}::execute#function");
+        let mod_key = format!("{cons_file}::<module>#module");
+        let fac_mod_key = format!("{fac_file}::<module>#module");
+
+        // Negative: zero Calls edges (Extracted or Inferred)
+        assert!(
+            !ir.edges
+                .iter()
+                .any(|e| e.src == exec_key && e.relation == RelationKind::Calls),
+            "unexpected Calls edge for fail-closed consumer {cons_file}"
+        );
+        // Negative: zero symbol-level ImportsFrom edges (only module-level import to facade is allowed)
+        assert!(
+            !ir.edges.iter().any(|e| {
+                e.src == mod_key
+                    && e.relation == RelationKind::ImportsFrom
+                    && e.dst != fac_mod_key
+            }),
+            "unexpected symbol-level ImportsFrom edge in {cons_file}"
+        );
+        // Must record AmbiguousTarget (never ReExportCycle!) at both Import and Call sites
+        assert!(
+            ir.unresolved_references.iter().any(|u| {
+                u.file == cons_file
+                    && u.kind == UnresolvedRefKind::Import
+                    && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+            }),
+            "expected Import AmbiguousTarget in {cons_file}"
+        );
+        assert!(
+            ir.unresolved_references.iter().any(|u| {
+                u.file == cons_file
+                    && u.kind == UnresolvedRefKind::Call
+                    && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+            }),
+            "expected Call AmbiguousTarget in {cons_file}"
+        );
+        assert!(
+            !ir.unresolved_references.iter().any(|u| {
+                u.file == cons_file && matches!(u.reason, UnresolvedRefReason::ReExportCycle)
+            }),
+            "unexpected false ReExportCycle in {cons_file}"
+        );
+    }
+
+    // Positive controls must still resolve
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "cons_uncond_override.py::execute#function"
+            && e.dst == "b.py::run#function"
+            && e.relation == RelationKind::Calls
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "cons_uncond_diamond.py::execute#function"
+            && e.dst == "shared.py::run#function"
+            && e.relation == RelationKind::Calls
+    }));
+
+    // Incremental equivalence check across re-export target changes
+    let new_b = b"def other():\n    return 0\n".to_vec();
+    let missing_mod = b"def run():\n    return 99\n".to_vec();
+    sources.insert("b.py".to_string(), new_b.clone());
+    sources.insert("missing_mod.py".to_string(), missing_mod.clone());
+    inc.apply_changes(
+        &BTreeMap::from([
+            ("b.py".to_string(), new_b),
+            ("missing_mod.py".to_string(), missing_mod),
+        ]),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_inc_eq_full(&inc, &sources);
+}
+
+#[test]
+fn p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression() {
+    let sources = BTreeMap::from([
+        (
+            "obj_cases.py".to_string(),
+            b"class A:\n    def run(self):\n        return 1\n\nclass DBadObj(object, A):\n    def execute(self):\n        return self.run()\n    def sup(self):\n        return super().run()\n\nclass DGoodObj(A, object):\n    def execute(self):\n        return self.run()\n    def sup(self):\n        return super().run()\n\nclass DupObj(object, object):\n    def execute(self):\n        return self.missing()\n\nclass DupA(A, A):\n    def execute(self):\n        return self.run()\n"
+                .to_vec(),
+        ),
+        (
+            "stdlib_cases.py".to_string(),
+            b"from abc import ABC\nfrom typing import Generic, Protocol, TypeVar\n\nT = TypeVar('T')\n\nclass AbcA(ABC):\n    def run(self):\n        return 1\n\nclass DBadAbc(ABC, AbcA):\n    def execute(self):\n        return self.run()\n\nclass DGoodAbc(AbcA, ABC):\n    def execute(self):\n        return self.run()\n\nclass ProtoA(Protocol):\n    def run(self):\n        return 1\n\nclass DBadProto(Protocol, ProtoA):\n    def execute(self):\n        return self.run()\n\nclass DBadGenProto(Generic, ProtoA):\n    def execute(self):\n        return self.run()\n\nclass PlainB:\n    def run(self):\n        return 1\n    def __init_subclass__(cls):\n        pass\n    def _priv(self):\n        return 2\n\nclass GoodAbcMixin(ABC, PlainB):\n    def pub(self):\n        return self.run()\n    def dunder(self):\n        return self.__init_subclass__()\n    def priv(self):\n        return self._priv()\n\nclass DupAbc(ABC, ABC):\n    def execute(self):\n        return self.missing()\n"
+                .to_vec(),
+        ),
+        (
+            "unres_wc_obj.py".to_string(),
+            b"from missing_wc import *\n\nclass BaseA:\n    def run(self):\n        return 1\n\nclass Sub(BaseA, object):\n    def execute(self):\n        return self.run()\n"
+                .to_vec(),
+        ),
+        (
+            "repo_obj.py".to_string(),
+            b"class object:\n    def run(self):\n        return 1\n\nclass Sub(object):\n    def execute(self):\n        return self.run()\n"
+                .to_vec(),
+        ),
+        (
+            "cyc_a.py".to_string(),
+            b"from cyc_b import CycB\n\nclass CycA(CycB):\n    def execute(self):\n        return self.helper()\n    def sup(self):\n        return super().helper()\n"
+                .to_vec(),
+        ),
+        (
+            "cyc_b.py".to_string(),
+            b"from cyc_a import CycA\n\nclass CycB(CycA):\n    def helper(self):\n        return 1\n"
+                .to_vec(),
+        ),
+    ]);
+
+    let inc = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+    let ir = inc.graph();
+    ir.validate_invariants().unwrap();
+
+    // No fake sentinel nodes/edges/dependency endpoints in Graph IR
+    assert!(!ir
+        .nodes
+        .keys()
+        .any(|k| k.contains("<builtin>:") || k.contains("<stdlib>:")));
+    assert!(!ir.edges.iter().any(|e| {
+        e.src.contains("<builtin>:")
+            || e.dst.contains("<builtin>:")
+            || e.src.contains("<stdlib>:")
+            || e.dst.contains("<stdlib>:")
+    }));
+
+    // Fail-closed C3 conflicts & duplicates
+    let fail_closed_methods = [
+        "obj_cases.py::DBadObj.execute#method",
+        "obj_cases.py::DBadObj.sup#method",
+        "obj_cases.py::DupObj.execute#method",
+        "obj_cases.py::DupA.execute#method",
+        "stdlib_cases.py::DBadAbc.execute#method",
+        "stdlib_cases.py::DBadProto.execute#method",
+        "stdlib_cases.py::DBadGenProto.execute#method",
+        "stdlib_cases.py::GoodAbcMixin.dunder#method",
+        "stdlib_cases.py::GoodAbcMixin.priv#method",
+        "stdlib_cases.py::DupAbc.execute#method",
+        "unres_wc_obj.py::Sub.execute#method",
+        "cyc_a.py::CycA.execute#method",
+        "cyc_a.py::CycA.sup#method",
+    ];
+    for m in fail_closed_methods {
+        assert!(
+            !ir.edges
+                .iter()
+                .any(|e| e.src == m && e.relation == RelationKind::Calls),
+            "unexpected Calls edge from fail-closed method {m}"
+        );
+        assert!(
+            ir.unresolved_references.iter().any(|u| {
+                u.enclosing_symbol.as_deref() == Some(m)
+                    && u.reason == UnresolvedRefReason::DynamicReceiver
+            }),
+            "expected DynamicReceiver unresolved for {m}"
+        );
+    }
+
+    // Valid controls
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "obj_cases.py::DGoodObj.execute#method"
+            && e.dst == "obj_cases.py::A.run#method"
+            && e.provenance.kind == EdgeProvenanceKind::InheritedMethodDispatch
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "obj_cases.py::DGoodObj.sup#method"
+            && e.dst == "obj_cases.py::A.run#method"
+            && e.provenance.kind == EdgeProvenanceKind::SuperMethodDispatch
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "stdlib_cases.py::DGoodAbc.execute#method"
+            && e.dst == "stdlib_cases.py::AbcA.run#method"
+            && e.provenance.kind == EdgeProvenanceKind::InheritedMethodDispatch
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "stdlib_cases.py::GoodAbcMixin.pub#method"
+            && e.dst == "stdlib_cases.py::PlainB.run#method"
+            && e.provenance.kind == EdgeProvenanceKind::InheritedMethodDispatch
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "repo_obj.py::Sub.execute#method"
+            && e.dst == "repo_obj.py::object.run#method"
+            && e.provenance.kind == EdgeProvenanceKind::InheritedMethodDispatch
+    }));
+
+    // Cross-file cycle must actually resolve both Inherits edges (exercising cyclic MRO, not lexical forward-ref)
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "cyc_a.py::CycA#class"
+            && e.dst == "cyc_b.py::CycB#class"
+            && e.relation == RelationKind::Inherits
+    }));
+    assert!(ir.edges.iter().any(|e| {
+        e.src == "cyc_b.py::CycB#class"
+            && e.dst == "cyc_a.py::CycA#class"
+            && e.relation == RelationKind::Inherits
+    }));
+    assert_inc_eq_full(&inc, &sources);
+}
