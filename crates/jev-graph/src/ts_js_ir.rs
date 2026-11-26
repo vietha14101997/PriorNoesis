@@ -1,7 +1,9 @@
 use crate::ir::{
+    framed_blake3_128_pair, hash_frame, union_dependency_index, verify_p1_ir_01_postcondition,
     EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
     InvalidationReason, IrEdge, IrInvariantError, IrNode, IrResolutionCompleteness,
-    NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
+    NodeIdentityKind, ProbeOutcome, ProbedTarget, ReverseDependencyIndex, UnresolvedRefKind,
+    UnresolvedRefReason, UnresolvedReference,
 };
 use crate::ts_js::{
     normalize_ts_js_rel_path, TsJsDialect, TsJsFileExtraction, TsJsParseStatus,
@@ -10,7 +12,7 @@ use crate::workspace_ir::is_ts_js_manifest;
 use crate::RelationKind;
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 const MAX_EXPORT_DEPTH: usize = 16;
 
@@ -467,80 +469,146 @@ enum SpecResolveResult {
     Unresolved(UnresolvedRefReason),
 }
 
-fn probe_bundler_stem(stem: &str, source_set: &BTreeSet<String>) -> SpecResolveResult {
+fn record_probe(
+    probes: &mut BTreeSet<ProbedTarget>,
+    specifier: &str,
+    path: &str,
+    outcome: ProbeOutcome,
+) {
+    probes.insert(ProbedTarget {
+        specifier: specifier.to_string(),
+        probed_rel_path: path.to_string(),
+        outcome,
+    });
+}
+
+fn probe_bundler_stem(
+    specifier: &str,
+    stem: &str,
+    source_set: &BTreeSet<String>,
+    probes: &mut BTreeSet<ProbedTarget>,
+) -> SpecResolveResult {
     const TS_EXTS: &[&str] = &[".ts", ".tsx", ".d.ts", ".mts", ".cts"];
     const JS_EXTS: &[&str] = &[".js", ".jsx", ".mjs", ".cjs"];
 
     if source_set.contains(stem) {
+        record_probe(probes, specifier, stem, ProbeOutcome::Positive);
         return SpecResolveResult::Resolved(stem.to_string());
     }
-    let ts_hits: Vec<String> = TS_EXTS
+    record_probe(probes, specifier, stem, ProbeOutcome::Negative);
+
+    let ts_cands: Vec<String> = TS_EXTS.iter().map(|ext| format!("{stem}{ext}")).collect();
+    let js_cands: Vec<String> = JS_EXTS.iter().map(|ext| format!("{stem}{ext}")).collect();
+    let ts_hits: Vec<String> = ts_cands
         .iter()
-        .map(|ext| format!("{stem}{ext}"))
-        .filter(|c| source_set.contains(c))
+        .filter(|c| source_set.contains(*c))
+        .cloned()
         .collect();
-    let js_hits: Vec<String> = JS_EXTS
+    let js_hits: Vec<String> = js_cands
         .iter()
-        .map(|ext| format!("{stem}{ext}"))
-        .filter(|c| source_set.contains(c))
+        .filter(|c| source_set.contains(*c))
+        .cloned()
         .collect();
+
+    for c in ts_cands.iter().chain(js_cands.iter()) {
+        if !source_set.contains(c) {
+            record_probe(probes, specifier, c, ProbeOutcome::Negative);
+        }
+    }
 
     if !ts_hits.is_empty() && !js_hits.is_empty() {
         let mut cands = ts_hits;
         cands.extend(js_hits);
         cands.sort();
+        for c in &cands {
+            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        }
         return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: cands,
         });
     }
     if ts_hits.len() == 1 {
+        record_probe(probes, specifier, &ts_hits[0], ProbeOutcome::Positive);
         return SpecResolveResult::Resolved(ts_hits.into_iter().next().unwrap());
     }
     if ts_hits.len() > 1 {
+        for c in &ts_hits {
+            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        }
         return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: ts_hits,
         });
     }
     if js_hits.len() == 1 {
+        record_probe(probes, specifier, &js_hits[0], ProbeOutcome::Positive);
         return SpecResolveResult::Resolved(js_hits.into_iter().next().unwrap());
     }
     if js_hits.len() > 1 {
+        for c in &js_hits {
+            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        }
         return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: js_hits,
         });
     }
 
     // Barrel /index.*
-    let idx_ts: Vec<String> = TS_EXTS
+    let idx_ts_cands: Vec<String> = TS_EXTS
         .iter()
         .map(|ext| format!("{stem}/index{ext}"))
-        .filter(|c| source_set.contains(c))
         .collect();
-    let idx_js: Vec<String> = JS_EXTS
+    let idx_js_cands: Vec<String> = JS_EXTS
         .iter()
         .map(|ext| format!("{stem}/index{ext}"))
-        .filter(|c| source_set.contains(c))
         .collect();
+    let idx_ts: Vec<String> = idx_ts_cands
+        .iter()
+        .filter(|c| source_set.contains(*c))
+        .cloned()
+        .collect();
+    let idx_js: Vec<String> = idx_js_cands
+        .iter()
+        .filter(|c| source_set.contains(*c))
+        .cloned()
+        .collect();
+
+    for c in idx_ts_cands.iter().chain(idx_js_cands.iter()) {
+        if !source_set.contains(c) {
+            record_probe(probes, specifier, c, ProbeOutcome::Negative);
+        }
+    }
+
     if !idx_ts.is_empty() && !idx_js.is_empty() {
         let mut cands = idx_ts;
         cands.extend(idx_js);
         cands.sort();
+        for c in &cands {
+            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        }
         return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: cands,
         });
     }
     if idx_ts.len() == 1 {
+        record_probe(probes, specifier, &idx_ts[0], ProbeOutcome::Positive);
         return SpecResolveResult::Resolved(idx_ts.into_iter().next().unwrap());
     }
     if idx_ts.len() > 1 {
+        for c in &idx_ts {
+            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        }
         return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: idx_ts,
         });
     }
     if idx_js.len() == 1 {
+        record_probe(probes, specifier, &idx_js[0], ProbeOutcome::Positive);
         return SpecResolveResult::Resolved(idx_js.into_iter().next().unwrap());
     }
     if idx_js.len() > 1 {
+        for c in &idx_js {
+            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        }
         return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: idx_js,
         });
@@ -555,6 +623,7 @@ fn resolve_module_specifier(
     is_require: bool,
     source_set: &BTreeSet<String>,
     cfg: &TsJsConfig,
+    probes: &mut BTreeSet<ProbedTarget>,
 ) -> SpecResolveResult {
     if let Some(ref detail) = cfg.unsupported_error {
         return SpecResolveResult::Unresolved(UnresolvedRefReason::UnsupportedBuildConfig {
@@ -578,8 +647,10 @@ fn resolve_module_specifier(
                 });
             }
             if source_set.contains(&joined) {
+                record_probe(probes, specifier, &joined, ProbeOutcome::Positive);
                 return SpecResolveResult::Resolved(joined);
             }
+            record_probe(probes, specifier, &joined, ProbeOutcome::Negative);
             if !joined
                 .rsplit('/')
                 .next()
@@ -592,8 +663,10 @@ fn resolve_module_specifier(
                 for ext in CJS_PROBES {
                     let cand = format!("{joined}{ext}");
                     if source_set.contains(&cand) {
+                        record_probe(probes, specifier, &cand, ProbeOutcome::Positive);
                         return SpecResolveResult::Resolved(cand);
                     }
+                    record_probe(probes, specifier, &cand, ProbeOutcome::Negative);
                 }
             }
             return SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
@@ -615,34 +688,61 @@ fn resolve_module_specifier(
         if let Some((stem, ts_exts)) = js_sub_exts {
             let js_exists = source_set.contains(&joined);
             if !is_ts_importer {
+                record_probe(
+                    probes,
+                    specifier,
+                    &joined,
+                    if js_exists {
+                        ProbeOutcome::Positive
+                    } else {
+                        ProbeOutcome::Negative
+                    },
+                );
                 return if js_exists {
                     SpecResolveResult::Resolved(joined)
                 } else {
                     SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule)
                 };
             }
-            let ts_hits: Vec<String> = ts_exts
+            let ts_cands: Vec<String> = ts_exts.iter().map(|ext| format!("{stem}{ext}")).collect();
+            let ts_hits: Vec<String> = ts_cands
                 .iter()
-                .map(|ext| format!("{stem}{ext}"))
-                .filter(|c| source_set.contains(c))
+                .filter(|c| source_set.contains(*c))
+                .cloned()
                 .collect();
+            for c in &ts_cands {
+                if !source_set.contains(c) {
+                    record_probe(probes, specifier, c, ProbeOutcome::Negative);
+                }
+            }
+            if !js_exists {
+                record_probe(probes, specifier, &joined, ProbeOutcome::Negative);
+            }
             if js_exists && !ts_hits.is_empty() {
                 let mut cands = ts_hits;
                 cands.push(joined);
                 cands.sort();
+                for c in &cands {
+                    record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+                }
                 return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                     candidates: cands,
                 });
             }
             if ts_hits.len() > 1 {
+                for c in &ts_hits {
+                    record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+                }
                 return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                     candidates: ts_hits,
                 });
             }
             if let Some(ts_one) = ts_hits.into_iter().next() {
+                record_probe(probes, specifier, &ts_one, ProbeOutcome::Positive);
                 return SpecResolveResult::Resolved(ts_one);
             }
             if js_exists {
+                record_probe(probes, specifier, &joined, ProbeOutcome::Positive);
                 return SpecResolveResult::Resolved(joined);
             }
             return SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
@@ -657,8 +757,10 @@ fn resolve_module_specifier(
             || joined.ends_with(".d.cts")
         {
             return if source_set.contains(&joined) {
+                record_probe(probes, specifier, &joined, ProbeOutcome::Positive);
                 SpecResolveResult::Resolved(joined)
             } else {
+                record_probe(probes, specifier, &joined, ProbeOutcome::Negative);
                 SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule)
             };
         }
@@ -670,7 +772,7 @@ fn resolve_module_specifier(
             });
         }
 
-        return probe_bundler_stem(&joined, source_set);
+        return probe_bundler_stem(specifier, &joined, source_set, probes);
     }
 
     // Non-relative specifier: check package.json exports/imports or tsconfig paths
@@ -696,7 +798,9 @@ fn resolve_module_specifier(
             for t in targets {
                 let replaced = t.replace('*', star);
                 if let Some(joined) = join_rel_dir_and_spec(base_dir, &replaced) {
-                    if let SpecResolveResult::Resolved(hit) = probe_bundler_stem(&joined, source_set) {
+                    if let SpecResolveResult::Resolved(hit) =
+                        probe_bundler_stem(specifier, &joined, source_set, probes)
+                    {
                         if !path_hits.contains(&hit) {
                             path_hits.push(hit);
                         }
@@ -710,6 +814,9 @@ fn resolve_module_specifier(
     }
     if path_hits.len() > 1 {
         path_hits.sort();
+        for c in &path_hits {
+            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        }
         return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: path_hits,
         });
@@ -776,7 +883,7 @@ struct ParsedTsJsFile {
     has_exported_alias: bool,
     content_blake3: String,
     body_fp: String,
-    resolution_fp: String,
+    file_resolution_fp: String,
 }
 
 fn node_str<'a>(n: Node<'_>, src: &'a [u8]) -> &'a str {
@@ -924,10 +1031,34 @@ fn infer_return_type_for_body(body: Node<'_>, src: &[u8]) -> (Option<String>, bo
     (ret_ty, transitive)
 }
 
+fn compute_ts_js_body_fp(tree: Option<&Tree>, bytes: &[u8]) -> String {
+    let mut h = Hasher::new();
+    let Some(t) = tree else {
+        hash_frame(&mut h, b"RAW", bytes);
+        return hex::encode(&h.finalize().as_bytes()[..16]);
+    };
+    fn walk(n: Node<'_>, src: &[u8], h: &mut Hasher) {
+        if n.kind() == "comment" {
+            return;
+        }
+        hash_frame(h, b"N", n.kind().as_bytes());
+        if n.child_count() == 0 {
+            hash_frame(h, b"T", &src[n.start_byte()..n.end_byte()]);
+        } else {
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                walk(ch, src, h);
+            }
+        }
+        hash_frame(h, b"E", b"");
+    }
+    walk(t.root_node(), bytes, &mut h);
+    hex::encode(&h.finalize().as_bytes()[..16])
+}
+
 fn parse_ts_js_file(
     rel_path: &str,
     bytes: &[u8],
-    manifests: &BTreeMap<String, Vec<u8>>,
     parser_cache: &mut crate::ts_js::TsJsParserCache,
 ) -> ParsedTsJsFile {
     let (extraction, tree) =
@@ -1373,36 +1504,84 @@ fn parse_ts_js_file(
                 }
     }
 
-    let mut body_h = Hasher::new();
-    body_h.update(bytes);
-    let body_fp = hex::encode(&body_h.finalize().as_bytes()[..16]);
+    let body_fp = compute_ts_js_body_fp(tree.as_ref(), bytes);
 
     let mut res_h = Hasher::new();
-    res_h.update(extraction.rel_path.as_bytes());
-    res_h.update(&extraction.parse_error_count.to_le_bytes());
+    hash_frame(&mut res_h, b"PATH", extraction.rel_path.as_bytes());
+    hash_frame(&mut res_h, b"PSTAT", extraction.parse_status.as_str().as_bytes());
+    hash_frame(
+        &mut res_h,
+        b"PERR",
+        &extraction.parse_error_count.to_le_bytes(),
+    );
+    for sym in &extraction.symbols {
+        hash_frame(&mut res_h, b"SYM_CK", sym.key.to_canonical_string().as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"SYM_CONT",
+            sym.container.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(&mut res_h, b"SYM_NAME", sym.name.as_bytes());
+        hash_frame(&mut res_h, b"SYM_KIND", sym.kind.as_bytes());
+        hash_frame(&mut res_h, b"SYM_EXP", &[sym.is_exported as u8]);
+        hash_frame(
+            &mut res_h,
+            b"SYM_STAB",
+            format!("{:?}", sym.identity_stability).as_bytes(),
+        );
+    }
     for (ename, eck) in &exported_names {
-        res_h.update(ename.as_bytes());
-        res_h.update(eck.as_bytes());
+        hash_frame(&mut res_h, b"EXP_N", ename.as_bytes());
+        hash_frame(&mut res_h, b"EXP_K", eck.as_bytes());
     }
     for (fn_name, ret) in &inferred_returns {
-        res_h.update(fn_name.as_bytes());
-        res_h.update(ret.as_bytes());
+        hash_frame(&mut res_h, b"RET_F", fn_name.as_bytes());
+        hash_frame(&mut res_h, b"RET_T", ret.as_bytes());
     }
     for imp in &imports {
-        res_h.update(imp.specifier.as_bytes());
-        res_h.update(imp.local_name.as_bytes());
+        hash_frame(&mut res_h, b"IMP_S", imp.specifier.as_bytes());
+        hash_frame(&mut res_h, b"IMP_L", imp.local_name.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"IMP_I",
+            imp.imported_name.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"IMP_F",
+            &[imp.is_type_only as u8, imp.is_require as u8],
+        );
+    }
+    for (spec, _) in &side_effect_imports {
+        hash_frame(&mut res_h, b"SE_IMP", spec.as_bytes());
     }
     for re in &reexports {
-        res_h.update(re.specifier.as_bytes());
-        res_h.update(&[re.is_wildcard as u8]);
-    }
-    for (mp, mbytes) in manifests {
-        if is_ts_js_manifest(mp) {
-            res_h.update(mp.as_bytes());
-            res_h.update(blake3::hash(mbytes).as_bytes());
+        hash_frame(&mut res_h, b"RE_S", re.specifier.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"RE_F",
+            &[re.is_wildcard as u8, re.is_type_only as u8],
+        );
+        for (orig, exp) in &re.items {
+            hash_frame(&mut res_h, b"RE_IT", orig.as_bytes());
+            hash_frame(&mut res_h, b"RE_EX", exp.as_bytes());
         }
     }
-    let resolution_fp = hex::encode(&res_h.finalize().as_bytes()[..16]);
+    for her in &heritage {
+        hash_frame(&mut res_h, b"HER_S", her.sub_key.as_bytes());
+        hash_frame(&mut res_h, b"HER_T", her.target_name.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"HER_F",
+            &[her.is_implements as u8, her.is_interface_extends as u8],
+        );
+    }
+    hash_frame(
+        &mut res_h,
+        b"FLAGS",
+        &[has_unannotated_factory as u8, has_exported_alias as u8],
+    );
+    let file_resolution_fp = hex::encode(&res_h.finalize().as_bytes()[..16]);
 
     ParsedTsJsFile {
         extraction,
@@ -1418,15 +1597,44 @@ fn parse_ts_js_file(
         has_exported_alias,
         content_blake3,
         body_fp,
-        resolution_fp,
+        file_resolution_fp,
     }
 }
 
 #[derive(Debug, Clone)]
+struct ResolvedTsJsFile {
+    summary: FileIrSummary,
+    nodes: Vec<IrNode>,
+    edges: BTreeSet<IrEdge>,
+    unresolved_references: BTreeSet<UnresolvedReference>,
+    forward_file_deps: BTreeSet<String>,
+    unresolved_waiters: BTreeSet<String>,
+    probed_targets: BTreeSet<ProbedTarget>,
+    has_unsupported_config: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TsJsFileCacheEntry {
+    parsed: ParsedTsJsFile,
+    resolved: ResolvedTsJsFile,
+}
+
+fn compute_effective_ts_js_manifest_fp(manifests: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut h = Hasher::new();
+    for (mp, mbytes) in manifests {
+        if is_ts_js_manifest(mp) {
+            hash_frame(&mut h, b"MP", mp.as_bytes());
+            hash_frame(&mut h, b"MB", blake3::hash(mbytes).as_bytes());
+        }
+    }
+    hex::encode(&h.finalize().as_bytes()[..16])
+}
+
+#[derive(Debug, Clone)]
 pub struct TsJsGraphBuilder {
-    graph: GraphIr,
-    sources: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, TsJsFileCacheEntry>,
     manifests: BTreeMap<String, Vec<u8>>,
+    graph: GraphIr,
 }
 
 impl TsJsGraphBuilder {
@@ -1466,11 +1674,41 @@ impl TsJsGraphBuilder {
             }
         }
 
-        let graph = build_ts_js_graph(&norm_sources, &norm_manifests)?;
+        let source_set: BTreeSet<String> = norm_sources.keys().cloned().collect();
+        let mut parsed_by_file = BTreeMap::new();
+        let mut configs = BTreeMap::new();
+        let mut parser_cache = crate::ts_js::TsJsParserCache::new();
+        for (rel, bytes) in &norm_sources {
+            parsed_by_file.insert(rel.clone(), parse_ts_js_file(rel, bytes, &mut parser_cache));
+            configs.insert(rel.clone(), build_config_for_file(rel, &norm_manifests));
+        }
+
+        let effective_manifest_fp = compute_effective_ts_js_manifest_fp(&norm_manifests);
+        let mut files = BTreeMap::new();
+        for (rel, pf) in &parsed_by_file {
+            let resolved = resolve_ts_js_file(
+                rel,
+                pf,
+                &parsed_by_file,
+                &configs,
+                &source_set,
+                &effective_manifest_fp,
+            );
+            files.insert(
+                rel.clone(),
+                TsJsFileCacheEntry {
+                    parsed: pf.clone(),
+                    resolved,
+                },
+            );
+        }
+
+        let graph = assemble_ts_js_graph(&files);
+        graph.validate_invariants()?;
         Ok(Self {
-            graph,
-            sources: norm_sources,
+            files,
             manifests: norm_manifests,
+            graph,
         })
     }
 
@@ -1481,10 +1719,70 @@ impl TsJsGraphBuilder {
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
     ) -> Result<IncrementalUpdateReport, IrInvariantError> {
-        let mut next_sources = self.sources.clone();
-        let mut next_manifests = self.manifests.clone();
-        let mut report = IncrementalUpdateReport::default();
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            false,
+            |_| Ok(()),
+        )
+    }
 
+    #[doc(hidden)]
+    pub fn apply_changes_with_post_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        post_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            false,
+            post_check,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn apply_changes_skip_rev_for_test(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            true,
+            |_| Ok(()),
+        )
+    }
+
+    fn apply_changes_internal<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        skip_rev_for_test: bool,
+        post_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
+        let old_deps = self.graph.dependencies.clone();
+        let mut next_manifests = self.manifests.clone();
         for p in removed_manifests {
             let np = normalize_ts_js_rel_path(p);
             if is_ts_js_manifest(&np) {
@@ -1499,66 +1797,351 @@ impl TsJsGraphBuilder {
         }
         let manifest_changed = next_manifests != self.manifests;
 
-        let mut added_or_removed = false;
+        let mut next_parsed: BTreeMap<String, ParsedTsJsFile> = self
+            .files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect();
+        let mut report = IncrementalUpdateReport::default();
+        let mut invalidation_map: BTreeMap<String, BTreeSet<InvalidationReason>> = BTreeMap::new();
+        let mut dirty_resolve: BTreeSet<String> = BTreeSet::new();
+        let mut rev_seeds: BTreeSet<String> = BTreeSet::new();
+        let mut approx_changed: BTreeSet<String> = BTreeSet::new();
+        let mut added_or_deleted_paths: BTreeSet<String> = BTreeSet::new();
+        let mut added_files: BTreeSet<String> = BTreeSet::new();
+
         for p in removed_sources {
             let np = normalize_ts_js_rel_path(p);
-            if next_sources.remove(&np).is_some() {
-                added_or_removed = true;
+            if next_parsed.remove(&np).is_some() {
+                added_or_deleted_paths.insert(np.clone());
                 report.removed_files.insert(np.clone());
-                report.invalidations.push(FileInvalidationRecord {
-                    file: np,
-                    reasons: [InvalidationReason::FileDeleted].into_iter().collect(),
-                });
+                rev_seeds.insert(np.clone());
+                if self
+                    .files
+                    .get(&np)
+                    .is_some_and(|e| {
+                        e.resolved.summary.resolution_completeness
+                            == IrResolutionCompleteness::ConservativeApproximate
+                    })
+                {
+                    report.conservative_fallback_triggered = true;
+                    approx_changed.insert(np);
+                }
             }
         }
 
-        let mut changed_files = BTreeSet::new();
+        let mut parser_cache: Option<crate::ts_js::TsJsParserCache> = None;
+        let mut seen_dialects: BTreeSet<u8> = BTreeSet::new();
+        let mut local_parser_inits: u64 = 0;
+        let mut local_parse_calls: u64 = 0;
+
         for (p, b) in updated_sources {
             let np = normalize_ts_js_rel_path(p);
-            if TsJsDialect::from_rel_path(&np)
-                .and_then(|d| d.tree_sitter_language())
-                .is_none()
-            {
+            let Some(dialect) = TsJsDialect::from_rel_path(&np) else {
+                continue;
+            };
+            if dialect.tree_sitter_language().is_none() {
                 continue;
             }
-            if !next_sources.contains_key(&np) {
-                added_or_removed = true;
-                changed_files.insert(np.clone());
-                report.invalidations.push(FileInvalidationRecord {
-                    file: np.clone(),
-                    reasons: [InvalidationReason::FileAdded].into_iter().collect(),
-                });
-            } else if next_sources.get(&np) != Some(b) {
-                changed_files.insert(np.clone());
-                report.invalidations.push(FileInvalidationRecord {
-                    file: np.clone(),
-                    reasons: [InvalidationReason::FileContentChanged].into_iter().collect(),
-                });
+            let new_hash = hex::encode(blake3::hash(b).as_bytes());
+            if let Some(old_entry) = self.files.get(&np) {
+                if old_entry.parsed.content_blake3 == new_hash {
+                    continue;
+                }
+            } else {
+                added_or_deleted_paths.insert(np.clone());
+                added_files.insert(np.clone());
             }
-            next_sources.insert(np, b.clone());
+
+            let d_tag = match dialect {
+                TsJsDialect::TypeScript => 1,
+                TsJsDialect::Tsx => 2,
+                TsJsDialect::JavaScript => 3,
+            };
+            if seen_dialects.insert(d_tag) {
+                local_parser_inits += 1;
+            }
+            local_parse_calls += 1;
+            let pc = parser_cache.get_or_insert_with(crate::ts_js::TsJsParserCache::new);
+            let new_parsed = parse_ts_js_file(&np, b, pc);
+            report.reparsed_files.insert(np.clone());
+            dirty_resolve.insert(np.clone());
+
+            if let Some(old_entry) = self.files.get(&np) {
+                let mut reasons = BTreeSet::new();
+                reasons.insert(InvalidationReason::FileContentChanged);
+                if old_entry.parsed.file_resolution_fp != new_parsed.file_resolution_fp {
+                    reasons.insert(InvalidationReason::ResolutionSurfaceChanged);
+                    rev_seeds.insert(np.clone());
+                }
+                if old_entry.parsed.extraction.parse_status != new_parsed.extraction.parse_status {
+                    reasons.insert(InvalidationReason::ParseStatusChanged);
+                    rev_seeds.insert(np.clone());
+                }
+                let old_wc = old_entry.parsed.reexports.iter().any(|r| r.is_wildcard);
+                let new_wc = new_parsed.reexports.iter().any(|r| r.is_wildcard);
+                if old_wc || new_wc {
+                    reasons.insert(InvalidationReason::WildcardImportPresent);
+                    rev_seeds.insert(np.clone());
+                }
+                let old_approx = old_entry.resolved.summary.resolution_completeness
+                    == IrResolutionCompleteness::ConservativeApproximate;
+                let new_approx = ts_js_is_approx(&new_parsed, false);
+                if (old_approx || new_approx)
+                    && (old_entry.parsed.body_fp != new_parsed.body_fp
+                        || old_entry.parsed.file_resolution_fp != new_parsed.file_resolution_fp)
+                {
+                    reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
+                    report.conservative_fallback_triggered = true;
+                    rev_seeds.insert(np.clone());
+                    approx_changed.insert(np.clone());
+                }
+                invalidation_map.entry(np.clone()).or_default().extend(reasons);
+            } else {
+                invalidation_map
+                    .entry(np.clone())
+                    .or_default()
+                    .insert(InvalidationReason::FileAdded);
+            }
+
+            next_parsed.insert(np, new_parsed);
         }
 
-        if !manifest_changed && !added_or_removed && changed_files.is_empty() {
-            for f in self.graph.files.keys() {
+        if !manifest_changed && report.reparsed_files.is_empty() && report.removed_files.is_empty()
+        {
+            for f in self.files.keys() {
                 report.unchanged_reused_files.insert(f.clone());
             }
+            let n = self.files.len() as u64;
+            report.parse_reused_file_count = n;
+            report.fully_reused_file_count = n;
             return Ok(report);
         }
 
-        // Intentional Phase 2A.5 conservative full-partition rebuild: report actual work
-        // truthfully without overstating per-file reuse (deferred to Phase 2A.6).
-        report.conservative_fallback_triggered = true;
-        for f in next_sources.keys() {
-            report.reparsed_files.insert(f.clone());
-            report.reresolved_files.insert(f.clone());
+        let source_set: BTreeSet<String> = next_parsed.keys().cloned().collect();
+        let mut configs = BTreeMap::new();
+        let mut any_unsupported_cfg = false;
+        for rel in &source_set {
+            let cfg = build_config_for_file(rel, &next_manifests);
+            if cfg.unsupported_error.is_some() {
+                any_unsupported_cfg = true;
+            }
+            configs.insert(rel.clone(), cfg);
+        }
+        let any_old_unsupported = self
+            .files
+            .values()
+            .any(|e| e.resolved.has_unsupported_config);
+        let effective_manifest_fp = compute_effective_ts_js_manifest_fp(&next_manifests);
+
+        let mut next_files: BTreeMap<String, TsJsFileCacheEntry> = BTreeMap::new();
+        for (rel, pf) in &next_parsed {
+            if let Some(old_e) = self.files.get(rel) {
+                next_files.insert(
+                    rel.clone(),
+                    TsJsFileCacheEntry {
+                        parsed: pf.clone(),
+                        resolved: old_e.resolved.clone(),
+                    },
+                );
+            }
         }
 
-        let staged_graph = build_ts_js_graph(&next_sources, &next_manifests)?;
-        self.graph = staged_graph;
-        self.sources = next_sources;
+        let mut force_partition_resolve = manifest_changed || any_unsupported_cfg || any_old_unsupported;
+        if manifest_changed {
+            report.conservative_fallback_triggered = true;
+        }
+
+        if !force_partition_resolve {
+            // Wake files whose probed_targets (Positive, Negative, or Rejected) intersect added/deleted paths
+            if !added_or_deleted_paths.is_empty() {
+                for (rel, old_e) in &self.files {
+                    if !next_parsed.contains_key(rel) {
+                        continue;
+                    }
+                    if old_e
+                        .resolved
+                        .probed_targets
+                        .iter()
+                        .any(|pt| added_or_deleted_paths.contains(&pt.probed_rel_path))
+                    {
+                        dirty_resolve.insert(rel.clone());
+                        rev_seeds.insert(rel.clone());
+                        invalidation_map
+                            .entry(rel.clone())
+                            .or_default()
+                            .insert(InvalidationReason::ProbedCandidateChanged);
+                    }
+                }
+            }
+
+            if !skip_rev_for_test {
+                for seed in &rev_seeds {
+                    for dep in old_deps.transitive_dependents(seed) {
+                        if next_parsed.contains_key(&dep) {
+                            dirty_resolve.insert(dep.clone());
+                            invalidation_map
+                                .entry(dep)
+                                .or_default()
+                                .insert(InvalidationReason::TransitiveReverseDependent);
+                        }
+                    }
+                }
+            }
+
+            // Fixed-point resolution loop over old_deps U new_deps
+            let max_iters = next_parsed.len().min(64) + 1;
+            let mut resolved_once: BTreeSet<String> = BTreeSet::new();
+            let mut iters = 0usize;
+            loop {
+                let to_resolve: Vec<String> = dirty_resolve
+                    .iter()
+                    .filter(|f| !resolved_once.contains(*f) && next_parsed.contains_key(*f))
+                    .cloned()
+                    .collect();
+                if to_resolve.is_empty() {
+                    break;
+                }
+                iters += 1;
+                if iters > max_iters {
+                    force_partition_resolve = true;
+                    report.conservative_fallback_triggered = true;
+                    break;
+                }
+
+                let mut iter_new_deps = ReverseDependencyIndex::default();
+                for f in &to_resolve {
+                    let pf = &next_parsed[f];
+                    let res = resolve_ts_js_file(
+                        f,
+                        pf,
+                        &next_parsed,
+                        &configs,
+                        &source_set,
+                        &effective_manifest_fp,
+                    );
+                    if !res.forward_file_deps.is_empty() {
+                        iter_new_deps
+                            .forward_deps
+                            .insert(f.clone(), res.forward_file_deps.clone());
+                    }
+                    if !skip_rev_for_test
+                        && res.summary.resolution_completeness
+                            == IrResolutionCompleteness::ConservativeApproximate
+                        && (added_files.contains(f) || rev_seeds.contains(f))
+                    {
+                        approx_changed.insert(f.clone());
+                        report.conservative_fallback_triggered = true;
+                    }
+                    next_files.insert(
+                        f.clone(),
+                        TsJsFileCacheEntry {
+                            parsed: pf.clone(),
+                            resolved: res,
+                        },
+                    );
+                    resolved_once.insert(f.clone());
+                }
+
+                if !skip_rev_for_test {
+                    let union_deps = union_dependency_index(&old_deps, &iter_new_deps);
+                    for f in &to_resolve {
+                        if rev_seeds.contains(f) || approx_changed.contains(f) {
+                            for dep in union_deps.transitive_dependents(f) {
+                                if next_parsed.contains_key(&dep) && dirty_resolve.insert(dep.clone())
+                                {
+                                    invalidation_map
+                                        .entry(dep)
+                                        .or_default()
+                                        .insert(InvalidationReason::TransitiveReverseDependent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if force_partition_resolve {
+            report.partition_resolve_fallbacks = 1;
+            report.conservative_fallback_triggered = true;
+            for (rel, pf) in &next_parsed {
+                let res = resolve_ts_js_file(
+                    rel,
+                    pf,
+                    &next_parsed,
+                    &configs,
+                    &source_set,
+                    &effective_manifest_fp,
+                );
+                next_files.insert(
+                    rel.clone(),
+                    TsJsFileCacheEntry {
+                        parsed: pf.clone(),
+                        resolved: res,
+                    },
+                );
+                dirty_resolve.insert(rel.clone());
+                if manifest_changed {
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::BuildManifestChanged);
+                } else {
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::ClosureUnprovenFallback);
+                }
+            }
+        }
+
+        for rel in next_parsed.keys() {
+            if dirty_resolve.contains(rel) {
+                report.reresolved_files.insert(rel.clone());
+            } else {
+                report.unchanged_reused_files.insert(rel.clone());
+            }
+        }
+        report.invalidations = invalidation_map
+            .into_iter()
+            .map(|(file, reasons)| FileInvalidationRecord { file, reasons })
+            .collect();
+
+        report.parsed_file_count = report.reparsed_files.len() as u64;
+        report.resolved_file_count = report.reresolved_files.len() as u64;
+        report.fully_reused_file_count = report.unchanged_reused_files.len() as u64;
+        report.parse_reused_file_count = next_parsed
+            .len()
+            .saturating_sub(report.reparsed_files.len()) as u64;
+        report.parser_init_count = local_parser_inits;
+        report.parse_call_count = local_parse_calls;
+
+        let next_graph = assemble_ts_js_graph(&next_files);
+        verify_p1_ir_01_postcondition(
+            &old_deps,
+            &next_graph.dependencies,
+            &approx_changed,
+            &source_set,
+            &report,
+        )?;
+        next_graph.validate_invariants()?;
+        post_check(&next_graph)?;
+
+        self.files = next_files;
         self.manifests = next_manifests;
+        self.graph = next_graph;
         Ok(report)
     }
+}
+
+fn ts_js_is_approx(pf: &ParsedTsJsFile, has_unsupported_cfg: bool) -> bool {
+    let has_wildcard = pf.reexports.iter().any(|r| r.is_wildcard);
+    pf.extraction.parse_error_count > 0
+        || has_wildcard
+        || pf.has_unannotated_factory
+        || pf.has_exported_alias
+        || has_unsupported_cfg
 }
 
 enum ExportLookup {
@@ -1568,6 +2151,7 @@ enum ExportLookup {
     NotFound,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_export_symbol(
     file: &str,
     sym_name: &str,
@@ -1576,10 +2160,13 @@ fn resolve_export_symbol(
     source_set: &BTreeSet<String>,
     depth: usize,
     visiting: &mut BTreeSet<(String, String)>,
+    traversed_files: &mut BTreeSet<String>,
+    probes: &mut BTreeSet<ProbedTarget>,
 ) -> ExportLookup {
     if depth > MAX_EXPORT_DEPTH || !visiting.insert((file.to_string(), sym_name.to_string())) {
         return ExportLookup::NotFound;
     }
+    traversed_files.insert(file.to_string());
     let Some(pf) = parsed_by_file.get(file) else {
         return ExportLookup::NotFound;
     };
@@ -1590,9 +2177,15 @@ fn resolve_export_symbol(
         if !re.is_wildcard {
             for (orig, exp) in &re.items {
                 if exp == sym_name {
-                    if let SpecResolveResult::Resolved(target_file) =
-                        resolve_module_specifier(file, &re.specifier, false, source_set, &configs[file])
-                    {
+                    if let SpecResolveResult::Resolved(target_file) = resolve_module_specifier(
+                        file,
+                        &re.specifier,
+                        false,
+                        source_set,
+                        &configs[file],
+                        probes,
+                    ) {
+                        traversed_files.insert(target_file.clone());
                         return resolve_export_symbol(
                             &target_file,
                             orig,
@@ -1601,6 +2194,8 @@ fn resolve_export_symbol(
                             source_set,
                             depth + 1,
                             visiting,
+                            traversed_files,
+                            probes,
                         );
                     }
                 }
@@ -1611,8 +2206,16 @@ fn resolve_export_symbol(
     let mut saw_unknown_wildcard = false;
     for re in &pf.reexports {
         if re.is_wildcard {
-            match resolve_module_specifier(file, &re.specifier, false, source_set, &configs[file]) {
+            match resolve_module_specifier(
+                file,
+                &re.specifier,
+                false,
+                source_set,
+                &configs[file],
+                probes,
+            ) {
                 SpecResolveResult::Resolved(target_file) => {
+                    traversed_files.insert(target_file.clone());
                     match resolve_export_symbol(
                         &target_file,
                         sym_name,
@@ -1621,6 +2224,8 @@ fn resolve_export_symbol(
                         source_set,
                         depth + 1,
                         visiting,
+                        traversed_files,
+                        probes,
                     ) {
                         ExportLookup::Found(ck) => {
                             if !found_targets.contains(&ck) {
@@ -1649,477 +2254,509 @@ fn resolve_export_symbol(
     }
 }
 
-fn build_ts_js_graph(
-    sources: &BTreeMap<String, Vec<u8>>,
-    manifests: &BTreeMap<String, Vec<u8>>,
-) -> Result<GraphIr, IrInvariantError> {
-    let source_set: BTreeSet<String> = sources.keys().cloned().collect();
-    let mut parsed_by_file = BTreeMap::new();
-    let mut configs = BTreeMap::new();
-    let mut parser_cache = crate::ts_js::TsJsParserCache::new();
-    for (rel, bytes) in sources {
-        parsed_by_file.insert(rel.clone(), parse_ts_js_file(rel, bytes, manifests, &mut parser_cache));
-        configs.insert(rel.clone(), build_config_for_file(rel, manifests));
+fn resolve_ts_js_file(
+    rel: &str,
+    pf: &ParsedTsJsFile,
+    parsed_by_file: &BTreeMap<String, ParsedTsJsFile>,
+    configs: &BTreeMap<String, TsJsConfig>,
+    source_set: &BTreeSet<String>,
+    effective_manifest_fp: &str,
+) -> ResolvedTsJsFile {
+    let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
+    let mod_ck = format!("{rel}::<module>#module");
+    let mut nodes = Vec::new();
+    nodes.push(IrNode {
+        canonical_key: mod_ck.clone(),
+        file_path: rel.to_string(),
+        module_name: pf.extraction.module_name.clone(),
+        container: None,
+        name: "<module>".to_string(),
+        qualified_name: pf.extraction.module_name.clone(),
+        kind: "module".to_string(),
+        start_line: 1,
+        end_line: 1,
+        identity_kind: NodeIdentityKind::Module,
+        identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
+        has_parse_error: pf.extraction.parse_status == TsJsParseStatus::Failed,
+        ast_v2_fp: None,
+        resolution_fp: resolution_fp.clone(),
+        docstring: None,
+    });
+    for sym in &pf.extraction.symbols {
+        let ck = sym.key.to_canonical_string();
+        nodes.push(IrNode {
+            canonical_key: ck,
+            file_path: rel.to_string(),
+            module_name: pf.extraction.module_name.clone(),
+            container: sym.container.clone(),
+            name: sym.name.clone(),
+            qualified_name: sym.qualified_name.clone(),
+            kind: sym.kind.clone(),
+            start_line: sym.start_line,
+            end_line: sym.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: sym.identity_stability,
+            has_parse_error: sym.has_parse_error,
+            ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
+            resolution_fp: resolution_fp.clone(),
+            docstring: sym.docstring.clone(),
+        });
     }
 
-    let mut ir = GraphIr::default();
+    let cfg = &configs[rel];
+    let mut edges = BTreeSet::new();
+    let mut unresolved_references = BTreeSet::new();
+    let mut imported_symbols: BTreeMap<String, String> = BTreeMap::new();
+    let mut imported_namespaces: BTreeMap<String, String> = BTreeMap::new();
+    let mut fdeps = BTreeSet::new();
+    let mut unresolved_waiters = BTreeSet::new();
+    let mut probes = BTreeSet::new();
 
-    // 1. Insert module & symbol nodes
-    for (rel, pf) in &parsed_by_file {
-        let mod_ck = format!("{rel}::<module>#module");
-        ir.nodes.insert(
-            mod_ck.clone(),
-            IrNode {
-                canonical_key: mod_ck,
-                file_path: rel.clone(),
-                module_name: pf.extraction.module_name.clone(),
-                container: None,
-                name: "<module>".to_string(),
-                qualified_name: pf.extraction.module_name.clone(),
-                kind: "module".to_string(),
-                start_line: 1,
-                end_line: 1,
-                identity_kind: NodeIdentityKind::Module,
-                identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
-                has_parse_error: pf.extraction.parse_status == TsJsParseStatus::Failed,
-                ast_v2_fp: None,
-                resolution_fp: pf.resolution_fp.clone(),
-                docstring: None,
-            },
-        );
-        for sym in &pf.extraction.symbols {
-            let ck = sym.key.to_canonical_string();
-            ir.nodes.insert(
-                ck.clone(),
-                IrNode {
-                    canonical_key: ck,
-                    file_path: rel.clone(),
-                    module_name: pf.extraction.module_name.clone(),
-                    container: sym.container.clone(),
-                    name: sym.name.clone(),
-                    qualified_name: sym.qualified_name.clone(),
-                    kind: sym.kind.clone(),
-                    start_line: sym.start_line,
-                    end_line: sym.end_line,
-                    identity_kind: NodeIdentityKind::Symbol,
-                    identity_stability: sym.identity_stability,
-                    has_parse_error: sym.has_parse_error,
-                    ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
-                    resolution_fp: pf.resolution_fp.clone(),
-                    docstring: sym.docstring.clone(),
-                },
-            );
-        }
-    }
-
-    // 2. Resolve imports, reexports, heritage, calls
-    let mut unresolved_counts: BTreeMap<String, u32> = BTreeMap::new();
-    for (rel, pf) in &parsed_by_file {
-        let cfg = &configs[rel];
-        let mod_ck = format!("{rel}::<module>#module");
-        let mut imported_symbols: BTreeMap<String, String> = BTreeMap::new();
-        let mut imported_namespaces: BTreeMap<String, String> = BTreeMap::new();
-        let mut fdeps = BTreeSet::new();
-
-        for (spec, line) in &pf.side_effect_imports {
-            match resolve_module_specifier(rel, spec, false, &source_set, cfg) {
-                SpecResolveResult::Resolved(target_file) => {
-                    fdeps.insert(target_file.clone());
-                    ir.edges.insert(IrEdge::new(
-                        mod_ck.clone(),
-                        format!("{target_file}::<module>#module"),
-                        RelationKind::ImportsFrom,
-                        EdgeProvenanceKind::EsSideEffectImport,
-                        rel.clone(),
-                        *line,
-                        vec![spec.clone()],
-                    ));
-                }
-                SpecResolveResult::Unresolved(reason) => {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(mod_ck.clone()),
-                        line: *line,
-                        kind: UnresolvedRefKind::Import,
-                        raw_target: spec.clone(),
-                        reason,
-                    });
-                    ir.dependencies
-                        .unresolved_module_waiters
-                        .entry(format!("tsjs:{spec}"))
-                        .or_default()
-                        .insert(rel.clone());
-                }
-            }
-        }
-
-        for imp in &pf.imports {
-            match resolve_module_specifier(rel, &imp.specifier, imp.is_require, &source_set, cfg) {
-                SpecResolveResult::Resolved(target_file) => {
-                    fdeps.insert(target_file.clone());
-                    let target_mod_ck = format!("{target_file}::<module>#module");
-                    let (rel_kind, prov_kind) = if imp.is_type_only {
-                        (RelationKind::References, EdgeProvenanceKind::TypeOnlyImport)
-                    } else if imp.is_require {
-                        (RelationKind::ImportsFrom, EdgeProvenanceKind::CommonJsStaticRequire)
-                    } else if imp.imported_name.as_deref() == Some("default") {
-                        (RelationKind::ImportsFrom, EdgeProvenanceKind::EsDefaultImport)
-                    } else if imp.imported_name.is_none() {
-                        (RelationKind::ImportsFrom, EdgeProvenanceKind::EsNamespaceImport)
-                    } else {
-                        (RelationKind::ImportsFrom, EdgeProvenanceKind::EsNamedImport)
-                    };
-
-                    if let Some(ref iname) = imp.imported_name {
-                        let mut visiting = BTreeSet::new();
-                        match resolve_export_symbol(
-                            &target_file,
-                            iname,
-                            &parsed_by_file,
-                            &configs,
-                            &source_set,
-                            0,
-                            &mut visiting,
-                        ) {
-                            ExportLookup::Found(target_ck) => {
-                                imported_symbols.insert(imp.local_name.clone(), target_ck.clone());
-                                ir.edges.insert(IrEdge::new(
-                                    mod_ck.clone(),
-                                    target_ck,
-                                    rel_kind,
-                                    prov_kind,
-                                    rel.clone(),
-                                    imp.line,
-                                    vec![imp.specifier.clone()],
-                                ));
-                            }
-                            ExportLookup::Ambiguous(candidates) => {
-                                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                                ir.unresolved_references.insert(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(mod_ck.clone()),
-                                    line: imp.line,
-                                    kind: UnresolvedRefKind::Import,
-                                    raw_target: format!("{spec}::{iname}", spec = imp.specifier),
-                                    reason: UnresolvedRefReason::AmbiguousTarget { candidates },
-                                });
-                            }
-                            ExportLookup::UnknownWildcard => {
-                                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                                ir.unresolved_references.insert(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(mod_ck.clone()),
-                                    line: imp.line,
-                                    kind: UnresolvedRefKind::Import,
-                                    raw_target: format!("{spec}::{iname}", spec = imp.specifier),
-                                    reason: UnresolvedRefReason::WildcardSourceUnavailable,
-                                });
-                            }
-                            ExportLookup::NotFound => {
-                                ir.edges.insert(IrEdge::new(
-                                    mod_ck.clone(),
-                                    target_mod_ck,
-                                    rel_kind,
-                                    prov_kind,
-                                    rel.clone(),
-                                    imp.line,
-                                    vec![imp.specifier.clone()],
-                                ));
-                            }
-                        }
-                    } else {
-                        imported_namespaces.insert(imp.local_name.clone(), target_file.clone());
-                        ir.edges.insert(IrEdge::new(
-                            mod_ck.clone(),
-                            target_mod_ck,
-                            rel_kind,
-                            prov_kind,
-                            rel.clone(),
-                            imp.line,
-                            vec![imp.specifier.clone()],
-                        ));
-                    }
-                }
-                SpecResolveResult::Unresolved(reason) => {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(mod_ck.clone()),
-                        line: imp.line,
-                        kind: UnresolvedRefKind::Import,
-                        raw_target: imp.specifier.clone(),
-                        reason,
-                    });
-                    ir.dependencies
-                        .unresolved_module_waiters
-                        .entry(format!("tsjs:{}", imp.specifier))
-                        .or_default()
-                        .insert(rel.clone());
-                }
-            }
-        }
-
-        for re in &pf.reexports {
-            match resolve_module_specifier(rel, &re.specifier, false, &source_set, cfg) {
-                SpecResolveResult::Resolved(target_file) => {
-                    fdeps.insert(target_file.clone());
-                    ir.edges.insert(IrEdge::new(
-                        mod_ck.clone(),
-                        format!("{target_file}::<module>#module"),
-                        if re.is_type_only {
-                            RelationKind::References
-                        } else {
-                            RelationKind::ImportsFrom
-                        },
-                        if re.is_type_only {
-                            EdgeProvenanceKind::TypeOnlyImport
-                        } else if re.is_wildcard {
-                            EdgeProvenanceKind::TsJsWildcardImport
-                        } else {
-                            EdgeProvenanceKind::TsJsReExportChain
-                        },
-                        rel.clone(),
-                        re.line,
-                        vec![re.specifier.clone()],
-                    ));
-                }
-                SpecResolveResult::Unresolved(reason) => {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(mod_ck.clone()),
-                        line: re.line,
-                        kind: UnresolvedRefKind::Import,
-                        raw_target: re.specifier.clone(),
-                        reason,
-                    });
-                    ir.dependencies
-                        .unresolved_module_waiters
-                        .entry(format!("tsjs:{}", re.specifier))
-                        .or_default()
-                        .insert(rel.clone());
-                }
-            }
-        }
-
-        for her in &pf.heritage {
-            let local_target = pf
-                .extraction
-                .symbols
-                .iter()
-                .find(|s| s.container.is_none() && s.name == her.target_name)
-                .map(|s| s.key.to_canonical_string())
-                .or_else(|| imported_symbols.get(&her.target_name).cloned());
-            if let Some(tkey) = local_target {
-                let prov = if her.is_implements {
-                    EdgeProvenanceKind::ImplementsInterface
-                } else if her.is_interface_extends {
-                    EdgeProvenanceKind::InterfaceExtends
-                } else {
-                    EdgeProvenanceKind::ExplicitClassBase
-                };
-                ir.edges.insert(IrEdge::new(
-                    her.sub_key.clone(),
-                    tkey,
-                    RelationKind::Inherits,
-                    prov,
-                    rel.clone(),
-                    her.line,
-                    vec![her.target_name.clone()],
+    for (spec, line) in &pf.side_effect_imports {
+        match resolve_module_specifier(rel, spec, false, source_set, cfg, &mut probes) {
+            SpecResolveResult::Resolved(target_file) => {
+                fdeps.insert(target_file.clone());
+                edges.insert(IrEdge::new(
+                    mod_ck.clone(),
+                    format!("{target_file}::<module>#module"),
+                    RelationKind::ImportsFrom,
+                    EdgeProvenanceKind::EsSideEffectImport,
+                    rel.to_string(),
+                    *line,
+                    vec![spec.clone()],
                 ));
             }
+            SpecResolveResult::Unresolved(reason) => {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(mod_ck.clone()),
+                    line: *line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: spec.clone(),
+                    reason,
+                });
+                unresolved_waiters.insert(format!("tsjs:{spec}"));
+            }
         }
+    }
 
-        for dyn_site in &pf.dynamics {
-            *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-            ir.unresolved_references.insert(UnresolvedReference {
-                file: rel.clone(),
-                enclosing_symbol: Some(dyn_site.enclosing_key.clone()),
-                line: dyn_site.line,
-                kind: UnresolvedRefKind::Import,
-                raw_target: dyn_site.raw_target.clone(),
-                reason: UnresolvedRefReason::DynamicImportOrRequire,
-            });
-        }
+    for imp in &pf.imports {
+        match resolve_module_specifier(
+            rel,
+            &imp.specifier,
+            imp.is_require,
+            source_set,
+            cfg,
+            &mut probes,
+        ) {
+            SpecResolveResult::Resolved(target_file) => {
+                fdeps.insert(target_file.clone());
+                let target_mod_ck = format!("{target_file}::<module>#module");
+                let (rel_kind, prov_kind) = if imp.is_type_only {
+                    (RelationKind::References, EdgeProvenanceKind::TypeOnlyImport)
+                } else if imp.is_require {
+                    (RelationKind::ImportsFrom, EdgeProvenanceKind::CommonJsStaticRequire)
+                } else if imp.imported_name.as_deref() == Some("default") {
+                    (RelationKind::ImportsFrom, EdgeProvenanceKind::EsDefaultImport)
+                } else if imp.imported_name.is_none() {
+                    (RelationKind::ImportsFrom, EdgeProvenanceKind::EsNamespaceImport)
+                } else {
+                    (RelationKind::ImportsFrom, EdgeProvenanceKind::EsNamedImport)
+                };
 
-        for call in &pf.calls {
-            if let Some((recv, meth)) = call.callee_expr.rsplit_once('.') {
-                if let Some(ns_file) = imported_namespaces.get(recv) {
+                if let Some(ref iname) = imp.imported_name {
                     let mut visiting = BTreeSet::new();
-                    if let ExportLookup::Found(tkey) = resolve_export_symbol(
-                        ns_file,
-                        meth,
-                        &parsed_by_file,
-                        &configs,
-                        &source_set,
+                    let mut traversed = BTreeSet::new();
+                    let lookup = resolve_export_symbol(
+                        &target_file,
+                        iname,
+                        parsed_by_file,
+                        configs,
+                        source_set,
                         0,
                         &mut visiting,
-                    ) {
-                        ir.edges.insert(IrEdge::new(
-                            call.enclosing_key.clone(),
-                            tkey,
-                            RelationKind::Calls,
-                            EdgeProvenanceKind::ModuleQualifiedCall,
-                            rel.clone(),
-                            call.line,
-                            vec![call.callee_expr.clone()],
-                        ));
-                        continue;
+                        &mut traversed,
+                        &mut probes,
+                    );
+                    for tf in traversed {
+                        fdeps.insert(tf);
                     }
+                    match lookup {
+                        ExportLookup::Found(target_ck) => {
+                            imported_symbols.insert(imp.local_name.clone(), target_ck.clone());
+                            edges.insert(IrEdge::new(
+                                mod_ck.clone(),
+                                target_ck,
+                                rel_kind,
+                                prov_kind,
+                                rel.to_string(),
+                                imp.line,
+                                vec![imp.specifier.clone()],
+                            ));
+                        }
+                        ExportLookup::Ambiguous(candidates) => {
+                            unresolved_references.insert(UnresolvedReference {
+                                file: rel.to_string(),
+                                enclosing_symbol: Some(mod_ck.clone()),
+                                line: imp.line,
+                                kind: UnresolvedRefKind::Import,
+                                raw_target: format!("{spec}::{iname}", spec = imp.specifier),
+                                reason: UnresolvedRefReason::AmbiguousTarget { candidates },
+                            });
+                        }
+                        ExportLookup::UnknownWildcard => {
+                            unresolved_references.insert(UnresolvedReference {
+                                file: rel.to_string(),
+                                enclosing_symbol: Some(mod_ck.clone()),
+                                line: imp.line,
+                                kind: UnresolvedRefKind::Import,
+                                raw_target: format!("{spec}::{iname}", spec = imp.specifier),
+                                reason: UnresolvedRefReason::WildcardSourceUnavailable,
+                            });
+                        }
+                        ExportLookup::NotFound => {
+                            edges.insert(IrEdge::new(
+                                mod_ck.clone(),
+                                target_mod_ck,
+                                rel_kind,
+                                prov_kind,
+                                rel.to_string(),
+                                imp.line,
+                                vec![imp.specifier.clone()],
+                            ));
+                        }
+                    }
+                } else {
+                    imported_namespaces.insert(imp.local_name.clone(), target_file.clone());
+                    edges.insert(IrEdge::new(
+                        mod_ck.clone(),
+                        target_mod_ck,
+                        rel_kind,
+                        prov_kind,
+                        rel.to_string(),
+                        imp.line,
+                        vec![imp.specifier.clone()],
+                    ));
                 }
-                if let Some(ty_hint) = call.local_types.get(recv) {
-                    let resolved_ty = if let Some(fn_call) = ty_hint.strip_prefix("@call:") {
-                        // Resolve factory return type across local/imported functions
-                        let mut found_ret = None;
-                        if let Some(rt) = pf.inferred_returns.get(fn_call) {
-                            found_ret = Some((rel.clone(), rt.clone()));
-                        } else if let Some(imp_ck) = imported_symbols.get(fn_call) {
-                            if let Some((imp_file, _)) = imp_ck.split_once("::") {
-                                if let Some(ipf) = parsed_by_file.get(imp_file) {
-                                    if let Some(rt) = ipf.inferred_returns.get(fn_call) {
-                                        found_ret = Some((imp_file.to_string(), rt.clone()));
-                                    }
+            }
+            SpecResolveResult::Unresolved(reason) => {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(mod_ck.clone()),
+                    line: imp.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: imp.specifier.clone(),
+                    reason,
+                });
+                unresolved_waiters.insert(format!("tsjs:{}", imp.specifier));
+            }
+        }
+    }
+
+    for re in &pf.reexports {
+        match resolve_module_specifier(rel, &re.specifier, false, source_set, cfg, &mut probes) {
+            SpecResolveResult::Resolved(target_file) => {
+                fdeps.insert(target_file.clone());
+                edges.insert(IrEdge::new(
+                    mod_ck.clone(),
+                    format!("{target_file}::<module>#module"),
+                    if re.is_type_only {
+                        RelationKind::References
+                    } else {
+                        RelationKind::ImportsFrom
+                    },
+                    if re.is_type_only {
+                        EdgeProvenanceKind::TypeOnlyImport
+                    } else if re.is_wildcard {
+                        EdgeProvenanceKind::TsJsWildcardImport
+                    } else {
+                        EdgeProvenanceKind::TsJsReExportChain
+                    },
+                    rel.to_string(),
+                    re.line,
+                    vec![re.specifier.clone()],
+                ));
+            }
+            SpecResolveResult::Unresolved(reason) => {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(mod_ck.clone()),
+                    line: re.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: re.specifier.clone(),
+                    reason,
+                });
+                unresolved_waiters.insert(format!("tsjs:{}", re.specifier));
+            }
+        }
+    }
+
+    for her in &pf.heritage {
+        let local_target = pf
+            .extraction
+            .symbols
+            .iter()
+            .find(|s| s.container.is_none() && s.name == her.target_name)
+            .map(|s| s.key.to_canonical_string())
+            .or_else(|| imported_symbols.get(&her.target_name).cloned());
+        if let Some(tkey) = local_target {
+            if let Some((tf, _)) = tkey.split_once("::") {
+                if tf != rel {
+                    fdeps.insert(tf.to_string());
+                }
+            }
+            let prov = if her.is_implements {
+                EdgeProvenanceKind::ImplementsInterface
+            } else if her.is_interface_extends {
+                EdgeProvenanceKind::InterfaceExtends
+            } else {
+                EdgeProvenanceKind::ExplicitClassBase
+            };
+            edges.insert(IrEdge::new(
+                her.sub_key.clone(),
+                tkey,
+                RelationKind::Inherits,
+                prov,
+                rel.to_string(),
+                her.line,
+                vec![her.target_name.clone()],
+            ));
+        }
+    }
+
+    for dyn_site in &pf.dynamics {
+        unresolved_references.insert(UnresolvedReference {
+            file: rel.to_string(),
+            enclosing_symbol: Some(dyn_site.enclosing_key.clone()),
+            line: dyn_site.line,
+            kind: UnresolvedRefKind::Import,
+            raw_target: dyn_site.raw_target.clone(),
+            reason: UnresolvedRefReason::DynamicImportOrRequire,
+        });
+    }
+
+    for call in &pf.calls {
+        if let Some((recv, meth)) = call.callee_expr.rsplit_once('.') {
+            if let Some(ns_file) = imported_namespaces.get(recv) {
+                let mut visiting = BTreeSet::new();
+                let mut traversed = BTreeSet::new();
+                let lookup = resolve_export_symbol(
+                    ns_file,
+                    meth,
+                    parsed_by_file,
+                    configs,
+                    source_set,
+                    0,
+                    &mut visiting,
+                    &mut traversed,
+                    &mut probes,
+                );
+                for tf in traversed {
+                    fdeps.insert(tf);
+                }
+                if let ExportLookup::Found(tkey) = lookup {
+                    if let Some((tf, _)) = tkey.split_once("::") {
+                        fdeps.insert(tf.to_string());
+                    }
+                    edges.insert(IrEdge::new(
+                        call.enclosing_key.clone(),
+                        tkey,
+                        RelationKind::Calls,
+                        EdgeProvenanceKind::ModuleQualifiedCall,
+                        rel.to_string(),
+                        call.line,
+                        vec![call.callee_expr.clone()],
+                    ));
+                    continue;
+                }
+            }
+            if let Some(ty_hint) = call.local_types.get(recv) {
+                let resolved_ty = if let Some(fn_call) = ty_hint.strip_prefix("@call:") {
+                    let mut found_ret = None;
+                    if let Some(rt) = pf.inferred_returns.get(fn_call) {
+                        found_ret = Some((rel.to_string(), rt.clone()));
+                    } else if let Some(imp_ck) = imported_symbols.get(fn_call) {
+                        if let Some((imp_file, _)) = imp_ck.split_once("::") {
+                            fdeps.insert(imp_file.to_string());
+                            if let Some(ipf) = parsed_by_file.get(imp_file) {
+                                if let Some(rt) = ipf.inferred_returns.get(fn_call) {
+                                    found_ret = Some((imp_file.to_string(), rt.clone()));
                                 }
                             }
                         }
-                        found_ret
-                    } else {
-                        Some((rel.clone(), ty_hint.clone()))
-                    };
-                    if let Some((hint_file, mut ty_name)) = resolved_ty {
-                        // Follow 1-hop @call: chain if factory delegates to inner factory
-                        let mut class_file = hint_file.clone();
-                        if let Some(inner_fn) = ty_name.strip_prefix("@call:") {
-                            if let Some(ipf) = parsed_by_file.get(&hint_file) {
-                                if let Some(rt2) = ipf.inferred_returns.get(inner_fn) {
-                                    ty_name = rt2.clone();
-                                } else if let Some(imp) = ipf.imports.iter().find(|i| i.local_name == inner_fn) {
-                                    if let SpecResolveResult::Resolved(tf) = resolve_module_specifier(
-                                        &hint_file,
-                                        &imp.specifier,
-                                        imp.is_require,
-                                        &source_set,
-                                        &configs[&hint_file],
-                                    ) {
-                                        if let Some(tpf) = parsed_by_file.get(&tf) {
-                                            if let Some(rt2) = tpf.inferred_returns.get(inner_fn) {
-                                                ty_name = rt2.clone();
-                                                class_file = tf;
-                                            }
+                    }
+                    found_ret
+                } else {
+                    Some((rel.to_string(), ty_hint.clone()))
+                };
+                if let Some((hint_file, mut ty_name)) = resolved_ty {
+                    if hint_file != rel {
+                        fdeps.insert(hint_file.clone());
+                    }
+                    let mut class_file = hint_file.clone();
+                    if let Some(inner_fn) = ty_name.strip_prefix("@call:") {
+                        if let Some(ipf) = parsed_by_file.get(&hint_file) {
+                            if let Some(rt2) = ipf.inferred_returns.get(inner_fn) {
+                                ty_name = rt2.clone();
+                            } else if let Some(imp) =
+                                ipf.imports.iter().find(|i| i.local_name == inner_fn)
+                            {
+                                if let SpecResolveResult::Resolved(tf) = resolve_module_specifier(
+                                    &hint_file,
+                                    &imp.specifier,
+                                    imp.is_require,
+                                    source_set,
+                                    &configs[&hint_file],
+                                    &mut probes,
+                                ) {
+                                    fdeps.insert(tf.clone());
+                                    if let Some(tpf) = parsed_by_file.get(&tf) {
+                                        if let Some(rt2) = tpf.inferred_returns.get(inner_fn) {
+                                            ty_name = rt2.clone();
+                                            class_file = tf;
                                         }
                                     }
                                 }
                             }
                         }
-                        // Find class in class_file or imported_symbols
-                        let target_class_ck = parsed_by_file
-                            .get(&class_file)
-                            .and_then(|cpf| {
-                                cpf.extraction
-                                    .symbols
-                                    .iter()
-                                    .find(|s| s.container.is_none() && s.name == ty_name)
-                                    .map(|s| s.key.to_canonical_string())
-                            })
-                            .or_else(|| imported_symbols.get(&ty_name).cloned());
-                        if let Some(cck) = target_class_ck {
-                            if let Some((cfile, _)) = cck.split_once("::") {
-                                if let Some(cpf) = parsed_by_file.get(cfile) {
-                                    if let Some(msym) = cpf.extraction.symbols.iter().find(|s| {
-                                        s.container.as_deref() == Some(ty_name.as_str())
-                                            && s.name == meth
-                                            && s.kind != "overload_decl"
-                                    }) {
-                                        let prov = if recv == "this" {
-                                            EdgeProvenanceKind::SelfDirectMethodCall
-                                        } else if ty_hint.starts_with("@call:") {
-                                            EdgeProvenanceKind::InferredReturnCalleeMethodDispatch
-                                        } else {
-                                            EdgeProvenanceKind::ConstructorBindingMethodDispatch
-                                        };
-                                        ir.edges.insert(IrEdge::new(
-                                            call.enclosing_key.clone(),
-                                            msym.key.to_canonical_string(),
-                                            RelationKind::Calls,
-                                            prov,
-                                            rel.clone(),
-                                            call.line,
-                                            vec![call.callee_expr.clone()],
-                                        ));
-                                        continue;
-                                    }
+                    }
+                    if class_file != rel {
+                        fdeps.insert(class_file.clone());
+                    }
+                    let target_class_ck = parsed_by_file
+                        .get(&class_file)
+                        .and_then(|cpf| {
+                            cpf.extraction
+                                .symbols
+                                .iter()
+                                .find(|s| s.container.is_none() && s.name == ty_name)
+                                .map(|s| s.key.to_canonical_string())
+                        })
+                        .or_else(|| imported_symbols.get(&ty_name).cloned());
+                    if let Some(cck) = target_class_ck {
+                        if let Some((cfile, _)) = cck.split_once("::") {
+                            if cfile != rel {
+                                fdeps.insert(cfile.to_string());
+                            }
+                            if let Some(cpf) = parsed_by_file.get(cfile) {
+                                if let Some(msym) = cpf.extraction.symbols.iter().find(|s| {
+                                    s.container.as_deref() == Some(ty_name.as_str())
+                                        && s.name == meth
+                                        && s.kind != "overload_decl"
+                                }) {
+                                    let prov = if recv == "this" {
+                                        EdgeProvenanceKind::SelfDirectMethodCall
+                                    } else if ty_hint.starts_with("@call:") {
+                                        EdgeProvenanceKind::InferredReturnCalleeMethodDispatch
+                                    } else {
+                                        EdgeProvenanceKind::ConstructorBindingMethodDispatch
+                                    };
+                                    edges.insert(IrEdge::new(
+                                        call.enclosing_key.clone(),
+                                        msym.key.to_canonical_string(),
+                                        RelationKind::Calls,
+                                        prov,
+                                        rel.to_string(),
+                                        call.line,
+                                        vec![call.callee_expr.clone()],
+                                    ));
+                                    continue;
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                // Direct call
-                if let Some(lsym) = pf
-                    .extraction
-                    .symbols
-                    .iter()
-                    .find(|s| s.container.is_none() && s.name == call.callee_expr && s.kind != "overload_decl")
-                {
-                    ir.edges.insert(IrEdge::new(
-                        call.enclosing_key.clone(),
-                        lsym.key.to_canonical_string(),
-                        RelationKind::Calls,
-                        EdgeProvenanceKind::LexicalDirectCall,
-                        rel.clone(),
-                        call.line,
-                        vec![call.callee_expr.clone()],
-                    ));
-                } else if let Some(tck) = imported_symbols.get(&call.callee_expr) {
-                    ir.edges.insert(IrEdge::new(
-                        call.enclosing_key.clone(),
-                        tck.clone(),
-                        RelationKind::Calls,
-                        EdgeProvenanceKind::ImportedDirectCall,
-                        rel.clone(),
-                        call.line,
-                        vec![call.callee_expr.clone()],
-                    ));
+            }
+        } else if let Some(lsym) = pf
+            .extraction
+            .symbols
+            .iter()
+            .find(|s| s.container.is_none() && s.name == call.callee_expr && s.kind != "overload_decl")
+        {
+            edges.insert(IrEdge::new(
+                call.enclosing_key.clone(),
+                lsym.key.to_canonical_string(),
+                RelationKind::Calls,
+                EdgeProvenanceKind::LexicalDirectCall,
+                rel.to_string(),
+                call.line,
+                vec![call.callee_expr.clone()],
+            ));
+        } else if let Some(tck) = imported_symbols.get(&call.callee_expr) {
+            if let Some((tf, _)) = tck.split_once("::") {
+                if tf != rel {
+                    fdeps.insert(tf.to_string());
                 }
             }
+            edges.insert(IrEdge::new(
+                call.enclosing_key.clone(),
+                tck.clone(),
+                RelationKind::Calls,
+                EdgeProvenanceKind::ImportedDirectCall,
+                rel.to_string(),
+                call.line,
+                vec![call.callee_expr.clone()],
+            ));
         }
-
-        ir.dependencies.forward_deps.insert(rel.clone(), fdeps);
     }
 
-    for (rel, pf) in &parsed_by_file {
-        let mut cap = pf.extraction.capability.clone();
-        let unres = unresolved_counts.get(rel).copied().unwrap_or(0);
-        cap.unresolved_references = unres;
-        let has_wildcard = pf.reexports.iter().any(|r| r.is_wildcard);
-        let completeness = if pf.extraction.parse_error_count > 0
-            || has_wildcard
-            || pf.has_unannotated_factory
-            || pf.has_exported_alias
-            || configs[rel].unsupported_error.is_some()
-        {
-            IrResolutionCompleteness::ConservativeApproximate
-        } else {
-            IrResolutionCompleteness::Complete
-        };
-        ir.files.insert(
-            rel.clone(),
-            FileIrSummary {
-                rel_path: rel.clone(),
-                module_name: pf.extraction.module_name.clone(),
-                content_blake3: pf.content_blake3.clone(),
-                body_fp: pf.body_fp.clone(),
-                resolution_fp: pf.resolution_fp.clone(),
-                resolution_completeness: completeness,
-                has_wildcard_import: has_wildcard,
-                parse_error_count: pf.extraction.parse_error_count,
-                capability: cap,
-            },
-        );
-    }
+    fdeps.remove(rel);
 
+    let mut cap = pf.extraction.capability.clone();
+    cap.unresolved_references = unresolved_references.len() as u32;
+    let has_wildcard = pf.reexports.iter().any(|r| r.is_wildcard);
+    let has_unsupported_config = cfg.unsupported_error.is_some();
+    let completeness = if ts_js_is_approx(pf, has_unsupported_config) {
+        IrResolutionCompleteness::ConservativeApproximate
+    } else {
+        IrResolutionCompleteness::Complete
+    };
+
+    let summary = FileIrSummary {
+        rel_path: rel.to_string(),
+        module_name: pf.extraction.module_name.clone(),
+        content_blake3: pf.content_blake3.clone(),
+        body_fp: pf.body_fp.clone(),
+        resolution_fp,
+        resolution_completeness: completeness,
+        has_wildcard_import: has_wildcard,
+        parse_error_count: pf.extraction.parse_error_count,
+        capability: cap,
+    };
+
+    ResolvedTsJsFile {
+        summary,
+        nodes,
+        edges,
+        unresolved_references,
+        forward_file_deps: fdeps,
+        unresolved_waiters,
+        probed_targets: probes,
+        has_unsupported_config,
+    }
+}
+
+fn assemble_ts_js_graph(files: &BTreeMap<String, TsJsFileCacheEntry>) -> GraphIr {
+    let mut ir = GraphIr::default();
+    for (rel, entry) in files {
+        ir.files.insert(rel.clone(), entry.resolved.summary.clone());
+        for node in &entry.resolved.nodes {
+            ir.nodes.insert(node.canonical_key.clone(), node.clone());
+        }
+        ir.edges.extend(entry.resolved.edges.iter().cloned());
+        ir.unresolved_references
+            .extend(entry.resolved.unresolved_references.iter().cloned());
+        ir.dependencies
+            .forward_deps
+            .insert(rel.clone(), entry.resolved.forward_file_deps.clone());
+        for w in &entry.resolved.unresolved_waiters {
+            ir.dependencies
+                .unresolved_module_waiters
+                .entry(w.clone())
+                .or_default()
+                .insert(rel.clone());
+        }
+    }
     ir.dependencies.rebuild_from_forward();
-    ir.validate_invariants()?;
-    Ok(ir)
+    ir
 }

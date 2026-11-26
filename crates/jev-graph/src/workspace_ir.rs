@@ -279,6 +279,27 @@ impl WorkspaceGraphBuilder {
         )
     }
 
+    #[doc(hidden)]
+    pub fn apply_changes_with_post_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        post_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            post_check,
+        )
+    }
+
     fn apply_changes_internal<F>(
         &mut self,
         updated_sources: &BTreeMap<String, Vec<u8>>,
@@ -369,19 +390,19 @@ impl WorkspaceGraphBuilder {
         if !py_upd.is_empty() || !py_rem.is_empty() {
             if let Some(ref mut b) = next_py {
                 let r = b.apply_changes(&py_upd, &py_rem)?;
-                combined.reparsed_files.extend(r.reparsed_files);
-                combined.reresolved_files.extend(r.reresolved_files);
-                combined.removed_files.extend(r.removed_files);
-                combined
-                    .unchanged_reused_files
-                    .extend(r.unchanged_reused_files);
-                combined.invalidations.extend(r.invalidations);
-                combined.conservative_fallback_triggered |= r.conservative_fallback_triggered;
+                combined.merge_from(r);
                 if b.graph().files.is_empty() {
                     next_py = None;
                 }
             } else if !py_upd.is_empty() {
                 let b = PythonGraphBuilder::build_full_from_map(&py_upd)?;
+                let n = b.graph().files.len() as u64;
+                combined.parsed_file_count += n;
+                combined.resolved_file_count += n;
+                if n > 0 {
+                    combined.parser_init_count += 1;
+                    combined.parse_call_count += n;
+                }
                 for f in b.graph().files.keys() {
                     combined.reparsed_files.insert(f.clone());
                     combined.reresolved_files.insert(f.clone());
@@ -393,6 +414,9 @@ impl WorkspaceGraphBuilder {
                 next_py = Some(b);
             }
         } else if let Some(ref b) = next_py {
+            let n = b.graph().files.len() as u64;
+            combined.parse_reused_file_count += n;
+            combined.fully_reused_file_count += n;
             combined
                 .unchanged_reused_files
                 .extend(b.graph().files.keys().cloned());
@@ -413,14 +437,7 @@ impl WorkspaceGraphBuilder {
                         &ts_upd_manifests,
                         &ts_rem_manifests,
                     )?;
-                    combined.reparsed_files.extend(r.reparsed_files);
-                    combined.reresolved_files.extend(r.reresolved_files);
-                    combined.removed_files.extend(r.removed_files);
-                    combined
-                        .unchanged_reused_files
-                        .extend(r.unchanged_reused_files);
-                    combined.invalidations.extend(r.invalidations);
-                    combined.conservative_fallback_triggered |= r.conservative_fallback_triggered;
+                    combined.merge_from(r);
                     if b.graph().files.is_empty() {
                         next_ts_js = None;
                     }
@@ -430,6 +447,13 @@ impl WorkspaceGraphBuilder {
                         &ts_upd,
                         &ts_manifests,
                     )?;
+                    let n = b.graph().files.len() as u64;
+                    combined.parsed_file_count += n;
+                    combined.resolved_file_count += n;
+                    combined.parse_call_count += n;
+                    if n > 0 {
+                        combined.parser_init_count += 1;
+                    }
                     combined.conservative_fallback_triggered = true;
                     for f in b.graph().files.keys() {
                         combined.reparsed_files.insert(f.clone());
@@ -442,6 +466,9 @@ impl WorkspaceGraphBuilder {
                     next_ts_js = Some(b);
                 }
             } else if let Some(ref b) = next_ts_js {
+                let n = b.graph().files.len() as u64;
+                combined.parse_reused_file_count += n;
+                combined.fully_reused_file_count += n;
                 combined
                     .unchanged_reused_files
                     .extend(b.graph().files.keys().cloned());
@@ -457,14 +484,7 @@ impl WorkspaceGraphBuilder {
                     &rs_upd_manifests,
                     &rs_rem_manifests,
                 )?;
-                combined.reparsed_files.extend(r.reparsed_files);
-                combined.reresolved_files.extend(r.reresolved_files);
-                combined.removed_files.extend(r.removed_files);
-                combined
-                    .unchanged_reused_files
-                    .extend(r.unchanged_reused_files);
-                combined.invalidations.extend(r.invalidations);
-                combined.conservative_fallback_triggered |= r.conservative_fallback_triggered;
+                combined.merge_from(r);
                 if b.graph().files.is_empty() {
                     next_rust = None;
                 }
@@ -472,6 +492,13 @@ impl WorkspaceGraphBuilder {
                 let rs_manifests = project_rust_manifests(&next_manifests);
                 let b =
                     RustGraphBuilder::build_full_from_map_with_manifests(&rs_upd, &rs_manifests)?;
+                let n = b.graph().files.len() as u64;
+                combined.parsed_file_count += n;
+                combined.resolved_file_count += n;
+                combined.parse_call_count += n;
+                if n > 0 {
+                    combined.parser_init_count += 1;
+                }
                 combined.conservative_fallback_triggered = true;
                 for f in b.graph().files.keys() {
                     combined.reparsed_files.insert(f.clone());
@@ -484,6 +511,9 @@ impl WorkspaceGraphBuilder {
                 next_rust = Some(b);
             }
         } else if let Some(ref b) = next_rust {
+            let n = b.graph().files.len() as u64;
+            combined.parse_reused_file_count += n;
+            combined.fully_reused_file_count += n;
             combined
                 .unchanged_reused_files
                 .extend(b.graph().files.keys().cloned());

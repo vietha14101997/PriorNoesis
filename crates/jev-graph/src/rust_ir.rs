@@ -1,7 +1,9 @@
 use crate::ir::{
+    framed_blake3_128_pair, hash_frame, union_dependency_index, verify_p1_ir_01_postcondition,
     EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
     InvalidationReason, IrEdge, IrInvariantError, IrNode, IrResolutionCompleteness,
-    NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
+    NodeIdentityKind, ProbeOutcome, ProbedTarget, ReverseDependencyIndex, UnresolvedRefKind,
+    UnresolvedRefReason, UnresolvedReference,
 };
 use crate::rust_lang::{
     classify_cfg_attrs, normalize_rust_rel_path, CfgStatus, RustFileExtraction, RustParseStatus,
@@ -10,7 +12,7 @@ use crate::workspace_ir::is_rust_manifest;
 use crate::RelationKind;
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 const MAX_EXPORT_DEPTH: usize = 16;
 
@@ -297,7 +299,7 @@ enum DepResolution {
     Unsupported,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CratePkg {
     crate_name: String,
     lib_root: Option<String>,
@@ -368,7 +370,7 @@ struct ParsedRustFile {
     has_impl_or_trait: bool,
     content_blake3: String,
     body_fp: String,
-    resolution_fp: String,
+    file_resolution_fp: String,
 }
 
 fn node_str<'a>(n: Node<'_>, src: &'a [u8]) -> &'a str {
@@ -522,6 +524,7 @@ fn collect_rust_calls_in_body(
     calls: &mut Vec<RustCallSite>,
     has_macro_or_cfg_unknown: &mut bool,
     macro_parser: &mut Parser,
+    macro_parse_counter: &mut u64,
 ) {
     let line = node.start_position().row as u32 + 1;
     match node.kind() {
@@ -612,6 +615,7 @@ fn collect_rust_calls_in_body(
                     // Inspect token_tree text for simple `ident(...)` calls
                     let raw = node_str(tt, src);
                     crate::rust_lang::record_rust_macro_parse();
+                    *macro_parse_counter += 1;
                     let wrapped = format!("fn __w() {{ {raw} }}");
                     if let Some(wt) = macro_parser.parse(wrapped.as_bytes(), None) {
                         #[allow(clippy::too_many_arguments)]
@@ -684,26 +688,59 @@ fn collect_rust_calls_in_body(
                 calls,
                 has_macro_or_cfg_unknown,
                 macro_parser,
+                macro_parse_counter,
             );
         }
     }
 }
 
+fn compute_rust_body_fp(tree: Option<&Tree>, bytes: &[u8]) -> String {
+    let mut h = Hasher::new();
+    let Some(t) = tree else {
+        hash_frame(&mut h, b"RAW", bytes);
+        return hex::encode(&h.finalize().as_bytes()[..16]);
+    };
+    fn walk(n: Node<'_>, src: &[u8], h: &mut Hasher) {
+        if matches!(n.kind(), "line_comment" | "block_comment") {
+            return;
+        }
+        hash_frame(h, b"N", n.kind().as_bytes());
+        if n.child_count() == 0 {
+            hash_frame(h, b"T", &src[n.start_byte()..n.end_byte()]);
+        } else {
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                walk(ch, src, h);
+            }
+        }
+        hash_frame(h, b"E", b"");
+    }
+    walk(t.root_node(), bytes, &mut h);
+    hex::encode(&h.finalize().as_bytes()[..16])
+}
+
 fn parse_rust_file(
     rel_path: &str,
     bytes: &[u8],
-    manifests: &BTreeMap<String, Vec<u8>>,
     parser: &mut Option<Parser>,
+    local_parser_inits: &mut u64,
+    local_parse_calls: &mut u64,
 ) -> ParsedRustFile {
     let parser_ref = match parser {
         Some(p) => Some(p),
         None => {
             *parser = crate::rust_lang::new_rust_parser();
+            if parser.is_some() {
+                *local_parser_inits += 1;
+            }
             parser.as_mut()
         }
     };
     let (extraction, tree) = match parser_ref {
-        Some(p) => crate::rust_lang::extract_rust_file_with_parser(rel_path, bytes, p),
+        Some(p) => {
+            *local_parse_calls += 1;
+            crate::rust_lang::extract_rust_file_with_parser(rel_path, bytes, p)
+        }
         None => (
             crate::rust_lang::extract_rust_file_from_tree(rel_path, bytes, None),
             None,
@@ -717,7 +754,7 @@ fn parse_rust_file(
     let mut has_macro_or_cfg_unknown = false;
     let mut has_impl_or_trait = false;
 
-    if let (Some(ref tree), Some(macro_parser)) = (tree, parser.as_mut()) {
+    if let (Some(tree_ref), Some(macro_parser)) = (tree.as_ref(), parser.as_mut()) {
             #[allow(clippy::too_many_arguments)]
             fn walk_mod(
                 parent: Node<'_>,
@@ -733,6 +770,7 @@ fn parse_rust_file(
                 has_macro_or_cfg_unknown: &mut bool,
                 has_impl_or_trait: &mut bool,
                 macro_parser: &mut Parser,
+                macro_parse_counter: &mut u64,
             ) {
                 let mut c = parent.walk();
                 let mut pending_attrs: Vec<Node<'_>> = Vec::new();
@@ -774,6 +812,7 @@ fn parse_rust_file(
                                         has_macro_or_cfg_unknown,
                                         has_impl_or_trait,
                                         macro_parser,
+                                        macro_parse_counter,
                                     );
                                 } else {
                                     let mut path_attr = None;
@@ -868,6 +907,7 @@ fn parse_rust_file(
                                                             calls,
                                                             has_macro_or_cfg_unknown,
                                                             macro_parser,
+                                                            macro_parse_counter,
                                                         );
                                                     }
                                                 }
@@ -939,6 +979,7 @@ fn parse_rust_file(
                                             calls,
                                             has_macro_or_cfg_unknown,
                                             macro_parser,
+                                            macro_parse_counter,
                                         );
                                     }
                                 }
@@ -965,7 +1006,7 @@ fn parse_rust_file(
                 }
             }
             walk_mod(
-                tree.root_node(),
+                tree_ref.root_node(),
                 bytes,
                 &extraction,
                 None,
@@ -978,43 +1019,83 @@ fn parse_rust_file(
                 &mut has_macro_or_cfg_unknown,
                 &mut has_impl_or_trait,
                 macro_parser,
+                local_parse_calls,
             );
     }
 
-    let mut body_h = Hasher::new();
-    body_h.update(bytes);
-    let body_fp = hex::encode(&body_h.finalize().as_bytes()[..16]);
+    let body_fp = compute_rust_body_fp(tree.as_ref(), bytes);
 
     let mut res_h = Hasher::new();
-    res_h.update(extraction.rel_path.as_bytes());
-    res_h.update(&extraction.parse_error_count.to_le_bytes());
+    hash_frame(&mut res_h, b"PATH", extraction.rel_path.as_bytes());
+    hash_frame(&mut res_h, b"PSTAT", extraction.parse_status.as_str().as_bytes());
+    hash_frame(
+        &mut res_h,
+        b"PERR",
+        &extraction.parse_error_count.to_le_bytes(),
+    );
     for sym in &extraction.symbols {
-        res_h.update(sym.key.to_canonical_string().as_bytes());
-        res_h.update(sym.cfg_status.canonical_label().as_bytes());
+        hash_frame(&mut res_h, b"SYM_CK", sym.key.to_canonical_string().as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"SYM_CONT",
+            sym.container.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(&mut res_h, b"SYM_NAME", sym.name.as_bytes());
+        hash_frame(&mut res_h, b"SYM_KIND", sym.kind.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"SYM_CFG",
+            sym.cfg_status.canonical_label().as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"SYM_IMPLT",
+            sym.impl_trait.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"SYM_STAB",
+            format!("{:?}", sym.identity_stability).as_bytes(),
+        );
     }
     for md in &mod_decls {
-        res_h.update(md.name.as_bytes());
-        res_h.update(md.cfg.canonical_label().as_bytes());
+        hash_frame(&mut res_h, b"MOD_N", md.name.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"MOD_P",
+            md.path_attr.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"MOD_NL",
+            &[md.has_non_literal_path as u8],
+        );
+        hash_frame(&mut res_h, b"MOD_C", md.cfg.canonical_label().as_bytes());
     }
     for u in &uses {
-        res_h.update(u.prefix.as_bytes());
+        hash_frame(&mut res_h, b"USE_PRE", u.prefix.as_bytes());
         for s in &u.segments {
-            res_h.update(s.as_bytes());
+            hash_frame(&mut res_h, b"USE_SEG", s.as_bytes());
         }
+        hash_frame(&mut res_h, b"USE_AL", u.local_alias.as_bytes());
+        hash_frame(&mut res_h, b"USE_FL", &[u.is_glob as u8, u.is_pub as u8]);
+        hash_frame(&mut res_h, b"USE_CFG", u.cfg.canonical_label().as_bytes());
     }
     for im in &impls {
-        if let Some(ref tr) = im.trait_name {
-            res_h.update(tr.as_bytes());
-        }
-        res_h.update(im.type_name.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"IMP_TR",
+            im.trait_name.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(&mut res_h, b"IMP_TY", im.type_name.as_bytes());
+        hash_frame(&mut res_h, b"IMP_CFG", im.cfg.canonical_label().as_bytes());
     }
-    for (mp, mbytes) in manifests {
-        if is_rust_manifest(mp) {
-            res_h.update(mp.as_bytes());
-            res_h.update(blake3::hash(mbytes).as_bytes());
-        }
-    }
-    let resolution_fp = hex::encode(&res_h.finalize().as_bytes()[..16]);
+    hash_frame(
+        &mut res_h,
+        b"FLAGS",
+        &[has_macro_or_cfg_unknown as u8, has_impl_or_trait as u8],
+    );
+    let file_resolution_fp = hex::encode(&res_h.finalize().as_bytes()[..16]);
 
     ParsedRustFile {
         extraction,
@@ -1026,15 +1107,60 @@ fn parse_rust_file(
         has_impl_or_trait,
         content_blake3,
         body_fp,
-        resolution_fp,
+        file_resolution_fp,
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RustTopologyIndex {
+    crates: BTreeMap<String, CratePkg>,
+    file_crate: BTreeMap<String, String>,
+    file_target_kind: BTreeMap<String, TargetKind>,
+    file_crate_root: BTreeMap<String, String>,
+    file_parent_mod: BTreeMap<String, String>,
+    mod_child_map: BTreeMap<(String, String), String>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedRustFile {
+    summary: FileIrSummary,
+    nodes: Vec<IrNode>,
+    edges: BTreeSet<IrEdge>,
+    unresolved_references: BTreeSet<UnresolvedReference>,
+    forward_file_deps: BTreeSet<String>,
+    unresolved_waiters: BTreeSet<String>,
+    probed_targets: BTreeSet<ProbedTarget>,
+    probed_mod_edges: BTreeSet<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct RustFileCacheEntry {
+    parsed: ParsedRustFile,
+    resolved: ResolvedRustFile,
+}
+
+fn compute_effective_rust_manifest_fp(manifests: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut h = Hasher::new();
+    for (mp, mbytes) in manifests {
+        if is_rust_manifest(mp) {
+            hash_frame(&mut h, b"MP", mp.as_bytes());
+            hash_frame(&mut h, b"MB", blake3::hash(mbytes).as_bytes());
+        }
+    }
+    hex::encode(&h.finalize().as_bytes()[..16])
+}
+
+fn rust_is_approx(pf: &ParsedRustFile) -> bool {
+    let has_glob = pf.uses.iter().any(|u| u.is_glob);
+    pf.extraction.parse_error_count > 0 || has_glob || pf.has_impl_or_trait || pf.has_macro_or_cfg_unknown
 }
 
 #[derive(Debug, Clone)]
 pub struct RustGraphBuilder {
-    graph: GraphIr,
-    sources: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, RustFileCacheEntry>,
     manifests: BTreeMap<String, Vec<u8>>,
+    topology: RustTopologyIndex,
+    graph: GraphIr,
 }
 
 impl RustGraphBuilder {
@@ -1070,11 +1196,47 @@ impl RustGraphBuilder {
                 norm_manifests.insert(np, b.clone());
             }
         }
-        let graph = build_rust_graph(&norm_sources, &norm_manifests)?;
+
+        let source_set: BTreeSet<String> = norm_sources.keys().cloned().collect();
+        let mut parsed_by_file = BTreeMap::new();
+        let mut rs_parser: Option<Parser> = None;
+        let mut _inits = 0u64;
+        let mut _calls = 0u64;
+        for (rel, bytes) in &norm_sources {
+            parsed_by_file.insert(
+                rel.clone(),
+                parse_rust_file(rel, bytes, &mut rs_parser, &mut _inits, &mut _calls),
+            );
+        }
+
+        let topology = compute_rust_topology(&source_set, &parsed_by_file, &norm_manifests);
+        let effective_manifest_fp = compute_effective_rust_manifest_fp(&norm_manifests);
+        let mut files = BTreeMap::new();
+        for (rel, pf) in &parsed_by_file {
+            let resolved = resolve_rust_file(
+                rel,
+                pf,
+                &parsed_by_file,
+                &source_set,
+                &topology,
+                &effective_manifest_fp,
+            );
+            files.insert(
+                rel.clone(),
+                RustFileCacheEntry {
+                    parsed: pf.clone(),
+                    resolved,
+                },
+            );
+        }
+
+        let graph = assemble_rust_graph(&files);
+        graph.validate_invariants()?;
         Ok(Self {
-            graph,
-            sources: norm_sources,
+            files,
             manifests: norm_manifests,
+            topology,
+            graph,
         })
     }
 
@@ -1085,10 +1247,29 @@ impl RustGraphBuilder {
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
     ) -> Result<IncrementalUpdateReport, IrInvariantError> {
-        let mut next_sources = self.sources.clone();
-        let mut next_manifests = self.manifests.clone();
-        let mut report = IncrementalUpdateReport::default();
+        self.apply_changes_with_post_check(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            |_| Ok(()),
+        )
+    }
 
+    #[doc(hidden)]
+    pub fn apply_changes_with_post_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        post_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
+        let old_deps = self.graph.dependencies.clone();
+        let mut next_manifests = self.manifests.clone();
         for p in removed_manifests {
             let np = normalize_rust_rel_path(p);
             if is_rust_manifest(&np) {
@@ -1103,61 +1284,346 @@ impl RustGraphBuilder {
         }
         let manifest_changed = next_manifests != self.manifests;
 
-        let mut added_or_removed = false;
+        let mut next_parsed: BTreeMap<String, ParsedRustFile> = self
+            .files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect();
+        let mut report = IncrementalUpdateReport::default();
+        let mut invalidation_map: BTreeMap<String, BTreeSet<InvalidationReason>> = BTreeMap::new();
+        let mut dirty_resolve: BTreeSet<String> = BTreeSet::new();
+        let mut rev_seeds: BTreeSet<String> = BTreeSet::new();
+        let mut approx_changed: BTreeSet<String> = BTreeSet::new();
+        let mut added_or_deleted_paths: BTreeSet<String> = BTreeSet::new();
+        let mut added_files: BTreeSet<String> = BTreeSet::new();
+
         for p in removed_sources {
             let np = normalize_rust_rel_path(p);
-            if next_sources.remove(&np).is_some() {
-                added_or_removed = true;
+            if next_parsed.remove(&np).is_some() {
+                added_or_deleted_paths.insert(np.clone());
                 report.removed_files.insert(np.clone());
-                report.invalidations.push(FileInvalidationRecord {
-                    file: np,
-                    reasons: [InvalidationReason::FileDeleted].into_iter().collect(),
-                });
+                rev_seeds.insert(np.clone());
+                if self
+                    .files
+                    .get(&np)
+                    .is_some_and(|e| {
+                        e.resolved.summary.resolution_completeness
+                            == IrResolutionCompleteness::ConservativeApproximate
+                    })
+                {
+                    report.conservative_fallback_triggered = true;
+                    approx_changed.insert(np);
+                }
             }
         }
 
-        let mut changed_files = BTreeSet::new();
+        let mut rs_parser: Option<Parser> = None;
+        let mut local_parser_inits: u64 = 0;
+        let mut local_parse_calls: u64 = 0;
+
         for (p, b) in updated_sources {
             let np = normalize_rust_rel_path(p);
             if !np.ends_with(".rs") {
                 continue;
             }
-            if !next_sources.contains_key(&np) {
-                added_or_removed = true;
-                changed_files.insert(np.clone());
-                report.invalidations.push(FileInvalidationRecord {
-                    file: np.clone(),
-                    reasons: [InvalidationReason::FileAdded].into_iter().collect(),
-                });
-            } else if next_sources.get(&np) != Some(b) {
-                changed_files.insert(np.clone());
-                report.invalidations.push(FileInvalidationRecord {
-                    file: np.clone(),
-                    reasons: [InvalidationReason::FileContentChanged].into_iter().collect(),
-                });
+            let new_hash = hex::encode(blake3::hash(b).as_bytes());
+            if let Some(old_entry) = self.files.get(&np) {
+                if old_entry.parsed.content_blake3 == new_hash {
+                    continue;
+                }
+            } else {
+                added_or_deleted_paths.insert(np.clone());
+                added_files.insert(np.clone());
             }
-            next_sources.insert(np, b.clone());
+
+            let new_parsed = parse_rust_file(
+                &np,
+                b,
+                &mut rs_parser,
+                &mut local_parser_inits,
+                &mut local_parse_calls,
+            );
+            report.reparsed_files.insert(np.clone());
+            dirty_resolve.insert(np.clone());
+
+            if let Some(old_entry) = self.files.get(&np) {
+                let mut reasons = BTreeSet::new();
+                reasons.insert(InvalidationReason::FileContentChanged);
+                if old_entry.parsed.file_resolution_fp != new_parsed.file_resolution_fp {
+                    reasons.insert(InvalidationReason::ResolutionSurfaceChanged);
+                    rev_seeds.insert(np.clone());
+                }
+                if old_entry.parsed.extraction.parse_status != new_parsed.extraction.parse_status {
+                    reasons.insert(InvalidationReason::ParseStatusChanged);
+                    rev_seeds.insert(np.clone());
+                }
+                let old_glob = old_entry.parsed.uses.iter().any(|u| u.is_glob);
+                let new_glob = new_parsed.uses.iter().any(|u| u.is_glob);
+                if old_glob || new_glob {
+                    reasons.insert(InvalidationReason::WildcardImportPresent);
+                    rev_seeds.insert(np.clone());
+                }
+                let old_approx = old_entry.resolved.summary.resolution_completeness
+                    == IrResolutionCompleteness::ConservativeApproximate;
+                let new_approx = rust_is_approx(&new_parsed);
+                if (old_approx || new_approx)
+                    && (old_entry.parsed.body_fp != new_parsed.body_fp
+                        || old_entry.parsed.file_resolution_fp != new_parsed.file_resolution_fp)
+                {
+                    reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
+                    report.conservative_fallback_triggered = true;
+                    rev_seeds.insert(np.clone());
+                    approx_changed.insert(np.clone());
+                }
+                invalidation_map.entry(np.clone()).or_default().extend(reasons);
+            } else {
+                invalidation_map
+                    .entry(np.clone())
+                    .or_default()
+                    .insert(InvalidationReason::FileAdded);
+            }
+
+            next_parsed.insert(np, new_parsed);
         }
 
-        if !manifest_changed && !added_or_removed && changed_files.is_empty() {
-            for f in self.graph.files.keys() {
+        if !manifest_changed && report.reparsed_files.is_empty() && report.removed_files.is_empty()
+        {
+            for f in self.files.keys() {
                 report.unchanged_reused_files.insert(f.clone());
             }
+            let n = self.files.len() as u64;
+            report.parse_reused_file_count = n;
+            report.fully_reused_file_count = n;
             return Ok(report);
         }
 
-        // Intentional Phase 2A.5 conservative full-partition rebuild: report actual work
-        // truthfully without overstating per-file reuse (deferred to Phase 2A.6).
-        report.conservative_fallback_triggered = true;
-        for f in next_sources.keys() {
-            report.reparsed_files.insert(f.clone());
-            report.reresolved_files.insert(f.clone());
+        let source_set: BTreeSet<String> = next_parsed.keys().cloned().collect();
+        let new_topology = compute_rust_topology(&source_set, &next_parsed, &next_manifests);
+        let any_unsupported_manifest = new_topology
+            .crates
+            .values()
+            .any(|c| c.unsupported_manifest.is_some())
+            || self
+                .topology
+                .crates
+                .values()
+                .any(|c| c.unsupported_manifest.is_some());
+        let effective_manifest_fp = compute_effective_rust_manifest_fp(&next_manifests);
+
+        let mut next_files: BTreeMap<String, RustFileCacheEntry> = BTreeMap::new();
+        for (rel, pf) in &next_parsed {
+            if let Some(old_e) = self.files.get(rel) {
+                next_files.insert(
+                    rel.clone(),
+                    RustFileCacheEntry {
+                        parsed: pf.clone(),
+                        resolved: old_e.resolved.clone(),
+                    },
+                );
+            }
         }
 
-        let staged_graph = build_rust_graph(&next_sources, &next_manifests)?;
-        self.graph = staged_graph;
-        self.sources = next_sources;
+        let mut force_partition_resolve = manifest_changed || any_unsupported_manifest;
+        if manifest_changed {
+            report.conservative_fallback_triggered = true;
+        }
+
+        if !force_partition_resolve {
+            // Diff old_topology vs new_topology per file (catches E0761, TargetKind, crate_root, parent_mod, mod_child_map)
+            for rel in &source_set {
+                let topo_changed = self.topology.file_crate.get(rel)
+                    != new_topology.file_crate.get(rel)
+                    || self.topology.file_target_kind.get(rel)
+                        != new_topology.file_target_kind.get(rel)
+                    || self.topology.file_crate_root.get(rel)
+                        != new_topology.file_crate_root.get(rel)
+                    || self.topology.file_parent_mod.get(rel)
+                        != new_topology.file_parent_mod.get(rel);
+                if topo_changed {
+                    dirty_resolve.insert(rel.clone());
+                    rev_seeds.insert(rel.clone());
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::ModuleResolutionPrecedenceChanged);
+                }
+            }
+
+            // Wake files whose probed_targets OR probed_mod_edges changed
+            for (rel, old_e) in &self.files {
+                if !next_parsed.contains_key(rel) {
+                    continue;
+                }
+                let probe_hit = !added_or_deleted_paths.is_empty()
+                    && old_e
+                        .resolved
+                        .probed_targets
+                        .iter()
+                        .any(|pt| added_or_deleted_paths.contains(&pt.probed_rel_path));
+                let mod_edge_hit = old_e.resolved.probed_mod_edges.iter().any(|k| {
+                    self.topology.mod_child_map.get(k) != new_topology.mod_child_map.get(k)
+                });
+                if probe_hit || mod_edge_hit {
+                    dirty_resolve.insert(rel.clone());
+                    rev_seeds.insert(rel.clone());
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::ProbedCandidateChanged);
+                }
+            }
+
+            for seed in &rev_seeds {
+                for dep in old_deps.transitive_dependents(seed) {
+                    if next_parsed.contains_key(&dep) {
+                        dirty_resolve.insert(dep.clone());
+                        invalidation_map
+                            .entry(dep)
+                            .or_default()
+                            .insert(InvalidationReason::TransitiveReverseDependent);
+                    }
+                }
+            }
+
+            // Fixed-point resolution loop over old_deps U new_deps
+            let max_iters = next_parsed.len().min(64) + 1;
+            let mut resolved_once: BTreeSet<String> = BTreeSet::new();
+            let mut iters = 0usize;
+            loop {
+                let to_resolve: Vec<String> = dirty_resolve
+                    .iter()
+                    .filter(|f| !resolved_once.contains(*f) && next_parsed.contains_key(*f))
+                    .cloned()
+                    .collect();
+                if to_resolve.is_empty() {
+                    break;
+                }
+                iters += 1;
+                if iters > max_iters {
+                    force_partition_resolve = true;
+                    report.conservative_fallback_triggered = true;
+                    break;
+                }
+
+                let mut iter_new_deps = ReverseDependencyIndex::default();
+                for f in &to_resolve {
+                    let pf = &next_parsed[f];
+                    let res = resolve_rust_file(
+                        f,
+                        pf,
+                        &next_parsed,
+                        &source_set,
+                        &new_topology,
+                        &effective_manifest_fp,
+                    );
+                    if !res.forward_file_deps.is_empty() {
+                        iter_new_deps
+                            .forward_deps
+                            .insert(f.clone(), res.forward_file_deps.clone());
+                    }
+                    if res.summary.resolution_completeness
+                        == IrResolutionCompleteness::ConservativeApproximate
+                        && (added_files.contains(f) || rev_seeds.contains(f))
+                    {
+                        approx_changed.insert(f.clone());
+                        report.conservative_fallback_triggered = true;
+                    }
+                    next_files.insert(
+                        f.clone(),
+                        RustFileCacheEntry {
+                            parsed: pf.clone(),
+                            resolved: res,
+                        },
+                    );
+                    resolved_once.insert(f.clone());
+                }
+
+                let union_deps = union_dependency_index(&old_deps, &iter_new_deps);
+                for f in &to_resolve {
+                    if rev_seeds.contains(f) || approx_changed.contains(f) {
+                        for dep in union_deps.transitive_dependents(f) {
+                            if next_parsed.contains_key(&dep) && dirty_resolve.insert(dep.clone()) {
+                                invalidation_map
+                                    .entry(dep)
+                                    .or_default()
+                                    .insert(InvalidationReason::TransitiveReverseDependent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if force_partition_resolve {
+            report.partition_resolve_fallbacks = 1;
+            report.conservative_fallback_triggered = true;
+            for (rel, pf) in &next_parsed {
+                let res = resolve_rust_file(
+                    rel,
+                    pf,
+                    &next_parsed,
+                    &source_set,
+                    &new_topology,
+                    &effective_manifest_fp,
+                );
+                next_files.insert(
+                    rel.clone(),
+                    RustFileCacheEntry {
+                        parsed: pf.clone(),
+                        resolved: res,
+                    },
+                );
+                dirty_resolve.insert(rel.clone());
+                if manifest_changed {
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::BuildManifestChanged);
+                } else {
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::ClosureUnprovenFallback);
+                }
+            }
+        }
+
+        for rel in next_parsed.keys() {
+            if dirty_resolve.contains(rel) {
+                report.reresolved_files.insert(rel.clone());
+            } else {
+                report.unchanged_reused_files.insert(rel.clone());
+            }
+        }
+        report.invalidations = invalidation_map
+            .into_iter()
+            .map(|(file, reasons)| FileInvalidationRecord { file, reasons })
+            .collect();
+
+        report.parsed_file_count = report.reparsed_files.len() as u64;
+        report.resolved_file_count = report.reresolved_files.len() as u64;
+        report.fully_reused_file_count = report.unchanged_reused_files.len() as u64;
+        report.parse_reused_file_count = next_parsed
+            .len()
+            .saturating_sub(report.reparsed_files.len()) as u64;
+        report.parser_init_count = local_parser_inits;
+        report.parse_call_count = local_parse_calls;
+
+        let next_graph = assemble_rust_graph(&next_files);
+        verify_p1_ir_01_postcondition(
+            &old_deps,
+            &next_graph.dependencies,
+            &approx_changed,
+            &source_set,
+            &report,
+        )?;
+        next_graph.validate_invariants()?;
+        post_check(&next_graph)?;
+
+        self.files = next_files;
         self.manifests = next_manifests;
+        self.topology = new_topology;
+        self.graph = next_graph;
         Ok(report)
     }
 }
@@ -1442,10 +1908,11 @@ enum ModResolve {
     Missing,
 }
 
-fn resolve_mod_decl(
+fn resolve_mod_decl_with_probes(
     declaring_file: &str,
     md: &ModDecl,
     source_set: &BTreeSet<String>,
+    mut probes: Option<&mut BTreeSet<ProbedTarget>>,
 ) -> ModResolve {
     if md.has_non_literal_path {
         return ModResolve::Unsupported("non-literal #[path]".to_string());
@@ -1455,7 +1922,19 @@ fn resolve_mod_decl(
         let Some(joined) = join_rel(&dir, p) else {
             return ModResolve::Unsupported(format!("#[path = \"{p}\"] escapes worktree"));
         };
-        return if source_set.contains(&joined) {
+        let exists = source_set.contains(&joined);
+        if let Some(ref mut pr) = probes {
+            pr.insert(ProbedTarget {
+                specifier: md.name.clone(),
+                probed_rel_path: joined.clone(),
+                outcome: if exists {
+                    ProbeOutcome::Positive
+                } else {
+                    ProbeOutcome::Negative
+                },
+            });
+        }
+        return if exists {
             ModResolve::Resolved(joined)
         } else {
             ModResolve::Missing
@@ -1486,7 +1965,28 @@ fn resolve_mod_decl(
         format!("{base_dir}/{}/mod.rs", md.name)
     };
 
-    match (source_set.contains(&cand_rs), source_set.contains(&cand_mod)) {
+    let has_rs = source_set.contains(&cand_rs);
+    let has_mod = source_set.contains(&cand_mod);
+    if let Some(ref mut pr) = probes {
+        let (out_rs, out_mod) = match (has_rs, has_mod) {
+            (true, true) => (ProbeOutcome::Rejected, ProbeOutcome::Rejected),
+            (true, false) => (ProbeOutcome::Positive, ProbeOutcome::Negative),
+            (false, true) => (ProbeOutcome::Negative, ProbeOutcome::Positive),
+            (false, false) => (ProbeOutcome::Negative, ProbeOutcome::Negative),
+        };
+        pr.insert(ProbedTarget {
+            specifier: md.name.clone(),
+            probed_rel_path: cand_rs.clone(),
+            outcome: out_rs,
+        });
+        pr.insert(ProbedTarget {
+            specifier: md.name.clone(),
+            probed_rel_path: cand_mod.clone(),
+            outcome: out_mod,
+        });
+    }
+
+    match (has_rs, has_mod) {
         (true, true) => ModResolve::Ambiguous(vec![cand_rs, cand_mod]),
         (true, false) => ModResolve::Resolved(cand_rs),
         (false, true) => ModResolve::Resolved(cand_mod),
@@ -1494,24 +1994,17 @@ fn resolve_mod_decl(
     }
 }
 
-fn build_rust_graph(
-    sources: &BTreeMap<String, Vec<u8>>,
+fn compute_rust_topology(
+    source_set: &BTreeSet<String>,
+    parsed_by_file: &BTreeMap<String, ParsedRustFile>,
     manifests: &BTreeMap<String, Vec<u8>>,
-) -> Result<GraphIr, IrInvariantError> {
-    let source_set: BTreeSet<String> = sources.keys().cloned().collect();
-    let crates = discover_crates(&source_set, manifests);
-    let mut parsed_by_file = BTreeMap::new();
-    let mut rs_parser: Option<Parser> = None;
-    for (rel, bytes) in sources {
-        parsed_by_file.insert(rel.clone(), parse_rust_file(rel, bytes, manifests, &mut rs_parser));
-    }
-
-    // Assign files to owning crate & TargetKind + module parent map
+) -> RustTopologyIndex {
+    let crates = discover_crates(source_set, manifests);
     let mut file_crate: BTreeMap<String, String> = BTreeMap::new();
     let mut file_target_kind: BTreeMap<String, TargetKind> = BTreeMap::new();
     let mut file_crate_root: BTreeMap<String, String> = BTreeMap::new();
     let mut file_parent_mod: BTreeMap<String, String> = BTreeMap::new();
-    let mut mod_child_map: BTreeMap<(String, String), String> = BTreeMap::new(); // (parent_file, mod_name) -> child_file
+    let mut mod_child_map: BTreeMap<(String, String), String> = BTreeMap::new();
 
     for f in source_set.iter() {
         let mut best_dir: Option<&String> = None;
@@ -1528,9 +2021,8 @@ fn build_rust_graph(
         file_target_kind.insert(f.clone(), TargetKind::OrphanOrUnknown);
     }
 
-    // Walk mod trees from each crate root
     let mut walk_queue: Vec<(String, String, TargetKind)> = Vec::new();
-    for (pkg_dir, pkg) in &crates {
+    for pkg in crates.values() {
         if let Some(ref lr) = pkg.lib_root {
             if source_set.contains(lr) {
                 walk_queue.push((lr.clone(), lr.clone(), TargetKind::Normal));
@@ -1551,7 +2043,6 @@ fn build_rust_graph(
                 walk_queue.push((bld.clone(), bld.clone(), TargetKind::BuildScript));
             }
         }
-        let _ = pkg_dir;
     }
 
     let mut visited_mods = BTreeSet::new();
@@ -1566,7 +2057,9 @@ fn build_rust_graph(
                 if matches!(md.cfg, CfgStatus::CfgUnknown(_)) {
                     continue;
                 }
-                if let ModResolve::Resolved(child_file) = resolve_mod_decl(&cur_file, md, &source_set) {
+                if let ModResolve::Resolved(child_file) =
+                    resolve_mod_decl_with_probes(&cur_file, md, source_set, None)
+                {
                     mod_child_map.insert((cur_file.clone(), md.name.clone()), child_file.clone());
                     file_parent_mod.insert(child_file.clone(), cur_file.clone());
                     let child_tk = if matches!(md.cfg, CfgStatus::CfgTest) {
@@ -1580,616 +2073,590 @@ fn build_rust_graph(
         }
     }
 
-    let mut ir = GraphIr::default();
-    for (rel, pf) in &parsed_by_file {
-        let mod_ck = format!("{rel}::<module>#module");
-        ir.nodes.insert(
-            mod_ck.clone(),
-            IrNode {
-                canonical_key: mod_ck,
-                file_path: rel.clone(),
-                module_name: pf.extraction.module_name.clone(),
-                container: None,
-                name: "<module>".to_string(),
-                qualified_name: pf.extraction.module_name.clone(),
-                kind: "module".to_string(),
-                start_line: 1,
-                end_line: 1,
-                identity_kind: NodeIdentityKind::Module,
-                identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
-                has_parse_error: pf.extraction.parse_status == RustParseStatus::Failed,
-                ast_v2_fp: None,
-                resolution_fp: pf.resolution_fp.clone(),
-                docstring: None,
-            },
-        );
-        for sym in &pf.extraction.symbols {
-            let ck = sym.key.to_canonical_string();
-            ir.nodes.insert(
-                ck.clone(),
-                IrNode {
-                    canonical_key: ck,
-                    file_path: rel.clone(),
-                    module_name: pf.extraction.module_name.clone(),
-                    container: sym.container.clone(),
-                    name: sym.name.clone(),
-                    qualified_name: sym.qualified_name.clone(),
-                    kind: sym.kind.clone(),
-                    start_line: sym.start_line,
-                    end_line: sym.end_line,
-                    identity_kind: NodeIdentityKind::Symbol,
-                    identity_stability: sym.identity_stability,
-                    has_parse_error: sym.has_parse_error,
-                    ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
-                    resolution_fp: pf.resolution_fp.clone(),
-                    docstring: sym.docstring.clone(),
-                },
-            );
-        }
+    RustTopologyIndex {
+        crates,
+        file_crate,
+        file_target_kind,
+        file_crate_root,
+        file_parent_mod,
+        mod_child_map,
+    }
+}
+
+fn resolve_rust_file(
+    rel: &str,
+    pf: &ParsedRustFile,
+    parsed_by_file: &BTreeMap<String, ParsedRustFile>,
+    source_set: &BTreeSet<String>,
+    topology: &RustTopologyIndex,
+    effective_manifest_fp: &str,
+) -> ResolvedRustFile {
+    let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
+    let mod_ck = format!("{rel}::<module>#module");
+    let mut nodes = Vec::new();
+    nodes.push(IrNode {
+        canonical_key: mod_ck.clone(),
+        file_path: rel.to_string(),
+        module_name: pf.extraction.module_name.clone(),
+        container: None,
+        name: "<module>".to_string(),
+        qualified_name: pf.extraction.module_name.clone(),
+        kind: "module".to_string(),
+        start_line: 1,
+        end_line: 1,
+        identity_kind: NodeIdentityKind::Module,
+        identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
+        has_parse_error: pf.extraction.parse_status == RustParseStatus::Failed,
+        ast_v2_fp: None,
+        resolution_fp: resolution_fp.clone(),
+        docstring: None,
+    });
+    for sym in &pf.extraction.symbols {
+        let ck = sym.key.to_canonical_string();
+        nodes.push(IrNode {
+            canonical_key: ck,
+            file_path: rel.to_string(),
+            module_name: pf.extraction.module_name.clone(),
+            container: sym.container.clone(),
+            name: sym.name.clone(),
+            qualified_name: sym.qualified_name.clone(),
+            kind: sym.kind.clone(),
+            start_line: sym.start_line,
+            end_line: sym.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: sym.identity_stability,
+            has_parse_error: sym.has_parse_error,
+            ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
+            resolution_fp: resolution_fp.clone(),
+            docstring: sym.docstring.clone(),
+        });
     }
 
-    // Resolve mod, use, impl, calls
-    let mut unresolved_counts: BTreeMap<String, u32> = BTreeMap::new();
-    for (rel, pf) in &parsed_by_file {
-        let mod_ck = format!("{rel}::<module>#module");
-        let tk = file_target_kind.get(rel).copied().unwrap_or(TargetKind::OrphanOrUnknown);
-        let owner_pkg = file_crate.get(rel).and_then(|d| crates.get(d));
-        let mut fdeps = BTreeSet::new();
-        let mut imported_symbols: BTreeMap<String, (String, bool)> = BTreeMap::new(); // local_name -> (canonical_key, requires_test_ctx)
-        let mut imported_types: BTreeMap<String, (String, bool)> = BTreeMap::new();
-        let mut glob_sources: Vec<(String, bool)> = Vec::new(); // (source_file, requires_test_ctx)
+    let tk = topology
+        .file_target_kind
+        .get(rel)
+        .copied()
+        .unwrap_or(TargetKind::OrphanOrUnknown);
+    let owner_pkg = topology
+        .file_crate
+        .get(rel)
+        .and_then(|d| topology.crates.get(d));
+    let mut edges = BTreeSet::new();
+    let mut unresolved_references = BTreeSet::new();
+    let mut fdeps = BTreeSet::new();
+    let mut unresolved_waiters = BTreeSet::new();
+    let mut probes = BTreeSet::new();
+    let mut probed_mod_edges = BTreeSet::new();
+    let mut imported_symbols: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut imported_types: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut glob_sources: Vec<(String, bool)> = Vec::new();
 
-        for md in &pf.mod_decls {
-            if matches!(md.cfg, CfgStatus::CfgUnknown(_)) {
-                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                ir.unresolved_references.insert(UnresolvedReference {
-                    file: rel.clone(),
+    for md in &pf.mod_decls {
+        if matches!(md.cfg, CfgStatus::CfgUnknown(_)) {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(mod_ck.clone()),
+                line: md.line,
+                kind: UnresolvedRefKind::Import,
+                raw_target: md.name.clone(),
+                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+            });
+            continue;
+        }
+        match resolve_mod_decl_with_probes(rel, md, source_set, Some(&mut probes)) {
+            ModResolve::Resolved(target_file) => {
+                fdeps.insert(target_file.clone());
+                edges.insert(IrEdge::new(
+                    mod_ck.clone(),
+                    format!("{target_file}::<module>#module"),
+                    RelationKind::ImportsFrom,
+                    EdgeProvenanceKind::RustModDeclaration,
+                    rel.to_string(),
+                    md.line,
+                    vec![md.name.clone()],
+                ));
+            }
+            ModResolve::Ambiguous(candidates) => {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: md.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: md.name.clone(),
-                    reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates },
                 });
-                continue;
             }
-            match resolve_mod_decl(rel, md, &source_set) {
-                ModResolve::Resolved(target_file) => {
-                    fdeps.insert(target_file.clone());
-                    ir.edges.insert(IrEdge::new(
-                        mod_ck.clone(),
-                        format!("{target_file}::<module>#module"),
-                        RelationKind::ImportsFrom,
-                        EdgeProvenanceKind::RustModDeclaration,
-                        rel.clone(),
-                        md.line,
-                        vec![md.name.clone()],
-                    ));
-                }
-                ModResolve::Ambiguous(candidates) => {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(mod_ck.clone()),
-                        line: md.line,
-                        kind: UnresolvedRefKind::Import,
-                        raw_target: md.name.clone(),
-                        reason: UnresolvedRefReason::AmbiguousTarget { candidates },
-                    });
-                }
-                ModResolve::Unsupported(detail) => {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(mod_ck.clone()),
-                        line: md.line,
-                        kind: UnresolvedRefKind::Import,
-                        raw_target: md.name.clone(),
-                        reason: if md.has_non_literal_path {
-                            UnresolvedRefReason::MacroOrCfgUnsupported
-                        } else {
-                            UnresolvedRefReason::UnsupportedBuildConfig { detail }
-                        },
-                    });
-                }
-                ModResolve::Missing => {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(mod_ck.clone()),
-                        line: md.line,
-                        kind: UnresolvedRefKind::Import,
-                        raw_target: md.name.clone(),
-                        reason: UnresolvedRefReason::ExternalOrMissingModule,
-                    });
-                    ir.dependencies
-                        .unresolved_module_waiters
-                        .entry(format!("rs:{}", md.name))
-                        .or_default()
-                        .insert(rel.clone());
-                }
-            }
-        }
-
-        // Resolve `use` declarations respecting TargetKind + #[cfg]
-        for u in &pf.uses {
-            let use_in_test = tk == TargetKind::IntegrationTest || matches!(u.cfg, CfgStatus::CfgTest);
-            if matches!(u.cfg, CfgStatus::CfgUnknown(_)) {
-                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                ir.unresolved_references.insert(UnresolvedReference {
-                    file: rel.clone(),
+            ModResolve::Unsupported(detail) => {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
-                    line: u.line,
+                    line: md.line,
                     kind: UnresolvedRefKind::Import,
-                    raw_target: u.prefix.clone(),
-                    reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                    raw_target: md.name.clone(),
+                    reason: if md.has_non_literal_path {
+                        UnresolvedRefReason::MacroOrCfgUnsupported
+                    } else {
+                        UnresolvedRefReason::UnsupportedBuildConfig { detail }
+                    },
                 });
-                continue;
             }
-            if tk == TargetKind::OrphanOrUnknown && !matches!(u.prefix.as_str(), "self" | "super") {
-                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                ir.unresolved_references.insert(UnresolvedReference {
-                    file: rel.clone(),
+            ModResolve::Missing => {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
-                    line: u.line,
+                    line: md.line,
                     kind: UnresolvedRefKind::Import,
-                    raw_target: u.prefix.clone(),
-                    reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                });
-                continue;
-            }
-
-            // Determine starting module file + remaining segments
-            let mut cur_file_opt: Option<String> = None;
-            let mut rem_segs: &[String] = &u.segments;
-            match u.prefix.as_str() {
-                "self" => cur_file_opt = Some(rel.clone()),
-                "super" => cur_file_opt = file_parent_mod.get(rel).cloned().or_else(|| Some(rel.clone())),
-                "crate" => cur_file_opt = file_crate_root.get(rel).cloned(),
-                other => {
-                    if let Some(child) = mod_child_map.get(&(rel.clone(), other.to_string())) {
-                        cur_file_opt = Some(child.clone());
-                    } else if let Some(pkg) = owner_pkg {
-                        if pkg.cfg_unknown_deps.contains(other) {
-                            *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                            ir.unresolved_references.insert(UnresolvedReference {
-                                file: rel.clone(),
-                                enclosing_symbol: Some(mod_ck.clone()),
-                                line: u.line,
-                                kind: UnresolvedRefKind::Import,
-                                raw_target: other.to_string(),
-                                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                            });
-                            continue;
-                        }
-                        let dep_opt = match tk {
-                            TargetKind::Normal => {
-                                if use_in_test {
-                                    pkg.test_deps.get(other)
-                                } else {
-                                    pkg.normal_deps.get(other)
-                                }
-                            }
-                            TargetKind::IntegrationTest => {
-                                if other == pkg.crate_name
-                                    && !matches!(
-                                        pkg.test_deps.get(other),
-                                        Some(DepResolution::Unsupported)
-                                    )
-                                {
-                                    cur_file_opt = pkg.lib_root.clone();
-                                    None
-                                } else {
-                                    pkg.test_deps.get(other)
-                                }
-                            }
-                            TargetKind::BuildScript => pkg.build_deps.get(other),
-                            TargetKind::OrphanOrUnknown => None,
-                        };
-                        match dep_opt {
-                            Some(DepResolution::Unsupported) => {
-                                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                                ir.unresolved_references.insert(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(mod_ck.clone()),
-                                    line: u.line,
-                                    kind: UnresolvedRefKind::Import,
-                                    raw_target: other.to_string(),
-                                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                                        detail: format!("unsupported or ambiguous dep spec '{other}'"),
-                                    },
-                                });
-                                continue;
-                            }
-                            Some(DepResolution::Local(crate_id)) => {
-                                if let Some(target_pkg) = crates.get(crate_id) {
-                                    cur_file_opt = target_pkg.lib_root.clone();
-                                }
-                            }
-                            Some(DepResolution::External) | None => {}
-                        }
-                    }
-                    if cur_file_opt.is_none() {
-                        rem_segs = &[];
-                    }
-                }
-            }
-
-            let Some(mut target_file) = cur_file_opt else {
-                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                ir.unresolved_references.insert(UnresolvedReference {
-                    file: rel.clone(),
-                    enclosing_symbol: Some(mod_ck.clone()),
-                    line: u.line,
-                    kind: UnresolvedRefKind::Import,
-                    raw_target: format!("{}::{}", u.prefix, u.segments.join("::")),
+                    raw_target: md.name.clone(),
                     reason: UnresolvedRefReason::ExternalOrMissingModule,
                 });
-                continue;
-            };
-
-            // Walk module segments down mod_child_map
-            let mut seg_idx = 0;
-            while seg_idx < rem_segs.len() {
-                if let Some(next_f) = mod_child_map.get(&(target_file.clone(), rem_segs[seg_idx].clone())) {
-                    target_file = next_f.clone();
-                    seg_idx += 1;
-                } else {
-                    break;
-                }
+                unresolved_waiters.insert(format!("rs:{}", md.name));
             }
+        }
+    }
 
-            if target_file != *rel {
-                fdeps.insert(target_file.clone());
+    for u in &pf.uses {
+        let use_in_test = tk == TargetKind::IntegrationTest || matches!(u.cfg, CfgStatus::CfgTest);
+        if matches!(u.cfg, CfgStatus::CfgUnknown(_)) {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(mod_ck.clone()),
+                line: u.line,
+                kind: UnresolvedRefKind::Import,
+                raw_target: u.prefix.clone(),
+                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+            });
+            continue;
+        }
+        if tk == TargetKind::OrphanOrUnknown && !matches!(u.prefix.as_str(), "self" | "super") {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(mod_ck.clone()),
+                line: u.line,
+                kind: UnresolvedRefKind::Import,
+                raw_target: u.prefix.clone(),
+                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+            });
+            continue;
+        }
+
+        let mut cur_file_opt: Option<String> = None;
+        let mut rem_segs: &[String] = &u.segments;
+        match u.prefix.as_str() {
+            "self" => cur_file_opt = Some(rel.to_string()),
+            "super" => {
+                cur_file_opt = topology
+                    .file_parent_mod
+                    .get(rel)
+                    .cloned()
+                    .or_else(|| Some(rel.to_string()))
             }
-
-            if u.is_glob {
-                glob_sources.push((target_file.clone(), use_in_test));
-                if target_file != *rel {
-                    ir.edges.insert(IrEdge::new(
-                        mod_ck.clone(),
-                        format!("{target_file}::<module>#module"),
-                        RelationKind::ImportsFrom,
-                        EdgeProvenanceKind::RustGlobUseImport,
-                        rel.clone(),
-                        u.line,
-                        vec![u.prefix.clone()],
-                    ));
-                }
-                continue;
-            }
-
-            let target_sym_name = rem_segs.get(seg_idx).cloned().unwrap_or_else(|| u.local_alias.clone());
-            if let Some(tpf) = parsed_by_file.get(&target_file) {
-                let matching: Vec<_> = tpf
-                    .extraction
-                    .symbols
-                    .iter()
-                    .filter(|s| s.container.is_none() && s.name == target_sym_name)
-                    .collect();
-                if let Some(tsym) = matching.first() {
-                    let allowed = match &tsym.cfg_status {
-                        CfgStatus::Unconditional => true,
-                        CfgStatus::CfgTest => use_in_test,
-                        CfgStatus::CfgUnknown(_) => false,
-                    };
-                    if !allowed {
-                        *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                        ir.unresolved_references.insert(UnresolvedReference {
-                            file: rel.clone(),
+            "crate" => cur_file_opt = topology.file_crate_root.get(rel).cloned(),
+            other => {
+                probed_mod_edges.insert((rel.to_string(), other.to_string()));
+                if let Some(child) = topology
+                    .mod_child_map
+                    .get(&(rel.to_string(), other.to_string()))
+                {
+                    cur_file_opt = Some(child.clone());
+                } else if let Some(pkg) = owner_pkg {
+                    if pkg.cfg_unknown_deps.contains(other) {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
                             enclosing_symbol: Some(mod_ck.clone()),
                             line: u.line,
                             kind: UnresolvedRefKind::Import,
-                            raw_target: target_sym_name,
+                            raw_target: other.to_string(),
                             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
                         });
                         continue;
                     }
-                    let tck = tsym.key.to_canonical_string();
-                    let req_test = matches!(u.cfg, CfgStatus::CfgTest);
-                    if !imported_symbols.get(&u.local_alias).is_some_and(|(_, existing_req)| !existing_req) {
-                        imported_symbols.insert(u.local_alias.clone(), (tck.clone(), req_test));
-                    }
-                    if !imported_types.get(&u.local_alias).is_some_and(|(_, existing_req)| !existing_req) {
-                        imported_types.insert(u.local_alias.clone(), (tck.clone(), req_test));
-                    }
-                    if target_file != *rel {
-                        ir.edges.insert(IrEdge::new(
-                            mod_ck.clone(),
-                            tck,
-                            RelationKind::ImportsFrom,
-                            if u.is_pub {
-                                EdgeProvenanceKind::RustPubUseReExport
+                    let dep_opt = match tk {
+                        TargetKind::Normal => {
+                            if use_in_test {
+                                pkg.test_deps.get(other)
                             } else {
-                                EdgeProvenanceKind::RustUseImport
-                            },
-                            rel.clone(),
-                            u.line,
-                            vec![u.prefix.clone()],
-                        ));
+                                pkg.normal_deps.get(other)
+                            }
+                        }
+                        TargetKind::IntegrationTest => {
+                            if other == pkg.crate_name
+                                && !matches!(
+                                    pkg.test_deps.get(other),
+                                    Some(DepResolution::Unsupported)
+                                )
+                            {
+                                cur_file_opt = pkg.lib_root.clone();
+                                None
+                            } else {
+                                pkg.test_deps.get(other)
+                            }
+                        }
+                        TargetKind::BuildScript => pkg.build_deps.get(other),
+                        TargetKind::OrphanOrUnknown => None,
+                    };
+                    match dep_opt {
+                        Some(DepResolution::Unsupported) => {
+                            unresolved_references.insert(UnresolvedReference {
+                                file: rel.to_string(),
+                                enclosing_symbol: Some(mod_ck.clone()),
+                                line: u.line,
+                                kind: UnresolvedRefKind::Import,
+                                raw_target: other.to_string(),
+                                reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                    detail: format!("unsupported or ambiguous dep spec '{other}'"),
+                                },
+                            });
+                            continue;
+                        }
+                        Some(DepResolution::Local(crate_id)) => {
+                            if let Some(target_pkg) = topology.crates.get(crate_id) {
+                                cur_file_opt = target_pkg.lib_root.clone();
+                            }
+                        }
+                        Some(DepResolution::External) | None => {}
                     }
-                } else if target_file != *rel {
-                    ir.edges.insert(IrEdge::new(
+                }
+                if cur_file_opt.is_none() {
+                    rem_segs = &[];
+                }
+            }
+        }
+
+        let Some(mut target_file) = cur_file_opt else {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(mod_ck.clone()),
+                line: u.line,
+                kind: UnresolvedRefKind::Import,
+                raw_target: format!("{}::{}", u.prefix, u.segments.join("::")),
+                reason: UnresolvedRefReason::ExternalOrMissingModule,
+            });
+            continue;
+        };
+
+        if target_file != *rel {
+            fdeps.insert(target_file.clone());
+        }
+
+        // Walk module segments down mod_child_map, recording intermediate module files & probed edges!
+        let mut seg_idx = 0;
+        while seg_idx < rem_segs.len() {
+            let key = (target_file.clone(), rem_segs[seg_idx].clone());
+            probed_mod_edges.insert(key.clone());
+            if let Some(next_f) = topology.mod_child_map.get(&key) {
+                target_file = next_f.clone();
+                if target_file != *rel {
+                    fdeps.insert(target_file.clone());
+                }
+                seg_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        if u.is_glob {
+            glob_sources.push((target_file.clone(), use_in_test));
+            if target_file != *rel {
+                edges.insert(IrEdge::new(
+                    mod_ck.clone(),
+                    format!("{target_file}::<module>#module"),
+                    RelationKind::ImportsFrom,
+                    EdgeProvenanceKind::RustGlobUseImport,
+                    rel.to_string(),
+                    u.line,
+                    vec![u.prefix.clone()],
+                ));
+            }
+            continue;
+        }
+
+        let target_sym_name = rem_segs
+            .get(seg_idx)
+            .cloned()
+            .unwrap_or_else(|| u.local_alias.clone());
+        if let Some(tpf) = parsed_by_file.get(&target_file) {
+            let matching: Vec<_> = tpf
+                .extraction
+                .symbols
+                .iter()
+                .filter(|s| s.container.is_none() && s.name == target_sym_name)
+                .collect();
+            if let Some(tsym) = matching.first() {
+                let allowed = match &tsym.cfg_status {
+                    CfgStatus::Unconditional => true,
+                    CfgStatus::CfgTest => use_in_test,
+                    CfgStatus::CfgUnknown(_) => false,
+                };
+                if !allowed {
+                    unresolved_references.insert(UnresolvedReference {
+                        file: rel.to_string(),
+                        enclosing_symbol: Some(mod_ck.clone()),
+                        line: u.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: target_sym_name,
+                        reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                    });
+                    continue;
+                }
+                let tck = tsym.key.to_canonical_string();
+                let req_test = matches!(u.cfg, CfgStatus::CfgTest);
+                if !imported_symbols
+                    .get(&u.local_alias)
+                    .is_some_and(|(_, existing_req)| !existing_req)
+                {
+                    imported_symbols.insert(u.local_alias.clone(), (tck.clone(), req_test));
+                }
+                if !imported_types
+                    .get(&u.local_alias)
+                    .is_some_and(|(_, existing_req)| !existing_req)
+                {
+                    imported_types.insert(u.local_alias.clone(), (tck.clone(), req_test));
+                }
+                if target_file != *rel {
+                    edges.insert(IrEdge::new(
                         mod_ck.clone(),
-                        format!("{target_file}::<module>#module"),
+                        tck,
                         RelationKind::ImportsFrom,
-                        EdgeProvenanceKind::RustUseImport,
-                        rel.clone(),
+                        if u.is_pub {
+                            EdgeProvenanceKind::RustPubUseReExport
+                        } else {
+                            EdgeProvenanceKind::RustUseImport
+                        },
+                        rel.to_string(),
                         u.line,
                         vec![u.prefix.clone()],
                     ));
                 }
+            } else if target_file != *rel {
+                edges.insert(IrEdge::new(
+                    mod_ck.clone(),
+                    format!("{target_file}::<module>#module"),
+                    RelationKind::ImportsFrom,
+                    EdgeProvenanceKind::RustUseImport,
+                    rel.to_string(),
+                    u.line,
+                    vec![u.prefix.clone()],
+                ));
             }
         }
+    }
 
-        // `impl Trait for Type` -> Inherits
-        for im in &pf.impls {
-            let Some(ref tr_name) = im.trait_name else {
-                continue;
-            };
-            let im_in_test = tk == TargetKind::IntegrationTest || matches!(im.cfg, CfgStatus::CfgTest);
-            let ty_ck = pf
-                .extraction
-                .symbols
-                .iter()
-                .find(|s| s.container.is_none() && s.name == im.type_name)
-                .map(|s| s.key.to_canonical_string())
-                .or_else(|| {
-                    imported_types
-                        .get(&im.type_name)
-                        .filter(|(_, req_t)| !*req_t || im_in_test)
-                        .map(|(k, _)| k.clone())
+    for im in &pf.impls {
+        let Some(ref tr_name) = im.trait_name else {
+            continue;
+        };
+        let im_in_test = tk == TargetKind::IntegrationTest || matches!(im.cfg, CfgStatus::CfgTest);
+        let ty_ck = pf
+            .extraction
+            .symbols
+            .iter()
+            .find(|s| s.container.is_none() && s.name == im.type_name)
+            .map(|s| s.key.to_canonical_string())
+            .or_else(|| {
+                imported_types
+                    .get(&im.type_name)
+                    .filter(|(_, req_t)| !*req_t || im_in_test)
+                    .map(|(k, _)| k.clone())
+            });
+        let tr_ck = pf
+            .extraction
+            .symbols
+            .iter()
+            .find(|s| s.container.is_none() && s.name == *tr_name)
+            .map(|s| s.key.to_canonical_string())
+            .or_else(|| {
+                imported_types
+                    .get(tr_name)
+                    .filter(|(_, req_t)| !*req_t || im_in_test)
+                    .map(|(k, _)| k.clone())
+            });
+        if let (Some(src_k), Some(dst_k)) = (ty_ck, tr_ck) {
+            if matches!(im.cfg, CfgStatus::CfgUnknown(_)) {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(src_k),
+                    line: im.line,
+                    kind: UnresolvedRefKind::Inheritance,
+                    raw_target: tr_name.clone(),
+                    reason: UnresolvedRefReason::MacroOrCfgUnsupported,
                 });
-            let tr_ck = pf
-                .extraction
-                .symbols
-                .iter()
-                .find(|s| s.container.is_none() && s.name == *tr_name)
-                .map(|s| s.key.to_canonical_string())
-                .or_else(|| {
-                    imported_types
-                        .get(tr_name)
-                        .filter(|(_, req_t)| !*req_t || im_in_test)
-                        .map(|(k, _)| k.clone())
-                });
-            if let (Some(src_k), Some(dst_k)) = (ty_ck, tr_ck) {
-                if matches!(im.cfg, CfgStatus::CfgUnknown(_)) {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(src_k),
-                        line: im.line,
-                        kind: UnresolvedRefKind::Inheritance,
-                        raw_target: tr_name.clone(),
-                        reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                    });
-                } else {
-                    ir.edges.insert(IrEdge::new(
-                        src_k,
-                        dst_k,
-                        RelationKind::Inherits,
-                        EdgeProvenanceKind::RustTraitImpl,
-                        rel.clone(),
-                        im.line,
-                        vec![tr_name.clone()],
-                    ));
+            } else {
+                if let Some((tf, _)) = dst_k.split_once("::") {
+                    if tf != rel {
+                        fdeps.insert(tf.to_string());
+                    }
                 }
+                edges.insert(IrEdge::new(
+                    src_k,
+                    dst_k,
+                    RelationKind::Inherits,
+                    EdgeProvenanceKind::RustTraitImpl,
+                    rel.to_string(),
+                    im.line,
+                    vec![tr_name.clone()],
+                ));
             }
         }
+    }
 
-        // Calls
-        for call in &pf.calls {
-            let call_in_test = call.in_test_ctx || tk == TargetKind::IntegrationTest;
-            if matches!(call.cfg, CfgStatus::CfgUnknown(_)) {
-                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                ir.unresolved_references.insert(UnresolvedReference {
-                    file: rel.clone(),
+    for call in &pf.calls {
+        let call_in_test = call.in_test_ctx || tk == TargetKind::IntegrationTest;
+        if matches!(call.cfg, CfgStatus::CfgUnknown(_)) {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(call.enclosing_key.clone()),
+                line: call.line,
+                kind: UnresolvedRefKind::Call,
+                raw_target: "cfg_unknown_call_site".to_string(),
+                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+            });
+            continue;
+        }
+        match &call.expr_kind {
+            RustCallKind::UnsupportedMacro(mname) => {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
                     enclosing_symbol: Some(call.enclosing_key.clone()),
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
-                    raw_target: "cfg_unknown_call_site".to_string(),
+                    raw_target: mname.clone(),
                     reason: UnresolvedRefReason::MacroOrCfgUnsupported,
                 });
-                continue;
             }
-            match &call.expr_kind {
-                RustCallKind::UnsupportedMacro(mname) => {
-                    *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                    ir.unresolved_references.insert(UnresolvedReference {
-                        file: rel.clone(),
-                        enclosing_symbol: Some(call.enclosing_key.clone()),
-                        line: call.line,
-                        kind: UnresolvedRefKind::Call,
-                        raw_target: mname.clone(),
-                        reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                    });
-                }
-                RustCallKind::Path(path_expr) | RustCallKind::MacroArgPath(path_expr) => {
-                    let is_macro_arg = matches!(call.expr_kind, RustCallKind::MacroArgPath(_));
-                    let target_sym_opt = if let Some((ty_part, fn_part)) = path_expr.rsplit_once("::") {
-                        let ty_base = ty_part.rsplit("::").next().unwrap_or(ty_part).trim();
-                        // Search local & imported type's methods or module's functions
-                        pf.extraction
-                            .symbols
-                            .iter()
-                            .find(|s| s.container.as_deref() == Some(ty_base) && s.name == fn_part)
-                            .or_else(|| {
-                                imported_symbols
-                                    .get(ty_base)
-                                    .filter(|(_, req_t)| !*req_t || call_in_test)
-                                    .and_then(|(ck, _)| {
-                                        let (tf, _) = ck.split_once("::")?;
-                                        parsed_by_file.get(tf)?.extraction.symbols.iter().find(|s| {
-                                            s.container.as_deref() == Some(ty_base) && s.name == fn_part
-                                        })
+            RustCallKind::Path(path_expr) | RustCallKind::MacroArgPath(path_expr) => {
+                let is_macro_arg = matches!(call.expr_kind, RustCallKind::MacroArgPath(_));
+                let target_sym_opt = if let Some((ty_part, fn_part)) = path_expr.rsplit_once("::") {
+                    let ty_base = ty_part.rsplit("::").next().unwrap_or(ty_part).trim();
+                    pf.extraction
+                        .symbols
+                        .iter()
+                        .find(|s| s.container.as_deref() == Some(ty_base) && s.name == fn_part)
+                        .or_else(|| {
+                            imported_symbols
+                                .get(ty_base)
+                                .filter(|(_, req_t)| !*req_t || call_in_test)
+                                .and_then(|(ck, _)| {
+                                    let (tf, _) = ck.split_once("::")?;
+                                    parsed_by_file.get(tf)?.extraction.symbols.iter().find(|s| {
+                                        s.container.as_deref() == Some(ty_base) && s.name == fn_part
                                     })
-                            })
+                                })
+                        })
+                } else {
+                    pf.extraction
+                        .symbols
+                        .iter()
+                        .find(|s| s.container.is_none() && s.name == *path_expr)
+                        .or_else(|| {
+                            imported_symbols
+                                .get(path_expr)
+                                .filter(|(_, req_t)| !*req_t || call_in_test)
+                                .and_then(|(ck, _)| {
+                                    let (tf, _) = ck.split_once("::")?;
+                                    parsed_by_file
+                                        .get(tf)?
+                                        .extraction
+                                        .symbols
+                                        .iter()
+                                        .find(|s| s.key.to_canonical_string() == *ck)
+                                })
+                        })
+                        .or_else(|| {
+                            glob_sources
+                                .iter()
+                                .filter(|(_, req_t)| !*req_t || call_in_test)
+                                .find_map(|(gf, _)| {
+                                    parsed_by_file.get(gf)?.extraction.symbols.iter().find(|s| {
+                                        s.container.is_none() && s.name == *path_expr
+                                    })
+                                })
+                        })
+                };
+
+                if let Some(tsym) = target_sym_opt {
+                    if tsym.key.rel_path != *rel {
+                        fdeps.insert(tsym.key.rel_path.clone());
+                    }
+                    let allowed = match &tsym.cfg_status {
+                        CfgStatus::Unconditional => true,
+                        CfgStatus::CfgTest => call_in_test,
+                        CfgStatus::CfgUnknown(_) => false,
+                    };
+                    if !allowed {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            line: call.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: path_expr.clone(),
+                            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                        });
+                        continue;
+                    }
+                    let prov = if is_macro_arg {
+                        EdgeProvenanceKind::RustMacroArgumentCall
+                    } else if path_expr.contains("::") {
+                        EdgeProvenanceKind::RustPathCall
+                    } else if tsym.key.rel_path == *rel {
+                        EdgeProvenanceKind::LexicalDirectCall
                     } else {
-                        pf.extraction
-                            .symbols
-                            .iter()
-                            .find(|s| s.container.is_none() && s.name == *path_expr)
-                            .or_else(|| {
-                                imported_symbols
-                                    .get(path_expr)
-                                    .filter(|(_, req_t)| !*req_t || call_in_test)
-                                    .and_then(|(ck, _)| {
-                                        let (tf, _) = ck.split_once("::")?;
-                                        parsed_by_file
-                                            .get(tf)?
-                                            .extraction
-                                            .symbols
-                                            .iter()
-                                            .find(|s| s.key.to_canonical_string() == *ck)
-                                    })
-                            })
-                            .or_else(|| {
-                                // Check glob_sources (e.g. `use super::*;`)
-                                glob_sources
-                                    .iter()
-                                    .filter(|(_, req_t)| !*req_t || call_in_test)
-                                    .find_map(|(gf, _)| {
-                                        parsed_by_file.get(gf)?.extraction.symbols.iter().find(|s| {
-                                            s.container.is_none() && s.name == *path_expr
-                                        })
-                                    })
-                            })
+                        EdgeProvenanceKind::ImportedDirectCall
                     };
-
-                    if let Some(tsym) = target_sym_opt {
-                        let allowed = match &tsym.cfg_status {
-                            CfgStatus::Unconditional => true,
-                            CfgStatus::CfgTest => call_in_test,
-                            CfgStatus::CfgUnknown(_) => false,
-                        };
-                        if !allowed {
-                            *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                            ir.unresolved_references.insert(UnresolvedReference {
-                                file: rel.clone(),
-                                enclosing_symbol: Some(call.enclosing_key.clone()),
-                                line: call.line,
-                                kind: UnresolvedRefKind::Call,
-                                raw_target: path_expr.clone(),
-                                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                            });
-                            continue;
+                    edges.insert(IrEdge::new(
+                        call.enclosing_key.clone(),
+                        tsym.key.to_canonical_string(),
+                        RelationKind::Calls,
+                        prov,
+                        rel.to_string(),
+                        call.line,
+                        vec![path_expr.clone()],
+                    ));
+                }
+            }
+            RustCallKind::Method { receiver, method } => {
+                let Some((ty_name, is_dyn)) = call.local_types.get(receiver) else {
+                    continue;
+                };
+                let mut search_files: Vec<String> = vec![rel.to_string()];
+                if let Some((ck, req_t)) = imported_symbols.get(ty_name) {
+                    if !*req_t || call_in_test {
+                        if let Some((tf, _)) = ck.split_once("::") {
+                            if !search_files.contains(&tf.to_string()) {
+                                search_files.push(tf.to_string());
+                            }
                         }
-                        let prov = if is_macro_arg {
-                            EdgeProvenanceKind::RustMacroArgumentCall
-                        } else if path_expr.contains("::") {
-                            EdgeProvenanceKind::RustPathCall
-                        } else if tsym.key.rel_path == *rel {
-                            EdgeProvenanceKind::LexicalDirectCall
-                        } else {
-                            EdgeProvenanceKind::ImportedDirectCall
-                        };
-                        ir.edges.insert(IrEdge::new(
-                            call.enclosing_key.clone(),
-                            tsym.key.to_canonical_string(),
-                            RelationKind::Calls,
-                            prov,
-                            rel.clone(),
-                            call.line,
-                            vec![path_expr.clone()],
-                        ));
                     }
                 }
-                RustCallKind::Method { receiver, method } => {
-                    let Some((ty_name, is_dyn)) = call.local_types.get(receiver) else {
-                        continue;
-                    };
-                    // Find file defining `ty_name`
-                    let mut search_files: Vec<String> = vec![rel.clone()];
-                    if let Some((ck, req_t)) = imported_symbols.get(ty_name) {
-                        if !*req_t || call_in_test {
-                            if let Some((tf, _)) = ck.split_once("::") {
-                                if !search_files.contains(&tf.to_string()) {
-                                    search_files.push(tf.to_string());
-                                }
-                            }
-                        }
+                for (gf, req_t) in &glob_sources {
+                    if (!*req_t || call_in_test) && !search_files.contains(gf) {
+                        search_files.push(gf.clone());
                     }
-                    for (gf, req_t) in &glob_sources {
-                        if (!*req_t || call_in_test) && !search_files.contains(gf) {
-                            search_files.push(gf.clone());
-                        }
-                    }
+                }
 
-                    if *is_dyn {
-                        // Trait interface dispatch ONLY -> Trait.method#trait_method
-                        let mut matches = Vec::new();
-                        for sf in &search_files {
-                            if let Some(spf) = parsed_by_file.get(sf) {
-                                for s in &spf.extraction.symbols {
-                                    if s.container.as_deref() == Some(ty_name.as_str())
-                                        && s.name == *method
-                                        && s.kind == "trait_method"
-                                    {
-                                        matches.push(s);
-                                    }
-                                }
-                            }
-                        }
-                        if matches.len() == 1 {
-                            let s = matches[0];
-                            if matches!(s.cfg_status, CfgStatus::CfgUnknown(_))
-                                || (matches!(s.cfg_status, CfgStatus::CfgTest) && !call_in_test)
-                            {
-                                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                                ir.unresolved_references.insert(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(call.enclosing_key.clone()),
-                                    line: call.line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: format!("{ty_name}::{method}"),
-                                    reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                                });
-                            } else {
-                                ir.edges.insert(IrEdge::new(
-                                    call.enclosing_key.clone(),
-                                    s.key.to_canonical_string(),
-                                    RelationKind::Calls,
-                                    EdgeProvenanceKind::RustTraitInterfaceDispatch,
-                                    rel.clone(),
-                                    call.line,
-                                    vec![format!("{receiver}.{method}")],
-                                ));
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Concrete receiver: inherent method beats trait impl method
-                    let mut inherent_matches = Vec::new();
-                    let mut trait_impl_matches = Vec::new();
+                if *is_dyn {
+                    let mut matches = Vec::new();
                     for sf in &search_files {
                         if let Some(spf) = parsed_by_file.get(sf) {
                             for s in &spf.extraction.symbols {
                                 if s.container.as_deref() == Some(ty_name.as_str())
                                     && s.name == *method
-                                    && s.kind == "method"
+                                    && s.kind == "trait_method"
                                 {
-                                    if s.impl_trait.is_none() {
-                                        inherent_matches.push(s);
-                                    } else {
-                                        trait_impl_matches.push(s);
-                                    }
+                                    matches.push(s);
                                 }
                             }
                         }
                     }
-                    let chosen = if !inherent_matches.is_empty() {
-                        (inherent_matches, EdgeProvenanceKind::ConstructorBindingMethodDispatch)
-                    } else {
-                        (trait_impl_matches, EdgeProvenanceKind::RustTraitMethodDispatch)
-                    };
-                    if chosen.0.len() == 1 {
-                        let s = chosen.0[0];
+                    if matches.len() == 1 {
+                        let s = matches[0];
+                        if s.key.rel_path != *rel {
+                            fdeps.insert(s.key.rel_path.clone());
+                        }
                         if matches!(s.cfg_status, CfgStatus::CfgUnknown(_))
                             || (matches!(s.cfg_status, CfgStatus::CfgTest) && !call_in_test)
                         {
-                            *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                            ir.unresolved_references.insert(UnresolvedReference {
-                                file: rel.clone(),
+                            unresolved_references.insert(UnresolvedReference {
+                                file: rel.to_string(),
                                 enclosing_symbol: Some(call.enclosing_key.clone()),
                                 line: call.line,
                                 kind: UnresolvedRefKind::Call,
@@ -2197,92 +2664,162 @@ fn build_rust_graph(
                                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
                             });
                         } else {
-                            ir.edges.insert(IrEdge::new(
+                            edges.insert(IrEdge::new(
                                 call.enclosing_key.clone(),
                                 s.key.to_canonical_string(),
                                 RelationKind::Calls,
-                                chosen.1,
-                                rel.clone(),
+                                EdgeProvenanceKind::RustTraitInterfaceDispatch,
+                                rel.to_string(),
                                 call.line,
                                 vec![format!("{receiver}.{method}")],
                             ));
                         }
-                    } else if chosen.0.len() > 1 {
-                        *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                        ir.unresolved_references.insert(UnresolvedReference {
-                            file: rel.clone(),
+                    }
+                    continue;
+                }
+
+                let mut inherent_matches = Vec::new();
+                let mut trait_impl_matches = Vec::new();
+                for sf in &search_files {
+                    if let Some(spf) = parsed_by_file.get(sf) {
+                        for s in &spf.extraction.symbols {
+                            if s.container.as_deref() == Some(ty_name.as_str())
+                                && s.name == *method
+                                && s.kind == "method"
+                            {
+                                if s.impl_trait.is_none() {
+                                    inherent_matches.push(s);
+                                } else {
+                                    trait_impl_matches.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                let chosen = if !inherent_matches.is_empty() {
+                    (inherent_matches, EdgeProvenanceKind::ConstructorBindingMethodDispatch)
+                } else {
+                    (trait_impl_matches, EdgeProvenanceKind::RustTraitMethodDispatch)
+                };
+                if chosen.0.len() == 1 {
+                    let s = chosen.0[0];
+                    if s.key.rel_path != *rel {
+                        fdeps.insert(s.key.rel_path.clone());
+                    }
+                    if matches!(s.cfg_status, CfgStatus::CfgUnknown(_))
+                        || (matches!(s.cfg_status, CfgStatus::CfgTest) && !call_in_test)
+                    {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: format!("{ty_name}::{method}"),
-                            reason: UnresolvedRefReason::AmbiguousTarget {
-                                candidates: chosen
-                                    .0
-                                    .into_iter()
-                                    .map(|s| s.key.to_canonical_string())
-                                    .collect(),
-                            },
+                            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
                         });
+                    } else {
+                        edges.insert(IrEdge::new(
+                            call.enclosing_key.clone(),
+                            s.key.to_canonical_string(),
+                            RelationKind::Calls,
+                            chosen.1,
+                            rel.to_string(),
+                            call.line,
+                            vec![format!("{receiver}.{method}")],
+                        ));
                     }
+                } else if chosen.0.len() > 1 {
+                    unresolved_references.insert(UnresolvedReference {
+                        file: rel.to_string(),
+                        enclosing_symbol: Some(call.enclosing_key.clone()),
+                        line: call.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target: format!("{ty_name}::{method}"),
+                        reason: UnresolvedRefReason::AmbiguousTarget {
+                            candidates: chosen
+                                .0
+                                .into_iter()
+                                .map(|s| s.key.to_canonical_string())
+                                .collect(),
+                        },
+                    });
                 }
             }
         }
+    }
 
-        if let Some(pkg) = owner_pkg {
-            if let Some(ref err) = pkg.unsupported_manifest {
-                *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
-                ir.unresolved_references.insert(UnresolvedReference {
-                    file: rel.clone(),
-                    enclosing_symbol: Some(mod_ck),
-                    line: 1,
-                    kind: UnresolvedRefKind::Import,
-                    raw_target: "Cargo.toml".to_string(),
-                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                        detail: err.clone(),
-                    },
-                });
-            }
+    if let Some(pkg) = owner_pkg {
+        if let Some(ref err) = pkg.unsupported_manifest {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(mod_ck),
+                line: 1,
+                kind: UnresolvedRefKind::Import,
+                raw_target: "Cargo.toml".to_string(),
+                reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                    detail: err.clone(),
+                },
+            });
         }
-
-        ir.dependencies.forward_deps.insert(rel.clone(), fdeps);
     }
 
-    unresolved_counts.clear();
-    for u in &ir.unresolved_references {
-        *unresolved_counts.entry(u.file.clone()).or_insert(0) += 1;
-    }
+    fdeps.remove(rel);
 
-    for (rel, pf) in &parsed_by_file {
-        let mut cap = pf.extraction.capability.clone();
-        cap.unresolved_references = unresolved_counts.get(rel).copied().unwrap_or(0);
-        let has_glob = pf.uses.iter().any(|u| u.is_glob);
-        let completeness = if pf.extraction.parse_error_count > 0
-            || has_glob
-            || pf.has_impl_or_trait
-            || pf.has_macro_or_cfg_unknown
-        {
-            IrResolutionCompleteness::ConservativeApproximate
-        } else {
-            IrResolutionCompleteness::Complete
-        };
-        ir.files.insert(
-            rel.clone(),
-            FileIrSummary {
-                rel_path: rel.clone(),
-                module_name: pf.extraction.module_name.clone(),
-                content_blake3: pf.content_blake3.clone(),
-                body_fp: pf.body_fp.clone(),
-                resolution_fp: pf.resolution_fp.clone(),
-                resolution_completeness: completeness,
-                has_wildcard_import: has_glob,
-                parse_error_count: pf.extraction.parse_error_count,
-                capability: cap,
-            },
-        );
-    }
+    let mut cap = pf.extraction.capability.clone();
+    cap.unresolved_references = unresolved_references.len() as u32;
+    let has_glob = pf.uses.iter().any(|u| u.is_glob);
+    let completeness = if rust_is_approx(pf) {
+        IrResolutionCompleteness::ConservativeApproximate
+    } else {
+        IrResolutionCompleteness::Complete
+    };
 
+    let summary = FileIrSummary {
+        rel_path: rel.to_string(),
+        module_name: pf.extraction.module_name.clone(),
+        content_blake3: pf.content_blake3.clone(),
+        body_fp: pf.body_fp.clone(),
+        resolution_fp,
+        resolution_completeness: completeness,
+        has_wildcard_import: has_glob,
+        parse_error_count: pf.extraction.parse_error_count,
+        capability: cap,
+    };
+
+    ResolvedRustFile {
+        summary,
+        nodes,
+        edges,
+        unresolved_references,
+        forward_file_deps: fdeps,
+        unresolved_waiters,
+        probed_targets: probes,
+        probed_mod_edges,
+    }
+}
+
+fn assemble_rust_graph(files: &BTreeMap<String, RustFileCacheEntry>) -> GraphIr {
     let _ = MAX_EXPORT_DEPTH;
+    let mut ir = GraphIr::default();
+    for (rel, entry) in files {
+        ir.files.insert(rel.clone(), entry.resolved.summary.clone());
+        for node in &entry.resolved.nodes {
+            ir.nodes.insert(node.canonical_key.clone(), node.clone());
+        }
+        ir.edges.extend(entry.resolved.edges.iter().cloned());
+        ir.unresolved_references
+            .extend(entry.resolved.unresolved_references.iter().cloned());
+        ir.dependencies
+            .forward_deps
+            .insert(rel.clone(), entry.resolved.forward_file_deps.clone());
+        for w in &entry.resolved.unresolved_waiters {
+            ir.dependencies
+                .unresolved_module_waiters
+                .entry(w.clone())
+                .or_default()
+                .insert(rel.clone());
+        }
+    }
     ir.dependencies.rebuild_from_forward();
-    ir.validate_invariants()?;
-    Ok(ir)
+    ir
 }

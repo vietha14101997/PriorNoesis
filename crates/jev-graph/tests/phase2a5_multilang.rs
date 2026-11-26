@@ -1124,8 +1124,8 @@ fn p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence() {
     assert!(rep_noop.reresolved_files.is_empty());
     assert_eq!(rep_noop.unchanged_reused_files.len(), 5);
 
-    // T21a: Edit in pure.ts -> truthful conservative full-partition rebuild for TS/JS,
-    // while untouched Rust partition (`r.rs`) is genuinely reused.
+    // T21a (Q6): Edit in pure.ts -> sound W1 per-file incremental reuse:
+    // only pure.ts is reparsed/reresolved; a.ts, b.ts, c.ts, and r.rs are all reused.
     let mut u1 = BTreeMap::new();
     u1.insert(
         "pure.ts".to_string(),
@@ -1135,13 +1135,14 @@ fn p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence() {
     let rep1 = inc
         .apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
-    assert!(rep1.conservative_fallback_triggered);
-    for ts_f in ["a.ts", "b.ts", "c.ts", "pure.ts"] {
-        assert!(rep1.reparsed_files.contains(ts_f));
-        assert!(rep1.reresolved_files.contains(ts_f));
-        assert!(!rep1.unchanged_reused_files.contains(ts_f));
+    assert!(!rep1.conservative_fallback_triggered);
+    assert_eq!(rep1.parsed_file_count, 1);
+    assert_eq!(rep1.resolved_file_count, 1);
+    assert!(rep1.reparsed_files.contains("pure.ts") && rep1.reparsed_files.len() == 1);
+    assert!(rep1.reresolved_files.contains("pure.ts") && rep1.reresolved_files.len() == 1);
+    for reused in ["a.ts", "b.ts", "c.ts", "r.rs"] {
+        assert!(rep1.unchanged_reused_files.contains(reused));
     }
-    assert!(rep1.unchanged_reused_files.contains("r.rs"));
     let full1 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
     assert_eq!(inc.graph(), full1.graph(), "body-only incremental must equal full rebuild");
 

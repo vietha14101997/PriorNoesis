@@ -338,6 +338,24 @@ pub enum InvalidationReason {
     MissingModuleAppeared,
     ModuleResolutionPrecedenceChanged,
     TransitiveReverseDependent,
+    BuildManifestChanged,
+    ProbedCandidateChanged,
+    ClosureUnprovenFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeOutcome {
+    Positive,
+    Negative,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProbedTarget {
+    pub specifier: String,
+    pub probed_rel_path: String,
+    pub outcome: ProbeOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +372,115 @@ pub struct IncrementalUpdateReport {
     pub unchanged_reused_files: BTreeSet<String>,
     pub invalidations: Vec<FileInvalidationRecord>,
     pub conservative_fallback_triggered: bool,
+    #[serde(default)]
+    pub parsed_file_count: u64,
+    #[serde(default)]
+    pub parse_reused_file_count: u64,
+    #[serde(default)]
+    pub resolved_file_count: u64,
+    #[serde(default)]
+    pub fully_reused_file_count: u64,
+    #[serde(default)]
+    pub parser_init_count: u64,
+    #[serde(default)]
+    pub parse_call_count: u64,
+    #[serde(default)]
+    pub partition_resolve_fallbacks: u64,
+    #[serde(default)]
+    pub partition_parse_fallbacks: u64,
+}
+
+impl IncrementalUpdateReport {
+    pub fn merge_from(&mut self, other: IncrementalUpdateReport) {
+        self.reparsed_files.extend(other.reparsed_files);
+        self.reresolved_files.extend(other.reresolved_files);
+        self.removed_files.extend(other.removed_files);
+        self.unchanged_reused_files
+            .extend(other.unchanged_reused_files);
+        self.invalidations.extend(other.invalidations);
+        self.conservative_fallback_triggered |= other.conservative_fallback_triggered;
+        self.parsed_file_count += other.parsed_file_count;
+        self.parse_reused_file_count += other.parse_reused_file_count;
+        self.resolved_file_count += other.resolved_file_count;
+        self.fully_reused_file_count += other.fully_reused_file_count;
+        self.parser_init_count += other.parser_init_count;
+        self.parse_call_count += other.parse_call_count;
+        self.partition_resolve_fallbacks += other.partition_resolve_fallbacks;
+        self.partition_parse_fallbacks += other.partition_parse_fallbacks;
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn hash_frame(h: &mut blake3::Hasher, tag: &[u8], data: &[u8]) {
+    h.update(&(tag.len() as u32).to_le_bytes());
+    h.update(tag);
+    h.update(&(data.len() as u32).to_le_bytes());
+    h.update(data);
+}
+
+#[allow(dead_code)]
+pub(crate) fn framed_blake3_128_pair(
+    file_resolution_fp: &str,
+    effective_manifest_fp: &str,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_frame(&mut h, b"FRFP", file_resolution_fp.as_bytes());
+    hash_frame(&mut h, b"EMFP", effective_manifest_fp.as_bytes());
+    hex::encode(&h.finalize().as_bytes()[..16])
+}
+
+#[allow(dead_code)]
+pub(crate) fn union_dependency_index(
+    old_deps: &ReverseDependencyIndex,
+    new_deps: &ReverseDependencyIndex,
+) -> ReverseDependencyIndex {
+    let mut u = ReverseDependencyIndex::default();
+    for (k, v) in &old_deps.forward_deps {
+        u.forward_deps
+            .entry(k.clone())
+            .or_default()
+            .extend(v.iter().cloned());
+    }
+    for (k, v) in &new_deps.forward_deps {
+        u.forward_deps
+            .entry(k.clone())
+            .or_default()
+            .extend(v.iter().cloned());
+    }
+    u.rebuild_from_forward();
+    u
+}
+
+#[allow(dead_code)]
+pub(crate) fn verify_p1_ir_01_postcondition(
+    old_deps: &ReverseDependencyIndex,
+    new_deps: &ReverseDependencyIndex,
+    approx_changed_files: &BTreeSet<String>,
+    surviving_files: &BTreeSet<String>,
+    report: &IncrementalUpdateReport,
+) -> Result<(), IrInvariantError> {
+    if !approx_changed_files.is_empty() && !report.conservative_fallback_triggered {
+        let first = approx_changed_files.iter().next().cloned().unwrap_or_default();
+        return Err(IrInvariantError::ConservativeInvalidationViolated {
+            changed_file: first.clone(),
+            missed_dependent: first,
+        });
+    }
+    for changed in approx_changed_files {
+        for dep in old_deps
+            .transitive_dependents(changed)
+            .into_iter()
+            .chain(new_deps.transitive_dependents(changed))
+        {
+            if surviving_files.contains(&dep) && !report.reresolved_files.contains(&dep) {
+                return Err(IrInvariantError::ConservativeInvalidationViolated {
+                    changed_file: changed.clone(),
+                    missed_dependent: dep,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

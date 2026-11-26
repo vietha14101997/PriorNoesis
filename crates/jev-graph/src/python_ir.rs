@@ -3,9 +3,10 @@ use crate::ast_v2::{
     AstTokenClass,
 };
 use crate::ir::{
-    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
-    InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError, IrNode,
-    IrResolutionCompleteness, NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind,
+    union_dependency_index, verify_p1_ir_01_postcondition as ir_verify_p1_ir_01, EdgeProvenanceKind,
+    FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
+    IrEdge, IrIdentityStability, IrInvariantError, IrNode, IrResolutionCompleteness,
+    NodeIdentityKind, ProbeOutcome, ProbedTarget, ReverseDependencyIndex, UnresolvedRefKind,
     UnresolvedRefReason, UnresolvedReference,
 };
 use crate::python::{
@@ -1330,6 +1331,7 @@ struct ResolvedFileIr {
     unresolved_references: BTreeSet<UnresolvedReference>,
     forward_file_deps: BTreeSet<String>,
     unresolved_module_deps: BTreeSet<String>,
+    probed_targets: BTreeSet<ProbedTarget>,
 }
 
 #[derive(Debug, Clone)]
@@ -4796,6 +4798,22 @@ fn resolve_file(
         capability,
     };
 
+    let mut probed_targets = BTreeSet::new();
+    for dep in &forward_file_deps {
+        probed_targets.insert(ProbedTarget {
+            specifier: dep.clone(),
+            probed_rel_path: dep.clone(),
+            outcome: ProbeOutcome::Positive,
+        });
+    }
+    for m in &unresolved_module_deps {
+        probed_targets.insert(ProbedTarget {
+            specifier: m.clone(),
+            probed_rel_path: m.clone(),
+            outcome: ProbeOutcome::Negative,
+        });
+    }
+
     ResolvedFileIr {
         summary,
         nodes,
@@ -4803,6 +4821,7 @@ fn resolve_file(
         unresolved_references: unresolved,
         forward_file_deps,
         unresolved_module_deps,
+        probed_targets,
     }
 }
 
@@ -4862,6 +4881,7 @@ fn assemble_graph_ir(files: &BTreeMap<String, FileIrCacheEntry>) -> GraphIr {
     ir
 }
 
+#[allow(dead_code)]
 fn verify_p1_ir_01_postcondition(
     old_deps: &ReverseDependencyIndex,
     approx_body_changed_files: &BTreeSet<String>,
@@ -4926,6 +4946,7 @@ impl PythonGraphBuilder {
                 unresolved_references: BTreeSet::new(),
                 forward_file_deps: BTreeSet::new(),
                 unresolved_module_deps: BTreeSet::new(),
+                probed_targets: BTreeSet::new(),
             };
             parsed_map.insert(
                 norm,
@@ -4995,16 +5016,26 @@ impl PythonGraphBuilder {
         let mut approx_body_changed: BTreeSet<String> = BTreeSet::new();
         let mut rev_invalidate_seeds: BTreeSet<String> = BTreeSet::new();
         let mut changed_module_keys: BTreeSet<String> = BTreeSet::new();
+        let mut added_or_deleted_paths: BTreeSet<String> = BTreeSet::new();
 
         for raw_del in deleted {
             let norm = normalize_rel_path(raw_del);
-            if next_files.remove(&norm).is_some() {
+            if let Some(removed) = next_files.remove(&norm) {
+                added_or_deleted_paths.insert(norm.clone());
                 report.removed_files.insert(norm.clone());
-                rev_invalidate_seeds.insert(norm);
+                rev_invalidate_seeds.insert(norm.clone());
+                if removed.resolved.summary.resolution_completeness
+                    == IrResolutionCompleteness::ConservativeApproximate
+                {
+                    report.conservative_fallback_triggered = true;
+                    approx_body_changed.insert(norm);
+                }
             }
         }
 
         let mut py_parser: Option<Parser> = None;
+        let mut local_parser_inits: u64 = 0;
+        let mut local_parse_calls: u64 = 0;
         for (raw_path, bytes) in updated {
             let norm = normalize_rel_path(raw_path);
             let new_hash = hex::encode(blake3::hash(bytes).as_bytes());
@@ -5012,7 +5043,11 @@ impl PythonGraphBuilder {
                 if existing.parsed.content_blake3 == new_hash {
                     continue;
                 }
-                let parser_ref = py_parser.get_or_insert_with(crate::python::new_python_parser);
+                let parser_ref = py_parser.get_or_insert_with(|| {
+                    local_parser_inits += 1;
+                    crate::python::new_python_parser()
+                });
+                local_parse_calls += 1;
                 let new_parsed = parse_python_file_ir_with_parser(&norm, bytes, parser_ref);
                 report.reparsed_files.insert(norm.clone());
                 dirty_resolve.insert(norm.clone());
@@ -5041,7 +5076,12 @@ impl PythonGraphBuilder {
                     },
                 );
             } else {
-                let parser_ref = py_parser.get_or_insert_with(crate::python::new_python_parser);
+                added_or_deleted_paths.insert(norm.clone());
+                let parser_ref = py_parser.get_or_insert_with(|| {
+                    local_parser_inits += 1;
+                    crate::python::new_python_parser()
+                });
+                local_parse_calls += 1;
                 let new_parsed = parse_python_file_ir_with_parser(&norm, bytes, parser_ref);
                 report.reparsed_files.insert(norm.clone());
                 dirty_resolve.insert(norm.clone());
@@ -5068,6 +5108,7 @@ impl PythonGraphBuilder {
                     unresolved_references: BTreeSet::new(),
                     forward_file_deps: BTreeSet::new(),
                     unresolved_module_deps: BTreeSet::new(),
+                    probed_targets: BTreeSet::new(),
                 };
                 next_files.insert(
                     norm,
@@ -5121,6 +5162,26 @@ impl PythonGraphBuilder {
             }
         }
 
+        // Wake up files whose probed_targets intersect added/deleted paths
+        if !added_or_deleted_paths.is_empty() {
+            for (rel, entry) in &self.files {
+                if next_files.contains_key(rel)
+                    && entry
+                        .resolved
+                        .probed_targets
+                        .iter()
+                        .any(|pt| added_or_deleted_paths.contains(&pt.probed_rel_path))
+                {
+                    dirty_resolve.insert(rel.clone());
+                    rev_invalidate_seeds.insert(rel.clone());
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::ProbedCandidateChanged);
+                }
+            }
+        }
+
         // Precedence-changed seed files & their transitive dependents
         for pseed in &precedence_seed_files {
             if next_files.contains_key(pseed) {
@@ -5153,15 +5214,73 @@ impl PythonGraphBuilder {
             }
         }
 
-        let snapshot = next_files.clone();
-        for path in next_files.keys().cloned().collect::<Vec<_>>() {
-            if dirty_resolve.contains(&path) {
-                if let Some(entry) = next_files.get_mut(&path) {
+        // Fixed-point resolution loop over old_deps U new_deps
+        let max_iters = next_files.len().min(64) + 1;
+        let mut resolved_once: BTreeSet<String> = BTreeSet::new();
+        let mut iters = 0usize;
+        let mut force_partition_resolve = false;
+        loop {
+            let to_resolve: Vec<String> = dirty_resolve
+                .iter()
+                .filter(|f| !resolved_once.contains(*f) && next_files.contains_key(*f))
+                .cloned()
+                .collect();
+            if to_resolve.is_empty() {
+                break;
+            }
+            iters += 1;
+            if iters > max_iters {
+                force_partition_resolve = true;
+                report.conservative_fallback_triggered = true;
+                break;
+            }
+
+            let snapshot = next_files.clone();
+            let mut iter_new_deps = ReverseDependencyIndex::default();
+            for path in &to_resolve {
+                if let Some(entry) = next_files.get_mut(path) {
                     entry.resolved = resolve_file(&entry.parsed, &snapshot, &mod_index);
+                    if !entry.resolved.forward_file_deps.is_empty() {
+                        iter_new_deps
+                            .forward_deps
+                            .insert(path.clone(), entry.resolved.forward_file_deps.clone());
+                    }
+                    report.reresolved_files.insert(path.clone());
                 }
-                report.reresolved_files.insert(path);
-            } else {
-                report.unchanged_reused_files.insert(path);
+                resolved_once.insert(path.clone());
+            }
+
+            let union_deps = union_dependency_index(&old_deps, &iter_new_deps);
+            for path in &to_resolve {
+                if rev_invalidate_seeds.contains(path) || approx_body_changed.contains(path) {
+                    for dep in union_deps.transitive_dependents(path) {
+                        if next_files.contains_key(&dep) && dirty_resolve.insert(dep.clone()) {
+                            invalidation_map
+                                .entry(dep)
+                                .or_default()
+                                .insert(InvalidationReason::TransitiveReverseDependent);
+                        }
+                    }
+                }
+            }
+        }
+
+        if force_partition_resolve {
+            report.partition_resolve_fallbacks = 1;
+            let snapshot = next_files.clone();
+            for (path, entry) in &mut next_files {
+                entry.resolved = resolve_file(&entry.parsed, &snapshot, &mod_index);
+                report.reresolved_files.insert(path.clone());
+                invalidation_map
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(InvalidationReason::ClosureUnprovenFallback);
+            }
+        }
+
+        for path in next_files.keys() {
+            if !report.reresolved_files.contains(path) {
+                report.unchanged_reused_files.insert(path.clone());
             }
         }
 
@@ -5170,8 +5289,24 @@ impl PythonGraphBuilder {
             .map(|(file, reasons)| FileInvalidationRecord { file, reasons })
             .collect();
 
-        verify_p1_ir_01_postcondition(&old_deps, &approx_body_changed, &next_files, &report)?;
+        report.parsed_file_count = report.reparsed_files.len() as u64;
+        report.resolved_file_count = report.reresolved_files.len() as u64;
+        report.fully_reused_file_count = report.unchanged_reused_files.len() as u64;
+        report.parse_reused_file_count = next_files
+            .len()
+            .saturating_sub(report.reparsed_files.len()) as u64;
+        report.parser_init_count = local_parser_inits;
+        report.parse_call_count = local_parse_calls;
+
         let next_graph = assemble_graph_ir(&next_files);
+        let surviving_files: BTreeSet<String> = next_files.keys().cloned().collect();
+        ir_verify_p1_ir_01(
+            &old_deps,
+            &next_graph.dependencies,
+            &approx_body_changed,
+            &surviving_files,
+            &report,
+        )?;
         next_graph.validate_invariants()?;
         post_check(&next_graph)?;
 
