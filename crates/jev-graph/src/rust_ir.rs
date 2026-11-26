@@ -7,6 +7,7 @@ use crate::rust_lang::{
     classify_cfg_attrs, extract_rust_file, normalize_rust_rel_path, CfgStatus, RustFileExtraction,
     RustParseStatus,
 };
+use crate::workspace_ir::is_rust_manifest;
 use crate::RelationKind;
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -290,10 +291,11 @@ enum TargetKind {
     OrphanOrUnknown,
 }
 
-#[derive(Debug, Clone)]
-struct DepTarget {
-    crate_id: String, // pkg_dir of target crate
-    unsupported: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DepResolution {
+    Local(String), // pkg_dir of verified target crate
+    External,      // declared non-local dependency (e.g. registry)
+    Unsupported,
 }
 
 #[derive(Debug, Clone)]
@@ -303,9 +305,9 @@ struct CratePkg {
     bin_roots: Vec<String>,
     test_roots: Vec<String>,
     build_root: Option<String>,
-    normal_deps: BTreeMap<String, DepTarget>,
-    dev_deps: BTreeMap<String, DepTarget>,
-    build_deps: BTreeMap<String, DepTarget>,
+    normal_deps: BTreeMap<String, DepResolution>,
+    test_deps: BTreeMap<String, DepResolution>,
+    build_deps: BTreeMap<String, DepResolution>,
     cfg_unknown_deps: BTreeSet<String>,
     unsupported_manifest: Option<String>,
 }
@@ -992,7 +994,7 @@ fn parse_rust_file(
         res_h.update(im.type_name.as_bytes());
     }
     for (mp, mbytes) in manifests {
-        if mp.ends_with("Cargo.toml") {
+        if is_rust_manifest(mp) {
             res_h.update(mp.as_bytes());
             res_h.update(blake3::hash(mbytes).as_bytes());
         }
@@ -1048,7 +1050,10 @@ impl RustGraphBuilder {
         }
         let mut norm_manifests = BTreeMap::new();
         for (p, b) in manifests {
-            norm_manifests.insert(normalize_rust_rel_path(p), b.clone());
+            let np = normalize_rust_rel_path(p);
+            if is_rust_manifest(&np) {
+                norm_manifests.insert(np, b.clone());
+            }
         }
         let graph = build_rust_graph(&norm_sources, &norm_manifests)?;
         Ok(Self {
@@ -1070,10 +1075,16 @@ impl RustGraphBuilder {
         let mut report = IncrementalUpdateReport::default();
 
         for p in removed_manifests {
-            next_manifests.remove(&normalize_rust_rel_path(p));
+            let np = normalize_rust_rel_path(p);
+            if is_rust_manifest(&np) {
+                next_manifests.remove(&np);
+            }
         }
         for (p, b) in updated_manifests {
-            next_manifests.insert(normalize_rust_rel_path(p), b.clone());
+            let np = normalize_rust_rel_path(p);
+            if is_rust_manifest(&np) {
+                next_manifests.insert(np, b.clone());
+            }
         }
         let manifest_changed = next_manifests != self.manifests;
 
@@ -1164,7 +1175,7 @@ fn discover_crates(
     let mut parsed_cargos = BTreeMap::new();
 
     for (path, bytes) in manifests {
-        if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
+        if is_rust_manifest(path) {
             let pkg_dir = parent_rel_dir(path);
             let parsed = match std::str::from_utf8(bytes) {
                 Ok(s) => parse_static_cargo_toml(s),
@@ -1202,7 +1213,7 @@ fn discover_crates(
                 test_roots: Vec::new(),
                 build_root: None,
                 normal_deps: BTreeMap::new(),
-                dev_deps: BTreeMap::new(),
+                test_deps: BTreeMap::new(),
                 build_deps: BTreeMap::new(),
                 cfg_unknown_deps: BTreeSet::new(),
                 unsupported_manifest: None,
@@ -1282,83 +1293,47 @@ fn discover_crates(
                         .any(|m| member_matches_pkg_dir(ws_dir, m, pkg_dir))
             });
 
-        let resolve_deps = |raw_deps: &BTreeMap<String, DepSpec>| -> BTreeMap<String, DepTarget> {
-            let mut out: BTreeMap<String, DepTarget> = BTreeMap::new();
+        let resolve_deps = |raw_deps: &BTreeMap<String, DepSpec>| -> BTreeMap<String, DepResolution> {
+            let mut alias_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for raw_key in raw_deps.keys() {
+                *alias_counts.entry(raw_key.replace('-', "_")).or_insert(0) += 1;
+            }
+
+            let mut out: BTreeMap<String, DepResolution> = BTreeMap::new();
             for (raw_key, sp) in raw_deps {
                 let rust_alias = raw_key.replace('-', "_");
-                if let std::collections::btree_map::Entry::Occupied(mut e) =
-                    out.entry(rust_alias.clone())
-                {
-                    e.insert(DepTarget {
-                        crate_id: String::new(),
-                        unsupported: true,
-                    });
+                if alias_counts.get(&rust_alias).copied().unwrap_or(0) > 1 {
+                    out.insert(rust_alias, DepResolution::Unsupported);
                     continue;
                 }
                 if sp.unsupported || (sp.workspace && sp.path.is_some()) {
-                    out.insert(
-                        rust_alias,
-                        DepTarget {
-                            crate_id: String::new(),
-                            unsupported: true,
-                        },
-                    );
+                    out.insert(rust_alias, DepResolution::Unsupported);
                     continue;
                 }
 
                 let (eff_base_dir, eff_path, expected_raw_pkg) = if sp.workspace {
                     let Some((ws_dir, ws_pc)) = enclosing_ws else {
-                        out.insert(
-                            rust_alias,
-                            DepTarget {
-                                crate_id: String::new(),
-                                unsupported: true,
-                            },
-                        );
+                        out.insert(rust_alias, DepResolution::Unsupported);
                         continue;
                     };
                     let ws_lookup = sp.raw_target_pkg.as_deref().unwrap_or(raw_key.as_str());
                     if ws_pc.duplicate_workspace_deps.contains(ws_lookup) {
-                        out.insert(
-                            rust_alias,
-                            DepTarget {
-                                crate_id: String::new(),
-                                unsupported: true,
-                            },
-                        );
+                        out.insert(rust_alias, DepResolution::Unsupported);
                         continue;
                     }
                     let Some(wsp) = ws_pc.workspace_deps.get(ws_lookup) else {
-                        out.insert(
-                            rust_alias,
-                            DepTarget {
-                                crate_id: String::new(),
-                                unsupported: true,
-                            },
-                        );
+                        out.insert(rust_alias, DepResolution::Unsupported);
                         continue;
                     };
                     if wsp.unsupported {
-                        out.insert(
-                            rust_alias,
-                            DepTarget {
-                                crate_id: String::new(),
-                                unsupported: true,
-                            },
-                        );
+                        out.insert(rust_alias, DepResolution::Unsupported);
                         continue;
                     }
                     if sp.raw_target_pkg.is_some()
                         && wsp.raw_target_pkg.is_some()
                         && sp.raw_target_pkg != wsp.raw_target_pkg
                     {
-                        out.insert(
-                            rust_alias,
-                            DepTarget {
-                                crate_id: String::new(),
-                                unsupported: true,
-                            },
-                        );
+                        out.insert(rust_alias, DepResolution::Unsupported);
                         continue;
                     }
                     let expected = wsp.raw_target_pkg.as_deref().unwrap_or(ws_lookup);
@@ -1378,28 +1353,52 @@ fn discover_crates(
                         }
                     });
                     if let Some(target_dir) = verified_target {
-                        out.insert(
-                            rust_alias,
-                            DepTarget {
-                                crate_id: target_dir,
-                                unsupported: false,
-                            },
-                        );
+                        out.insert(rust_alias, DepResolution::Local(target_dir));
                     } else {
                         // Explicit path dependency that cannot be verified (missing path or
                         // raw package identity mismatch) MUST fail closed — never fall back by name.
-                        out.insert(
-                            rust_alias,
-                            DepTarget {
-                                crate_id: String::new(),
-                                unsupported: true,
-                            },
-                        );
+                        out.insert(rust_alias, DepResolution::Unsupported);
                     }
+                } else {
+                    // Preserve occupancy for registry-only / non-local declarations so they
+                    // participate in normalized alias collision and test-context checks.
+                    out.insert(rust_alias, DepResolution::External);
                 }
             }
             out
         };
+
+        let normal_deps = resolve_deps(&pc.normal_deps);
+        let dev_deps = resolve_deps(&pc.dev_deps);
+        let build_deps = resolve_deps(&pc.build_deps);
+
+        let mut test_raw_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for raw_key in pc.normal_deps.keys().chain(pc.dev_deps.keys()) {
+            test_raw_keys
+                .entry(raw_key.replace('-', "_"))
+                .or_default()
+                .insert(raw_key.clone());
+        }
+        let mut test_deps: BTreeMap<String, DepResolution> = BTreeMap::new();
+        for (alias, raw_keys) in test_raw_keys {
+            if raw_keys.len() > 1 {
+                test_deps.insert(alias, DepResolution::Unsupported);
+                continue;
+            }
+            let res = match (normal_deps.get(&alias), dev_deps.get(&alias)) {
+                (Some(nr), Some(dr)) => {
+                    if nr == dr && matches!(nr, DepResolution::Local(_) | DepResolution::External) {
+                        nr.clone()
+                    } else {
+                        DepResolution::Unsupported
+                    }
+                }
+                (Some(nr), None) => nr.clone(),
+                (None, Some(dr)) => dr.clone(),
+                (None, None) => unreachable!(),
+            };
+            test_deps.insert(alias, res);
+        }
 
         crates.insert(
             pkg_dir.clone(),
@@ -1409,9 +1408,9 @@ fn discover_crates(
                 bin_roots,
                 test_roots,
                 build_root,
-                normal_deps: resolve_deps(&pc.normal_deps),
-                dev_deps: resolve_deps(&pc.dev_deps),
-                build_deps: resolve_deps(&pc.build_deps),
+                normal_deps,
+                test_deps,
+                build_deps,
                 cfg_unknown_deps: pc.cfg_unknown_deps.clone(),
                 unsupported_manifest: pc.unsupported_syntax.clone(),
             },
@@ -1747,23 +1746,31 @@ fn build_rust_graph(
                             continue;
                         }
                         let dep_opt = match tk {
-                            TargetKind::Normal => pkg
-                                .normal_deps
-                                .get(other)
-                                .or_else(|| use_in_test.then(|| pkg.dev_deps.get(other)).flatten()),
+                            TargetKind::Normal => {
+                                if use_in_test {
+                                    pkg.test_deps.get(other)
+                                } else {
+                                    pkg.normal_deps.get(other)
+                                }
+                            }
                             TargetKind::IntegrationTest => {
-                                if other == pkg.crate_name {
+                                if other == pkg.crate_name
+                                    && !matches!(
+                                        pkg.test_deps.get(other),
+                                        Some(DepResolution::Unsupported)
+                                    )
+                                {
                                     cur_file_opt = pkg.lib_root.clone();
                                     None
                                 } else {
-                                    pkg.normal_deps.get(other).or_else(|| pkg.dev_deps.get(other))
+                                    pkg.test_deps.get(other)
                                 }
                             }
                             TargetKind::BuildScript => pkg.build_deps.get(other),
                             TargetKind::OrphanOrUnknown => None,
                         };
-                        if let Some(dep) = dep_opt {
-                            if dep.unsupported {
+                        match dep_opt {
+                            Some(DepResolution::Unsupported) => {
                                 *unresolved_counts.entry(rel.clone()).or_insert(0) += 1;
                                 ir.unresolved_references.insert(UnresolvedReference {
                                     file: rel.clone(),
@@ -1772,14 +1779,17 @@ fn build_rust_graph(
                                     kind: UnresolvedRefKind::Import,
                                     raw_target: other.to_string(),
                                     reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                                        detail: format!("unsupported dep spec '{other}'"),
+                                        detail: format!("unsupported or ambiguous dep spec '{other}'"),
                                     },
                                 });
                                 continue;
                             }
-                            if let Some(target_pkg) = crates.get(&dep.crate_id) {
-                                cur_file_opt = target_pkg.lib_root.clone();
+                            Some(DepResolution::Local(crate_id)) => {
+                                if let Some(target_pkg) = crates.get(crate_id) {
+                                    cur_file_opt = target_pkg.lib_root.clone();
+                                }
                             }
+                            Some(DepResolution::External) | None => {}
                         }
                     }
                     if cur_file_opt.is_none() {

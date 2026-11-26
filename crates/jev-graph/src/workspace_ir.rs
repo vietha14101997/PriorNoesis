@@ -16,8 +16,36 @@ fn normalize_ws_rel_path(rel: &str) -> String {
     rel.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
-fn is_rust_manifest(rel: &str) -> bool {
-    rel == "Cargo.toml" || rel.ends_with("/Cargo.toml")
+#[allow(dead_code)]
+pub(crate) fn is_rust_manifest(rel: &str) -> bool {
+    let p = normalize_ws_rel_path(rel);
+    let fname = p.rsplit('/').next().unwrap_or(p.as_str());
+    fname == "Cargo.toml"
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_ts_js_manifest(rel: &str) -> bool {
+    let p = normalize_ws_rel_path(rel);
+    let fname = p.rsplit('/').next().unwrap_or(p.as_str());
+    matches!(fname, "tsconfig.json" | "jsconfig.json" | "package.json")
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn project_ts_js_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    manifests
+        .iter()
+        .filter(|(k, _)| is_ts_js_manifest(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+#[cfg(feature = "lang-rust")]
+fn project_rust_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    manifests
+        .iter()
+        .filter(|(k, _)| is_rust_manifest(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -130,9 +158,10 @@ impl WorkspaceGraphBuilder {
                     .is_some()
             });
             if has_enabled {
+                let ts_manifests = project_ts_js_manifests(&norm_manifests);
                 Some(TsJsGraphBuilder::build_full_from_map_with_manifests(
                     &ts_js_sources,
-                    &norm_manifests,
+                    &ts_manifests,
                 )?)
             } else {
                 None
@@ -143,9 +172,10 @@ impl WorkspaceGraphBuilder {
         let rust_builder = if rust_sources.is_empty() {
             None
         } else {
+            let rs_manifests = project_rust_manifests(&norm_manifests);
             Some(RustGraphBuilder::build_full_from_map_with_manifests(
                 &rust_sources,
-                &norm_manifests,
+                &rs_manifests,
             )?)
         };
 
@@ -276,7 +306,7 @@ impl WorkspaceGraphBuilder {
                 if is_rust_manifest(&p) {
                     rs_manifest_changed = true;
                     rs_rem_manifests.insert(p);
-                } else {
+                } else if is_ts_js_manifest(&p) {
                     ts_manifest_changed = true;
                     ts_rem_manifests.insert(p);
                 }
@@ -285,12 +315,15 @@ impl WorkspaceGraphBuilder {
         for (raw_p, bytes) in updated_manifests {
             let p = normalize_ws_rel_path(raw_p);
             let changed = next_manifests.get(&p) != Some(bytes);
-            next_manifests.insert(p.clone(), bytes.clone());
-            if changed {
-                if is_rust_manifest(&p) {
+            if is_rust_manifest(&p) {
+                next_manifests.insert(p.clone(), bytes.clone());
+                if changed {
                     rs_manifest_changed = true;
                     rs_upd_manifests.insert(p, bytes.clone());
-                } else {
+                }
+            } else if is_ts_js_manifest(&p) {
+                next_manifests.insert(p.clone(), bytes.clone());
+                if changed {
                     ts_manifest_changed = true;
                     ts_upd_manifests.insert(p, bytes.clone());
                 }
@@ -392,9 +425,10 @@ impl WorkspaceGraphBuilder {
                         next_ts_js = None;
                     }
                 } else if ts_has_enabled_upd {
+                    let ts_manifests = project_ts_js_manifests(&next_manifests);
                     let b = TsJsGraphBuilder::build_full_from_map_with_manifests(
                         &ts_upd,
-                        &next_manifests,
+                        &ts_manifests,
                     )?;
                     combined.conservative_fallback_triggered = true;
                     for f in b.graph().files.keys() {
@@ -435,8 +469,9 @@ impl WorkspaceGraphBuilder {
                     next_rust = None;
                 }
             } else if !rs_upd.is_empty() {
+                let rs_manifests = project_rust_manifests(&next_manifests);
                 let b =
-                    RustGraphBuilder::build_full_from_map_with_manifests(&rs_upd, &next_manifests)?;
+                    RustGraphBuilder::build_full_from_map_with_manifests(&rs_upd, &rs_manifests)?;
                 combined.conservative_fallback_triggered = true;
                 for f in b.graph().files.keys() {
                     combined.reparsed_files.insert(f.clone());

@@ -6,6 +6,7 @@ use crate::ir::{
 use crate::ts_js::{
     extract_ts_js_file, normalize_ts_js_rel_path, TsJsDialect, TsJsFileExtraction, TsJsParseStatus,
 };
+use crate::workspace_ir::is_ts_js_manifest;
 use crate::RelationKind;
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -380,12 +381,8 @@ fn build_config_for_file(rel_path: &str, manifests: &BTreeMap<String, Vec<u8>>) 
             {
                 Ok(JsonVal::Obj(obj)) => {
                     if let Some(JsonVal::Str(ext)) = obj.get("extends") {
-                        let base_dir = parent_rel_dir(tp);
-                        let resolved_ext = join_rel_dir_and_spec(&base_dir, ext);
-                        if !resolved_ext.is_some_and(|p| manifests.contains_key(&p)) {
-                            cfg.unsupported_error =
-                                Some(format!("unsupported tsconfig extends '{ext}'"));
-                        }
+                        cfg.unsupported_error =
+                            Some(format!("unsupported tsconfig extends '{ext}'"));
                     }
                     if let Some(JsonVal::Obj(co)) = obj.get("compilerOptions") {
                         if let Some(JsonVal::Str(mr)) = co.get("moduleResolution") {
@@ -1405,8 +1402,10 @@ fn parse_ts_js_file(
         res_h.update(&[re.is_wildcard as u8]);
     }
     for (mp, mbytes) in manifests {
-        res_h.update(mp.as_bytes());
-        res_h.update(blake3::hash(mbytes).as_bytes());
+        if is_ts_js_manifest(mp) {
+            res_h.update(mp.as_bytes());
+            res_h.update(blake3::hash(mbytes).as_bytes());
+        }
     }
     let resolution_fp = hex::encode(&res_h.finalize().as_bytes()[..16]);
 
@@ -1466,7 +1465,10 @@ impl TsJsGraphBuilder {
         }
         let mut norm_manifests = BTreeMap::new();
         for (p, b) in manifests {
-            norm_manifests.insert(normalize_ts_js_rel_path(p), b.clone());
+            let np = normalize_ts_js_rel_path(p);
+            if is_ts_js_manifest(&np) {
+                norm_manifests.insert(np, b.clone());
+            }
         }
 
         let graph = build_ts_js_graph(&norm_sources, &norm_manifests)?;
@@ -1489,10 +1491,16 @@ impl TsJsGraphBuilder {
         let mut report = IncrementalUpdateReport::default();
 
         for p in removed_manifests {
-            next_manifests.remove(&normalize_ts_js_rel_path(p));
+            let np = normalize_ts_js_rel_path(p);
+            if is_ts_js_manifest(&np) {
+                next_manifests.remove(&np);
+            }
         }
         for (p, b) in updated_manifests {
-            next_manifests.insert(normalize_ts_js_rel_path(p), b.clone());
+            let np = normalize_ts_js_rel_path(p);
+            if is_ts_js_manifest(&np) {
+                next_manifests.insert(np, b.clone());
+            }
         }
         let manifest_changed = next_manifests != self.manifests;
 

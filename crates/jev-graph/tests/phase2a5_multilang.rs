@@ -1862,3 +1862,331 @@ fn p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism() {
         "rust"
     );
 }
+
+#[test]
+fn p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality() {
+    use jev_graph::ir::UnresolvedRefReason;
+    use jev_graph::{RustGraphBuilder, TsJsGraphBuilder, WorkspaceGraphBuilder};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1) Mixed TS + Rust workspace: Cargo.toml add/modify/remove + tsconfig/package.json add/modify/remove
+    //    + unrelated manifests + genuine no-op -> complete GraphIr equality & truthful reuse.
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "web.ts".to_string(),
+        b"import { f } from './util';\nexport function ping(): number { return f(); }\n".to_vec(),
+    );
+    srcs.insert(
+        "util.ts".to_string(),
+        b"export function f(): number { return 1; }\n".to_vec(),
+    );
+    srcs.insert(
+        "crate_a/src/lib.rs".to_string(),
+        b"pub fn rs_fn() -> i32 { 1 }\n".to_vec(),
+    );
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "tsconfig.json".to_string(),
+        br#"{ "compilerOptions": { "moduleResolution": "bundler" } }"#.to_vec(),
+    );
+    let mut inc =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+    assert_eq!(
+        inc.graph(),
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .unwrap()
+            .graph()
+    );
+
+    // 1a) Add Cargo.toml while both partitions are populated -> TS/JS untouched & reused; complete GraphIr equality
+    let mut add_rs_m = BTreeMap::new();
+    add_rs_m.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\nversion = \"0.1.0\"\n".to_vec(),
+    );
+    manifests.insert(
+        "crate_a/Cargo.toml".to_string(),
+        add_rs_m["crate_a/Cargo.toml"].clone(),
+    );
+    let r_add_rs = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &add_rs_m, &BTreeSet::new())
+        .unwrap();
+    assert!(r_add_rs.unchanged_reused_files.contains("web.ts"));
+    assert!(r_add_rs.unchanged_reused_files.contains("util.ts"));
+    assert!(r_add_rs.reresolved_files.contains("crate_a/src/lib.rs"));
+    let full_add_rs =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+    assert_eq!(inc.graph(), full_add_rs.graph());
+
+    // 1b) Modify Cargo.toml while both partitions are populated -> TS resolution_fp stays identical
+    let mut mod_rs_m = BTreeMap::new();
+    mod_rs_m.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\nversion = \"0.2.0\"\n".to_vec(),
+    );
+    manifests.insert(
+        "crate_a/Cargo.toml".to_string(),
+        mod_rs_m["crate_a/Cargo.toml"].clone(),
+    );
+    let r_mod_rs = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &mod_rs_m, &BTreeSet::new())
+        .unwrap();
+    assert!(r_mod_rs.unchanged_reused_files.contains("web.ts"));
+    let full_mod_rs =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+    assert_eq!(inc.graph(), full_mod_rs.graph());
+
+    // 1c) Remove Cargo.toml while both partitions are populated
+    let rem_rs_m: BTreeSet<String> = ["crate_a/Cargo.toml".to_string()].into_iter().collect();
+    manifests.remove("crate_a/Cargo.toml");
+    let r_rem_rs = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &rem_rs_m)
+        .unwrap();
+    assert!(r_rem_rs.unchanged_reused_files.contains("web.ts"));
+    let full_rem_rs =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+    assert_eq!(inc.graph(), full_rem_rs.graph());
+
+    // 1d) Add package.json, modify tsconfig.json (NodeNext), remove tsconfig.json -> Rust untouched & reused
+    let mut add_pkg = BTreeMap::new();
+    add_pkg.insert("package.json".to_string(), br#"{"name":"web"}"#.to_vec());
+    manifests.insert("package.json".to_string(), add_pkg["package.json"].clone());
+    let r_add_pkg = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &add_pkg, &BTreeSet::new())
+        .unwrap();
+    assert!(r_add_pkg.unchanged_reused_files.contains("crate_a/src/lib.rs"));
+    assert_eq!(
+        inc.graph(),
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .unwrap()
+            .graph()
+    );
+
+    let mut mod_ts = BTreeMap::new();
+    mod_ts.insert(
+        "tsconfig.json".to_string(),
+        br#"{ "compilerOptions": { "moduleResolution": "NodeNext" } }"#.to_vec(),
+    );
+    manifests.insert("tsconfig.json".to_string(), mod_ts["tsconfig.json"].clone());
+    let r_mod_ts = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &mod_ts, &BTreeSet::new())
+        .unwrap();
+    assert!(r_mod_ts.unchanged_reused_files.contains("crate_a/src/lib.rs"));
+    assert_eq!(
+        inc.graph(),
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .unwrap()
+            .graph()
+    );
+
+    let rem_ts: BTreeSet<String> = ["tsconfig.json".to_string()].into_iter().collect();
+    manifests.remove("tsconfig.json");
+    let r_rem_ts = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &rem_ts)
+        .unwrap();
+    assert!(r_rem_ts.unchanged_reused_files.contains("crate_a/src/lib.rs"));
+    assert_eq!(
+        inc.graph(),
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .unwrap()
+            .graph()
+    );
+
+    // 1e) Unrelated / non-basename-matching manifests + genuine no-op -> zero rebuild
+    let mut unrelated_m = BTreeMap::new();
+    unrelated_m.insert("README.md".to_string(), b"hi".to_vec());
+    unrelated_m.insert("fooCargo.toml".to_string(), b"[package]\nname=\"x\"\n".to_vec());
+    unrelated_m.insert("my_tsconfig.json".to_string(), b"{}".to_vec());
+    unrelated_m.insert("tsconfig.base.json".to_string(), b"{}".to_vec());
+    let r_unrel = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &unrelated_m, &BTreeSet::new())
+        .unwrap();
+    assert!(!r_unrel.conservative_fallback_triggered);
+    assert!(r_unrel.reparsed_files.is_empty());
+    assert!(r_unrel.reresolved_files.is_empty());
+    assert_eq!(r_unrel.unchanged_reused_files.len(), 3);
+    assert_eq!(
+        inc.graph(),
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .unwrap()
+            .graph()
+    );
+
+    // 2) Direct TsJsGraphBuilder & RustGraphBuilder projection + fail-closed tsconfig extends
+    let mut ts_only_srcs = BTreeMap::new();
+    ts_only_srcs.insert("a.ts".to_string(), b"export function a() { return 1; }\n".to_vec());
+    let mut ts_only_m = BTreeMap::new();
+    ts_only_m.insert("tsconfig.json".to_string(), b"{}".to_vec());
+    let mut ts_b = TsJsGraphBuilder::build_full_from_map_with_manifests(&ts_only_srcs, &ts_only_m).unwrap();
+    let mut cross_rs_m = BTreeMap::new();
+    cross_rs_m.insert("Cargo.toml".to_string(), b"[package]\nname=\"x\"\n".to_vec());
+    cross_rs_m.insert("tsconfig.base.json".to_string(), b"{}".to_vec());
+    let r_ts_noop = ts_b
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &cross_rs_m, &BTreeSet::new())
+        .unwrap();
+    assert!(!r_ts_noop.conservative_fallback_triggered);
+    assert!(r_ts_noop.unchanged_reused_files.contains("a.ts"));
+    let mut ts_plus_cross_m = ts_only_m.clone();
+    for (k, v) in &cross_rs_m {
+        ts_plus_cross_m.insert(k.clone(), v.clone());
+    }
+    assert_eq!(
+        ts_b.graph(),
+        TsJsGraphBuilder::build_full_from_map_with_manifests(&ts_only_srcs, &ts_plus_cross_m)
+            .unwrap()
+            .graph()
+    );
+
+    let mut rs_only_srcs = BTreeMap::new();
+    rs_only_srcs.insert("src/lib.rs".to_string(), b"pub fn a() {}\n".to_vec());
+    let mut rs_b = RustGraphBuilder::build_full_from_map_with_manifests(&rs_only_srcs, &cross_rs_m).unwrap();
+    let r_rs_noop = rs_b
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &ts_only_m, &BTreeSet::new())
+        .unwrap();
+    assert!(!r_rs_noop.conservative_fallback_triggered);
+    assert!(r_rs_noop.unchanged_reused_files.contains("src/lib.rs"));
+
+    // Fail-closed tsconfig extends even when target file exists in manifests
+    let mut ext_m = BTreeMap::new();
+    ext_m.insert(
+        "tsconfig.json".to_string(),
+        br#"{ "extends": "./tsconfig.base.json" }"#.to_vec(),
+    );
+    ext_m.insert("tsconfig.base.json".to_string(), b"{}".to_vec());
+    let mut ext_srcs = BTreeMap::new();
+    ext_srcs.insert(
+        "a.ts".to_string(),
+        b"import { b } from './b';\nexport function a() { return b(); }\n".to_vec(),
+    );
+    ext_srcs.insert("b.ts".to_string(), b"export function b() { return 1; }\n".to_vec());
+    let ext_b = TsJsGraphBuilder::build_full_from_map_with_manifests(&ext_srcs, &ext_m).unwrap();
+    assert!(ext_b.graph().edges.is_empty());
+    assert!(ext_b.graph().unresolved_references.iter().any(|u| {
+        u.file == "a.ts" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+}
+
+#[test]
+fn p2a5_h3_r1_normalized_alias_occupancy_and_collisions() {
+    use jev_graph::ir::UnresolvedRefReason;
+    use jev_graph::RustGraphBuilder;
+    use std::collections::BTreeMap;
+
+    let mut base_srcs = BTreeMap::new();
+    base_srcs.insert(
+        "app/src/lib.rs".to_string(),
+        b"use engine_core::run;\npub fn entry() { run(); }\n".to_vec(),
+    );
+    base_srcs.insert(
+        "engine_core/src/lib.rs".to_string(),
+        b"pub fn run() {}\n".to_vec(),
+    );
+
+    // 1) Negative control: registry-first + local-second collision in [dependencies]
+    let mut m1 = BTreeMap::new();
+    m1.insert(
+        "app/Cargo.toml".to_string(),
+        b"[package]\nname = \"app\"\n[dependencies]\nengine-core = \"1.0\"\nengine_core = { path = \"../engine_core\" }\n".to_vec(),
+    );
+    m1.insert("engine_core/Cargo.toml".to_string(), b"[package]\nname = \"engine_core\"\n".to_vec());
+    let ir1 = RustGraphBuilder::build_full_from_map_with_manifests(&base_srcs, &m1)
+        .unwrap()
+        .into_graph();
+    assert!(!ir1.edges.iter().any(|e| e.dst.starts_with("engine_core/")));
+    assert!(ir1.unresolved_references.iter().any(|u| {
+        u.file == "app/src/lib.rs"
+            && u.raw_target == "engine_core"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+
+    // 2) Negative control: local-first + registry-second collision in [dependencies]
+    let mut m2 = BTreeMap::new();
+    m2.insert(
+        "app/Cargo.toml".to_string(),
+        b"[package]\nname = \"app\"\n[dependencies]\nengine_core = { path = \"../engine_core\" }\nengine-core = \"1.0\"\n".to_vec(),
+    );
+    m2.insert("engine_core/Cargo.toml".to_string(), b"[package]\nname = \"engine_core\"\n".to_vec());
+    let ir2 = RustGraphBuilder::build_full_from_map_with_manifests(&base_srcs, &m2)
+        .unwrap()
+        .into_graph();
+    assert!(!ir2.edges.iter().any(|e| e.dst.starts_with("engine_core/")));
+
+    // 3) Negative control: cross-table [dependencies] registry + [dev-dependencies] local collision in #[cfg(test)] and tests/*.rs
+    let mut s3 = base_srcs.clone();
+    s3.insert(
+        "app/src/lib.rs".to_string(),
+        b"#[cfg(test)]\nmod tests {\n    use engine_core::run;\n    pub fn t() { run(); }\n}\n".to_vec(),
+    );
+    s3.insert(
+        "app/tests/it.rs".to_string(),
+        b"use engine_core::run;\nfn it() { run(); }\n".to_vec(),
+    );
+    let mut m3 = BTreeMap::new();
+    m3.insert(
+        "app/Cargo.toml".to_string(),
+        b"[package]\nname = \"app\"\n[dependencies]\nengine-core = \"1.0\"\n[dev-dependencies]\nengine_core = { path = \"../engine_core\" }\n".to_vec(),
+    );
+    m3.insert("engine_core/Cargo.toml".to_string(), b"[package]\nname = \"engine_core\"\n".to_vec());
+    let ir3 = RustGraphBuilder::build_full_from_map_with_manifests(&s3, &m3)
+        .unwrap()
+        .into_graph();
+    assert!(!ir3.edges.iter().any(|e| e.dst.starts_with("engine_core/")));
+    assert!(ir3.unresolved_references.iter().any(|u| {
+        u.file == "app/src/lib.rs"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+    assert!(ir3.unresolved_references.iter().any(|u| {
+        u.file == "app/tests/it.rs"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+
+    // 4) Negative control: identical raw key across [dependencies] (registry) and [dev-dependencies] (local)
+    //    must fail closed (no silent normal-to-dev fallback)
+    let mut m4 = BTreeMap::new();
+    m4.insert(
+        "app/Cargo.toml".to_string(),
+        b"[package]\nname = \"app\"\n[dependencies]\nengine_core = \"1.0\"\n[dev-dependencies]\nengine_core = { path = \"../engine_core\" }\n".to_vec(),
+    );
+    m4.insert("engine_core/Cargo.toml".to_string(), b"[package]\nname = \"engine_core\"\n".to_vec());
+    let ir4 = RustGraphBuilder::build_full_from_map_with_manifests(&s3, &m4)
+        .unwrap()
+        .into_graph();
+    assert!(!ir4.edges.iter().any(|e| e.dst.starts_with("engine_core/")));
+
+    // 5) Negative control: [build-dependencies] registry + local collision in build.rs
+    let mut s5 = BTreeMap::new();
+    s5.insert(
+        "app/build.rs".to_string(),
+        b"use engine_core::run;\nfn main() { run(); }\n".to_vec(),
+    );
+    s5.insert("engine_core/src/lib.rs".to_string(), b"pub fn run() {}\n".to_vec());
+    let mut m5 = BTreeMap::new();
+    m5.insert(
+        "app/Cargo.toml".to_string(),
+        b"[package]\nname = \"app\"\n[build-dependencies]\nengine-core = \"1.0\"\nengine_core = { path = \"../engine_core\" }\n".to_vec(),
+    );
+    m5.insert("engine_core/Cargo.toml".to_string(), b"[package]\nname = \"engine_core\"\n".to_vec());
+    let ir5 = RustGraphBuilder::build_full_from_map_with_manifests(&s5, &m5)
+        .unwrap()
+        .into_graph();
+    assert!(!ir5.edges.iter().any(|e| e.dst.starts_with("engine_core/")));
+
+    // 6) Positive control: unique valid local path dependency alongside unrelated registry dep,
+    //    and identical raw key resolving to the exact same verified local target in [dependencies] & [dev-dependencies]
+    let mut m6 = BTreeMap::new();
+    m6.insert(
+        "app/Cargo.toml".to_string(),
+        b"[package]\nname = \"app\"\n[dependencies]\nserde = \"1.0\"\nengine_core = { path = \"../engine_core\" }\n[dev-dependencies]\nengine_core = { path = \"../engine_core\" }\n".to_vec(),
+    );
+    m6.insert("engine_core/Cargo.toml".to_string(), b"[package]\nname = \"engine_core\"\n".to_vec());
+    let ir6 = RustGraphBuilder::build_full_from_map_with_manifests(&s3, &m6)
+        .unwrap()
+        .into_graph();
+    assert!(ir6.edges.iter().any(|e| {
+        e.src == "app/src/lib.rs::tests.t#function" && e.dst == "engine_core/src/lib.rs::run#function"
+    }));
+    assert!(ir6.edges.iter().any(|e| {
+        e.src == "app/tests/it.rs::it#function" && e.dst == "engine_core/src/lib.rs::run#function"
+    }));
+}
