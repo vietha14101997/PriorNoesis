@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import math
 from pathlib import Path
@@ -52,6 +52,7 @@ def emit_bounded(payload: dict[str, Any], cap: int = HARD_STDOUT_CAP) -> None:
 
     compact = {
         "verdict": payload.get("verdict"),
+        "report_status": payload.get("report_status"),
         "mode": payload.get("mode"),
         "corpus": payload.get("corpus"),
         "artifact_path": payload.get("artifact_path"),
@@ -70,11 +71,13 @@ def emit_bounded(payload: dict[str, Any], cap: int = HARD_STDOUT_CAP) -> None:
     sys.stdout.write(clipped + "\n")
 
 
-def compute_prf1(pred: set[Any], gold: set[Any]) -> dict[str, Any]:
-    tp = len(pred & gold)
-    missing = len(gold - pred)
-    extra = len(pred - gold)
-    if not gold and not pred:
+def compute_prf1_multiset(pred: Counter[Any], gold: Counter[Any]) -> dict[str, Any]:
+    pred_n = sum(pred.values())
+    gold_n = sum(gold.values())
+    tp = sum((pred & gold).values())
+    missing = sum((gold - pred).values())
+    extra = sum((pred - gold).values())
+    if gold_n == 0 and pred_n == 0:
         return {
             "gold": 0,
             "pred": 0,
@@ -86,10 +89,10 @@ def compute_prf1(pred: set[Any], gold: set[Any]) -> dict[str, Any]:
             "f1": None,
             "status": "NA_ZERO_DENOM",
         }
-    if not gold and pred:
+    if gold_n == 0 and pred_n > 0:
         return {
             "gold": 0,
-            "pred": len(pred),
+            "pred": pred_n,
             "tp": 0,
             "missing": 0,
             "extra": extra,
@@ -98,12 +101,12 @@ def compute_prf1(pred: set[Any], gold: set[Any]) -> dict[str, Any]:
             "f1": 0.0,
             "status": "FAIL_SPURIOUS_EDGES",
         }
-    p = tp / len(pred) if pred else 0.0
-    r = tp / len(gold)
+    p = tp / pred_n if pred_n else 0.0
+    r = tp / gold_n
     f1 = (2.0 * p * r / (p + r)) if (p + r) > 0.0 else 0.0
     return {
-        "gold": len(gold),
-        "pred": len(pred),
+        "gold": gold_n,
+        "pred": pred_n,
         "tp": tp,
         "missing": missing,
         "extra": extra,
@@ -178,9 +181,7 @@ def compute_community_agreement(
     max_idx = 0.5 * (sum_ai + sum_bj)
     denom = max_idx - expected
     if denom == 0.0:
-        cand_partition_groups = len(a_counts)
-        ref_partition_groups = len(b_counts)
-        ari = 1.0 if cand_partition_groups == ref_partition_groups else 0.0
+        ari = 1.0 if len(a_counts) == len(b_counts) else 0.0
     else:
         ari = (sum_nij - expected) / denom
 
@@ -200,31 +201,53 @@ def _norm_path(p: str) -> str:
     return p.replace("\\", "/").lstrip("./")
 
 
-def normalize_candidate_track2(cand_raw: dict[str, Any]) -> dict[str, Any]:
+def _lang_from_path(p: str) -> str:
+    lp = p.lower()
+    if lp.endswith((".py", ".pyi")):
+        return "python"
+    if lp.endswith((".ts", ".tsx", ".mts", ".cts", ".d.ts", ".d.mts", ".d.cts")):
+        return "typescript"
+    if lp.endswith((".js", ".jsx", ".mjs", ".cjs")):
+        return "javascript"
+    if lp.endswith(".rs"):
+        return "rust"
+    return "unknown"
+
+
+def _cand_symbol_identity(n: dict[str, Any], preserve_sig_hash: bool) -> str:
+    lbl = str(n.get("label") or "").rstrip("()")
+    if preserve_sig_hash:
+        sh = str(n.get("sig_hash") or "").strip()
+        if sh and f"#{sh}" not in lbl:
+            return f"{lbl}#{sh}"
+    return lbl
+
+
+def normalize_candidate(cand_raw: dict[str, Any], preserve_sig_hash: bool = True) -> dict[str, Any]:
     nodes = cand_raw.get("nodes", [])
     links = cand_raw.get("links") or cand_raw.get("edges") or []
     by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and "id" in n}
 
-    syms: set[tuple[str, str]] = set()
-    syms_by_lang: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    syms: Counter[tuple[str, str]] = Counter()
+    syms_by_lang: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     comm_by_sym: dict[str, str] = {}
     for n in nodes:
         if not isinstance(n, dict):
             continue
         sf = _norm_path(str(n.get("source_file") or ""))
-        lbl = str(n.get("label") or "").rstrip("()")
-        lang = str(n.get("language") or "unknown")
+        lbl = _cand_symbol_identity(n, preserve_sig_hash)
+        lang = str(n.get("language") or _lang_from_path(sf))
         is_mod = bool(n.get("is_module", False)) or lbl == "<module>"
         if sf and lbl and not is_mod:
-            syms.add((sf, lbl))
-            syms_by_lang[lang].add((sf, lbl))
+            syms[(sf, lbl)] += 1
+            syms_by_lang[lang][(sf, lbl)] += 1
             if n.get("community") is not None:
                 comm_by_sym[f"{sf}::{lbl}"] = str(n["community"])
 
-    edges_all: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    edges_cross: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    edges_by_lang_all: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
-    edges_by_lang_cross: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    edges_all: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    edges_cross: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    edges_by_lang_all: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
+    edges_by_lang_cross: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
 
     for e in links:
         if not isinstance(e, dict):
@@ -236,16 +259,16 @@ def normalize_candidate_track2(cand_raw: dict[str, Any]) -> dict[str, Any]:
             continue
         sf = _norm_path(str(sn.get("source_file") or ""))
         tf = _norm_path(str(tn.get("source_file") or ""))
-        slbl = "<module>" if sn.get("is_module") else str(sn.get("label") or "").rstrip("()")
-        tlbl = "<module>" if tn.get("is_module") else str(tn.get("label") or "").rstrip("()")
+        slbl = "<module>" if sn.get("is_module") else _cand_symbol_identity(sn, preserve_sig_hash)
+        tlbl = "<module>" if tn.get("is_module") else _cand_symbol_identity(tn, preserve_sig_hash)
         pair = (f"{sf}::{slbl}", f"{tf}::{tlbl}")
-        lang = str(e.get("language") or sn.get("language") or "unknown")
+        lang = str(e.get("language") or sn.get("language") or _lang_from_path(sf))
         is_cross = bool(e.get("cross_file", sf != tf))
-        edges_all[rel].add(pair)
-        edges_by_lang_all[(lang, rel)].add(pair)
+        edges_all[rel][pair] += 1
+        edges_by_lang_all[(lang, rel)][pair] += 1
         if is_cross:
-            edges_cross[rel].add(pair)
-            edges_by_lang_cross[(lang, rel)].add(pair)
+            edges_cross[rel][pair] += 1
+            edges_by_lang_cross[(lang, rel)][pair] += 1
 
     return {
         "symbols": syms,
@@ -263,59 +286,100 @@ def evaluate_track2(
     ref_raw: dict[str, Any],
     corpus: str,
 ) -> dict[str, Any]:
-    cand = normalize_candidate_track2(cand_raw)
-    gold_syms: set[tuple[str, str]] = set()
-    gold_syms_by_lang: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    ref_has_sig = any("#" in s.get("name", "") for s in ref_raw.get("symbols", []))
+    cand = normalize_candidate(cand_raw, preserve_sig_hash=True)
+
+    gold_syms: Counter[tuple[str, str]] = Counter()
+    gold_syms_by_lang: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     gold_comm: dict[str, str] = {}
     for s in ref_raw.get("symbols", []):
         sf = _norm_path(s["file"])
         nm = s["name"]
-        lang = s.get("language") or ref_raw.get("language") or "unknown"
-        gold_syms.add((sf, nm))
-        gold_syms_by_lang[lang].add((sf, nm))
+        lang = s.get("language") or ref_raw.get("language") or _lang_from_path(sf)
+        gold_syms[(sf, nm)] += 1
+        gold_syms_by_lang[lang][(sf, nm)] += 1
         if s.get("community") is not None:
             gold_comm[f"{sf}::{nm}"] = str(s["community"])
+    _ = ref_has_sig
 
-    gold_edges_all: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    gold_edges_cross: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    gold_by_lang_all: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
-    gold_by_lang_cross: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    gold_edges_all: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    gold_edges_cross: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    gold_by_lang_cross: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
 
     for e in ref_raw.get("edges", []):
         rel = e["relation"]
         pair = (e["source"], e["target"])
         sf = pair[0].split("::", 1)[0]
         tf = pair[1].split("::", 1)[0]
-        lang = e.get("language") or ref_raw.get("language") or "unknown"
+        lang = e.get("language") or ref_raw.get("language") or _lang_from_path(sf)
         is_cross = bool(e.get("cross_file", sf != tf))
-        gold_edges_all[rel].add(pair)
-        gold_by_lang_all[(lang, rel)].add(pair)
+        gold_edges_all[rel][pair] += 1
         if is_cross:
-            gold_edges_cross[rel].add(pair)
-            gold_by_lang_cross[(lang, rel)].add(pair)
+            gold_edges_cross[rel][pair] += 1
+            gold_by_lang_cross[(lang, rel)][pair] += 1
 
-    overall_syms = compute_prf1(cand["symbols"], gold_syms)
+    overall_syms = compute_prf1_multiset(cand["symbols"], gold_syms)
     all_langs = sorted(set(cand["symbols_by_lang"]) | set(gold_syms_by_lang))
     per_lang_syms = {
-        lang: compute_prf1(cand["symbols_by_lang"].get(lang, set()), gold_syms_by_lang.get(lang, set()))
+        lang: compute_prf1_multiset(
+            cand["symbols_by_lang"].get(lang, Counter()),
+            gold_syms_by_lang.get(lang, Counter()),
+        )
         for lang in all_langs
     }
 
     annotated_rels = set(ref_raw.get("annotated_relations") or gold_edges_all.keys())
     all_rels = sorted(set(CORE_RELATIONS) | set(cand["edges_all"]) | set(gold_edges_all))
-    per_rel_all = {rel: compute_prf1(cand["edges_all"].get(rel, set()), gold_edges_all.get(rel, set())) for rel in all_rels}
-    per_rel_cross = {rel: compute_prf1(cand["edges_cross"].get(rel, set()), gold_edges_cross.get(rel, set())) for rel in all_rels}
+    per_rel_all = {
+        rel: compute_prf1_multiset(cand["edges_all"].get(rel, Counter()), gold_edges_all.get(rel, Counter()))
+        for rel in all_rels
+    }
+    per_rel_cross = {
+        rel: compute_prf1_multiset(cand["edges_cross"].get(rel, Counter()), gold_edges_cross.get(rel, Counter()))
+        for rel in all_rels
+    }
 
     per_lang_rel_cross: dict[str, dict[str, Any]] = {}
     for lang in all_langs:
         per_lang_rel_cross[lang] = {}
         for rel in all_rels:
-            per_lang_rel_cross[lang][rel] = compute_prf1(
-                cand["edges_by_lang_cross"].get((lang, rel), set()),
-                gold_by_lang_cross.get((lang, rel), set()),
+            per_lang_rel_cross[lang][rel] = compute_prf1_multiset(
+                cand["edges_by_lang_cross"].get((lang, rel), Counter()),
+                gold_by_lang_cross.get((lang, rel), Counter()),
             )
 
-    comm_metrics = compute_community_agreement(cand["comm_by_sym"], gold_comm, len(gold_syms))
+    comm_metrics = compute_community_agreement(cand["comm_by_sym"], gold_comm, sum(gold_syms.values()))
+
+    # Unresolved reference verification
+    cand_unres = Counter(
+        (
+            _norm_path(str(u.get("file") or "")),
+            str(u.get("kind") or ""),
+            str(u.get("reason") or ""),
+            str(u.get("raw_target") or ""),
+        )
+        for u in cand_raw.get("unresolved_references", [])
+    )
+    has_exp_unres = "expected_unresolved" in ref_raw
+    exp_unres = Counter(
+        (
+            _norm_path(str(u.get("file") or "")),
+            str(u.get("kind") or ""),
+            str(u.get("reason") or ""),
+            str(u.get("raw_target") or ""),
+        )
+        for u in ref_raw.get("expected_unresolved", [])
+    )
+    unexpected_unres = list((cand_unres - exp_unres).elements())
+    missing_exp_unres = list((exp_unres - cand_unres).elements())
+    unres_verif = {
+        "checked": has_exp_unres,
+        "expected_count": sum(exp_unres.values()),
+        "actual_count": sum(cand_unres.values()),
+        "unexpected": [{"file": f, "kind": k, "reason": r, "raw_target": t} for f, k, r, t in unexpected_unres],
+        "missing_expected": [{"file": f, "kind": k, "reason": r, "raw_target": t} for f, k, r, t in missing_exp_unres],
+        "status": "PASS" if (not has_exp_unres or (not unexpected_unres and not missing_exp_unres)) else "HOLD",
+    }
 
     failed_checks: list[str] = []
     for lang, m in per_lang_syms.items():
@@ -347,18 +411,23 @@ def evaluate_track2(
         if comm_metrics["pairwise_f1"] is None or comm_metrics["pairwise_f1"] < PAIRWISE_F1_THRESHOLD:
             failed_checks.append(f"community_pairwise_f1<{PAIRWISE_F1_THRESHOLD}:{comm_metrics['pairwise_f1']}")
 
+    if has_exp_unres and (unexpected_unres or missing_exp_unres):
+        failed_checks.append(f"unresolved_mismatch:unexpected={len(unexpected_unres)},missing={len(missing_exp_unres)}")
+
     ledger: list[dict[str, Any]] = []
-    for sf, nm in sorted(gold_syms - cand["symbols"]):
+    for sf, nm in sorted((gold_syms - cand["symbols"]).elements()):
         ledger.append({"corpus": corpus, "track": "track2", "kind": "symbol", "relation": "symbol", "item": f"{sf}::{nm}", "status": "MISSING_IN_JEV", "rule_id": "NONE", "evidence": sf})
-    for sf, nm in sorted(cand["symbols"] - gold_syms):
+    for sf, nm in sorted((cand["symbols"] - gold_syms).elements()):
         ledger.append({"corpus": corpus, "track": "track2", "kind": "symbol", "relation": "symbol", "item": f"{sf}::{nm}", "status": "EXTRA_IN_JEV", "rule_id": "NONE", "evidence": sf})
     for rel in all_rels:
-        gset = gold_edges_all.get(rel, set())
-        pset = cand["edges_all"].get(rel, set())
-        for s, t in sorted(gset - pset):
+        gset = gold_edges_all.get(rel, Counter())
+        pset = cand["edges_all"].get(rel, Counter())
+        for s, t in sorted((gset - pset).elements()):
             ledger.append({"corpus": corpus, "track": "track2", "kind": "edge", "relation": rel, "item": f"{s} -> {t}", "status": "MISSING_IN_JEV", "rule_id": "NONE", "evidence": s.split("::", 1)[0]})
-        for s, t in sorted(pset - gset):
+        for s, t in sorted((pset - gset).elements()):
             ledger.append({"corpus": corpus, "track": "track2", "kind": "edge", "relation": rel, "item": f"{s} -> {t}", "status": "EXTRA_IN_JEV", "rule_id": "NONE", "evidence": s.split("::", 1)[0]})
+    for f, k, r, t in unexpected_unres:
+        ledger.append({"corpus": corpus, "track": "track2", "kind": "unresolved", "relation": k, "item": f"{f}::{t} ({r})", "status": "UNEXPECTED_UNRESOLVED", "rule_id": "NONE", "evidence": f})
 
     return {
         "schema_version": 1,
@@ -378,6 +447,7 @@ def evaluate_track2(
         "edges_cross_by_relation": per_rel_cross,
         "edges_cross_by_language_and_relation": per_lang_rel_cross,
         "community_agreement": comm_metrics,
+        "unresolved_verification": unres_verif,
         "deviation_ledger": ledger,
     }
 
@@ -387,7 +457,6 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
     links = raw.get("links") or raw.get("edges") or []
     by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and "id" in n}
 
-    # R2: Reconstruct Class.method strictly from unambiguous `method` links
     method_owners: dict[str, set[str]] = defaultdict(set)
     for e in links:
         if isinstance(e, dict) and e.get("relation") == "method":
@@ -395,15 +464,23 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
             if isinstance(src, str) and isinstance(tgt, str):
                 method_owners[tgt].add(src)
 
-    def norm_node_label(nid: str) -> tuple[str, str, bool, bool]:
+    def norm_node_label(nid: str) -> tuple[str, str, bool, bool, bool]:
+        """Returns (sf, norm_label, is_mod, is_ambiguous_unmatched, is_external_stub)."""
         n = by_id[nid]
         sf = _norm_path(str(n.get("source_file") or ""))
         lbl = str(n.get("label") or "").rstrip("()")
-        if not sf or not lbl:
-            return sf, lbl, False, True
-        is_mod = lbl == sf or sf.endswith(f"/{lbl}") or sf.rsplit(".", 1)[0] == lbl or sf.rsplit("/", 1)[-1].rsplit(".", 1)[0] == lbl
+        if not sf:
+            return sf, lbl, False, False, True
+        if not lbl:
+            return sf, f"__EMPTY_LABEL__::{nid}", False, True, False
+        is_mod = (
+            lbl == sf
+            or sf.endswith(f"/{lbl}")
+            or sf.rsplit(".", 1)[0] == lbl
+            or sf.rsplit("/", 1)[-1].rsplit(".", 1)[0] == lbl
+        )
         if is_mod:
-            return sf, "<module>", True, False
+            return sf, "<module>", True, False, False
         if lbl.startswith("."):
             rest = lbl[1:]
             owners = method_owners.get(nid, set())
@@ -411,32 +488,41 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
                 owner_id = next(iter(owners))
                 owner_lbl = str(by_id.get(owner_id, {}).get("label") or "").rstrip("()")
                 sep = "::" if is_rust else "."
-                return sf, f"{owner_lbl}{sep}{rest}", False, False
-            return sf, lbl, False, True
-        return sf, lbl, False, False
+                return sf, f"{owner_lbl}{sep}{rest}", False, False, False
+            # Preserve unmatched ambiguous node in denominators with deterministic sentinel
+            return sf, f"__UNMATCHED_AMBIGUOUS__::{lbl}::{nid}", False, True, False
+        return sf, lbl, False, False, False
 
-    symbols: set[tuple[str, str]] = set()
+    symbols: Counter[tuple[str, str]] = Counter()
+    symbols_by_lang: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     comm_by_sym: dict[str, str] = {}
     unmatched_ambiguous: list[str] = []
+    external_unmapped_nodes: list[str] = []
     rule_counts: dict[str, int] = defaultdict(int)
 
     for nid, n in by_id.items():
-        sf, norm_lbl, is_mod, is_unmatched = norm_node_label(nid)
-        if is_unmatched:
-            if sf and norm_lbl:
-                unmatched_ambiguous.append(f"{sf}::{norm_lbl}")
+        sf, norm_lbl, is_mod, is_unmatched, is_ext = norm_node_label(nid)
+        if is_ext:
+            external_unmapped_nodes.append(f"{nid}:{norm_lbl}")
             continue
+        if is_unmatched:
+            unmatched_ambiguous.append(f"{sf}::{norm_lbl}")
         if not is_mod:
-            symbols.add((sf, norm_lbl))
-            if n.get("community") is not None:
+            symbols[(sf, norm_lbl)] += 1
+            symbols_by_lang[_lang_from_path(sf)][(sf, norm_lbl)] += 1
+            if not is_unmatched and n.get("community") is not None:
                 comm_by_sym[f"{sf}::{norm_lbl}"] = str(n["community"])
         if sf != str(n.get("source_file") or ""):
             rule_counts["R1_CANONICAL_PATH"] += 1
         if "." in norm_lbl or "::" in norm_lbl or norm_lbl == "<module>":
             rule_counts["R2_METHOD_AND_MODULE_RECONSTRUCTION"] += 1
 
-    edges_all: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    edges_all: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    edges_cross: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    edges_by_lang_cross: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
     deferred_edges: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    external_unmapped_edges = 0
+
     for e in links:
         if not isinstance(e, dict):
             continue
@@ -447,9 +533,10 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
         sid, tid = e.get("source"), e.get("target")
         if sid not in by_id or tid not in by_id:
             continue
-        sf, slbl, _, s_unm = norm_node_label(sid)
-        tf, tlbl, _, t_unm = norm_node_label(tid)
-        if s_unm or t_unm:
+        sf, slbl, _, _, s_ext = norm_node_label(sid)
+        tf, tlbl, _, _, t_ext = norm_node_label(tid)
+        if s_ext or t_ext:
+            external_unmapped_edges += 1
             continue
         pair = (f"{sf}::{slbl}", f"{tf}::{tlbl}")
         if rel_raw in DEFERRED_PHASE3_RELATIONS:
@@ -464,14 +551,22 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
             rule_counts["R3_FROZEN_RELATION_MAP"] += 1
         else:
             rel = rel_raw
-        edges_all[rel].add(pair)
+        edges_all[rel][pair] += 1
+        if sf != tf:
+            edges_cross[rel][pair] += 1
+            edges_by_lang_cross[(_lang_from_path(sf), rel)][pair] += 1
 
     return {
         "symbols": symbols,
+        "symbols_by_lang": symbols_by_lang,
         "comm_by_sym": comm_by_sym,
         "edges_all": edges_all,
+        "edges_cross": edges_cross,
+        "edges_by_lang_cross": edges_by_lang_cross,
         "deferred_edges": deferred_edges,
         "unmatched_ambiguous": sorted(set(unmatched_ambiguous)),
+        "external_unmapped_nodes": sorted(set(external_unmapped_nodes)),
+        "external_unmapped_edges": external_unmapped_edges,
         "rule_counts": dict(sorted(rule_counts.items())),
     }
 
@@ -493,30 +588,66 @@ def evaluate_track1(
 
     cand_raw = json.loads(cand_path.read_text(encoding="utf-8"))
     ref_raw = json.loads(ref_path.read_text(encoding="utf-8"))
-    cand = normalize_candidate_track2(cand_raw)
+    # Track 1B compares against Graphify labels (which lack #sig_hash)
+    cand = normalize_candidate(cand_raw, preserve_sig_hash=False)
     ref = normalize_graphify_audited(ref_raw, is_rust=is_rust)
 
-    sym_metrics = compute_prf1(cand["symbols"], ref["symbols"])
+    sym_metrics = compute_prf1_multiset(cand["symbols"], ref["symbols"])
+    all_langs = sorted(set(cand["symbols_by_lang"]) | set(ref["symbols_by_lang"]))
+    syms_by_lang = {
+        lang: compute_prf1_multiset(
+            cand["symbols_by_lang"].get(lang, Counter()),
+            ref["symbols_by_lang"].get(lang, Counter()),
+        )
+        for lang in all_langs
+    }
+
     all_rels = sorted(set(CORE_RELATIONS) | set(cand["edges_all"]) | set(ref["edges_all"]))
-    edge_metrics = {
-        rel: compute_prf1(cand["edges_all"].get(rel, set()), ref["edges_all"].get(rel, set()))
+    edge_all_metrics = {
+        rel: compute_prf1_multiset(cand["edges_all"].get(rel, Counter()), ref["edges_all"].get(rel, Counter()))
         for rel in all_rels
     }
-    comm_metrics = compute_community_agreement(cand["comm_by_sym"], ref["comm_by_sym"], len(ref["symbols"]))
+    edge_cross_metrics = {
+        rel: compute_prf1_multiset(cand["edges_cross"].get(rel, Counter()), ref["edges_cross"].get(rel, Counter()))
+        for rel in all_rels
+    }
+    edge_cross_by_lang_rel: dict[str, dict[str, Any]] = {}
+    for lang in all_langs:
+        edge_cross_by_lang_rel[lang] = {
+            rel: compute_prf1_multiset(
+                cand["edges_by_lang_cross"].get((lang, rel), Counter()),
+                ref["edges_by_lang_cross"].get((lang, rel), Counter()),
+            )
+            for rel in all_rels
+        }
+
+    comm_metrics = compute_community_agreement(
+        cand["comm_by_sym"], ref["comm_by_sym"], sum(ref["symbols"].values())
+    )
+
+    t1b_failed: list[str] = []
+    for lang, m in syms_by_lang.items():
+        if m["gold"] > 0 and ((m["precision"] or 0.0) < SYMBOL_THRESHOLD or (m["recall"] or 0.0) < SYMBOL_THRESHOLD):
+            t1b_failed.append(f"symbol<{SYMBOL_THRESHOLD}:{lang}:P={m['precision']},R={m['recall']}")
+    for lang in all_langs:
+        for rel in CORE_RELATIONS:
+            m = edge_cross_by_lang_rel[lang][rel]
+            if m["gold"] > 0 and ((m["precision"] or 0.0) < EDGE_THRESHOLD or (m["recall"] or 0.0) < EDGE_THRESHOLD):
+                t1b_failed.append(f"cross_edge<{EDGE_THRESHOLD}:{lang}:{rel}:P={m['precision']},R={m['recall']}")
 
     ledger: list[dict[str, Any]] = []
     for item in ref["unmatched_ambiguous"]:
         ledger.append({"corpus": corpus, "track": "track1b", "kind": "symbol", "relation": "symbol", "item": item, "status": "UNMATCHED_AMBIGUOUS_METHOD", "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION", "evidence": item.split("::", 1)[0]})
-    for sf, nm in sorted(ref["symbols"] - cand["symbols"]):
+    for sf, nm in sorted((ref["symbols"] - cand["symbols"]).elements()):
         ledger.append({"corpus": corpus, "track": "track1b", "kind": "symbol", "relation": "symbol", "item": f"{sf}::{nm}", "status": "MISSING_IN_JEV", "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION", "evidence": sf})
-    for sf, nm in sorted(cand["symbols"] - ref["symbols"]):
+    for sf, nm in sorted((cand["symbols"] - ref["symbols"]).elements()):
         ledger.append({"corpus": corpus, "track": "track1b", "kind": "symbol", "relation": "symbol", "item": f"{sf}::{nm}", "status": "EXTRA_IN_JEV", "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION", "evidence": sf})
     for rel in all_rels:
-        gset = ref["edges_all"].get(rel, set())
-        pset = cand["edges_all"].get(rel, set())
-        for s, t in sorted(gset - pset):
+        gset = ref["edges_all"].get(rel, Counter())
+        pset = cand["edges_all"].get(rel, Counter())
+        for s, t in sorted((gset - pset).elements()):
             ledger.append({"corpus": corpus, "track": "track1b", "kind": "edge", "relation": rel, "item": f"{s} -> {t}", "status": "MISSING_IN_JEV", "rule_id": "R3_FROZEN_RELATION_MAP", "evidence": s.split("::", 1)[0]})
-        for s, t in sorted(pset - gset):
+        for s, t in sorted((pset - gset).elements()):
             ledger.append({"corpus": corpus, "track": "track1b", "kind": "edge", "relation": rel, "item": f"{s} -> {t}", "status": "EXTRA_IN_JEV", "rule_id": "R3_FROZEN_RELATION_MAP", "evidence": s.split("::", 1)[0]})
     for rel, dset in sorted(ref["deferred_edges"].items()):
         for s, t in sorted(dset):
@@ -526,7 +657,10 @@ def evaluate_track1(
         "schema_version": 1,
         "mode": "track1",
         "corpus": corpus,
+        "report_status": "REPORTED",
         "verdict": "REPORTED",
+        "track1b_threshold_verdict": "PASS" if not t1b_failed else "HOLD",
+        "track1b_failed_checks": t1b_failed,
         "track1a_raw": track1a_raw,
         "track1b_audited": {
             "approved_rules": [
@@ -536,8 +670,13 @@ def evaluate_track1(
                 "R4_DEFERRED_PHASE3_CLASSIFICATION",
             ],
             "rule_application_counts": ref["rule_counts"],
+            "external_unmapped_nodes_count": len(ref["external_unmapped_nodes"]),
+            "external_unmapped_edges_count": ref["external_unmapped_edges"],
             "symbols": sym_metrics,
-            "edges_by_relation": edge_metrics,
+            "symbols_by_language": syms_by_lang,
+            "edges_by_relation": edge_all_metrics,
+            "edges_cross_by_relation": edge_cross_metrics,
+            "edges_cross_by_language_and_relation": edge_cross_by_lang_rel,
             "deferred_phase3_counts": {k: len(v) for k, v in sorted(ref["deferred_edges"].items())},
             "community_agreement": comm_metrics,
         },
@@ -576,7 +715,7 @@ def expand_deviations(ledger_items: list[dict[str, Any]], offset: int, limit: in
 
 def run_self_tests() -> int:
     # 1. Zero-denominator (0/0) reports None (N/A), never 1.0
-    m0 = compute_prf1(set(), set())
+    m0 = compute_prf1_multiset(Counter(), Counter())
     assert m0["precision"] is None and m0["recall"] is None and m0["status"] == "NA_ZERO_DENOM"
 
     # 2. Empty-gold + extra-pred scores precision=0.0 and FAILS gate
@@ -656,10 +795,8 @@ def run_self_tests() -> int:
 
     # 5. Community relabeling invariance
     ref_c = {"a": "c1", "b": "c1", "c": "c2", "d": "c2"}
-    cand_c1 = {"a": "1", "b": "1", "c": "2", "d": "2"}
-    cand_c2 = {"a": "99", "b": "99", "c": "42", "d": "42"}
-    m1 = compute_community_agreement(cand_c1, ref_c, 4)
-    m2 = compute_community_agreement(cand_c2, ref_c, 4)
+    m1 = compute_community_agreement({"a": "1", "b": "1", "c": "2", "d": "2"}, ref_c, 4)
+    m2 = compute_community_agreement({"a": "99", "b": "99", "c": "42", "d": "42"}, ref_c, 4)
     assert m1 == m2 and m1["ari"] == 1.0 and m1["pairwise_f1"] == 1.0
 
     # 6. Degenerate partitions (all-same & all-singleton) yield ARI == 0.0
@@ -675,7 +812,74 @@ def run_self_tests() -> int:
     assert len(page["items"]) > 0
     assert all(it["record_truncated"] and len(it["item"].encode("utf-8")) <= MAX_RECORD_BYTES for it in page["items"])
 
-    emit_bounded({"verdict": "PASS", "mode": "self-test", "checks_passed": 7, "checks_total": 7})
+    # 8. Unmatched ambiguous Graphify .method() node & edge stay in Track 1B denominators
+    ambig_graphify = {
+        "nodes": [
+            {"id": "c1", "source_file": "a.py", "label": "C1"},
+            {"id": "c2", "source_file": "a.py", "label": "C2"},
+            {"id": "m", "source_file": "a.py", "label": ".run()"},
+            {"id": "caller", "source_file": "b.py", "label": "go"},
+        ],
+        "links": [
+            {"source": "c1", "target": "m", "relation": "method"},
+            {"source": "c2", "target": "m", "relation": "method"},
+            {"source": "caller", "target": "m", "relation": "calls"},
+        ],
+    }
+    norm_amb = normalize_graphify_audited(ambig_graphify)
+    assert sum(norm_amb["symbols"].values()) == 4
+    assert sum(norm_amb["edges_cross"]["calls"].values()) == 1
+
+    # 9. Track 1B per-lang/per-relation cross-file reporting & threshold verdict
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        cand_p = Path(td) / "cand.json"
+        ref_p = Path(td) / "ref.json"
+        cand_p.write_text(json.dumps({"nodes": [{"id": "a", "source_file": "a.py", "label": "go", "language": "python"}], "links": []}))
+        ref_p.write_text(json.dumps(ambig_graphify))
+        t1_rep = evaluate_track1(cand_p, ref_p, "self_t1", Path(__file__).with_name("normalize_and_compare.py"))
+        assert t1_rep["report_status"] == "REPORTED"
+        assert t1_rep["track1b_threshold_verdict"] == "HOLD"
+        assert t1_rep["track1b_audited"]["edges_cross_by_language_and_relation"]["python"]["calls"]["gold"] == 1
+
+    # 10. Canonical identity multiplicity (overloads with distinct sig_hash must not collapse)
+    cand_ov = {
+        "nodes": [
+            {"id": "k1", "source_file": "svc.ts", "label": "Svc.run", "sig_hash": "sigA", "language": "typescript", "community": 1},
+            {"id": "k2", "source_file": "svc.ts", "label": "Svc.run", "sig_hash": "sigB", "language": "typescript", "community": 1},
+        ],
+        "links": [],
+    }
+    gt_ov = {
+        "language": "typescript",
+        "annotated_relations": [],
+        "symbols": [{"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript", "community": "c1"}],
+        "edges": [],
+    }
+    r_ov = evaluate_track2(cand_ov, gt_ov, "self_test_overload")
+    assert r_ov["symbols_overall"]["pred"] == 2
+    assert r_ov["symbols_overall"]["tp"] == 1
+    assert r_ov["symbols_overall"]["precision"] == 0.5
+    assert r_ov["verdict"] == "HOLD"
+
+    # 11. Unexpected unresolved_references entry fails Track 2
+    cand_unres = {
+        "nodes": [{"id": "a", "source_file": "a.py", "label": "f", "language": "python", "community": 1}],
+        "links": [],
+        "unresolved_references": [{"file": "a.py", "kind": "Call", "reason": "UnboundName", "raw_target": "missing_fn"}],
+    }
+    gt_unres = {
+        "language": "python",
+        "annotated_relations": [],
+        "symbols": [{"file": "a.py", "name": "f", "language": "python", "community": "c1"}],
+        "edges": [],
+        "expected_unresolved": [],
+    }
+    r_unres = evaluate_track2(cand_unres, gt_unres, "self_test_unres")
+    assert r_unres["unresolved_verification"]["status"] == "HOLD"
+    assert r_unres["verdict"] == "HOLD"
+
+    emit_bounded({"verdict": "PASS", "mode": "self-test", "checks_passed": 11, "checks_total": 11})
     return 0
 
 
@@ -734,16 +938,19 @@ def main() -> int:
 
     summary = {
         "verdict": report["verdict"],
+        "report_status": report.get("report_status", report["verdict"]),
         "mode": report["mode"],
         "corpus": report["corpus"],
         "artifact_path": args.out,
-        "failed_checks": report.get("failed_checks", []),
+        "failed_checks": report.get("failed_checks", report.get("track1b_failed_checks", [])),
     }
     if report["mode"] == "track2":
         summary["symbols_overall"] = report["symbols_overall"]
         summary["community_agreement"] = report["community_agreement"]
+        summary["unresolved_verification"] = report["unresolved_verification"]
         summary["ledger_count"] = len(report["deviation_ledger"])
     else:
+        summary["track1b_threshold_verdict"] = report["track1b_threshold_verdict"]
         summary["track1b_symbols"] = report["track1b_audited"]["symbols"]
         summary["track1b_community"] = report["track1b_audited"]["community_agreement"]
         summary["ledger_count"] = len(report["deviation_ledger"])

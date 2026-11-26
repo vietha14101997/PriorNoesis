@@ -1,11 +1,17 @@
 use jev_graph::{
     compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities,
-    leiden::{decide_or_recompute_communities, detect_communities},
-    rust_lang::extract_rust_file,
-    scanner::{scan_workspace_worktree_with_options, ScanHooks, ScanOptions},
+    leiden::{
+        decide_or_recompute_communities, detect_communities, materialize_community_assignment,
+        project_graph_ir, run_leiden_core, verify_connected_communities,
+    },
+    rust_lang::{extract_rust_file, extract_rust_file_with_parser, new_rust_parser},
+    scanner::{
+        scan_workspace_worktree_digest_only, scan_workspace_worktree_with_options, ScanHooks,
+        ScanOptions,
+    },
     serialize_framed_snapshot, CacheLoadOutcome, CachePolicy, CommunityPolicy, CsrHeaderMetadata,
     GraphIndexView, GraphPublisher, LeidenConfig, MmapCsrView, OwnedCsrView, PublishOptions,
-    PublishOutcome, WorkspaceGraphBuilder,
+    PublishOutcome, RustGraphBuilder, TsJsGraphBuilder, WorkspaceGraphBuilder,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -422,10 +428,76 @@ fn bench_w1_incremental(name: &str, ws_dir: &Path, warmup: usize, runs: usize) -
         }
     }
 
+    let mut ts_part_samples = Vec::with_capacity(runs);
+    let mut rs_part_samples = Vec::with_capacity(runs);
+    let mut ts_sources = BTreeMap::new();
+    let mut ts_manifests = BTreeMap::new();
+    let mut rs_sources = BTreeMap::new();
+    let mut rs_manifests = BTreeMap::new();
+    ts_manifests.insert("tsconfig.json".to_string(), man_orig.clone());
+    rs_manifests.insert(
+        "Cargo.toml".to_string(),
+        fs::read(ws_dir.join("rs/Cargo.toml")).unwrap(),
+    );
+    // Collect partition sources once
+    fn collect_ext(base: &Path, dir: &Path, exts: &[&str], out: &mut BTreeMap<String, Vec<u8>>) {
+        for ent in fs::read_dir(dir).unwrap() {
+            let p = ent.unwrap().path();
+            if p.is_dir() {
+                collect_ext(base, &p, exts, out);
+            } else {
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                if exts.iter().any(|e| rel.ends_with(e)) {
+                    out.insert(rel, fs::read(&p).unwrap());
+                }
+            }
+        }
+    }
+    collect_ext(ws_dir, ws_dir, &[".ts", ".tsx", ".js", ".jsx"], &mut ts_sources);
+    collect_ext(ws_dir, ws_dir, &[".rs"], &mut rs_sources);
+
+    for i in 0..(warmup + runs) {
+        let mut tb = TsJsGraphBuilder::build_full_from_map_with_manifests(&ts_sources, &ts_manifests)
+            .unwrap();
+        let mut upd = BTreeMap::new();
+        let mod_ts = String::from_utf8_lossy(&ts_orig)
+            .replace("tsHelper(1)", &format!("tsHelper({})", i + 50));
+        upd.insert(ts_path.to_string(), mod_ts.into_bytes());
+        let t0 = Instant::now();
+        let rep = tb
+            .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rep.parsed_file_count, 1);
+        if i >= warmup {
+            ts_part_samples.push(ms);
+        }
+    }
+
+    for i in 0..(warmup + runs) {
+        let mut rb = RustGraphBuilder::build_full_from_map_with_manifests(&rs_sources, &rs_manifests)
+            .unwrap();
+        let mut upd = BTreeMap::new();
+        let mod_rs = String::from_utf8_lossy(&rs_orig)
+            .replace("rs_core() + 1", &format!("rs_core() + {}", i + 50));
+        upd.insert(rs_path.to_string(), mod_rs.into_bytes());
+        let t0 = Instant::now();
+        let rep = rb
+            .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rep.parsed_file_count, 1);
+        if i >= warmup {
+            rs_part_samples.push(ms);
+        }
+    }
+
     json!({
         "corpus": name,
         "ts_1file_body_edit": summarize_samples(&ts_samples),
+        "ts_1file_partition_only": summarize_samples(&ts_part_samples),
         "rust_1file_body_edit": summarize_samples(&rs_samples),
+        "rust_1file_partition_only": summarize_samples(&rs_part_samples),
         "py_1file_body_edit": summarize_samples(&py_samples),
         "manifest_edit_zero_reparse": summarize_samples(&man_samples),
     })
@@ -446,7 +518,19 @@ fn bench_crates_jev_core_stage_breakdown(jev_core: &Path, warmup: usize, runs: u
         }
     }
 
-    let mut extract_samples = Vec::with_capacity(runs);
+    let mut fs_samples = Vec::with_capacity(runs);
+    let mut extract_fresh_samples = Vec::with_capacity(runs);
+    let mut extract_reused_samples = Vec::with_capacity(runs);
+    let mut build_map_samples = Vec::with_capacity(runs);
+
+    for i in 0..(warmup + runs) {
+        let t0 = Instant::now();
+        let _ = WorkspaceGraphBuilder::build_full_from_dir(jev_core).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if i >= warmup {
+            fs_samples.push(ms);
+        }
+    }
     for i in 0..(warmup + runs) {
         let t0 = Instant::now();
         for (rel, bytes) in &sources {
@@ -454,11 +538,20 @@ fn bench_crates_jev_core_stage_breakdown(jev_core: &Path, warmup: usize, runs: u
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if i >= warmup {
-            extract_samples.push(ms);
+            extract_fresh_samples.push(ms);
         }
     }
-
-    let mut build_map_samples = Vec::with_capacity(runs);
+    for i in 0..(warmup + runs) {
+        let t0 = Instant::now();
+        let mut parser = new_rust_parser().unwrap();
+        for (rel, bytes) in &sources {
+            let _ = extract_rust_file_with_parser(rel, bytes, &mut parser);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if i >= warmup {
+            extract_reused_samples.push(ms);
+        }
+    }
     for i in 0..(warmup + runs) {
         let t0 = Instant::now();
         let _ = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests)
@@ -469,15 +562,76 @@ fn bench_crates_jev_core_stage_breakdown(jev_core: &Path, warmup: usize, runs: u
         }
     }
 
-    let ext_sum = summarize_samples(&extract_samples);
-    let map_sum = summarize_samples(&build_map_samples);
-    let ext_med = ext_sum["median_ms"].as_f64().unwrap();
-    let map_med = map_sum["median_ms"].as_f64().unwrap();
+    json!({
+        "fs_to_ir_build": summarize_samples(&fs_samples),
+        "map_to_ir_build": summarize_samples(&build_map_samples),
+        "extract_rust_file_fresh_parser": summarize_samples(&extract_fresh_samples),
+        "extract_rust_file_reused_parser": summarize_samples(&extract_reused_samples),
+    })
+}
+
+fn bench_leiden_and_noop_stage_profiles(name: &str, worktree: &Path, warmup: usize, runs: usize) -> Value {
+    let ir = WorkspaceGraphBuilder::build_full_from_dir(worktree)
+        .unwrap()
+        .into_graph();
+    let cfg = LeidenConfig::default();
+
+    let mut proj_samples = Vec::with_capacity(runs);
+    let mut core_samples = Vec::with_capacity(runs);
+    let mut mat_samples = Vec::with_capacity(runs);
+    let mut verify_samples = Vec::with_capacity(runs);
+
+    for i in 0..(warmup + runs) {
+        let t0 = Instant::now();
+        let (keys, graph, _) = project_graph_ir(&ir).unwrap();
+        let t1 = Instant::now();
+        let raw_part = run_leiden_core(&graph, &cfg).unwrap();
+        let t2 = Instant::now();
+        let ca = materialize_community_assignment(&ir, &keys, &graph, &raw_part).unwrap();
+        let t3 = Instant::now();
+        let ok = verify_connected_communities(&graph, &ca.node_communities_vec);
+        let t4 = Instant::now();
+        assert!(ok);
+        if i >= warmup {
+            proj_samples.push((t1 - t0).as_secs_f64() * 1000.0);
+            core_samples.push((t2 - t1).as_secs_f64() * 1000.0);
+            mat_samples.push((t3 - t2).as_secs_f64() * 1000.0);
+            verify_samples.push((t4 - t3).as_secs_f64() * 1000.0);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let graphs = tmp.path().join("graphs_noop");
+    GraphPublisher::publish_worktree(worktree, &graphs, &PublishOptions::default()).unwrap();
+    let layout = GraphPublisher::layout_for_worktree(worktree, &graphs).unwrap();
+
+    let mut digest_scan_samples = Vec::with_capacity(runs);
+    let mut owned_open_samples = Vec::with_capacity(runs);
+    for i in 0..(warmup + runs) {
+        let t0 = Instant::now();
+        let _d = scan_workspace_worktree_digest_only(
+            worktree,
+            &ScanHooks::default(),
+            ScanOptions::default(),
+        )
+        .unwrap();
+        let t1 = Instant::now();
+        let _ov = OwnedCsrView::open_latest(&layout).unwrap();
+        let t2 = Instant::now();
+        if i >= warmup {
+            digest_scan_samples.push((t1 - t0).as_secs_f64() * 1000.0);
+            owned_open_samples.push((t2 - t1).as_secs_f64() * 1000.0);
+        }
+    }
 
     json!({
-        "extract_rust_file_only": ext_sum,
-        "build_full_from_map": map_sum,
-        "derived_ir_resolution_and_validate_ms": round3((map_med - ext_med).max(0.0)),
+        "corpus": name,
+        "leiden_project_graph_ir": summarize_samples(&proj_samples),
+        "leiden_run_core": summarize_samples(&core_samples),
+        "leiden_materialize_assignment": summarize_samples(&mat_samples),
+        "leiden_verify_connected": summarize_samples(&verify_samples),
+        "noop_scan_digest_only": summarize_samples(&digest_scan_samples),
+        "noop_owned_csr_open_latest": summarize_samples(&owned_open_samples),
     })
 }
 
@@ -571,15 +725,22 @@ fn bench_w2_persistent_cache(ws_src: &Path, warmup: usize, runs: usize) -> Value
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut out_path: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
     let mut idx = 1;
     while idx < args.len() {
         if args[idx] == "--out" && idx + 1 < args.len() {
             out_path = Some(PathBuf::from(&args[idx + 1]));
             idx += 2;
+        } else if args[idx] == "--baseline-json" && idx + 1 < args.len() {
+            baseline_path = Some(PathBuf::from(&args[idx + 1]));
+            idx += 2;
         } else {
             idx += 1;
         }
     }
+    let baseline_json: Option<Value> = baseline_path
+        .as_ref()
+        .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap());
 
     let root = repo_root();
     let ts_service = root.join("tests/golden_fixtures/sample_repos/ts_service");
@@ -621,6 +782,11 @@ fn main() {
     let w1_500 = bench_w1_incremental("synthetic_500_polyglot", syn500.path(), warmup, runs);
     let w2_150 = bench_w2_persistent_cache(syn150.path(), warmup, runs);
     let core_stage = bench_crates_jev_core_stage_breakdown(&jev_core, warmup, runs);
+    let stage_profiles = json!({
+        "crates_jev_core": bench_leiden_and_noop_stage_profiles("crates_jev_core", &jev_core, warmup, runs),
+        "synthetic_150_polyglot": bench_leiden_and_noop_stage_profiles("synthetic_150_polyglot", syn150.path(), warmup, runs),
+        "synthetic_500_polyglot": bench_leiden_and_noop_stage_profiles("synthetic_500_polyglot", syn500.path(), warmup, runs),
+    });
 
     let med = |v: &Value, path: &[&str]| -> f64 {
         let mut cur = v;
@@ -643,31 +809,56 @@ fn main() {
     let mmap_core = med(&corpora["crates_jev_core"], &["workloads", "mmap_full_validated_open"]);
     let noop_core = med(&corpora["crates_jev_core"], &["workloads", "publish_noop_reuse"]);
 
-    let watchpoint_entry = |c: &Value| -> Value {
-        let no_c = med(c, &["workloads", "csr_compile_and_serialize_no_comm"]);
-        let with_c = med(c, &["workloads", "csr_compile_and_serialize_with_comm"]);
-        let leiden = med(c, &["workloads", "leiden_detect_communities"]);
-        let cold_pub = med(c, &["workloads", "full_publish_cold"]);
-        let scan = med(c, &["workloads", "scan_worktree"]);
-        let parse = med(c, &["workloads", "parse_and_ir_build"]);
-        let val = med(c, &["workloads", "csr_6stage_validate_bytes"]);
-        let io_derived = (cold_pub - scan - parse - leiden - with_c - val).max(0.0);
-        json!({
-            "files": c["files"],
-            "nodes": c["nodes"],
-            "csr_no_comm_ms": no_c,
-            "csr_with_comm_ms": with_c,
-            "csr_comm_overhead_ms": round3((with_c - no_c).max(0.0)),
-            "csr_comm_ratio": round3(with_c / no_c.max(0.001)),
-            "leiden_ms": leiden,
-            "derived_fsync_and_cache_write_ms": round3(io_derived),
-        })
-    };
-    let watchpoint_analysis = json!({
-        "crates_jev_core": watchpoint_entry(&corpora["crates_jev_core"]),
-        "synthetic_150_polyglot": watchpoint_entry(&corpora["synthetic_150_polyglot"]),
-        "synthetic_500_polyglot": watchpoint_entry(&corpora["synthetic_500_polyglot"]),
-    });
+    let mut mmap_all_5_le_0_65 = true;
+    let mut mmap_all_5 = serde_json::Map::new();
+    for cname in [
+        "ts_service",
+        "rust_mini",
+        "python_auth",
+        "crates_jev_core",
+        "synthetic_150_polyglot",
+    ] {
+        let m = med(&corpora[cname], &["workloads", "mmap_full_validated_open"]);
+        let ok = m <= 0.65;
+        if !ok {
+            mmap_all_5_le_0_65 = false;
+        }
+        mmap_all_5.insert(
+            cname.to_string(),
+            json!({"actual_ms": m, "threshold_ms": 0.65, "passed": ok}),
+        );
+    }
+
+    let mut zero_regression_vs_2a5 = serde_json::Map::new();
+    if let Some(ref b5) = baseline_json {
+        for cname in [
+            "ts_service",
+            "rust_mini",
+            "python_auth",
+            "crates_jev_core",
+            "synthetic_150_polyglot",
+        ] {
+            let trav_6 = med(&corpora[cname], &["workloads", "csr_1hop_traversal"]);
+            let trav_5 = med(&b5["corpora"][cname], &["workloads", "csr_1hop_traversal"]);
+            let csr_no_6 = med(&corpora[cname], &["workloads", "csr_compile_and_serialize_no_comm"]);
+            let csr_with_6 = med(&corpora[cname], &["workloads", "csr_compile_and_serialize_with_comm"]);
+            let csr_5 = med(&b5["corpora"][cname], &["workloads", "csr_compile_and_serialize"]);
+            let trav_ratio = round3(trav_6 / trav_5.max(0.001));
+            let csr_no_ratio = round3(csr_no_6 / csr_5.max(0.001));
+            let csr_with_ratio = round3(csr_with_6 / csr_5.max(0.001));
+            zero_regression_vs_2a5.insert(
+                cname.to_string(),
+                json!({
+                    "csr_1hop_traversal_ratio": trav_ratio,
+                    "csr_1hop_le_1_15x": trav_ratio <= 1.15,
+                    "csr_compile_no_comm_ratio": csr_no_ratio,
+                    "csr_compile_no_comm_le_1_25x": csr_no_ratio <= 1.25,
+                    "csr_compile_with_comm_ratio": csr_with_ratio,
+                    "csr_compile_with_comm_le_1_25x": csr_with_ratio <= 1.25,
+                }),
+            );
+        }
+    }
 
     let threshold_checks = json!({
         "crates_jev_core_parse_le_12ms": {"actual_ms": core_parse, "threshold_ms": 12.0, "passed": core_parse <= 12.0},
@@ -676,11 +867,14 @@ fn main() {
         "syn150_rs_1file_le_1_0ms": {"actual_ms": w1_150_rs, "threshold_ms": 1.0, "passed": w1_150_rs <= 1.0},
         "syn500_ts_1file_le_2_0ms": {"actual_ms": w1_500_ts, "threshold_ms": 2.0, "passed": w1_500_ts <= 2.0},
         "syn500_rs_1file_le_2_0ms": {"actual_ms": w1_500_rs, "threshold_ms": 2.0, "passed": w1_500_rs <= 2.0},
-        "syn150_w1_ts_compute_le_50pct_cold": {"actual_ms": w1_150_ts, "cold_ms": syn150_cold_parse, "actual_ratio": w1_150_ratio, "threshold_ratio": 0.50, "passed": w1_150_ratio <= 0.50},
+        "syn150_w1_in_memory_ratio": {"actual_ms": w1_150_ts, "cold_ms": syn150_cold_parse, "actual_ratio": w1_150_ratio, "threshold_ratio": 0.50, "passed": w1_150_ratio <= 0.50},
+        "syn150_warm_ir_cache_compute_le_50pct": {"status": "UNMEASURED_IN_ISOLATION_PUB_CRATE_BOUNDARY", "passed": Value::Null},
         "syn150_leiden_le_2_0ms": {"actual_ms": leiden_150, "threshold_ms": 2.0, "passed": leiden_150 <= 2.0},
         "syn500_leiden_le_15_0ms": {"actual_ms": leiden_500, "threshold_ms": 15.0, "passed": leiden_500 <= 15.0},
         "crates_jev_core_mmap_open_le_0_60ms": {"actual_ms": mmap_core, "threshold_ms": 0.60, "passed": mmap_core <= 0.60},
+        "all_5_baseline_mmap_open_le_0_65ms": {"passed": mmap_all_5_le_0_65, "corpora": mmap_all_5},
         "crates_jev_core_noop_reuse_le_2_5ms": {"actual_ms": noop_core, "threshold_ms": 2.5, "passed": noop_core <= 2.5},
+        "zero_regression_vs_phase2a5_009bca3c": zero_regression_vs_2a5,
     });
 
     let git_out = |arg: &str| -> String {
@@ -711,11 +905,13 @@ fn main() {
             "synthetic_150_polyglot": w1_150,
             "synthetic_500_polyglot": w1_500
         },
+        "baseline_code_sha": baseline_json.as_ref().and_then(|b| b["code_sha"].as_str()).unwrap_or("none"),
+        "baseline_code_tree_sha": baseline_json.as_ref().and_then(|b| b["code_tree_sha"].as_str()).unwrap_or("none"),
         "w2_persistent_cache": {
             "synthetic_150_polyglot": w2_150
         },
         "crates_jev_core_stage_breakdown": core_stage,
-        "watchpoint_analysis": watchpoint_analysis,
+        "stage_profiles": stage_profiles,
         "threshold_checks": threshold_checks
     });
 

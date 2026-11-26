@@ -77,8 +77,16 @@ fn export_graph_ir(
             n.qualified_name.clone()
         };
         let community = ca.and_then(|c| c.node_communities.get(ck).copied());
+        let sig_hash = if is_mod {
+            None
+        } else {
+            // Canonical keys are `file::name#kind` or `file::name#kind#sig_hash`
+            ck.split('#').nth(2).map(|s| s.to_string())
+        };
         nodes.push(json!({
             "id": ck,
+            "canonical_key": ck,
+            "sig_hash": sig_hash,
             "source_file": n.file_path,
             "label": label,
             "language": lang,
@@ -118,9 +126,25 @@ fn export_graph_ir(
         }));
     }
 
+    let unresolved_references: Vec<Value> = ir
+        .unresolved_references
+        .iter()
+        .map(|u| {
+            json!({
+                "file": u.file,
+                "enclosing_symbol": u.enclosing_symbol,
+                "line": u.line,
+                "kind": format!("{:?}", u.kind),
+                "raw_target": u.raw_target,
+                "reason": format!("{:?}", u.reason),
+            })
+        })
+        .collect();
+
     json!({
         "nodes": nodes,
-        "links": links
+        "links": links,
+        "unresolved_references": unresolved_references
     })
 }
 
@@ -272,9 +296,14 @@ fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
         let cand = export_graph_ir(ir, Some(&ca), true);
         let out_p = parity_out_path(&format!("track1_{name}.json"));
         let rep = run_evaluator(&cand, &root.join(ref_rel), "track1", name, is_rust, out_p.as_deref());
-        assert_eq!(rep["verdict"].as_str(), Some("REPORTED"));
+        assert_eq!(rep["report_status"].as_str(), Some("REPORTED"));
+        assert!(matches!(
+            rep["track1b_threshold_verdict"].as_str(),
+            Some("PASS") | Some("HOLD")
+        ));
         let sym_r = rep["track1b_audited"]["symbols"]["recall"].as_f64().unwrap_or(0.0);
         if name == "rust_mini" {
+            assert_eq!(rep["track1b_threshold_verdict"].as_str(), Some("HOLD"));
             // Documented Graphify defect: Graphify emits flat `lib.rs::test_check_payload` instead of `lib.rs::tests::test_check_payload`
             let ledger = rep["deviation_ledger"].as_array().unwrap();
             assert!(ledger.iter().any(|d| d["item"] == "lib.rs::test_check_payload" && d["status"] == "MISSING_IN_JEV"));
@@ -481,6 +510,180 @@ fn p2a6_t35_t28b_comparator_anti_gaming_and_threshold_integrity() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["verdict"].as_str(), Some("PASS"));
-    assert_eq!(v["checks_passed"].as_u64(), Some(7));
-    assert_eq!(v["checks_total"].as_u64(), Some(7));
+    assert_eq!(v["checks_passed"].as_u64(), Some(11));
+    assert_eq!(v["checks_total"].as_u64(), Some(11));
+}
+
+#[test]
+fn p2a6_e1_js_jsx_class_heritage_regression() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Frozen js_workspace Track 2 passes 1.0000 across symbols, calls, imports_from, inherits, ARI, Pairwise F1, 0 unresolved
+    let ws = repo_root().join("tests/golden_fixtures/phase2a6/js_workspace");
+    let builder = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+    let ir = builder.graph();
+    let ca = detect_communities(ir, &LeidenConfig::default()).unwrap();
+    let cand = export_graph_ir(ir, Some(&ca), true);
+    let rep = run_evaluator(&cand, &ws.join("ground_truth.json"), "track2", "js_workspace_e1", false, None);
+    assert_eq!(rep["verdict"].as_str(), Some("PASS"), "js_workspace failed: {}", rep["failed_checks"]);
+    assert_eq!(rep["edges_cross_by_relation"]["inherits"]["f1"].as_f64(), Some(1.0));
+    assert_eq!(rep["unresolved_verification"]["status"].as_str(), Some("PASS"));
+
+    // 2. Namespace inheritance (`class Sub extends ns.Base`) + incremental apply_changes
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    fs::write(d.join("base.js"), b"export class Base { ping() { return 1; } }\n").unwrap();
+    fs::write(
+        d.join("sub.jsx"),
+        b"import * as ns from './base.js';\nexport class Sub extends ns.Base { render() { return <div />; } }\n",
+    )
+    .unwrap();
+    let mut b = WorkspaceGraphBuilder::build_full_from_dir(d).unwrap();
+    assert!(
+        b.graph().edges.iter().any(|e| {
+            e.src == "sub.jsx::Sub#class"
+                && e.dst == "base.js::Base#class"
+                && e.relation == RelationKind::Inherits
+        }),
+        "expected namespace JS/JSX Inherits edge Sub -> Base"
+    );
+
+    // Incremental update changing base class name
+    let mut upd = BTreeMap::new();
+    upd.insert(
+        "sub.jsx".to_string(),
+        b"import { Base } from './base.js';\nexport class Sub extends Base { render() { return <span />; } }\n".to_vec(),
+    );
+    b.apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(
+        b.graph().edges.iter().any(|e| {
+            e.src == "sub.jsx::Sub#class"
+                && e.dst == "base.js::Base#class"
+                && e.relation == RelationKind::Inherits
+        }),
+        "expected named JS/JSX Inherits edge Sub -> Base after incremental apply_changes"
+    );
+}
+
+#[test]
+fn p2a6_e1_py_service_pre_post_oversized_split_diagnosis() {
+    let ws = repo_root().join("tests/golden_fixtures/phase2a6/py_service");
+    let builder = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+    let ir = builder.graph();
+
+    // Without oversized split: exact 2-subsystem partition (auth, billing) -> ARI = 1.0, Pairwise F1 = 1.0
+    let cfg_no_split = LeidenConfig {
+        enable_oversized_split: false,
+        ..LeidenConfig::default()
+    };
+    let ca_no_split = detect_communities(ir, &cfg_no_split).unwrap();
+    assert_eq!(ca_no_split.community_count, 2);
+    let cand_no_split = export_graph_ir(ir, Some(&ca_no_split), true);
+    let rep_no_split = run_evaluator(&cand_no_split, &ws.join("ground_truth.json"), "track2", "py_no_split", false, None);
+    assert_eq!(rep_no_split["community_agreement"]["ari"].as_f64(), Some(1.0));
+    assert_eq!(rep_no_split["community_agreement"]["pairwise_f1"].as_f64(), Some(1.0));
+
+    // With frozen default oversized split (`limit = max(10, N/4)` = 10 on N=24): splits 12-node subsystems
+    let ca_split = detect_communities(ir, &LeidenConfig::default()).unwrap();
+    assert!(ca_split.community_count > 2);
+    let cand_split = export_graph_ir(ir, Some(&ca_split), true);
+    let rep_split = run_evaluator(&cand_split, &ws.join("ground_truth.json"), "track2", "py_split", false, None);
+    assert_eq!(rep_split["community_agreement"]["pairwise_precision"].as_f64(), Some(1.0));
+    assert_eq!(rep_split["community_agreement"]["ari"].as_f64(), Some(0.1854));
+}
+
+#[test]
+fn p2a6_e2_near_linear_majority_vote_equivalence_proof() {
+    use jev_graph::{compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot, CsrHeaderMetadata};
+    use std::collections::BTreeMap;
+
+    fn compute_file_communities_linear(
+        ir: &GraphIr,
+        canonical_node_keys: &[String],
+        node_communities_vec: &[u32],
+    ) -> BTreeMap<String, u32> {
+        let mut by_file: BTreeMap<&str, (Option<u32>, BTreeMap<u32, usize>)> = BTreeMap::new();
+        for (u, ck) in canonical_node_keys.iter().enumerate() {
+            let Some(ir_node) = ir.nodes.get(ck) else {
+                continue;
+            };
+            let entry = by_file
+                .entry(ir_node.file_path.as_str())
+                .or_insert_with(|| (None, BTreeMap::new()));
+            let cid = node_communities_vec[u];
+            if ir_node.identity_kind == NodeIdentityKind::Module {
+                entry.0 = Some(cid);
+            } else {
+                *entry.1.entry(cid).or_insert(0) += 1;
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for rel_path in ir.files.keys() {
+            let file_cid = match by_file.get(rel_path.as_str()) {
+                None => 0,
+                Some((module_cid, counts)) if counts.is_empty() => module_cid.unwrap_or(0),
+                Some((module_cid, counts)) => {
+                    let mut best_cid = 0u32;
+                    let mut best_cnt = 0usize;
+                    for (&cid, &cnt) in counts {
+                        let is_better = if cnt != best_cnt {
+                            cnt > best_cnt
+                        } else if Some(cid) == *module_cid {
+                            true
+                        } else if Some(best_cid) == *module_cid {
+                            false
+                        } else {
+                            cid < best_cid
+                        };
+                        if is_better {
+                            best_cid = cid;
+                            best_cnt = cnt;
+                        }
+                    }
+                    best_cid
+                }
+            };
+            out.insert(rel_path.clone(), file_cid);
+        }
+        out
+    }
+
+    let meta = CsrHeaderMetadata {
+        generation_id: 1,
+        git_oid_len: 0,
+        git_head_oid: [0u8; 32],
+        dirty_sig: [0xE2; 16],
+        built_at_unix: 1_764_150_000,
+    };
+
+    for name in [
+        "py_service",
+        "ts_workspace",
+        "js_workspace",
+        "rust_workspace",
+        "polyglot_workspace",
+    ] {
+        let ws = repo_root().join("tests/golden_fixtures/phase2a6").join(name);
+        let ir = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        let ca_prod = detect_communities(&ir, &LeidenConfig::default()).unwrap();
+        let linear_files = compute_file_communities_linear(
+            &ir,
+            &ca_prod.canonical_node_keys,
+            &ca_prod.node_communities_vec,
+        );
+        assert_eq!(linear_files, ca_prod.file_communities, "{name}: file_communities mismatch");
+
+        let mut ca_lin = ca_prod.clone();
+        ca_lin.file_communities = linear_files;
+        let (b_prod, _) = serialize_framed_snapshot(
+            &compile_graph_ir_to_csr_with_communities(&ir, meta, Some(&ca_prod)).unwrap(),
+        )
+        .unwrap();
+        let (b_lin, _) = serialize_framed_snapshot(
+            &compile_graph_ir_to_csr_with_communities(&ir, meta, Some(&ca_lin)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b_prod, b_lin, "{name}: framed CSR bytes mismatch");
+    }
 }

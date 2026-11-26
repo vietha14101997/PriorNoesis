@@ -1397,7 +1397,10 @@ fn parse_ts_js_file(
                                                 if clause.kind() == "extends_clause" {
                                                     let mut xc = clause.walk();
                                                     for xch in clause.named_children(&mut xc) {
-                                                        if matches!(xch.kind(), "identifier" | "type_identifier") {
+                                                        if matches!(
+                                                            xch.kind(),
+                                                            "identifier" | "type_identifier" | "member_expression"
+                                                        ) {
                                                             heritage.push(HeritageSite {
                                                                 sub_key: ckey.clone(),
                                                                 target_name: node_str(xch, bytes).trim().to_string(),
@@ -1420,6 +1423,19 @@ fn parse_ts_js_file(
                                                             });
                                                         }
                                                     }
+                                                } else if matches!(
+                                                    clause.kind(),
+                                                    "identifier" | "type_identifier" | "member_expression"
+                                                ) {
+                                                    // tree-sitter-javascript emits `(class_heritage (identifier|member_expression))`
+                                                    // directly without an `extends_clause` wrapper.
+                                                    heritage.push(HeritageSite {
+                                                        sub_key: ckey.clone(),
+                                                        target_name: node_str(clause, bytes).trim().to_string(),
+                                                        is_implements: false,
+                                                        is_interface_extends: false,
+                                                        line: clause.start_position().row as u32 + 1,
+                                                    });
                                                 }
                                             }
                                         }
@@ -2498,7 +2514,32 @@ fn resolve_ts_js_file(
             .iter()
             .find(|s| s.container.is_none() && s.name == her.target_name)
             .map(|s| s.key.to_canonical_string())
-            .or_else(|| imported_symbols.get(&her.target_name).cloned());
+            .or_else(|| imported_symbols.get(&her.target_name).cloned())
+            .or_else(|| {
+                let (ns, prop) = her.target_name.split_once('.')?;
+                let target_file = imported_namespaces.get(ns)?;
+                let mut visiting = BTreeSet::new();
+                let mut traversed = BTreeSet::new();
+                match resolve_export_symbol(
+                    target_file,
+                    prop,
+                    parsed_by_file,
+                    configs,
+                    source_set,
+                    0,
+                    &mut visiting,
+                    &mut traversed,
+                    &mut probes,
+                ) {
+                    ExportLookup::Found(tck) => {
+                        for tf in traversed {
+                            fdeps.insert(tf);
+                        }
+                        Some(tck)
+                    }
+                    _ => None,
+                }
+            });
         if let Some(tkey) = local_target {
             if let Some((tf, _)) = tkey.split_once("::") {
                 if tf != rel {
