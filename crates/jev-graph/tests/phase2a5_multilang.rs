@@ -2047,23 +2047,44 @@ fn p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality() {
     assert!(!r_rs_noop.conservative_fallback_triggered);
     assert!(r_rs_noop.unchanged_reused_files.contains("src/lib.rs"));
 
-    // Fail-closed tsconfig extends even when target file exists in manifests
-    let mut ext_m = BTreeMap::new();
-    ext_m.insert(
-        "tsconfig.json".to_string(),
-        br#"{ "extends": "./tsconfig.base.json" }"#.to_vec(),
-    );
-    ext_m.insert("tsconfig.base.json".to_string(), b"{}".to_vec());
+    // G1: Fail-closed tsconfig extends for ALL value types (string, TS 5.0 array, number, bool, null, object)
+    //     + positive no-extends control
     let mut ext_srcs = BTreeMap::new();
     ext_srcs.insert(
         "a.ts".to_string(),
         b"import { b } from './b';\nexport function a() { return b(); }\n".to_vec(),
     );
     ext_srcs.insert("b.ts".to_string(), b"export function b() { return 1; }\n".to_vec());
-    let ext_b = TsJsGraphBuilder::build_full_from_map_with_manifests(&ext_srcs, &ext_m).unwrap();
-    assert!(ext_b.graph().edges.is_empty());
-    assert!(ext_b.graph().unresolved_references.iter().any(|u| {
-        u.file == "a.ts" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    for bad_tsconfig in [
+        br#"{ "extends": "./tsconfig.base.json" }"#.as_slice(),
+        br#"{ "extends": ["./tsconfig.base.json", "./tsconfig.extra.json"] }"#.as_slice(),
+        br#"{ "extends": 123 }"#.as_slice(),
+        br#"{ "extends": true }"#.as_slice(),
+        br#"{ "extends": null }"#.as_slice(),
+        br#"{ "extends": {} }"#.as_slice(),
+    ] {
+        let mut ext_m = BTreeMap::new();
+        ext_m.insert("tsconfig.json".to_string(), bad_tsconfig.to_vec());
+        ext_m.insert("tsconfig.base.json".to_string(), b"{}".to_vec());
+        let ext_b = TsJsGraphBuilder::build_full_from_map_with_manifests(&ext_srcs, &ext_m).unwrap();
+        assert!(
+            ext_b.graph().edges.is_empty(),
+            "tsconfig with extends must not emit concrete cross-file edges: {}",
+            String::from_utf8_lossy(bad_tsconfig)
+        );
+        assert!(ext_b.graph().unresolved_references.iter().any(|u| {
+            u.file == "a.ts" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+        }));
+    }
+
+    let mut ok_m = BTreeMap::new();
+    ok_m.insert(
+        "tsconfig.json".to_string(),
+        br#"{ "compilerOptions": { "moduleResolution": "bundler" } }"#.to_vec(),
+    );
+    let ok_b = TsJsGraphBuilder::build_full_from_map_with_manifests(&ext_srcs, &ok_m).unwrap();
+    assert!(ok_b.graph().edges.iter().any(|e| {
+        e.src == "a.ts::a#function" && e.dst == "b.ts::b#function"
     }));
 }
 
@@ -2188,5 +2209,36 @@ fn p2a5_h3_r1_normalized_alias_occupancy_and_collisions() {
     }));
     assert!(ir6.edges.iter().any(|e| {
         e.src == "app/tests/it.rs::it#function" && e.dst == "engine_core/src/lib.rs::run#function"
+    }));
+
+    // 7) G2 negative control: duplicate normal/dev External/External declarations must fail closed
+    //    to UnsupportedBuildConfig (External == External does not establish identical effective identity)
+    let mut s_g2 = BTreeMap::new();
+    s_g2.insert(
+        "app/src/lib.rs".to_string(),
+        b"#[cfg(test)]\nmod tests {\n    use ext_pkg::run;\n    pub fn t() { run(); }\n}\n".to_vec(),
+    );
+    s_g2.insert(
+        "app/tests/it.rs".to_string(),
+        b"use ext_pkg::run;\nfn it() { run(); }\n".to_vec(),
+    );
+    let mut m_g2 = BTreeMap::new();
+    m_g2.insert(
+        "app/Cargo.toml".to_string(),
+        b"[package]\nname = \"app\"\n[dependencies]\next_pkg = \"1.0\"\n[dev-dependencies]\next_pkg = \"2.0\"\n".to_vec(),
+    );
+    let ir_g2 = RustGraphBuilder::build_full_from_map_with_manifests(&s_g2, &m_g2)
+        .unwrap()
+        .into_graph();
+    assert!(ir_g2.edges.is_empty());
+    assert!(ir_g2.unresolved_references.iter().any(|u| {
+        u.file == "app/src/lib.rs"
+            && u.raw_target == "ext_pkg"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+    assert!(ir_g2.unresolved_references.iter().any(|u| {
+        u.file == "app/tests/it.rs"
+            && u.raw_target == "ext_pkg"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
     }));
 }

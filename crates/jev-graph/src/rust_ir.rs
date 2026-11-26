@@ -1387,7 +1387,7 @@ fn discover_crates(
             }
             let res = match (normal_deps.get(&alias), dev_deps.get(&alias)) {
                 (Some(nr), Some(dr)) => {
-                    if nr == dr && matches!(nr, DepResolution::Local(_) | DepResolution::External) {
+                    if nr == dr && matches!(nr, DepResolution::Local(_)) {
                         nr.clone()
                     } else {
                         DepResolution::Unsupported

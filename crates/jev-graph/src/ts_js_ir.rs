@@ -380,9 +380,9 @@ fn build_config_for_file(rel_path: &str, manifests: &BTreeMap<String, Vec<u8>>) 
                 .and_then(|s| parse_jsonc(s, true, true))
             {
                 Ok(JsonVal::Obj(obj)) => {
-                    if let Some(JsonVal::Str(ext)) = obj.get("extends") {
+                    if obj.contains_key("extends") {
                         cfg.unsupported_error =
-                            Some(format!("unsupported tsconfig extends '{ext}'"));
+                            Some(format!("unsupported tsconfig extends in {tp}"));
                     }
                     if let Some(JsonVal::Obj(co)) = obj.get("compilerOptions") {
                         if let Some(JsonVal::Str(mr)) = co.get("moduleResolution") {
