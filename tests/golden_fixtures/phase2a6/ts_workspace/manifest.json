@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2a6_ts_workspace",
+  "languages": [
+    "typescript"
+  ],
+  "subsystems": [
+    "auth",
+    "storage"
+  ],
+  "source_files": {
+    "auth/service.ts": "880fb81d1e0780c59455a41c12e46bc289f8ecf7541c7a849407123f367fdc4f",
+    "auth/types.ts": "5b53c2dafb8b88cb14a95a18cde85ea6e5d07200eaad79bf0621cbb0d61094c7",
+    "storage/base.ts": "b9fdd0e7b8ee6bdf9abe163f9b4a398cc1e9d0f19baca2118f6ec7c13b3fd250",
+    "storage/repo.ts": "e4fa81333075e222b7d32085baa1d5cbf7ea2b83469f80f6d8c1fd4befec7f09",
+    "tsconfig.json": "fbdb0715d8e390671a91d466ec4f1d74576da571227af4237b9d12b4ecf278da"
+  },
+  "ground_truth_sha256": "220605d94707d9f05042fda1dac68e60066eb5a9ddb1e9540da8ae503047a4fb",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "acbb4c9e341aaac85325016a06696858192be66a2616e6510b8fe60ad6075be9"
+}

@@ -1,0 +1,40 @@
+{
+  "repo": "phase2a6_ts_workspace",
+  "language": "typescript",
+  "exhaustive": true,
+  "frozen_before_eval": true,
+  "annotated_relations": ["calls", "imports_from", "inherits", "references"],
+  "symbols": [
+    {"file": "auth/types.ts", "name": "Principal", "language": "typescript", "community": "auth"},
+    {"file": "auth/types.ts", "name": "Principal.id", "language": "typescript", "community": "auth"},
+    {"file": "auth/types.ts", "name": "AuthPolicy", "language": "typescript", "community": "auth"},
+    {"file": "auth/types.ts", "name": "AuthPolicy.validate", "language": "typescript", "community": "auth"},
+    {"file": "auth/types.ts", "name": "normalizeToken", "language": "typescript", "community": "auth"},
+    {"file": "auth/service.ts", "name": "SessionAuth", "language": "typescript", "community": "auth"},
+    {"file": "auth/service.ts", "name": "SessionAuth.validate", "language": "typescript", "community": "auth"},
+    {"file": "auth/service.ts", "name": "checkAccess", "language": "typescript", "community": "auth"},
+    {"file": "storage/base.ts", "name": "RecordMeta", "language": "typescript", "community": "storage"},
+    {"file": "storage/base.ts", "name": "RecordMeta.tag", "language": "typescript", "community": "storage"},
+    {"file": "storage/base.ts", "name": "BaseStore", "language": "typescript", "community": "storage"},
+    {"file": "storage/base.ts", "name": "BaseStore.prefix", "language": "typescript", "community": "storage"},
+    {"file": "storage/base.ts", "name": "makeKey", "language": "typescript", "community": "storage"},
+    {"file": "storage/repo.ts", "name": "MemoryStore", "language": "typescript", "community": "storage"},
+    {"file": "storage/repo.ts", "name": "MemoryStore.load", "language": "typescript", "community": "storage"},
+    {"file": "storage/repo.ts", "name": "fetchItem", "language": "typescript", "community": "storage"}
+  ],
+  "edges": [
+    {"source": "auth/service.ts::<module>", "target": "auth/types.ts::Principal", "relation": "references", "cross_file": true, "language": "typescript"},
+    {"source": "auth/service.ts::<module>", "target": "auth/types.ts::AuthPolicy", "relation": "imports_from", "cross_file": true, "language": "typescript"},
+    {"source": "auth/service.ts::<module>", "target": "auth/types.ts::normalizeToken", "relation": "imports_from", "cross_file": true, "language": "typescript"},
+    {"source": "auth/service.ts::SessionAuth", "target": "auth/types.ts::AuthPolicy", "relation": "inherits", "cross_file": true, "language": "typescript"},
+    {"source": "auth/service.ts::SessionAuth.validate", "target": "auth/types.ts::normalizeToken", "relation": "calls", "cross_file": true, "language": "typescript"},
+    {"source": "auth/service.ts::checkAccess", "target": "auth/service.ts::SessionAuth.validate", "relation": "calls", "cross_file": false, "language": "typescript"},
+    {"source": "storage/repo.ts::<module>", "target": "storage/base.ts::RecordMeta", "relation": "references", "cross_file": true, "language": "typescript"},
+    {"source": "storage/repo.ts::<module>", "target": "storage/base.ts::BaseStore", "relation": "imports_from", "cross_file": true, "language": "typescript"},
+    {"source": "storage/repo.ts::<module>", "target": "storage/base.ts::makeKey", "relation": "imports_from", "cross_file": true, "language": "typescript"},
+    {"source": "storage/repo.ts::MemoryStore", "target": "storage/base.ts::BaseStore", "relation": "inherits", "cross_file": true, "language": "typescript"},
+    {"source": "storage/repo.ts::MemoryStore.load", "target": "storage/base.ts::makeKey", "relation": "calls", "cross_file": true, "language": "typescript"},
+    {"source": "storage/repo.ts::fetchItem", "target": "storage/repo.ts::MemoryStore.load", "relation": "calls", "cross_file": false, "language": "typescript"}
+  ],
+  "expected_unresolved": []
+}

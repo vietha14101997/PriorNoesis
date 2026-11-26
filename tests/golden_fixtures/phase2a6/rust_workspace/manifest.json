@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2a6_rust_workspace",
+  "languages": [
+    "rust"
+  ],
+  "subsystems": [
+    "codec",
+    "engine"
+  ],
+  "source_files": {
+    "Cargo.toml": "e2a2b6e3e3db373b59457fdbb68c39a60295cddfcc9e7688fca964f09a93a4a1",
+    "src/codec/json.rs": "25a7da7495f5b8c435afa5e4733e226209a479eab041bef77c50fbd5f8ea9467",
+    "src/codec/mod.rs": "94eea1a40542ff1993d7a4ce4ca8012ecc5b04d2e32f909ab69eaf1420c2351f",
+    "src/engine/mod.rs": "41dd96c579c6ad50e38d4b4db58f5ea5b6a2de8a70cb49ebdfd4d5f28b8470bf",
+    "src/engine/runner.rs": "d25e94b0ba099f4c8ab068e3517a656f6880571bd572ddfc9e0fc08a9db09184",
+    "src/lib.rs": "498e3e462527ddd77565dae8cc8cfe475a2af2c37c0e44de14245ebc795b00f0"
+  },
+  "ground_truth_sha256": "33fb933283456f26d7fc0b523ba39f54f20e4bc2cfe0d1665261cd71c3d7bded",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "0b18e26e01bf9b99d2394ed4526f881b11d3b8f9a049da5b0ca94e27225c2a3a"
+}

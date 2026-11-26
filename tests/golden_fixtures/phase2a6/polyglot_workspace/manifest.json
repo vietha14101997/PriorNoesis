@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2a6_polyglot_workspace",
+  "languages": [
+    "javascript",
+    "python",
+    "rust",
+    "typescript"
+  ],
+  "subsystems": [
+    "js_ui",
+    "py_auth",
+    "rs_worker",
+    "ts_client"
+  ],
+  "source_files": {
+    "Cargo.toml": "dbb498d41d09abaad99f1714f58c522c60cab12685341e6ff827b85b9a67ab7e",
+    "js/fmt.js": "e36bb0dc38fdab60b4039f2d9893dff689f3c7a3c85695935b98f663819e2741",
+    "js/render.jsx": "2d85916ae2f17b46151582d5da3c02b359a91c4ba6f489c38c2c9f669f44effa",
+    "py/api.py": "e52f5735cbb49267a16b2f50dcb3769b7b8b2b6014dc20472996945beaf3a38b",
+    "py/auth.py": "6d4f7f3fe240cb5c9cb7b8e4e6d1d124534ef30c9155c208b3cda92adcde7d41",
+    "rs/src/lib.rs": "d700a8c46d7d9e6a04082166c8f84a38d948cf01cc26917796576e99b7cc9358",
+    "rs/src/worker.rs": "612265b6af78c1398cc71593f975de399924e61ab4dc824566045218dd0848b5",
+    "ts/client.ts": "5e6bdd624c6be412fa05079ba36913323674b5314c95a048586bfe3d1987a7d3",
+    "ts/types.ts": "2b58dfeff94bee09db544ed2980355a635cee90aaf069399a171eb612111412b",
+    "tsconfig.json": "fbdb0715d8e390671a91d466ec4f1d74576da571227af4237b9d12b4ecf278da"
+  },
+  "ground_truth_sha256": "bf42cb9152c9fb513d4d49f36565c9d864bec4a1aa039eca0cc5deb3e9a56172",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "9710362e4ad632eac672f4bacdca6ca5c485fda8a279f8a49ef252f1615c4a2c"
+}

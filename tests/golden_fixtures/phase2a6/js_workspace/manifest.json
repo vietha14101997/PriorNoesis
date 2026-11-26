@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2a6_js_workspace",
+  "languages": [
+    "javascript"
+  ],
+  "subsystems": [
+    "math",
+    "ui"
+  ],
+  "source_files": {
+    "math/base.js": "672969888e7afe805395bd7329122f07cc97b63d093b97cb46e2d2673a929758",
+    "math/calc.js": "87ea4afe08492cee5d5ca73564143244d1779b91bf35aad4c61c19ada14bb5dc",
+    "ui/view.jsx": "c4378c27f5276ea3dbf8d2d6de45f12935fdee1a4f1182a4c0203037ba6e6c6c",
+    "ui/widget.js": "309eed5a4fbe9b3a4eca77065f8ff9f40ce06949a1dab087b2381ea742548347"
+  },
+  "ground_truth_sha256": "c087e3ad3be93768a9454d7acbaf7ae2e4815997f1a62ffb7eb4a5afd0b6fbda",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "7d27ce351032368d0732cd8a94759242f281d6739f03ffaf150f6799fb09fb84"
+}

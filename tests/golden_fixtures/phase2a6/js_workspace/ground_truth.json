@@ -1,0 +1,36 @@
+{
+  "repo": "phase2a6_js_workspace",
+  "language": "javascript",
+  "exhaustive": true,
+  "frozen_before_eval": true,
+  "annotated_relations": ["calls", "imports_from", "inherits"],
+  "symbols": [
+    {"file": "math/base.js", "name": "add", "language": "javascript", "community": "math"},
+    {"file": "math/base.js", "name": "BaseCalc", "language": "javascript", "community": "math"},
+    {"file": "math/base.js", "name": "BaseCalc.scale", "language": "javascript", "community": "math"},
+    {"file": "math/calc.js", "name": "TaxCalc", "language": "javascript", "community": "math"},
+    {"file": "math/calc.js", "name": "TaxCalc.compute", "language": "javascript", "community": "math"},
+    {"file": "math/calc.js", "name": "calcOrder", "language": "javascript", "community": "math"},
+    {"file": "ui/widget.js", "name": "formatBadge", "language": "javascript", "community": "ui"},
+    {"file": "ui/widget.js", "name": "BaseWidget", "language": "javascript", "community": "ui"},
+    {"file": "ui/widget.js", "name": "BaseWidget.label", "language": "javascript", "community": "ui"},
+    {"file": "ui/view.jsx", "name": "CardWidget", "language": "javascript", "community": "ui"},
+    {"file": "ui/view.jsx", "name": "CardWidget.render", "language": "javascript", "community": "ui"},
+    {"file": "ui/view.jsx", "name": "renderCard", "language": "javascript", "community": "ui"}
+  ],
+  "edges": [
+    {"source": "math/base.js::BaseCalc.scale", "target": "math/base.js::add", "relation": "calls", "cross_file": false, "language": "javascript"},
+    {"source": "math/calc.js::<module>", "target": "math/base.js::BaseCalc", "relation": "imports_from", "cross_file": true, "language": "javascript"},
+    {"source": "math/calc.js::<module>", "target": "math/base.js::add", "relation": "imports_from", "cross_file": true, "language": "javascript"},
+    {"source": "math/calc.js::TaxCalc", "target": "math/base.js::BaseCalc", "relation": "inherits", "cross_file": true, "language": "javascript"},
+    {"source": "math/calc.js::TaxCalc.compute", "target": "math/base.js::add", "relation": "calls", "cross_file": true, "language": "javascript"},
+    {"source": "math/calc.js::calcOrder", "target": "math/calc.js::TaxCalc.compute", "relation": "calls", "cross_file": false, "language": "javascript"},
+    {"source": "ui/widget.js::BaseWidget.label", "target": "ui/widget.js::formatBadge", "relation": "calls", "cross_file": false, "language": "javascript"},
+    {"source": "ui/view.jsx::<module>", "target": "ui/widget.js::BaseWidget", "relation": "imports_from", "cross_file": true, "language": "javascript"},
+    {"source": "ui/view.jsx::<module>", "target": "ui/widget.js::formatBadge", "relation": "imports_from", "cross_file": true, "language": "javascript"},
+    {"source": "ui/view.jsx::CardWidget", "target": "ui/widget.js::BaseWidget", "relation": "inherits", "cross_file": true, "language": "javascript"},
+    {"source": "ui/view.jsx::CardWidget.render", "target": "ui/widget.js::formatBadge", "relation": "calls", "cross_file": true, "language": "javascript"},
+    {"source": "ui/view.jsx::renderCard", "target": "ui/view.jsx::CardWidget.render", "relation": "calls", "cross_file": false, "language": "javascript"}
+  ],
+  "expected_unresolved": []
+}

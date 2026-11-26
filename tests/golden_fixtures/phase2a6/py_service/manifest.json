@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2a6_py_service",
+  "languages": [
+    "python"
+  ],
+  "subsystems": [
+    "auth",
+    "billing"
+  ],
+  "source_files": {
+    "auth_base.py": "f1a9706a4579a47b9989f7769fbfa2ec29c8cc9f9939940641a7475d8b238bff",
+    "auth_handler.py": "0e1eeae433f9858ce84b284a66e751ba27bc051fbdd2201a3bbdbeb2eb1ba5d3",
+    "billing_base.py": "cf83266d2f1ecfab392d574d99537a380f4e4159b9f7db7bcf180cd4a9ff3e38",
+    "billing_service.py": "dd507261592281db043f5368e82a7826821cfa9b8408b980283ea9d631b53b55"
+  },
+  "ground_truth_sha256": "1cd2125b162177913ff6e2fd2de0af40908c13c392a8adeb76a6f27d51104660",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "a7b36866ca0c08778efe820fc2955faa3550c95a69630ded05b17cc8cfac83a6"
+}
