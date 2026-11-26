@@ -825,3 +825,39 @@ fn p2a6_c2_checked_sqlite_integer_boundaries_reject_overflow_and_negatives() {
         }
     }
 }
+
+#[test]
+fn p2a6_c1_reset_probe_fails_closed_on_non_corruption_errors() {
+    let tmp = TempDir::new().unwrap();
+    let layout = GraphWorktreeLayout::new(tmp.path(), "wt_probe_fail_closed").unwrap();
+    layout.ensure_dirs().unwrap();
+    let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+    let guard = lock.acquire().unwrap();
+    let snap = sample_snapshot("wt_probe_fail_closed");
+    {
+        let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+        db.write_snapshot(&snap, &guard).unwrap();
+    }
+
+    // 0400 passes fstatat (regular, UID, 0o077 == 0, nlink == 1), but SQLite READ_WRITE probe
+    // fails with a non-corruption error (ReadOnly/CannotOpen/etc.) -> must fail closed (Bypassed).
+    fs::set_permissions(&layout.ir_cache_file, fs::Permissions::from_mode(0o400)).unwrap();
+    let outcome =
+        IrCacheDb::try_safe_reset_under_lock(&layout, &guard, None, IrCacheLimits::default())
+            .unwrap();
+    assert!(
+        matches!(outcome, IrCacheResetOutcome::Bypassed { .. }),
+        "non-corruption probe error must fail closed (Bypassed), got {outcome:?}"
+    );
+    assert!(
+        layout.ir_cache_file.exists(),
+        "ir_cache.sqlite must NOT be unlinked on non-corruption probe error"
+    );
+
+    // Restore 0600 and confirm original snapshot is completely intact.
+    fs::set_permissions(&layout.ir_cache_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let db2 = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+        .unwrap()
+        .unwrap();
+    assert_eq!(db2.load_snapshot().unwrap().unwrap(), snap);
+}

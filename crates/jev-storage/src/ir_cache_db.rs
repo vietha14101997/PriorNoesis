@@ -643,7 +643,60 @@ fn checked_bool_01(val: i64, field: &str) -> Result<bool, IrCacheDbError> {
     }
 }
 
-/// Persistent SQLite IR cache connection anchored via `WorktreeDirHandle` (POSIX-safe Option R2-A).
+/// Persistent SQLite IR cache connection anchored via `WorktreeDirHandle` (POSIX-safe Option R2-A)
+/// and lifetime-bound to `&'g WorktreeCacheBuildGuard<'_>`.
+///
+/// Compile-time invariant: an `IrCacheDb<'g>` cannot outlive the `WorktreeCacheBuildGuard` that
+/// proves cross-process `build.lock` ownership.
+///
+/// ```compile_fail,E0505
+/// use jev_storage::{GraphWorktreeLayout, IrCacheDb, IrCacheLimits, WorktreeCacheBuildLock};
+///
+/// fn guard_cannot_drop_while_db_in_use(layout: &GraphWorktreeLayout) {
+///     let mut lock = WorktreeCacheBuildLock::open(layout).unwrap();
+///     let guard = lock.acquire().unwrap();
+///     let db = IrCacheDb::open_or_create(layout, IrCacheLimits::default(), &guard).unwrap();
+///     drop(guard);
+///     let _ = db.load_snapshot();
+/// }
+/// ```
+///
+/// ```compile_fail,E0597
+/// use jev_storage::{GraphWorktreeLayout, IrCacheDb, IrCacheLimits, WorktreeCacheBuildLock};
+///
+/// fn db_cannot_escape_guard_scope(layout: &GraphWorktreeLayout) {
+///     let _escaped = {
+///         let mut lock = WorktreeCacheBuildLock::open(layout).unwrap();
+///         let guard = lock.acquire().unwrap();
+///         IrCacheDb::open_existing(layout, IrCacheLimits::default(), &guard)
+///             .unwrap()
+///             .unwrap()
+///     };
+/// }
+/// ```
+///
+/// ```compile_fail,E0505
+/// use jev_storage::{GraphWorktreeLayout, IrCacheDb, IrCacheLimits, WorktreeCacheBuildLock};
+///
+/// fn guard_cannot_drop_before_db_drop(layout: &GraphWorktreeLayout) {
+///     let mut lock = WorktreeCacheBuildLock::open(layout).unwrap();
+///     let guard = lock.acquire().unwrap();
+///     let _db = IrCacheDb::open_or_create(layout, IrCacheLimits::default(), &guard).unwrap();
+///     drop(guard);
+/// }
+/// ```
+///
+/// ```no_run
+/// use jev_storage::{GraphWorktreeLayout, IrCacheDb, IrCacheLimits, WorktreeCacheBuildLock};
+///
+/// fn db_dropped_before_guard_compiles(layout: &GraphWorktreeLayout) {
+///     let mut lock = WorktreeCacheBuildLock::open(layout).unwrap();
+///     let guard = lock.acquire().unwrap();
+///     let db = IrCacheDb::open_or_create(layout, IrCacheLimits::default(), &guard).unwrap();
+///     drop(db);
+///     drop(guard);
+/// }
+/// ```
 ///
 /// Concurrency & Threat boundary (Stage D `R2` Option R2-A + C1 closure):
 /// - All cooperating lifecycle operations (`open_existing`, `open_or_create`, `write_snapshot`,
@@ -658,7 +711,7 @@ fn checked_bool_01(val: i64, field: &str) -> Result<bool, IrCacheDbError> {
 ///   auxiliary descriptors on existing SQLite or `-shm` inodes (preserving POSIX `fcntl(F_SETLK)` locks).
 /// - `SQLITE_FCNTL_HAS_MOVED == 0` is a best-effort public-API check and does not prove complete
 ///   pre-open inode identity or eliminate hostile same-UID double-swap TOCTOU inside `$JEV_CACHE_DIR`.
-pub struct IrCacheDb {
+pub struct IrCacheDb<'g> {
     #[cfg(unix)]
     conn: Option<Connection>,
     #[cfg(unix)]
@@ -669,18 +722,21 @@ pub struct IrCacheDb {
     limits: IrCacheLimits,
     #[cfg(unix)]
     _open_token: Option<OpenLifecycleToken>,
+    _guard_borrow: std::marker::PhantomData<&'g ()>,
 }
 
-#[cfg(unix)]
-impl Drop for IrCacheDb {
+impl Drop for IrCacheDb<'_> {
     fn drop(&mut self) {
-        // Explicitly close SQLite connection BEFORE releasing the open lifecycle token.
-        let _ = self.conn.take();
-        let _ = self._open_token.take();
+        #[cfg(unix)]
+        {
+            // Explicitly close SQLite connection BEFORE releasing the open lifecycle token.
+            let _ = self.conn.take();
+            let _ = self._open_token.take();
+        }
     }
 }
 
-impl IrCacheDb {
+impl<'g> IrCacheDb<'g> {
     pub fn db_dev_ino(&self) -> Option<(u64, u64)> {
         #[cfg(unix)]
         {
@@ -697,7 +753,7 @@ impl IrCacheDb {
     pub fn open_existing(
         layout: &GraphWorktreeLayout,
         limits: IrCacheLimits,
-        guard: &WorktreeCacheBuildGuard<'_>,
+        guard: &'g WorktreeCacheBuildGuard<'_>,
     ) -> Result<Option<Self>, IrCacheDbError> {
         Self::open_impl(layout, limits, false, guard, || {})
     }
@@ -706,7 +762,7 @@ impl IrCacheDb {
     pub fn open_existing_with_hook<F: FnOnce()>(
         layout: &GraphWorktreeLayout,
         limits: IrCacheLimits,
-        guard: &WorktreeCacheBuildGuard<'_>,
+        guard: &'g WorktreeCacheBuildGuard<'_>,
         after_enter_before_open: F,
     ) -> Result<Option<Self>, IrCacheDbError> {
         Self::open_impl(layout, limits, false, guard, after_enter_before_open)
@@ -716,7 +772,7 @@ impl IrCacheDb {
     pub fn open_or_create(
         layout: &GraphWorktreeLayout,
         limits: IrCacheLimits,
-        guard: &WorktreeCacheBuildGuard<'_>,
+        guard: &'g WorktreeCacheBuildGuard<'_>,
     ) -> Result<Self, IrCacheDbError> {
         Self::open_impl(layout, limits, true, guard, || {})?
             .ok_or_else(|| IrCacheDbError::TransientIo("failed to create ir_cache.sqlite".to_string()))
@@ -726,7 +782,7 @@ impl IrCacheDb {
         layout: &GraphWorktreeLayout,
         limits: IrCacheLimits,
         create_if_missing: bool,
-        guard: &WorktreeCacheBuildGuard<'_>,
+        guard: &'g WorktreeCacheBuildGuard<'_>,
         after_enter_before_open: F,
     ) -> Result<Option<Self>, IrCacheDbError> {
         #[cfg(not(unix))]
@@ -844,6 +900,7 @@ impl IrCacheDb {
                 db_dev_ino: (pre_stat.dev, pre_stat.ino),
                 limits,
                 _open_token: Some(open_token),
+                _guard_borrow: std::marker::PhantomData,
             }))
         }
     }
@@ -1474,7 +1531,21 @@ impl IrCacheDb {
             }
         }
     }
+}
 
+#[cfg(unix)]
+fn is_explicit_recoverable_corruption(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            )
+    )
+}
+
+impl IrCacheDb<'_> {
     /// Safely reset `ir_cache.sqlite` (and sidecars) ONLY when worktree-bound `WorktreeCacheBuildGuard`
     /// is held, no local handle/reset is active in `IR_CACHE_LIFECYCLE`, zero SQLite reader/writer
     /// contention (including active/idle WAL readers) is detected, and every target passes
@@ -1579,26 +1650,23 @@ impl IrCacheDb {
                             })();
                             drop(probe);
                             if let Err(e) = probe_res {
-                                let mapped = map_sqlite_err(e, 0);
-                                if mapped.is_busy()
-                                    || matches!(mapped, IrCacheDbError::TransientIo(_))
-                                {
+                                if !is_explicit_recoverable_corruption(&e) {
+                                    let mapped = map_sqlite_err(e, 0);
                                     return Ok(IrCacheResetOutcome::Bypassed {
                                         reason: format!(
-                                            "contention or transient error during reset probe: {mapped}"
+                                            "reset probe failed with non-corruption error (fail-closed): {mapped}"
                                         ),
                                     });
                                 }
-                                // Corrupt / NotADatabase -> safe to proceed with verified unlink.
+                                // Explicit NotADatabase / DatabaseCorrupt -> safe to proceed with verified unlink.
                             }
                         }
                         Err(e) => {
-                            let mapped = map_sqlite_err(e, 0);
-                            if mapped.is_busy() || matches!(mapped, IrCacheDbError::TransientIo(_))
-                            {
+                            if !is_explicit_recoverable_corruption(&e) {
+                                let mapped = map_sqlite_err(e, 0);
                                 return Ok(IrCacheResetOutcome::Bypassed {
                                     reason: format!(
-                                        "open contention or transient error during reset probe: {mapped}"
+                                        "reset probe open failed with non-corruption error (fail-closed): {mapped}"
                                     ),
                                 });
                             }
@@ -1661,5 +1729,58 @@ pub fn ir_cache_exists_nofollow(layout: &GraphWorktreeLayout) -> Result<bool, Ir
         let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
         let st = validate_entry_fstatat(wt.as_raw_fd(), DB_FILE_NAME, u64::MAX)?;
         Ok(st.is_some())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reset_probe_classification_tests {
+    use super::is_explicit_recoverable_corruption;
+    use rusqlite::ffi::Error as FfiError;
+    use rusqlite::{Error, ErrorCode};
+
+    fn sqlite_err(code: ErrorCode) -> Error {
+        Error::SqliteFailure(
+            FfiError {
+                code,
+                extended_code: 0,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn only_not_a_database_and_database_corrupt_are_recoverable_corruption() {
+        assert!(is_explicit_recoverable_corruption(&sqlite_err(
+            ErrorCode::NotADatabase
+        )));
+        assert!(is_explicit_recoverable_corruption(&sqlite_err(
+            ErrorCode::DatabaseCorrupt
+        )));
+
+        for code in [
+            ErrorCode::DatabaseBusy,
+            ErrorCode::DatabaseLocked,
+            ErrorCode::ReadOnly,
+            ErrorCode::CannotOpen,
+            ErrorCode::SystemIoFailure,
+            ErrorCode::PermissionDenied,
+            ErrorCode::OutOfMemory,
+            ErrorCode::DiskFull,
+            ErrorCode::SchemaChanged,
+            ErrorCode::InternalMalfunction,
+        ] {
+            assert!(
+                !is_explicit_recoverable_corruption(&sqlite_err(code)),
+                "{code:?} must fail closed (never treated as recoverable corruption)"
+            );
+        }
+
+        assert!(!is_explicit_recoverable_corruption(&Error::QueryReturnedNoRows));
+        assert!(!is_explicit_recoverable_corruption(&Error::ExecuteReturnedResults));
+        assert!(!is_explicit_recoverable_corruption(&Error::InvalidColumnType(
+            0,
+            "col".to_string(),
+            rusqlite::types::Type::Null
+        )));
     }
 }
