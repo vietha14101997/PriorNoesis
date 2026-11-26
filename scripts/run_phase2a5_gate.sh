@@ -37,7 +37,10 @@ echo "--- [2/12] Workspace tests, tier1a-langs tests, and --no-default-features 
 cargo test --workspace --tests
 cargo test -p jev-graph --features tier1a-langs --tests
 cargo test -p jev-graph --lib --no-default-features
+cargo test -p jev-graph --lib --no-default-features --features lang-python
 cargo test -p jev-graph --lib --no-default-features --features lang-typescript
+cargo test -p jev-graph --lib --no-default-features --features lang-javascript
+cargo test -p jev-graph --lib --no-default-features --features lang-rust
 
 echo ""
 echo "--- [3/12] Strict Clippy & single-language feature isolation checks ---"

@@ -503,6 +503,81 @@ export class ValidatorB {\n\
     );
     assert_eq!(res_wrong_family.state, AnchorState::VerificationUnavailable);
     assert!(res_wrong_family.upgrade.is_none());
+
+    // 10) H1 adversarial traps:
+    //     (a) U+00A0 NBSP in preceding string literal (distinct body) -> MUST reject without AnchorUpgrade
+    let nbsp_distinct =
+        "const msg = \"function\u{00a0}run() { return 1; }\";\nexport function run() { return 2; }\n";
+    let fp_nbsp_distinct =
+        jev_symbol::legacy_v1::brace_symbol_fingerprint(nbsp_distinct, "run").unwrap();
+    let res_nbsp_distinct = resolver.verify_anchor_bytes(
+        &AnchorVerifyInput {
+            rel_path: "nbsp_distinct.ts",
+            symbol_name: Some("run"),
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: Some(&fp_nbsp_distinct),
+            fp_v2_ast: None,
+        },
+        nbsp_distinct.as_bytes(),
+    );
+    assert_eq!(res_nbsp_distinct.state, AnchorState::VerificationUnavailable);
+    assert!(res_nbsp_distinct.upgrade.is_none());
+
+    //     (b) U+00A0 NBSP in preceding string literal (identical body) -> MUST reject without AnchorUpgrade
+    let nbsp_ident =
+        "const msg = \"function\u{00a0}run() { return 2; }\";\nexport function run() { return 2; }\n";
+    let fp_nbsp_ident = jev_symbol::legacy_v1::brace_symbol_fingerprint(nbsp_ident, "run").unwrap();
+    let res_nbsp_ident = resolver.verify_anchor_bytes(
+        &AnchorVerifyInput {
+            rel_path: "nbsp_ident.ts",
+            symbol_name: Some("run"),
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: Some(&fp_nbsp_ident),
+            fp_v2_ast: None,
+        },
+        nbsp_ident.as_bytes(),
+    );
+    assert_eq!(res_nbsp_ident.state, AnchorState::VerificationUnavailable);
+    assert!(res_nbsp_ident.upgrade.is_none());
+
+    //     (c) ASCII \x0b vertical tab in preceding string literal -> MUST reject without AnchorUpgrade
+    let vtab_trap =
+        "const msg = \"function\x0brun() { return 1; }\";\nexport function run() { return 2; }\n";
+    let fp_vtab = jev_symbol::legacy_v1::brace_symbol_fingerprint(vtab_trap, "run").unwrap();
+    let res_vtab = resolver.verify_anchor_bytes(
+        &AnchorVerifyInput {
+            rel_path: "vtab.ts",
+            symbol_name: Some("run"),
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: Some(&fp_vtab),
+            fp_v2_ast: None,
+        },
+        vtab_trap.as_bytes(),
+    );
+    assert_eq!(res_vtab.state, AnchorState::VerificationUnavailable);
+    assert!(res_vtab.upgrade.is_none());
+
+    //     (d) Non-ASCII text in code/string outside comments -> restricted ASCII proof domain fails closed
+    let non_ascii_code =
+        "const label = \"\u{4e2d}\u{6587}\";\nexport function run() { return 2; }\n";
+    let fp_non_ascii =
+        jev_symbol::legacy_v1::brace_symbol_fingerprint(non_ascii_code, "run").unwrap();
+    let res_non_ascii = resolver.verify_anchor_bytes(
+        &AnchorVerifyInput {
+            rel_path: "non_ascii.ts",
+            symbol_name: Some("run"),
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: Some(&fp_non_ascii),
+            fp_v2_ast: None,
+        },
+        non_ascii_code.as_bytes(),
+    );
+    assert_eq!(res_non_ascii.state, AnchorState::VerificationUnavailable);
+    assert!(res_non_ascii.upgrade.is_none());
 }
 
 #[test]
@@ -726,7 +801,7 @@ fn p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros() {
     );
     manifests.insert(
         "crate_a/Cargo.toml".to_string(),
-        b"[package]\nname = \"crate-a\"\n\n[dependencies]\nalias_b = { path = \"../crate_b\", package = \"crate-b\" }\n\n[dev-dependencies]\ncrate_dev = { path = \"../crate_dev\" }\n\n[build-dependencies]\ncrate_build = { path = \"../crate_build\" }\n".to_vec(),
+        b"[package]\nname = \"crate-a\"\n\n[dependencies]\nalias_b = { path = \"../crate_b\", package = \"crate-b\" }\n\n[dev-dependencies]\ncrate-dev = { path = \"../crate_dev\" }\n\n[build-dependencies]\ncrate-build = { path = \"../crate_build\" }\n".to_vec(),
     );
     manifests.insert("crate_b/Cargo.toml".to_string(), b"[package]\nname = \"crate-b\"\n".to_vec());
     manifests.insert("crate_dev/Cargo.toml".to_string(), b"[package]\nname = \"crate-dev\"\n".to_vec());
@@ -838,7 +913,7 @@ fn p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros() {
     let mut m2 = BTreeMap::new();
     m2.insert(
         "Cargo.toml".to_string(),
-        b"[package]\nname = \"app\"\n\n[dependencies]\ndep_norm = { path = \"dep_norm\" }\n\n[dev-dependencies]\ndep_dev = { path = \"dep_dev\" }\n\n[target.'cfg(unix)'.dependencies]\ndep_unix = { path = \"dep_unix\" }\n".to_vec(),
+        b"[package]\nname = \"app\"\n\n[dependencies]\ndep-norm = { path = \"dep_norm\" }\n\n[dev-dependencies]\ndep-dev = { path = \"dep_dev\" }\n\n[target.'cfg(unix)'.dependencies]\ndep-unix = { path = \"dep_unix\" }\n".to_vec(),
     );
     m2.insert("dep_norm/Cargo.toml".to_string(), b"[package]\nname = \"dep-norm\"\n".to_vec());
     m2.insert("dep_dev/Cargo.toml".to_string(), b"[package]\nname = \"dep-dev\"\n".to_vec());
@@ -911,6 +986,98 @@ fn p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros() {
             && u.raw_target.contains("dep_norm")
             && u.reason == UnresolvedRefReason::ExternalOrMissingModule
     }));
+
+    // T20c / H3: Verified path + raw Cargo package identity (fail-closed negative controls + positive controls)
+    // 1) Invalid path with same-name existing crate -> MUST NOT fall back by name
+    let mut s_h3a = BTreeMap::new();
+    s_h3a.insert("crate_a/src/lib.rs".to_string(), b"use alias_b::b_fn;\npub fn run() { b_fn(); }\n".to_vec());
+    s_h3a.insert("crate_b/src/lib.rs".to_string(), b"pub fn b_fn() {}\n".to_vec());
+    let mut m_h3a = BTreeMap::new();
+    m_h3a.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\n[dependencies]\nalias_b = { path = \"../does_not_exist\", package = \"crate-b\" }\n".to_vec(),
+    );
+    m_h3a.insert("crate_b/Cargo.toml".to_string(), b"[package]\nname = \"crate-b\"\n".to_vec());
+    let ir_h3a = RustGraphBuilder::build_full_from_map_with_manifests(&s_h3a, &m_h3a).unwrap().into_graph();
+    assert!(!ir_h3a.edges.iter().any(|e| e.dst == "crate_b/src/lib.rs::b_fn#function"));
+    assert!(ir_h3a.unresolved_references.iter().any(|u| {
+        u.file == "crate_a/src/lib.rs"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+
+    // 2) Valid path with implicit package mismatch (wrong_dep != crate-b) -> MUST fail closed
+    let mut s_h3b = BTreeMap::new();
+    s_h3b.insert("crate_a/src/lib.rs".to_string(), b"use wrong_dep::b_fn;\npub fn run() { b_fn(); }\n".to_vec());
+    s_h3b.insert("crate_b/src/lib.rs".to_string(), b"pub fn b_fn() {}\n".to_vec());
+    let mut m_h3b = BTreeMap::new();
+    m_h3b.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\n[dependencies]\nwrong_dep = { path = \"../crate_b\" }\n".to_vec(),
+    );
+    m_h3b.insert("crate_b/Cargo.toml".to_string(), b"[package]\nname = \"crate-b\"\n".to_vec());
+    let ir_h3b = RustGraphBuilder::build_full_from_map_with_manifests(&s_h3b, &m_h3b).unwrap().into_graph();
+    assert!(!ir_h3b.edges.iter().any(|e| e.dst == "crate_b/src/lib.rs::b_fn#function"));
+    assert!(ir_h3b.unresolved_references.iter().any(|u| {
+        u.file == "crate_a/src/lib.rs"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+
+    // 3) Valid path with explicit package mismatch -> MUST fail closed
+    let mut m_h3c = BTreeMap::new();
+    m_h3c.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\n[dependencies]\nwrong_dep = { path = \"../crate_b\", package = \"other-pkg\" }\n".to_vec(),
+    );
+    m_h3c.insert("crate_b/Cargo.toml".to_string(), b"[package]\nname = \"crate-b\"\n".to_vec());
+    let ir_h3c = RustGraphBuilder::build_full_from_map_with_manifests(&s_h3b, &m_h3c).unwrap().into_graph();
+    assert!(!ir_h3c.edges.iter().any(|e| e.dst == "crate_b/src/lib.rs::b_fn#function"));
+
+    // 4) Hyphen/underscore identity mismatch: `crate_b = { path = "../crate_b" }` or `package = "crate_b"`
+    //    must NOT match `[package] name = "crate-b"`!
+    let mut s_h3d = BTreeMap::new();
+    s_h3d.insert("crate_a/src/lib.rs".to_string(), b"use crate_b::b_fn;\npub fn run() { b_fn(); }\n".to_vec());
+    s_h3d.insert("crate_b/src/lib.rs".to_string(), b"pub fn b_fn() {}\n".to_vec());
+    let mut m_h3d = BTreeMap::new();
+    m_h3d.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n".to_vec(),
+    );
+    m_h3d.insert("crate_b/Cargo.toml".to_string(), b"[package]\nname = \"crate-b\"\n".to_vec());
+    let ir_h3d = RustGraphBuilder::build_full_from_map_with_manifests(&s_h3d, &m_h3d).unwrap().into_graph();
+    assert!(!ir_h3d.edges.iter().any(|e| e.dst == "crate_b/src/lib.rs::b_fn#function"));
+
+    // 5) Positive controls: unrenamed hyphenated `crate-b = { path = "../crate_b" }` AND
+    //    workspace-inherited `crate-b = { workspace = true }` both resolve cleanly.
+    let mut m_h3_ok = BTreeMap::new();
+    m_h3_ok.insert(
+        "Cargo.toml".to_string(),
+        b"[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n[workspace.dependencies]\ncrate-b = { path = \"crate_b\" }\n".to_vec(),
+    );
+    m_h3_ok.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\n[dependencies]\ncrate-b = { workspace = true }\n".to_vec(),
+    );
+    m_h3_ok.insert("crate_b/Cargo.toml".to_string(), b"[package]\nname = \"crate-b\"\n".to_vec());
+    let ir_h3_ok = RustGraphBuilder::build_full_from_map_with_manifests(&s_h3d, &m_h3_ok).unwrap().into_graph();
+    assert!(ir_h3_ok.edges.iter().any(|e| {
+        e.src == "crate_a/src/lib.rs::run#function"
+            && e.dst == "crate_b/src/lib.rs::b_fn#function"
+            && e.relation == RelationKind::Calls
+    }));
+
+    // 6) Duplicate workspace.dependencies entry -> fail closed
+    let mut m_h3_dup = BTreeMap::new();
+    m_h3_dup.insert(
+        "Cargo.toml".to_string(),
+        b"[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\n[workspace.dependencies]\ncrate-b = { path = \"crate_b\" }\ncrate-b = { path = \"crate_b\" }\n".to_vec(),
+    );
+    m_h3_dup.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\n[dependencies]\ncrate-b = { workspace = true }\n".to_vec(),
+    );
+    m_h3_dup.insert("crate_b/Cargo.toml".to_string(), b"[package]\nname = \"crate-b\"\n".to_vec());
+    let ir_h3_dup = RustGraphBuilder::build_full_from_map_with_manifests(&s_h3d, &m_h3_dup).unwrap().into_graph();
+    assert!(!ir_h3_dup.edges.iter().any(|e| e.dst == "crate_b/src/lib.rs::b_fn#function"));
 }
 
 #[test]
@@ -948,7 +1115,17 @@ fn p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence() {
 
     let mut inc = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
 
-    // T21a: Isolated body-only edit in pure.ts -> 0 conservative fallback, local-only
+    // T21a-noop: True no-op update -> 0 conservative fallback, all files reused
+    let rep_noop = inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(!rep_noop.conservative_fallback_triggered);
+    assert!(rep_noop.reparsed_files.is_empty());
+    assert!(rep_noop.reresolved_files.is_empty());
+    assert_eq!(rep_noop.unchanged_reused_files.len(), 5);
+
+    // T21a: Edit in pure.ts -> truthful conservative full-partition rebuild for TS/JS,
+    // while untouched Rust partition (`r.rs`) is genuinely reused.
     let mut u1 = BTreeMap::new();
     u1.insert(
         "pure.ts".to_string(),
@@ -958,7 +1135,13 @@ fn p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence() {
     let rep1 = inc
         .apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
-    assert!(!rep1.conservative_fallback_triggered);
+    assert!(rep1.conservative_fallback_triggered);
+    for ts_f in ["a.ts", "b.ts", "c.ts", "pure.ts"] {
+        assert!(rep1.reparsed_files.contains(ts_f));
+        assert!(rep1.reresolved_files.contains(ts_f));
+        assert!(!rep1.unchanged_reused_files.contains(ts_f));
+    }
+    assert!(rep1.unchanged_reused_files.contains("r.rs"));
     let full1 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
     assert_eq!(inc.graph(), full1.graph(), "body-only incremental must equal full rebuild");
 
@@ -1029,6 +1212,96 @@ fn p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence() {
     assert!(w_inc.graph().edges.iter().any(|e| {
         e.src == "main.ts::go#function" && e.dst == "late.ts::ping#function"
     }));
+
+    // H2: Initially absent TS/JS and Rust partitions retain pre-existing manifests,
+    // manifest-only updates/removals, first source arrivals, and empty-to-populated transitions.
+    let mut h2_srcs = BTreeMap::new();
+    h2_srcs.insert("helper.py".to_string(), b"def ok():\n    return 1\n".to_vec());
+    let mut h2_manifests = BTreeMap::new();
+    h2_manifests.insert(
+        "tsconfig.json".to_string(),
+        br#"{ "compilerOptions": { "moduleResolution": "NodeNext" } }"#.to_vec(),
+    );
+    h2_manifests.insert(
+        "crate_a/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-a\"\n[dependencies]\ncrate_b = { path = \"../crate_b\", package = \"crate-b\" }\n".to_vec(),
+    );
+    h2_manifests.insert(
+        "crate_b/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-b\"\n".to_vec(),
+    );
+    let mut h2_inc =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&h2_srcs, &h2_manifests)
+            .unwrap();
+
+    // Manifest-only mutation before any TS/JS or Rust sources exist
+    let mut h2_m1 = BTreeMap::new();
+    h2_m1.insert(
+        "crate_b/Cargo.toml".to_string(),
+        b"[package]\nname = \"crate-b\"\nversion = \"0.2.0\"\n".to_vec(),
+    );
+    h2_manifests.insert("crate_b/Cargo.toml".to_string(), h2_m1["crate_b/Cargo.toml"].clone());
+    h2_inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &h2_m1, &BTreeSet::new())
+        .unwrap();
+
+    // First TS/JS and Rust source arrivals (with empty updated_manifests)
+    let mut h2_s1 = BTreeMap::new();
+    h2_s1.insert(
+        "a.ts".to_string(),
+        b"import { f } from './b';\nexport function go() { return f(); }\n".to_vec(),
+    );
+    h2_s1.insert("b.ts".to_string(), b"export function f() { return 1; }\n".to_vec());
+    h2_s1.insert(
+        "crate_a/src/lib.rs".to_string(),
+        b"use crate_b::b_fn;\npub fn run() { b_fn(); }\n".to_vec(),
+    );
+    h2_s1.insert("crate_b/src/lib.rs".to_string(), b"pub fn b_fn() {}\n".to_vec());
+    for (k, v) in &h2_s1 {
+        h2_srcs.insert(k.clone(), v.clone());
+    }
+    let rep_first = h2_inc
+        .apply_changes(&h2_s1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(rep_first.conservative_fallback_triggered);
+    assert!(rep_first.unchanged_reused_files.contains("helper.py"));
+    for f in ["a.ts", "b.ts", "crate_a/src/lib.rs", "crate_b/src/lib.rs"] {
+        assert!(rep_first.reparsed_files.contains(f));
+        assert!(rep_first.reresolved_files.contains(f));
+    }
+    let h2_full1 =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&h2_srcs, &h2_manifests)
+            .unwrap();
+    assert_eq!(h2_inc.graph(), h2_full1.graph());
+
+    // Empty TS/JS partition -> remove tsconfig.json (manifest-only) -> re-add TS files
+    let h2_rem_ts: BTreeSet<String> = ["a.ts".to_string(), "b.ts".to_string()].into_iter().collect();
+    h2_srcs.remove("a.ts");
+    h2_srcs.remove("b.ts");
+    h2_inc
+        .apply_changes(&BTreeMap::new(), &h2_rem_ts, &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let h2_rem_m: BTreeSet<String> = ["tsconfig.json".to_string()].into_iter().collect();
+    h2_manifests.remove("tsconfig.json");
+    h2_inc
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &h2_rem_m)
+        .unwrap();
+    let mut h2_s2 = BTreeMap::new();
+    h2_s2.insert(
+        "a.ts".to_string(),
+        b"import { f } from './b';\nexport function go() { return f(); }\n".to_vec(),
+    );
+    h2_s2.insert("b.ts".to_string(), b"export function f() { return 1; }\n".to_vec());
+    for (k, v) in &h2_s2 {
+        h2_srcs.insert(k.clone(), v.clone());
+    }
+    h2_inc
+        .apply_changes(&h2_s2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let h2_full2 =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&h2_srcs, &h2_manifests)
+            .unwrap();
+    assert_eq!(h2_inc.graph(), h2_full2.graph());
 }
 
 #[test]
@@ -1343,7 +1616,8 @@ fn run_normalize_and_compare(
 
 #[test]
 fn p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation() {
-    use jev_graph::WorkspaceGraphBuilder;
+    use jev_graph::{RelationKind, WorkspaceGraphBuilder};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1353,38 +1627,120 @@ fn p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation() {
         .unwrap()
         .to_path_buf();
 
-    // Track 2: Exhaustive ground truth (>= 98% symbol F1, >= 95% edge F1 per language & per relation)
-    let exhaustive_cases = [
-        ("typescript", "tests/golden_fixtures/phase2a5/ts_app", false),
-        ("javascript", "tests/golden_fixtures/phase2a5/js_app", false),
-        ("rust", "tests/golden_fixtures/phase2a5/rust_app", true),
+    // Track 2: Exhaustive ground truth (>= 98% symbol P/R/F1, >= 95% edge P/R/F1 per required relation,
+    // and strict exhaustive-empty verification on all unannotated symbol-to-symbol relations)
+    let exhaustive_cases: [(&str, &str, bool, &[&str]); 3] = [
+        ("typescript", "tests/golden_fixtures/phase2a5/ts_app", false, &["calls", "inherits"]),
+        ("javascript", "tests/golden_fixtures/phase2a5/js_app", false, &["calls"]),
+        ("rust", "tests/golden_fixtures/phase2a5/rust_app", true, &["calls", "inherits"]),
     ];
-    for (lang, rel_dir, is_rust) in exhaustive_cases {
+    for (lang, rel_dir, is_rust, required_rels) in exhaustive_cases {
         let dir = root.join(rel_dir);
+        let gt_raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("ground_truth.json")).unwrap())
+                .unwrap();
+        assert_eq!(gt_raw["exhaustive"].as_bool(), Some(true), "{lang} fixture must be exhaustive");
+
         let builder = WorkspaceGraphBuilder::build_full_from_dir(&dir).unwrap();
         let cand = export_graph_ir_for_compare(builder.graph(), is_rust, false);
         let rep = run_normalize_and_compare(&cand, &dir.join("ground_truth.json"));
         println!("TRACK2_EXHAUSTIVE [{lang}]: {rep}");
+
+        let sym_p = rep["symbols"]["precision"].as_f64().unwrap();
+        let sym_r = rep["symbols"]["recall"].as_f64().unwrap();
         let sym_f1 = rep["symbols"]["f1"].as_f64().unwrap();
+        assert!(sym_p >= 0.98, "{lang} symbol precision {sym_p} < 0.98");
+        assert!(sym_r >= 0.98, "{lang} symbol recall {sym_r} < 0.98");
         assert!(sym_f1 >= 0.98, "{lang} symbol F1 {sym_f1} < 0.98");
-        for (rel, metrics) in rep["edges_by_relation"].as_object().unwrap() {
+
+        let rel_map = rep["edges_by_relation"].as_object().unwrap();
+        let expected_rel_set: BTreeSet<String> =
+            required_rels.iter().map(|s| (*s).to_string()).collect();
+        let actual_rel_set: BTreeSet<String> = rel_map.keys().cloned().collect();
+        assert_eq!(
+            actual_rel_set, expected_rel_set,
+            "{lang} comparator relation set mismatch"
+        );
+        for req_rel in required_rels {
+            let metrics = &rel_map[*req_rel];
+            let ep = metrics["precision"].as_f64().unwrap();
+            let er = metrics["recall"].as_f64().unwrap();
             let ef1 = metrics["f1"].as_f64().unwrap();
-            assert!(ef1 >= 0.95, "{lang} {rel} edge F1 {ef1} < 0.95");
+            assert!(ep >= 0.95, "{lang} {req_rel} edge precision {ep} < 0.95");
+            assert!(er >= 0.95, "{lang} {req_rel} edge recall {er} < 0.95");
+            assert!(ef1 >= 0.95, "{lang} {req_rel} edge F1 {ef1} < 0.95");
+        }
+
+        // Enforce exhaustive empty sets for all unannotated symbol-to-symbol relations (no silent filtering).
+        for link in cand["links"].as_array().unwrap() {
+            let rel = link["relation"].as_str().unwrap();
+            assert!(
+                expected_rel_set.contains(rel),
+                "{lang} exhaustive fixture emitted unexpected symbol-to-symbol relation '{rel}': {link}"
+            );
         }
     }
 
-    // Track 2: Non-exhaustive legacy fixtures (python_auth, ts_service, rust_mini) -> 100% recall on annotated symbols
+    // Track 2: Non-exhaustive legacy fixtures (python_auth, ts_service, rust_mini) ->
+    // 100% symbol recall + explicit direct positive-edge checks (distinguishing unannotated relations
+    // from exhaustive empty sets) + transparent comparator reporting.
     for (lang, rel_dir, is_rust) in [
         ("python_auth_non_exhaustive", "tests/golden_fixtures/sample_repos/python_auth", false),
         ("ts_service_non_exhaustive", "tests/golden_fixtures/sample_repos/ts_service", false),
         ("rust_mini_non_exhaustive", "tests/golden_fixtures/sample_repos/rust_mini", true),
     ] {
         let dir = root.join(rel_dir);
+        let gt_raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("ground_truth.json")).unwrap())
+                .unwrap();
+        assert_ne!(gt_raw["exhaustive"].as_bool(), Some(true), "{lang} is non-exhaustive");
+
         let builder = WorkspaceGraphBuilder::build_full_from_dir(&dir).unwrap();
-        let cand = export_graph_ir_for_compare(builder.graph(), is_rust, false);
+        let ir = builder.graph();
+        let cand = export_graph_ir_for_compare(ir, is_rust, false);
         let rep = run_normalize_and_compare(&cand, &dir.join("ground_truth.json"));
         println!("TRACK2_NON_EXHAUSTIVE [{lang}]: {rep}");
         assert_eq!(rep["symbols"]["recall"].as_f64().unwrap(), 1.0);
+
+        match lang {
+            "python_auth_non_exhaustive" => {
+                assert_eq!(rep["edges_by_relation"]["calls"]["recall"].as_f64().unwrap(), 1.0);
+                for (src, dst) in [
+                    ("auth.py::AuthService.authenticate#method", "handlers.py::validate_token#function"),
+                    ("handlers.py::validate_token#function", "handlers.py::create_handler#function"),
+                    ("handlers.py::validate_token#function", "handlers.py::JsonHandler.process#method"),
+                    ("tests/test_auth.py::test_authenticate_valid#function", "auth.py::AuthService.authenticate#method"),
+                ] {
+                    assert!(
+                        ir.edges.iter().any(|e| e.src == src && e.dst == dst && e.relation == RelationKind::Calls),
+                        "missing annotated python_auth edge {src} -> {dst}"
+                    );
+                }
+            }
+            "ts_service_non_exhaustive" => {
+                for (src, dst) in [
+                    ("service.ts::runAuth#function", "validator.ts::DefaultValidator.verify#method"),
+                    ("service.test.ts::<module>#module", "service.ts::runAuth#function"),
+                ] {
+                    assert!(
+                        ir.edges.iter().any(|e| e.src == src && e.dst == dst && e.relation == RelationKind::Calls),
+                        "missing annotated ts_service edge {src} -> {dst}"
+                    );
+                }
+            }
+            "rust_mini_non_exhaustive" => {
+                assert_eq!(rep["edges_by_relation"]["calls"]["recall"].as_f64().unwrap(), 1.0);
+                assert!(
+                    ir.edges.iter().any(|e| {
+                        e.src == "lib.rs::check_payload#function"
+                            && e.dst == "verifier.rs::StrictVerifier.verify#method"
+                            && e.relation == RelationKind::Calls
+                    }),
+                    "missing annotated rust_mini edge check_payload -> StrictVerifier.verify"
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 
     // Track 1: Raw unaggregated comparison against Graphify 0.9.112 outputs
@@ -1402,10 +1758,11 @@ fn p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation() {
 
 #[test]
 fn p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism() {
-    use jev_graph::csr::OwnedCsrView;
+    use jev_graph::csr::{compile_graph_ir_to_csr, serialize_framed_snapshot, CsrHeaderMetadata, OwnedCsrView};
     use jev_graph::{
         GraphIndexView, GraphPublisher, MmapCsrView, PublishOptions, WorkspaceGraphBuilder,
     };
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -1417,11 +1774,80 @@ fn p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism() {
         .to_path_buf();
     let jev_core_dir = root.join("crates/jev-core");
 
-    let builder = WorkspaceGraphBuilder::build_full_from_dir(&jev_core_dir).unwrap();
-    let ir = builder.graph();
-    ir.validate_invariants().unwrap();
-    assert!(ir.files.len() >= 6, "expected >= 6 Rust files in crates/jev-core");
-    assert!(ir.nodes.len() >= 20, "expected >= 20 nodes in crates/jev-core");
+    let builder_dir = WorkspaceGraphBuilder::build_full_from_dir(&jev_core_dir).unwrap();
+    let ir_dir = builder_dir.graph();
+    ir_dir.validate_invariants().unwrap();
+    assert!(ir_dir.files.len() >= 6, "expected >= 6 Rust files in crates/jev-core");
+    assert!(ir_dir.nodes.len() >= 20, "expected >= 20 nodes in crates/jev-core");
+
+    // Collect all manifests & .rs files from crates/jev-core in deterministic order
+    let mut files_vec: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut manifests_map = BTreeMap::new();
+    manifests_map.insert(
+        "Cargo.toml".to_string(),
+        std::fs::read(jev_core_dir.join("Cargo.toml")).unwrap(),
+    );
+    fn collect_rs(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut ents: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        ents.sort();
+        for p in ents {
+            if p.is_dir() {
+                collect_rs(base, &p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((rel, std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    collect_rs(&jev_core_dir, &jev_core_dir.join("src"), &mut files_vec);
+
+    // 1) Forward-ordered & reverse-ordered full map builds
+    let mut fwd_map = BTreeMap::new();
+    for (k, v) in &files_vec {
+        fwd_map.insert(k.clone(), v.clone());
+    }
+    let mut rev_map = BTreeMap::new();
+    for (k, v) in files_vec.iter().rev() {
+        rev_map.insert(k.clone(), v.clone());
+    }
+    let ir_fwd = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&fwd_map, &manifests_map)
+        .unwrap()
+        .into_graph();
+    let ir_rev = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&rev_map, &manifests_map)
+        .unwrap()
+        .into_graph();
+    assert_eq!(ir_dir, &ir_fwd, "dir build must equal forward map build");
+    assert_eq!(ir_dir, &ir_rev, "dir build must equal reverse map build");
+
+    // 2) Genuinely reversed incremental execution order (manifests first, then .rs batches in reverse)
+    let mut ws_inc_rev =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&BTreeMap::new(), &manifests_map)
+            .unwrap();
+    for chunk in files_vec.iter().rev().collect::<Vec<_>>().chunks(2) {
+        let mut batch = BTreeMap::new();
+        for (k, v) in chunk {
+            batch.insert(k.clone(), v.clone());
+        }
+        ws_inc_rev
+            .apply_changes(&batch, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+    }
+    assert_eq!(ir_dir, ws_inc_rev.graph(), "reversed incremental batches must equal dir build");
+
+    // 3) Byte-for-byte CSR snapshot equality with identical header metadata
+    let fixed_meta = CsrHeaderMetadata {
+        generation_id: 7,
+        git_oid_len: 0,
+        git_head_oid: [0; 32],
+        dirty_sig: [0x55; 16],
+        built_at_unix: 1_764_200_000,
+    };
+    let (csr_dir, _) = serialize_framed_snapshot(&compile_graph_ir_to_csr(ir_dir, fixed_meta).unwrap()).unwrap();
+    let (csr_rev, _) = serialize_framed_snapshot(&compile_graph_ir_to_csr(&ir_rev, fixed_meta).unwrap()).unwrap();
+    let (csr_inc_rev, _) =
+        serialize_framed_snapshot(&compile_graph_ir_to_csr(ws_inc_rev.graph(), fixed_meta).unwrap()).unwrap();
+    assert_eq!(csr_dir, csr_rev, "CSR bytes must be identical across reordered builds");
+    assert_eq!(csr_dir, csr_inc_rev, "CSR bytes must be identical across reversed incremental batches");
 
     let tmp = TempDir::new().unwrap();
     let graphs = tmp.path().join("graphs");

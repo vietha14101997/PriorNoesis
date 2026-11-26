@@ -16,7 +16,7 @@ const MAX_EXPORT_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Default)]
 struct DepSpec {
-    target_crate_name: Option<String>, // from `package = "..."`, normalized `-` -> `_`
+    raw_target_pkg: Option<String>, // exact raw `package = "..."` without `-` -> `_` normalization
     path: Option<String>,
     workspace: bool,
     unsupported: bool,
@@ -24,13 +24,15 @@ struct DepSpec {
 
 #[derive(Debug, Clone, Default)]
 struct ParsedCargoToml {
-    pkg_name: Option<String>, // normalized `-` -> `_`
+    raw_pkg_name: Option<String>, // exact raw `[package] name` without `-` -> `_` normalization
+    has_workspace_section: bool,
     lib_path: Option<String>,
     bin_paths: Vec<String>,
     test_paths: Vec<String>,
     build_script: Option<String>,
     workspace_members: Vec<String>,
     workspace_deps: BTreeMap<String, DepSpec>,
+    duplicate_workspace_deps: BTreeSet<String>,
     normal_deps: BTreeMap<String, DepSpec>,
     dev_deps: BTreeMap<String, DepSpec>,
     build_deps: BTreeMap<String, DepSpec>,
@@ -91,6 +93,10 @@ fn parse_toml_string_array(s: &str) -> Vec<String> {
     out
 }
 
+fn unquote_or_trim_toml_key(k: &str) -> String {
+    unquote_toml(k).unwrap_or_else(|| k.trim().to_string())
+}
+
 fn parse_dep_spec(val: &str) -> DepSpec {
     let t = val.trim();
     if let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
@@ -101,10 +107,13 @@ fn parse_dep_spec(val: &str) -> DepSpec {
             };
             match k.trim() {
                 "path" => spec.path = unquote_toml(v),
-                "package" => spec.target_crate_name = unquote_toml(v).map(|s| s.replace('-', "_")),
+                "package" => spec.raw_target_pkg = unquote_toml(v),
                 "workspace" => spec.workspace = v.trim() == "true",
                 _ => {}
             }
+        }
+        if spec.workspace && spec.path.is_some() {
+            spec.unsupported = true;
         }
         spec
     } else if unquote_toml(t).is_some() {
@@ -148,6 +157,9 @@ fn parse_static_cargo_toml(raw: &str) -> ParsedCargoToml {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_string();
+            if matches!(section.as_str(), "workspace" | "workspace.dependencies") {
+                out.has_workspace_section = true;
+            }
             continue;
         }
         let Some((k_raw, v_raw)) = line.split_once('=') else {
@@ -166,7 +178,7 @@ fn parse_static_cargo_toml(raw: &str) -> ParsedCargoToml {
         match section.as_str() {
             "package" => {
                 if k == "name" {
-                    out.pkg_name = unquote_toml(v).map(|s| s.replace('-', "_"));
+                    out.raw_pkg_name = unquote_toml(v);
                 } else if k == "build" {
                     out.build_script = unquote_toml(v);
                 }
@@ -196,25 +208,43 @@ fn parse_static_cargo_toml(raw: &str) -> ParsedCargoToml {
                 }
             }
             "workspace.dependencies" | "dependencies" | "dev-dependencies" | "build-dependencies" => {
-                let target_map = match section.as_str() {
-                    "workspace.dependencies" => &mut out.workspace_deps,
-                    "dependencies" => &mut out.normal_deps,
-                    "dev-dependencies" => &mut out.dev_deps,
-                    "build-dependencies" => &mut out.build_deps,
-                    _ => unreachable!(),
-                };
+                let is_ws_deps = section == "workspace.dependencies";
                 if let Some((dep_alias, sub_k)) = k.split_once('.') {
-                    let alias = dep_alias.trim().replace('-', "_");
-                    let entry = target_map.entry(alias).or_default();
+                    let raw_key = unquote_or_trim_toml_key(dep_alias);
+                    let target_map = match section.as_str() {
+                        "workspace.dependencies" => &mut out.workspace_deps,
+                        "dependencies" => &mut out.normal_deps,
+                        "dev-dependencies" => &mut out.dev_deps,
+                        "build-dependencies" => &mut out.build_deps,
+                        _ => unreachable!(),
+                    };
+                    let entry = target_map.entry(raw_key).or_default();
                     match sub_k.trim() {
                         "path" => entry.path = unquote_toml(v),
-                        "package" => entry.target_crate_name = unquote_toml(v).map(|s| s.replace('-', "_")),
+                        "package" => entry.raw_target_pkg = unquote_toml(v),
                         "workspace" => entry.workspace = v == "true",
                         _ => {}
                     }
+                    if entry.workspace && entry.path.is_some() {
+                        entry.unsupported = true;
+                    }
                 } else {
-                    let alias = k.replace('-', "_");
-                    target_map.insert(alias, parse_dep_spec(v));
+                    let raw_key = unquote_or_trim_toml_key(k);
+                    let target_map = match section.as_str() {
+                        "workspace.dependencies" => &mut out.workspace_deps,
+                        "dependencies" => &mut out.normal_deps,
+                        "dev-dependencies" => &mut out.dev_deps,
+                        "build-dependencies" => &mut out.build_deps,
+                        _ => unreachable!(),
+                    };
+                    if let Some(existing) = target_map.get_mut(&raw_key) {
+                        if is_ws_deps {
+                            out.duplicate_workspace_deps.insert(raw_key);
+                        }
+                        existing.unsupported = true;
+                    } else {
+                        target_map.insert(raw_key, parse_dep_spec(v));
+                    }
                 }
             }
             other if other.starts_with("target.") => {
@@ -1039,18 +1069,19 @@ impl RustGraphBuilder {
         let mut next_manifests = self.manifests.clone();
         let mut report = IncrementalUpdateReport::default();
 
-        let manifest_changed = !updated_manifests.is_empty() || !removed_manifests.is_empty();
         for p in removed_manifests {
             next_manifests.remove(&normalize_rust_rel_path(p));
         }
         for (p, b) in updated_manifests {
             next_manifests.insert(normalize_rust_rel_path(p), b.clone());
         }
+        let manifest_changed = next_manifests != self.manifests;
 
-        let mut added_or_removed = !removed_sources.is_empty();
+        let mut added_or_removed = false;
         for p in removed_sources {
             let np = normalize_rust_rel_path(p);
             if next_sources.remove(&np).is_some() {
+                added_or_removed = true;
                 report.removed_files.insert(np.clone());
                 report.invalidations.push(FileInvalidationRecord {
                     file: np,
@@ -1068,14 +1099,12 @@ impl RustGraphBuilder {
             if !next_sources.contains_key(&np) {
                 added_or_removed = true;
                 changed_files.insert(np.clone());
-                report.reparsed_files.insert(np.clone());
                 report.invalidations.push(FileInvalidationRecord {
                     file: np.clone(),
                     reasons: [InvalidationReason::FileAdded].into_iter().collect(),
                 });
             } else if next_sources.get(&np) != Some(b) {
                 changed_files.insert(np.clone());
-                report.reparsed_files.insert(np.clone());
                 report.invalidations.push(FileInvalidationRecord {
                     file: np.clone(),
                     reasons: [InvalidationReason::FileContentChanged].into_iter().collect(),
@@ -1091,44 +1120,12 @@ impl RustGraphBuilder {
             return Ok(report);
         }
 
-        let mut can_local_only = !manifest_changed && !added_or_removed;
-        if can_local_only {
-            for f in &changed_files {
-                let Some(old_sum) = self.graph.files.get(f) else {
-                    can_local_only = false;
-                    break;
-                };
-                if old_sum.resolution_completeness != IrResolutionCompleteness::Complete
-                    || old_sum.parse_error_count > 0
-                {
-                    can_local_only = false;
-                    break;
-                }
-                let parsed = parse_rust_file(f, &next_sources[f], &next_manifests);
-                let new_complete = !parsed.has_impl_or_trait
-                    && !parsed.has_macro_or_cfg_unknown
-                    && !parsed.uses.iter().any(|u| u.is_glob)
-                    && parsed.extraction.parse_error_count == 0;
-                if !new_complete || parsed.resolution_fp != old_sum.resolution_fp {
-                    can_local_only = false;
-                    break;
-                }
-            }
-        }
-
-        if can_local_only {
-            for f in self.graph.files.keys() {
-                if !changed_files.contains(f) {
-                    report.unchanged_reused_files.insert(f.clone());
-                } else {
-                    report.reresolved_files.insert(f.clone());
-                }
-            }
-        } else {
-            report.conservative_fallback_triggered = true;
-            for f in next_sources.keys() {
-                report.reresolved_files.insert(f.clone());
-            }
+        // Intentional Phase 2A.5 conservative full-partition rebuild: report actual work
+        // truthfully without overstating per-file reuse (deferred to Phase 2A.6).
+        report.conservative_fallback_triggered = true;
+        for f in next_sources.keys() {
+            report.reparsed_files.insert(f.clone());
+            report.reresolved_files.insert(f.clone());
         }
 
         let staged_graph = build_rust_graph(&next_sources, &next_manifests)?;
@@ -1139,12 +1136,32 @@ impl RustGraphBuilder {
     }
 }
 
+fn member_matches_pkg_dir(ws_dir: &str, member_pat: &str, pkg_dir: &str) -> bool {
+    let trimmed = member_pat
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/*") {
+        let Some(base) = join_rel(ws_dir, prefix) else {
+            return false;
+        };
+        if base.is_empty() {
+            !pkg_dir.is_empty() && !pkg_dir.contains('/')
+        } else {
+            pkg_dir
+                .strip_prefix(&format!("{base}/"))
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+        }
+    } else {
+        join_rel(ws_dir, trimmed).as_deref() == Some(pkg_dir)
+    }
+}
+
 fn discover_crates(
     source_set: &BTreeSet<String>,
     manifests: &BTreeMap<String, Vec<u8>>,
 ) -> BTreeMap<String, CratePkg> {
     let mut parsed_cargos = BTreeMap::new();
-    let mut ws_deps: BTreeMap<String, (String, DepSpec)> = BTreeMap::new(); // dep_name -> (ws_dir, spec)
 
     for (path, bytes) in manifests {
         if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
@@ -1156,9 +1173,6 @@ fn discover_crates(
                     ..Default::default()
                 },
             };
-            for (k, sp) in &parsed.workspace_deps {
-                ws_deps.insert(k.clone(), (pkg_dir.clone(), sp.clone()));
-            }
             parsed_cargos.insert(pkg_dir, parsed);
         }
     }
@@ -1197,16 +1211,8 @@ fn discover_crates(
         return crates;
     }
 
-    // First pass: crate dirs & names
-    let mut dir_by_name: BTreeMap<String, String> = BTreeMap::new();
     for (pkg_dir, pc) in &parsed_cargos {
-        if let Some(ref name) = pc.pkg_name {
-            dir_by_name.insert(name.clone(), pkg_dir.clone());
-        }
-    }
-
-    for (pkg_dir, pc) in &parsed_cargos {
-        let Some(ref cname) = pc.pkg_name else {
+        let Some(ref raw_cname) = pc.raw_pkg_name else {
             continue; // workspace-only virtual Cargo.toml
         };
         let prefix = if pkg_dir.is_empty() {
@@ -1257,12 +1263,41 @@ fn discover_crates(
                 source_set.contains(&d).then_some(d)
             });
 
+        // Nearest enclosing workspace manifest for `workspace = true` inheritance.
+        let enclosing_ws = parsed_cargos
+            .iter()
+            .filter(|(ws_dir, ws_pc)| {
+                ws_pc.has_workspace_section
+                    && (ws_dir.is_empty()
+                        || pkg_dir == *ws_dir
+                        || pkg_dir.starts_with(&format!("{ws_dir}/")))
+            })
+            .max_by_key(|(ws_dir, _)| ws_dir.len())
+            .filter(|(ws_dir, ws_pc)| {
+                ws_pc.workspace_members.is_empty()
+                    || pkg_dir == *ws_dir
+                    || ws_pc
+                        .workspace_members
+                        .iter()
+                        .any(|m| member_matches_pkg_dir(ws_dir, m, pkg_dir))
+            });
+
         let resolve_deps = |raw_deps: &BTreeMap<String, DepSpec>| -> BTreeMap<String, DepTarget> {
-            let mut out = BTreeMap::new();
-            for (alias, sp) in raw_deps {
-                if sp.unsupported {
+            let mut out: BTreeMap<String, DepTarget> = BTreeMap::new();
+            for (raw_key, sp) in raw_deps {
+                let rust_alias = raw_key.replace('-', "_");
+                if let std::collections::btree_map::Entry::Occupied(mut e) =
+                    out.entry(rust_alias.clone())
+                {
+                    e.insert(DepTarget {
+                        crate_id: String::new(),
+                        unsupported: true,
+                    });
+                    continue;
+                }
+                if sp.unsupported || (sp.workspace && sp.path.is_some()) {
                     out.insert(
-                        alias.clone(),
+                        rust_alias,
                         DepTarget {
                             crate_id: String::new(),
                             unsupported: true,
@@ -1270,48 +1305,96 @@ fn discover_crates(
                     );
                     continue;
                 }
-                let mut eff_path = sp.path.clone();
-                let mut eff_base_dir = pkg_dir.clone();
-                let mut eff_target_name = sp.target_crate_name.clone();
-                if sp.workspace {
-                    let lookup = eff_target_name.as_deref().unwrap_or(alias.as_str());
-                    if let Some((ws_dir, wsp)) = ws_deps.get(lookup) {
-                        eff_path = wsp.path.clone();
-                        eff_base_dir = ws_dir.clone();
-                        if eff_target_name.is_none() {
-                            eff_target_name = wsp.target_crate_name.clone();
-                        }
+
+                let (eff_base_dir, eff_path, expected_raw_pkg) = if sp.workspace {
+                    let Some((ws_dir, ws_pc)) = enclosing_ws else {
+                        out.insert(
+                            rust_alias,
+                            DepTarget {
+                                crate_id: String::new(),
+                                unsupported: true,
+                            },
+                        );
+                        continue;
+                    };
+                    let ws_lookup = sp.raw_target_pkg.as_deref().unwrap_or(raw_key.as_str());
+                    if ws_pc.duplicate_workspace_deps.contains(ws_lookup) {
+                        out.insert(
+                            rust_alias,
+                            DepTarget {
+                                crate_id: String::new(),
+                                unsupported: true,
+                            },
+                        );
+                        continue;
                     }
-                }
+                    let Some(wsp) = ws_pc.workspace_deps.get(ws_lookup) else {
+                        out.insert(
+                            rust_alias,
+                            DepTarget {
+                                crate_id: String::new(),
+                                unsupported: true,
+                            },
+                        );
+                        continue;
+                    };
+                    if wsp.unsupported {
+                        out.insert(
+                            rust_alias,
+                            DepTarget {
+                                crate_id: String::new(),
+                                unsupported: true,
+                            },
+                        );
+                        continue;
+                    }
+                    if sp.raw_target_pkg.is_some()
+                        && wsp.raw_target_pkg.is_some()
+                        && sp.raw_target_pkg != wsp.raw_target_pkg
+                    {
+                        out.insert(
+                            rust_alias,
+                            DepTarget {
+                                crate_id: String::new(),
+                                unsupported: true,
+                            },
+                        );
+                        continue;
+                    }
+                    let expected = wsp.raw_target_pkg.as_deref().unwrap_or(ws_lookup);
+                    (ws_dir.as_str(), wsp.path.as_deref(), expected)
+                } else {
+                    let expected = sp.raw_target_pkg.as_deref().unwrap_or(raw_key.as_str());
+                    (pkg_dir.as_str(), sp.path.as_deref(), expected)
+                };
+
                 if let Some(p) = eff_path {
-                    if let Some(target_dir) = join_rel(&eff_base_dir, &p) {
-                        if let Some(target_pc) = parsed_cargos.get(&target_dir) {
-                            if let Some(ref tcname) = target_pc.pkg_name {
-                                if eff_target_name.as_deref().is_none_or(|e| e == tcname) {
-                                    out.insert(
-                                        alias.clone(),
-                                        DepTarget {
-                                            crate_id: target_dir,
-                                            unsupported: false,
-                                        },
-                                    );
-                                    continue;
-                                }
-                            }
+                    let verified_target = join_rel(eff_base_dir, p).and_then(|target_dir| {
+                        let target_pc = parsed_cargos.get(&target_dir)?;
+                        if target_pc.raw_pkg_name.as_deref() == Some(expected_raw_pkg) {
+                            Some(target_dir)
+                        } else {
+                            None
                         }
-                    }
-                }
-                if let Some(ref tname) = eff_target_name {
-                    if sp.path.is_some() {
-                        if let Some(td) = dir_by_name.get(tname) {
-                            out.insert(
-                                alias.clone(),
-                                DepTarget {
-                                    crate_id: td.clone(),
-                                    unsupported: false,
-                                },
-                            );
-                        }
+                    });
+                    if let Some(target_dir) = verified_target {
+                        out.insert(
+                            rust_alias,
+                            DepTarget {
+                                crate_id: target_dir,
+                                unsupported: false,
+                            },
+                        );
+                    } else {
+                        // Explicit path dependency that cannot be verified (missing path or
+                        // raw package identity mismatch) MUST fail closed — never fall back by name.
+                        out.insert(
+                            rust_alias,
+                            DepTarget {
+                                crate_id: String::new(),
+                                unsupported: true,
+                            },
+                        );
                     }
                 }
             }
@@ -1321,7 +1404,7 @@ fn discover_crates(
         crates.insert(
             pkg_dir.clone(),
             CratePkg {
-                crate_name: cname.clone(),
+                crate_name: raw_cname.replace('-', "_"),
                 lib_root,
                 bin_roots,
                 test_roots,
@@ -2136,6 +2219,11 @@ fn build_rust_graph(
         }
 
         ir.dependencies.forward_deps.insert(rel.clone(), fdeps);
+    }
+
+    unresolved_counts.clear();
+    for u in &ir.unresolved_references {
+        *unresolved_counts.entry(u.file.clone()).or_insert(0) += 1;
     }
 
     for (rel, pf) in &parsed_by_file {

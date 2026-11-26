@@ -1488,18 +1488,19 @@ impl TsJsGraphBuilder {
         let mut next_manifests = self.manifests.clone();
         let mut report = IncrementalUpdateReport::default();
 
-        let manifest_changed = !updated_manifests.is_empty() || !removed_manifests.is_empty();
         for p in removed_manifests {
             next_manifests.remove(&normalize_ts_js_rel_path(p));
         }
         for (p, b) in updated_manifests {
             next_manifests.insert(normalize_ts_js_rel_path(p), b.clone());
         }
+        let manifest_changed = next_manifests != self.manifests;
 
-        let mut added_or_removed = !removed_sources.is_empty();
+        let mut added_or_removed = false;
         for p in removed_sources {
             let np = normalize_ts_js_rel_path(p);
             if next_sources.remove(&np).is_some() {
+                added_or_removed = true;
                 report.removed_files.insert(np.clone());
                 report.invalidations.push(FileInvalidationRecord {
                     file: np,
@@ -1520,14 +1521,12 @@ impl TsJsGraphBuilder {
             if !next_sources.contains_key(&np) {
                 added_or_removed = true;
                 changed_files.insert(np.clone());
-                report.reparsed_files.insert(np.clone());
                 report.invalidations.push(FileInvalidationRecord {
                     file: np.clone(),
                     reasons: [InvalidationReason::FileAdded].into_iter().collect(),
                 });
             } else if next_sources.get(&np) != Some(b) {
                 changed_files.insert(np.clone());
-                report.reparsed_files.insert(np.clone());
                 report.invalidations.push(FileInvalidationRecord {
                     file: np.clone(),
                     reasons: [InvalidationReason::FileContentChanged].into_iter().collect(),
@@ -1543,45 +1542,12 @@ impl TsJsGraphBuilder {
             return Ok(report);
         }
 
-        // Check R2 strict local-only gate
-        let mut can_local_only = !manifest_changed && !added_or_removed;
-        if can_local_only {
-            for f in &changed_files {
-                let Some(old_sum) = self.graph.files.get(f) else {
-                    can_local_only = false;
-                    break;
-                };
-                if old_sum.resolution_completeness != IrResolutionCompleteness::Complete
-                    || old_sum.parse_error_count > 0
-                {
-                    can_local_only = false;
-                    break;
-                }
-                let parsed = parse_ts_js_file(f, &next_sources[f], &next_manifests);
-                let new_complete = !parsed.has_unannotated_factory
-                    && !parsed.has_exported_alias
-                    && !parsed.reexports.iter().any(|r| r.is_wildcard)
-                    && parsed.extraction.parse_error_count == 0;
-                if !new_complete || parsed.resolution_fp != old_sum.resolution_fp {
-                    can_local_only = false;
-                    break;
-                }
-            }
-        }
-
-        if can_local_only {
-            for f in self.graph.files.keys() {
-                if !changed_files.contains(f) {
-                    report.unchanged_reused_files.insert(f.clone());
-                } else {
-                    report.reresolved_files.insert(f.clone());
-                }
-            }
-        } else {
-            report.conservative_fallback_triggered = true;
-            for f in next_sources.keys() {
-                report.reresolved_files.insert(f.clone());
-            }
+        // Intentional Phase 2A.5 conservative full-partition rebuild: report actual work
+        // truthfully without overstating per-file reuse (deferred to Phase 2A.6).
+        report.conservative_fallback_triggered = true;
+        for f in next_sources.keys() {
+            report.reparsed_files.insert(f.clone());
+            report.reresolved_files.insert(f.clone());
         }
 
         let staged_graph = build_ts_js_graph(&next_sources, &next_manifests)?;

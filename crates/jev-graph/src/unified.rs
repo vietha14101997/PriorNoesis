@@ -22,7 +22,6 @@ use crate::ast_v2::RUST_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-typescript")]
 use crate::ast_v2::TYPESCRIPT_GRAMMAR_EPOCH;
 #[cfg(any(
-    feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust"
@@ -493,7 +492,7 @@ fn strip_c_style_comments_with_orig_map(source: &str) -> (String, Vec<Option<usi
     feature = "lang-javascript",
     feature = "lang-rust"
 ))]
-fn is_ident_byte(b: u8) -> bool {
+fn is_ascii_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
@@ -502,8 +501,17 @@ fn is_ident_byte(b: u8) -> bool {
     feature = "lang-javascript",
     feature = "lang-rust"
 ))]
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+fn is_regex_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+#[cfg(any(
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+fn skip_regex_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && is_regex_ascii_ws(bytes[i]) {
         i += 1;
     }
     i
@@ -517,8 +525,8 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 fn match_kw_ws(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
     if bytes.get(i..i + kw.len()) == Some(kw) {
         let after = i + kw.len();
-        if after < bytes.len() && bytes[after].is_ascii_whitespace() {
-            return Some(skip_ws(bytes, after));
+        if after < bytes.len() && is_regex_ascii_ws(bytes[after]) {
+            return Some(skip_regex_ws(bytes, after));
         }
     }
     None
@@ -533,7 +541,7 @@ fn find_pat1(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
     let leaf_b = leaf.as_bytes();
     for i in 0..bytes.len() {
-        if i > 0 && is_ident_byte(bytes[i - 1]) {
+        if i > 0 && is_ascii_word(bytes[i - 1]) {
             continue;
         }
         let mut p = i;
@@ -565,7 +573,7 @@ fn find_pat1(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
         }
         if bytes.get(p..p + leaf_b.len()) == Some(leaf_b) {
             let end = p + leaf_b.len();
-            if end == bytes.len() || !is_ident_byte(bytes[end]) {
+            if end == bytes.len() || !is_ascii_word(bytes[end]) {
                 return Some((i, end));
             }
         }
@@ -582,7 +590,7 @@ fn find_pat2(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
     let leaf_b = leaf.as_bytes();
     for i in 0..bytes.len() {
-        if i > 0 && is_ident_byte(bytes[i - 1]) {
+        if i > 0 && is_ascii_word(bytes[i - 1]) {
             continue;
         }
         let mut p = i;
@@ -602,10 +610,10 @@ fn find_pat2(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
         }
         if bytes.get(p..p + leaf_b.len()) == Some(leaf_b) {
             let mut end = p + leaf_b.len();
-            if end < bytes.len() && is_ident_byte(bytes[end]) {
+            if end < bytes.len() && is_ascii_word(bytes[end]) {
                 continue;
             }
-            end = skip_ws(bytes, end);
+            end = skip_regex_ws(bytes, end);
             if bytes.get(end) == Some(&b'=') {
                 return Some((i, end + 1));
             }
@@ -623,97 +631,73 @@ fn find_pat3(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
     let leaf_b = leaf.as_bytes();
     for i in 0..bytes.len() {
-        let at_boundary = i == 0 || matches!(bytes[i - 1], b'\n' | b';' | b'{');
-        if !at_boundary {
+        // Match `(?m)(?:^|[\n;{])\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*{leaf}\s*(?:<[^>]*>)?\s*\(`
+        // preserving exact regex match start `i`.
+        let mut after_anchors = [None, None];
+        let mut count = 0usize;
+        if i == 0 || bytes[i - 1] == b'\n' {
+            after_anchors[count] = Some(i);
+            count += 1;
+        }
+        if matches!(bytes[i], b'\n' | b';' | b'{') {
+            let next_pos = i + 1;
+            if count == 0 || after_anchors[0] != Some(next_pos) {
+                after_anchors[count] = Some(next_pos);
+                count += 1;
+            }
+        }
+        if count == 0 {
             continue;
         }
-        let mut p = skip_ws(bytes, i);
-        loop {
-            let mut adv = None;
-            for kw in [
-                b"public".as_slice(),
-                b"private".as_slice(),
-                b"protected".as_slice(),
-                b"static".as_slice(),
-                b"async".as_slice(),
-            ] {
-                if let Some(np) = match_kw_ws(bytes, p, kw) {
-                    adv = Some(np);
+
+        for after_anchor in after_anchors.into_iter().take(count).flatten() {
+            let p0 = skip_regex_ws(bytes, after_anchor);
+            let mut candidates = vec![p0];
+            let mut cur = p0;
+            loop {
+                let mut adv = None;
+                for kw in [
+                    b"public".as_slice(),
+                    b"private".as_slice(),
+                    b"protected".as_slice(),
+                    b"static".as_slice(),
+                    b"async".as_slice(),
+                ] {
+                    if let Some(np) = match_kw_ws(bytes, cur, kw) {
+                        adv = Some(np);
+                        break;
+                    }
+                }
+                if let Some(np) = adv {
+                    candidates.push(np);
+                    cur = np;
+                } else {
                     break;
                 }
             }
-            if let Some(np) = adv {
-                p = np;
-            } else {
-                break;
+            for p in candidates.into_iter().rev() {
+                if bytes.get(p..p + leaf_b.len()) != Some(leaf_b) {
+                    continue;
+                }
+                let mut q = skip_regex_ws(bytes, p + leaf_b.len());
+                if bytes.get(q) == Some(&b'<') {
+                    let mut k = q + 1;
+                    while k < bytes.len() && bytes[k] != b'>' {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'>' {
+                        q = skip_regex_ws(bytes, k + 1);
+                    } else {
+                        continue;
+                    }
+                }
+                if bytes.get(q) == Some(&b'(') {
+                    return Some((i, q + 1));
+                }
             }
-        }
-        if bytes.get(p..p + leaf_b.len()) != Some(leaf_b) {
-            continue;
-        }
-        let mut q = p + leaf_b.len();
-        if q < bytes.len() && is_ident_byte(bytes[q]) {
-            continue;
-        }
-        q = skip_ws(bytes, q);
-        if bytes.get(q) == Some(&b'<') {
-            let mut k = q + 1;
-            while k < bytes.len() && bytes[k] != b'>' {
-                k += 1;
-            }
-            if k < bytes.len() && bytes[k] == b'>' {
-                q = skip_ws(bytes, k + 1);
-            } else {
-                continue;
-            }
-        }
-        if bytes.get(q) == Some(&b'(') {
-            return Some((p, q + 1));
         }
     }
     None
-}
-
-#[cfg(any(
-    feature = "lang-typescript",
-    feature = "lang-javascript",
-    feature = "lang-rust"
-))]
-fn skip_balanced_delim_local(text: &str, open_pos: usize, open_ch: u8, close_ch: u8) -> usize {
-    let bytes = text.as_bytes();
-    let n = bytes.len();
-    let mut depth = 0usize;
-    let mut i = open_pos;
-    let mut quote: Option<u8> = None;
-    while i < n {
-        let ch = bytes[i];
-        if let Some(q) = quote {
-            if ch == b'\\' && i + 1 < n {
-                i += 2;
-                continue;
-            }
-            if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == b'\'' || ch == b'"' || ch == b'`' {
-            quote = Some(ch);
-            i += 1;
-            continue;
-        }
-        if ch == open_ch {
-            depth += 1;
-        } else if ch == close_ch {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return i + 1;
-            }
-        }
-        i += 1;
-    }
-    n
 }
 
 #[cfg(any(
@@ -737,13 +721,13 @@ fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize
         cur += 1;
     }
     if cur < n && bytes[cur] == b'<' {
-        cur = skip_balanced_delim_local(cleaned, cur, b'<', b'>');
+        cur = jev_symbol::legacy_v1::skip_balanced_delim(cleaned, cur, b'<', b'>');
         while cur < n && matches!(bytes[cur], b' ' | b'\t' | b'\r' | b'\n') {
             cur += 1;
         }
     }
     if cur < n && bytes[cur] == b'(' {
-        cur = skip_balanced_delim_local(cleaned, cur, b'(', b')');
+        cur = jev_symbol::legacy_v1::skip_balanced_delim(cleaned, cur, b'(', b')');
     }
 
     let brace_open = cleaned[cur..].find('{').map(|off| cur + off);
@@ -755,6 +739,7 @@ fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize
             && semi_pos.unwrap() < brace_open.unwrap()
             && cleaned[start..semi_pos.unwrap()].contains("=>"))
     {
+        // Fail closed if legacy_v1 would fall back to `n.min(cur + 400)`.
         let s_pos = semi_pos?;
         return Some((start, s_pos + 1));
     }
@@ -762,7 +747,7 @@ fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize
     let mut b_open = brace_open?;
     let header_between = cleaned[cur..b_open].trim();
     if header_between.starts_with(':') && !header_between.contains("=>") {
-        let after_type = skip_balanced_delim_local(cleaned, b_open, b'{', b'}');
+        let after_type = jev_symbol::legacy_v1::skip_balanced_delim(cleaned, b_open, b'{', b'}');
         let mut rem = after_type;
         while rem < n && matches!(bytes[rem], b' ' | b'\t' | b'\r' | b'\n') {
             rem += 1;
@@ -772,8 +757,8 @@ fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize
         }
     }
 
-    let end_idx = skip_balanced_delim_local(cleaned, b_open, b'{', b'}');
-    if end_idx > n || bytes[end_idx.saturating_sub(1)] != b'}' {
+    let end_idx = jev_symbol::legacy_v1::skip_balanced_delim(cleaned, b_open, b'{', b'}');
+    if end_idx == 0 || end_idx > n || bytes[end_idx - 1] != b'}' {
         return None;
     }
     Some((start, end_idx))
@@ -787,6 +772,7 @@ fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize
 fn prove_brace_legacy_same_target(
     source_bytes: &[u8],
     symbol_hint: Option<&str>,
+    saved_fp_v1: &str,
     sym: NonPySymbolRef<'_>,
     all_syms: &[NonPySymbolRef<'_>],
 ) -> bool {
@@ -797,26 +783,63 @@ fn prove_brace_legacy_same_target(
     if all_syms.iter().filter(|s| s.name == sym.name).count() != 1 {
         return false;
     }
+    // Reject file-level or missing symbol_hint when upgrading a symbol anchor.
     let cleaned_hint = clean_symbol_name(symbol_hint);
-    let hint_for_legacy = if cleaned_hint.is_empty() {
-        sym.qualified_name
-    } else {
-        cleaned_hint.as_str()
-    };
+    if cleaned_hint.is_empty() {
+        return false;
+    }
+    let leaf = cleaned_hint.rsplit('.').next().unwrap_or("");
+    if leaf.is_empty() || !leaf.bytes().all(is_ascii_word) {
+        return false;
+    }
     let (cleaned, map) = strip_c_style_comments_with_orig_map(source_str);
-    let Some((c_start, c_end)) = replay_brace_legacy_span(&cleaned, hint_for_legacy) else {
+    // Exact comment-strip parity with protected legacy_v1.
+    if cleaned != jev_symbol::legacy_v1::strip_c_style_comments(source_str) {
+        return false;
+    }
+    // Strict ASCII-post-comment-strip proof domain (UTF-8 inside stripped comments remains allowed).
+    if !cleaned.is_ascii() {
+        return false;
+    }
+    // Verify saved legacy fingerprint on the exact full source buffer.
+    if jev_symbol::legacy_v1::brace_symbol_fingerprint(source_str, &cleaned_hint).as_deref()
+        != Some(saved_fp_v1)
+    {
+        return false;
+    }
+    let Some((c_start, c_end)) = replay_brace_legacy_span(&cleaned, &cleaned_hint) else {
         return false;
     };
     if c_start >= c_end || c_end > map.len() {
         return false;
     }
+
+    // Supplementary safeguards: guard against double-stripping and boundary-context discrepancies,
+    // bind the replay-selected slice's legacy hash, and prove zero earlier matches in `cleaned[..c_start]`.
+    let slice = &cleaned[c_start..c_end];
+    if jev_symbol::legacy_v1::strip_c_style_comments(slice) != slice {
+        return false;
+    }
+    if jev_symbol::legacy_v1::brace_symbol_fingerprint(slice, &cleaned_hint).as_deref()
+        != Some(saved_fp_v1)
+    {
+        return false;
+    }
+    let prefix = &cleaned[..c_start];
+    if jev_symbol::legacy_v1::strip_c_style_comments(prefix) != prefix {
+        return false;
+    }
+    if jev_symbol::legacy_v1::brace_symbol_fingerprint(prefix, &cleaned_hint).is_some() {
+        return false;
+    }
+
     let c_bytes = cleaned.as_bytes();
     let mut real_start = c_start;
-    while real_start < c_end && c_bytes[real_start].is_ascii_whitespace() {
+    while real_start < c_end && is_regex_ascii_ws(c_bytes[real_start]) {
         real_start += 1;
     }
     let mut real_end_excl = c_end;
-    while real_end_excl > real_start && c_bytes[real_end_excl - 1].is_ascii_whitespace() {
+    while real_end_excl > real_start && is_regex_ascii_ws(c_bytes[real_end_excl - 1]) {
         real_end_excl -= 1;
     }
     if real_start >= real_end_excl {
@@ -1634,12 +1657,17 @@ impl AnchorResolver for UnifiedSymbolResolver {
             if let Some(res) =
                 self.with_nonpy_symbols(input.rel_path, source_bytes, |parse_ok, syms| {
                     // Check 1: Legacy fingerprint must be LegacySha1 and extension in brace-legacy set (not .mts/.cts)
-                    if input
+                    let Some(saved_fp_v1) = input
                         .fp_v1_legacy
-                        .map(Fingerprint::classify_raw)
-                        != Some(FingerprintKind::LegacySha1)
-                        || !is_brace_legacy_ext(input.rel_path)
-                    {
+                        .map(str::trim)
+                        .filter(|s| Fingerprint::classify_raw(s) == FingerprintKind::LegacySha1)
+                    else {
+                        return AnchorVerification {
+                            state: AnchorState::VerificationUnavailable,
+                            upgrade: None,
+                        };
+                    };
+                    if !is_brace_legacy_ext(input.rel_path) {
                         return AnchorVerification {
                             state: AnchorState::VerificationUnavailable,
                             upgrade: None,
@@ -1712,6 +1740,7 @@ impl AnchorResolver for UnifiedSymbolResolver {
                             if !prove_brace_legacy_same_target(
                                 source_bytes,
                                 input.symbol_name,
+                                saved_fp_v1,
                                 sym,
                                 syms,
                             ) {
@@ -1993,5 +2022,180 @@ mod disabled_lang_tests {
         );
         assert_eq!(res.state, AnchorState::VerificationUnavailable);
         assert!(res.upgrade.is_none());
+    }
+}
+
+#[cfg(test)]
+mod isolated_feature_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn p2a5_isolated_feature_runtime_matrix() {
+        let resolver = UnifiedSymbolResolver::new();
+        let mask = crate::scanner::enabled_tier1a_langs_mask();
+
+        let py_src = b"def py_ok(x):\n    return x + 1\n";
+        let ts_src = b"export function ts_ok(x: number): number { return x + 1; }\n";
+        let js_src = b"export function js_ok(x) { return x + 1; }\n";
+        let rs_src = b"pub fn rs_ok(x: i32) -> i32 { x + 1 }\n";
+
+        if cfg!(feature = "lang-python") {
+            assert_ne!(mask & crate::scanner::LANG_MASK_PYTHON, 0);
+            let spec = resolver
+                .build_anchor_from_bytes("a.py", py_src, Some("py_ok"))
+                .expect("python enabled");
+            let fp_v2 = spec.fp_v2_ast.as_deref().unwrap();
+            assert!(fp_v2.starts_with("ast-v2:python:"));
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.py",
+                    symbol_name: Some("py_ok"),
+                    canonical_key: spec.canonical_key.as_deref(),
+                    signature_hash: spec.signature_hash.as_deref(),
+                    fp_v1_legacy: spec.fp_v1_legacy.as_deref(),
+                    fp_v2_ast: Some(fp_v2),
+                },
+                py_src,
+            );
+            assert_eq!(ver.state, AnchorState::AnchorUnchanged);
+        } else {
+            assert_eq!(mask & crate::scanner::LANG_MASK_PYTHON, 0);
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.py",
+                    symbol_name: Some("py_ok"),
+                    canonical_key: Some("a.py::py_ok#function"),
+                    signature_hash: None,
+                    fp_v1_legacy: None,
+                    fp_v2_ast: Some("ast-v2:python:1:1:00000000000000000000000000000000"),
+                },
+                py_src,
+            );
+            assert_eq!(ver.state, AnchorState::VerificationUnavailable);
+            assert!(ver.upgrade.is_none());
+        }
+
+        if cfg!(feature = "lang-typescript") {
+            assert_ne!(mask & crate::scanner::LANG_MASK_TYPESCRIPT, 0);
+            let spec = resolver
+                .build_anchor_from_bytes("a.ts", ts_src, Some("ts_ok"))
+                .expect("typescript enabled");
+            assert!(spec.fp_v2_ast.as_deref().unwrap().starts_with("ast-v2:typescript:"));
+            let legacy_fp = jev_symbol::legacy_v1::brace_symbol_fingerprint(
+                std::str::from_utf8(ts_src).unwrap(),
+                "ts_ok",
+            )
+            .unwrap();
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.ts",
+                    symbol_name: Some("ts_ok"),
+                    canonical_key: None,
+                    signature_hash: None,
+                    fp_v1_legacy: Some(&legacy_fp),
+                    fp_v2_ast: None,
+                },
+                ts_src,
+            );
+            assert_eq!(ver.state, AnchorState::AnchorUnchanged);
+            assert!(ver.upgrade.is_some());
+        } else {
+            assert_eq!(mask & crate::scanner::LANG_MASK_TYPESCRIPT, 0);
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.ts",
+                    symbol_name: Some("ts_ok"),
+                    canonical_key: Some("a.ts::ts_ok#function"),
+                    signature_hash: None,
+                    fp_v1_legacy: None,
+                    fp_v2_ast: Some("ast-v2:typescript:1:1:00000000000000000000000000000000"),
+                },
+                ts_src,
+            );
+            assert_eq!(ver.state, AnchorState::VerificationUnavailable);
+            assert!(ver.upgrade.is_none());
+        }
+
+        if cfg!(feature = "lang-javascript") {
+            assert_ne!(mask & crate::scanner::LANG_MASK_JAVASCRIPT, 0);
+            let spec = resolver
+                .build_anchor_from_bytes("a.js", js_src, Some("js_ok"))
+                .expect("javascript enabled");
+            assert!(spec.fp_v2_ast.as_deref().unwrap().starts_with("ast-v2:javascript:"));
+            let legacy_fp = jev_symbol::legacy_v1::brace_symbol_fingerprint(
+                std::str::from_utf8(js_src).unwrap(),
+                "js_ok",
+            )
+            .unwrap();
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.js",
+                    symbol_name: Some("js_ok"),
+                    canonical_key: None,
+                    signature_hash: None,
+                    fp_v1_legacy: Some(&legacy_fp),
+                    fp_v2_ast: None,
+                },
+                js_src,
+            );
+            assert_eq!(ver.state, AnchorState::AnchorUnchanged);
+            assert!(ver.upgrade.is_some());
+        } else {
+            assert_eq!(mask & crate::scanner::LANG_MASK_JAVASCRIPT, 0);
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.js",
+                    symbol_name: Some("js_ok"),
+                    canonical_key: Some("a.js::js_ok#function"),
+                    signature_hash: None,
+                    fp_v1_legacy: None,
+                    fp_v2_ast: Some("ast-v2:javascript:1:1:00000000000000000000000000000000"),
+                },
+                js_src,
+            );
+            assert_eq!(ver.state, AnchorState::VerificationUnavailable);
+            assert!(ver.upgrade.is_none());
+        }
+
+        if cfg!(feature = "lang-rust") {
+            assert_ne!(mask & crate::scanner::LANG_MASK_RUST, 0);
+            let spec = resolver
+                .build_anchor_from_bytes("a.rs", rs_src, Some("rs_ok"))
+                .expect("rust enabled");
+            assert!(spec.fp_v2_ast.as_deref().unwrap().starts_with("ast-v2:rust:"));
+            let legacy_fp = jev_symbol::legacy_v1::brace_symbol_fingerprint(
+                std::str::from_utf8(rs_src).unwrap(),
+                "rs_ok",
+            )
+            .unwrap();
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.rs",
+                    symbol_name: Some("rs_ok"),
+                    canonical_key: None,
+                    signature_hash: None,
+                    fp_v1_legacy: Some(&legacy_fp),
+                    fp_v2_ast: None,
+                },
+                rs_src,
+            );
+            assert_eq!(ver.state, AnchorState::AnchorUnchanged);
+            assert!(ver.upgrade.is_some());
+        } else {
+            assert_eq!(mask & crate::scanner::LANG_MASK_RUST, 0);
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "a.rs",
+                    symbol_name: Some("rs_ok"),
+                    canonical_key: Some("a.rs::rs_ok#function"),
+                    signature_hash: None,
+                    fp_v1_legacy: None,
+                    fp_v2_ast: Some("ast-v2:rust:1:1:00000000000000000000000000000000"),
+                },
+                rs_src,
+            );
+            assert_eq!(ver.state, AnchorState::VerificationUnavailable);
+            assert!(ver.upgrade.is_none());
+        }
     }
 }

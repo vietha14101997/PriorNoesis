@@ -1,4 +1,6 @@
-use crate::ir::{GraphIr, IncrementalUpdateReport, IrInvariantError};
+use crate::ir::{
+    FileInvalidationRecord, GraphIr, IncrementalUpdateReport, InvalidationReason, IrInvariantError,
+};
 #[cfg(feature = "lang-python")]
 use crate::python_ir::PythonGraphBuilder;
 #[cfg(feature = "lang-rust")]
@@ -10,9 +12,18 @@ use crate::ts_js_ir::TsJsGraphBuilder;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+fn normalize_ws_rel_path(rel: &str) -> String {
+    rel.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+fn is_rust_manifest(rel: &str) -> bool {
+    rel == "Cargo.toml" || rel.ends_with("/Cargo.toml")
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceGraphBuilder {
     graph: GraphIr,
+    manifests: BTreeMap<String, Vec<u8>>,
     #[cfg(feature = "lang-python")]
     py_builder: Option<PythonGraphBuilder>,
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -84,17 +95,23 @@ impl WorkspaceGraphBuilder {
         sources: &BTreeMap<String, Vec<u8>>,
         manifests: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Self, IrInvariantError> {
+        let mut norm_manifests = BTreeMap::new();
+        for (rel, bytes) in manifests {
+            norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
+        }
+
         let mut py_sources = BTreeMap::new();
         let mut ts_js_sources = BTreeMap::new();
         let mut rust_sources = BTreeMap::new();
 
-        for (rel, bytes) in sources {
+        for (raw_rel, bytes) in sources {
+            let rel = normalize_ws_rel_path(raw_rel);
             if rel.ends_with(".py") || rel.ends_with(".pyi") {
-                py_sources.insert(rel.clone(), bytes.clone());
+                py_sources.insert(rel, bytes.clone());
             } else if rel.ends_with(".rs") {
-                rust_sources.insert(rel.clone(), bytes.clone());
+                rust_sources.insert(rel, bytes.clone());
             } else {
-                ts_js_sources.insert(rel.clone(), bytes.clone());
+                ts_js_sources.insert(rel, bytes.clone());
             }
         }
 
@@ -115,7 +132,7 @@ impl WorkspaceGraphBuilder {
             if has_enabled {
                 Some(TsJsGraphBuilder::build_full_from_map_with_manifests(
                     &ts_js_sources,
-                    manifests,
+                    &norm_manifests,
                 )?)
             } else {
                 None
@@ -128,7 +145,7 @@ impl WorkspaceGraphBuilder {
         } else {
             Some(RustGraphBuilder::build_full_from_map_with_manifests(
                 &rust_sources,
-                manifests,
+                &norm_manifests,
             )?)
         };
 
@@ -146,10 +163,11 @@ impl WorkspaceGraphBuilder {
             parts.push(("rs", b.graph()));
         }
 
-        let _ = (manifests, &py_sources, &ts_js_sources, &rust_sources);
+        let _ = (&py_sources, &ts_js_sources, &rust_sources);
         let graph = merge_graph_irs(&parts)?;
         Ok(Self {
             graph,
+            manifests: norm_manifests,
             #[cfg(feature = "lang-python")]
             py_builder,
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -222,7 +240,62 @@ impl WorkspaceGraphBuilder {
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
     ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            |_| Ok(()),
+        )
+    }
+
+    fn apply_changes_internal<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        post_merge_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
         let mut combined = IncrementalUpdateReport::default();
+        let mut next_manifests = self.manifests.clone();
+
+        let mut ts_upd_manifests = BTreeMap::new();
+        let mut ts_rem_manifests = BTreeSet::new();
+        let mut rs_upd_manifests = BTreeMap::new();
+        let mut rs_rem_manifests = BTreeSet::new();
+        let mut ts_manifest_changed = false;
+        let mut rs_manifest_changed = false;
+
+        for raw_p in removed_manifests {
+            let p = normalize_ws_rel_path(raw_p);
+            if next_manifests.remove(&p).is_some() {
+                if is_rust_manifest(&p) {
+                    rs_manifest_changed = true;
+                    rs_rem_manifests.insert(p);
+                } else {
+                    ts_manifest_changed = true;
+                    ts_rem_manifests.insert(p);
+                }
+            }
+        }
+        for (raw_p, bytes) in updated_manifests {
+            let p = normalize_ws_rel_path(raw_p);
+            let changed = next_manifests.get(&p) != Some(bytes);
+            next_manifests.insert(p.clone(), bytes.clone());
+            if changed {
+                if is_rust_manifest(&p) {
+                    rs_manifest_changed = true;
+                    rs_upd_manifests.insert(p, bytes.clone());
+                } else {
+                    ts_manifest_changed = true;
+                    ts_upd_manifests.insert(p, bytes.clone());
+                }
+            }
+        }
 
         #[cfg(feature = "lang-python")]
         let mut next_py = self.py_builder.clone();
@@ -238,22 +311,24 @@ impl WorkspaceGraphBuilder {
         let mut rs_upd = BTreeMap::new();
         let mut rs_rem = BTreeSet::new();
 
-        for (k, v) in updated_sources {
+        for (raw_k, v) in updated_sources {
+            let k = normalize_ws_rel_path(raw_k);
             if k.ends_with(".py") || k.ends_with(".pyi") {
-                py_upd.insert(k.clone(), v.clone());
+                py_upd.insert(k, v.clone());
             } else if k.ends_with(".rs") {
-                rs_upd.insert(k.clone(), v.clone());
+                rs_upd.insert(k, v.clone());
             } else {
-                ts_upd.insert(k.clone(), v.clone());
+                ts_upd.insert(k, v.clone());
             }
         }
-        for k in removed_sources {
+        for raw_k in removed_sources {
+            let k = normalize_ws_rel_path(raw_k);
             if k.ends_with(".py") || k.ends_with(".pyi") {
-                py_rem.insert(k.clone());
+                py_rem.insert(k);
             } else if k.ends_with(".rs") {
-                rs_rem.insert(k.clone());
+                rs_rem.insert(k);
             } else {
-                ts_rem.insert(k.clone());
+                ts_rem.insert(k);
             }
         }
 
@@ -264,60 +339,119 @@ impl WorkspaceGraphBuilder {
                 combined.reparsed_files.extend(r.reparsed_files);
                 combined.reresolved_files.extend(r.reresolved_files);
                 combined.removed_files.extend(r.removed_files);
-                combined.unchanged_reused_files.extend(r.unchanged_reused_files);
+                combined
+                    .unchanged_reused_files
+                    .extend(r.unchanged_reused_files);
                 combined.invalidations.extend(r.invalidations);
                 combined.conservative_fallback_triggered |= r.conservative_fallback_triggered;
+                if b.graph().files.is_empty() {
+                    next_py = None;
+                }
             } else if !py_upd.is_empty() {
-                next_py = Some(PythonGraphBuilder::build_full_from_map(&py_upd)?);
+                let b = PythonGraphBuilder::build_full_from_map(&py_upd)?;
+                for f in b.graph().files.keys() {
+                    combined.reparsed_files.insert(f.clone());
+                    combined.reresolved_files.insert(f.clone());
+                    combined.invalidations.push(FileInvalidationRecord {
+                        file: f.clone(),
+                        reasons: [InvalidationReason::FileAdded].into_iter().collect(),
+                    });
+                }
+                next_py = Some(b);
             }
+        } else if let Some(ref b) = next_py {
+            combined
+                .unchanged_reused_files
+                .extend(b.graph().files.keys().cloned());
         }
 
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        if !ts_upd.is_empty()
-            || !ts_rem.is_empty()
-            || updated_manifests
-                .keys()
-                .any(|k| !k.ends_with("Cargo.toml"))
-            || removed_manifests
-                .iter()
-                .any(|k| !k.ends_with("Cargo.toml"))
         {
-            if let Some(ref mut b) = next_ts_js {
-                let r = b.apply_changes(&ts_upd, &ts_rem, updated_manifests, removed_manifests)?;
-                combined.reparsed_files.extend(r.reparsed_files);
-                combined.reresolved_files.extend(r.reresolved_files);
-                combined.removed_files.extend(r.removed_files);
-                combined.unchanged_reused_files.extend(r.unchanged_reused_files);
-                combined.invalidations.extend(r.invalidations);
-                combined.conservative_fallback_triggered |= r.conservative_fallback_triggered;
-            } else if !ts_upd.is_empty() {
-                next_ts_js = Some(TsJsGraphBuilder::build_full_from_map_with_manifests(
-                    &ts_upd,
-                    updated_manifests,
-                )?);
+            let ts_has_enabled_upd = ts_upd.keys().any(|k| {
+                TsJsDialect::from_rel_path(k)
+                    .and_then(|d| d.tree_sitter_language())
+                    .is_some()
+            });
+            if ts_has_enabled_upd || !ts_rem.is_empty() || ts_manifest_changed {
+                if let Some(ref mut b) = next_ts_js {
+                    let r = b.apply_changes(
+                        &ts_upd,
+                        &ts_rem,
+                        &ts_upd_manifests,
+                        &ts_rem_manifests,
+                    )?;
+                    combined.reparsed_files.extend(r.reparsed_files);
+                    combined.reresolved_files.extend(r.reresolved_files);
+                    combined.removed_files.extend(r.removed_files);
+                    combined
+                        .unchanged_reused_files
+                        .extend(r.unchanged_reused_files);
+                    combined.invalidations.extend(r.invalidations);
+                    combined.conservative_fallback_triggered |= r.conservative_fallback_triggered;
+                    if b.graph().files.is_empty() {
+                        next_ts_js = None;
+                    }
+                } else if ts_has_enabled_upd {
+                    let b = TsJsGraphBuilder::build_full_from_map_with_manifests(
+                        &ts_upd,
+                        &next_manifests,
+                    )?;
+                    combined.conservative_fallback_triggered = true;
+                    for f in b.graph().files.keys() {
+                        combined.reparsed_files.insert(f.clone());
+                        combined.reresolved_files.insert(f.clone());
+                        combined.invalidations.push(FileInvalidationRecord {
+                            file: f.clone(),
+                            reasons: [InvalidationReason::FileAdded].into_iter().collect(),
+                        });
+                    }
+                    next_ts_js = Some(b);
+                }
+            } else if let Some(ref b) = next_ts_js {
+                combined
+                    .unchanged_reused_files
+                    .extend(b.graph().files.keys().cloned());
             }
         }
 
         #[cfg(feature = "lang-rust")]
-        if !rs_upd.is_empty()
-            || !rs_rem.is_empty()
-            || updated_manifests.keys().any(|k| k.ends_with("Cargo.toml"))
-            || removed_manifests.iter().any(|k| k.ends_with("Cargo.toml"))
-        {
+        if !rs_upd.is_empty() || !rs_rem.is_empty() || rs_manifest_changed {
             if let Some(ref mut b) = next_rust {
-                let r = b.apply_changes(&rs_upd, &rs_rem, updated_manifests, removed_manifests)?;
+                let r = b.apply_changes(
+                    &rs_upd,
+                    &rs_rem,
+                    &rs_upd_manifests,
+                    &rs_rem_manifests,
+                )?;
                 combined.reparsed_files.extend(r.reparsed_files);
                 combined.reresolved_files.extend(r.reresolved_files);
                 combined.removed_files.extend(r.removed_files);
-                combined.unchanged_reused_files.extend(r.unchanged_reused_files);
+                combined
+                    .unchanged_reused_files
+                    .extend(r.unchanged_reused_files);
                 combined.invalidations.extend(r.invalidations);
                 combined.conservative_fallback_triggered |= r.conservative_fallback_triggered;
+                if b.graph().files.is_empty() {
+                    next_rust = None;
+                }
             } else if !rs_upd.is_empty() {
-                next_rust = Some(RustGraphBuilder::build_full_from_map_with_manifests(
-                    &rs_upd,
-                    updated_manifests,
-                )?);
+                let b =
+                    RustGraphBuilder::build_full_from_map_with_manifests(&rs_upd, &next_manifests)?;
+                combined.conservative_fallback_triggered = true;
+                for f in b.graph().files.keys() {
+                    combined.reparsed_files.insert(f.clone());
+                    combined.reresolved_files.insert(f.clone());
+                    combined.invalidations.push(FileInvalidationRecord {
+                        file: f.clone(),
+                        reasons: [InvalidationReason::FileAdded].into_iter().collect(),
+                    });
+                }
+                next_rust = Some(b);
             }
+        } else if let Some(ref b) = next_rust {
+            combined
+                .unchanged_reused_files
+                .extend(b.graph().files.keys().cloned());
         }
 
         let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
@@ -335,9 +469,11 @@ impl WorkspaceGraphBuilder {
         }
 
         let merged = merge_graph_irs(&parts)?;
+        post_merge_check(&merged)?;
 
-        // Commit transactionally ONLY after validate_invariants() succeeds
+        // Commit transactionally ONLY after merge + validate_invariants() + post_merge_check succeed
         self.graph = merged;
+        self.manifests = next_manifests;
         #[cfg(feature = "lang-python")]
         {
             self.py_builder = next_py;
@@ -350,7 +486,92 @@ impl WorkspaceGraphBuilder {
         {
             self.rust_builder = next_rust;
         }
-        let _ = (&py_upd, &py_rem, &ts_upd, &ts_rem, &rs_upd, &rs_rem);
+        let _ = (
+            &py_upd,
+            &py_rem,
+            &ts_upd,
+            &ts_rem,
+            &rs_upd,
+            &rs_rem,
+            &ts_upd_manifests,
+            &ts_rem_manifests,
+            &rs_upd_manifests,
+            &rs_rem_manifests,
+            ts_manifest_changed,
+            rs_manifest_changed,
+        );
         Ok(combined)
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-rust"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2a5_t24_failed_apply_changes_rolls_back_graph_builders_and_manifests() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert("py_a.py".to_string(), b"def ok():\n    return 1\n".to_vec());
+        let mut manifests = BTreeMap::new();
+        manifests.insert(
+            "tsconfig.json".to_string(),
+            br#"{ "compilerOptions": { "moduleResolution": "NodeNext" } }"#.to_vec(),
+        );
+
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .expect("initial build");
+        let orig_graph = ws.graph().clone();
+        let orig_manifests = ws.manifests.clone();
+
+        let mut upd_srcs = BTreeMap::new();
+        upd_srcs.insert(
+            "a.ts".to_string(),
+            b"import { f } from './b';\nexport function go() { return f(); }\n".to_vec(),
+        );
+        upd_srcs.insert("b.ts".to_string(), b"export function f() { return 1; }\n".to_vec());
+        let mut upd_manifests = BTreeMap::new();
+        upd_manifests.insert(
+            "tsconfig.json".to_string(),
+            br#"{ "compilerOptions": { "moduleResolution": "bundler" } }"#.to_vec(),
+        );
+
+        let err = ws
+            .apply_changes_internal(
+                &upd_srcs,
+                &BTreeSet::new(),
+                &upd_manifests,
+                &BTreeSet::new(),
+                |_| {
+                    Err(IrInvariantError::DanglingEdgeSource {
+                        src: "injected_post_merge_failure".to_string(),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, IrInvariantError::DanglingEdgeSource { .. }));
+
+        // Verify full rollback of graph, retained manifests, and sub-builders
+        assert_eq!(ws.graph(), &orig_graph);
+        assert_eq!(ws.manifests, orig_manifests);
+        assert!(ws.ts_js_builder.is_none());
+
+        // Subsequent valid update succeeds and matches a fresh full rebuild
+        ws.apply_changes(&upd_srcs, &BTreeSet::new(), &upd_manifests, &BTreeSet::new())
+            .expect("recovery update");
+        for (k, v) in upd_srcs {
+            srcs.insert(k, v);
+        }
+        for (k, v) in upd_manifests {
+            manifests.insert(k, v);
+        }
+        let full = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .expect("fresh full build");
+        assert_eq!(ws.graph(), full.graph());
+        assert_eq!(ws.manifests, full.manifests);
     }
 }
