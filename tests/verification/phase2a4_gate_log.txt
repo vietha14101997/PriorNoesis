@@ -1,7 +1,7 @@
 === JEV Suite v2.0 Phase 2A.4 Verification Gate ===
-timestamp_utc: 2026-11-26T01:20:59Z
-git_head_sha: 0f37563dae9f191b97af87047f2ec21d5e72fecc
-git_tree_sha: a8fe9387fcd6bdf1977bd398bde1d425c455159d
+timestamp_utc: 2026-11-26T01:57:00Z
+git_head_sha: b0f4e758fb33cc8da0a92c3e9e8fb76d6bbe5665
+git_tree_sha: 9d06cc30459b21affe85ff879203304d5170da68
 JEV_REQUIRE_EXTERNAL_FIXTURES: 1
 rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
 cargo: cargo 1.100.0 (3acc79c0c 2026-11-05)
@@ -11,7 +11,7 @@ clippy: clippy 0.1.100 (0ef1bc3860 2026-11-09)
 TAGS_VERIFIED: 2A1->9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f | 2A2->611048678f966fdbcd0aeffba066e88b0a6091db | 2A3->92c0855731a88977079642dd24bea952c62c09a5
 
 --- [2/10] cargo test --workspace --tests & jev-graph --lib --no-default-features ---
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.57s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
      Running unittests src/lib.rs (target/debug/build/jev-anchor/ffc78882f132d638/out/jev_anchor-ffc78882f132d638)
 
 running 0 tests
@@ -29,10 +29,10 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 running 4 tests
 test adaptive_meter_4_tier_and_audit_fail_closed_on_refusal ... ok
 test antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint ... ok
-test worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones ... ok
 test devin_2_5s_dedup_and_codex_5s_compact_dedup ... ok
+test worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
 
      Running tests/migration_and_storage.rs (target/debug/build/jev-cli/b58e7501f4acc0aa/out/migration_and_storage-b58e7501f4acc0aa)
 
@@ -43,14 +43,14 @@ test cache_wipe_never_loses_memory_shards_or_manual_capsules ... ok
 test partial_migration_failure_and_rebind_rollback_via_durable_journal ... ok
 test v1_to_v2_migration_recall_e2e_multi_shard_rebind_and_scoped_rollback ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
 
      Running tests/phase1_soak_and_latency.rs (target/debug/build/jev-cli/90ff5ecd2130cc9e/out/phase1_soak_and_latency-90ff5ecd2130cc9e)
 
 running 1 test
 test hook_cli_latency_p95_under_50ms_and_16_thread_soak ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.25s
 
      Running tests/phase2a2_unified_resolver.rs (target/debug/build/jev-cli/1bb8145edcb18a82/out/phase2a2_unified_resolver-1bb8145edcb18a82)
 
@@ -62,12 +62,12 @@ test p2a2_h1_rebind_rollback_restores_null_nonnull_and_legacy_journal ... ok
 test p2a2_anchor_pin_verification_and_hook_file_recall_use_unified_resolver ... ok
 test p2a2_h2_strict_canonical_identity_transitions_mismatch_malformed_and_contradictory_sig ... ok
 test p2a2_overload_and_property_disambiguation_and_ambiguous_fail_closed ... ok
-test p2a2_python_ast_v2_remember_recall_invariance_mutation_and_parse_error ... ok
 test p2a2_single_buffer_legacy_upgrade_preserves_anchor_id_and_fails_closed_on_drift_or_error ... ok
+test p2a2_python_ast_v2_remember_recall_invariance_mutation_and_parse_error ... ok
 test p2a2_h3_upgrade_legacy_anchors_row_level_cas_prevents_stale_overwrite ... ok
 test p2a2_h4_cpython_v133_legacy_migration_and_upgrade_e2e ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.21s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.11s
 
      Running unittests src/lib.rs (target/debug/build/jev-client/9581cbfe10fbe5fe/out/jev_client-9581cbfe10fbe5fe)
 
@@ -78,19 +78,19 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/contract_v1_jev_client.rs (target/debug/build/jev-client/8816eebd9c6d483d/out/contract_v1_jev_client-8816eebd9c6d483d)
 
 running 11 tests
-test outbound_policy_matrix_r2_01_to_r2_07_and_r05 ... ok
-test policy_before_cache_blocks_even_warm_cache_and_scrubs_secrets ... ok
-test circuit_breaker_trips_redacts_secret_and_resets_on_verify ... ok
-test budget_fail_closed_on_db_error_timeout_unknown_missing_usage_and_per_attempt_retry ... ok
-test read_box_compact_format_batch_and_session_identity_precedence ... ok
 test budget_config_loads_toml_and_env_and_fails_closed_on_invalid ... ok
+test budget_fail_closed_on_db_error_timeout_unknown_missing_usage_and_per_attempt_retry ... ok
 test budget_sql_error_fails_closed_and_4xx_without_usage_holds_unknown ... ok
 test budget_in_flight_ttl_expiry_transitions_to_unknown_and_settle_is_idempotent ... ok
+test circuit_breaker_trips_redacts_secret_and_resets_on_verify ... ok
+test outbound_policy_matrix_r2_01_to_r2_07_and_r05 ... ok
+test policy_before_cache_blocks_even_warm_cache_and_scrubs_secrets ... ok
+test read_box_compact_format_batch_and_session_identity_precedence ... ok
 test request_aware_validator_fails_closed_strips_unrequested_and_marks_partial_degraded ... ok
 test request_aware_validator_full_6_case_matrix ... ok
 test retry_after_above_five_seconds_honored_up_to_cap ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
 
      Running unittests src/lib.rs (target/debug/build/jev-core/6f1228471870644b/out/jev_core-6f1228471870644b)
 
@@ -101,96 +101,102 @@ test paths::tests::home_as_workspace_routes_cache_outside_home ... ok
 test secrets::tests::scrubs_api_keys_and_bearer_tokens ... ok
 test git::tests::p2a4_t30_worktree_id_and_real_git_oid_variants ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
 
      Running unittests src/lib.rs (target/debug/build/jev-graph/bcbd2ac3254d97ae/out/jev_graph-bcbd2ac3254d97ae)
 
 running 4 tests
 test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
 test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
-test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
 test python_ir::tests::c3_mro_cross_file_cycle_exercises_cyclic_branch ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
      Running tests/csr_generation_publication.rs (target/debug/build/jev-graph/aab0ef7bc7609e29/out/csr_generation_publication-aab0ef7bc7609e29)
 
-running 18 tests
-test crash_child_helper_entrypoint ... ok
+running 24 tests
 test multi_process_lock_child_entrypoint ... ok
-test p2a4_t13_expanded_graph_ir_validator ... ok
+test crash_child_helper_entrypoint ... ok
 test p2a4_t01_byte_for_byte_determinism ... ok
-test p2a4_t07_t08_t10_t11_t12_t23_t29_layer_isolated_corruption_and_non_circular_framing ... ok
+test p2a4_h5_module_node_and_posting_target_validation ... ok
 test p2a4_t04_t05_t06_checked_limits_utf8_truncation_quantization_and_oid ... ok
-test p2a4_t20_unreadable_file_and_dir_fail_closed ... ok
+test p2a4_t07_t08_t10_t11_t12_t23_t29_layer_isolated_corruption_and_non_circular_framing ... ok
+test p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot ... ok
+test p2a4_t13_expanded_graph_ir_validator ... ok
+test p2a4_h4_owned_view_parity_permissions_and_bounded_reads ... ok
+test p2a4_h3_scanner_rejects_symlink_parent_root_toctou_and_path_collisions ... ok
+test p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc ... ok
 test p2a4_t09_manifest_tampering_and_path_traversal ... ok
+test p2a4_t20_unreadable_file_and_dir_fail_closed ... ok
+test p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen ... ok
 test p2a4_t22_builder_apply_changes_failure_atomicity ... ok
-test p2a4_t21_t27_symlink_fifo_and_deterministic_toctou_mutation ... ok
 test p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries ... ok
+test p2a4_t21_t27_symlink_fifo_and_deterministic_toctou_mutation ... ok
 test p2a4_t19_bounded_pre_post_snapshot_consistency_retries ... ok
+test p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable ... ok
 test p2a4_t24_fast_exit_noop_and_corrupt_missing_snapshot_recovery ... ok
 test p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults ... ok
 test p2a4_t26_concurrent_post_lock_gc_vs_newer_writer_interleaving ... ok
-test p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable ... ok
 
 running 1 test
 
 running 1 test
 test multi_process_lock_child_entrypoint ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.02s
 
 test multi_process_lock_child_entrypoint ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.03s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.02s
 
 test p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30 ... ok
 test p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search ... ok
 
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.46s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.32s
 
      Running tests/graph_ir_cross_file.rs (target/debug/build/jev-graph/2a96cba01d5bcdb1/out/graph_ir_cross_file-2a96cba01d5bcdb1)
 
 running 15 tests
 test p2a3_determinism_across_file_ordering ... ok
-test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
 test p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed ... ok
 test p2a3_imports_relative_aliases_reexports_wildcards_and_cycles ... ok
-test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
-test p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation ... ok
 test p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports ... ok
-test p2a3_h5_conditional_reexport_and_wildcard_fail_closed ... ok
+test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
+test p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation ... ok
 test p2a3_inheritance_mro_super_self_and_overloads ... ok
+test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
 test p2a3_p1_ir_01_conservative_invalidation_and_mutation_tests ... ok
+test p2a3_h5_conditional_reexport_and_wildcard_fail_closed ... ok
 test p2a3_python_auth_golden_ground_truth_and_provenance ... ok
-test p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression ... ok
 test p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle ... ok
+test p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression ... ok
 test p2a3_h7_recursive_unresolved_wildcard_and_direct_wildcard_closure ... ok
 test p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence ... ok
 
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.44s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
 
      Running tests/python_ast_v2.rs (target/debug/build/jev-graph/c7051c7154f282ce/out/python_ast_v2-c7051c7154f282ce)
 
 running 16 tests
-test mutation_py_indent_shift_changes_ast_v2_fingerprint ... ok
-test mutation_py_return_type_swap_changes_ast_v2_and_resolution_fp ... ok
 test epoch_and_family_mismatch_returns_verification_unavailable ... ok
 test mutation_syntax_error_mid_edit_is_verification_unavailable ... ok
-test p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects ... ok
-test ast_v2_invariance_comments_formatting_docstrings_and_sensitivity_pragmas_decorators_framing ... ok
-test p1_ir_01_conservative_resolution_metadata_marker ... ok
 test extracts_python_auth_golden_fixture_symbols_and_capability ... ok
+test mutation_py_indent_shift_changes_ast_v2_fingerprint ... ok
+test mutation_py_return_type_swap_changes_ast_v2_and_resolution_fp ... ok
+test p1_ir_01_conservative_resolution_metadata_marker ... ok
+test ast_v2_invariance_comments_formatting_docstrings_and_sensitivity_pragmas_decorators_framing ... ok
+test p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects ... ok
 test p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity ... ok
 test p0_ast_01_r1_whitespace_only_literals_and_formatting_policy ... ok
-test p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace ... ok
 test vg_2a1_01_differential_symbol_parity_python_auth_ground_truth_and_graphify ... ok
+test p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace ... ok
 test scope_resolution_legb_nested_containers_overloads_and_ambiguity ... ok
 test p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys ... ok
 test vg_2a1_01_differential_symbol_parity_v133_scripts_against_graphify ... ok
 test real_world_v133_python_scripts_parse_cleanly_and_deterministically ... ok
 
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
 
      Running unittests src/lib.rs (target/debug/build/jev-hooks/9eee297130c4e34c/out/jev_hooks-9eee297130c4e34c)
 
@@ -205,7 +211,7 @@ test readers::tests::noul_band_is_fail_closed ... ok
 test readers::tests::request_aware_choice_and_score_bounds ... ok
 test linter::tests::unpaired_choice_warns_until_paired_with_noul ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
      Running unittests src/lib.rs (target/debug/build/jev-locate/b64f8a48e1d4411e/out/jev_locate-b64f8a48e1d4411e)
 
@@ -223,17 +229,17 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/contract_v1_memory.rs (target/debug/build/jev-memory/87867b654957e3f1/out/contract_v1_memory-87867b654957e3f1)
 
 running 9 tests
-test multi_anchor_partial_removal_and_doctor_relocation ... ok
-test indexed_recall_scales_across_200_shards_with_conflict_partners ... ok
-test jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverified ... ok
 test concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group ... ok
-test two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id ... ok
 test cross_worktree_sharing_and_git_evidence_merge_rename_ancestry ... ok
-test forget_and_prune_bump_namespace_revision ... ok
 test hook_file_recall_fail_open_without_lifecycle_tracked_and_dedups_when_tracked ... ok
+test indexed_recall_scales_across_200_shards_with_conflict_partners ... ok
+test forget_and_prune_bump_namespace_revision ... ok
+test jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverified ... ok
+test multi_anchor_partial_removal_and_doctor_relocation ... ok
+test two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id ... ok
 test unified_write_gate_checks_empty_store_and_single_call_with_candidates ... ok
 
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.28s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.32s
 
      Running unittests src/lib.rs (target/debug/build/jev-storage/3706883d4057e2d3/out/jev_storage-3706883d4057e2d3)
 
@@ -261,12 +267,12 @@ warning: unused import: `AnchorUpgrade`
   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
 
 warning: `jev-graph` (lib test) generated 1 warning (run `cargo fix --lib -p jev-graph --tests` to apply 1 suggestion)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.27s
      Running unittests src/lib.rs (target/debug/build/jev-graph/99e79b5adb24f801/out/jev_graph-99e79b5adb24f801)
 
 running 3 tests
-test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
 test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
 test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -307,7 +313,9 @@ warning: unused dependency `jev-core`
    = note: `cargo::unused_dependencies` is set to `warn` by default
 help: consider removing the dependency on `jev-core`
 warning: `jev-symbol` (manifest) generated 1 warning
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.40s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.51s
+    Checking jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
 warning: unused import: `AnchorUpgrade`
  --> crates/jev-graph/src/unified.rs:2:53
   |
@@ -317,34 +325,19 @@ warning: unused import: `AnchorUpgrade`
   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
 
 warning: `jev-graph` (lib) generated 1 warning (run `cargo fix --lib -p jev-graph` to apply 1 suggestion)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.18s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.52s
 
---- [4/10] ADR-004 check: jev-symbol/jev-memory/jev-anchor/jev-hooks MUST NOT depend on tree-sitter or rkyv ---
+--- [4/10] ADR-004 & memmap2 dependency boundary check ---
+MEMMAP2_DEPENDENTS_VERIFIED: ['gix-ref', 'jev-graph']
 ADR004_BOUNDARIES_CLEAN
 
 --- [5/10] Online & Offline release builds ---
-   Compiling jev-core v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-core)
-   Compiling ptr_meta_derive v0.3.2
-   Compiling bytecheck_derive v0.8.3
-   Compiling syn v2.0.119
-   Compiling simdutf8 v0.1.5
-   Compiling rkyv_derive v0.8.18
-   Compiling hashbrown v0.17.2
-   Compiling ptr_meta v0.3.2
    Compiling jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
-   Compiling jev-symbol v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-symbol)
-   Compiling jev-judgment v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-judgment)
-   Compiling rancor v0.1.3
-   Compiling bytecheck v0.8.3
    Compiling jev-memory v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-memory)
    Compiling jev-anchor v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-anchor)
-   Compiling munge_macro v0.4.7
-   Compiling rend v0.5.4
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
    Compiling jev-client v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-client)
-   Compiling munge v0.4.7
    Compiling jev-hooks v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-hooks)
-   Compiling rkyv v0.8.18
-   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
    Compiling jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
    Compiling jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
 warning: unused dependency `jev-locate`
@@ -356,23 +349,12 @@ warning: unused dependency `jev-locate`
    = note: `cargo::unused_dependencies` is set to `warn` by default
 help: consider removing the dependency on `jev-locate`
 warning: `jev-cli` (manifest) generated 1 warning
-    Finished `release` profile [optimized] target(s) in 17.01s
-   Compiling jev-core v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-core)
-   Compiling ptr_meta_derive v0.3.2
-   Compiling bytecheck_derive v0.8.3
-   Compiling rkyv_derive v0.8.18
-   Compiling ptr_meta v0.3.2
+    Finished `release` profile [optimized] target(s) in 12.20s
    Compiling jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
-   Compiling jev-symbol v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-symbol)
-   Compiling jev-judgment v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-judgment)
-   Compiling rancor v0.1.3
-   Compiling bytecheck v0.8.3
    Compiling jev-memory v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-memory)
-   Compiling jev-anchor v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-anchor)
-   Compiling rend v0.5.4
-   Compiling jev-hooks v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-hooks)
-   Compiling rkyv v0.8.18
    Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+   Compiling jev-anchor v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-anchor)
+   Compiling jev-hooks v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-hooks)
    Compiling jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
    Compiling jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
 warning: unused dependency `jev-locate`
@@ -384,21 +366,855 @@ warning: unused dependency `jev-locate`
    = note: `cargo::unused_dependencies` is set to `warn` by default
 help: consider removing the dependency on `jev-locate`
 warning: `jev-cli` (manifest) generated 1 warning
-    Finished `release` profile [optimized] target(s) in 15.22s
+    Finished `release` profile [optimized] target(s) in 11.05s
 
 --- [6/10] Zero-network dependency audit (jev-offline) ---
 OFFLINE_TREE_CLEAN
 
---- [7/10] cargo deny check licenses sources ---
+--- [7/10] cargo deny check licenses bans sources & external wildcard guard ---
 warning[license-not-encountered]: license was not encountered
   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/deny.toml:9:6
   │
 9 │     "BSD-2-Clause",
   │      ━━━━━━━━━━━━ unmatched license allowance
 
-licenses ok, sources ok
+warning[duplicate]: found 2 duplicate entries for crate 'base64'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:10:1
+   │  
+10 │ ╭ base64 0.22.1 registry+https://github.com/rust-lang/crates.io-index
+11 │ │ base64 0.23.1 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰───────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ base64 v0.22.1
+     └── reqwest v0.12.28
+         └── jev-client v2.0.0-alpha.0
+             └── jev-cli v2.0.0-alpha.0
+   ├ base64 v0.23.1
+     └── hyper-util v0.1.21
+         ├── hyper-rustls v0.27.10
+         │   └── reqwest v0.12.28
+         │       └── jev-client v2.0.0-alpha.0
+         │           └── jev-cli v2.0.0-alpha.0
+         └── reqwest v0.12.28 (*)
 
---- [8/10] Docs snapshot & frozen v1.3.3 baseline checksums ---
+warning[duplicate]: found 2 duplicate entries for crate 'cpufeatures'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:31:1
+   │  
+31 │ ╭ cpufeatures 0.2.17 registry+https://github.com/rust-lang/crates.io-index
+32 │ │ cpufeatures 0.3.1 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰───────────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ cpufeatures v0.2.17
+     ├── sha1 v0.10.7
+     │   ├── jev-anchor v2.0.0-alpha.0
+     │   │   ├── jev-cli v2.0.0-alpha.0
+     │   │   └── jev-hooks v2.0.0-alpha.0
+     │   │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │   ├── jev-symbol v2.0.0-alpha.0
+     │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   ├── jev-graph v2.0.0-alpha.0
+     │   │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │   └── jev-locate v2.0.0-alpha.0
+     │   │   │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   └── jev-memory v2.0.0-alpha.0
+     │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+     │   └── sha1-checked v0.10.0
+     │       └── gix-hash v0.19.0
+     │           ├── gix-discover v0.41.0
+     │           │   └── jev-core v2.0.0-alpha.0
+     │           │       ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-client v2.0.0-alpha.0
+     │           │       │   └── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-graph v2.0.0-alpha.0 (*)
+     │           │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │           │       ├── jev-judgment v2.0.0-alpha.0
+     │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       │   └── jev-memory v2.0.0-alpha.0 (*)
+     │           │       ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       ├── jev-memory v2.0.0-alpha.0 (*)
+     │           │       ├── jev-storage v2.0.0-alpha.0
+     │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       │   └── jev-memory v2.0.0-alpha.0 (*)
+     │           │       └── jev-symbol v2.0.0-alpha.0 (*)
+     │           ├── gix-hashtable v0.9.0
+     │           │   └── gix-object v0.50.2
+     │           │       └── gix-ref v0.53.1
+     │           │           ├── gix-discover v0.41.0 (*)
+     │           │           └── jev-core v2.0.0-alpha.0 (*)
+     │           ├── gix-object v0.50.2 (*)
+     │           └── gix-ref v0.53.1 (*)
+     └── sha2 v0.10.9
+         ├── jev-anchor v2.0.0-alpha.0 (*)
+         ├── jev-core v2.0.0-alpha.0 (*)
+         └── jev-memory v2.0.0-alpha.0 (*)
+   ├ cpufeatures v0.3.1
+     └── blake3 v1.8.7
+         ├── jev-anchor v2.0.0-alpha.0
+         │   ├── jev-cli v2.0.0-alpha.0
+         │   └── jev-hooks v2.0.0-alpha.0
+         │       └── jev-cli v2.0.0-alpha.0 (*)
+         ├── jev-client v2.0.0-alpha.0
+         │   └── jev-cli v2.0.0-alpha.0 (*)
+         ├── jev-core v2.0.0-alpha.0
+         │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   ├── jev-graph v2.0.0-alpha.0
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   └── jev-locate v2.0.0-alpha.0
+         │   │       └── jev-cli v2.0.0-alpha.0 (*)
+         │   ├── jev-hooks v2.0.0-alpha.0 (*)
+         │   ├── jev-judgment v2.0.0-alpha.0
+         │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   │   └── jev-memory v2.0.0-alpha.0
+         │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+         │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   ├── jev-memory v2.0.0-alpha.0 (*)
+         │   ├── jev-storage v2.0.0-alpha.0
+         │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   │   ├── jev-graph v2.0.0-alpha.0 (*)
+         │   │   ├── jev-hooks v2.0.0-alpha.0 (*)
+         │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   │   └── jev-memory v2.0.0-alpha.0 (*)
+         │   └── jev-symbol v2.0.0-alpha.0
+         │       ├── jev-anchor v2.0.0-alpha.0 (*)
+         │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │       ├── jev-graph v2.0.0-alpha.0 (*)
+         │       └── jev-memory v2.0.0-alpha.0 (*)
+         ├── jev-graph v2.0.0-alpha.0 (*)
+         ├── jev-hooks v2.0.0-alpha.0 (*)
+         ├── jev-memory v2.0.0-alpha.0 (*)
+         └── jev-symbol v2.0.0-alpha.0 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'foldhash'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:47:1
+   │  
+47 │ ╭ foldhash 0.1.5 registry+https://github.com/rust-lang/crates.io-index
+48 │ │ foldhash 0.2.0 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰────────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ foldhash v0.1.5
+     └── hashbrown v0.15.5
+         ├── gix-hashtable v0.9.0
+         │   └── gix-object v0.50.2
+         │       └── gix-ref v0.53.1
+         │           ├── gix-discover v0.41.0
+         │           │   └── jev-core v2.0.0-alpha.0
+         │           │       ├── jev-anchor v2.0.0-alpha.0
+         │           │       │   ├── jev-cli v2.0.0-alpha.0
+         │           │       │   └── jev-hooks v2.0.0-alpha.0
+         │           │       │       └── jev-cli v2.0.0-alpha.0 (*)
+         │           │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │           │       ├── jev-client v2.0.0-alpha.0
+         │           │       │   └── jev-cli v2.0.0-alpha.0 (*)
+         │           │       ├── jev-graph v2.0.0-alpha.0
+         │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │           │       │   └── jev-locate v2.0.0-alpha.0
+         │           │       │       └── jev-cli v2.0.0-alpha.0 (*)
+         │           │       ├── jev-hooks v2.0.0-alpha.0 (*)
+         │           │       ├── jev-judgment v2.0.0-alpha.0
+         │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │           │       │   └── jev-memory v2.0.0-alpha.0
+         │           │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │           │       │       └── jev-hooks v2.0.0-alpha.0 (*)
+         │           │       ├── jev-locate v2.0.0-alpha.0 (*)
+         │           │       ├── jev-memory v2.0.0-alpha.0 (*)
+         │           │       ├── jev-storage v2.0.0-alpha.0
+         │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+         │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │           │       │   └── jev-memory v2.0.0-alpha.0 (*)
+         │           │       └── jev-symbol v2.0.0-alpha.0
+         │           │           ├── jev-anchor v2.0.0-alpha.0 (*)
+         │           │           ├── jev-cli v2.0.0-alpha.0 (*)
+         │           │           ├── jev-graph v2.0.0-alpha.0 (*)
+         │           │           └── jev-memory v2.0.0-alpha.0 (*)
+         │           └── jev-core v2.0.0-alpha.0 (*)
+         └── hashlink v0.10.0
+             └── rusqlite v0.35.0
+                 ├── jev-anchor v2.0.0-alpha.0 (*)
+                 ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+                 ├── jev-client v2.0.0-alpha.0 (*)
+                 ├── jev-hooks v2.0.0-alpha.0 (*)
+                 ├── jev-memory v2.0.0-alpha.0 (*)
+                 └── jev-storage v2.0.0-alpha.0 (*)
+   ├ foldhash v0.2.0
+     └── serde_json v1.0.154
+         ├── jev-anchor v2.0.0-alpha.0
+         │   ├── jev-cli v2.0.0-alpha.0
+         │   └── jev-hooks v2.0.0-alpha.0
+         │       └── jev-cli v2.0.0-alpha.0 (*)
+         ├── jev-cli v2.0.0-alpha.0 (*)
+         ├── jev-client v2.0.0-alpha.0
+         │   └── jev-cli v2.0.0-alpha.0 (*)
+         ├── jev-core v2.0.0-alpha.0
+         │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   ├── jev-graph v2.0.0-alpha.0
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   └── jev-locate v2.0.0-alpha.0
+         │   │       └── jev-cli v2.0.0-alpha.0 (*)
+         │   ├── jev-hooks v2.0.0-alpha.0 (*)
+         │   ├── jev-judgment v2.0.0-alpha.0
+         │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   │   └── jev-memory v2.0.0-alpha.0
+         │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+         │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   ├── jev-memory v2.0.0-alpha.0 (*)
+         │   ├── jev-storage v2.0.0-alpha.0
+         │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   │   ├── jev-graph v2.0.0-alpha.0 (*)
+         │   │   ├── jev-hooks v2.0.0-alpha.0 (*)
+         │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   │   └── jev-memory v2.0.0-alpha.0 (*)
+         │   └── jev-symbol v2.0.0-alpha.0
+         │       ├── jev-anchor v2.0.0-alpha.0 (*)
+         │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │       ├── jev-graph v2.0.0-alpha.0 (*)
+         │       └── jev-memory v2.0.0-alpha.0 (*)
+         ├── (dev) jev-graph v2.0.0-alpha.0 (*)
+         ├── jev-hooks v2.0.0-alpha.0 (*)
+         ├── jev-judgment v2.0.0-alpha.0 (*)
+         ├── jev-memory v2.0.0-alpha.0 (*)
+         ├── jev-storage v2.0.0-alpha.0 (*)
+         ├── reqwest v0.12.28
+         │   └── jev-client v2.0.0-alpha.0 (*)
+         └── (build) tree-sitter v0.25.10
+             └── jev-graph v2.0.0-alpha.0 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'getrandom'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:55:1
+   │  
+55 │ ╭ getrandom 0.2.17 registry+https://github.com/rust-lang/crates.io-index
+56 │ │ getrandom 0.4.3 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰─────────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ getrandom v0.2.17
+     └── ring v0.17.14
+         ├── rustls v0.23.46
+         │   ├── hyper-rustls v0.27.10
+         │   │   └── reqwest v0.12.28
+         │   │       └── jev-client v2.0.0-alpha.0
+         │   │           └── jev-cli v2.0.0-alpha.0
+         │   ├── reqwest v0.12.28 (*)
+         │   └── tokio-rustls v0.26.6
+         │       ├── hyper-rustls v0.27.10 (*)
+         │       └── reqwest v0.12.28 (*)
+         └── rustls-webpki v0.103.17
+             └── rustls v0.23.46 (*)
+   ├ getrandom v0.4.3
+     ├── gix-utils v0.3.6
+     │   ├── gix-actor v0.35.6
+     │   │   ├── gix-object v0.50.2
+     │   │   │   └── gix-ref v0.53.1
+     │   │   │       ├── gix-discover v0.41.0
+     │   │   │       │   └── jev-core v2.0.0-alpha.0
+     │   │   │       │       ├── jev-anchor v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0
+     │   │   │       │       │   └── jev-hooks v2.0.0-alpha.0
+     │   │   │       │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-client v2.0.0-alpha.0
+     │   │   │       │       │   └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-graph v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │   └── jev-locate v2.0.0-alpha.0
+     │   │   │       │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-judgment v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │   │   │       │       │   └── jev-memory v2.0.0-alpha.0
+     │   │   │       │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │       └── jev-hooks v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-locate v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-memory v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-storage v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │   │   │       │       │   └── jev-memory v2.0.0-alpha.0 (*)
+     │   │   │       │       └── jev-symbol v2.0.0-alpha.0
+     │   │   │       │           ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   │       │           ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │           ├── jev-graph v2.0.0-alpha.0 (*)
+     │   │   │       │           └── jev-memory v2.0.0-alpha.0 (*)
+     │   │   │       └── jev-core v2.0.0-alpha.0 (*)
+     │   │   └── gix-ref v0.53.1 (*)
+     │   ├── gix-features v0.43.1
+     │   │   ├── gix-fs v0.16.1
+     │   │   │   ├── gix-discover v0.41.0 (*)
+     │   │   │   ├── gix-ref v0.53.1 (*)
+     │   │   │   └── gix-tempfile v18.0.0
+     │   │   │       ├── gix-lock v18.0.0
+     │   │   │       │   └── gix-ref v0.53.1 (*)
+     │   │   │       └── gix-ref v0.53.1 (*)
+     │   │   ├── gix-hash v0.19.0
+     │   │   │   ├── gix-discover v0.41.0 (*)
+     │   │   │   ├── gix-hashtable v0.9.0
+     │   │   │   │   └── gix-object v0.50.2 (*)
+     │   │   │   ├── gix-object v0.50.2 (*)
+     │   │   │   └── gix-ref v0.53.1 (*)
+     │   │   ├── gix-object v0.50.2 (*)
+     │   │   └── gix-ref v0.53.1 (*)
+     │   ├── gix-fs v0.16.1 (*)
+     │   ├── gix-lock v18.0.0 (*)
+     │   ├── gix-object v0.50.2 (*)
+     │   └── gix-ref v0.53.1 (*)
+     └── tempfile v3.27.0
+         ├── gix-tempfile v18.0.0 (*)
+         ├── (dev) jev-anchor v2.0.0-alpha.0 (*)
+         ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+         ├── (dev) jev-client v2.0.0-alpha.0 (*)
+         ├── (dev) jev-core v2.0.0-alpha.0 (*)
+         ├── (dev) jev-graph v2.0.0-alpha.0 (*)
+         ├── (dev) jev-hooks v2.0.0-alpha.0 (*)
+         ├── (dev) jev-memory v2.0.0-alpha.0 (*)
+         ├── (dev) jev-storage v2.0.0-alpha.0 (*)
+         └── (dev) jev-symbol v2.0.0-alpha.0 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'hashbrown'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:74:1
+   │  
+74 │ ╭ hashbrown 0.15.5 registry+https://github.com/rust-lang/crates.io-index
+75 │ │ hashbrown 0.17.2 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰──────────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ hashbrown v0.15.5
+     ├── gix-hashtable v0.9.0
+     │   └── gix-object v0.50.2
+     │       └── gix-ref v0.53.1
+     │           ├── gix-discover v0.41.0
+     │           │   └── jev-core v2.0.0-alpha.0
+     │           │       ├── jev-anchor v2.0.0-alpha.0
+     │           │       │   ├── jev-cli v2.0.0-alpha.0
+     │           │       │   └── jev-hooks v2.0.0-alpha.0
+     │           │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-client v2.0.0-alpha.0
+     │           │       │   └── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-graph v2.0.0-alpha.0
+     │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │   └── jev-locate v2.0.0-alpha.0
+     │           │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │           │       ├── jev-judgment v2.0.0-alpha.0
+     │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       │   └── jev-memory v2.0.0-alpha.0
+     │           │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │       └── jev-hooks v2.0.0-alpha.0 (*)
+     │           │       ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       ├── jev-memory v2.0.0-alpha.0 (*)
+     │           │       ├── jev-storage v2.0.0-alpha.0
+     │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       │   └── jev-memory v2.0.0-alpha.0 (*)
+     │           │       └── jev-symbol v2.0.0-alpha.0
+     │           │           ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │           ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │           ├── jev-graph v2.0.0-alpha.0 (*)
+     │           │           └── jev-memory v2.0.0-alpha.0 (*)
+     │           └── jev-core v2.0.0-alpha.0 (*)
+     └── hashlink v0.10.0
+         └── rusqlite v0.35.0
+             ├── jev-anchor v2.0.0-alpha.0 (*)
+             ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+             ├── jev-client v2.0.0-alpha.0 (*)
+             ├── jev-hooks v2.0.0-alpha.0 (*)
+             ├── jev-memory v2.0.0-alpha.0 (*)
+             └── jev-storage v2.0.0-alpha.0 (*)
+   ├ hashbrown v0.17.2
+     ├── indexmap v2.14.2
+     │   └── serde_json v1.0.154
+     │       ├── jev-anchor v2.0.0-alpha.0
+     │       │   ├── jev-cli v2.0.0-alpha.0
+     │       │   └── jev-hooks v2.0.0-alpha.0
+     │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │       ├── jev-client v2.0.0-alpha.0
+     │       │   └── jev-cli v2.0.0-alpha.0 (*)
+     │       ├── jev-core v2.0.0-alpha.0
+     │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │       │   ├── jev-graph v2.0.0-alpha.0
+     │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   │   └── jev-locate v2.0.0-alpha.0
+     │       │   │       └── jev-cli v2.0.0-alpha.0 (*)
+     │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │       │   ├── jev-judgment v2.0.0-alpha.0
+     │       │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-client v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │       │   │   └── jev-memory v2.0.0-alpha.0
+     │       │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+     │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │       │   ├── jev-memory v2.0.0-alpha.0 (*)
+     │       │   ├── jev-storage v2.0.0-alpha.0
+     │       │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-client v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-graph v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │       │   │   └── jev-memory v2.0.0-alpha.0 (*)
+     │       │   └── jev-symbol v2.0.0-alpha.0
+     │       │       ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │       ├── jev-graph v2.0.0-alpha.0 (*)
+     │       │       └── jev-memory v2.0.0-alpha.0 (*)
+     │       ├── (dev) jev-graph v2.0.0-alpha.0 (*)
+     │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │       ├── jev-judgment v2.0.0-alpha.0 (*)
+     │       ├── jev-memory v2.0.0-alpha.0 (*)
+     │       ├── jev-storage v2.0.0-alpha.0 (*)
+     │       ├── reqwest v0.12.28
+     │       │   └── jev-client v2.0.0-alpha.0 (*)
+     │       └── (build) tree-sitter v0.25.10
+     │           └── jev-graph v2.0.0-alpha.0 (*)
+     └── rkyv v0.8.18
+         └── jev-graph v2.0.0-alpha.0 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'syn'
+    ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:188:1
+    │  
+188 │ ╭ syn 2.0.119 registry+https://github.com/rust-lang/crates.io-index
+189 │ │ syn 3.0.10 registry+https://github.com/rust-lang/crates.io-index
+    │ ╰────────────────────────────────────────────────────────────────┘ lock entries
+    │  
+    ├ syn v2.0.119
+      └── munge_macro v0.4.7
+          └── munge v0.4.7
+              └── rkyv v0.8.18
+                  └── jev-graph v2.0.0-alpha.0
+                      ├── jev-cli v2.0.0-alpha.0
+                      └── jev-locate v2.0.0-alpha.0
+                          └── jev-cli v2.0.0-alpha.0 (*)
+    ├ syn v3.0.10
+      ├── bytecheck_derive v0.8.3
+      │   └── bytecheck v0.8.3
+      │       ├── rend v0.5.4
+      │       │   └── rkyv v0.8.18
+      │       │       └── jev-graph v2.0.0-alpha.0
+      │       │           ├── jev-cli v2.0.0-alpha.0
+      │       │           └── jev-locate v2.0.0-alpha.0
+      │       │               └── jev-cli v2.0.0-alpha.0 (*)
+      │       └── rkyv v0.8.18 (*)
+      ├── clap_derive v4.6.9
+      │   └── clap v4.6.10
+      │       └── jev-cli v2.0.0-alpha.0 (*)
+      ├── displaydoc v0.2.7
+      │   ├── icu_collections v2.4.0
+      │   │   ├── icu_normalizer v2.4.0
+      │   │   │   └── idna_adapter v1.2.2
+      │   │   │       └── idna v1.1.0
+      │   │   │           └── url v2.5.9
+      │   │   │               ├── reqwest v0.12.28
+      │   │   │               │   └── jev-client v2.0.0-alpha.0
+      │   │   │               │       └── jev-cli v2.0.0-alpha.0 (*)
+      │   │   │               └── tower-http v0.6.11
+      │   │   │                   └── reqwest v0.12.28 (*)
+      │   │   └── icu_properties v2.4.0
+      │   │       └── idna_adapter v1.2.2 (*)
+      │   ├── icu_locale_core v2.4.0
+      │   │   ├── icu_properties v2.4.0 (*)
+      │   │   └── icu_provider v2.4.0
+      │   │       ├── icu_normalizer v2.4.0 (*)
+      │   │       └── icu_properties v2.4.0 (*)
+      │   ├── icu_properties v2.4.0 (*)
+      │   ├── icu_provider v2.4.0 (*)
+      │   ├── tinystr v0.8.5
+      │   │   └── icu_locale_core v2.4.0 (*)
+      │   └── zerotrie v0.2.5
+      │       ├── icu_properties v2.4.0 (*)
+      │       └── icu_provider v2.4.0 (*)
+      ├── ptr_meta_derive v0.3.2
+      │   └── ptr_meta v0.3.2
+      │       ├── bytecheck v0.8.3 (*)
+      │       ├── rancor v0.1.3
+      │       │   ├── bytecheck v0.8.3 (*)
+      │       │   └── rkyv v0.8.18 (*)
+      │       └── rkyv v0.8.18 (*)
+      ├── rkyv_derive v0.8.18
+      │   └── rkyv v0.8.18 (*)
+      ├── serde_derive v1.0.229
+      │   └── serde v1.0.229
+      │       ├── jev-anchor v2.0.0-alpha.0
+      │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   └── jev-hooks v2.0.0-alpha.0
+      │       │       └── jev-cli v2.0.0-alpha.0 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── jev-core v2.0.0-alpha.0
+      │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   ├── jev-client v2.0.0-alpha.0 (*)
+      │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+      │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       │   ├── jev-judgment v2.0.0-alpha.0
+      │       │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-client v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │       │   │   └── jev-memory v2.0.0-alpha.0
+      │       │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+      │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │       │   ├── jev-memory v2.0.0-alpha.0 (*)
+      │       │   ├── jev-storage v2.0.0-alpha.0
+      │       │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-client v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-graph v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │       │   │   └── jev-memory v2.0.0-alpha.0 (*)
+      │       │   └── jev-symbol v2.0.0-alpha.0
+      │       │       ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │       ├── jev-graph v2.0.0-alpha.0 (*)
+      │       │       └── jev-memory v2.0.0-alpha.0 (*)
+      │       ├── jev-graph v2.0.0-alpha.0 (*)
+      │       ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       ├── jev-judgment v2.0.0-alpha.0 (*)
+      │       ├── jev-locate v2.0.0-alpha.0 (*)
+      │       ├── jev-memory v2.0.0-alpha.0 (*)
+      │       ├── jev-storage v2.0.0-alpha.0 (*)
+      │       ├── jev-symbol v2.0.0-alpha.0 (*)
+      │       ├── reqwest v0.12.28 (*)
+      │       └── serde_urlencoded v0.7.1
+      │           └── reqwest v0.12.28 (*)
+      ├── synstructure v0.14.0
+      │   ├── yoke-derive v0.8.4
+      │   │   └── yoke v0.8.4
+      │   │       ├── icu_collections v2.4.0 (*)
+      │   │       ├── icu_provider v2.4.0 (*)
+      │   │       ├── zerotrie v0.2.5 (*)
+      │   │       └── zerovec v0.11.9
+      │   │           ├── icu_collections v2.4.0 (*)
+      │   │           ├── icu_locale_core v2.4.0 (*)
+      │   │           ├── icu_normalizer v2.4.0 (*)
+      │   │           ├── icu_properties v2.4.0 (*)
+      │   │           ├── icu_provider v2.4.0 (*)
+      │   │           ├── potential_utf v0.1.6
+      │   │           │   └── icu_collections v2.4.0 (*)
+      │   │           └── tinystr v0.8.5 (*)
+      │   └── zerofrom-derive v0.1.8
+      │       └── zerofrom v0.1.8
+      │           ├── icu_collections v2.4.0 (*)
+      │           ├── icu_provider v2.4.0 (*)
+      │           ├── yoke v0.8.4 (*)
+      │           ├── zerotrie v0.2.5 (*)
+      │           └── zerovec v0.11.9 (*)
+      ├── thiserror-impl v2.0.21
+      │   └── thiserror v2.0.21
+      │       ├── gix-actor v0.35.6
+      │       │   ├── gix-object v0.50.2
+      │       │   │   └── gix-ref v0.53.1
+      │       │   │       ├── gix-discover v0.41.0
+      │       │   │       │   └── jev-core v2.0.0-alpha.0 (*)
+      │       │   │       └── jev-core v2.0.0-alpha.0 (*)
+      │       │   └── gix-ref v0.53.1 (*)
+      │       ├── gix-date v0.10.7
+      │       │   ├── gix-actor v0.35.6 (*)
+      │       │   └── gix-object v0.50.2 (*)
+      │       ├── gix-discover v0.41.0 (*)
+      │       ├── gix-fs v0.16.1
+      │       │   ├── gix-discover v0.41.0 (*)
+      │       │   ├── gix-ref v0.53.1 (*)
+      │       │   └── gix-tempfile v18.0.0
+      │       │       ├── gix-lock v18.0.0
+      │       │       │   └── gix-ref v0.53.1 (*)
+      │       │       └── gix-ref v0.53.1 (*)
+      │       ├── gix-hash v0.19.0
+      │       │   ├── gix-discover v0.41.0 (*)
+      │       │   ├── gix-hashtable v0.9.0
+      │       │   │   └── gix-object v0.50.2 (*)
+      │       │   ├── gix-object v0.50.2 (*)
+      │       │   └── gix-ref v0.53.1 (*)
+      │       ├── gix-lock v18.0.0 (*)
+      │       ├── gix-object v0.50.2 (*)
+      │       ├── gix-path v0.10.22
+      │       │   ├── gix-discover v0.41.0 (*)
+      │       │   ├── gix-features v0.43.1
+      │       │   │   ├── gix-fs v0.16.1 (*)
+      │       │   │   ├── gix-hash v0.19.0 (*)
+      │       │   │   ├── gix-object v0.50.2 (*)
+      │       │   │   └── gix-ref v0.53.1 (*)
+      │       │   ├── gix-fs v0.16.1 (*)
+      │       │   ├── gix-object v0.50.2 (*)
+      │       │   ├── gix-ref v0.53.1 (*)
+      │       │   └── gix-sec v0.12.2
+      │       │       └── gix-discover v0.41.0 (*)
+      │       ├── gix-ref v0.53.1 (*)
+      │       ├── gix-validate v0.10.1
+      │       │   ├── gix-object v0.50.2 (*)
+      │       │   ├── gix-path v0.10.22 (*)
+      │       │   └── gix-ref v0.53.1 (*)
+      │       ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── jev-core v2.0.0-alpha.0 (*)
+      │       ├── jev-graph v2.0.0-alpha.0 (*)
+      │       ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       ├── jev-judgment v2.0.0-alpha.0 (*)
+      │       ├── jev-locate v2.0.0-alpha.0 (*)
+      │       ├── jev-memory v2.0.0-alpha.0 (*)
+      │       ├── jev-storage v2.0.0-alpha.0 (*)
+      │       ├── jev-symbol v2.0.0-alpha.0 (*)
+      │       └── redox_users v0.5.3
+      │           └── dirs-sys v0.5.0
+      │               └── directories v6.0.0
+      │                   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │                   ├── jev-cli v2.0.0-alpha.0 (*)
+      │                   └── jev-core v2.0.0-alpha.0 (*)
+      ├── tokio-macros v2.7.2
+      │   └── tokio v1.54.1
+      │       ├── hyper v1.13.0
+      │       │   ├── hyper-rustls v0.27.10
+      │       │   │   └── reqwest v0.12.28 (*)
+      │       │   ├── hyper-util v0.1.21
+      │       │   │   ├── hyper-rustls v0.27.10 (*)
+      │       │   │   └── reqwest v0.12.28 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── hyper-rustls v0.27.10 (*)
+      │       ├── hyper-util v0.1.21 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── reqwest v0.12.28 (*)
+      │       ├── tokio-rustls v0.26.6
+      │       │   ├── hyper-rustls v0.27.10 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── tower v0.5.3
+      │       │   ├── reqwest v0.12.28 (*)
+      │       │   └── tower-http v0.6.11 (*)
+      │       └── wasm-bindgen-futures v0.4.80
+      │           └── reqwest v0.12.28 (*)
+      ├── wasm-bindgen-macro-support v0.2.130
+      │   └── wasm-bindgen-macro v0.2.130
+      │       └── wasm-bindgen v0.2.130
+      │           ├── js-sys v0.3.107
+      │           │   ├── reqwest v0.12.28 (*)
+      │           │   ├── wasm-bindgen-futures v0.4.80 (*)
+      │           │   └── web-sys v0.3.107
+      │           │       └── reqwest v0.12.28 (*)
+      │           ├── reqwest v0.12.28 (*)
+      │           ├── wasm-bindgen-futures v0.4.80 (*)
+      │           └── web-sys v0.3.107 (*)
+      ├── yoke-derive v0.8.4 (*)
+      ├── zerofrom-derive v0.1.8 (*)
+      └── zerovec-derive v0.11.7
+          └── zerovec v0.11.9 (*)
+
+warning[duplicate]: found 3 duplicate entries for crate 'windows-sys'
+    ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:231:1
+    │  
+231 │ ╭ windows-sys 0.52.0 registry+https://github.com/rust-lang/crates.io-index
+232 │ │ windows-sys 0.59.0 registry+https://github.com/rust-lang/crates.io-index
+233 │ │ windows-sys 0.61.2 registry+https://github.com/rust-lang/crates.io-index
+    │ ╰────────────────────────────────────────────────────────────────────────┘ lock entries
+    │  
+    ├ windows-sys v0.52.0
+      └── ring v0.17.14
+          ├── rustls v0.23.46
+          │   ├── hyper-rustls v0.27.10
+          │   │   └── reqwest v0.12.28
+          │   │       └── jev-client v2.0.0-alpha.0
+          │   │           └── jev-cli v2.0.0-alpha.0
+          │   ├── reqwest v0.12.28 (*)
+          │   └── tokio-rustls v0.26.6
+          │       ├── hyper-rustls v0.27.10 (*)
+          │       └── reqwest v0.12.28 (*)
+          └── rustls-webpki v0.103.17
+              └── rustls v0.23.46 (*)
+    ├ windows-sys v0.59.0
+      └── fd-lock v4.0.4
+          └── jev-storage v2.0.0-alpha.0
+              ├── jev-anchor v2.0.0-alpha.0
+              │   ├── jev-cli v2.0.0-alpha.0
+              │   └── jev-hooks v2.0.0-alpha.0
+              │       └── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-client v2.0.0-alpha.0
+              │   └── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-graph v2.0.0-alpha.0
+              │   ├── jev-cli v2.0.0-alpha.0 (*)
+              │   └── jev-locate v2.0.0-alpha.0
+              │       └── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-hooks v2.0.0-alpha.0 (*)
+              ├── jev-locate v2.0.0-alpha.0 (*)
+              └── jev-memory v2.0.0-alpha.0
+                  ├── jev-cli v2.0.0-alpha.0 (*)
+                  └── jev-hooks v2.0.0-alpha.0 (*)
+    ├ windows-sys v0.61.2
+      ├── anstyle-query v1.1.5
+      │   └── anstream v1.0.0
+      │       └── clap_builder v4.6.10
+      │           └── clap v4.6.10
+      │               └── jev-cli v2.0.0-alpha.0
+      ├── anstyle-wincon v3.0.11
+      │   └── anstream v1.0.0 (*)
+      ├── dirs-sys v0.5.0
+      │   └── directories v6.0.0
+      │       ├── jev-anchor v2.0.0-alpha.0
+      │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   └── jev-hooks v2.0.0-alpha.0
+      │       │       └── jev-cli v2.0.0-alpha.0 (*)
+      │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │       └── jev-core v2.0.0-alpha.0
+      │           ├── jev-anchor v2.0.0-alpha.0 (*)
+      │           ├── jev-cli v2.0.0-alpha.0 (*)
+      │           ├── jev-client v2.0.0-alpha.0
+      │           │   └── jev-cli v2.0.0-alpha.0 (*)
+      │           ├── jev-graph v2.0.0-alpha.0
+      │           │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │   └── jev-locate v2.0.0-alpha.0
+      │           │       └── jev-cli v2.0.0-alpha.0 (*)
+      │           ├── jev-hooks v2.0.0-alpha.0 (*)
+      │           ├── jev-judgment v2.0.0-alpha.0
+      │           │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │           │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │   ├── jev-client v2.0.0-alpha.0 (*)
+      │           │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │           │   └── jev-memory v2.0.0-alpha.0
+      │           │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │       └── jev-hooks v2.0.0-alpha.0 (*)
+      │           ├── jev-locate v2.0.0-alpha.0 (*)
+      │           ├── jev-memory v2.0.0-alpha.0 (*)
+      │           ├── jev-storage v2.0.0-alpha.0
+      │           │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │           │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │   ├── jev-client v2.0.0-alpha.0 (*)
+      │           │   ├── jev-graph v2.0.0-alpha.0 (*)
+      │           │   ├── jev-hooks v2.0.0-alpha.0 (*)
+      │           │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │           │   └── jev-memory v2.0.0-alpha.0 (*)
+      │           └── jev-symbol v2.0.0-alpha.0
+      │               ├── jev-anchor v2.0.0-alpha.0 (*)
+      │               ├── jev-cli v2.0.0-alpha.0 (*)
+      │               ├── jev-graph v2.0.0-alpha.0 (*)
+      │               └── jev-memory v2.0.0-alpha.0 (*)
+      ├── errno v0.3.15
+      │   └── rustix v1.1.6
+      │       ├── fd-lock v4.0.4
+      │       │   └── jev-storage v2.0.0-alpha.0 (*)
+      │       └── tempfile v3.27.0
+      │           ├── gix-tempfile v18.0.0
+      │           │   ├── gix-lock v18.0.0
+      │           │   │   └── gix-ref v0.53.1
+      │           │   │       ├── gix-discover v0.41.0
+      │           │   │       │   └── jev-core v2.0.0-alpha.0 (*)
+      │           │   │       └── jev-core v2.0.0-alpha.0 (*)
+      │           │   └── gix-ref v0.53.1 (*)
+      │           ├── (dev) jev-anchor v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-client v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-core v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-graph v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-hooks v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-memory v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-storage v2.0.0-alpha.0 (*)
+      │           └── (dev) jev-symbol v2.0.0-alpha.0 (*)
+      ├── gix-sec v0.12.2
+      │   └── gix-discover v0.41.0 (*)
+      ├── mio v1.2.5
+      │   └── tokio v1.54.1
+      │       ├── hyper v1.13.0
+      │       │   ├── hyper-rustls v0.27.10
+      │       │   │   └── reqwest v0.12.28
+      │       │   │       └── jev-client v2.0.0-alpha.0 (*)
+      │       │   ├── hyper-util v0.1.21
+      │       │   │   ├── hyper-rustls v0.27.10 (*)
+      │       │   │   └── reqwest v0.12.28 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── hyper-rustls v0.27.10 (*)
+      │       ├── hyper-util v0.1.21 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── reqwest v0.12.28 (*)
+      │       ├── tokio-rustls v0.26.6
+      │       │   ├── hyper-rustls v0.27.10 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── tower v0.5.3
+      │       │   ├── reqwest v0.12.28 (*)
+      │       │   └── tower-http v0.6.11
+      │       │       └── reqwest v0.12.28 (*)
+      │       └── wasm-bindgen-futures v0.4.80
+      │           └── reqwest v0.12.28 (*)
+      ├── rustix v1.1.6 (*)
+      ├── schannel v0.1.30
+      │   └── rustls-native-certs v0.8.5
+      │       ├── hyper-rustls v0.27.10 (*)
+      │       └── reqwest v0.12.28 (*)
+      ├── socket2 v0.6.5
+      │   ├── hyper-util v0.1.21 (*)
+      │   └── tokio v1.54.1 (*)
+      ├── tempfile v3.27.0 (*)
+      ├── tokio v1.54.1 (*)
+      └── winapi-util v0.1.11
+          ├── same-file v1.0.6
+          │   └── walkdir v2.5.1
+          │       └── gix-features v0.43.1
+          │           ├── gix-fs v0.16.1
+          │           │   ├── gix-discover v0.41.0 (*)
+          │           │   ├── gix-ref v0.53.1 (*)
+          │           │   └── gix-tempfile v18.0.0 (*)
+          │           ├── gix-hash v0.19.0
+          │           │   ├── gix-discover v0.41.0 (*)
+          │           │   ├── gix-hashtable v0.9.0
+          │           │   │   └── gix-object v0.50.2
+          │           │   │       └── gix-ref v0.53.1 (*)
+          │           │   ├── gix-object v0.50.2 (*)
+          │           │   └── gix-ref v0.53.1 (*)
+          │           ├── gix-object v0.50.2 (*)
+          │           └── gix-ref v0.53.1 (*)
+          └── walkdir v2.5.1 (*)
+
+bans ok, licenses ok, sources ok
+EXTERNAL_DEP_WILDCARD_GUARD_CLEAN
+
+--- [8/10] Docs snapshot, frozen v1.3.3 baseline checksums & protected-file scope audit ---
 adr/ADR-001-native-runtime-and-standalone-first.md: OK
 adr/ADR-002-storage-split-and-ephemeral-state.md: OK
 adr/ADR-003-immutable-graph-generations.md: OK
@@ -457,35 +1273,36 @@ tests/test_anchor_and_hooks.py: OK
 tests/test_jev_client.py: OK
 tests/test_locate.py: OK
 tests/test_memory_sidecar.py: OK
+PROTECTED_FILE_SCOPE_CLEAN (10 changed files audited)
 
 --- [9/10] Phase 2A.3 cross-file regression pass ---
    Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.83s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.68s
      Running tests/graph_ir_cross_file.rs (target/debug/build/jev-graph/970229f7149d3e9b/out/graph_ir_cross_file-970229f7149d3e9b)
 
 running 15 tests
 test p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed ... ok
-test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
 test p2a3_determinism_across_file_ordering ... ok
+test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
 test p2a3_imports_relative_aliases_reexports_wildcards_and_cycles ... ok
 test p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports ... ok
-test p2a3_inheritance_mro_super_self_and_overloads ... ok
 test p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation ... ok
-test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
+test p2a3_inheritance_mro_super_self_and_overloads ... ok
 test p2a3_python_auth_golden_ground_truth_and_provenance ... ok
-test p2a3_h5_conditional_reexport_and_wildcard_fail_closed ... ok
 test p2a3_p1_ir_01_conservative_invalidation_and_mutation_tests ... ok
-test p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle ... ok
+test p2a3_h5_conditional_reexport_and_wildcard_fail_closed ... ok
+test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
 test p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression ... ok
+test p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle ... ok
 test p2a3_h7_recursive_unresolved_wildcard_and_direct_wildcard_closure ... ok
 test p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence ... ok
 
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.32s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.33s
 
 
 --- [10/10] Phase 2A.4 CSR & publication benchmark ---
    Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
-    Finished `release` profile [optimized] target(s) in 5.99s
+    Finished `release` profile [optimized] target(s) in 6.36s
      Running `target/release/examples/bench_phase2a4_csr --out /Users/os_hanv/JEV_Suite/JEV-Suite/benchmarks/phase2a4_csr_results.json`
 
 === ALL PHASE 2A.4 VERIFICATION GATES PASSED ===
