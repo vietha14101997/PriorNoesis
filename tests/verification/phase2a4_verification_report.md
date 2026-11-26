@@ -1,99 +1,77 @@
-# Phase 2A.4 Verification Report — Residual Hardening & Option A1 Closure
+# Phase 2A.4 Verification Report — Final Residual Closure (`H4-R1` & `H5-R1`)
 
 ## 1. Release Identification & Provenance
 
-- **Hardening Code Commit SHA:** `b0f4e758fb33cc8da0a92c3e9e8fb76d6bbe5665`
-- **Hardening Code Tree SHA:** `9d06cc30459b21affe85ff879203304d5170da68`
-- **Baseline Code SHA:** `0f37563dae9f191b97af87047f2ec21d5e72fecc`
-- **Baseline Evidence SHA:** `a6bdf9b890196661a005edcc528d9bbaa3505077` (direct parent of `b0f4e758fb33cc8da0a92c3e9e8fb76d6bbe5665`)
+- **Final Residual Code Commit SHA:** `84d40823c0f371eb79ea1dd521e2165904ff86c0`
+- **Final Residual Code Tree SHA:** `1c274c90a8d26c2e314b8f801cb20eb025e77b08`
+- **Prior Accepted Hardening Code SHA:** `b0f4e758fb33cc8da0a92c3e9e8fb76d6bbe5665` (Evidence SHA `4b37d04c6602c0f0d1107b221fb4ad60b7b8d185`, direct parent of `84d4082`)
 - **Required External Fixtures:** `JEV_REQUIRE_EXTERNAL_FIXTURES=1` (`../jev-suite-installer` present; all frozen checksums verified)
-- **Hardening Code Scope (10 files, `deny.toml` & `Cargo.lock` unchanged):**
-  - `Cargo.toml` (Option A1: pinned `version = "2.0.0-alpha.0"` on all 10 internal workspace path dependencies)
-  - `crates/jev-storage/src/lib.rs` (`StorageError::UnsupportedPlatform`)
-  - `crates/jev-storage/src/graph_store.rs` (`DurabilityStatus::UnconfirmedReuse`, `graphs_dir`+`snapshots/` `0700`+`uid` checks, `.jev` `0400` `(mode & 0o277) == 0` check, `manifest.json` `0600` check, non-Unix fail-closed)
-  - `crates/jev-graph/src/scanner.rs` (component-wise `openat(..., O_DIRECTORY | O_NOFOLLOW)` root open with macOS `/private/{var,tmp,etc}` alias handling, `on_before_root_component` TOCTOU hook, `normalize_rel_path_str` mismatch/collision rejection, non-Unix `UnsupportedPlatformNoFollow`)
-  - `crates/jev-graph/src/csr.rs` (exact 1 `<path>::<module>#module` node per `.py`/`.pyi` file, spoofed module marker rejection, posting target module-node validation, removed `.unwrap_or(ns)` fallback, `OwnedCsrView::from_bytes_with_expectation` / `from_aligned_bytes`)
-  - `crates/jev-graph/src/mmap_view.rs` (`pub unsafe fn` on all `MmapCsrView` mapping constructors, safe bounded `OwnedCsrView::{open_latest, open_latest_with_hook, open_for_manifest, open_for_manifest_with_max_bytes, from_reader_bounded}`)
-  - `crates/jev-graph/src/publish.rs` (`GenerationIdOverflow` via `checked_add(1)`, `OwnedCsrView::open_for_manifest` + `DurabilityStatus::UnconfirmedReuse` on fast-exit, post-lock GC & `BeforePostLockGc` hook gated strictly on `DurabilityStatus::Confirmed`)
-  - `crates/jev-graph/tests/csr_generation_publication.rs` (`unsafe` `MmapCsrView` wrappers, split `T25`, `p2a4_h1`–`p2a4_h6` regression suite)
-  - `crates/jev-graph/examples/bench_phase2a4_csr.rs` (`unsafe` `MmapCsrView` wrappers, `code_sha` & `code_tree_sha` JSON metadata)
-  - `scripts/run_phase2a4_gate.sh` (Gate 4 `memmap2` resolved direct-dependent audit, Gate 7 `cargo deny check licenses bans sources` + structured external/git/internal-path guard, Gate 8 automated protected-file scope audit)
+- **Final Residual Code Scope (exactly 3 authorized files):**
+  - `crates/jev-storage/src/graph_store.rs` (`H4-R1`: `open_dir_componentwise_nofollow` with top-level macOS `/var`/`/tmp`/`/etc` OS-alias restriction only, `open_worktree_leaf_nofollow` & `sync_dir` using component-wise no-follow, `ensure_strict_private_dir` rewritten via `openat(..., O_DIRECTORY | O_NOFOLLOW)` + `mkdirat(..., 0o700)` + reopen-and-validate + target-only `uid`/`fchmod(0o700)`)
+  - `crates/jev-graph/src/csr.rs` (`H5-R1`: `SnapshotValidationError::FileKindCapabilityMismatch` enforcing exact `path` ↔ `FileKind` ↔ `FileCapability.language` consistency in `validate_framed_snapshot`)
+  - `crates/jev-graph/tests/csr_generation_publication.rs` (`p2a4_h4_r1_symlinked_cache_ancestor_rejected`, `p2a4_h5_r1_path_kind_capability_consistency_and_empty_postings`, updated `p2a4_h5` subcases (2) & (5))
 
 ---
 
-## 2. Residual Finding Closure Table (`H1`–`H6`)
+## 2. Residual Closure Table (`H4-R1`, `H5-R1`, and Preserved `H1`–`H6`)
 
-| Finding ID | Micro-Fix | Implementation Location | Regression Test(s) | Status |
+| Finding ID | Closure Scope | Implementation Location | Regression Test(s) | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `P0-PUB-2A4-02-R1` | `H1` | `crates/jev-graph/src/publish.rs` | `p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen`, `T25` | **CLOSED** |
-| `P0-PUB-2A4-02-R2` | `H2` | `crates/jev-storage/src/graph_store.rs`, `crates/jev-graph/src/publish.rs` | `p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc` | **CLOSED** |
-| `P0-SCAN-2A4-01-R1` | `H3` | `crates/jev-graph/src/scanner.rs`, `crates/jev-storage/src/graph_store.rs` | `p2a4_h3_scanner_rejects_symlink_parent_root_toctou_and_path_collisions` | **CLOSED** |
-| `P1-FS-2A4-01-R1` | `H4` | `crates/jev-graph/src/mmap_view.rs`, `crates/jev-graph/src/csr.rs`, `crates/jev-storage/src/graph_store.rs` | `p2a4_h4_owned_view_parity_permissions_and_bounded_reads`, `p2a4_t03_mmap_view_no_default_features_open_latest` | **CLOSED** |
-| `P1-CSR-2A4-01-R1` / `P1-VAL-2A4-01-R1` | `H5` | `crates/jev-graph/src/csr.rs` | `p2a4_h5_module_node_and_posting_target_validation` | **CLOSED** |
-| `P1-GC-2A4-01` | `H6` | `crates/jev-graph/src/publish.rs` | `p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot` | **CLOSED** |
+| `H4-R1` | Component-wise cache ancestor no-follow & `mkdirat` reopen | `crates/jev-storage/src/graph_store.rs` | `p2a4_h4_r1_symlinked_cache_ancestor_rejected` | **CLOSED** |
+| `H5-R1` | Exact `path` / `FileKind` / `FileCapability.language` cross-check | `crates/jev-graph/src/csr.rs` | `p2a4_h5_r1_path_kind_capability_consistency_and_empty_postings` | **CLOSED** |
+| `H1`–`H3`, `H6`, `H4` (mmap/Owned), `H5` (module/fallback), `Option A1` | Previously accepted & preserved | `b0f4e758fb33cc8da0a92c3e9e8fb76d6bbe5665` | `p2a4_h1`–`p2a4_h6`, `T01`–`T30` | **CLOSED (PRESERVED)** |
 
 ---
 
-## 3. Pre-Fix Runtime Failure Evidence (Baseline `0f37563`) vs. Post-Fix PASS (`b0f4e75`)
+## 3. Pre-Fix Runtime Failure Evidence (`b0f4e75`) vs. Post-Fix PASS (`84d4082`)
 
-### 3.1 Verbatim Pre-Fix Runtime Assertion Failures on `0f37563`
+### 3.1 Verbatim Pre-Fix Runtime Assertion Failures on `b0f4e75`
 
 ```text
-running 6 tests
+running 2 tests
 
-thread 'prefix_h3_symlinked_root_must_be_rejected_fail_closed' (24035178) panicked at crates/jev-graph/tests/tmp_prefix_repro.rs:87:5:
-H3: symlinked root must be rejected fail-closed without canonicalize
+thread 'prefix_h5_r1_python_path_unknown_kind_empty_postings_must_fail' (24130941) panicked at crates/jev-graph/tests/tmp_r1_prefix_repro.rs:93:5:
+H5-R1: Python path with Unknown kind, python capability, 0 module nodes, and empty postings must fail
 
-thread 'prefix_h5_python_file_without_module_node_must_fail_validation' (24035180) panicked at crates/jev-graph/tests/tmp_prefix_repro.rs:142:5:
-H5: Python file with 0 module nodes must fail snapshot validation
+thread 'prefix_h4_r1_symlinked_cache_ancestor_must_be_rejected' (24130940) panicked at crates/jev-graph/tests/tmp_r1_prefix_repro.rs:44:5:
+H4-R1: symlinked cache ancestor must be rejected (open_err=false, dir_err=false)
 
-H6: u64::MAX generation must fail: PublishResult { outcome: Published { generation_id: 18446744073709551615, ... }, durability: Confirmed, ... }
+failures:
+    prefix_h4_r1_symlinked_cache_ancestor_must_be_rejected
+    prefix_h5_r1_python_path_unknown_kind_empty_postings_must_fail
 
-thread 'prefix_h2_reuse_must_report_unconfirmed_reuse_not_confirmed' (24035177) panicked at crates/jev-graph/tests/tmp_prefix_repro.rs:70:5:
-assertion `left != right` failed: H2: reuse fast-exit must not claim DurabilityStatus::Confirmed without dir sync
-  left: "Confirmed"
- right: "Confirmed"
-
-thread 'prefix_h4_permissive_snapshot_file_mode_must_be_rejected' (24035179) panicked at crates/jev-graph/tests/tmp_prefix_repro.rs:102:5:
-H4: permissive 0o644 snapshot file must be rejected
-
-thread 'prefix_h1_dirsync_failed_must_retain_gen1_and_skip_gc' (24035176) panicked at crates/jev-graph/tests/tmp_prefix_repro.rs:56:5:
-H1: DirSyncFailed must skip GC and retain gen-1 snapshot
-
-test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 ```
 
 ### 3.2 Verbatim Post-Fix PASS Excerpts (`tests/verification/phase2a4_gate_log.txt`)
 
 ```text
 TAGS_VERIFIED: 2A1->9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f | 2A2->611048678f966fdbcd0aeffba066e88b0a6091db | 2A3->92c0855731a88977079642dd24bea952c62c09a5
-test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.32s
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.36s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.54s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 MEMMAP2_DEPENDENTS_VERIFIED: ['gix-ref', 'jev-graph']
 ADR004_BOUNDARIES_CLEAN
 OFFLINE_TREE_CLEAN
 bans ok, licenses ok, sources ok
 EXTERNAL_DEP_WILDCARD_GUARD_CLEAN
-PROTECTED_FILE_SCOPE_CLEAN (10 changed files audited)
+PROTECTED_FILE_SCOPE_CLEAN (13 changed files audited)
 === ALL PHASE 2A.4 VERIFICATION GATES PASSED ===
 ```
 
 ---
 
-## 4. Dependency Policy (Option A1), Scope Audit & Documented Limitations
+## 4. Dependency Policy, Scope Audit & Documented Limitations
 
-- **Option A1 Dependency Pinning:** Added `version = "2.0.0-alpha.0"` to all 10 internal workspace path dependency declarations in root `Cargo.toml`. `deny.toml` remains unchanged with strict `wildcards = "deny"`. `Cargo.lock` is unchanged.
-- **`cargo deny check licenses bans sources`:** `bans ok, licenses ok, sources ok`.
-- **External Wildcard / Git / Internal Path Guard:** `EXTERNAL_DEP_WILDCARD_GUARD_CLEAN` verified 0 external wildcard dependencies, 0 Git dependencies, and all 10 `jev-*` workspace dependencies resolving to local workspace paths.
-- **`memmap2` Resolved Direct-Dependent Audit:** `MEMMAP2_DEPENDENTS_VERIFIED: ['gix-ref', 'jev-graph']` (no unexpected direct dependents).
-- **Protected-File & Frozen Checksums Audit:** `PROTECTED_FILE_SCOPE_CLEAN (10 changed files audited)`; `docs/docs_snapshot_manifest.sha256` and `tests/baseline_v1_3_3_manifest.sha256` all `OK`.
-- **Documented Limitation (Deferred Platform Support):** Native Windows scanner/publication/reader safety is explicitly deferred fail-closed (`SnapshotScanError::UnsupportedPlatformNoFollow`, `StorageError::UnsupportedPlatform`). Non-Unix graph operations never fall back to path-based traversal or report `DurabilityStatus::Confirmed` from a no-op `sync_dir`.
+- **Option A1 & `cargo deny check licenses bans sources`:** `bans ok, licenses ok, sources ok`; `EXTERNAL_DEP_WILDCARD_GUARD_CLEAN` (0 external wildcards, 0 Git deps, all 10 `jev-*` internal deps pinned locally).
+- **`memmap2` Direct-Dependent Audit:** `MEMMAP2_DEPENDENTS_VERIFIED: ['gix-ref', 'jev-graph']`.
+- **Protected-File & Frozen Checksums:** `PROTECTED_FILE_SCOPE_CLEAN (13 changed files audited)`; `docs/docs_snapshot_manifest.sha256` & `tests/baseline_v1_3_3_manifest.sha256` all `OK`.
+- **Documented Limitation:** Native Windows scanner/publication/reader safety remains explicitly deferred fail-closed (`UnsupportedPlatformNoFollow` / `UnsupportedPlatform`).
 
 ---
 
-## 5. Reconciled Workspace Test Totals (114/114 + 3/3)
+## 5. Reconciled Workspace Test Totals (116/116 + 3/3)
 
 | Crate / Target | Passed | Failed | Ignored | Notes |
 | :--- | ---: | ---: | ---: | :--- |
@@ -102,7 +80,7 @@ PROTECTED_FILE_SCOPE_CLEAN (10 changed files audited)
 | `jev-client` (lib + `contract_v1_jev_client`) | 11 | 0 | 0 | `0 + 11` |
 | `jev-core` (lib) | 5 | 0 | 0 | |
 | `jev-graph` (lib) | 4 | 0 | 0 | |
-| `jev-graph` (`csr_generation_publication`) | 24 | 0 | 0 | Excludes 2 nested subprocess helper invocations |
+| `jev-graph` (`csr_generation_publication`) | 26 | 0 | 0 | Excludes 2 nested subprocess helper invocations |
 | `jev-graph` (`graph_ir_cross_file`) | 15 | 0 | 0 | |
 | `jev-graph` (`python_ast_v2`) | 16 | 0 | 0 | |
 | `jev-hooks` (lib) | 0 | 0 | 0 | |
@@ -111,18 +89,18 @@ PROTECTED_FILE_SCOPE_CLEAN (10 changed files audited)
 | `jev-memory` (lib + `contract_v1_memory`) | 10 | 0 | 0 | `1 + 9` |
 | `jev-storage` (lib) | 2 | 0 | 0 | |
 | `jev-symbol` (lib) | 3 | 0 | 0 | |
-| **Total Workspace (`--workspace --tests`)** | **114** | **0** | **0** | All 108 prior tests + `p2a4_h1`–`p2a4_h6` |
+| **Total Workspace (`--workspace --tests`)** | **116** | **0** | **0** | All 114 prior tests + `p2a4_h4_r1` & `p2a4_h5_r1` |
 | `jev-graph --lib --no-default-features` | **3** | **0** | **0** | |
 
 ---
 
 ## 6. Reconciled Benchmark Results (`benchmarks/phase2a4_csr_results.json`)
 
-All 240 raw samples (4 corpora × 6 workloads × 10 runs) reconcile exactly with conventional median and nearest-rank p95, stamped with `code_sha = b0f4e758fb33cc8da0a92c3e9e8fb76d6bbe5665` and `code_tree_sha = 9d06cc30459b21affe85ff879203304d5170da68`.
+All 240 raw samples (4 corpora × 6 workloads × 10 runs) reconcile exactly with conventional median and nearest-rank p95, stamped with `code_sha = 84d40823c0f371eb79ea1dd521e2165904ff86c0` and `code_tree_sha = 1c274c90a8d26c2e314b8f801cb20eb025e77b08`.
 
 | Corpus | Files / Nodes / Edges | Bytes (B/node, B/edge) | `csr_compile_and_serialize` (med / p95 ms) | `full_publish_cold` (med / p95 ms) | `publish_noop_reuse` (med / p95 ms) | `mmap_header_check` (med / p95 ms) | `mmap_full_validated_open` (med / p95 ms) | `csr_1hop_traversal` (med / p95 ms) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `python_auth` | 3 / 10 / 11 | 1,960 (196.00 / 178.18) | 0.015 / 0.022 | 21.768 / 29.443 | 1.148 / 1.893 | 0.200 / 0.312 | 0.202 / 0.228 | 0.007 / 0.007 |
-| `jev_suite_installer_scripts` | 4 / 252 / 621 | 53,760 (213.33 / 86.57) | 0.370 / 0.381 | 314.672 / 336.165 | 2.002 / 2.252 | 0.365 / 1.366 | 0.375 / 0.655 | 0.076 / 0.086 |
-| `synthetic_50_modules` | 50 / 151 / 246 | 22,256 (147.39 / 90.47) | 0.148 / 0.152 | 32.981 / 45.863 | 2.591 / 4.674 | 0.192 / 0.205 | 0.265 / 0.388 | 0.017 / 0.023 |
-| `synthetic_200_modules` | 200 / 601 / 996 | 87,960 (146.36 / 88.31) | 0.679 / 0.704 | 52.987 / 58.743 | 8.712 / 9.177 | 0.189 / 0.250 | 0.483 / 0.597 | 0.018 / 0.019 |
+| `python_auth` | 3 / 10 / 11 | 1,960 (196.00 / 178.18) | 0.017 / 0.021 | 30.981 / 54.868 | 3.475 / 4.103 | 0.823 / 1.015 | 0.804 / 0.945 | 0.007 / 0.012 |
+| `jev_suite_installer_scripts` | 4 / 252 / 621 | 53,760 (213.33 / 86.57) | 0.369 / 0.383 | 336.108 / 347.060 | 3.551 / 9.089 | 0.822 / 1.176 | 0.929 / 1.282 | 0.074 / 0.078 |
+| `synthetic_50_modules` | 50 / 151 / 246 | 22,256 (147.39 / 90.47) | 0.148 / 0.153 | 37.349 / 44.626 | 5.139 / 5.784 | 0.740 / 1.059 | 0.831 / 1.162 | 0.016 / 0.016 |
+| `synthetic_200_modules` | 200 / 601 / 996 | 87,960 (146.36 / 88.31) | 0.678 / 0.739 | 54.367 / 57.060 | 41.044 / 108.775 | 0.994 / 4.481 | 3.424 / 5.079 | 0.018 / 0.018 |
