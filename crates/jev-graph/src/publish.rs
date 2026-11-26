@@ -4,11 +4,11 @@ use crate::csr::{
     JEVIDX_FORMAT_VERSION,
 };
 use crate::ir::IrInvariantError;
-use crate::python_ir::PythonGraphBuilder;
 use crate::scanner::{
-    scan_python_worktree_digest_only, scan_python_worktree_with_hooks, ScanHooks,
-    SnapshotScanError, WorktreeSnapshotDigest,
+    scan_workspace_worktree_digest_only, scan_workspace_worktree_with_options, ScanHooks,
+    ScanOptions, SnapshotScanError, WorktreeSnapshotDigest,
 };
+use crate::workspace_ir::WorkspaceGraphBuilder;
 use jev_core::git::derive_worktree_id;
 use jev_core::now_unix_secs;
 use jev_storage::{
@@ -125,6 +125,22 @@ impl GraphPublisher {
         opts: &PublishOptions,
         hooks: &mut PublishHooks<'_>,
     ) -> Result<PublishResult, PublishError> {
+        Self::publish_worktree_with_scan_options(
+            worktree_root,
+            graphs_dir,
+            opts,
+            hooks,
+            ScanOptions::default(),
+        )
+    }
+
+    pub fn publish_worktree_with_scan_options(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+        opts: &PublishOptions,
+        hooks: &mut PublishHooks<'_>,
+        scan_opts: ScanOptions,
+    ) -> Result<PublishResult, PublishError> {
         let layout = Self::layout_for_worktree(worktree_root, graphs_dir)?;
         layout.ensure_dirs()?;
 
@@ -146,8 +162,11 @@ impl GraphPublisher {
                 attempts += 1;
 
                 // Step 3: Safe no-follow worktree scan + Pre-Snapshot Digest
-                let pre_snap =
-                    match scan_python_worktree_with_hooks(worktree_root, &ScanHooks::default()) {
+                let pre_snap = match scan_workspace_worktree_with_options(
+                    worktree_root,
+                    &ScanHooks::default(),
+                    scan_opts,
+                ) {
                         Ok(s) => s,
                         Err(SnapshotScanError::ConcurrentMutation { .. })
                             if attempts < max_attempts =>
@@ -190,7 +209,10 @@ impl GraphPublisher {
                     .ok_or(PublishError::GenerationIdOverflow)?;
                 let _ = cleanup_stale_tmp_under_lock(&layout)?;
 
-                let builder = PythonGraphBuilder::build_full_from_map(&pre_snap.sources)?;
+                let builder = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                    &pre_snap.sources,
+                    &pre_snap.manifests,
+                )?;
                 let ir = builder.graph();
                 let built_at_unix = now_unix_secs() as u64;
                 let meta = CsrHeaderMetadata {
@@ -236,9 +258,10 @@ impl GraphPublisher {
                         return Err(PublishError::InjectedPreCommitFault { stage });
                     }
                 }
-                let post_digest = match scan_python_worktree_digest_only(
+                let post_digest = match scan_workspace_worktree_digest_only(
                     worktree_root,
                     &ScanHooks::default(),
+                    scan_opts,
                 ) {
                     Ok(d) => d,
                     Err(SnapshotScanError::ConcurrentMutation { .. }) => {

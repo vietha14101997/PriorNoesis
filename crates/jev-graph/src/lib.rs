@@ -1,16 +1,41 @@
-#[cfg(feature = "lang-python")]
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
 pub mod ast_v2;
 pub mod csr;
 pub mod ir;
 pub mod mmap_view;
-#[cfg(feature = "lang-python")]
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
 pub mod publish;
 #[cfg(feature = "lang-python")]
 pub mod python;
 #[cfg(feature = "lang-python")]
 pub mod python_ir;
+#[cfg(feature = "lang-rust")]
+pub mod rust_ir;
+#[cfg(feature = "lang-rust")]
+pub mod rust_lang;
 pub mod scanner;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub mod ts_js;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub mod ts_js_ir;
 pub mod unified;
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+pub mod workspace_ir;
 
 pub use csr::{
     compile_graph_ir_to_csr, quantize_posting_score_q16, serialize_framed_snapshot,
@@ -21,7 +46,12 @@ pub use csr::{
     PREAMBLE_SIZE,
 };
 pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
-#[cfg(feature = "lang-python")]
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
 pub use ir::{
@@ -32,7 +62,18 @@ pub use ir::{
 };
 #[cfg(feature = "lang-python")]
 pub use python_ir::PythonGraphBuilder;
+#[cfg(feature = "lang-rust")]
+pub use rust_ir::RustGraphBuilder;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub use ts_js_ir::TsJsGraphBuilder;
 pub use unified::UnifiedSymbolResolver;
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+pub use workspace_ir::WorkspaceGraphBuilder;
 
 use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};

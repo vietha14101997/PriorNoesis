@@ -5,6 +5,9 @@ use tree_sitter::Node;
 
 pub const AST_V2_NORMALIZER_VER: u16 = 1;
 pub const PYTHON_GRAMMAR_EPOCH: u32 = 1;
+pub const TYPESCRIPT_GRAMMAR_EPOCH: u32 = 1;
+pub const JAVASCRIPT_GRAMMAR_EPOCH: u32 = 1;
+pub const RUST_GRAMMAR_EPOCH: u32 = 1;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AstV2Error {
@@ -14,12 +17,89 @@ pub enum AstV2Error {
     UnsupportedLanguage(String),
 }
 
-fn write_frame(hasher: &mut Hasher, tag: &[u8], payload: &[u8]) {
+pub(crate) fn write_frame(hasher: &mut Hasher, tag: &[u8], payload: &[u8]) {
     hasher.update(tag);
     hasher.update(&(payload.len() as u32).to_le_bytes());
     hasher.update(payload);
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SigCandidate {
+    pub group_key: (Option<String>, String, String),
+    pub always_hash: bool,
+    pub full_sig: String,
+}
+
+#[allow(dead_code)]
+pub(crate) fn assign_sig_hashes(items: &[SigCandidate]) -> Vec<(Option<String>, bool)> {
+    assign_sig_hashes_with_hasher(items, |sig| {
+        let digest = blake3::hash(sig.as_bytes());
+        hex::encode(&digest.as_bytes()[..16])
+    })
+}
+
+pub(crate) fn assign_sig_hashes_with_hasher<F>(
+    items: &[SigCandidate],
+    hash_fn_128_hex: F,
+) -> Vec<(Option<String>, bool)>
+where
+    F: Fn(&str) -> String,
+{
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut group_indices: BTreeMap<&(Option<String>, String, String), Vec<usize>> =
+        BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        group_indices.entry(&item.group_key).or_default().push(idx);
+    }
+
+    let mut out = vec![(None, false); items.len()];
+    for indices in group_indices.values() {
+        if indices.len() == 1 && !items[indices[0]].always_hash {
+            out[indices[0]] = (None, false);
+            continue;
+        }
+
+        let mut full_hashes: Vec<String> = Vec::with_capacity(indices.len());
+        let mut prefix64_to_sigs: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for &idx in indices {
+            let h128 = hash_fn_128_hex(&items[idx].full_sig);
+            let p64 = h128[..16.min(h128.len())].to_string();
+            prefix64_to_sigs
+                .entry(p64)
+                .or_default()
+                .insert(items[idx].full_sig.as_str());
+            full_hashes.push(h128);
+        }
+
+        let mut sig_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for &idx in indices {
+            *sig_counts.entry(items[idx].full_sig.as_str()).or_insert(0) += 1;
+        }
+        let mut sig_seen: BTreeMap<&str, usize> = BTreeMap::new();
+
+        for (pos, &idx) in indices.iter().enumerate() {
+            let sig = items[idx].full_sig.as_str();
+            let h128 = &full_hashes[pos];
+            let p64 = &h128[..16.min(h128.len())];
+            let needs_128 = prefix64_to_sigs
+                .get(p64)
+                .is_some_and(|distinct| distinct.len() > 1);
+            let base = if needs_128 { h128.as_str() } else { p64 };
+            let total_dup = sig_counts.get(sig).copied().unwrap_or(1);
+            if total_dup > 1 {
+                let ord = sig_seen.entry(sig).or_insert(0);
+                *ord += 1;
+                out[idx] = (Some(format!("{base}_{ord}")), true);
+            } else {
+                out[idx] = (Some(base.to_string()), false);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "lang-python")]
 fn is_python_enclosing_scope_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -42,6 +122,7 @@ fn is_python_enclosing_scope_kind(kind: &str) -> bool {
 
 /// Parse-error invariant (ADR-004): returns `true` if `target` subtree OR any enclosing
 /// non-module scope contains an `ERROR` or `MISSING` node (never poisons unrelated siblings).
+#[cfg(feature = "lang-python")]
 pub fn has_parse_error_in_subtree_or_scope(target: Node<'_>) -> bool {
     if target.has_error() || target.is_error() || target.is_missing() {
         return true;
@@ -78,6 +159,7 @@ pub fn has_parse_error_in_subtree_or_scope(target: Node<'_>) -> bool {
 
 /// Allowlist Python pragmas that affect runtime/type behavior (`# type: ...`).
 /// Ordinary comments return `None` and are stripped for comment invariance.
+#[cfg(feature = "lang-python")]
 pub fn is_allowlisted_python_pragma(comment_text: &str) -> Option<String> {
     let stripped = comment_text.trim().trim_start_matches('#').trim();
     let low = stripped.to_ascii_lowercase();
@@ -89,6 +171,7 @@ pub fn is_allowlisted_python_pragma(comment_text: &str) -> Option<String> {
     }
 }
 
+#[cfg(feature = "lang-python")]
 fn has_interpolation_descendant(node: Node<'_>) -> bool {
     if node.kind() == "interpolation" {
         return true;
@@ -107,6 +190,7 @@ fn has_interpolation_descendant(node: Node<'_>) -> bool {
     false
 }
 
+#[cfg(feature = "lang-python")]
 fn is_plain_python_string_node(node: Node<'_>, source: &[u8]) -> bool {
     match node.kind() {
         "string" => {
@@ -142,6 +226,7 @@ fn is_plain_python_string_node(node: Node<'_>, source: &[u8]) -> bool {
 
 /// Extract the underlying plain Python `str` literal node if `node` is a valid docstring
 /// statement (no `f`/`b`/`t` prefixes, no interpolation, and conservative parenthesized handling).
+#[cfg(feature = "lang-python")]
 pub(crate) fn extract_python_docstring_literal_node<'a>(
     node: Node<'a>,
     source: &[u8],
@@ -186,10 +271,12 @@ pub(crate) fn extract_python_docstring_literal_node<'a>(
 
 /// Detect Python docstring statement (`expression_statement` whose sole expression is a plain `str`
 /// literal without `f`/`b`/`t` prefixes or interpolation).
+#[cfg(feature = "lang-python")]
 pub fn is_python_docstring_stmt(node: Node<'_>, source: &[u8]) -> bool {
     extract_python_docstring_literal_node(node, source).is_some()
 }
 
+#[cfg(feature = "lang-python")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AstTokenClass {
     FormattingTrivia,
@@ -198,6 +285,7 @@ pub(crate) enum AstTokenClass {
     SyntacticNode,
 }
 
+#[cfg(feature = "lang-python")]
 pub(crate) fn classify_python_ast_node(node: Node<'_>) -> AstTokenClass {
     match node.kind() {
         "line_continuation" | "newline" | "indent" | "dedent" => AstTokenClass::FormattingTrivia,
@@ -209,6 +297,7 @@ pub(crate) fn classify_python_ast_node(node: Node<'_>) -> AstTokenClass {
 
 /// Hash AST tokens for signature/type/decorator canonicalization, ignoring formatting whitespace
 /// and comments while preserving significant whitespace inside string literals and format specifiers.
+#[cfg(feature = "lang-python")]
 pub(crate) fn hash_canonical_ast_tokens(node: Node<'_>, source: &[u8], hasher: &mut Hasher) {
     if node.kind() == "comment" {
         return;
@@ -263,6 +352,7 @@ pub(crate) fn hash_canonical_ast_tokens(node: Node<'_>, source: &[u8], hasher: &
     }
 }
 
+#[cfg(feature = "lang-python")]
 fn serialize_node(
     node: Node<'_>,
     field_name: Option<&str>,
@@ -378,6 +468,7 @@ fn serialize_node(
 }
 
 /// Compute canonical 128-bit `ast-v2` fingerprint for a Python class or function node.
+#[cfg(feature = "lang-python")]
 pub fn compute_python_ast_v2(
     target_node: Node<'_>,
     source: &[u8],
@@ -443,4 +534,436 @@ pub fn ast_v2_metadata_compatible(
         && epoch_s.parse::<u32>().ok() == Some(expected_epoch)
         && hex_s.len() == 32
         && hex_s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[derive(Debug, Default)]
+pub struct TsJsAstContext<'a> {
+    pub directives: &'a [String],
+    pub export_kind: &'a str,
+    pub decl_kind: &'a str,
+    pub decorators: &'a [Node<'a>],
+    pub pragmas: &'a [String],
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn is_allowlisted_ts_js_pragma(comment_text: &str) -> Option<String> {
+    let trimmed = comment_text.trim();
+    let inner = if let Some(rest) = trimmed.strip_prefix("//") {
+        rest.trim()
+    } else {
+        let rest = trimmed.strip_prefix("/*").and_then(|s| s.strip_suffix("*/"))?;
+        rest.trim().trim_start_matches('*').trim()
+    };
+    let low = inner.to_ascii_lowercase();
+    if low.starts_with("@ts-ignore")
+        || low.starts_with("@ts-expect-error")
+        || low.starts_with("@ts-nocheck")
+        || low.starts_with("@ts-check")
+    {
+        let normalized = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn is_ts_js_enclosing_scope_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+            | "interface_declaration"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "arrow_function"
+            | "function_expression"
+            | "generator_function"
+            | "export_statement"
+            | "lexical_declaration"
+            | "variable_declaration"
+            | "internal_module"
+            | "module"
+            | "ambient_declaration"
+            | "if_statement"
+            | "else_clause"
+            | "try_statement"
+            | "catch_clause"
+            | "finally_clause"
+            | "for_statement"
+            | "for_in_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_statement"
+            | "case_clause"
+    )
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn has_ts_js_parse_error_in_subtree_or_scope(
+    target: Node<'_>,
+    extra_context_nodes: &[Node<'_>],
+) -> bool {
+    if target.has_error() || target.is_error() || target.is_missing() {
+        return true;
+    }
+    for ctx in extra_context_nodes {
+        if ctx.has_error() || ctx.is_error() || ctx.is_missing() {
+            return true;
+        }
+    }
+
+    let t_start = target.start_byte();
+    let t_end = target.end_byte();
+
+    let mut cur_opt = target.parent();
+    while let Some(cur) = cur_opt {
+        if cur.is_error() || cur.is_missing() {
+            return true;
+        }
+        let kind = cur.kind();
+        if is_ts_js_enclosing_scope_kind(kind) && cur.has_error() {
+            return true;
+        }
+        if kind == "program" {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if (child.is_error() || child.is_missing())
+                    && child.start_byte() < t_end
+                    && child.end_byte() > t_start
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+        cur_opt = cur.parent();
+    }
+    false
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn serialize_ts_js_node(
+    node: Node<'_>,
+    field_name: Option<&str>,
+    source: &[u8],
+    hasher: &mut Hasher,
+) {
+    if node.kind() == "comment" {
+        if let Ok(txt) = std::str::from_utf8(&source[node.start_byte()..node.end_byte()]) {
+            if let Some(pragma) = is_allowlisted_ts_js_pragma(txt) {
+                write_frame(hasher, b"P", pragma.as_bytes());
+            }
+        }
+        return;
+    }
+
+    write_frame(hasher, b"N(", node.kind().as_bytes());
+    write_frame(hasher, b"F", field_name.unwrap_or("").as_bytes());
+
+    if node.child_count() == 0
+        || matches!(
+            node.kind(),
+            "jsx_text" | "string_fragment" | "template_chars" | "regex_pattern"
+        )
+    {
+        let tok = &source[node.start_byte()..node.end_byte()];
+        write_frame(hasher, b"L", tok);
+        hasher.update(b")N");
+        return;
+    }
+
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let fname = cursor.field_name();
+            let child = cursor.node();
+            serialize_ts_js_node(child, fname, source, hasher);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+
+    hasher.update(b")N");
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub(crate) fn hash_canonical_ts_js_tokens(node: Node<'_>, source: &[u8], hasher: &mut Hasher) {
+    serialize_ts_js_node(node, None, source, hasher);
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn compute_ts_js_ast_v2(
+    lang: &str,
+    epoch: u32,
+    walk_root: Node<'_>,
+    source: &[u8],
+    ctx: &TsJsAstContext<'_>,
+) -> Result<Fingerprint, AstV2Error> {
+    if has_ts_js_parse_error_in_subtree_or_scope(walk_root, ctx.decorators) {
+        return Err(AstV2Error::ParseError(format!(
+            "syntax error or missing token in '{}' at L{}",
+            walk_root.kind(),
+            walk_root.start_position().row + 1
+        )));
+    }
+
+    let mut hasher = Hasher::new();
+    let hdr = format!("{lang}:v{AST_V2_NORMALIZER_VER}:e{epoch}");
+    write_frame(&mut hasher, b"HDR", hdr.as_bytes());
+
+    write_frame(&mut hasher, b"CTX_DIRECTIVES", &(ctx.directives.len() as u32).to_le_bytes());
+    for d in ctx.directives {
+        write_frame(&mut hasher, b"DIR", d.as_bytes());
+    }
+    write_frame(&mut hasher, b"CTX_EXPORT", ctx.export_kind.as_bytes());
+    write_frame(&mut hasher, b"CTX_DECL", ctx.decl_kind.as_bytes());
+    write_frame(
+        &mut hasher,
+        b"CTX_DECORATORS",
+        &(ctx.decorators.len() as u32).to_le_bytes(),
+    );
+    for dec in ctx.decorators {
+        serialize_ts_js_node(*dec, Some("decorator"), source, &mut hasher);
+    }
+    for pragma in ctx.pragmas {
+        write_frame(&mut hasher, b"P", pragma.as_bytes());
+    }
+
+    serialize_ts_js_node(walk_root, None, source, &mut hasher);
+
+    let digest = hasher.finalize();
+    let mut blake3_128 = [0u8; 16];
+    blake3_128.copy_from_slice(&digest.as_bytes()[..16]);
+
+    Ok(Fingerprint::AstV2 {
+        lang: lang.to_string(),
+        normalizer_ver: AST_V2_NORMALIZER_VER,
+        grammar_epoch: epoch,
+        blake3_128,
+    })
+}
+
+#[cfg(feature = "lang-rust")]
+#[derive(Debug, Default)]
+pub struct RustAstContext<'a> {
+    pub attrs: &'a [Node<'a>],
+    pub impl_item: Option<Node<'a>>,
+    pub trait_item: Option<Node<'a>>,
+}
+
+#[cfg(feature = "lang-rust")]
+fn is_rust_enclosing_scope_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "impl_item"
+            | "trait_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "mod_item"
+            | "function_item"
+            | "foreign_mod_item"
+            | "macro_definition"
+            | "block"
+            | "if_expression"
+            | "match_expression"
+            | "loop_expression"
+            | "for_expression"
+            | "while_expression"
+    )
+}
+
+#[cfg(feature = "lang-rust")]
+pub fn has_rust_parse_error_in_subtree_or_scope(
+    target: Node<'_>,
+    extra_context_nodes: &[Node<'_>],
+) -> bool {
+    if target.has_error() || target.is_error() || target.is_missing() {
+        return true;
+    }
+    for ctx in extra_context_nodes {
+        if ctx.has_error() || ctx.is_error() || ctx.is_missing() {
+            return true;
+        }
+    }
+
+    let t_start = target.start_byte();
+    let t_end = target.end_byte();
+
+    let mut cur_opt = target.parent();
+    while let Some(cur) = cur_opt {
+        if cur.is_error() || cur.is_missing() {
+            return true;
+        }
+        let kind = cur.kind();
+        if is_rust_enclosing_scope_kind(kind) && cur.has_error() {
+            return true;
+        }
+        if kind == "source_file" {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if (child.is_error() || child.is_missing())
+                    && child.start_byte() < t_end
+                    && child.end_byte() > t_start
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+        cur_opt = cur.parent();
+    }
+    false
+}
+
+#[cfg(feature = "lang-rust")]
+fn serialize_rust_node(
+    node: Node<'_>,
+    field_name: Option<&str>,
+    source: &[u8],
+    hasher: &mut Hasher,
+    skip_declaration_list: bool,
+) {
+    if matches!(node.kind(), "line_comment" | "block_comment") {
+        return;
+    }
+    if skip_declaration_list && node.kind() == "declaration_list" {
+        return;
+    }
+
+    write_frame(hasher, b"N(", node.kind().as_bytes());
+    write_frame(hasher, b"F", field_name.unwrap_or("").as_bytes());
+
+    if node.child_count() == 0
+        || matches!(
+            node.kind(),
+            "raw_string_literal" | "string_literal" | "byte_string_literal" | "raw_byte_string_literal"
+        )
+    {
+        let tok = &source[node.start_byte()..node.end_byte()];
+        write_frame(hasher, b"L", tok);
+        hasher.update(b")N");
+        return;
+    }
+
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let fname = cursor.field_name();
+            let child = cursor.node();
+            serialize_rust_node(child, fname, source, hasher, skip_declaration_list);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+
+    hasher.update(b")N");
+}
+
+#[cfg(feature = "lang-rust")]
+pub(crate) fn hash_canonical_rust_tokens(node: Node<'_>, source: &[u8], hasher: &mut Hasher) {
+    serialize_rust_node(node, None, source, hasher, false);
+}
+
+#[cfg(feature = "lang-rust")]
+pub fn compute_rust_ast_v2(
+    walk_root: Node<'_>,
+    source: &[u8],
+    ctx: &RustAstContext<'_>,
+) -> Result<Fingerprint, AstV2Error> {
+    let mut extra = ctx.attrs.to_vec();
+    if let Some(im) = ctx.impl_item {
+        extra.push(im);
+    }
+    if let Some(tr) = ctx.trait_item {
+        extra.push(tr);
+    }
+    if has_rust_parse_error_in_subtree_or_scope(walk_root, &extra) {
+        return Err(AstV2Error::ParseError(format!(
+            "syntax error or missing token in '{}' at L{}",
+            walk_root.kind(),
+            walk_root.start_position().row + 1
+        )));
+    }
+
+    let mut hasher = Hasher::new();
+    let hdr = format!("rust:v{AST_V2_NORMALIZER_VER}:e{RUST_GRAMMAR_EPOCH}");
+    write_frame(&mut hasher, b"HDR", hdr.as_bytes());
+
+    write_frame(&mut hasher, b"CTX_ATTRS", &(ctx.attrs.len() as u32).to_le_bytes());
+    for attr in ctx.attrs {
+        serialize_rust_node(*attr, Some("attribute"), source, &mut hasher, false);
+    }
+    if let Some(im) = ctx.impl_item {
+        write_frame(&mut hasher, b"CTX_IMPL", b"1");
+        serialize_rust_node(im, Some("impl_header"), source, &mut hasher, true);
+    } else {
+        write_frame(&mut hasher, b"CTX_IMPL", b"0");
+    }
+    if let Some(tr) = ctx.trait_item {
+        write_frame(&mut hasher, b"CTX_TRAIT", b"1");
+        serialize_rust_node(tr, Some("trait_header"), source, &mut hasher, true);
+    } else {
+        write_frame(&mut hasher, b"CTX_TRAIT", b"0");
+    }
+
+    serialize_rust_node(walk_root, None, source, &mut hasher, false);
+
+    let digest = hasher.finalize();
+    let mut blake3_128 = [0u8; 16];
+    blake3_128.copy_from_slice(&digest.as_bytes()[..16]);
+
+    Ok(Fingerprint::AstV2 {
+        lang: "rust".to_string(),
+        normalizer_ver: AST_V2_NORMALIZER_VER,
+        grammar_epoch: RUST_GRAMMAR_EPOCH,
+        blake3_128,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2a5_t14_sig_hash_64_to_128_collision_expansion_and_duplicate_ordinal() {
+        let items = vec![
+            SigCandidate {
+                group_key: (Some("Foo".into()), "bar".into(), "method".into()),
+                always_hash: false,
+                full_sig: "sig_alpha".into(),
+            },
+            SigCandidate {
+                group_key: (Some("Foo".into()), "bar".into(), "method".into()),
+                always_hash: false,
+                full_sig: "sig_beta".into(),
+            },
+            SigCandidate {
+                group_key: (Some("Foo".into()), "dup".into(), "method".into()),
+                always_hash: false,
+                full_sig: "sig_same".into(),
+            },
+            SigCandidate {
+                group_key: (Some("Foo".into()), "dup".into(), "method".into()),
+                always_hash: false,
+                full_sig: "sig_same".into(),
+            },
+        ];
+        // Synthetic hasher where sig_alpha and sig_beta share the exact same 16-hex prefix
+        let res = assign_sig_hashes_with_hasher(&items, |sig| match sig {
+            "sig_alpha" => "1111222233334444aaaaaaaaaaaaaaaa".to_string(),
+            "sig_beta" => "1111222233334444bbbbbbbbbbbbbbbb".to_string(),
+            _ => "9999888877776666cccccccccccccccc".to_string(),
+        });
+        assert_eq!(res[0], (Some("1111222233334444aaaaaaaaaaaaaaaa".to_string()), false));
+        assert_eq!(res[1], (Some("1111222233334444bbbbbbbbbbbbbbbb".to_string()), false));
+        assert_eq!(res[2], (Some("9999888877776666_1".to_string()), true));
+        assert_eq!(res[3], (Some("9999888877776666_2".to_string()), true));
+    }
 }

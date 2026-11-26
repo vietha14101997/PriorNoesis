@@ -1,0 +1,15 @@
+{
+  "repo": "phase2a5_ts_app",
+  "exhaustive": true,
+  "symbols": [
+    {"file": "types.ts", "name": "Verifier"},
+    {"file": "types.ts", "name": "Verifier.verify"},
+    {"file": "auth.ts", "name": "TokenChecker"},
+    {"file": "auth.ts", "name": "TokenChecker.verify"},
+    {"file": "app.ts", "name": "checkSession"}
+  ],
+  "edges": [
+    {"source": "auth.ts::TokenChecker", "target": "types.ts::Verifier", "relation": "inherits"},
+    {"source": "app.ts::checkSession", "target": "auth.ts::TokenChecker.verify", "relation": "calls"}
+  ]
+}

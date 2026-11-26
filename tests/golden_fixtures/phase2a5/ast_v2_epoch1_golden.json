@@ -1,0 +1,7 @@
+{
+  "typescript": "ast-v2:typescript:1:1:168cf14f944fc6e90aa71ffb849b6569",
+  "tsx": "ast-v2:typescript:1:1:c2145a8559e5466734cf05b978108ac2",
+  "javascript": "ast-v2:javascript:1:1:f7f470a0cf2df789f0e7efe0a9c0b134",
+  "jsx": "ast-v2:javascript:1:1:49cbc6e3f46123cd9c1ff509b8d51b39",
+  "rust": "ast-v2:rust:1:1:f6393318eca4a4eb371c7a15b3c855a4"
+}

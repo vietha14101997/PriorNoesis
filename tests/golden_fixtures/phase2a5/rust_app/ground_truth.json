@@ -1,0 +1,15 @@
+{
+  "repo": "phase2a5_rust_app",
+  "exhaustive": true,
+  "symbols": [
+    {"file": "src/engine.rs", "name": "Runner"},
+    {"file": "src/engine.rs", "name": "Runner::run"},
+    {"file": "src/engine.rs", "name": "FastEngine"},
+    {"file": "src/engine.rs", "name": "FastEngine::run"},
+    {"file": "src/lib.rs", "name": "execute"}
+  ],
+  "edges": [
+    {"source": "src/engine.rs::FastEngine", "target": "src/engine.rs::Runner", "relation": "inherits"},
+    {"source": "src/lib.rs::execute", "target": "src/engine.rs::FastEngine::run", "relation": "calls"}
+  ]
+}

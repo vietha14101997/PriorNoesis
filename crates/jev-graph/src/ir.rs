@@ -95,6 +95,29 @@ pub enum EdgeProvenanceKind {
     SuperMethodDispatch,
     LocalCallableAlias,
     OverloadImplementationDispatch,
+
+    // Phase 2A.5 TS/JS & Rust Extracted
+    EsNamedImport,
+    EsDefaultImport,
+    EsNamespaceImport,
+    EsSideEffectImport,
+    CommonJsStaticRequire,
+    TypeOnlyImport,
+    ImplementsInterface,
+    InterfaceExtends,
+    RustModDeclaration,
+    RustUseImport,
+    RustTraitImpl,
+    RustPathCall,
+
+    // Phase 2A.5 TS/JS & Rust Inferred
+    TsJsReExportChain,
+    TsJsWildcardImport,
+    RustPubUseReExport,
+    RustGlobUseImport,
+    RustTraitMethodDispatch,
+    RustTraitInterfaceDispatch,
+    RustMacroArgumentCall,
 }
 
 impl EdgeProvenanceKind {
@@ -113,7 +136,19 @@ impl EdgeProvenanceKind {
             | Self::ImportedSymbolReference
             | Self::DecoratorReference
             | Self::TypeAnnotationReference
-            | Self::DocstringRationale => Confidence::Extracted,
+            | Self::DocstringRationale
+            | Self::EsNamedImport
+            | Self::EsDefaultImport
+            | Self::EsNamespaceImport
+            | Self::EsSideEffectImport
+            | Self::CommonJsStaticRequire
+            | Self::TypeOnlyImport
+            | Self::ImplementsInterface
+            | Self::InterfaceExtends
+            | Self::RustModDeclaration
+            | Self::RustUseImport
+            | Self::RustTraitImpl
+            | Self::RustPathCall => Confidence::Extracted,
 
             Self::ReExportChainImport
             | Self::WildcardImportResolution
@@ -124,7 +159,14 @@ impl EdgeProvenanceKind {
             | Self::InheritedMethodDispatch
             | Self::SuperMethodDispatch
             | Self::LocalCallableAlias
-            | Self::OverloadImplementationDispatch => Confidence::Inferred,
+            | Self::OverloadImplementationDispatch
+            | Self::TsJsReExportChain
+            | Self::TsJsWildcardImport
+            | Self::RustPubUseReExport
+            | Self::RustGlobUseImport
+            | Self::RustTraitMethodDispatch
+            | Self::RustTraitInterfaceDispatch
+            | Self::RustMacroArgumentCall => Confidence::Inferred,
         }
     }
 }
@@ -193,6 +235,10 @@ pub enum UnresolvedRefReason {
     ParseErrorInSite,
     WildcardSourceUnavailable,
     ReExportCycle,
+    DynamicImportOrRequire,
+    UnsupportedBuildConfig { detail: String },
+    MacroOrCfgUnsupported,
+    UnrepresentableSymbolName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

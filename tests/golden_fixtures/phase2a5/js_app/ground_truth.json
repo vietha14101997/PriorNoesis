@@ -1,0 +1,14 @@
+{
+  "repo": "phase2a5_js_app",
+  "exhaustive": true,
+  "symbols": [
+    {"file": "math.js", "name": "add"},
+    {"file": "math.js", "name": "Calculator"},
+    {"file": "math.js", "name": "Calculator.compute"},
+    {"file": "worker.jsx", "name": "renderTotal"}
+  ],
+  "edges": [
+    {"source": "math.js::Calculator.compute", "target": "math.js::add", "relation": "calls"},
+    {"source": "worker.jsx::renderTotal", "target": "math.js::Calculator.compute", "relation": "calls"}
+  ]
+}

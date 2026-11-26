@@ -55,6 +55,55 @@ pub struct WorktreeSourceSnapshot {
     pub skipped_special_files: Vec<String>,
 }
 
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub const RESOLUTION_PROFILE_ID_V1: u32 = 1;
+
+pub const LANG_MASK_PYTHON: u32 = 1 << 0;
+pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
+pub const LANG_MASK_JAVASCRIPT: u32 = 1 << 2;
+pub const LANG_MASK_RUST: u32 = 1 << 3;
+
+pub fn enabled_tier1a_langs_mask() -> u32 {
+    let mut mask = 0u32;
+    if cfg!(feature = "lang-python") {
+        mask |= LANG_MASK_PYTHON;
+    }
+    if cfg!(feature = "lang-typescript") {
+        mask |= LANG_MASK_TYPESCRIPT;
+    }
+    if cfg!(feature = "lang-javascript") {
+        mask |= LANG_MASK_JAVASCRIPT;
+    }
+    if cfg!(feature = "lang-rust") {
+        mask |= LANG_MASK_RUST;
+    }
+    mask
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOptions {
+    pub enabled_langs_mask: u32,
+    pub resolution_profile_id: u32,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            enabled_langs_mask: enabled_tier1a_langs_mask(),
+            resolution_profile_id: RESOLUTION_PROFILE_ID_V1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSourceSnapshot {
+    pub digest: WorktreeSnapshotDigest,
+    pub sources: BTreeMap<String, Vec<u8>>,
+    pub manifests: BTreeMap<String, Vec<u8>>,
+    pub skipped_symlinks: Vec<String>,
+    pub skipped_special_files: Vec<String>,
+}
+
 /// Optional deterministic hook invoked immediately before opening a child entry or root component (for TOCTOU tests).
 #[derive(Default)]
 pub struct ScanHooks<'a> {
@@ -107,6 +156,143 @@ pub fn scan_python_worktree_digest_only(
 ) -> Result<WorktreeSnapshotDigest, SnapshotScanError> {
     let snap = scan_python_worktree_with_hooks(root, hooks)?;
     Ok(snap.digest)
+}
+
+pub fn scan_workspace_worktree(root: &Path) -> Result<WorkspaceSourceSnapshot, SnapshotScanError> {
+    scan_workspace_worktree_with_options(root, &ScanHooks::default(), ScanOptions::default())
+}
+
+pub fn scan_workspace_worktree_with_hooks(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+) -> Result<WorkspaceSourceSnapshot, SnapshotScanError> {
+    scan_workspace_worktree_with_options(root, hooks, ScanOptions::default())
+}
+
+pub fn scan_workspace_worktree_with_options(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+) -> Result<WorkspaceSourceSnapshot, SnapshotScanError> {
+    let mut sources = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+    let mut skipped_symlinks = Vec::new();
+    let mut skipped_special_files = Vec::new();
+
+    let resolved_root = scan_platform_workspace(
+        root,
+        hooks,
+        opts.enabled_langs_mask,
+        &mut sources,
+        &mut manifests,
+        &mut skipped_symlinks,
+        &mut skipped_special_files,
+    )?;
+
+    let git_oid = read_git_head_oid_bytes(&resolved_root)?;
+    let (git_oid_len, git_head_oid) = git_oid.to_header_fields();
+
+    let dirty_sig = compute_dirty_sig_v2(
+        opts.enabled_langs_mask,
+        opts.resolution_profile_id,
+        git_oid_len,
+        &git_head_oid,
+        &manifests,
+        &sources,
+    );
+    let digest = WorktreeSnapshotDigest {
+        git_oid_len,
+        git_head_oid,
+        dirty_sig,
+        file_count: sources.len(),
+    };
+
+    Ok(WorkspaceSourceSnapshot {
+        digest,
+        sources,
+        manifests,
+        skipped_symlinks,
+        skipped_special_files,
+    })
+}
+
+pub fn scan_workspace_worktree_digest_only(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+) -> Result<WorktreeSnapshotDigest, SnapshotScanError> {
+    let snap = scan_workspace_worktree_with_options(root, hooks, opts)?;
+    Ok(snap.digest)
+}
+
+fn is_manifest_file_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.toml" | "tsconfig.json" | "jsconfig.json" | "package.json"
+    )
+}
+
+fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
+    if (mask & LANG_MASK_PYTHON) != 0 && (rel_path.ends_with(".py") || rel_path.ends_with(".pyi")) {
+        return true;
+    }
+    if (mask & LANG_MASK_TYPESCRIPT) != 0
+        && (rel_path.ends_with(".ts")
+            || rel_path.ends_with(".tsx")
+            || rel_path.ends_with(".mts")
+            || rel_path.ends_with(".cts")
+            || rel_path.ends_with(".d.ts")
+            || rel_path.ends_with(".d.mts")
+            || rel_path.ends_with(".d.cts"))
+    {
+        return true;
+    }
+    if (mask & LANG_MASK_JAVASCRIPT) != 0
+        && (rel_path.ends_with(".js")
+            || rel_path.ends_with(".jsx")
+            || rel_path.ends_with(".mjs")
+            || rel_path.ends_with(".cjs"))
+    {
+        return true;
+    }
+    if (mask & LANG_MASK_RUST) != 0 && rel_path.ends_with(".rs") {
+        return true;
+    }
+    false
+}
+
+fn compute_dirty_sig_v2(
+    enabled_langs_mask: u32,
+    resolution_profile_id: u32,
+    git_oid_len: u8,
+    git_head_oid: &[u8; 32],
+    manifests: &BTreeMap<String, Vec<u8>>,
+    sources: &BTreeMap<String, Vec<u8>>,
+) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"jev-dirty-sig-v2\0");
+    h.update(&enabled_langs_mask.to_le_bytes());
+    h.update(&resolution_profile_id.to_le_bytes());
+    h.update(&[git_oid_len]);
+    h.update(git_head_oid);
+    h.update(&(manifests.len() as u64).to_le_bytes());
+    for (rel, bytes) in manifests {
+        h.update(&(rel.len() as u32).to_le_bytes());
+        h.update(rel.as_bytes());
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(blake3::hash(bytes).as_bytes());
+    }
+    h.update(&(sources.len() as u64).to_le_bytes());
+    for (rel, bytes) in sources {
+        h.update(&(rel.len() as u32).to_le_bytes());
+        h.update(rel.as_bytes());
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(blake3::hash(bytes).as_bytes());
+    }
+    let out = h.finalize();
+    let mut sig = [0u8; 16];
+    sig.copy_from_slice(&out.as_bytes()[..16]);
+    sig
 }
 
 fn compute_dirty_sig(
@@ -485,6 +671,281 @@ fn scan_platform(
         skipped_special_files,
     )?;
     Ok(resolved_root)
+}
+
+#[cfg(unix)]
+fn scan_platform_workspace(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    enabled_langs_mask: u32,
+    sources: &mut BTreeMap<String, Vec<u8>>,
+    manifests: &mut BTreeMap<String, Vec<u8>>,
+    skipped_symlinks: &mut Vec<String>,
+    skipped_special_files: &mut Vec<String>,
+) -> Result<PathBuf, SnapshotScanError> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    let (root_owned, resolved_root) = open_root_nofollow_unix(root, hooks)?;
+
+    fn read_sorted_entries_ws(
+        dir_fd: RawFd,
+        rel_prefix: &str,
+    ) -> Result<Vec<(String, CString)>, SnapshotScanError> {
+        let dup_fd = unsafe { libc::dup(dir_fd) };
+        if dup_fd < 0 {
+            return Err(SnapshotScanError::UnreadableEntry {
+                path: rel_prefix.to_string(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(SnapshotScanError::UnreadableEntry {
+                path: rel_prefix.to_string(),
+                source: err,
+            });
+        }
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { libc::closedir(self.0) };
+                }
+            }
+        }
+        let dir_guard = DirGuard(dir_ptr);
+        let mut names = Vec::new();
+        loop {
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+            fn clear_errno() {
+                unsafe { *libc::__error() = 0 };
+            }
+            #[cfg(target_os = "linux")]
+            fn clear_errno() {
+                unsafe { *libc::__errno_location() = 0 };
+            }
+            clear_errno();
+            let ent = unsafe { libc::readdir(dir_guard.0) };
+            if ent.is_null() {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(SnapshotScanError::UnreadableEntry {
+                        path: rel_prefix.to_string(),
+                        source: err,
+                    });
+                }
+                break;
+            }
+            let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = c_name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let Ok(name_str) = std::str::from_utf8(bytes) else {
+                return Err(SnapshotScanError::NonUtf8Path {
+                    path: rel_prefix.to_string(),
+                });
+            };
+            let cstr = CString::new(bytes).map_err(|_| SnapshotScanError::NonUtf8Path {
+                path: rel_prefix.to_string(),
+            })?;
+            names.push((name_str.to_string(), cstr));
+        }
+        drop(dir_guard);
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(names)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_ws_fd(
+        dir_fd: RawFd,
+        rel_prefix: &str,
+        hooks: &ScanHooks<'_>,
+        enabled_langs_mask: u32,
+        sources: &mut BTreeMap<String, Vec<u8>>,
+        manifests: &mut BTreeMap<String, Vec<u8>>,
+        skipped_symlinks: &mut Vec<String>,
+        skipped_special_files: &mut Vec<String>,
+    ) -> Result<(), SnapshotScanError> {
+        let entries = read_sorted_entries_ws(dir_fd, rel_prefix)?;
+        for (name, c_name) in entries {
+            let rel_path = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(SnapshotScanError::ConcurrentMutation { path: rel_path });
+                }
+                return Err(SnapshotScanError::UnreadableEntry {
+                    path: rel_path,
+                    source: err,
+                });
+            }
+
+            let file_type = st.st_mode & libc::S_IFMT;
+            if file_type == libc::S_IFLNK {
+                skipped_symlinks.push(rel_path);
+                continue;
+            }
+            if file_type == libc::S_IFDIR {
+                if IGNORED_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                if let Some(cb) = hooks.on_before_open {
+                    cb(&rel_path);
+                }
+                let child_fd = unsafe {
+                    libc::openat(
+                        dir_fd,
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if child_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    let raw = err.raw_os_error().unwrap_or(0);
+                    if raw == libc::ELOOP || raw == libc::ENOTDIR || err.kind() == std::io::ErrorKind::NotFound {
+                        return Err(SnapshotScanError::ConcurrentMutation { path: rel_path });
+                    }
+                    return Err(SnapshotScanError::UnreadableEntry {
+                        path: rel_path,
+                        source: err,
+                    });
+                }
+                let child_owned = unsafe { OwnedFd::from_raw_fd(child_fd) };
+                walk_ws_fd(
+                    child_owned.as_raw_fd(),
+                    &rel_path,
+                    hooks,
+                    enabled_langs_mask,
+                    sources,
+                    manifests,
+                    skipped_symlinks,
+                    skipped_special_files,
+                )?;
+            } else if file_type == libc::S_IFREG {
+                let is_manifest = is_manifest_file_name(&name);
+                let is_source = is_enabled_source_rel_path(&rel_path, enabled_langs_mask);
+                if !is_manifest && !is_source {
+                    continue;
+                }
+                if let Some(cb) = hooks.on_before_open {
+                    cb(&rel_path);
+                }
+                let leaf_fd = unsafe {
+                    libc::openat(
+                        dir_fd,
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if leaf_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    let raw = err.raw_os_error().unwrap_or(0);
+                    if raw == libc::ELOOP || err.kind() == std::io::ErrorKind::NotFound {
+                        return Err(SnapshotScanError::ConcurrentMutation { path: rel_path });
+                    }
+                    return Err(SnapshotScanError::UnreadableEntry {
+                        path: rel_path,
+                        source: err,
+                    });
+                }
+                let file = unsafe { File::from_raw_fd(leaf_fd) };
+                let meta = file.metadata().map_err(|source| SnapshotScanError::UnreadableEntry {
+                    path: rel_path.clone(),
+                    source,
+                })?;
+                if !meta.is_file() {
+                    return Err(SnapshotScanError::ConcurrentMutation { path: rel_path });
+                }
+                let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MANIFEST_BYTES as usize));
+                if is_manifest {
+                    file.take(MAX_MANIFEST_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|source| SnapshotScanError::UnreadableEntry {
+                            path: rel_path.clone(),
+                            source,
+                        })?;
+                    if (bytes.len() as u64) > MAX_MANIFEST_BYTES {
+                        return Err(SnapshotScanError::UnreadableEntry {
+                            path: rel_path,
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "manifest exceeds MAX_MANIFEST_BYTES",
+                            ),
+                        });
+                    }
+                } else {
+                    let mut f_mut = file;
+                    f_mut.read_to_end(&mut bytes).map_err(|source| {
+                        SnapshotScanError::UnreadableEntry {
+                            path: rel_path.clone(),
+                            source,
+                        }
+                    })?;
+                }
+                let norm_path = normalize_rel_path_str(&rel_path);
+                let target_map = if is_manifest {
+                    &mut *manifests
+                } else {
+                    &mut *sources
+                };
+                if norm_path != rel_path || target_map.contains_key(&norm_path) {
+                    return Err(SnapshotScanError::PathNormalizationCollision {
+                        raw: rel_path,
+                        normalized: norm_path,
+                    });
+                }
+                target_map.insert(norm_path, bytes);
+            } else {
+                skipped_special_files.push(rel_path);
+            }
+        }
+        Ok(())
+    }
+
+    walk_ws_fd(
+        root_owned.as_raw_fd(),
+        "",
+        hooks,
+        enabled_langs_mask,
+        sources,
+        manifests,
+        skipped_symlinks,
+        skipped_special_files,
+    )?;
+    Ok(resolved_root)
+}
+
+#[cfg(not(unix))]
+fn scan_platform_workspace(
+    _root: &Path,
+    _hooks: &ScanHooks<'_>,
+    _enabled_langs_mask: u32,
+    _sources: &mut BTreeMap<String, Vec<u8>>,
+    _manifests: &mut BTreeMap<String, Vec<u8>>,
+    _skipped_symlinks: &mut Vec<String>,
+    _skipped_special_files: &mut Vec<String>,
+) -> Result<PathBuf, SnapshotScanError> {
+    Err(SnapshotScanError::UnsupportedPlatformNoFollow(
+        "fail-closed O_NOFOLLOW worktree scanning requires Unix".to_string(),
+    ))
 }
 
 #[cfg(not(unix))]

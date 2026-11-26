@@ -1692,6 +1692,7 @@ fn p2a4_h5_module_node_and_posting_target_validation() {
     s_bad_post.files[0].path_len = txt_path.len() as u16;
     s_bad_post.files[0].kind = 0; // FileKind::Unknown
     s_bad_post.file_capabilities[0].language = 0; // "unknown"
+    s_bad_post.file_capabilities[0].call_graph = 0; // "unavailable"
     let ns0 = s_bad_post.files[0].node_range.0 as usize;
     let ne0 = s_bad_post.files[0].node_range.1 as usize;
     s_bad_post.nodes = s_bad_post.nodes[ns0..ne0].to_vec();

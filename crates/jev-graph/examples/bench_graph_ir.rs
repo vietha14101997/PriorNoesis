@@ -305,6 +305,14 @@ fn unresolved_breakdown(ir: &GraphIr) -> (BTreeMap<(String, String), usize>, usi
                 "WildcardSourceUnavailable"
             }
             jev_graph::UnresolvedRefReason::ReExportCycle => "ReExportCycle",
+            jev_graph::UnresolvedRefReason::DynamicImportOrRequire => "DynamicImportOrRequire",
+            jev_graph::UnresolvedRefReason::UnsupportedBuildConfig { .. } => {
+                "UnsupportedBuildConfig"
+            }
+            jev_graph::UnresolvedRefReason::MacroOrCfgUnsupported => "MacroOrCfgUnsupported",
+            jev_graph::UnresolvedRefReason::UnrepresentableSymbolName => {
+                "UnrepresentableSymbolName"
+            }
         };
         *map.entry((kind, reason.to_string())).or_insert(0) += 1;
     }

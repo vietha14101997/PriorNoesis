@@ -6,8 +6,11 @@ license.workspace = true
 
 [features]
 default = ["lang-python"]
-tier1a-langs = ["lang-python"]
+tier1a-langs = ["lang-python", "lang-typescript", "lang-javascript", "lang-rust"]
 lang-python = ["dep:tree-sitter", "dep:tree-sitter-python"]
+lang-typescript = ["dep:tree-sitter", "dep:tree-sitter-typescript"]
+lang-javascript = ["dep:tree-sitter", "dep:tree-sitter-javascript"]
+lang-rust = ["dep:tree-sitter", "dep:tree-sitter-rust"]
 
 [dependencies]
 blake3.workspace = true
@@ -21,6 +24,9 @@ serde.workspace = true
 thiserror.workspace = true
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

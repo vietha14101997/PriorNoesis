@@ -13,12 +13,13 @@ pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
 pub const JEVIDX_FORMAT_VERSION: u32 = 2;
 pub const PREAMBLE_SIZE: usize = 128;
 pub const MAX_POSTING_SCORE_Q16: u16 = 65_520;
-pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 1;
+pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 2;
 pub const MAX_SNAPSHOT_BYTES: u64 = (u32::MAX as u64) + 128 * 1024 * 1024;
+pub const PHASE_2A4_ABI_SCHEMA_VER_1: u32 = 1 << 8;
 
 const ABI_LITTLE_ENDIAN: u32 = 0;
 const ABI_PTR_WIDTH_64: u32 = 2 << 1;
-const ABI_SCHEMA_VER: u32 = 1 << 8;
+const ABI_SCHEMA_VER: u32 = 2 << 8;
 
 pub const CURRENT_ABI_FLAGS: u32 = ABI_LITTLE_ENDIAN
     | ABI_PTR_WIDTH_64
@@ -34,16 +35,69 @@ pub enum FileKind {
     Unknown = 0,
     Python = 1,
     PythonStub = 2,
+    TypeScript = 3,
+    TypeScriptTsx = 4,
+    TypeScriptDecl = 5,
+    JavaScript = 6,
+    JavaScriptJsx = 7,
+    Rust = 8,
 }
 
 impl FileKind {
     pub fn from_rel_path(rel_path: &str) -> Self {
-        if rel_path.ends_with(".py") {
+        if rel_path.ends_with(".d.ts")
+            || rel_path.ends_with(".d.mts")
+            || rel_path.ends_with(".d.cts")
+        {
+            Self::TypeScriptDecl
+        } else if rel_path.ends_with(".py") {
             Self::Python
         } else if rel_path.ends_with(".pyi") {
             Self::PythonStub
+        } else if rel_path.ends_with(".tsx") {
+            Self::TypeScriptTsx
+        } else if rel_path.ends_with(".ts")
+            || rel_path.ends_with(".mts")
+            || rel_path.ends_with(".cts")
+        {
+            Self::TypeScript
+        } else if rel_path.ends_with(".jsx") {
+            Self::JavaScriptJsx
+        } else if rel_path.ends_with(".js")
+            || rel_path.ends_with(".mjs")
+            || rel_path.ends_with(".cjs")
+        {
+            Self::JavaScript
+        } else if rel_path.ends_with(".rs") {
+            Self::Rust
         } else {
             Self::Unknown
+        }
+    }
+
+    pub const fn expected_language_code(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Python | Self::PythonStub => 1,
+            Self::TypeScript | Self::TypeScriptTsx | Self::TypeScriptDecl => 2,
+            Self::JavaScript | Self::JavaScriptJsx => 3,
+            Self::Rust => 4,
+        }
+    }
+
+    pub const fn is_tier1a_code(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    pub const fn is_call_graph_code_allowed(self, call_graph: u8) -> bool {
+        match self {
+            Self::Unknown => call_graph == 0,
+            Self::Python | Self::PythonStub => matches!(call_graph, 0..=2),
+            Self::TypeScript | Self::TypeScriptTsx | Self::TypeScriptDecl => {
+                matches!(call_graph, 0 | 3)
+            }
+            Self::JavaScript | Self::JavaScriptJsx => matches!(call_graph, 0 | 4),
+            Self::Rust => matches!(call_graph, 0 | 5),
         }
     }
 }
@@ -122,6 +176,9 @@ impl CompactFileCapability {
         let language = match cap.language.as_str() {
             "unknown" => 0,
             "python" => 1,
+            "typescript" => 2,
+            "javascript" => 3,
+            "rust" => 4,
             other => {
                 return Err(CsrBuildError::UnsupportedCapabilityValue {
                     field: "language",
@@ -160,6 +217,9 @@ impl CompactFileCapability {
             "unavailable" => 0,
             "pending_2a3" => 1,
             "python_ast_v2_cross_file" => 2,
+            "typescript_ast_v2_cross_file" => 3,
+            "javascript_ast_v2_cross_file" => 4,
+            "rust_ast_v2_cross_file" => 5,
             other => {
                 return Err(CsrBuildError::UnsupportedCapabilityValue {
                     field: "call_graph",
@@ -181,6 +241,9 @@ impl CompactFileCapability {
         let language = match self.language {
             0 => "unknown",
             1 => "python",
+            2 => "typescript",
+            3 => "javascript",
+            4 => "rust",
             v => {
                 return Err(SnapshotValidationError::InvalidCapabilityCode {
                     field: "language",
@@ -219,6 +282,9 @@ impl CompactFileCapability {
             0 => "unavailable",
             1 => "pending_2a3",
             2 => "python_ast_v2_cross_file",
+            3 => "typescript_ast_v2_cross_file",
+            4 => "javascript_ast_v2_cross_file",
+            5 => "rust_ast_v2_cross_file",
             v => {
                 return Err(SnapshotValidationError::InvalidCapabilityCode {
                     field: "call_graph",
@@ -1004,7 +1070,7 @@ pub fn validate_framed_snapshot<'a>(
         prev_path = Some(path_str);
         file_paths.push(path_str);
 
-        if f.kind > 2 {
+        if f.kind > 8 {
             return Err(SnapshotValidationError::InvalidFileKind(f.kind));
         }
         let cid = f.community_id.to_native();
@@ -1025,15 +1091,13 @@ pub fn validate_framed_snapshot<'a>(
             unresolved_references: cap.unresolved_references.to_native(),
         };
         let _ = owned_cap.to_file_capability()?;
-        let expected_kind = FileKind::from_rel_path(path_str) as u8;
-        let expected_language = if expected_kind == (FileKind::Python as u8)
-            || expected_kind == (FileKind::PythonStub as u8)
+        let expected_kind_enum = FileKind::from_rel_path(path_str);
+        let expected_kind = expected_kind_enum as u8;
+        let expected_language = expected_kind_enum.expected_language_code();
+        if f.kind != expected_kind
+            || owned_cap.language != expected_language
+            || !expected_kind_enum.is_call_graph_code_allowed(owned_cap.call_graph)
         {
-            1u8
-        } else {
-            0u8
-        };
-        if f.kind != expected_kind || owned_cap.language != expected_language {
             return Err(SnapshotValidationError::FileKindCapabilityMismatch {
                 file_id: fid,
                 path: path_str.to_string(),
@@ -1067,10 +1131,7 @@ pub fn validate_framed_snapshot<'a>(
         let ns = f.node_range.0.to_native() as usize;
         let ne = f.node_range.1.to_native() as usize;
         let fpath = file_paths[fid];
-        let is_python_file = matches!(
-            f.kind,
-            k if k == (FileKind::Python as u8) || k == (FileKind::PythonStub as u8)
-        );
+        let is_tier1a_file = (1..=8).contains(&f.kind);
         let expected_module_ck = format!("{fpath}::<module>#module");
         let mut prev_ck: Option<&str> = None;
         let mut file_node_count = 0usize;
@@ -1173,11 +1234,11 @@ pub fn validate_framed_snapshot<'a>(
             }
         }
 
-        if is_python_file && file_node_count != 1 {
+        if is_tier1a_file && file_node_count != 1 {
             return Err(SnapshotValidationError::InvalidModuleNode {
                 node: ns,
                 reason: format!(
-                    "Python file '{fpath}' has {file_node_count} module nodes (expected exactly 1)"
+                    "Tier 1A file '{fpath}' has {file_node_count} module nodes (expected exactly 1)"
                 ),
             });
         }
@@ -1748,5 +1809,121 @@ mod tests {
         let view = OwnedCsrView::from_bytes(&bytes).unwrap();
         assert_eq!(view.node_count(), 1);
         assert_eq!(view.file_capability("a.py"), Some(cap));
+    }
+
+    #[test]
+    fn p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections() {
+        let mut ir = GraphIr::default();
+        let files = [
+            ("a.py", "a", "python", "python_ast_v2_cross_file"),
+            ("b.pyi", "b", "python", "python_ast_v2_cross_file"),
+            ("c.ts", "c", "typescript", "typescript_ast_v2_cross_file"),
+            ("d.tsx", "d", "typescript", "typescript_ast_v2_cross_file"),
+            ("e.d.ts", "e", "typescript", "typescript_ast_v2_cross_file"),
+            ("f.js", "f", "javascript", "javascript_ast_v2_cross_file"),
+            ("g.jsx", "g", "javascript", "javascript_ast_v2_cross_file"),
+            ("h.rs", "h", "rust", "rust_ast_v2_cross_file"),
+        ];
+        for (rel, mod_name, lang, cg) in files {
+            let cap = FileCapability {
+                language: lang.to_string(),
+                analysis_tier: 1,
+                parse_status: "ok".to_string(),
+                symbol_resolution: "ast_v2_local".to_string(),
+                call_graph: cg.to_string(),
+                unresolved_references: 0,
+            };
+            ir.files.insert(
+                rel.to_string(),
+                FileIrSummary {
+                    rel_path: rel.to_string(),
+                    module_name: mod_name.to_string(),
+                    content_blake3: "0".repeat(64),
+                    body_fp: "b".to_string(),
+                    resolution_fp: "r".to_string(),
+                    resolution_completeness: IrResolutionCompleteness::Complete,
+                    has_wildcard_import: false,
+                    parse_error_count: 0,
+                    capability: cap,
+                },
+            );
+            let ck = format!("{rel}::<module>#module");
+            ir.nodes.insert(
+                ck.clone(),
+                IrNode {
+                    canonical_key: ck,
+                    file_path: rel.to_string(),
+                    module_name: mod_name.to_string(),
+                    container: None,
+                    name: "<module>".to_string(),
+                    qualified_name: mod_name.to_string(),
+                    kind: "module".to_string(),
+                    start_line: 1,
+                    end_line: 1,
+                    identity_kind: NodeIdentityKind::Module,
+                    identity_stability: IrIdentityStability::DurableCanonical,
+                    has_parse_error: false,
+                    ast_v2_fp: None,
+                    resolution_fp: "r".to_string(),
+                    docstring: None,
+                },
+            );
+        }
+        let meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_764_096_000,
+        };
+        let snap = compile_graph_ir_to_csr(&ir, meta).unwrap();
+        let (bytes, _) = serialize_framed_snapshot(&snap).unwrap();
+        let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+        assert_eq!(view.node_count(), 8);
+        assert_eq!(
+            view.file_capability("c.ts").unwrap().call_graph,
+            "typescript_ast_v2_cross_file"
+        );
+        assert_eq!(
+            view.file_capability("h.rs").unwrap().language,
+            "rust"
+        );
+
+        // T27: ABI_SCHEMA_VER = 1 rejected fail-closed
+        let mut v1_snap = snap.clone();
+        v1_snap.header.abi_flags = (CURRENT_ABI_FLAGS & !(0xFF << 8)) | PHASE_2A4_ABI_SCHEMA_VER_1;
+        let (v1_bytes, _) = serialize_framed_snapshot(&v1_snap).unwrap();
+        assert!(matches!(
+            OwnedCsrView::from_bytes(&v1_bytes),
+            Err(SnapshotValidationError::IncompatibleAbiFlags { .. })
+        ));
+
+        // T26: Cross-check corruption matrix (valid outer checksums, empty postings)
+        // 1) .ts with FileKind::Unknown
+        let mut bad_kind = snap.clone();
+        bad_kind.files[2].kind = FileKind::Unknown as u8;
+        let (bad_bytes, _) = serialize_framed_snapshot(&bad_kind).unwrap();
+        assert!(matches!(
+            OwnedCsrView::from_bytes(&bad_bytes),
+            Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
+        ));
+
+        // 2) .rs with language = python
+        let mut bad_lang = snap.clone();
+        bad_lang.file_capabilities[7].language = 1;
+        let (bad_bytes, _) = serialize_framed_snapshot(&bad_lang).unwrap();
+        assert!(matches!(
+            OwnedCsrView::from_bytes(&bad_bytes),
+            Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
+        ));
+
+        // 3) .py with call_graph = rust_ast_v2_cross_file (5)
+        let mut bad_cg = snap.clone();
+        bad_cg.file_capabilities[0].call_graph = 5;
+        let (bad_bytes, _) = serialize_framed_snapshot(&bad_cg).unwrap();
+        assert!(matches!(
+            OwnedCsrView::from_bytes(&bad_bytes),
+            Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
+        ));
     }
 }
