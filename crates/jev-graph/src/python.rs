@@ -11,7 +11,39 @@ use jev_symbol::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use tree_sitter::{Node, Parser};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tree_sitter::{Node, Parser, Tree};
+
+static PYTHON_PARSER_INITS: AtomicU64 = AtomicU64::new(0);
+static PYTHON_PARSE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PythonParseStats {
+    pub parser_inits: u64,
+    pub parse_calls: u64,
+}
+
+pub fn reset_python_parse_stats() {
+    PYTHON_PARSER_INITS.store(0, Ordering::SeqCst);
+    PYTHON_PARSE_CALLS.store(0, Ordering::SeqCst);
+}
+
+pub fn python_parse_stats() -> PythonParseStats {
+    PythonParseStats {
+        parser_inits: PYTHON_PARSER_INITS.load(Ordering::SeqCst),
+        parse_calls: PYTHON_PARSE_CALLS.load(Ordering::SeqCst),
+    }
+}
+
+pub fn new_python_parser() -> Parser {
+    PYTHON_PARSER_INITS.fetch_add(1, Ordering::Relaxed);
+    let mut parser = Parser::new();
+    let lang = tree_sitter_python::LANGUAGE.into();
+    parser
+        .set_language(&lang)
+        .expect("tree-sitter-python ABI must load");
+    parser
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1472,14 +1504,11 @@ fn disambiguate_duplicate_symbols(symbols: &mut [PythonSymbol], sig_inputs: &[Sy
     }
 }
 
-pub fn extract_python_file(rel_path: &str, source_bytes: &[u8]) -> PythonFileExtraction {
-    let mut parser = Parser::new();
-    let lang = tree_sitter_python::LANGUAGE.into();
-    parser
-        .set_language(&lang)
-        .expect("tree-sitter-python ABI must load");
-
-    let tree = parser.parse(source_bytes, None);
+pub fn extract_python_file_from_tree(
+    rel_path: &str,
+    source_bytes: &[u8],
+    tree: Option<&Tree>,
+) -> PythonFileExtraction {
     let Some(tree) = tree else {
         return PythonFileExtraction {
             rel_path: rel_path.to_string(),
@@ -1572,6 +1601,29 @@ pub fn extract_python_file(rel_path: &str, source_bytes: &[u8]) -> PythonFileExt
         },
         parse_error_count,
     }
+}
+
+pub fn extract_python_file_with_parser(
+    rel_path: &str,
+    source_bytes: &[u8],
+    parser: &mut Parser,
+) -> (PythonFileExtraction, Option<Tree>) {
+    PYTHON_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let tree = parser.parse(source_bytes, None);
+    let extraction = extract_python_file_from_tree(rel_path, source_bytes, tree.as_ref());
+    (extraction, tree)
+}
+
+pub fn extract_python_file_with_tree(
+    rel_path: &str,
+    source_bytes: &[u8],
+) -> (PythonFileExtraction, Option<Tree>) {
+    let mut parser = new_python_parser();
+    extract_python_file_with_parser(rel_path, source_bytes, &mut parser)
+}
+
+pub fn extract_python_file(rel_path: &str, source_bytes: &[u8]) -> PythonFileExtraction {
+    extract_python_file_with_tree(rel_path, source_bytes).0
 }
 
 fn find_matching_symbols<'a>(

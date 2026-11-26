@@ -4,13 +4,13 @@ use crate::ir::{
     NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
 use crate::ts_js::{
-    extract_ts_js_file, normalize_ts_js_rel_path, TsJsDialect, TsJsFileExtraction, TsJsParseStatus,
+    normalize_ts_js_rel_path, TsJsDialect, TsJsFileExtraction, TsJsParseStatus,
 };
 use crate::workspace_ir::is_ts_js_manifest;
 use crate::RelationKind;
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 const MAX_EXPORT_DEPTH: usize = 16;
 
@@ -928,8 +928,10 @@ fn parse_ts_js_file(
     rel_path: &str,
     bytes: &[u8],
     manifests: &BTreeMap<String, Vec<u8>>,
+    parser_cache: &mut crate::ts_js::TsJsParserCache,
 ) -> ParsedTsJsFile {
-    let extraction = extract_ts_js_file(rel_path, bytes);
+    let (extraction, tree) =
+        crate::ts_js::extract_ts_js_file_with_cache(rel_path, bytes, parser_cache);
     let content_blake3 = hex::encode(blake3::hash(bytes).as_bytes());
     let mut imports = Vec::new();
     let mut side_effect_imports = Vec::new();
@@ -948,14 +950,9 @@ fn parse_ts_js_file(
         }
     }
 
-    let dialect = TsJsDialect::from_rel_path(rel_path);
-    let lang_obj = dialect.and_then(|d| d.tree_sitter_language());
     let module_ck = format!("{}::<module>#module", extraction.rel_path);
 
-    if let Some(lang) = lang_obj {
-        let mut parser = Parser::new();
-        if parser.set_language(&lang).is_ok() {
-            if let Some(tree) = parser.parse(bytes, None) {
+    if let Some(ref tree) = tree {
                 let root = tree.root_node();
                 let mut module_locals = BTreeMap::new();
                 collect_local_bindings_in_block(root, bytes, &mut module_locals);
@@ -1374,8 +1371,6 @@ fn parse_ts_js_file(
                         );
                     }
                 }
-            }
-        }
     }
 
     let mut body_h = Hasher::new();
@@ -1661,8 +1656,9 @@ fn build_ts_js_graph(
     let source_set: BTreeSet<String> = sources.keys().cloned().collect();
     let mut parsed_by_file = BTreeMap::new();
     let mut configs = BTreeMap::new();
+    let mut parser_cache = crate::ts_js::TsJsParserCache::new();
     for (rel, bytes) in sources {
-        parsed_by_file.insert(rel.clone(), parse_ts_js_file(rel, bytes, manifests));
+        parsed_by_file.insert(rel.clone(), parse_ts_js_file(rel, bytes, manifests, &mut parser_cache));
         configs.insert(rel.clone(), build_config_for_file(rel, manifests));
     }
 

@@ -9,8 +9,7 @@ use crate::ir::{
     UnresolvedRefReason, UnresolvedReference,
 };
 use crate::python::{
-    extract_python_file, BindingKind, NameResolution, ParseStatus, PythonFileExtraction,
-    PythonSymbol,
+    BindingKind, NameResolution, ParseStatus, PythonFileExtraction, PythonSymbol,
 };
 use crate::RelationKind;
 use blake3::Hasher;
@@ -1211,17 +1210,16 @@ fn compute_file_resolution_fp(
     hex::encode(&h.finalize().as_bytes()[..16])
 }
 
-fn parse_python_file_ir(rel_path: &str, source_bytes: &[u8]) -> ParsedPythonFileIr {
+fn parse_python_file_ir_with_parser(
+    rel_path: &str,
+    source_bytes: &[u8],
+    parser: &mut Parser,
+) -> ParsedPythonFileIr {
     let norm_path = normalize_rel_path(rel_path);
     let module_name = module_name_from_rel_path(&norm_path);
     let content_blake3 = hex::encode(blake3::hash(source_bytes).as_bytes());
-    let extraction = extract_python_file(&norm_path, source_bytes);
-
-    let mut parser = Parser::new();
-    let lang = tree_sitter_python::LANGUAGE.into();
-    parser
-        .set_language(&lang)
-        .expect("tree-sitter-python ABI must load");
+    let (extraction, tree) =
+        crate::python::extract_python_file_with_parser(&norm_path, source_bytes, parser);
 
     let body_fp;
     let mut scoped_imports = Vec::new();
@@ -1233,7 +1231,7 @@ fn parse_python_file_ir(rel_path: &str, source_bytes: &[u8]) -> ParsedPythonFile
     let mut module_aliases = BTreeMap::new();
     let mut static_all_exports = None;
 
-    if let Some(tree) = parser.parse(source_bytes, None) {
+    if let Some(ref tree) = tree {
         let root = tree.root_node();
         body_fp = compute_module_body_fp(root, source_bytes);
         let mut sym_map = BTreeMap::new();
@@ -4906,9 +4904,11 @@ impl PythonGraphBuilder {
         sources: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Self, IrInvariantError> {
         let mut parsed_map = BTreeMap::new();
+        let mut py_parser: Option<Parser> = None;
         for (raw_path, bytes) in sources {
             let norm = normalize_rel_path(raw_path);
-            let parsed = parse_python_file_ir(&norm, bytes);
+            let parser_ref = py_parser.get_or_insert_with(crate::python::new_python_parser);
+            let parsed = parse_python_file_ir_with_parser(&norm, bytes, parser_ref);
             let placeholder = ResolvedFileIr {
                 summary: FileIrSummary {
                     rel_path: parsed.rel_path.clone(),
@@ -5004,6 +5004,7 @@ impl PythonGraphBuilder {
             }
         }
 
+        let mut py_parser: Option<Parser> = None;
         for (raw_path, bytes) in updated {
             let norm = normalize_rel_path(raw_path);
             let new_hash = hex::encode(blake3::hash(bytes).as_bytes());
@@ -5011,7 +5012,8 @@ impl PythonGraphBuilder {
                 if existing.parsed.content_blake3 == new_hash {
                     continue;
                 }
-                let new_parsed = parse_python_file_ir(&norm, bytes);
+                let parser_ref = py_parser.get_or_insert_with(crate::python::new_python_parser);
+                let new_parsed = parse_python_file_ir_with_parser(&norm, bytes, parser_ref);
                 report.reparsed_files.insert(norm.clone());
                 dirty_resolve.insert(norm.clone());
 
@@ -5039,7 +5041,8 @@ impl PythonGraphBuilder {
                     },
                 );
             } else {
-                let new_parsed = parse_python_file_ir(&norm, bytes);
+                let parser_ref = py_parser.get_or_insert_with(crate::python::new_python_parser);
+                let new_parsed = parse_python_file_ir_with_parser(&norm, bytes, parser_ref);
                 report.reparsed_files.insert(norm.clone());
                 dirty_resolve.insert(norm.clone());
                 changed_module_keys.extend(module_keys_for_file(&norm));

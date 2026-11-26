@@ -4,8 +4,7 @@ use crate::ir::{
     NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
 use crate::rust_lang::{
-    classify_cfg_attrs, extract_rust_file, normalize_rust_rel_path, CfgStatus, RustFileExtraction,
-    RustParseStatus,
+    classify_cfg_attrs, normalize_rust_rel_path, CfgStatus, RustFileExtraction, RustParseStatus,
 };
 use crate::workspace_ir::is_rust_manifest;
 use crate::RelationKind;
@@ -522,6 +521,7 @@ fn collect_rust_calls_in_body(
     local_types: &mut BTreeMap<String, (String, bool)>,
     calls: &mut Vec<RustCallSite>,
     has_macro_or_cfg_unknown: &mut bool,
+    macro_parser: &mut Parser,
 ) {
     let line = node.start_position().row as u32 + 1;
     match node.kind() {
@@ -611,50 +611,48 @@ fn collect_rust_calls_in_body(
             } {
                     // Inspect token_tree text for simple `ident(...)` calls
                     let raw = node_str(tt, src);
-                    let mut p = Parser::new();
-                    if p.set_language(&tree_sitter_rust::LANGUAGE.into()).is_ok() {
-                        let wrapped = format!("fn __w() {{ {raw} }}");
-                        if let Some(wt) = p.parse(wrapped.as_bytes(), None) {
-                            #[allow(clippy::too_many_arguments)]
-                            fn scan_macro_calls(
-                                n: Node<'_>,
-                                wsrc: &[u8],
-                                enc: &str,
-                                cfg: &CfgStatus,
-                                in_test: bool,
-                                ltypes: &BTreeMap<String, (String, bool)>,
-                                line: u32,
-                                out: &mut Vec<RustCallSite>,
-                            ) {
-                                if n.kind() == "call_expression" {
-                                    if let Some(f) = n.child_by_field_name("function") {
-                                        let ft = node_str(f, wsrc).trim().to_string();
-                                        out.push(RustCallSite {
-                                            enclosing_key: enc.to_string(),
-                                            expr_kind: RustCallKind::MacroArgPath(ft),
-                                            cfg: cfg.clone(),
-                                            in_test_ctx: in_test,
-                                            line,
-                                            local_types: ltypes.clone(),
-                                        });
-                                    }
-                                }
-                                let mut c = n.walk();
-                                for ch in n.children(&mut c) {
-                                    scan_macro_calls(ch, wsrc, enc, cfg, in_test, ltypes, line, out);
+                    crate::rust_lang::record_rust_macro_parse();
+                    let wrapped = format!("fn __w() {{ {raw} }}");
+                    if let Some(wt) = macro_parser.parse(wrapped.as_bytes(), None) {
+                        #[allow(clippy::too_many_arguments)]
+                        fn scan_macro_calls(
+                            n: Node<'_>,
+                            wsrc: &[u8],
+                            enc: &str,
+                            cfg: &CfgStatus,
+                            in_test: bool,
+                            ltypes: &BTreeMap<String, (String, bool)>,
+                            line: u32,
+                            out: &mut Vec<RustCallSite>,
+                        ) {
+                            if n.kind() == "call_expression" {
+                                if let Some(f) = n.child_by_field_name("function") {
+                                    let ft = node_str(f, wsrc).trim().to_string();
+                                    out.push(RustCallSite {
+                                        enclosing_key: enc.to_string(),
+                                        expr_kind: RustCallKind::MacroArgPath(ft),
+                                        cfg: cfg.clone(),
+                                        in_test_ctx: in_test,
+                                        line,
+                                        local_types: ltypes.clone(),
+                                    });
                                 }
                             }
-                            scan_macro_calls(
-                                wt.root_node(),
-                                wrapped.as_bytes(),
-                                enclosing_key,
-                                cfg,
-                                in_test_ctx,
-                                local_types,
-                                line,
-                                calls,
-                            );
+                            let mut c = n.walk();
+                            for ch in n.children(&mut c) {
+                                scan_macro_calls(ch, wsrc, enc, cfg, in_test, ltypes, line, out);
+                            }
                         }
+                        scan_macro_calls(
+                            wt.root_node(),
+                            wrapped.as_bytes(),
+                            enclosing_key,
+                            cfg,
+                            in_test_ctx,
+                            local_types,
+                            line,
+                            calls,
+                        );
                     }
                 }
             } else {
@@ -685,6 +683,7 @@ fn collect_rust_calls_in_body(
                 local_types,
                 calls,
                 has_macro_or_cfg_unknown,
+                macro_parser,
             );
         }
     }
@@ -694,8 +693,22 @@ fn parse_rust_file(
     rel_path: &str,
     bytes: &[u8],
     manifests: &BTreeMap<String, Vec<u8>>,
+    parser: &mut Option<Parser>,
 ) -> ParsedRustFile {
-    let extraction = extract_rust_file(rel_path, bytes);
+    let parser_ref = match parser {
+        Some(p) => Some(p),
+        None => {
+            *parser = crate::rust_lang::new_rust_parser();
+            parser.as_mut()
+        }
+    };
+    let (extraction, tree) = match parser_ref {
+        Some(p) => crate::rust_lang::extract_rust_file_with_parser(rel_path, bytes, p),
+        None => (
+            crate::rust_lang::extract_rust_file_from_tree(rel_path, bytes, None),
+            None,
+        ),
+    };
     let content_blake3 = hex::encode(blake3::hash(bytes).as_bytes());
     let mut mod_decls = Vec::new();
     let mut uses = Vec::new();
@@ -704,9 +717,7 @@ fn parse_rust_file(
     let mut has_macro_or_cfg_unknown = false;
     let mut has_impl_or_trait = false;
 
-    let mut parser = Parser::new();
-    if parser.set_language(&tree_sitter_rust::LANGUAGE.into()).is_ok() {
-        if let Some(tree) = parser.parse(bytes, None) {
+    if let (Some(ref tree), Some(macro_parser)) = (tree, parser.as_mut()) {
             #[allow(clippy::too_many_arguments)]
             fn walk_mod(
                 parent: Node<'_>,
@@ -721,6 +732,7 @@ fn parse_rust_file(
                 calls: &mut Vec<RustCallSite>,
                 has_macro_or_cfg_unknown: &mut bool,
                 has_impl_or_trait: &mut bool,
+                macro_parser: &mut Parser,
             ) {
                 let mut c = parent.walk();
                 let mut pending_attrs: Vec<Node<'_>> = Vec::new();
@@ -761,6 +773,7 @@ fn parse_rust_file(
                                         calls,
                                         has_macro_or_cfg_unknown,
                                         has_impl_or_trait,
+                                        macro_parser,
                                     );
                                 } else {
                                     let mut path_attr = None;
@@ -854,6 +867,7 @@ fn parse_rust_file(
                                                             &mut ltypes,
                                                             calls,
                                                             has_macro_or_cfg_unknown,
+                                                            macro_parser,
                                                         );
                                                     }
                                                 }
@@ -924,6 +938,7 @@ fn parse_rust_file(
                                             &mut ltypes,
                                             calls,
                                             has_macro_or_cfg_unknown,
+                                            macro_parser,
                                         );
                                     }
                                 }
@@ -962,8 +977,8 @@ fn parse_rust_file(
                 &mut calls,
                 &mut has_macro_or_cfg_unknown,
                 &mut has_impl_or_trait,
+                macro_parser,
             );
-        }
     }
 
     let mut body_h = Hasher::new();
@@ -1486,8 +1501,9 @@ fn build_rust_graph(
     let source_set: BTreeSet<String> = sources.keys().cloned().collect();
     let crates = discover_crates(&source_set, manifests);
     let mut parsed_by_file = BTreeMap::new();
+    let mut rs_parser: Option<Parser> = None;
     for (rel, bytes) in sources {
-        parsed_by_file.insert(rel.clone(), parse_rust_file(rel, bytes, manifests));
+        parsed_by_file.insert(rel.clone(), parse_rust_file(rel, bytes, manifests, &mut rs_parser));
     }
 
     // Assign files to owning crate & TargetKind + module parent map

@@ -9,7 +9,62 @@ use blake3::Hasher;
 use jev_symbol::{Fingerprint, SymbolKey};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tree_sitter::{Language, Node, Parser};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tree_sitter::{Language, Node, Parser, Tree};
+
+static TS_JS_PARSER_INITS: AtomicU64 = AtomicU64::new(0);
+static TS_JS_PARSE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TsJsParseStats {
+    pub parser_inits: u64,
+    pub parse_calls: u64,
+}
+
+pub fn reset_ts_js_parse_stats() {
+    TS_JS_PARSER_INITS.store(0, Ordering::SeqCst);
+    TS_JS_PARSE_CALLS.store(0, Ordering::SeqCst);
+}
+
+pub fn ts_js_parse_stats() -> TsJsParseStats {
+    TsJsParseStats {
+        parser_inits: TS_JS_PARSER_INITS.load(Ordering::SeqCst),
+        parse_calls: TS_JS_PARSE_CALLS.load(Ordering::SeqCst),
+    }
+}
+
+#[derive(Default)]
+pub struct TsJsParserCache {
+    ts: Option<Parser>,
+    tsx: Option<Parser>,
+    js: Option<Parser>,
+}
+
+impl TsJsParserCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn parser_for(&mut self, dialect: TsJsDialect) -> Result<&mut Parser, TsJsParseStatus> {
+        let slot = match dialect {
+            TsJsDialect::TypeScript => &mut self.ts,
+            TsJsDialect::Tsx => &mut self.tsx,
+            TsJsDialect::JavaScript => &mut self.js,
+        };
+        if slot.is_none() {
+            let lang_obj = dialect
+                .tree_sitter_language()
+                .ok_or(TsJsParseStatus::UnsupportedLanguage)?;
+            TS_JS_PARSER_INITS.fetch_add(1, Ordering::Relaxed);
+            let mut parser = Parser::new();
+            if parser.set_language(&lang_obj).is_err() {
+                return Err(TsJsParseStatus::Failed);
+            }
+            *slot = Some(parser);
+        }
+        Ok(slot.as_mut().expect("parser initialized"))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -907,88 +962,46 @@ fn collect_statement_list<'a>(
     }
 }
 
-pub fn extract_ts_js_file(rel_path: &str, source_bytes: &[u8]) -> TsJsFileExtraction {
+fn failed_ts_js_extraction(
+    norm_path: String,
+    module_name: String,
+    language: &'static str,
+    status: TsJsParseStatus,
+) -> TsJsFileExtraction {
+    TsJsFileExtraction {
+        rel_path: norm_path,
+        module_name,
+        language,
+        parse_status: status,
+        parse_error_count: if status == TsJsParseStatus::Failed { 1 } else { 0 },
+        symbols: Vec::new(),
+        unrepresentable_symbols: Vec::new(),
+        capability: FileCapability {
+            language: language.to_string(),
+            analysis_tier: 1,
+            parse_status: "failed".to_string(),
+            symbol_resolution: "unavailable".to_string(),
+            call_graph: "unavailable".to_string(),
+            unresolved_references: 0,
+        },
+    }
+}
+
+pub fn extract_ts_js_file_from_tree(
+    rel_path: &str,
+    source_bytes: &[u8],
+    dialect: TsJsDialect,
+    tree: Option<&Tree>,
+) -> TsJsFileExtraction {
     let norm_path = normalize_ts_js_rel_path(rel_path);
     let module_name = module_name_from_ts_js_path(&norm_path);
-    let Some(dialect) = TsJsDialect::from_rel_path(&norm_path) else {
-        return TsJsFileExtraction {
-            rel_path: norm_path,
+    let Some(tree) = tree else {
+        return failed_ts_js_extraction(
+            norm_path,
             module_name,
-            language: "unknown",
-            parse_status: TsJsParseStatus::UnsupportedLanguage,
-            parse_error_count: 0,
-            symbols: Vec::new(),
-            unrepresentable_symbols: Vec::new(),
-            capability: FileCapability {
-                language: "unknown".to_string(),
-                analysis_tier: 1,
-                parse_status: "failed".to_string(),
-                symbol_resolution: "unavailable".to_string(),
-                call_graph: "unavailable".to_string(),
-                unresolved_references: 0,
-            },
-        };
-    };
-
-    let Some(lang_obj) = dialect.tree_sitter_language() else {
-        return TsJsFileExtraction {
-            rel_path: norm_path,
-            module_name,
-            language: dialect.language_name(),
-            parse_status: TsJsParseStatus::UnsupportedLanguage,
-            parse_error_count: 0,
-            symbols: Vec::new(),
-            unrepresentable_symbols: Vec::new(),
-            capability: FileCapability {
-                language: dialect.language_name().to_string(),
-                analysis_tier: 1,
-                parse_status: "failed".to_string(),
-                symbol_resolution: "unavailable".to_string(),
-                call_graph: "unavailable".to_string(),
-                unresolved_references: 0,
-            },
-        };
-    };
-
-    let mut parser = Parser::new();
-    if parser.set_language(&lang_obj).is_err() {
-        return TsJsFileExtraction {
-            rel_path: norm_path,
-            module_name,
-            language: dialect.language_name(),
-            parse_status: TsJsParseStatus::Failed,
-            parse_error_count: 1,
-            symbols: Vec::new(),
-            unrepresentable_symbols: Vec::new(),
-            capability: FileCapability {
-                language: dialect.language_name().to_string(),
-                analysis_tier: 1,
-                parse_status: "failed".to_string(),
-                symbol_resolution: "unavailable".to_string(),
-                call_graph: "unavailable".to_string(),
-                unresolved_references: 0,
-            },
-        };
-    }
-
-    let Some(tree) = parser.parse(source_bytes, None) else {
-        return TsJsFileExtraction {
-            rel_path: norm_path,
-            module_name,
-            language: dialect.language_name(),
-            parse_status: TsJsParseStatus::Failed,
-            parse_error_count: 1,
-            symbols: Vec::new(),
-            unrepresentable_symbols: Vec::new(),
-            capability: FileCapability {
-                language: dialect.language_name().to_string(),
-                analysis_tier: 1,
-                parse_status: "failed".to_string(),
-                symbol_resolution: "unavailable".to_string(),
-                call_graph: "unavailable".to_string(),
-                unresolved_references: 0,
-            },
-        };
+            dialect.language_name(),
+            TsJsParseStatus::Failed,
+        );
     };
 
     let root = tree.root_node();
@@ -1068,4 +1081,51 @@ pub fn extract_ts_js_file(rel_path: &str, source_bytes: &[u8]) -> TsJsFileExtrac
             unresolved_references: 0,
         },
     }
+}
+
+pub fn extract_ts_js_file_with_cache(
+    rel_path: &str,
+    source_bytes: &[u8],
+    cache: &mut TsJsParserCache,
+) -> (TsJsFileExtraction, Option<Tree>) {
+    let norm_path = normalize_ts_js_rel_path(rel_path);
+    let module_name = module_name_from_ts_js_path(&norm_path);
+    let Some(dialect) = TsJsDialect::from_rel_path(&norm_path) else {
+        return (
+            failed_ts_js_extraction(
+                norm_path,
+                module_name,
+                "unknown",
+                TsJsParseStatus::UnsupportedLanguage,
+            ),
+            None,
+        );
+    };
+
+    let parser = match cache.parser_for(dialect) {
+        Ok(p) => p,
+        Err(status) => {
+            return (
+                failed_ts_js_extraction(norm_path, module_name, dialect.language_name(), status),
+                None,
+            );
+        }
+    };
+
+    TS_JS_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let tree = parser.parse(source_bytes, None);
+    let extraction = extract_ts_js_file_from_tree(&norm_path, source_bytes, dialect, tree.as_ref());
+    (extraction, tree)
+}
+
+pub fn extract_ts_js_file_with_tree(
+    rel_path: &str,
+    source_bytes: &[u8],
+) -> (TsJsFileExtraction, Option<Tree>) {
+    let mut cache = TsJsParserCache::new();
+    extract_ts_js_file_with_cache(rel_path, source_bytes, &mut cache)
+}
+
+pub fn extract_ts_js_file(rel_path: &str, source_bytes: &[u8]) -> TsJsFileExtraction {
+    extract_ts_js_file_with_tree(rel_path, source_bytes).0
 }

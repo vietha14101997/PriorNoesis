@@ -8,7 +8,49 @@ use blake3::Hasher;
 use jev_symbol::{Fingerprint, SymbolKey};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tree_sitter::{Node, Parser};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tree_sitter::{Node, Parser, Tree};
+
+static RUST_PARSER_INITS: AtomicU64 = AtomicU64::new(0);
+static RUST_FILE_PARSE_CALLS: AtomicU64 = AtomicU64::new(0);
+static RUST_MACRO_PARSER_INITS: AtomicU64 = AtomicU64::new(0);
+static RUST_MACRO_PARSE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RustParseStats {
+    pub parser_inits: u64,
+    pub file_parse_calls: u64,
+    pub macro_parser_inits: u64,
+    pub macro_parse_calls: u64,
+}
+
+pub fn reset_rust_parse_stats() {
+    RUST_PARSER_INITS.store(0, Ordering::SeqCst);
+    RUST_FILE_PARSE_CALLS.store(0, Ordering::SeqCst);
+    RUST_MACRO_PARSER_INITS.store(0, Ordering::SeqCst);
+    RUST_MACRO_PARSE_CALLS.store(0, Ordering::SeqCst);
+}
+
+pub fn rust_parse_stats() -> RustParseStats {
+    RustParseStats {
+        parser_inits: RUST_PARSER_INITS.load(Ordering::SeqCst),
+        file_parse_calls: RUST_FILE_PARSE_CALLS.load(Ordering::SeqCst),
+        macro_parser_inits: RUST_MACRO_PARSER_INITS.load(Ordering::SeqCst),
+        macro_parse_calls: RUST_MACRO_PARSE_CALLS.load(Ordering::SeqCst),
+    }
+}
+
+pub(crate) fn record_rust_macro_parse() {
+    RUST_MACRO_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn new_rust_parser() -> Option<Parser> {
+    RUST_PARSER_INITS.fetch_add(1, Ordering::Relaxed);
+    let mut parser = Parser::new();
+    let lang_obj = tree_sitter_rust::LANGUAGE.into();
+    parser.set_language(&lang_obj).ok()?;
+    Some(parser)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -566,46 +608,33 @@ fn collect_rust_items<'a>(
     }
 }
 
-pub fn extract_rust_file(rel_path: &str, source_bytes: &[u8]) -> RustFileExtraction {
+fn failed_rust_extraction(norm_path: String, module_name: String) -> RustFileExtraction {
+    RustFileExtraction {
+        rel_path: norm_path,
+        module_name,
+        parse_status: RustParseStatus::Failed,
+        parse_error_count: 1,
+        symbols: Vec::new(),
+        capability: FileCapability {
+            language: "rust".to_string(),
+            analysis_tier: 1,
+            parse_status: "failed".to_string(),
+            symbol_resolution: "unavailable".to_string(),
+            call_graph: "unavailable".to_string(),
+            unresolved_references: 0,
+        },
+    }
+}
+
+pub fn extract_rust_file_from_tree(
+    rel_path: &str,
+    source_bytes: &[u8],
+    tree: Option<&Tree>,
+) -> RustFileExtraction {
     let norm_path = normalize_rust_rel_path(rel_path);
     let module_name = module_name_from_rust_path(&norm_path);
-
-    let mut parser = Parser::new();
-    let lang_obj = tree_sitter_rust::LANGUAGE.into();
-    if parser.set_language(&lang_obj).is_err() {
-        return RustFileExtraction {
-            rel_path: norm_path,
-            module_name,
-            parse_status: RustParseStatus::Failed,
-            parse_error_count: 1,
-            symbols: Vec::new(),
-            capability: FileCapability {
-                language: "rust".to_string(),
-                analysis_tier: 1,
-                parse_status: "failed".to_string(),
-                symbol_resolution: "unavailable".to_string(),
-                call_graph: "unavailable".to_string(),
-                unresolved_references: 0,
-            },
-        };
-    }
-
-    let Some(tree) = parser.parse(source_bytes, None) else {
-        return RustFileExtraction {
-            rel_path: norm_path,
-            module_name,
-            parse_status: RustParseStatus::Failed,
-            parse_error_count: 1,
-            symbols: Vec::new(),
-            capability: FileCapability {
-                language: "rust".to_string(),
-                analysis_tier: 1,
-                parse_status: "failed".to_string(),
-                symbol_resolution: "unavailable".to_string(),
-                call_graph: "unavailable".to_string(),
-                unresolved_references: 0,
-            },
-        };
+    let Some(tree) = tree else {
+        return failed_rust_extraction(norm_path, module_name);
     };
 
     let root = tree.root_node();
@@ -682,4 +711,31 @@ pub fn extract_rust_file(rel_path: &str, source_bytes: &[u8]) -> RustFileExtract
             unresolved_references: 0,
         },
     }
+}
+
+pub fn extract_rust_file_with_parser(
+    rel_path: &str,
+    source_bytes: &[u8],
+    parser: &mut Parser,
+) -> (RustFileExtraction, Option<Tree>) {
+    RUST_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let tree = parser.parse(source_bytes, None);
+    let extraction = extract_rust_file_from_tree(rel_path, source_bytes, tree.as_ref());
+    (extraction, tree)
+}
+
+pub fn extract_rust_file_with_tree(
+    rel_path: &str,
+    source_bytes: &[u8],
+) -> (RustFileExtraction, Option<Tree>) {
+    let norm_path = normalize_rust_rel_path(rel_path);
+    let module_name = module_name_from_rust_path(&norm_path);
+    let Some(mut parser) = new_rust_parser() else {
+        return (failed_rust_extraction(norm_path, module_name), None);
+    };
+    extract_rust_file_with_parser(&norm_path, source_bytes, &mut parser)
+}
+
+pub fn extract_rust_file(rel_path: &str, source_bytes: &[u8]) -> RustFileExtraction {
+    extract_rust_file_with_tree(rel_path, source_bytes).0
 }
