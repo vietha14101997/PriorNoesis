@@ -1,4 +1,4 @@
-# Phase 2A.5 Verification Report — TypeScript, JavaScript & Rust Language Support (Residual Correction Round)
+# Phase 2A.5 Verification Report — TypeScript, JavaScript & Rust Language Support (Final Contract Guard Round)
 
 ## 1. Authoritative Commit & Baseline Lineage
 
@@ -8,72 +8,55 @@
 | **Phase 2A.4 Accepted Evidence SHA** | `02e479258809435dcf5836e3c01ff9229f4d0cdf` |
 | **Phase 2A.5 Initial Code Commit SHA** | `3709c5e21029504c53d42ef05da5a9e09f326c8a` |
 | **Phase 2A.5 Hardening Code Commit SHA** | `a725aa4f8c47a5e6ee77314c70e19e5f522f8c60` |
-| **Phase 2A.5 Baseline Evidence SHA (Parent of Residual Code Commit)** | `bc90c6732f98f6f37dd4d1e718beeb630b30529c` |
 | **Phase 2A.5 Residual Correction Code Commit SHA** | `e4f8227b1bb6a31543f3da2780c2e6288dcde329` |
-| **Phase 2A.5 Residual Correction Code Tree SHA** | `5d6ad7fe3a946e6f55e0240c7df83b69fe08b25e` |
+| **Phase 2A.5 Baseline Evidence SHA (Parent of Final Guard Commit)** | `11c0feee2c8d3777df1ab637950d616c4106d88b` |
+| **Phase 2A.5 Final Contract Guard Code Commit SHA** | `009bca3c5253bde86a0b62bda35f98b828e3a55c` |
+| **Phase 2A.5 Final Contract Guard Code Tree SHA** | `84b217cabfc73ae8a7a5cd12c599b6c4cbe236c7` |
 | **External Fixtures Mode** | `JEV_REQUIRE_EXTERNAL_FIXTURES=1` |
 
-## 2. Residual Correction Scope, Clean-Generation Policy & Protected-File Audit
+## 2. Final Contract Guard Scope, Clean-Generation Policy & Protected-File Audit
 
-### Residual Correction Code Commit Diff (`bc90c6732f98f6f37dd4d1e718beeb630b30529c..e4f8227b1bb6a31543f3da2780c2e6288dcde329`)
+### Final Contract Guard Code Commit Diff (`11c0feee2c8d3777df1ab637950d616c4106d88b..009bca3c5253bde86a0b62bda35f98b828e3a55c`)
 
-Exact 4 authorized code files modified (zero new dependencies, zero `Cargo.toml`/`Cargo.lock` edits, H1/H4/H5 preserved intact):
+Exact 3 authorized code files modified (zero new dependencies, H1–H5, H2-R1, H3-R1 preserved intact):
 
-1. `crates/jev-graph/src/workspace_ir.rs` (H2-R1 shared disjoint `is_rust_manifest` / `is_ts_js_manifest` predicates, manifest projection on full & newly initialized partitions, exact basename delta routing)
-2. `crates/jev-graph/src/ts_js_ir.rs` (H2-R1 `is_ts_js_manifest` projection in `build_full_from_map_with_manifests`, `apply_changes`, and `resolution_fp` hashing; fail-closed `tsconfig.json` `"extends"`)
-3. `crates/jev-graph/src/rust_ir.rs` (H2-R1 `is_rust_manifest` projection in `build_full_from_map_with_manifests`, `apply_changes`, `discover_crates`, and `resolution_fp` hashing; H3-R1 `DepResolution::{Local, External, Unsupported}`, normalized alias collision precomputation across all declared dependencies before filtering, and combined normal/dev `test_deps` collision/consistency enforcement)
-4. `crates/jev-graph/tests/phase2a5_multilang.rs` (H2-R1 and H3-R1 comprehensive positive and negative controls)
+1. `crates/jev-graph/src/ts_js_ir.rs` (G1 presence-based `obj.contains_key("extends")` fail-closed guard)
+2. `crates/jev-graph/src/rust_ir.rs` (G2 duplicate normal/dev match restricted strictly to `DepResolution::Local(_)`)
+3. `crates/jev-graph/tests/phase2a5_multilang.rs` (G1 string/array/number/bool/null/object `extends` negative controls + no-`extends` positive control; G2 duplicate normal/dev `External`/`External` negative control)
 
 ### Clean-Generation Policy & Protected-File Audit
 
 - **Clean-Generation Policy:** `CURRENT_BUILDER_SEMANTICS_VER = 2` is retained for this unreleased Phase 2A.5 candidate; all verification tests and benchmarks run against fresh isolated `TempDir` graph-cache directories with zero reuse of superseded candidate generations.
 - **Protected-File Audit:** `PROTECTED_FILE_SCOPE_CLEAN (36 changed files audited)` against `02e479258809435dcf5836e3c01ff9229f4d0cdf` — zero modifications to `docs/**`, `deny.toml`, `benchmarks/differential/normalize_and_compare.py`, `tests/golden_fixtures/{sample_repos,graphify_0_9_112,mutations}/**`, `crates/jev-{symbol,storage,core,judgment,client,locate,memory,anchor,hooks,cli}/**`, `crates/jev-graph/src/{python,python_ir,csr,mmap_view,publish,scanner}.rs`.
 
-## 3. H2-R1 & H3-R1 Residual Closure Evidence (With Raw Pre/Post-Fix Counterexamples)
+## 3. G1 & G2 Final Contract Guard Closure Evidence
 
-### H2-R1 (`P0`) — Disjoint Language-Specific Manifest Projection
+### G1 — Presence-Based `tsconfig.json` `extends` Rejection
 
-- **Pre-Fix Raw Failure (`bc90c6732f98f6f37dd4d1e718beeb630b30529c`):**
+- **Pre-Fix Raw Failure (`11c0feee2c8d3777df1ab637950d616c4106d88b`):**
   ```text
-  test repros::repro_h2_r1_cargo_toml_mutation_stales_ts_resolution_fp ...
-  H2-R1 inc  web.ts resolution_fp = 5a517d393db23a1f852b64004d73ae97
-  H2-R1 full web.ts resolution_fp = 80df74859ff53b9ba4341662336fbed9
-  assertion `left == right` failed: H2-R1 BUG REPRODUCED: Cargo.toml-only update left TS resolution_fp stale vs fresh full rebuild!
+  ARRAY_EXTENDS edges      = [("a.ts::<module>#module", "b.ts::b#function", ImportsFrom), ("a.ts::a#function", "b.ts::b#function", Calls)]
+  ARRAY_EXTENDS unresolved = {}
+  ARRAY_EXTENDS BUG REPRODUCED: array-valued tsconfig extends bypassed guard and emitted cross-file concrete edges!
+  test repros::repro_ts5_array_extends_bypasses_guard ... FAILED
   ```
 - **Post-Fix Raw Pass:**
   ```text
-  test repros::repro_h2_r1_cargo_toml_mutation_stales_ts_resolution_fp ...
-  H2-R1 inc  web.ts resolution_fp = 28f4583d5d4d1257fe589a3d8820c5a5
-  H2-R1 full web.ts resolution_fp = 28f4583d5d4d1257fe589a3d8820c5a5
-  ok
+  ARRAY_EXTENDS edges      = []
+  ARRAY_EXTENDS unresolved = {UnresolvedReference { file: "a.ts", enclosing_symbol: Some("a.ts::<module>#module"), line: 1, kind: Import, raw_target: "./b", reason: UnsupportedBuildConfig { detail: "unsupported tsconfig extends in tsconfig.json" } }}
+  test repros::repro_ts5_array_extends_bypasses_guard ... ok
   ```
-- **Closure:** Shared `is_rust_manifest` (`Cargo.toml`) and `is_ts_js_manifest` (`tsconfig.json`, `jsconfig.json`, `package.json`) predicates in `workspace_ir.rs` enforce disjoint projection across full init, incremental routing, new-partition init, direct `TsJsGraphBuilder` / `RustGraphBuilder` calls, and `resolution_fp` hashing; `tsconfig.json` `"extends"` fails closed. Verified in `p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality` across `Cargo.toml` and TS/JS manifest add/modify/remove, unrelated manifests, genuine no-op updates, direct builders, and complete `GraphIr` equality.
+- **Closure:** `ts_js_ir.rs` rejects `extends` by key presence (`obj.contains_key("extends")`), failing closed on strings, TypeScript 5.0 arrays, numbers, booleans, `null`, and objects with `UnsupportedBuildConfig` and zero concrete cross-file edges, while preserving the no-`extends` positive control (`p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality`).
 
-### H3-R1 (`P0`) — Complete Normalized Alias Occupancy & Collision Precomputation
+### G2 — Duplicate Normal/Dev Dependency Identity (`Local`-Only Alignment)
 
-- **Pre-Fix Raw Failure (`bc90c6732f98f6f37dd4d1e718beeb630b30529c`):**
-  ```text
-  test repros::repro_h3_r1_registry_and_local_normalized_alias_collision ...
-  H3-R1 edges      = [("app/src/lib.rs::<module>#module", "engine_core/src/lib.rs::run#function", ImportsFrom), ("app/src/lib.rs::entry#function", "engine_core/src/lib.rs::run#function", Calls)]
-  H3-R1 unresolved = {}
-  H3-R1 BUG REPRODUCED: registry `engine-core = "1.0"` omitted before checking collision with `engine_core`!
-  ```
-- **Post-Fix Raw Pass:**
-  ```text
-  test repros::repro_h3_r1_registry_and_local_normalized_alias_collision ...
-  H3-R1 edges      = []
-  H3-R1 unresolved = {UnresolvedReference { file: "app/src/lib.rs", enclosing_symbol: Some("app/src/lib.rs::<module>#module"), line: 1, kind: Import, raw_target: "engine_core", reason: UnsupportedBuildConfig { detail: "unsupported or ambiguous dep spec 'engine_core'" } }}
-  ok
-  ```
-- **Closure:** `rust_ir.rs` precomputes normalized alias counts across all declared dependency keys (registry, local, workspace-inherited, unsupported) before filtering, preserves `DepResolution::External` occupancy, and enforces combined normal/dev `test_deps` collision and identical-target consistency checks. Verified in `p2a5_h3_r1_normalized_alias_occupancy_and_collisions` across `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]` registry+local collisions, cross-table normal/dev collisions, no silent normal-to-dev fallback, and unique valid local dependency positive controls.
+- **Closure:** `rust_ir.rs` accepts duplicate raw-key declarations across `[dependencies]` and `[dev-dependencies]` only when both resolve to the exact same verified `DepResolution::Local(_)` target; duplicate `External`/`External` declarations fail closed to `DepResolution::Unsupported` (`UnsupportedBuildConfig`), verified in `p2a5_h3_r1_normalized_alias_occupancy_and_collisions` while preserving valid same-target `Local`/`Local` resolution.
 
-### Prior Hardening Status Preserved
+### Prior Hardening & Residual Status Preserved
 
-- **H1 (`P0-ID-2A5-01-R1`):** CLOSED (untouched, `p2a5_t15` PASS).
-- **H4 (`P1-INC-2A5-01-R2`):** CLOSED (untouched, `p2a5_t21` PASS).
-- **H5 (`P1-VG-2A5-01-R1`):** CLOSED (untouched, `p2a5_t30`–`T32` & 5 isolated-feature suites PASS).
+- **H1, H2, H2-R1, H3, H3-R1, H4, H5:** All CLOSED and verified passing.
 
-## 4. Verification Gate Results (`12/12 PASS` on Code SHA `e4f8227b1bb6a31543f3da2780c2e6288dcde329`)
+## 4. Verification Gate Results (`12/12 PASS` on Code SHA `009bca3c5253bde86a0b62bda35f98b828e3a55c`)
 
 1. **Prior Acceptance Tags (`2A1..2A4`):** `TAGS_VERIFIED: 2A1..2A4 intact`
 2. **Workspace, `tier1a-langs`, and 5 Isolated-Feature Runtime Suites:** 100% PASS (0 failed, 0 ignored):
@@ -89,9 +72,9 @@ Exact 4 authorized code files modified (zero new dependencies, zero `Cargo.toml`
 7. **`cargo deny check licenses bans sources` + Wildcard/Git Guard:** `bans ok, licenses ok, sources ok` (`EXTERNAL_DEP_WILDCARD_GUARD_CLEAN`)
 8. **Docs Snapshot, Frozen `v1.3.3` Baseline & Protected Scope:** PASS (`JEV_REQUIRE_EXTERNAL_FIXTURES=1`, `PROTECTED_FILE_SCOPE_CLEAN (36 changed files audited)`)
 9. **Phase 2A.1–2A.4 Regression Rerun:** `python_ast_v2` 16/16 PASS, `graph_ir_cross_file` 15/15 PASS, `csr_generation_publication` 26/26 PASS
-10. **Phase 2A.5 `P2A5-T01`–`T32` Suite:** `phase2a5_multilang` 16/16 PASS (includes `p2a5_h2_r1_...` and `p2a5_h3_r1_...`) + `workspace_ir::tests` 1/1 PASS + `csr::tests` 2/2 PASS + `ast_v2::tests` 1/1 PASS + `unified::disabled_lang_tests` 1/1 PASS + `unified::isolated_feature_runtime_tests` 1/1 PASS
+10. **Phase 2A.5 `P2A5-T01`–`T32` Suite:** `phase2a5_multilang` 16/16 PASS + `workspace_ir::tests` 1/1 PASS + `csr::tests` 2/2 PASS + `ast_v2::tests` 1/1 PASS + `unified::disabled_lang_tests` 1/1 PASS + `unified::isolated_feature_runtime_tests` 1/1 PASS
 11. **Dual-Track Differential Parity:** Verified in `p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation`
-12. **Multi-Language Benchmark:** `benchmarks/phase2a5_multilang_results.json` stamped with `code_sha = e4f8227b1bb6a31543f3da2780c2e6288dcde329`, `code_tree_sha = 5d6ad7fe3a946e6f55e0240c7df83b69fe08b25e`
+12. **Multi-Language Benchmark:** `benchmarks/phase2a5_multilang_results.json` stamped with `code_sha = 009bca3c5253bde86a0b62bda35f98b828e3a55c`, `code_tree_sha = 84b217cabfc73ae8a7a5cd12c599b6c4cbe236c7`
 
 ## 5. `P2A5-T01`–`P2A5-T32` Traceability Matrix
 
@@ -107,8 +90,8 @@ Exact 4 authorized code files modified (zero new dependencies, zero `Cargo.toml`
 | `T16` | `p2a5_t16_ts_service_ground_truth_and_inferred_dispatch` | PASS |
 | `T17`–`T18` (R3) | `p2a5_t17_t18_ts_js_profiles_t17_precedence_and_wildcards` | PASS |
 | `T19` | `p2a5_t19_rust_mini_ground_truth_and_macro_argument_call` | PASS |
-| `T20` (R3, H3, H3-R1) | `p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros` + `p2a5_h3_r1_normalized_alias_occupancy_and_collisions` | PASS |
-| `T21`–`T24` (R2, H2, H2-R1, H4, H5) | `p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence` + `p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality` + `workspace_ir::tests::p2a5_t24_...` | PASS |
+| `T20` (R3, H3, H3-R1, G2) | `p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros` + `p2a5_h3_r1_normalized_alias_occupancy_and_collisions` | PASS |
+| `T21`–`T24` (R2, H2, H2-R1, G1, H4, H5) | `p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence` + `p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality` + `workspace_ir::tests::p2a5_t24_...` | PASS |
 | `T28`–`T29` | `p2a5_t25_t26_t27_t28_polyglot_publish_owned_mmap_parity_abi_v1_and_dirty_sig_v2` + Gate `[9/12]` | PASS |
 | `T30`–`T31` (H5) | `p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation` | PASS |
 | `T32` (H5) | `p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism` | PASS |
@@ -141,11 +124,11 @@ Source: `benchmarks/phase2a5_multilang_results.json` (10 runs after warmup per w
 
 | Corpus | Files / Nodes / Edges / Bytes | `parse_and_ir_build` med / p95 (ms) | `csr_compile_and_serialize` med / p95 (ms) | `full_publish_cold` med / p95 (ms) | `publish_noop_reuse` med / p95 (ms) | `mmap_header_check` med / p95 (ms) | `mmap_full_validated_open` med / p95 (ms) | `csr_1hop_traversal` med / p95 (ms) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `ts_service` | 3 / 8 / 5 / 1584 | 0.851 / 3.286 | 0.013 / 0.017 | 30.519 / 37.315 | 3.274 / 3.85 | 0.938 / 1.188 | 0.896 / 1.211 | 0.006 / 0.006 |
-| `rust_mini` | 2 / 9 / 6 / 1640 | 0.408 / 0.467 | 0.007 / 0.012 | 21.09 / 24.014 | 3.058 / 3.715 | 0.817 / 1.064 | 0.745 / 1.007 | 0.006 / 0.006 |
-| `python_auth` | 3 / 10 / 11 / 1960 | 0.667 / 0.798 | 0.01 / 0.013 | 23.039 / 27.002 | 2.895 / 3.382 | 0.757 / 0.868 | 0.75 / 0.84 | 0.007 / 0.007 |
-| `crates_jev_core` | 6 / 103 / 96 / 16728 | 25.319 / 25.715 | 0.083 / 0.094 | 50.799 / 65.984 | 3.582 / 7.88 | 0.85 / 1.827 | 0.777 / 1.271 | 0.039 / 0.043 |
-| `synthetic_150_polyglot` | 150 / 353 / 589 / 56224 | 16.757 / 17.841 | 0.417 / 0.451 | 44.915 / 48.026 | 9.097 / 9.839 | 0.761 / 0.912 | 0.867 / 0.961 | 0.018 / 0.02 |
+| `ts_service` | 3 / 8 / 5 / 1584 | 0.81 / 1.132 | 0.01 / 0.012 | 21.565 / 27.868 | 2.967 / 3.924 | 0.688 / 0.88 | 0.699 / 0.938 | 0.006 / 0.006 |
+| `rust_mini` | 2 / 9 / 6 / 1640 | 0.359 / 0.506 | 0.007 / 0.012 | 20.969 / 83.656 | 2.967 / 3.73 | 0.739 / 0.975 | 0.861 / 1.103 | 0.006 / 0.007 |
+| `python_auth` | 3 / 10 / 11 / 1960 | 0.669 / 0.837 | 0.009 / 0.02 | 26.141 / 29.889 | 3.161 / 3.51 | 0.767 / 0.956 | 0.747 / 0.965 | 0.007 / 0.007 |
+| `crates_jev_core` | 6 / 103 / 96 / 16728 | 26.379 / 27.155 | 0.093 / 0.131 | 54.216 / 57.288 | 3.159 / 12.012 | 0.777 / 0.942 | 0.832 / 1.073 | 0.036 / 0.042 |
+| `synthetic_150_polyglot` | 150 / 353 / 589 / 56224 | 16.707 / 17.347 | 0.412 / 0.443 | 41.928 / 47.505 | 8.248 / 8.717 | 0.702 / 0.724 | 0.896 / 0.924 | 0.018 / 0.02 |
 
 ## 8. Carried-Forward Deferrals
 
