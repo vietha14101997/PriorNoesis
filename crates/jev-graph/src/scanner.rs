@@ -1,6 +1,6 @@
 use jev_core::git::{read_git_head_oid_bytes, GitOidError};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -33,6 +33,10 @@ pub enum SnapshotScanError {
     ConcurrentMutation { path: String },
     #[error("git OID lookup failed: {0}")]
     GitOid(#[from] GitOidError),
+    #[error("unsupported platform for fail-closed symlink-free scanning: {0}")]
+    UnsupportedPlatformNoFollow(String),
+    #[error("non-canonical or duplicate relative path '{raw}' (normalized '{normalized}')")]
+    PathNormalizationCollision { raw: String, normalized: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,10 +55,11 @@ pub struct WorktreeSourceSnapshot {
     pub skipped_special_files: Vec<String>,
 }
 
-/// Optional deterministic hook invoked immediately before opening a child entry (for TOCTOU tests).
+/// Optional deterministic hook invoked immediately before opening a child entry or root component (for TOCTOU tests).
 #[derive(Default)]
 pub struct ScanHooks<'a> {
     pub on_before_open: Option<&'a dyn Fn(&str)>,
+    pub on_before_root_component: Option<&'a dyn Fn(&str)>,
 }
 
 pub fn scan_python_worktree(root: &Path) -> Result<WorktreeSourceSnapshot, SnapshotScanError> {
@@ -65,24 +70,20 @@ pub fn scan_python_worktree_with_hooks(
     root: &Path,
     hooks: &ScanHooks<'_>,
 ) -> Result<WorktreeSourceSnapshot, SnapshotScanError> {
-    let canon_root = fs::canonicalize(root).map_err(|source| SnapshotScanError::RootOpenFailed {
-        path: root.to_path_buf(),
-        source,
-    })?;
-    let git_oid = read_git_head_oid_bytes(&canon_root)?;
-    let (git_oid_len, git_head_oid) = git_oid.to_header_fields();
-
     let mut sources = BTreeMap::new();
     let mut skipped_symlinks = Vec::new();
     let mut skipped_special_files = Vec::new();
 
-    scan_platform(
-        &canon_root,
+    let resolved_root = scan_platform(
+        root,
         hooks,
         &mut sources,
         &mut skipped_symlinks,
         &mut skipped_special_files,
     )?;
+
+    let git_oid = read_git_head_oid_bytes(&resolved_root)?;
+    let (git_oid_len, git_head_oid) = git_oid.to_header_fields();
 
     let dirty_sig = compute_dirty_sig(git_oid_len, &git_head_oid, &sources);
     let digest = WorktreeSnapshotDigest {
@@ -130,35 +131,146 @@ fn compute_dirty_sig(
 }
 
 #[cfg(unix)]
+fn open_root_nofollow_unix(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+) -> Result<(std::os::unix::io::OwnedFd, PathBuf), SnapshotScanError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| SnapshotScanError::RootOpenFailed {
+                path: root.to_path_buf(),
+                source,
+            })?
+            .join(root)
+    };
+
+    let slash = CString::new("/").expect("static slash");
+    let root_fd_raw = unsafe {
+        libc::open(
+            slash.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd_raw < 0 {
+        return Err(SnapshotScanError::RootOpenFailed {
+            path: root.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_fd_raw) };
+    let mut resolved = PathBuf::from("/");
+    let mut depth = 0usize;
+
+    for comp in abs_root.components() {
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(SnapshotScanError::RootOpenFailed {
+                    path: root.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "worktree root contains unsupported path component",
+                    ),
+                });
+            }
+            std::path::Component::Normal(seg) => {
+                let seg_bytes = seg.as_bytes();
+                let seg_c = CString::new(seg_bytes).map_err(|_| SnapshotScanError::NonUtf8Path {
+                    path: root.display().to_string(),
+                })?;
+                if let Some(cb) = hooks.on_before_root_component {
+                    cb(&resolved.join(seg).to_string_lossy());
+                }
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        seg_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw >= 0 {
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                    resolved.push(seg);
+                    depth += 1;
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                let is_macos_os_alias = cfg!(target_os = "macos")
+                    && depth == 0
+                    && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+                    && matches!(seg.to_str(), Some("var" | "tmp" | "etc"));
+                if is_macos_os_alias {
+                    let priv_c = CString::new("private").expect("static private");
+                    let priv_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            priv_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if priv_raw < 0 {
+                        return Err(SnapshotScanError::RootOpenFailed {
+                            path: root.to_path_buf(),
+                            source: std::io::Error::last_os_error(),
+                        });
+                    }
+                    let priv_fd = unsafe { OwnedFd::from_raw_fd(priv_raw) };
+                    let target_raw = unsafe {
+                        libc::openat(
+                            priv_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if target_raw < 0 {
+                        return Err(SnapshotScanError::RootOpenFailed {
+                            path: root.to_path_buf(),
+                            source: std::io::Error::last_os_error(),
+                        });
+                    }
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
+                    resolved.push("private");
+                    resolved.push(seg);
+                    depth += 2;
+                    continue;
+                }
+                return Err(SnapshotScanError::RootOpenFailed {
+                    path: root.to_path_buf(),
+                    source: err,
+                });
+            }
+        }
+    }
+
+    Ok((cur_fd, resolved))
+}
+
+fn normalize_rel_path_str(p: &str) -> String {
+    p.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+#[cfg(unix)]
 fn scan_platform(
-    canon_root: &Path,
+    root: &Path,
     hooks: &ScanHooks<'_>,
     sources: &mut BTreeMap<String, Vec<u8>>,
     skipped_symlinks: &mut Vec<String>,
     skipped_special_files: &mut Vec<String>,
-) -> Result<(), SnapshotScanError> {
+) -> Result<PathBuf, SnapshotScanError> {
     use std::ffi::{CStr, CString};
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-    let root_c = CString::new(canon_root.as_os_str().as_bytes()).map_err(|_| {
-        SnapshotScanError::NonUtf8Path {
-            path: canon_root.display().to_string(),
-        }
-    })?;
-    let root_fd = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return Err(SnapshotScanError::RootOpenFailed {
-            path: canon_root.to_path_buf(),
-            source: std::io::Error::last_os_error(),
-        });
-    }
-    let root_owned = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let (root_owned, resolved_root) = open_root_nofollow_unix(root, hooks)?;
 
     fn read_sorted_entries(
         dir_fd: RawFd,
@@ -349,7 +461,14 @@ fn scan_platform(
                         source,
                     }
                 })?;
-                sources.insert(rel_path, bytes);
+                let norm_path = normalize_rel_path_str(&rel_path);
+                if norm_path != rel_path || sources.contains_key(&norm_path) {
+                    return Err(SnapshotScanError::PathNormalizationCollision {
+                        raw: rel_path,
+                        normalized: norm_path,
+                    });
+                }
+                sources.insert(norm_path, bytes);
             } else {
                 skipped_special_files.push(rel_path);
             }
@@ -364,150 +483,19 @@ fn scan_platform(
         sources,
         skipped_symlinks,
         skipped_special_files,
-    )
+    )?;
+    Ok(resolved_root)
 }
 
 #[cfg(not(unix))]
 fn scan_platform(
-    canon_root: &Path,
-    hooks: &ScanHooks<'_>,
-    sources: &mut BTreeMap<String, Vec<u8>>,
-    skipped_symlinks: &mut Vec<String>,
-    skipped_special_files: &mut Vec<String>,
-) -> Result<(), SnapshotScanError> {
-    fn walk_win(
-        root: &Path,
-        cur: &Path,
-        rel_prefix: &str,
-        hooks: &ScanHooks<'_>,
-        sources: &mut BTreeMap<String, Vec<u8>>,
-        skipped_symlinks: &mut Vec<String>,
-        skipped_special_files: &mut Vec<String>,
-    ) -> Result<(), SnapshotScanError> {
-        let rd = fs::read_dir(cur).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                SnapshotScanError::ConcurrentMutation {
-                    path: rel_prefix.to_string(),
-                }
-            } else {
-                SnapshotScanError::UnreadableEntry {
-                    path: rel_prefix.to_string(),
-                    source,
-                }
-            }
-        })?;
-        let mut entries = Vec::new();
-        for ent_res in rd {
-            let ent = ent_res.map_err(|source| SnapshotScanError::UnreadableEntry {
-                path: rel_prefix.to_string(),
-                source,
-            })?;
-            let fname = ent.file_name();
-            let Some(name_str) = fname.to_str() else {
-                return Err(SnapshotScanError::NonUtf8Path {
-                    path: rel_prefix.to_string(),
-                });
-            };
-            entries.push((name_str.to_string(), ent.path()));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-        for (name, p) in entries {
-            let rel_path = if rel_prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            let meta = fs::symlink_metadata(&p).map_err(|source| {
-                if source.kind() == std::io::ErrorKind::NotFound {
-                    SnapshotScanError::ConcurrentMutation {
-                        path: rel_path.clone(),
-                    }
-                } else {
-                    SnapshotScanError::UnreadableEntry {
-                        path: rel_path.clone(),
-                        source,
-                    }
-                }
-            })?;
-            if meta.file_type().is_symlink() {
-                skipped_symlinks.push(rel_path);
-                continue;
-            }
-            if meta.is_dir() {
-                if IGNORED_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                if let Some(cb) = hooks.on_before_open {
-                    cb(&rel_path);
-                }
-                walk_win(
-                    root,
-                    &p,
-                    &rel_path,
-                    hooks,
-                    sources,
-                    skipped_symlinks,
-                    skipped_special_files,
-                )?;
-            } else if meta.is_file() {
-                if !(name.ends_with(".py") || name.ends_with(".pyi")) {
-                    continue;
-                }
-                if let Some(cb) = hooks.on_before_open {
-                    cb(&rel_path);
-                }
-                let mut opts = fs::OpenOptions::new();
-                opts.read(true);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-                    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-                }
-                let mut file = opts.open(&p).map_err(|source| {
-                    if source.kind() == std::io::ErrorKind::NotFound {
-                        SnapshotScanError::ConcurrentMutation {
-                            path: rel_path.clone(),
-                        }
-                    } else {
-                        SnapshotScanError::UnreadableEntry {
-                            path: rel_path.clone(),
-                            source,
-                        }
-                    }
-                })?;
-                let hmeta = file.metadata().map_err(|source| {
-                    SnapshotScanError::UnreadableEntry {
-                        path: rel_path.clone(),
-                        source,
-                    }
-                })?;
-                if hmeta.file_type().is_symlink() || !hmeta.is_file() {
-                    return Err(SnapshotScanError::ConcurrentMutation { path: rel_path });
-                }
-                let mut bytes = Vec::with_capacity(hmeta.len() as usize);
-                file.read_to_end(&mut bytes).map_err(|source| {
-                    SnapshotScanError::UnreadableEntry {
-                        path: rel_path.clone(),
-                        source,
-                    }
-                })?;
-                sources.insert(rel_path, bytes);
-            } else {
-                skipped_special_files.push(rel_path);
-            }
-        }
-        Ok(())
-    }
-
-    walk_win(
-        canon_root,
-        canon_root,
-        "",
-        hooks,
-        sources,
-        skipped_symlinks,
-        skipped_special_files,
-    )
+    _root: &Path,
+    _hooks: &ScanHooks<'_>,
+    _sources: &mut BTreeMap<String, Vec<u8>>,
+    _skipped_symlinks: &mut Vec<String>,
+    _skipped_special_files: &mut Vec<String>,
+) -> Result<PathBuf, SnapshotScanError> {
+    Err(SnapshotScanError::UnsupportedPlatformNoFollow(
+        "fail-closed O_NOFOLLOW worktree scanning requires Unix".to_string(),
+    ))
 }

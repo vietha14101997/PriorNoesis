@@ -4,7 +4,6 @@ use crate::csr::{
     JEVIDX_FORMAT_VERSION,
 };
 use crate::ir::IrInvariantError;
-use crate::mmap_view::MmapCsrView;
 use crate::python_ir::PythonGraphBuilder;
 use crate::scanner::{
     scan_python_worktree_digest_only, scan_python_worktree_with_hooks, ScanHooks,
@@ -78,6 +77,8 @@ pub enum PublishError {
     WorktreeMutatedDuringBuild { attempts: usize },
     #[error("injected pre-commit fault at '{stage}'")]
     InjectedPreCommitFault { stage: &'static str },
+    #[error("generation ID overflow (reached u64::MAX)")]
+    GenerationIdOverflow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,14 +164,17 @@ impl GraphPublisher {
                 if attempts == 1 {
                     if let Some(ref em) = existing_manifest {
                         if manifest_matches_for_reuse(em, &pre_snap.digest)
-                            && MmapCsrView::open_for_manifest(&layout, em).is_ok()
+                            && OwnedCsrView::open_for_manifest(&layout, em).is_ok()
                         {
                             return Ok(PublishResult {
                                 outcome: PublishOutcome::ReusedExisting {
                                     generation_id: em.generation_id,
                                     manifest: em.clone(),
                                 },
-                                durability: DurabilityStatus::Confirmed,
+                                durability: DurabilityStatus::UnconfirmedReuse {
+                                    reason: "reused existing manifest without new dir_sync"
+                                        .to_string(),
+                                },
                                 gc_report: GcReport::default(),
                             });
                         }
@@ -180,7 +184,10 @@ impl GraphPublisher {
                 // Step 4: Allocate monotonic generation ID (including pre-cleanup .tmp max), clean stale .tmp under lock
                 let max_on_disk = max_on_disk_generation_including_tmp(&layout)?;
                 let valid_manifest_gen = existing_manifest.as_ref().map_or(0, |m| m.generation_id);
-                let next_gen = valid_manifest_gen.max(max_on_disk).saturating_add(1);
+                let next_gen = valid_manifest_gen
+                    .max(max_on_disk)
+                    .checked_add(1)
+                    .ok_or(PublishError::GenerationIdOverflow)?;
                 let _ = cleanup_stale_tmp_under_lock(&layout)?;
 
                 let builder = PythonGraphBuilder::build_full_from_map(&pre_snap.sources)?;
@@ -319,15 +326,19 @@ impl GraphPublisher {
             final_tuple
         }; // <-- Step 7a: Release `build.lock` BEFORE running Safe GC!
 
-        if let Some(cb) = hooks.on_stage.as_mut() {
-            let _ = cb(PublishStageHook::BeforePostLockGc);
-        }
-
-        // Step 7b: Post-lock Safe GC (P1-GC-2A4-01)
-        let gc_report = if let Some(gc_fn) = hooks.on_post_lock_gc_override.as_mut() {
-            gc_fn(&layout, published_gen_for_gc, opts.keep_recent_generations)
+        // Step 7b: Post-lock Safe GC (P1-GC-2A4-01 + P0-PUB-2A4-02-R1)
+        // Run GC ONLY after confirmed publication durability.
+        let gc_report = if matches!(durability, DurabilityStatus::Confirmed) {
+            if let Some(cb) = hooks.on_stage.as_mut() {
+                let _ = cb(PublishStageHook::BeforePostLockGc);
+            }
+            if let Some(gc_fn) = hooks.on_post_lock_gc_override.as_mut() {
+                gc_fn(&layout, published_gen_for_gc, opts.keep_recent_generations)
+            } else {
+                gc_old_generations(&layout, published_gen_for_gc, opts.keep_recent_generations)
+            }
         } else {
-            gc_old_generations(&layout, published_gen_for_gc, opts.keep_recent_generations)
+            GcReport::default()
         };
 
         Ok(PublishResult {

@@ -45,13 +45,13 @@ tree-sitter = "0.25"
 tree-sitter-python = "0.25"
 zeroize = "1.8"
 
-jev-core = { path = "crates/jev-core" }
-jev-storage = { path = "crates/jev-storage" }
-jev-symbol = { path = "crates/jev-symbol" }
-jev-judgment = { path = "crates/jev-judgment" }
-jev-client = { path = "crates/jev-client" }
-jev-graph = { path = "crates/jev-graph" }
-jev-locate = { path = "crates/jev-locate" }
-jev-memory = { path = "crates/jev-memory" }
-jev-anchor = { path = "crates/jev-anchor" }
-jev-hooks = { path = "crates/jev-hooks" }
+jev-core = { version = "2.0.0-alpha.0", path = "crates/jev-core" }
+jev-storage = { version = "2.0.0-alpha.0", path = "crates/jev-storage" }
+jev-symbol = { version = "2.0.0-alpha.0", path = "crates/jev-symbol" }
+jev-judgment = { version = "2.0.0-alpha.0", path = "crates/jev-judgment" }
+jev-client = { version = "2.0.0-alpha.0", path = "crates/jev-client" }
+jev-graph = { version = "2.0.0-alpha.0", path = "crates/jev-graph" }
+jev-locate = { version = "2.0.0-alpha.0", path = "crates/jev-locate" }
+jev-memory = { version = "2.0.0-alpha.0", path = "crates/jev-memory" }
+jev-anchor = { version = "2.0.0-alpha.0", path = "crates/jev-anchor" }
+jev-hooks = { version = "2.0.0-alpha.0", path = "crates/jev-hooks" }

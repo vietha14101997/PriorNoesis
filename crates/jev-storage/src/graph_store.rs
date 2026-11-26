@@ -10,6 +10,7 @@ pub const MAX_MANIFEST_BYTES: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DurabilityStatus {
     Confirmed,
+    UnconfirmedReuse { reason: String },
     DirSyncFailed { message: String },
 }
 
@@ -114,6 +115,9 @@ impl GraphWorktreeLayout {
     }
 
     pub fn ensure_dirs(&self) -> Result<(), StorageError> {
+        if let Some(graphs_dir) = self.worktree_dir.parent() {
+            ensure_strict_private_dir(graphs_dir)?;
+        }
         ensure_strict_private_dir(&self.worktree_dir)?;
         ensure_strict_private_dir(&self.snapshots_dir)?;
         Ok(())
@@ -152,11 +156,9 @@ impl GraphWorktreeLayout {
         }
         #[cfg(not(unix))]
         {
-            match open_nofollow_regular_readonly(&self.manifest_file) {
-                Ok(f) => Ok(Some(f)),
-                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            }
+            Err(StorageError::UnsupportedPlatform(
+                "descriptor-anchored no-follow manifest open requires Unix".to_string(),
+            ))
         }
     }
 
@@ -172,7 +174,10 @@ impl GraphWorktreeLayout {
         }
         #[cfg(not(unix))]
         {
-            open_nofollow_regular_readonly(&self.snapshots_dir.join(name))
+            let _ = name;
+            Err(StorageError::UnsupportedPlatform(
+                "descriptor-anchored no-follow snapshot open requires Unix".to_string(),
+            ))
         }
     }
 
@@ -249,7 +254,19 @@ fn open_worktree_leaf_nofollow(
             }
             return Err(StorageError::Io(err));
         }
-        Some(unsafe { OwnedFd::from_raw_fd(sub_raw) })
+        let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_raw) };
+        let sub_file = unsafe { File::from_raw_fd(sub_fd.as_raw_fd()) };
+        let sub_meta_res = sub_file.metadata();
+        std::mem::forget(sub_file);
+        let sub_meta = sub_meta_res?;
+        if sub_meta.uid() != uid || (sub_meta.mode() & 0o077) != 0 {
+            return Err(StorageError::UnsafePath(format!(
+                "snapshots dir under {} has unsafe ownership/permissions {:o}",
+                worktree_dir.display(),
+                sub_meta.mode() & 0o777
+            )));
+        }
+        Some(sub_fd)
     } else {
         None
     };
@@ -280,6 +297,23 @@ fn open_worktree_leaf_nofollow(
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(StorageError::UnsafePath(format!(
             "cache file '{leaf_name}' is not a regular file"
+        )));
+    }
+    if meta.uid() != uid {
+        return Err(StorageError::UnsafePath(format!(
+            "cache file '{leaf_name}' is not owned by current user"
+        )));
+    }
+    let mode_bits = meta.mode() & 0o777;
+    if subdir == Some("snapshots") {
+        if (mode_bits & 0o277) != 0 {
+            return Err(StorageError::UnsafePath(format!(
+                "snapshot file '{leaf_name}' has unsafe mode {mode_bits:04o} (expected read-only 0400)"
+            )));
+        }
+    } else if (mode_bits & 0o077) != 0 {
+        return Err(StorageError::UnsafePath(format!(
+            "manifest file '{leaf_name}' has unsafe mode {mode_bits:04o} (expected 0600)"
         )));
     }
     Ok(file)
@@ -315,130 +349,154 @@ fn parse_gen_filename(name: &str, ext: &str) -> Option<u64> {
 
 /// Ensure directory tree exists with creation-time 0700 permissions on Unix and no symlink traversal.
 pub fn ensure_strict_private_dir(path: &Path) -> Result<(), StorageError> {
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        cur.push(comp);
-        if matches!(
-            comp,
-            std::path::Component::Prefix(_) | std::path::Component::RootDir
-        ) {
-            continue;
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    // Allow OS-provided root aliases (e.g. /var -> /private/var on macOS) only if
-                    // we aren't inside a user-controlled cache leaf; fail closed on non-dir targets.
-                    if !cur.is_dir() {
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        return Err(StorageError::UnsupportedPlatform(
+            "fail-closed private graph cache directory creation requires Unix".to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mut cur = PathBuf::new();
+        for comp in path.components() {
+            cur.push(comp);
+            if matches!(
+                comp,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            ) {
+                continue;
+            }
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        // Allow OS-provided root aliases (e.g. /var -> /private/var on macOS) only if
+                        // we aren't inside a user-controlled cache leaf; fail closed on non-dir targets.
+                        if !cur.is_dir() {
+                            return Err(StorageError::UnsafePath(format!(
+                                "cache path component {} is a symlink to non-directory",
+                                cur.display()
+                            )));
+                        }
+                    } else if !meta.is_dir() {
                         return Err(StorageError::UnsafePath(format!(
-                            "cache path component {} is a symlink to non-directory",
+                            "cache path component {} is not a directory",
                             cur.display()
                         )));
                     }
-                } else if !meta.is_dir() {
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mut builder = fs::DirBuilder::new();
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    match builder.create(&cur) {
+                        Ok(()) => {}
+                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(ce) => return Err(StorageError::Io(ce)),
+                    }
+                }
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
+
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StorageError::UnsafePath(format!(
+                    "target directory {} is not a real directory",
+                    path.display()
+                )));
+            }
+            let uid = unsafe { libc::geteuid() };
+            if meta.uid() != uid {
+                return Err(StorageError::UnsafePath(format!(
+                    "directory {} is not owned by current user",
+                    path.display()
+                )));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                let after = fs::symlink_metadata(path)?;
+                if (after.mode() & 0o077) != 0 {
                     return Err(StorageError::UnsafePath(format!(
-                        "cache path component {} is not a directory",
-                        cur.display()
+                        "failed to enforce 0700 permissions on {}",
+                        path.display()
                     )));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                match builder.create(&cur) {
-                    Ok(()) => {}
-                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(ce) => return Err(StorageError::Io(ce)),
-                }
-            }
-            Err(e) => return Err(StorageError::Io(e)),
         }
-    }
 
+        Ok(())
+    }
+}
+
+/// Open a regular file read-only without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
+pub fn open_nofollow_regular_readonly(path: &Path) -> Result<File, StorageError> {
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(StorageError::UnsupportedPlatform(
+            "fail-closed no-follow regular file open requires Unix".to_string(),
+        ))
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(StorageError::UnsafePath(format!(
-                "target directory {} is not a real directory",
+                "path {} is not a regular file",
                 path.display()
             )));
         }
         let uid = unsafe { libc::geteuid() };
         if meta.uid() != uid {
             return Err(StorageError::UnsafePath(format!(
-                "directory {} is not owned by current user",
+                "path {} is not owned by current user",
                 path.display()
             )));
         }
-        if (meta.mode() & 0o077) != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            let after = fs::symlink_metadata(path)?;
-            if (after.mode() & 0o077) != 0 {
-                return Err(StorageError::UnsafePath(format!(
-                    "failed to enforce 0700 permissions on {}",
-                    path.display()
-                )));
-            }
-        }
+        Ok(file)
     }
-
-    Ok(())
-}
-
-/// Open a regular file read-only without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
-pub fn open_nofollow_regular_readonly(path: &Path) -> Result<File, StorageError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(StorageError::UnsafePath(format!(
-            "path {} is not a regular file",
-            path.display()
-        )));
-    }
-    Ok(file)
 }
 
 /// Create a private temporary file (`O_CREAT | O_EXCL`, `0600` on Unix, no-follow).
 pub fn create_private_tmp_file(path: &Path) -> Result<File, StorageError> {
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).read(true).write(true);
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(StorageError::UnsupportedPlatform(
+            "fail-closed private temporary file creation requires Unix".to_string(),
+        ))
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).read(true).write(true);
         opts.mode(0o600);
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        Ok(opts.open(path)?)
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    Ok(opts.open(path)?)
 }
 
 /// Mark a finalized snapshot file read-only (`0400` on Unix) before syncing and renaming.
 pub fn finalize_readonly_file(file: &File) -> Result<(), StorageError> {
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(StorageError::UnsupportedPlatform(
+            "fail-closed read-only snapshot finalization requires Unix".to_string(),
+        ))
+    }
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -446,9 +504,9 @@ pub fn finalize_readonly_file(file: &File) -> Result<(), StorageError> {
         if rc != 0 {
             return Err(StorageError::Io(std::io::Error::last_os_error()));
         }
+        file.sync_all()?;
+        Ok(())
     }
-    file.sync_all()?;
-    Ok(())
 }
 
 /// Fsync a directory to persist rename/unlink metadata on POSIX.
@@ -461,12 +519,15 @@ pub fn sync_dir(dir: &Path) -> Result<(), StorageError> {
         opts.custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let d = opts.open(dir)?;
         d.sync_all()?;
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
+        Err(StorageError::UnsupportedPlatform(
+            "durable directory fsync requires Unix".to_string(),
+        ))
     }
-    Ok(())
 }
 
 pub struct PreparedManifestTmp(tempfile::NamedTempFile);
@@ -476,17 +537,24 @@ pub fn prepare_manifest_tmp(
     worktree_dir: &Path,
     manifest_bytes: &[u8],
 ) -> Result<PreparedManifestTmp, StorageError> {
-    let mut named = tempfile::Builder::new()
-        .prefix(".manifest.json.tmp.")
-        .tempfile_in(worktree_dir)?;
+    #[cfg(not(unix))]
+    {
+        let _ = (worktree_dir, manifest_bytes);
+        Err(StorageError::UnsupportedPlatform(
+            "fail-closed manifest preparation requires Unix".to_string(),
+        ))
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut named = tempfile::Builder::new()
+            .prefix(".manifest.json.tmp.")
+            .tempfile_in(worktree_dir)?;
         fs::set_permissions(named.path(), fs::Permissions::from_mode(0o600))?;
+        named.write_all(manifest_bytes)?;
+        named.as_file().sync_all()?;
+        Ok(PreparedManifestTmp(named))
     }
-    named.write_all(manifest_bytes)?;
-    named.as_file().sync_all()?;
-    Ok(PreparedManifestTmp(named))
 }
 
 /// Atomic Commit Point: replace `manifest.json` with prepared temporary file (`persist` = atomic replace).
@@ -494,8 +562,18 @@ pub fn commit_manifest_tmp(
     tmp: PreparedManifestTmp,
     manifest_path: &Path,
 ) -> Result<(), StorageError> {
-    tmp.0.persist(manifest_path).map_err(|e| StorageError::Io(e.error))?;
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = (tmp, manifest_path);
+        Err(StorageError::UnsupportedPlatform(
+            "atomic manifest commit requires Unix".to_string(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        tmp.0.persist(manifest_path).map_err(|e| StorageError::Io(e.error))?;
+        Ok(())
+    }
 }
 
 /// Post-commit durability confirmation (`sync_dir` on worktree directory).
@@ -715,6 +793,11 @@ mod tests {
         // Valid manifest at gen 4, keep_recent = 2 -> retains {4, 3}, deletes {1, 2}
         let m4 = sample_manifest(4);
         fs::write(&layout.manifest_file, m4.to_bounded_json_bytes().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&layout.manifest_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         // Simulated Windows ERROR_SHARING_VIOLATION (OS error 32) on gen-000001.jev
         let r1 = gc_old_generations_with_unlink(&layout, 4, 2, |p| {

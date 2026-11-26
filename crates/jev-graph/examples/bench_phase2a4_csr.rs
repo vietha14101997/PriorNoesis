@@ -115,7 +115,7 @@ fn bench_worktree(name: &str, worktree: &Path, warmup: usize, runs: usize) -> Va
     let mut hdr_samples = Vec::with_capacity(runs);
     for i in 0..(warmup + runs) {
         let t0 = Instant::now();
-        let (_mmap, _hdr) = MmapCsrView::open_latest_header_only(&layout).unwrap();
+        let (_mmap, _hdr) = unsafe { MmapCsrView::open_latest_header_only(&layout) }.unwrap();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if i >= warmup {
             hdr_samples.push(ms);
@@ -125,14 +125,14 @@ fn bench_worktree(name: &str, worktree: &Path, warmup: usize, runs: usize) -> Va
     let mut full_open_samples = Vec::with_capacity(runs);
     for i in 0..(warmup + runs) {
         let t0 = Instant::now();
-        let _view = MmapCsrView::open_latest(&layout).unwrap();
+        let _view = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if i >= warmup {
             full_open_samples.push(ms);
         }
     }
 
-    let view = MmapCsrView::open_latest(&layout).unwrap();
+    let view = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
     let sample_keys: Vec<String> = ir.nodes.keys().take(20).cloned().collect();
     let sample_files: Vec<String> = ir.files.keys().take(10).cloned().collect();
 
@@ -221,9 +221,24 @@ fn main() {
         bench_worktree("synthetic_200_modules", syn200_dir.path(), 2, 10),
     );
 
+    let git_out = |arg: &str| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", arg])
+            .output()
+            .expect("git rev-parse");
+        assert!(out.status.success(), "git rev-parse {arg} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let code_sha = git_out("HEAD");
+    let code_tree_sha = git_out("HEAD^{tree}");
+
     let payload = json!({
         "schema_version": 1,
         "phase": "2A.4",
+        "code_sha": code_sha,
+        "code_tree_sha": code_tree_sha,
         "conventions": {
             "median_ms": "conventional even-count average (sorted[n/2 - 1] + sorted[n/2]) / 2.0",
             "p95_ms": "nearest-rank ceil(0.95 * n) - 1"

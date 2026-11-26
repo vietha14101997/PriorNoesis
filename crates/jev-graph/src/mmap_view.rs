@@ -3,12 +3,14 @@ use crate::csr::{
     archived_lookup_symbol, archived_outgoing_compact_edges, archived_outgoing_edges,
     archived_search_terms, archived_source_revision, archived_symbols_in_file, decode_preamble,
     validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
-    ManifestExpectation, SnapshotValidationError, PREAMBLE_SIZE,
+    ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
 use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHit};
 use jev_storage::{open_nofollow_regular_readonly, GraphManifest, GraphWorktreeLayout, StorageError};
 use jev_symbol::NodeId;
 use memmap2::{Mmap, MmapOptions};
+use rkyv::util::AlignedVec;
+use std::io::Read;
 use std::path::Path;
 use thiserror::Error;
 
@@ -102,12 +104,20 @@ const _: () = {
 
 impl MmapCsrView {
     /// Lock-free reader open with bounded `MAX_READER_GC_RETRIES = 3` GC-race retry.
-    pub fn open_latest(layout: &GraphWorktreeLayout) -> Result<Self, GraphOpenError> {
-        Self::open_latest_with_hook(layout, || {})
+    ///
+    /// # Safety
+    /// Callers must guarantee that the backing snapshot file is never mutated or truncated
+    /// while the returned `MmapCsrView` is alive. External mutation or truncation of an active
+    /// memory mapping causes Rust Undefined Behavior (`SIGBUS` or torn reads). For a safe,
+    /// non-`mmap` alternative, use [`OwnedCsrView::open_latest`].
+    pub unsafe fn open_latest(layout: &GraphWorktreeLayout) -> Result<Self, GraphOpenError> {
+        unsafe { Self::open_latest_with_hook(layout, || {}) }
     }
 
     #[doc(hidden)]
-    pub fn open_latest_with_hook<F>(
+    /// # Safety
+    /// Same immutability requirement as [`MmapCsrView::open_latest`].
+    pub unsafe fn open_latest_with_hook<F>(
         layout: &GraphWorktreeLayout,
         mut on_after_manifest: F,
     ) -> Result<Self, GraphOpenError>
@@ -123,7 +133,7 @@ impl MmapCsrView {
             last_path = manifest.snapshot_file.clone();
             on_after_manifest();
 
-            match Self::open_for_manifest(layout, &manifest) {
+            match unsafe { Self::open_for_manifest(layout, &manifest) } {
                 Ok(view) => return Ok(view),
                 Err(GraphOpenError::Io(e))
                 | Err(GraphOpenError::Storage(StorageError::Io(e)))
@@ -141,7 +151,10 @@ impl MmapCsrView {
     }
 
     /// Open and validate a specific manifest's snapshot file using descriptor-anchored no-follow open.
-    pub fn open_for_manifest(
+    ///
+    /// # Safety
+    /// Same immutability requirement as [`MmapCsrView::open_latest`].
+    pub unsafe fn open_for_manifest(
         layout: &GraphWorktreeLayout,
         manifest: &GraphManifest,
     ) -> Result<Self, GraphOpenError> {
@@ -186,7 +199,10 @@ impl MmapCsrView {
     }
 
     /// Fast O(1) preamble header check on the latest published snapshot (for benchmark comparison).
-    pub fn open_latest_header_only(
+    ///
+    /// # Safety
+    /// Same immutability requirement as [`MmapCsrView::open_latest`].
+    pub unsafe fn open_latest_header_only(
         layout: &GraphWorktreeLayout,
     ) -> Result<(Mmap, IndexHeader), GraphOpenError> {
         let Some(manifest) = layout.read_manifest()? else {
@@ -216,6 +232,120 @@ impl MmapCsrView {
 
     pub fn incoming_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
         archived_incoming_compact_edges(self.archived(), node)
+    }
+}
+
+impl OwnedCsrView {
+    /// Safe, non-`mmap`, bounded snapshot open with GC-race retry.
+    pub fn open_latest(layout: &GraphWorktreeLayout) -> Result<Self, GraphOpenError> {
+        Self::open_latest_with_hook(layout, || {})
+    }
+
+    #[doc(hidden)]
+    pub fn open_latest_with_hook<F>(
+        layout: &GraphWorktreeLayout,
+        mut on_after_manifest: F,
+    ) -> Result<Self, GraphOpenError>
+    where
+        F: FnMut(),
+    {
+        let mut last_path = String::new();
+        for attempt in 0..=MAX_READER_GC_RETRIES {
+            let Some(manifest) = layout.read_manifest()? else {
+                return Err(GraphOpenError::NotPublished);
+            };
+            let _ = layout.resolve_snapshot_path(&manifest.snapshot_file)?;
+            last_path = manifest.snapshot_file.clone();
+            on_after_manifest();
+
+            match Self::open_for_manifest(layout, &manifest) {
+                Ok(view) => return Ok(view),
+                Err(GraphOpenError::Io(e))
+                | Err(GraphOpenError::Storage(StorageError::Io(e)))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    if attempt == MAX_READER_GC_RETRIES {
+                        return Err(GraphOpenError::GcRaceExhausted { last_path });
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(GraphOpenError::GcRaceExhausted { last_path })
+    }
+
+    /// Safe, non-`mmap`, bounded read & validation of a manifest's snapshot file.
+    pub fn open_for_manifest(
+        layout: &GraphWorktreeLayout,
+        manifest: &GraphManifest,
+    ) -> Result<Self, GraphOpenError> {
+        Self::open_for_manifest_with_max_bytes(layout, manifest, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// Safe, non-`mmap`, bounded read & validation with an explicit maximum byte budget.
+    pub fn open_for_manifest_with_max_bytes(
+        layout: &GraphWorktreeLayout,
+        manifest: &GraphManifest,
+        max_bytes: u64,
+    ) -> Result<Self, GraphOpenError> {
+        let expectation = manifest_to_expectation(manifest)?;
+        let file = layout.open_snapshot_nofollow(&manifest.snapshot_file)?;
+        let file_len = file.metadata()?.len();
+        Self::from_reader_bounded(file, Some(file_len), max_bytes, Some(&expectation))
+    }
+
+    /// Safe, non-`mmap`, bounded streaming read into a single `AlignedVec<16>` buffer.
+    pub fn from_reader_bounded<R: Read>(
+        reader: R,
+        advertised_len: Option<u64>,
+        max_bytes: u64,
+        expectation: Option<&ManifestExpectation>,
+    ) -> Result<Self, GraphOpenError> {
+        let effective_max = max_bytes.min(MAX_SNAPSHOT_BYTES);
+        if let Some(len) = advertised_len {
+            if len < PREAMBLE_SIZE as u64 || len > effective_max {
+                return Err(GraphOpenError::Validation(
+                    SnapshotValidationError::InvalidFileSize {
+                        actual: len,
+                        min: PREAMBLE_SIZE as u64,
+                        max: effective_max,
+                    },
+                ));
+            }
+        }
+        let initial_cap = advertised_len
+            .unwrap_or(0)
+            .min(16 * 1024 * 1024) as usize;
+        let mut aligned = AlignedVec::<16>::with_capacity(initial_cap);
+        let mut limited = reader.take(effective_max.saturating_add(1));
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = limited.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if (aligned.len() as u64).saturating_add(n as u64) > effective_max {
+                return Err(GraphOpenError::Validation(
+                    SnapshotValidationError::InvalidFileSize {
+                        actual: (aligned.len() as u64).saturating_add(n as u64),
+                        min: PREAMBLE_SIZE as u64,
+                        max: effective_max,
+                    },
+                ));
+            }
+            aligned.extend_from_slice(&chunk[..n]);
+        }
+        if (aligned.len() as u64) < PREAMBLE_SIZE as u64 {
+            return Err(GraphOpenError::Validation(
+                SnapshotValidationError::InvalidFileSize {
+                    actual: aligned.len() as u64,
+                    min: PREAMBLE_SIZE as u64,
+                    max: effective_max,
+                },
+            ));
+        }
+        Ok(Self::from_aligned_bytes(aligned, expectation)?)
     }
 }
 
@@ -329,7 +459,13 @@ mod tests {
         };
         let snap = compile_graph_ir_to_csr(&ir, meta).unwrap();
         let (bytes, hdr) = serialize_framed_snapshot(&snap).unwrap();
-        std::fs::write(layout.snapshot_path(1), &bytes).unwrap();
+        let snap_path = layout.snapshot_path(1);
+        std::fs::write(&snap_path, &bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
         let manifest = GraphManifest {
             schema_version: 1,
             generation_id: 1,
@@ -348,10 +484,21 @@ mod tests {
             ast_coverage_bps: hdr.ast_coverage_bps,
         };
         std::fs::write(&layout.manifest_file, manifest.to_bounded_json_bytes().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&layout.manifest_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
 
-        let view = MmapCsrView::open_latest(&layout).unwrap();
+        let view = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
         assert_eq!(view.generation_id(), "gen-000001");
         assert_eq!(view.node_count(), 1);
-        assert_eq!(view.file_capability("m.py"), Some(cap));
+        assert_eq!(view.file_capability("m.py"), Some(cap.clone()));
+
+        let owned = OwnedCsrView::open_latest(&layout).unwrap();
+        assert_eq!(owned.generation_id(), "gen-000001");
+        assert_eq!(owned.node_count(), 1);
+        assert_eq!(owned.file_capability("m.py"), Some(cap));
     }
 }

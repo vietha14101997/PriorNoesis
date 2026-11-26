@@ -1035,10 +1035,16 @@ pub fn validate_framed_snapshot<'a>(
     }
 
     // Validate nodes inside each file's partition
+    let mut file_has_module_node = vec![false; file_count];
     for (fid, f) in archived.files.iter().enumerate() {
         let ns = f.node_range.0.to_native() as usize;
         let ne = f.node_range.1.to_native() as usize;
         let fpath = file_paths[fid];
+        let is_python_file = matches!(
+            f.kind,
+            k if k == (FileKind::Python as u8) || k == (FileKind::PythonStub as u8)
+        );
+        let expected_module_ck = format!("{fpath}::<module>#module");
         let mut prev_ck: Option<&str> = None;
         let mut file_node_count = 0usize;
 
@@ -1103,6 +1109,14 @@ pub fn validate_framed_snapshot<'a>(
                     community_count,
                 });
             }
+            if (sym_key.kind == "module" || sym_key.name == "<module>" || lbl == "<module>")
+                && !n.is_file_node
+            {
+                return Err(SnapshotValidationError::InvalidModuleNode {
+                    node: global_nid,
+                    reason: format!("spoofed module node '{ck}' with is_file_node=false"),
+                });
+            }
             if n.is_file_node {
                 file_node_count += 1;
                 if file_node_count > 1 {
@@ -1111,10 +1125,16 @@ pub fn validate_framed_snapshot<'a>(
                         reason: format!("multiple is_file_node entries in file '{fpath}'"),
                     });
                 }
-                if sym_key.kind != "module" || sym_key.name != "<module>" || lbl != "<module>" {
+                if sym_key.kind != "module"
+                    || sym_key.name != "<module>"
+                    || lbl != "<module>"
+                    || ck != expected_module_ck
+                {
                     return Err(SnapshotValidationError::InvalidModuleNode {
                         node: global_nid,
-                        reason: format!("module node '{ck}' has unexpected kind/name/label"),
+                        reason: format!(
+                            "module node '{ck}' has unexpected kind/name/label (expected '{expected_module_ck}')"
+                        ),
                     });
                 }
                 if n.ast_fp != [0u8; 8] {
@@ -1125,6 +1145,16 @@ pub fn validate_framed_snapshot<'a>(
                 }
             }
         }
+
+        if is_python_file && file_node_count != 1 {
+            return Err(SnapshotValidationError::InvalidModuleNode {
+                node: ns,
+                reason: format!(
+                    "Python file '{fpath}' has {file_node_count} module nodes (expected exactly 1)"
+                ),
+            });
+        }
+        file_has_module_node[fid] = file_node_count == 1;
     }
 
     // Validate out_edges & in_edges per-node strict sorting + full 5-tuple multiset symmetry
@@ -1250,6 +1280,11 @@ pub fn validate_framed_snapshot<'a>(
             if (fid as usize) >= file_count {
                 return Err(SnapshotValidationError::InvalidPostings(format!(
                     "posting file_id {fid} >= file_count {file_count}"
+                )));
+            }
+            if !file_has_module_node[fid as usize] {
+                return Err(SnapshotValidationError::InvalidPostings(format!(
+                    "posting file_id {fid} has no valid module node"
                 )));
             }
             if let Some(pf) = prev_fid {
@@ -1485,10 +1520,9 @@ pub(crate) fn archived_search_terms(
         if ns == ne {
             continue;
         }
-        let target_nid = (ns..ne)
-            .find(|&nid| archived.nodes[nid as usize].is_file_node)
-            .unwrap_or(ns);
-        hits.push((NodeId(target_nid), score));
+        if let Some(target_nid) = (ns..ne).find(|&nid| archived.nodes[nid as usize].is_file_node) {
+            hits.push((NodeId(target_nid), score));
+        }
     }
 
     hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
@@ -1529,9 +1563,30 @@ pub struct OwnedCsrView {
 
 impl OwnedCsrView {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotValidationError> {
+        Self::from_bytes_with_expectation(bytes, None)
+    }
+
+    pub fn from_bytes_with_expectation(
+        bytes: &[u8],
+        expectation: Option<&ManifestExpectation>,
+    ) -> Result<Self, SnapshotValidationError> {
+        if (bytes.len() as u64) > MAX_SNAPSHOT_BYTES {
+            return Err(SnapshotValidationError::InvalidFileSize {
+                actual: bytes.len() as u64,
+                min: PREAMBLE_SIZE as u64,
+                max: MAX_SNAPSHOT_BYTES,
+            });
+        }
         let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
         aligned.extend_from_slice(bytes);
-        let (header, _) = validate_framed_snapshot(&aligned, None)?;
+        Self::from_aligned_bytes(aligned, expectation)
+    }
+
+    pub fn from_aligned_bytes(
+        aligned: AlignedVec<16>,
+        expectation: Option<&ManifestExpectation>,
+    ) -> Result<Self, SnapshotValidationError> {
+        let (header, _) = validate_framed_snapshot(&aligned, expectation)?;
         let generation_id = format!("gen-{:06}", header.generation_id);
         let source_revision = archived_source_revision(&header);
         Ok(Self {

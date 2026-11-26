@@ -117,7 +117,7 @@ fn p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search() {
     assert!(matches!(res.outcome, PublishOutcome::Published { generation_id: 1, .. }));
 
     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
-    let view = MmapCsrView::open_latest(&layout).unwrap();
+    let view = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
     let ir = PythonGraphBuilder::try_build_full_from_dir(&ws).unwrap().into_graph();
 
     assert_eq!(view.generation_id(), "gen-000001");
@@ -167,7 +167,7 @@ fn p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search() {
         let r2 = GraphPublisher::publish_worktree(&scripts, &g2, &PublishOptions::default()).unwrap();
         assert!(matches!(r2.outcome, PublishOutcome::Published { generation_id: 1, .. }));
         let l2 = GraphPublisher::layout_for_worktree(&scripts, &g2).unwrap();
-        let v2 = MmapCsrView::open_latest(&l2).unwrap();
+        let v2 = unsafe { MmapCsrView::open_latest(&l2) }.unwrap();
         let ir2 = PythonGraphBuilder::try_build_full_from_dir(&scripts).unwrap().into_graph();
         assert_eq!(v2.node_count(), ir2.nodes.len());
         assert_eq!(
@@ -423,14 +423,14 @@ fn p2a4_t09_manifest_tampering_and_path_traversal() {
     let mut m = layout.read_manifest().unwrap().unwrap();
     m.snapshot_file = "../evil.jev".to_string();
     fs::write(&layout.manifest_file, serde_json::to_vec(&m).unwrap()).unwrap();
-    assert!(MmapCsrView::open_latest(&layout).is_err());
+    assert!(unsafe { MmapCsrView::open_latest(&layout) }.is_err());
 
     // Tamper manifest payload_blake3 -> rejected at Stage 2
     m.snapshot_file = "snapshots/gen-000001.jev".to_string();
     m.payload_blake3 = "f".repeat(64);
     fs::write(&layout.manifest_file, serde_json::to_vec(&m).unwrap()).unwrap();
     assert!(matches!(
-        MmapCsrView::open_latest(&layout),
+        unsafe { MmapCsrView::open_latest(&layout) },
         Err(GraphOpenError::Validation(
             SnapshotValidationError::ManifestPreambleMismatch("payload_blake3")
         ))
@@ -555,27 +555,27 @@ fn p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults()
     // Mutate workspace for gen-2 and kill subprocess during .tmp write (T14)
     fs::write(ws.join("app.py"), "def v2():\n    return 2\n").unwrap();
     spawn_crash_child("after_tmp", &ws, &graphs);
-    let view_after_t14 = MmapCsrView::open_latest(&layout).unwrap();
+    let view_after_t14 = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
     assert_eq!(view_after_t14.generation_id(), "gen-000001");
     assert!(view_after_t14.lookup_symbol("app.py::v1#function").is_some());
 
     // Kill subprocess after .jev rename BEFORE manifest.json commit (T15)
     spawn_crash_child("after_rename", &ws, &graphs);
-    let view_after_t15 = MmapCsrView::open_latest(&layout).unwrap();
+    let view_after_t15 = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
     assert_eq!(view_after_t15.generation_id(), "gen-000001");
     assert!(view_after_t15.lookup_symbol("app.py::v1#function").is_some());
 
     // Next build allocates monotonic gen-4 (since T14 left gen-2.tmp -> T15 allocated gen-3.jev pre-manifest)
     let r3 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
     assert!(matches!(r3.outcome, PublishOutcome::Published { generation_id: 4, .. }));
-    let view3 = MmapCsrView::open_latest(&layout).unwrap();
+    let view3 = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
     assert_eq!(view3.generation_id(), "gen-000004");
     assert!(view3.lookup_symbol("app.py::v2#function").is_some());
 
     // Mutate workspace and kill subprocess AFTER manifest.json commit (T16)
     fs::write(ws.join("app.py"), "def v4():\n    return 4\n").unwrap();
     spawn_crash_child("after_manifest", &ws, &graphs);
-    let view4 = MmapCsrView::open_latest(&layout).unwrap();
+    let view4 = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
     assert_eq!(view4.generation_id(), "gen-000005");
     assert!(view4.lookup_symbol("app.py::v4#function").is_some());
 
@@ -603,13 +603,17 @@ fn p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults()
         Err(PublishError::InjectedPreCommitFault { .. })
     ));
     assert_eq!(
-        MmapCsrView::open_latest(&layout).unwrap().generation_id(),
+        unsafe { MmapCsrView::open_latest(&layout) }.unwrap().generation_id(),
         "gen-000005"
     );
 
-    let mut post_gc_cb = |_l: &GraphWorktreeLayout, _g: u64, _k: usize| GcReport {
-        warnings: vec!["simulated_gc_warning".to_string()],
-        ..Default::default()
+    let mut post_gc_called = false;
+    let mut post_gc_cb = |_l: &GraphWorktreeLayout, _g: u64, _k: usize| {
+        post_gc_called = true;
+        GcReport {
+            warnings: vec!["simulated_gc_warning".to_string()],
+            ..Default::default()
+        }
     };
     let mut post_hooks = PublishHooks {
         on_stage: None,
@@ -636,13 +640,39 @@ fn p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults()
         post_res.durability,
         DurabilityStatus::DirSyncFailed { .. }
     ));
+    assert!(!post_gc_called, "DirSyncFailed must skip GC hook invocation");
+    assert!(post_res.gc_report.warnings.is_empty());
     assert_eq!(
-        post_res.gc_report.warnings,
+        unsafe { MmapCsrView::open_latest(&layout) }.unwrap().generation_id(),
+        "gen-000007"
+    );
+
+    // Separate confirmed-publication GC warning case: warning is surfaced without rolling back gen-8
+    fs::write(ws.join("a.py"), "def f(x):\n    return x + 8\n").unwrap();
+    let mut confirmed_gc_cb = |_l: &GraphWorktreeLayout, _g: u64, _k: usize| GcReport {
+        warnings: vec!["simulated_gc_warning".to_string()],
+        ..Default::default()
+    };
+    let mut confirmed_hooks = PublishHooks {
+        on_stage: None,
+        on_post_commit_dir_sync_override: None,
+        on_post_lock_gc_override: Some(&mut confirmed_gc_cb),
+    };
+    let confirmed_res = GraphPublisher::publish_worktree_with_hooks(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut confirmed_hooks,
+    )
+    .unwrap();
+    assert_eq!(confirmed_res.durability, DurabilityStatus::Confirmed);
+    assert_eq!(
+        confirmed_res.gc_report.warnings,
         vec!["simulated_gc_warning".to_string()]
     );
     assert_eq!(
-        MmapCsrView::open_latest(&layout).unwrap().generation_id(),
-        "gen-000007"
+        unsafe { MmapCsrView::open_latest(&layout) }.unwrap().generation_id(),
+        "gen-000008"
     );
 }
 
@@ -666,7 +696,7 @@ fn p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable() {
     let lock_ino_1 = file_inode(&layout.lock_file);
 
     // Reader holds gen-1 mapped across 4 more publishes (keep_recent=2 -> gen-1 is GC'd)
-    let reader_gen1 = MmapCsrView::open_latest(&layout).unwrap();
+    let reader_gen1 = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
     assert_eq!(reader_gen1.generation_id(), "gen-000001");
 
     for g in 2..=5 {
@@ -727,12 +757,12 @@ fn p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries() {
     fs::write(&layout.manifest_file, fake_m.to_bounded_json_bytes().unwrap()).unwrap();
 
     let mut calls = 0usize;
-    let recovered = MmapCsrView::open_latest_with_hook(&layout, || {
+    let recovered = unsafe { MmapCsrView::open_latest_with_hook(&layout, || {
         calls += 1;
         if calls == 2 {
             fs::write(&layout.manifest_file, real_m2.to_bounded_json_bytes().unwrap()).unwrap();
         }
-    })
+    }) }
     .unwrap();
     assert_eq!(recovered.generation_id(), "gen-000002");
     assert_eq!(calls, 3);
@@ -740,7 +770,7 @@ fn p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries() {
     // Exhausted retries -> GcRaceExhausted
     fs::write(&layout.manifest_file, fake_m.to_bounded_json_bytes().unwrap()).unwrap();
     assert!(matches!(
-        MmapCsrView::open_latest(&layout),
+        unsafe { MmapCsrView::open_latest(&layout) },
         Err(GraphOpenError::GcRaceExhausted { .. })
     ));
 }
@@ -815,7 +845,7 @@ fn p2a4_t19_bounded_pre_post_snapshot_consistency_retries() {
         Err(PublishError::WorktreeMutatedDuringBuild { attempts: 3 })
     ));
     assert_eq!(
-        MmapCsrView::open_latest(&layout).unwrap().generation_id(),
+        unsafe { MmapCsrView::open_latest(&layout) }.unwrap().generation_id(),
         "gen-000002"
     );
 }
@@ -883,6 +913,7 @@ fn p2a4_t21_t27_symlink_fifo_and_deterministic_toctou_mutation() {
     };
     let hooks = ScanHooks {
         on_before_open: Some(&cb),
+        ..ScanHooks::default()
     };
     let toctou_err = scan_python_worktree_with_hooks(&ws2, &hooks).unwrap_err();
     assert!(matches!(
@@ -1032,7 +1063,7 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
     let g_auth = tmp.path().join("g_auth");
     GraphPublisher::publish_worktree(&auth_dir, &g_auth, &PublishOptions::default()).unwrap();
     let l_auth = GraphPublisher::layout_for_worktree(&auth_dir, &g_auth).unwrap();
-    let v_auth = MmapCsrView::open_latest(&l_auth).unwrap();
+    let v_auth = unsafe { MmapCsrView::open_latest(&l_auth) }.unwrap();
     let ir_auth = PythonGraphBuilder::try_build_full_from_dir(&auth_dir)
         .unwrap()
         .into_graph();
@@ -1129,7 +1160,7 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
 
         GraphPublisher::publish_worktree(&repo, &rgraphs, &PublishOptions::default()).unwrap();
         let rl = GraphPublisher::layout_for_worktree(&repo, &rgraphs).unwrap();
-        let rv = MmapCsrView::open_latest(&rl).unwrap();
+        let rv = unsafe { MmapCsrView::open_latest(&rl) }.unwrap();
         assert_eq!(rv.source_revision(), Some(expected_hex.as_str()));
     }
 
@@ -1155,7 +1186,7 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
     assert!(c2.wait_with_output().unwrap().status.success());
     let mp_layout = GraphPublisher::layout_for_worktree(&mp_ws, &mp_graphs).unwrap();
     assert_eq!(
-        MmapCsrView::open_latest(&mp_layout).unwrap().generation_id(),
+        unsafe { MmapCsrView::open_latest(&mp_layout) }.unwrap().generation_id(),
         "gen-000001"
     );
 
@@ -1183,7 +1214,7 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
         let decoy = tmp.path().join("decoy.json");
         fs::write(&decoy, b"{}").unwrap();
         symlink(&decoy, &sym_layout.manifest_file).unwrap();
-        assert!(MmapCsrView::open_latest(&sym_layout).is_err());
+        assert!(unsafe { MmapCsrView::open_latest(&sym_layout) }.is_err());
         assert!(GraphPublisher::publish_worktree(&sym_ws, &sym_graphs, &PublishOptions::default()).is_err());
     }
 
@@ -1220,6 +1251,7 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
             &fifo_ws,
             &ScanHooks {
                 on_before_open: Some(&cb_fifo),
+        ..ScanHooks::default()
             },
         )
         .unwrap_err();
@@ -1241,6 +1273,7 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
             &dir_ws,
             &ScanHooks {
                 on_before_open: Some(&cb_dir),
+        ..ScanHooks::default()
             },
         )
         .unwrap_err();
@@ -1260,9 +1293,491 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
             &del_ws,
             &ScanHooks {
                 on_before_open: Some(&cb_del),
+        ..ScanHooks::default()
             },
         )
         .unwrap_err();
         assert!(matches!(err_del, SnapshotScanError::ConcurrentMutation { .. }));
     }
+}
+
+#[test]
+fn p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen() {
+    use jev_graph::publish::PublishStageHook;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.py"), "def f():\n    return 1\n").unwrap();
+
+    let opts = PublishOptions {
+        keep_recent_generations: 1,
+        ..PublishOptions::default()
+    };
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &opts).unwrap();
+    assert!(matches!(r1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+
+    // 1) Real GC retention check (no GC override) under DirSyncFailed
+    fs::write(ws.join("a.py"), "def f():\n    return 2\n").unwrap();
+    let mut stage_hooks = PublishHooks {
+        on_stage: None,
+        on_post_commit_dir_sync_override: Some(DurabilityStatus::DirSyncFailed {
+            message: "simulated dir_sync failure".to_string(),
+        }),
+        on_post_lock_gc_override: None,
+    };
+    let r2 = GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut stage_hooks)
+        .unwrap();
+    assert!(matches!(r2.durability, DurabilityStatus::DirSyncFailed { .. }));
+    assert!(
+        layout.snapshots_dir.join("gen-000001.jev").exists(),
+        "gen-1 must be retained when DirSyncFailed skips real GC"
+    );
+    assert!(layout.snapshots_dir.join("gen-000002.jev").exists());
+
+    // 2) Separate callback non-invocation check (both BeforePostLockGc & on_post_lock_gc_override)
+    fs::write(ws.join("a.py"), "def f():\n    return 3\n").unwrap();
+    let pre_gc_hook_called = AtomicBool::new(false);
+    let gc_override_called = AtomicBool::new(false);
+    let mut stage_cb = |stage: PublishStageHook| {
+        if stage == PublishStageHook::BeforePostLockGc {
+            pre_gc_hook_called.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    };
+    let mut gc_cb = |_l: &GraphWorktreeLayout, _g: u64, _k: usize| {
+        gc_override_called.store(true, Ordering::SeqCst);
+        GcReport::default()
+    };
+    let mut cb_hooks = PublishHooks {
+        on_stage: Some(&mut stage_cb),
+        on_post_commit_dir_sync_override: Some(DurabilityStatus::DirSyncFailed {
+            message: "simulated dir_sync failure 2".to_string(),
+        }),
+        on_post_lock_gc_override: Some(&mut gc_cb),
+    };
+    let r3 =
+        GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut cb_hooks).unwrap();
+    assert!(matches!(r3.durability, DurabilityStatus::DirSyncFailed { .. }));
+    assert!(!pre_gc_hook_called.load(Ordering::SeqCst));
+    assert!(!gc_override_called.load(Ordering::SeqCst));
+
+    // 3) Separate confirmed publication GC-warning test
+    fs::write(ws.join("a.py"), "def f():\n    return 4\n").unwrap();
+    let mut warn_cb = |_l: &GraphWorktreeLayout, _g: u64, _k: usize| GcReport {
+        warnings: vec!["confirmed_gc_warning".to_string()],
+        ..Default::default()
+    };
+    let mut warn_hooks = PublishHooks {
+        on_stage: None,
+        on_post_commit_dir_sync_override: None,
+        on_post_lock_gc_override: Some(&mut warn_cb),
+    };
+    let r4 = GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut warn_hooks)
+        .unwrap();
+    assert_eq!(r4.durability, DurabilityStatus::Confirmed);
+    assert_eq!(r4.gc_report.warnings, vec!["confirmed_gc_warning".to_string()]);
+}
+
+#[test]
+fn p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+
+    let opts = PublishOptions {
+        keep_recent_generations: 1,
+        ..PublishOptions::default()
+    };
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &opts).unwrap();
+    assert_eq!(r1.durability, DurabilityStatus::Confirmed);
+
+    // Add a synthetic older-style gen-1 retention check to verify reuse does not invoke GC
+    fs::write(ws.join("a.py"), "x = 2\n").unwrap();
+    let mut fail_hooks = PublishHooks {
+        on_stage: None,
+        on_post_commit_dir_sync_override: Some(DurabilityStatus::DirSyncFailed {
+            message: "keep gen-1".to_string(),
+        }),
+        on_post_lock_gc_override: None,
+    };
+    let _r2 = GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut fail_hooks)
+        .unwrap();
+    assert!(layout.snapshots_dir.join("gen-000001.jev").exists());
+
+    // Now reuse gen-2 without changing sources -> must report UnconfirmedReuse and skip GC
+    let gc_called = AtomicBool::new(false);
+    let mut gc_cb = |_l: &GraphWorktreeLayout, _g: u64, _k: usize| {
+        gc_called.store(true, Ordering::SeqCst);
+        GcReport::default()
+    };
+    let mut reuse_hooks = PublishHooks {
+        on_stage: None,
+        on_post_commit_dir_sync_override: None,
+        on_post_lock_gc_override: Some(&mut gc_cb),
+    };
+    let r3 =
+        GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut reuse_hooks).unwrap();
+    assert!(matches!(
+        r3.outcome,
+        PublishOutcome::ReusedExisting { generation_id: 2, .. }
+    ));
+    assert!(matches!(
+        r3.durability,
+        DurabilityStatus::UnconfirmedReuse { .. }
+    ));
+    assert!(!gc_called.load(Ordering::SeqCst));
+    assert!(layout.snapshots_dir.join("gen-000001.jev").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn p2a4_h3_scanner_rejects_symlink_parent_root_toctou_and_path_collisions() {
+    use jev_graph::scanner::scan_python_worktree;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let real_parent = tmp.path().join("real_parent");
+    let real_ws = real_parent.join("ws");
+    fs::create_dir_all(&real_ws).unwrap();
+    fs::write(real_ws.join("a.py"), "x = 1\n").unwrap();
+
+    // 1) Static symlinked parent
+    let link_parent = tmp.path().join("link_parent");
+    symlink(&real_parent, &link_parent).unwrap();
+    assert!(scan_python_worktree(&link_parent.join("ws")).is_err());
+
+    // 2) Static symlinked root
+    let link_ws = tmp.path().join("link_ws");
+    symlink(&real_ws, &link_ws).unwrap();
+    assert!(scan_python_worktree(&link_ws).is_err());
+
+    // 3) TOCTOU parent replacement via on_before_root_component
+    let rparent = tmp.path().join("race_parent");
+    let rws = rparent.join("ws");
+    let outside = tmp.path().join("outside_parent");
+    fs::create_dir_all(&rws).unwrap();
+    fs::create_dir_all(outside.join("ws")).unwrap();
+    fs::write(outside.join("ws/a.py"), "x = 1\n").unwrap();
+    let swapped_parent = AtomicBool::new(false);
+    let cb_parent = |comp: &str| {
+        if comp.ends_with("/race_parent") && !swapped_parent.swap(true, Ordering::SeqCst) {
+            let _ = fs::remove_dir_all(&rparent);
+            let _ = symlink(&outside, &rparent);
+        }
+    };
+    let err_parent = scan_python_worktree_with_hooks(
+        &rws,
+        &ScanHooks {
+            on_before_root_component: Some(&cb_parent),
+            ..ScanHooks::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err_parent, SnapshotScanError::RootOpenFailed { .. }));
+
+    // 4) TOCTOU root replacement via on_before_root_component
+    let rroot_parent = tmp.path().join("race_root_parent");
+    let rroot = rroot_parent.join("ws");
+    fs::create_dir_all(&rroot).unwrap();
+    fs::write(rroot.join("a.py"), "x = 1\n").unwrap();
+    let swapped_root = AtomicBool::new(false);
+    let cb_root = |comp: &str| {
+        if comp.ends_with("/race_root_parent/ws") && !swapped_root.swap(true, Ordering::SeqCst) {
+            let _ = fs::remove_dir_all(&rroot);
+            let _ = symlink(&real_ws, &rroot);
+        }
+    };
+    let err_root = scan_python_worktree_with_hooks(
+        &rroot,
+        &ScanHooks {
+            on_before_root_component: Some(&cb_root),
+            ..ScanHooks::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err_root, SnapshotScanError::RootOpenFailed { .. }));
+
+    // 5) Path normalization mismatch / collision (literal backslash + leading space)
+    let norm_ws = tmp.path().join("norm_ws");
+    fs::create_dir_all(norm_ws.join("a")).unwrap();
+    fs::write(norm_ws.join("a/b.py"), "x = 1\n").unwrap();
+    fs::write(norm_ws.join("a\\b.py"), "x = 2\n").unwrap();
+    let err_norm = scan_python_worktree(&norm_ws).unwrap_err();
+    assert!(matches!(
+        err_norm,
+        SnapshotScanError::PathNormalizationCollision { .. }
+    ));
+
+    let space_ws = tmp.path().join("space_ws");
+    fs::create_dir_all(&space_ws).unwrap();
+    fs::write(space_ws.join(" a.py"), "x = 1\n").unwrap();
+    let err_space = scan_python_worktree(&space_ws).unwrap_err();
+    assert!(matches!(
+        err_space,
+        SnapshotScanError::PathNormalizationCollision { .. }
+    ));
+
+    // 6) Valid control
+    let ok = scan_python_worktree(&real_ws).unwrap();
+    assert!(ok.sources.contains_key("a.py"));
+}
+
+#[cfg(unix)]
+#[test]
+fn p2a4_h4_owned_view_parity_permissions_and_bounded_reads() {
+    use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.py"), "def foo():\n    return 1\n").unwrap();
+
+    let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let manifest = match res.outcome {
+        PublishOutcome::Published { manifest, .. } => manifest,
+        _ => unreachable!(),
+    };
+
+    // 1) OwnedCsrView parity with unsafe MmapCsrView
+    let mmap_view = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
+    let owned_view = OwnedCsrView::open_latest(&layout).unwrap();
+    assert_eq!(owned_view.generation_id(), mmap_view.generation_id());
+    assert_eq!(owned_view.node_count(), mmap_view.node_count());
+    assert_eq!(owned_view.edge_count(), mmap_view.edge_count());
+
+    // 2) Bounded read rejection: pre-allocation (metadata > max_bytes) and mid-stream (advertised_len = None)
+    let err_pre = OwnedCsrView::open_for_manifest_with_max_bytes(&layout, &manifest, 256)
+        .err()
+        .expect("pre-allocation bound must fail");
+    assert!(matches!(
+        err_pre,
+        GraphOpenError::Validation(SnapshotValidationError::InvalidFileSize { .. })
+    ));
+
+    let raw = fs::read(layout.snapshot_path(1)).unwrap();
+    let err_stream = OwnedCsrView::from_reader_bounded(Cursor::new(raw), None, 256, None)
+        .err()
+        .expect("mid-stream bound must fail");
+    assert!(matches!(
+        err_stream,
+        GraphOpenError::Validation(SnapshotValidationError::InvalidFileSize { .. })
+    ));
+
+    // 3) Reject 0o644 and 0o600 .jev snapshot permissions
+    let snap_path = layout.snapshot_path(1);
+    fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(OwnedCsrView::open_latest(&layout).is_err());
+    assert!(unsafe { MmapCsrView::open_latest(&layout) }.is_err());
+
+    fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(OwnedCsrView::open_latest(&layout).is_err());
+    fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+    // 4) Reject 0o755 snapshots_dir and 0o644 manifest.json
+    fs::set_permissions(&layout.snapshots_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(OwnedCsrView::open_latest(&layout).is_err());
+    fs::set_permissions(&layout.snapshots_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fs::set_permissions(&layout.manifest_file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(OwnedCsrView::open_latest(&layout).is_err());
+    fs::set_permissions(&layout.manifest_file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(OwnedCsrView::open_latest(&layout).is_ok());
+}
+
+#[test]
+fn p2a4_h5_module_node_and_posting_target_validation() {
+    let mut sources = BTreeMap::new();
+    sources.insert("a.py".to_string(), b"def alpha_fn():\n    return 1\n".to_vec());
+    sources.insert("b.py".to_string(), b"def beta_fn():\n    return 2\n".to_vec());
+    sources.insert("c.py".to_string(), b"def gamma_fn():\n    return 3\n".to_vec());
+    let builder = PythonGraphBuilder::build_full_from_map(&sources).unwrap();
+    let base_snap = compile_graph_ir_to_csr(
+        builder.graph(),
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0x22u8; 16],
+            built_at_unix: 1,
+        },
+    )
+    .unwrap();
+
+    // 1) .py with 0 module nodes -> InvalidModuleNode
+    let mut s_no_mod = base_snap.clone();
+    for n in &mut s_no_mod.nodes {
+        n.is_file_node = false;
+    }
+    let b1 = reframe_with_valid_outer_checksums(s_no_mod);
+    assert!(matches!(
+        validate_framed_snapshot(&b1, None),
+        Err(SnapshotValidationError::InvalidModuleNode { .. })
+    ));
+
+    // 2) .pyi (FileKind::PythonStub) with 0 module nodes -> InvalidModuleNode
+    let mut s_stub_no_mod = base_snap.clone();
+    s_stub_no_mod.files[0].kind = 2; // FileKind::PythonStub
+    for n in &mut s_stub_no_mod.nodes {
+        n.is_file_node = false;
+    }
+    let b2 = reframe_with_valid_outer_checksums(s_stub_no_mod);
+    assert!(matches!(
+        validate_framed_snapshot(&b2, None),
+        Err(SnapshotValidationError::InvalidModuleNode { .. })
+    ));
+
+    // 3) Spoofed module node (kind == "module" / label == "<module>" with is_file_node = false)
+    let mut s_spoof = base_snap.clone();
+    let lbl_off = s_spoof.string_arena.len() as u32;
+    s_spoof.string_arena.extend_from_slice(b"<module>");
+    if let Some(n) = s_spoof.nodes.iter_mut().find(|n| !n.is_file_node) {
+        n.label_off = lbl_off;
+        n.label_len = 8;
+    }
+    let b3 = reframe_with_valid_outer_checksums(s_spoof);
+    assert!(matches!(
+        validate_framed_snapshot(&b3, None),
+        Err(SnapshotValidationError::InvalidModuleNode { .. })
+    ));
+
+    // 4) Wrong canonical module key (e.g. a.py::other#module marked is_file_node = true)
+    let mut s_bad_ck = base_snap.clone();
+    let bad_ck_off = s_bad_ck.string_arena.len() as u32;
+    let bad_ck = b"a.py::other#module";
+    s_bad_ck.string_arena.extend_from_slice(bad_ck);
+    if let Some(n) = s_bad_ck.nodes.iter_mut().find(|n| n.is_file_node) {
+        n.canonical_key_off = bad_ck_off;
+        n.canonical_key_len = bad_ck.len() as u16;
+    }
+    let b4 = reframe_with_valid_outer_checksums(s_bad_ck);
+    assert!(matches!(
+        validate_framed_snapshot(&b4, None),
+        Err(SnapshotValidationError::InvalidModuleNode { .. })
+    ));
+
+    // 5) Invalid posting target (FileKind::Unknown with 0 module nodes referenced by posting_file_ids)
+    let mut s_bad_post = base_snap.clone();
+    s_bad_post.files[0].kind = 0; // FileKind::Unknown
+    let term_off = s_bad_post.string_arena.len() as u32;
+    s_bad_post.string_arena.extend_from_slice(b"zzz_post_term");
+    s_bad_post.terms = vec![(term_off, 13)];
+    s_bad_post.term_idf_q16 = vec![65536];
+    s_bad_post.posting_offsets = vec![0, 1];
+    s_bad_post.posting_file_ids = vec![0];
+    s_bad_post.posting_scores_q16 = vec![100];
+    let fn_ck_off = s_bad_post.string_arena.len() as u32;
+    let fn_ck = b"a.py::aa_not_mod#function";
+    s_bad_post.string_arena.extend_from_slice(fn_ck);
+    let fn_lbl_off = s_bad_post.string_arena.len() as u32;
+    let fn_lbl = b"aa_not_mod";
+    s_bad_post.string_arena.extend_from_slice(fn_lbl);
+    for n in &mut s_bad_post.nodes[s_bad_post.files[0].node_range.0 as usize..s_bad_post.files[0].node_range.1 as usize] {
+        if n.is_file_node {
+            n.is_file_node = false;
+            n.canonical_key_off = fn_ck_off;
+            n.canonical_key_len = fn_ck.len() as u16;
+            n.label_off = fn_lbl_off;
+            n.label_len = fn_lbl.len() as u16;
+        }
+    }
+    let b5 = reframe_with_valid_outer_checksums(s_bad_post);
+    let err5 = validate_framed_snapshot(&b5, None).err();
+    assert!(
+        matches!(err5, Some(SnapshotValidationError::InvalidPostings(_))),
+        "expected InvalidPostings, got {err5:?}"
+    );
+
+    // 6) Valid .py + .pyi control where search_terms returns exact module node IDs
+    let mut ctrl_sources = BTreeMap::new();
+    ctrl_sources.insert("a.py".to_string(), b"def alpha_fn():\n    return 1\n".to_vec());
+    ctrl_sources.insert("b.pyi".to_string(), b"def beta_stub() -> int: ...\n".to_vec());
+    let ctrl_builder = PythonGraphBuilder::build_full_from_map(&ctrl_sources).unwrap();
+    let mut ctrl_snap = compile_graph_ir_to_csr(
+        ctrl_builder.graph(),
+        CsrHeaderMetadata {
+            generation_id: 2,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0x33u8; 16],
+            built_at_unix: 2,
+        },
+    )
+    .unwrap();
+    let off_alpha = ctrl_snap.string_arena.len() as u32;
+    ctrl_snap.string_arena.extend_from_slice(b"alpha");
+    ctrl_snap.terms = vec![(off_alpha, 5)];
+    ctrl_snap.term_idf_q16 = vec![65536];
+    ctrl_snap.posting_offsets = vec![0, 1];
+    ctrl_snap.posting_file_ids = vec![0];
+    ctrl_snap.posting_scores_q16 = vec![4095];
+    let ctrl_bytes = reframe_with_valid_outer_checksums(ctrl_snap);
+    let ctrl_view = OwnedCsrView::from_bytes(&ctrl_bytes).unwrap();
+    let hits = ctrl_view.search_terms(&["alpha".to_string()], 5);
+    assert_eq!(hits.len(), 1);
+    let mod_a = ctrl_view.lookup_symbol("a.py::<module>#module").unwrap();
+    assert_eq!(hits[0].node_id, mod_a.id);
+}
+
+#[cfg(unix)]
+#[test]
+fn p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot() {
+    use jev_graph::csr::JEVIDX_FORMAT_VERSION;
+    use jev_graph::{CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER};
+    use jev_storage::GraphManifest;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    layout.ensure_dirs().unwrap();
+
+    let snap_bytes = b"pre-seeded-max-gen-snapshot-bytes";
+    let snap_path = layout.snapshot_path(u64::MAX);
+    fs::write(&snap_path, snap_bytes).unwrap();
+    fs::set_permissions(&snap_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let manifest = GraphManifest {
+        schema_version: 1,
+        generation_id: u64::MAX,
+        snapshot_file: format!("snapshots/gen-{}.jev", u64::MAX),
+        format_version: JEVIDX_FORMAT_VERSION,
+        abi_flags: CURRENT_ABI_FLAGS,
+        builder_semantics_ver: CURRENT_BUILDER_SEMANTICS_VER,
+        payload_blake3: "00".repeat(32),
+        git_oid_len: 0,
+        git_head_oid_hex: String::new(),
+        dirty_sig_hex: "00".repeat(16),
+        built_at_unix: 1,
+        file_count: 1,
+        node_count: 1,
+        edge_count: 0,
+        ast_coverage_bps: 10000,
+    };
+    let manifest_bytes = manifest.to_bounded_json_bytes().unwrap();
+    fs::write(&layout.manifest_file, &manifest_bytes).unwrap();
+    fs::set_permissions(&layout.manifest_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default())
+        .expect_err("u64::MAX must fail with GenerationIdOverflow");
+    assert!(matches!(err, PublishError::GenerationIdOverflow));
+
+    assert_eq!(fs::read(&layout.manifest_file).unwrap(), manifest_bytes);
+    assert_eq!(fs::read(&snap_path).unwrap(), snap_bytes);
 }

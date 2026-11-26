@@ -45,13 +45,31 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo check -p jev-graph --no-default-features
 
 echo ""
-echo "--- [4/10] ADR-004 check: jev-symbol/jev-memory/jev-anchor/jev-hooks MUST NOT depend on tree-sitter or rkyv ---"
+echo "--- [4/10] ADR-004 & memmap2 dependency boundary check ---"
 for crate in jev-symbol jev-memory jev-anchor jev-hooks; do
     if cargo tree -p "$crate" | grep -E 'tree-sitter|rkyv'; then
         echo "ERROR: $crate must not depend on tree-sitter or rkyv!"
         exit 1
     fi
 done
+python3 - <<'PY'
+import json, subprocess, sys
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
+resolve_nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+pkg_by_id = {p["id"]: p for p in meta["packages"]}
+memmap2_ids = {p["id"] for p in meta["packages"] if p["name"] == "memmap2"}
+allowed_memmap2_dependents = {"jev-graph", "gix-ref"}
+actual_dependents = set()
+for nid, node in resolve_nodes.items():
+    for dep in node.get("deps", []):
+        if dep["pkg"] in memmap2_ids:
+            actual_dependents.add(pkg_by_id[nid]["name"])
+unexpected = actual_dependents - allowed_memmap2_dependents
+if unexpected:
+    print(f"ERROR: Unexpected direct dependents of memmap2: {sorted(unexpected)}", file=sys.stderr)
+    sys.exit(1)
+print(f"MEMMAP2_DEPENDENTS_VERIFIED: {sorted(actual_dependents)}")
+PY
 echo "ADR004_BOUNDARIES_CLEAN"
 
 echo ""
@@ -68,11 +86,43 @@ fi
 echo "OFFLINE_TREE_CLEAN"
 
 echo ""
-echo "--- [7/10] cargo deny check licenses sources ---"
-cargo deny check licenses sources
+echo "--- [7/10] cargo deny check licenses bans sources & external wildcard guard ---"
+cargo deny check licenses bans sources
+python3 - <<'PY'
+import json, pathlib, subprocess, sys
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
+ws_root = pathlib.Path(meta["workspace_root"]).resolve()
+ws_members = set(meta["workspace_members"])
+bad = []
+for pkg in meta["packages"]:
+    src_pkg = pkg.get("source")
+    if src_pkg and src_pkg.startswith("git+"):
+        bad.append((pkg["name"], "<resolved>", "", src_pkg))
+    if pkg["id"] not in ws_members:
+        continue
+    for dep in pkg.get("dependencies", []):
+        req = dep.get("req", "")
+        src = dep.get("source")
+        path = dep.get("path")
+        if dep["name"].startswith("jev-"):
+            if src is not None or path is None or not pathlib.Path(path).resolve().is_relative_to(ws_root):
+                bad.append((pkg["name"], dep["name"], req, str(path or src)))
+        if src is not None and (req == "*" or req == ""):
+            bad.append((pkg["name"], dep["name"], req, src))
+        if path is not None:
+            p = pathlib.Path(path).resolve()
+            if not p.is_relative_to(ws_root):
+                bad.append((pkg["name"], dep["name"], req, str(p)))
+        if src and src.startswith("git+"):
+            bad.append((pkg["name"], dep["name"], req, src))
+if bad:
+    print(f"ERROR: Disallowed external wildcard/git/out-of-tree dependencies: {bad}", file=sys.stderr)
+    sys.exit(1)
+print("EXTERNAL_DEP_WILDCARD_GUARD_CLEAN")
+PY
 
 echo ""
-echo "--- [8/10] Docs snapshot & frozen v1.3.3 baseline checksums ---"
+echo "--- [8/10] Docs snapshot, frozen v1.3.3 baseline checksums & protected-file scope audit ---"
 (cd "$ROOT_DIR/docs" && shasum -a 256 -c docs_snapshot_manifest.sha256)
 if [ -d "$ROOT_DIR/../jev-suite-installer" ]; then
     (cd "$ROOT_DIR/../jev-suite-installer" && shasum -a 256 -c "$ROOT_DIR/tests/baseline_v1_3_3_manifest.sha256")
@@ -80,6 +130,33 @@ else
     echo "ERROR: missing ../jev-suite-installer with JEV_REQUIRE_EXTERNAL_FIXTURES=1"
     exit 1
 fi
+python3 - <<'PY'
+import subprocess, sys
+base = "a6bdf9b890196661a005edcc528d9bbaa3505077"
+changed = subprocess.check_output(["git", "diff", "--name-only", f"{base}..HEAD"], text=True).splitlines()
+protected_prefixes = (
+    "docs/",
+    "crates/jev-symbol/",
+    "crates/jev-cli/",
+    "crates/jev-locate/",
+    "crates/jev-memory/",
+    "crates/jev-anchor/",
+    "crates/jev-hooks/",
+)
+protected_exact = {
+    "crates/jev-graph/src/ast_v2.rs",
+    "crates/jev-graph/src/python.rs",
+    "crates/jev-graph/src/unified.rs",
+}
+violations = [
+    f for f in changed
+    if f.startswith(protected_prefixes) or f in protected_exact
+]
+if violations:
+    print(f"ERROR: Protected files modified since {base}: {violations}", file=sys.stderr)
+    sys.exit(1)
+print(f"PROTECTED_FILE_SCOPE_CLEAN ({len(changed)} changed files audited)")
+PY
 
 echo ""
 echo "--- [9/10] Phase 2A.3 cross-file regression pass ---"

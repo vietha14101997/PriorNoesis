@@ -92,6 +92,8 @@ pub enum StorageError {
     UnsafePath(String),
     #[error("invalid storage input: {0}")]
     InvalidInput(String),
+    #[error("unsupported platform for fail-closed graph storage: {0}")]
+    UnsupportedPlatform(String),
 }
 
 impl StorageError {
