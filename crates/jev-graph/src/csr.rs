@@ -13,7 +13,7 @@ pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
 pub const JEVIDX_FORMAT_VERSION: u32 = 2;
 pub const PREAMBLE_SIZE: usize = 128;
 pub const MAX_POSTING_SCORE_Q16: u16 = 65_520;
-pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 2;
+pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 3;
 pub const MAX_SNAPSHOT_BYTES: u64 = (u32::MAX as u64) + 128 * 1024 * 1024;
 pub const PHASE_2A4_ABI_SCHEMA_VER_1: u32 = 1 << 8;
 
@@ -365,6 +365,8 @@ pub enum CsrBuildError {
     },
     #[error("missing node key '{0}' during CSR lowering")]
     MissingNodeKey(String),
+    #[error("invalid community assignment: {0}")]
+    InvalidCommunityAssignment(String),
     #[error("rkyv serialization failed: {0}")]
     SerializationFailed(String),
 }
@@ -539,10 +541,19 @@ fn extract_ast_fp_prefix(ast_v2_fp: Option<&str>, has_parse_error: bool, is_modu
     out
 }
 
-/// Compile a validated `GraphIr` into a deterministic `CsrGraphSnapshot`.
+/// Compile a validated `GraphIr` into a deterministic `CsrGraphSnapshot` without communities.
 pub fn compile_graph_ir_to_csr(
     ir: &GraphIr,
     meta: CsrHeaderMetadata,
+) -> Result<CsrGraphSnapshot, CsrBuildError> {
+    compile_graph_ir_to_csr_with_communities(ir, meta, None)
+}
+
+/// Compile a validated `GraphIr` into a deterministic `CsrGraphSnapshot` with optional Leiden communities.
+pub fn compile_graph_ir_to_csr_with_communities(
+    ir: &GraphIr,
+    meta: CsrHeaderMetadata,
+    communities: Option<&crate::leiden::CommunityAssignment>,
 ) -> Result<CsrGraphSnapshot, CsrBuildError> {
     ir.validate_invariants()?;
     if !matches!(meta.git_oid_len, 0 | 20 | 32)
@@ -557,6 +568,37 @@ pub fn compile_graph_ir_to_csr(
     }
 
     let mut string_arena: Vec<u8> = Vec::new();
+    let mut community_names: Vec<(u32, u16)> = Vec::new();
+    let expected_comm_count = if let Some(ca) = communities {
+        if ca.community_names.len() != ca.community_count as usize {
+            return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                "community_names len {} != community_count {}",
+                ca.community_names.len(),
+                ca.community_count
+            )));
+        }
+        if !ir.nodes.is_empty() && ca.community_count == 0 {
+            return Err(CsrBuildError::InvalidCommunityAssignment(
+                "non-empty GraphIr cannot have community_count == 0".to_string(),
+            ));
+        }
+        for (idx, cname) in ca.community_names.iter().enumerate() {
+            if cname.is_empty() {
+                return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                    "empty community name at index {idx}"
+                )));
+            }
+            community_names.push(append_string_checked(
+                &mut string_arena,
+                cname,
+                "community_name",
+            )?);
+        }
+        ca.community_count
+    } else {
+        0
+    };
+
     let mut files: Vec<FileRecord> = Vec::with_capacity(ir.files.len());
     let mut file_capabilities: Vec<CompactFileCapability> = Vec::with_capacity(ir.files.len());
     let mut nodes: Vec<NodeRecord> = Vec::with_capacity(ir.nodes.len());
@@ -604,6 +646,27 @@ pub fn compile_graph_ir_to_csr(
                     ir_node.has_parse_error,
                     is_file_node,
                 );
+                let node_cid = if let Some(ca) = communities {
+                    let cid = ca
+                        .node_communities
+                        .get(&ir_node.canonical_key)
+                        .copied()
+                        .ok_or_else(|| {
+                            CsrBuildError::InvalidCommunityAssignment(format!(
+                                "missing community_id for node '{}'",
+                                ir_node.canonical_key
+                            ))
+                        })?;
+                    if cid == 0 || cid > expected_comm_count {
+                        return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                            "node '{}' community_id {} out of 1..={}",
+                            ir_node.canonical_key, cid, expected_comm_count
+                        )));
+                    }
+                    cid
+                } else {
+                    0
+                };
                 nodes.push(NodeRecord {
                     file_id: fid,
                     canonical_key_off: ck_off,
@@ -614,7 +677,7 @@ pub fn compile_graph_ir_to_csr(
                     rationale_len: rat_len,
                     start_line: ir_node.start_line,
                     end_line: ir_node.end_line,
-                    community_id: 0,
+                    community_id: node_cid,
                     ast_fp,
                     is_file_node,
                 });
@@ -622,11 +685,32 @@ pub fn compile_graph_ir_to_csr(
             }
         }
         let end_node = checked_u32(nodes.len(), "nodes")?;
+        let file_cid = if let Some(ca) = communities {
+            if start_node == end_node {
+                0
+            } else {
+                let cid = ca.file_communities.get(rel_path).copied().ok_or_else(|| {
+                    CsrBuildError::InvalidCommunityAssignment(format!(
+                        "missing community_id for file '{}'",
+                        rel_path
+                    ))
+                })?;
+                if cid == 0 || cid > expected_comm_count {
+                    return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                        "file '{}' community_id {} out of 1..={}",
+                        rel_path, cid, expected_comm_count
+                    )));
+                }
+                cid
+            }
+        } else {
+            0
+        };
         files.push(FileRecord {
             path_off,
             path_len,
             kind: FileKind::from_rel_path(rel_path) as u8,
-            community_id: 0,
+            community_id: file_cid,
             node_range: (start_node, end_node),
         });
     }
@@ -722,7 +806,7 @@ pub fn compile_graph_ir_to_csr(
         posting_offsets: vec![0],
         posting_file_ids: Vec::new(),
         posting_scores_q16: Vec::new(),
-        community_names: Vec::new(),
+        community_names,
     })
 }
 
@@ -1074,7 +1158,12 @@ pub fn validate_framed_snapshot<'a>(
             return Err(SnapshotValidationError::InvalidFileKind(f.kind));
         }
         let cid = f.community_id.to_native();
-        if cid != 0 && (cid as usize) > community_count {
+        let has_nodes = f.node_range.0.to_native() < f.node_range.1.to_native();
+        if (community_count == 0 && cid != 0)
+            || (community_count > 0
+                && ((has_nodes && (cid == 0 || (cid as usize) > community_count))
+                    || (!has_nodes && (cid as usize) > community_count)))
+        {
             return Err(SnapshotValidationError::CommunityIdOutOfBounds {
                 community_id: cid,
                 community_count,
@@ -1191,7 +1280,9 @@ pub fn validate_framed_snapshot<'a>(
                 });
             }
             let ncid = n.community_id.to_native();
-            if ncid != 0 && (ncid as usize) > community_count {
+            if (community_count == 0 && ncid != 0)
+                || (community_count > 0 && (ncid == 0 || (ncid as usize) > community_count))
+            {
                 return Err(SnapshotValidationError::CommunityIdOutOfBounds {
                     community_id: ncid,
                     community_count,
@@ -1641,6 +1732,32 @@ pub(crate) fn archived_file_capability(
     .ok()
 }
 
+pub(crate) fn archived_community_names(archived: &ArchivedCsrGraphSnapshot) -> Vec<String> {
+    archived
+        .community_names
+        .iter()
+        .map(|p| archived_arena_str(archived, p.0.to_native(), p.1.to_native()).to_string())
+        .collect()
+}
+
+pub(crate) fn archived_node_community_id(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+) -> Option<u32> {
+    archived
+        .nodes
+        .get(node.0 as usize)
+        .map(|n| n.community_id.to_native())
+}
+
+pub(crate) fn archived_file_community_id(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> Option<u32> {
+    let fid = archived_find_file_id(archived, rel_path)?;
+    Some(archived.files[fid].community_id.to_native())
+}
+
 /// Safe, non-`mmap`, aligned byte-buffer view for unit/corruption testing and offline inspection.
 pub struct OwnedCsrView {
     buf: AlignedVec<16>,
@@ -1703,6 +1820,18 @@ impl OwnedCsrView {
     pub fn incoming_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
         archived_incoming_compact_edges(self.archived(), node)
     }
+
+    pub fn community_names(&self) -> Vec<String> {
+        archived_community_names(self.archived())
+    }
+
+    pub fn node_community_id(&self, node: NodeId) -> Option<u32> {
+        archived_node_community_id(self.archived(), node)
+    }
+
+    pub fn file_community_id(&self, rel_path: &str) -> Option<u32> {
+        archived_file_community_id(self.archived(), rel_path)
+    }
 }
 
 impl GraphIndexView for OwnedCsrView {
@@ -1744,6 +1873,18 @@ impl GraphIndexView for OwnedCsrView {
 
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {
         archived_file_capability(self.archived(), rel_path)
+    }
+
+    fn community_names(&self) -> Vec<String> {
+        archived_community_names(self.archived())
+    }
+
+    fn node_community_id(&self, node: NodeId) -> Option<u32> {
+        archived_node_community_id(self.archived(), node)
+    }
+
+    fn file_community_id(&self, rel_path: &str) -> Option<u32> {
+        archived_file_community_id(self.archived(), rel_path)
     }
 }
 

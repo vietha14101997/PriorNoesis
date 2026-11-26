@@ -70,6 +70,10 @@ pub struct PublishCacheStats {
     pub files_reparsed: u64,
     pub files_reresolved: u64,
     pub reset_count: u64,
+    pub community_count: u32,
+    pub community_recomputed: bool,
+    pub community_edge_delta: u64,
+    pub community_baseline_edges: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +253,15 @@ pub(crate) fn compute_framed_blob_blake3(
     frame_part(&mut h, b"RFP", resolution_fp.as_bytes());
     frame_part(&mut h, b"PSTS", parse_status.as_bytes());
     frame_part(&mut h, b"COMP", completeness.as_bytes());
+    frame_part(&mut h, b"DATA", payload);
+    hex::encode(h.finalize().as_bytes())
+}
+
+#[allow(dead_code)]
+pub(crate) fn compute_community_state_blake3(worktree_id: &str, payload: &[u8]) -> String {
+    let mut h = blake3::Hasher::new();
+    frame_part(&mut h, b"KIND", b"COMM_STATE_V1");
+    frame_part(&mut h, b"WT", worktree_id.as_bytes());
     frame_part(&mut h, b"DATA", payload);
     hex::encode(h.finalize().as_bytes())
 }
@@ -1017,30 +1030,38 @@ pub struct IrCache;
     feature = "lang-rust"
 ))]
 impl IrCache {
+    #[allow(clippy::type_complexity)]
     pub(crate) fn load_and_hydrate(
         layout: &GraphWorktreeLayout,
         guard: &WorktreeCacheBuildGuard<'_>,
         compat_key: &IrCacheCompatKey,
         limits: IrCacheLimits,
         policy: CachePolicy,
-    ) -> Result<(Option<crate::workspace_ir::WorkspaceGraphBuilder>, CacheLoadOutcome, u64), StorageError>
-    {
+    ) -> Result<
+        (
+            Option<crate::workspace_ir::WorkspaceGraphBuilder>,
+            Option<crate::leiden::CommunityCacheState>,
+            CacheLoadOutcome,
+            u64,
+        ),
+        StorageError,
+    > {
         if policy == CachePolicy::Bypass {
-            return Ok((None, CacheLoadOutcome::Bypassed, 0));
+            return Ok((None, None, CacheLoadOutcome::Bypassed, 0));
         }
 
         let db = match IrCacheDb::open_existing(layout, limits, guard) {
             Ok(Some(db)) => db,
-            Ok(None) => return Ok((None, CacheLoadOutcome::ColdMiss, 0)),
+            Ok(None) => return Ok((None, None, CacheLoadOutcome::ColdMiss, 0)),
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
                 return Err(e.into_storage_error());
             }
-            Err(e) if e.is_busy() => return Ok((None, CacheLoadOutcome::BusyFallback, 0)),
+            Err(e) if e.is_busy() => return Ok((None, None, CacheLoadOutcome::BusyFallback, 0)),
             Err(IrCacheDbError::CapExceeded(_)) => {
-                return Ok((None, CacheLoadOutcome::CapExceededBypass, 0));
+                return Ok((None, None, CacheLoadOutcome::CapExceededBypass, 0));
             }
             Err(IrCacheDbError::TransientIo(_)) => {
-                return Ok((None, CacheLoadOutcome::BusyFallback, 0));
+                return Ok((None, None, CacheLoadOutcome::BusyFallback, 0));
             }
             Err(e) if e.is_corrupt_or_incompatible() => {
                 let outcome = match e {
@@ -1071,12 +1092,12 @@ impl IrCache {
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
                 return Err(e.into_storage_error());
             }
-            Err(e) if e.is_busy() => return Ok((None, CacheLoadOutcome::BusyFallback, 0)),
+            Err(e) if e.is_busy() => return Ok((None, None, CacheLoadOutcome::BusyFallback, 0)),
             Err(IrCacheDbError::CapExceeded(_)) => {
-                return Ok((None, CacheLoadOutcome::CapExceededBypass, 0));
+                return Ok((None, None, CacheLoadOutcome::CapExceededBypass, 0));
             }
             Err(IrCacheDbError::TransientIo(_)) => {
-                return Ok((None, CacheLoadOutcome::BusyFallback, 0));
+                return Ok((None, None, CacheLoadOutcome::BusyFallback, 0));
             }
             Err(IrCacheDbError::InvalidMetadata(_))
             | Err(IrCacheDbError::SchemaVersionMismatch { .. }) => {
@@ -1098,7 +1119,7 @@ impl IrCache {
                 );
             }
         }) else {
-            return Ok((None, CacheLoadOutcome::ColdMiss, 0));
+            return Ok((None, None, CacheLoadOutcome::ColdMiss, 0));
         };
 
         if !compat_key.matches_meta(&snap.meta) {
@@ -1111,10 +1132,42 @@ impl IrCache {
             );
         }
 
+        let comm_wt_id = snap.meta.worktree_id.clone();
+        let comm_b3 = snap.meta.community_state_blake3.clone();
+        let comm_blob = snap.meta.community_state_blob.clone();
+
         match Self::validate_and_hydrate_snapshot(snap, limits) {
-            Ok(builder) => Ok((Some(builder), CacheLoadOutcome::Hit, 0)),
+            Ok(builder) => {
+                // Validate community_state_blob independently: if corrupt, discard ONLY community
+                // state (force fresh Leiden) while keeping independently validated IR reuse intact.
+                let cached_comm = if let (Some(blob), false) = (comm_blob, comm_b3.is_empty()) {
+                    let expected = compute_community_state_blake3(&comm_wt_id, &blob);
+                    if expected == comm_b3 {
+                        let mut acc = 0usize;
+                        match decode_rkyv::<crate::leiden::CommunityCacheState>(
+                            &blob,
+                            limits.max_blob_bytes,
+                            limits.max_total_hydrated_bytes,
+                            &mut acc,
+                        ) {
+                            Ok(cs)
+                                if cs.baseline_node_keys.len()
+                                    == cs.baseline_node_communities.len() =>
+                            {
+                                Some(cs)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok((Some(builder), cached_comm, CacheLoadOutcome::Hit, 0))
+            }
             Err(IrCacheError::CapExceeded(_)) => {
-                Ok((None, CacheLoadOutcome::CapExceededBypass, 0))
+                Ok((None, None, CacheLoadOutcome::CapExceededBypass, 0))
             }
             Err(_) => Self::reset_after_failure(
                 layout,
@@ -1126,23 +1179,31 @@ impl IrCache {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn reset_after_failure(
         layout: &GraphWorktreeLayout,
         guard: &WorktreeCacheBuildGuard<'_>,
         expected_db_dev_ino: Option<(u64, u64)>,
         limits: IrCacheLimits,
         intended_outcome: CacheLoadOutcome,
-    ) -> Result<(Option<crate::workspace_ir::WorkspaceGraphBuilder>, CacheLoadOutcome, u64), StorageError>
-    {
+    ) -> Result<
+        (
+            Option<crate::workspace_ir::WorkspaceGraphBuilder>,
+            Option<crate::leiden::CommunityCacheState>,
+            CacheLoadOutcome,
+            u64,
+        ),
+        StorageError,
+    > {
         match IrCacheDb::try_safe_reset_under_lock(layout, guard, expected_db_dev_ino, limits) {
-            Ok(IrCacheResetOutcome::Reset) => Ok((None, intended_outcome, 1)),
+            Ok(IrCacheResetOutcome::Reset) => Ok((None, None, intended_outcome, 1)),
             Ok(IrCacheResetOutcome::Bypassed { .. }) => {
-                Ok((None, CacheLoadOutcome::UnsafeResetBypass, 0))
+                Ok((None, None, CacheLoadOutcome::UnsafeResetBypass, 0))
             }
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
                 Err(e.into_storage_error())
             }
-            Err(_) => Ok((None, CacheLoadOutcome::UnsafeResetBypass, 0)),
+            Err(_) => Ok((None, None, CacheLoadOutcome::UnsafeResetBypass, 0)),
         }
     }
 
@@ -1266,6 +1327,7 @@ impl IrCache {
         builder: &crate::workspace_ir::WorkspaceGraphBuilder,
         generation_id: u64,
         dirty_sig_hex: &str,
+        community_state: Option<&crate::leiden::CommunityCacheState>,
         limits: IrCacheLimits,
         policy: CachePolicy,
         already_reset: bool,
@@ -1353,6 +1415,18 @@ impl IrCache {
             });
         }
 
+        let (community_state_blake3, community_state_blob) = if let Some(cs) = community_state {
+            match encode_rkyv(cs) {
+                Ok(bytes) if bytes.len() <= limits.max_blob_bytes => {
+                    let b3 = compute_community_state_blake3(&compat_key.worktree_id, &bytes);
+                    (b3, Some(bytes))
+                }
+                _ => (String::new(), None),
+            }
+        } else {
+            (String::new(), None)
+        };
+
         let snap = IrCacheSnapshotData {
             meta: IrCacheMetaRow {
                 worktree_id: compat_key.worktree_id.clone(),
@@ -1367,8 +1441,8 @@ impl IrCache {
                 resolution_profile_id: compat_key.resolution_profile_id,
                 last_generation_id: generation_id,
                 last_dirty_sig_hex: dirty_sig_hex.to_string(),
-                community_state_blake3: String::new(),
-                community_state_blob: None,
+                community_state_blake3,
+                community_state_blob,
                 updated_at_unix: 0,
             },
             manifests,

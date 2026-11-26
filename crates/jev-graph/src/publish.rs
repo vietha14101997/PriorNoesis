@@ -1,12 +1,16 @@
 use crate::csr::{
-    compile_graph_ir_to_csr, serialize_framed_snapshot, CsrBuildError, CsrHeaderMetadata,
-    OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER,
-    JEVIDX_FORMAT_VERSION,
+    compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot, CsrBuildError,
+    CsrHeaderMetadata, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
+    CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, MAX_SNAPSHOT_BYTES,
 };
 use crate::ir::IrInvariantError;
 use crate::ir_cache::{
     CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey, PublishCacheStats,
 };
+use crate::leiden::{
+    decide_or_recompute_communities, CommunityPolicy, LeidenConfig, LeidenError,
+};
+use crate::mmap_view::GraphOpenError;
 use crate::scanner::{
     scan_workspace_worktree_digest_only, scan_workspace_worktree_with_options, ScanHooks,
     ScanOptions, SnapshotScanError, WorktreeSnapshotDigest,
@@ -17,8 +21,9 @@ use jev_core::now_unix_secs;
 use jev_storage::{
     cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
     finalize_readonly_file, gc_old_generations, max_on_disk_generation_including_tmp,
-    prepare_manifest_tmp, sync_dir, DurabilityStatus, GcReport, GraphManifest, GraphWorktreeLayout,
-    IrCacheLimits, StorageError, WorktreeCacheBuildLock, WorktreeDirHandle,
+    open_nofollow_regular_readonly, prepare_manifest_tmp, sync_dir, DurabilityStatus, GcReport,
+    GraphManifest, GraphWorktreeLayout, IrCacheLimits, StorageError, WorktreeCacheBuildLock,
+    WorktreeDirHandle,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -74,6 +79,8 @@ pub enum PublishError {
     Scan(#[from] SnapshotScanError),
     #[error("Graph IR invariant failed: {0}")]
     IrInvariant(#[from] IrInvariantError),
+    #[error("Leiden community detection failed: {0}")]
+    Leiden(#[from] LeidenError),
     #[error("CSR build failed: {0}")]
     CsrBuild(#[from] CsrBuildError),
     #[error("CSR self-validation failed: {0}")]
@@ -175,6 +182,7 @@ impl GraphPublisher {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_worktree_with_cache_options(
         worktree_root: &Path,
         graphs_dir: &Path,
@@ -183,6 +191,47 @@ impl GraphPublisher {
         scan_opts: ScanOptions,
         cache_policy: CachePolicy,
         cache_limits: IrCacheLimits,
+    ) -> Result<PublishResult, PublishError> {
+        Self::publish_worktree_with_full_options(
+            worktree_root,
+            graphs_dir,
+            opts,
+            hooks,
+            scan_opts,
+            cache_policy,
+            cache_limits,
+            CommunityPolicy::default(),
+        )
+    }
+
+    pub fn publish_worktree_with_community_policy(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+        opts: &PublishOptions,
+        community_policy: CommunityPolicy,
+    ) -> Result<PublishResult, PublishError> {
+        Self::publish_worktree_with_full_options(
+            worktree_root,
+            graphs_dir,
+            opts,
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            community_policy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_worktree_with_full_options(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+        opts: &PublishOptions,
+        hooks: &mut PublishHooks<'_>,
+        scan_opts: ScanOptions,
+        cache_policy: CachePolicy,
+        cache_limits: IrCacheLimits,
+        community_policy: CommunityPolicy,
     ) -> Result<PublishResult, PublishError> {
         let layout = Self::layout_for_worktree(worktree_root, graphs_dir)?;
         layout.ensure_dirs()?;
@@ -229,7 +278,7 @@ impl GraphPublisher {
                 };
 
                 // Fast-exit ONLY if manifest valid + ABI/semantics match + digest match + live 6-stage validation OK (P0-PUB-2A4-01)
-                if attempts == 1 {
+                if attempts == 1 && community_policy != CommunityPolicy::ForceRecompute {
                     if let Some(ref em) = existing_manifest {
                         if manifest_matches_for_reuse(em, &pre_snap.digest)
                             && OwnedCsrView::open_for_manifest(&layout, em).is_ok()
@@ -264,14 +313,16 @@ impl GraphPublisher {
                 let _ = cleanup_stale_tmp_under_lock(&layout)?;
 
                 let mut cache_stats = PublishCacheStats::default();
+                let mut effective_cached_comm = None;
                 let builder = if attempts == 1 {
-                    let (hydrated_opt, load_outcome, reset_cnt) = IrCache::load_and_hydrate(
-                        &layout,
-                        &_guard,
-                        &compat_key,
-                        cache_limits,
-                        cache_policy,
-                    )?;
+                    let (hydrated_opt, cached_comm_opt, load_outcome, reset_cnt) =
+                        IrCache::load_and_hydrate(
+                            &layout,
+                            &_guard,
+                            &compat_key,
+                            cache_limits,
+                            cache_policy,
+                        )?;
                     cache_stats.load_outcome = load_outcome;
                     cache_stats.reset_count = reset_cnt;
 
@@ -318,6 +369,7 @@ impl GraphPublisher {
                                 cache_stats.cache_misses = misses;
                                 cache_stats.files_reparsed = rep.parsed_file_count;
                                 cache_stats.files_reresolved = rep.resolved_file_count;
+                                effective_cached_comm = cached_comm_opt;
                                 hydrated
                             }
                             Err(_) => {
@@ -361,6 +413,17 @@ impl GraphPublisher {
                 };
 
                 let ir = builder.graph();
+                let comm_decision = decide_or_recompute_communities(
+                    ir,
+                    effective_cached_comm.as_ref(),
+                    community_policy,
+                    &LeidenConfig::default(),
+                )?;
+                cache_stats.community_count = comm_decision.assignment.community_count;
+                cache_stats.community_recomputed = comm_decision.recomputed;
+                cache_stats.community_edge_delta = comm_decision.edge_delta;
+                cache_stats.community_baseline_edges = comm_decision.baseline_edges;
+
                 let built_at_unix = now_unix_secs() as u64;
                 let meta = CsrHeaderMetadata {
                     generation_id: next_gen,
@@ -369,7 +432,11 @@ impl GraphPublisher {
                     dirty_sig: pre_snap.digest.dirty_sig,
                     built_at_unix,
                 };
-                let snapshot = compile_graph_ir_to_csr(ir, meta)?;
+                let snapshot = compile_graph_ir_to_csr_with_communities(
+                    ir,
+                    meta,
+                    Some(&comm_decision.assignment),
+                )?;
                 let (framed_bytes, hdr) = serialize_framed_snapshot(&snapshot)?;
 
                 let tmp_path = layout.snapshot_tmp_path(next_gen);
@@ -382,6 +449,12 @@ impl GraphPublisher {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(PublishError::Storage(e));
                 }
+                #[cfg(unix)]
+                let expected_tmp_dev_ino = {
+                    use std::os::unix::fs::MetadataExt;
+                    let m = tmp_file.metadata()?;
+                    (m.dev(), m.ino())
+                };
                 drop(tmp_file);
 
                 if let Some(cb) = hooks.on_stage.as_mut() {
@@ -391,11 +464,47 @@ impl GraphPublisher {
                     }
                 }
 
-                // Self-validate .tmp bytes using aligned OwnedCsrView (all 6 stages) before publication
-                let written_bytes = fs::read(&tmp_path)?;
-                if let Err(e) = OwnedCsrView::from_bytes(&written_bytes) {
+                // Self-validate .tmp bytes via descriptor-anchored no-follow open + 6-stage bounded reader (D4)
+                let read_file = match open_nofollow_regular_readonly(&tmp_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::Storage(e));
+                    }
+                };
+                let read_meta = match read_file.metadata() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::Io(e));
+                    }
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (read_meta.dev(), read_meta.ino()) != expected_tmp_dev_ino
+                        || (read_meta.mode() & 0o777) != 0o400
+                    {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::Storage(StorageError::UnsafePath(format!(
+                            "snapshot .tmp {} inode or mode changed before self-validation",
+                            tmp_path.display()
+                        ))));
+                    }
+                }
+                if let Err(e) = OwnedCsrView::from_reader_bounded(
+                    read_file,
+                    Some(read_meta.len()),
+                    MAX_SNAPSHOT_BYTES,
+                    None,
+                ) {
                     let _ = fs::remove_file(&tmp_path);
-                    return Err(PublishError::SelfValidation(e));
+                    return Err(match e {
+                        GraphOpenError::Validation(ve) => PublishError::SelfValidation(ve),
+                        GraphOpenError::Storage(se) => PublishError::Storage(se),
+                        GraphOpenError::Io(ie) => PublishError::Io(ie),
+                        other => PublishError::Io(std::io::Error::other(other.to_string())),
+                    });
                 }
 
                 // Step 5: Post-Snapshot Consistency Check
@@ -503,6 +612,7 @@ impl GraphPublisher {
                             &builder,
                             next_gen,
                             &manifest.dirty_sig_hex,
+                            Some(&comm_decision.cache_state),
                             cache_limits,
                             cache_policy,
                             cache_stats.reset_count > 0,

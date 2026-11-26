@@ -1,6 +1,7 @@
 use crate::csr::{
-    archived_file_capability, archived_incoming_compact_edges, archived_incoming_edges,
-    archived_lookup_symbol, archived_outgoing_compact_edges, archived_outgoing_edges,
+    archived_community_names, archived_file_capability, archived_file_community_id,
+    archived_incoming_compact_edges, archived_incoming_edges, archived_lookup_symbol,
+    archived_node_community_id, archived_outgoing_compact_edges, archived_outgoing_edges,
     archived_search_terms, archived_source_revision, archived_symbols_in_file, decode_preamble,
     validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
@@ -249,6 +250,18 @@ impl MmapCsrView {
     pub fn incoming_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
         archived_incoming_compact_edges(self.archived(), node)
     }
+
+    pub fn community_names(&self) -> Vec<String> {
+        archived_community_names(self.archived())
+    }
+
+    pub fn node_community_id(&self, node: NodeId) -> Option<u32> {
+        archived_node_community_id(self.archived(), node)
+    }
+
+    pub fn file_community_id(&self, rel_path: &str) -> Option<u32> {
+        archived_file_community_id(self.archived(), rel_path)
+    }
 }
 
 impl OwnedCsrView {
@@ -411,6 +424,18 @@ impl GraphIndexView for MmapCsrView {
 
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {
         archived_file_capability(self.archived(), rel_path)
+    }
+
+    fn community_names(&self) -> Vec<String> {
+        archived_community_names(self.archived())
+    }
+
+    fn node_community_id(&self, node: NodeId) -> Option<u32> {
+        archived_node_community_id(self.archived(), node)
+    }
+
+    fn file_community_id(&self, rel_path: &str) -> Option<u32> {
+        archived_file_community_id(self.archived(), rel_path)
     }
 }
 

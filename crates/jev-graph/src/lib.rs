@@ -8,6 +8,7 @@ pub mod ast_v2;
 pub mod csr;
 pub mod ir;
 pub mod ir_cache;
+pub mod leiden;
 pub mod mmap_view;
 #[cfg(any(
     feature = "lang-python",
@@ -39,16 +40,20 @@ pub mod unified;
 pub mod workspace_ir;
 
 pub use csr::{
-    compile_graph_ir_to_csr, quantize_posting_score_q16, serialize_framed_snapshot,
-    truncate_utf8_max_bytes, validate_framed_snapshot, CompactEdge, CompactFileCapability,
-    CsrBuildError, CsrGraphSnapshot, CsrHeaderMetadata, FileKind, FileRecord, IndexHeader,
-    ManifestExpectation, NodeRecord, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
-    CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, JEVIDX_MAGIC, MAX_POSTING_SCORE_Q16,
-    PREAMBLE_SIZE,
+    compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities, quantize_posting_score_q16,
+    serialize_framed_snapshot, truncate_utf8_max_bytes, validate_framed_snapshot, CompactEdge,
+    CompactFileCapability, CsrBuildError, CsrGraphSnapshot, CsrHeaderMetadata, FileKind,
+    FileRecord, IndexHeader, ManifestExpectation, NodeRecord, OwnedCsrView,
+    SnapshotValidationError, CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER,
+    JEVIDX_FORMAT_VERSION, JEVIDX_MAGIC, MAX_POSTING_SCORE_Q16, PREAMBLE_SIZE,
 };
 pub use ir_cache::{
     CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey, IrCacheError,
     PublishCacheStats, IR_CODEC_VERSION,
+};
+pub use leiden::{
+    CommunityAssignment, CommunityCacheState, CommunityDecision, CommunityPolicy, LeidenConfig,
+    LeidenError, LeidenGraph, W_SEM, W_STRUCT,
 };
 pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
 #[cfg(any(
@@ -185,6 +190,15 @@ pub trait GraphIndexView {
     fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
     fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit>;
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability>;
+    fn community_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn node_community_id(&self, _node: NodeId) -> Option<u32> {
+        None
+    }
+    fn file_community_id(&self, _rel_path: &str) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

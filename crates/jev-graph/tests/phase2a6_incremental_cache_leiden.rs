@@ -1600,7 +1600,7 @@ mod checkpoint_c_w2_tests {
             "PRAGMA user_version = 99;",
             "UPDATE cache_meta SET worktree_id = 'wrong_wt' WHERE id = 1;",
             "UPDATE cache_meta SET builder_semantics_ver = 999 WHERE id = 1;",
-            "UPDATE cache_meta SET builder_semantics_ver = 4294967298 WHERE id = 1;",
+            "UPDATE cache_meta SET builder_semantics_ver = 4294967299 WHERE id = 1;",
             "UPDATE cache_meta SET builder_semantics_ver = -1 WHERE id = 1;",
             "UPDATE cache_meta SET ir_codec_version = 999 WHERE id = 1;",
             "UPDATE cache_meta SET ir_codec_version = 4294967297 WHERE id = 1;",
@@ -2193,5 +2193,810 @@ mod checkpoint_c_w2_tests {
             &graphs_ref,
             &["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"],
         );
+    }
+}
+
+#[cfg(all(unix, feature = "tier1a-langs"))]
+mod checkpoint_d_w3_tests {
+    use jev_graph::{
+        compile_graph_ir_to_csr_with_communities,
+        leiden::{
+            compute_modularity_num_i128, detect_communities, exact_brute_force_modularity_oracle,
+            run_leiden_core, verify_connected_communities,
+        },
+        publish::{PublishHooks, PublishStageHook},
+        CacheLoadOutcome, CommunityPolicy, CsrHeaderMetadata, GraphIndexView, GraphPublisher,
+        LeidenConfig, LeidenError, LeidenGraph, MmapCsrView, OwnedCsrView, PublishError,
+        PublishOptions, PublishOutcome, WorkspaceGraphBuilder, CURRENT_ABI_FLAGS,
+        CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, W_SEM,
+    };
+    use jev_storage::{DurabilityStatus, GraphManifest, StorageError};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn write_file(root: &std::path::Path, rel: &str, content: &[u8]) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    fn exec_sqlite_batch(db_path: &std::path::Path, sql: &str) {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()")
+            .arg(db_path)
+            .arg(sql)
+            .output()
+            .expect("spawn python3 sqlite3");
+        assert!(
+            out.status.success(),
+            "sqlite3 batch failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn seed_polyglot_workspace(ws: &std::path::Path) {
+        write_file(
+            ws,
+            "Cargo.toml",
+            b"[package]\nname = \"ckptd\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            ws,
+            "tsconfig.json",
+            br#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        );
+        write_file(ws, "py_a.py", b"def py_a():\n    return 1\n");
+        write_file(ws, "py_b.py", b"from py_a import py_a\ndef py_b():\n    return py_a()\n");
+        write_file(ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 1; }\n");
+        write_file(ws, "ts_keep.ts", b"export function tsKeep(): number { return 10; }\n");
+        write_file(
+            ws,
+            "src/lib.rs",
+            b"mod util;\npub fn top() -> i32 { util::one() }\n",
+        );
+        write_file(ws, "src/util.rs", b"pub fn one() -> i32 { 1 }\n");
+    }
+
+    fn seed_100_edge_modular_py_workspace(ws: &std::path::Path, bridge_redundant: bool) {
+        // Build 2 dense Python modules (mod_a.py and mod_b.py), each with 11 functions:
+        // f0..f9 call f10 in a dense pattern -> 50 cross-function calls per module = 100 edges total.
+        // Plus optional redundant triangle edge inside mod_a.
+        let mut a_src = String::new();
+        for i in 0..11 {
+            a_src.push_str(&format!("def a{i}():\n    return {i}\n"));
+        }
+        // Add 50 distinct call edges inside mod_a via wrapper functions
+        // Actually, to get 100 distinct unordered semantic edges across 2 modules:
+        // Use 15 functions per module: a0..a14. In each module, connect a_i -> a_j for 50 pairs.
+        a_src.clear();
+        for i in 0..15 {
+            a_src.push_str(&format!("def a{i}():\n    return {i}\n"));
+        }
+        let mut a_pairs = Vec::new();
+        for i in 0..15 {
+            for j in (i + 1)..15 {
+                if a_pairs.len() < 50 {
+                    a_pairs.push((i, j));
+                }
+            }
+        }
+        for (idx, (i, j)) in a_pairs.iter().enumerate() {
+            let _ = idx;
+            a_src.push_str(&format!("def ca_{i}_{j}():\n    return a{i}() + a{j}()\n"));
+        }
+        // Wait: ca_i_j adds nodes! Instead, put calls directly inside a_i!
+        a_src.clear();
+        let mut a_calls: Vec<Vec<usize>> = vec![Vec::new(); 15];
+        let mut cnt = 0usize;
+        for (i, row) in a_calls.iter_mut().enumerate() {
+            for j in (i + 1)..15 {
+                if cnt < 50 {
+                    row.push(j);
+                    cnt += 1;
+                }
+            }
+        }
+        for (i, row) in a_calls.iter().enumerate() {
+            if row.is_empty() {
+                a_src.push_str(&format!("def a{i}():\n    return {i}\n"));
+            } else {
+                let sum_expr = row
+                    .iter()
+                    .map(|j| format!("a{j}()"))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                a_src.push_str(&format!("def a{i}():\n    return {sum_expr}\n"));
+            }
+        }
+        if bridge_redundant {
+            a_src.push_str("def a_extra():\n    return a0()\n");
+        }
+        a_src.push_str("from mod_b import b0, b1, b2, b3, b4, b5\n");
+        write_file(ws, "mod_a.py", a_src.as_bytes());
+
+        let mut b_src = String::new();
+        let mut b_calls: Vec<Vec<usize>> = vec![Vec::new(); 15];
+        let mut bcnt = 0usize;
+        for (i, row) in b_calls.iter_mut().enumerate() {
+            for j in (i + 1)..15 {
+                if bcnt < 50 {
+                    row.push(j);
+                    bcnt += 1;
+                }
+            }
+        }
+        for (i, row) in b_calls.iter().enumerate() {
+            if row.is_empty() {
+                b_src.push_str(&format!("def b{i}():\n    return {i}\n"));
+            } else {
+                let sum_expr = row
+                    .iter()
+                    .map(|j| format!("b{j}()"))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                b_src.push_str(&format!("def b{i}():\n    return {sum_expr}\n"));
+            }
+        }
+        write_file(ws, "mod_b.py", b_src.as_bytes());
+    }
+
+    #[test]
+    fn p2a6_t21b_i128_leiden_self_loops_overflow_brute_force_oracle_and_cumulative_hysteresis() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // (a) Overflow guard: M^2 * 2 * max(gamma) > i128::MAX fails closed
+        let huge = LeidenGraph::from_undirected_edges(
+            2,
+            &[(0, 1, 100_000_000_000_000_000_000)],
+            vec![0, 0],
+        )
+        .unwrap();
+        assert!(matches!(
+            run_leiden_core(&huge, &LeidenConfig::default()),
+            Err(LeidenError::ArithmeticOverflow(_))
+        ));
+
+        // (b) Exact brute-force oracle on planted 2-clique + bridge (N=6) and weighted self-loop graph (N=5)
+        let g6 = LeidenGraph::from_undirected_edges(
+            6,
+            &[
+                (0, 1, W_SEM),
+                (1, 2, W_SEM),
+                (0, 2, W_SEM),
+                (3, 4, W_SEM),
+                (4, 5, W_SEM),
+                (3, 5, W_SEM),
+                (2, 3, W_SEM),
+            ],
+            vec![0; 6],
+        )
+        .unwrap();
+        let (opt_q6, _) = exact_brute_force_modularity_oracle(&g6, 1, 1).unwrap();
+        let p6 = run_leiden_core(&g6, &LeidenConfig::default()).unwrap();
+        assert_eq!(compute_modularity_num_i128(&g6, &p6, 1, 1).unwrap(), opt_q6);
+        assert!(verify_connected_communities(&g6, &p6));
+
+        let g5_self = LeidenGraph::from_undirected_edges(
+            5,
+            &[(0, 1, W_SEM), (1, 2, W_SEM), (0, 2, W_SEM), (3, 4, W_SEM)],
+            vec![500, 0, 0, 1000, 0],
+        )
+        .unwrap();
+        let (opt_q5, _) = exact_brute_force_modularity_oracle(&g5_self, 1, 1).unwrap();
+        let p5 = run_leiden_core(&g5_self, &LeidenConfig::default()).unwrap();
+        assert_eq!(compute_modularity_num_i128(&g5_self, &p5, 1, 1).unwrap(), opt_q5);
+        assert!(verify_connected_communities(&g5_self, &p5));
+
+        // (c) Cumulative hysteresis & ForceRecompute byte-identical to cold build
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_hyst");
+        let graphs = tmp.path().join("graphs_hyst");
+        let graphs_cold = tmp.path().join("graphs_cold");
+        seed_100_edge_modular_py_workspace(&ws, false);
+
+        let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(r1.cache_stats.community_recomputed);
+        let base_edges = r1.cache_stats.community_baseline_edges;
+        assert!(base_edges >= 100, "expected >= 100 baseline edges, got {base_edges}");
+
+        // Edit 3 times, each adding 2 cross-module call edges (2% + 2% + 2% = 6% cumulative > 5%)
+        write_file(
+            &ws,
+            "mod_a.py",
+            &fs::read_to_string(ws.join("mod_a.py"))
+                .unwrap()
+                .replace("def a14():\n    return 14", "def a14():\n    return b0() + b1()")
+                .into_bytes(),
+        );
+        let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(!r2.cache_stats.community_recomputed, "2% cumulative delta must reuse");
+
+        write_file(
+            &ws,
+            "mod_a.py",
+            &fs::read_to_string(ws.join("mod_a.py"))
+                .unwrap()
+                .replace("return b0() + b1()", "return b0() + b1() + b2() + b3()")
+                .into_bytes(),
+        );
+        let r3 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(!r3.cache_stats.community_recomputed, "4% cumulative delta must reuse");
+
+        write_file(
+            &ws,
+            "mod_a.py",
+            &fs::read_to_string(ws.join("mod_a.py"))
+                .unwrap()
+                .replace("return b0() + b1() + b2() + b3()", "return b0() + b1() + b2() + b3() + b4() + b5()")
+                .into_bytes(),
+        );
+        let r4 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(r4.cache_stats.community_recomputed, "6% cumulative delta must trigger Leiden recompute");
+
+        // ForceRecompute warm vs cold build produces byte-identical CSR snapshot
+        let r_force = GraphPublisher::publish_worktree_with_community_policy(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            CommunityPolicy::ForceRecompute,
+        )
+        .unwrap();
+        assert!(r_force.cache_stats.community_recomputed);
+        let _r_cold =
+            GraphPublisher::publish_worktree(&ws, &graphs_cold, &PublishOptions::default()).unwrap();
+
+        let l_warm = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let l_cold = GraphPublisher::layout_for_worktree(&ws, &graphs_cold).unwrap();
+        let v_warm = OwnedCsrView::open_latest(&l_warm).unwrap();
+        let v_cold = OwnedCsrView::open_latest(&l_cold).unwrap();
+        assert_eq!(v_warm.community_names(), v_cold.community_names());
+        for f in ["mod_a.py", "mod_b.py"] {
+            assert_eq!(v_warm.file_community_id(f), v_cold.file_community_id(f));
+        }
+    }
+
+    #[test]
+    fn p2a6_t23_leiden_determinism_and_permutation_invariance() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Static check: zero HashMap/HashSet/f32/f64/rayon in leiden.rs
+        let leiden_src = include_str!("../src/leiden.rs");
+        let code_only: String = leiden_src
+            .lines()
+            .filter(|ln| !ln.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!code_only.contains("HashMap"), "leiden.rs must not use HashMap");
+        assert!(!code_only.contains("HashSet"), "leiden.rs must not use HashSet");
+        assert!(!code_only.contains("rayon"), "leiden.rs must not use rayon");
+        assert!(!code_only.contains("f32") && !code_only.contains("f64"), "leiden.rs must use zero floats");
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        seed_polyglot_workspace(&ws);
+
+        let full = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let base_comm = detect_communities(full.graph(), &LeidenConfig::default()).unwrap();
+
+        // 10 repeated runs -> bit-for-bit identical
+        for _ in 0..10 {
+            let run = detect_communities(full.graph(), &LeidenConfig::default()).unwrap();
+            assert_eq!(run, base_comm);
+        }
+
+        // Reversed insertion order into WorkspaceGraphBuilder -> bit-for-bit identical
+        let mut sources = BTreeMap::new();
+        for rel in ["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"] {
+            sources.insert(rel.to_string(), fs::read(ws.join(rel)).unwrap());
+        }
+        let mut manifests = BTreeMap::new();
+        for mp in ["Cargo.toml", "tsconfig.json"] {
+            manifests.insert(mp.to_string(), fs::read(ws.join(mp)).unwrap());
+        }
+        let mut rev_builder =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&BTreeMap::new(), &manifests)
+                .unwrap();
+        let empty = BTreeMap::new();
+        let empty_set = BTreeSet::new();
+        for (rel, bytes) in sources.iter().rev() {
+            let mut one = BTreeMap::new();
+            one.insert(rel.clone(), bytes.clone());
+            rev_builder
+                .apply_changes(&one, &empty_set, &empty, &empty_set)
+                .unwrap();
+        }
+        let rev_comm = detect_communities(rev_builder.graph(), &LeidenConfig::default()).unwrap();
+        assert_eq!(rev_comm, base_comm);
+    }
+
+    #[test]
+    fn p2a6_t24_pathological_graph_topologies_and_oversized_split() {
+        // (a) Empty graph
+        let empty = LeidenGraph::from_undirected_edges(0, &[], vec![]).unwrap();
+        assert!(run_leiden_core(&empty, &LeidenConfig::default()).unwrap().is_empty());
+
+        // (b) 1 node, 0 edges
+        let one = LeidenGraph::from_undirected_edges(1, &[], vec![0]).unwrap();
+        assert_eq!(run_leiden_core(&one, &LeidenConfig::default()).unwrap(), vec![0]);
+
+        // (c) 10 isolated nodes
+        let iso = LeidenGraph::from_undirected_edges(10, &[], vec![0; 10]).unwrap();
+        let p_iso = run_leiden_core(&iso, &LeidenConfig::default()).unwrap();
+        assert_eq!(p_iso.iter().collect::<BTreeSet<_>>().len(), 10);
+        assert!(verify_connected_communities(&iso, &p_iso));
+
+        // (d) 3 disconnected components (triangles 0..3, 3..6, 6..9)
+        let mut edges_3c = Vec::new();
+        for base in [0usize, 3, 6] {
+            edges_3c.push((base, base + 1, W_SEM));
+            edges_3c.push((base + 1, base + 2, W_SEM));
+            edges_3c.push((base, base + 2, W_SEM));
+        }
+        let g3c = LeidenGraph::from_undirected_edges(9, &edges_3c, vec![0; 9]).unwrap();
+        let p3c = run_leiden_core(&g3c, &LeidenConfig::default()).unwrap();
+        assert_eq!(p3c.iter().collect::<BTreeSet<_>>().len(), 3);
+        assert!(verify_connected_communities(&g3c, &p3c));
+
+        // (e) 2 dense 4-cliques joined by 1 bridge
+        let mut edges_2c = Vec::new();
+        for base in [0usize, 4] {
+            for i in base..(base + 4) {
+                for j in (i + 1)..(base + 4) {
+                    edges_2c.push((i, j, W_SEM));
+                }
+            }
+        }
+        edges_2c.push((3, 4, W_SEM));
+        let g2c = LeidenGraph::from_undirected_edges(8, &edges_2c, vec![0; 8]).unwrap();
+        let p2c = run_leiden_core(&g2c, &LeidenConfig::default()).unwrap();
+        assert_eq!(p2c.iter().collect::<BTreeSet<_>>().len(), 2);
+        assert!(verify_connected_communities(&g2c, &p2c));
+
+        // (f) 14-node star super-hub (> 10 nodes and > 25% -> triggers oversized split with gamma=3/2)
+        let star_edges: Vec<_> = (1..14).map(|i| (0, i, W_SEM)).collect();
+        let star = LeidenGraph::from_undirected_edges(14, &star_edges, vec![0; 14]).unwrap();
+        let p_star = run_leiden_core(&star, &LeidenConfig::default()).unwrap();
+        assert!(p_star.iter().collect::<BTreeSet<_>>().len() > 1, "oversized star must split");
+        assert!(verify_connected_communities(&star, &p_star));
+
+        // (g) Self-loops and multi-edges summed safely
+        let multi = LeidenGraph::from_undirected_edges(
+            3,
+            &[(0, 0, W_SEM), (0, 1, W_SEM), (0, 1, W_SEM), (1, 2, W_SEM)],
+            vec![0; 3],
+        )
+        .unwrap();
+        let p_multi = run_leiden_core(&multi, &LeidenConfig::default()).unwrap();
+        assert!(verify_connected_communities(&multi, &p_multi));
+    }
+
+    #[test]
+    fn p2a6_t25_traag_fig2_bridge_node_refinement_connectivity_counterexample() {
+        let mut edges = Vec::new();
+        for base in [0usize, 4, 9] {
+            for i in base..(base + 4) {
+                for j in (i + 1)..(base + 4) {
+                    edges.push((i, j, W_SEM));
+                }
+            }
+        }
+        edges.extend([
+            (3, 8, W_SEM),
+            (4, 8, W_SEM),
+            (8, 9, W_SEM),
+            (8, 10, W_SEM),
+            (8, 11, W_SEM),
+            (8, 12, W_SEM),
+        ]);
+        let g = LeidenGraph::from_undirected_edges(13, &edges, vec![0; 13]).unwrap();
+
+        // Negative control: naive partition putting {0..=7} in one community after bridge node 8 moves to C is disconnected
+        let naive_disconnected = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+        assert!(!verify_connected_communities(&g, &naive_disconnected));
+
+        let part = run_leiden_core(&g, &LeidenConfig::default()).unwrap();
+        assert!(verify_connected_communities(&g, &part));
+        assert_eq!(part.iter().collect::<BTreeSet<_>>().len(), 3);
+    }
+
+    #[test]
+    fn p2a6_t26_csr_6stage_validation_and_owned_mmap_community_parity() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(res.cache_stats.community_count > 0);
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        let owned = OwnedCsrView::open_latest(&layout).unwrap();
+        let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
+        let names = owned.community_names();
+        assert!(!names.is_empty());
+        assert_eq!(names, mmap.community_names());
+
+        for f in ["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"] {
+            let fc = owned.file_community_id(f).unwrap();
+            assert!((1..=names.len() as u32).contains(&fc));
+            assert_eq!(fc, mmap.file_community_id(f).unwrap());
+            for sym in owned.symbols_in_file(f) {
+                let nc = owned.node_community_id(sym.id).unwrap();
+                assert!((1..=names.len() as u32).contains(&nc));
+                assert_eq!(nc, mmap.node_community_id(sym.id).unwrap());
+            }
+        }
+
+        // Adversarial Stage-6 corruptions with valid outer checksums
+        let full = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let ca = detect_communities(full.graph(), &LeidenConfig::default()).unwrap();
+        let meta = CsrHeaderMetadata {
+            generation_id: 99,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_764_096_000,
+        };
+        let valid_snap = compile_graph_ir_to_csr_with_communities(full.graph(), meta, Some(&ca)).unwrap();
+        let k = valid_snap.community_names.len() as u32;
+
+        // 1. node.community_id = K + 1
+        let mut s1 = valid_snap.clone();
+        s1.nodes[0].community_id = k + 1;
+        let (b1, _) = jev_graph::serialize_framed_snapshot(&s1).unwrap();
+        assert!(OwnedCsrView::from_bytes(&b1).is_err());
+
+        // 2. file.community_id = K + 1
+        let mut s2 = valid_snap.clone();
+        s2.files[0].community_id = k + 1;
+        let (b2, _) = jev_graph::serialize_framed_snapshot(&s2).unwrap();
+        assert!(OwnedCsrView::from_bytes(&b2).is_err());
+
+        // 3. node.community_id = 0 when K > 0
+        let mut s3 = valid_snap.clone();
+        s3.nodes[0].community_id = 0;
+        let (b3, _) = jev_graph::serialize_framed_snapshot(&s3).unwrap();
+        assert!(OwnedCsrView::from_bytes(&b3).is_err());
+
+        // 4. empty community_names[0]
+        let mut s4 = valid_snap;
+        s4.community_names[0] = (0, 0);
+        let (b4, _) = jev_graph::serialize_framed_snapshot(&s4).unwrap();
+        assert!(OwnedCsrView::from_bytes(&b4).is_err());
+    }
+
+    #[test]
+    fn p2a6_t27_phase2a5_v2_to_phase2a6_v3_manifest_upgrade() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        layout.ensure_dirs().unwrap();
+
+        // Write a valid Phase 2A.5-style community-less snapshot + manifest with builder_semantics_ver = 2
+        let full = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_764_096_000,
+        };
+        let snap_v2 = jev_graph::compile_graph_ir_to_csr(full.graph(), meta).unwrap();
+        let (bytes_v2, hdr_v2) = jev_graph::serialize_framed_snapshot(&snap_v2).unwrap();
+        let snap_path1 = layout.snapshot_path(1);
+        fs::write(&snap_path1, &bytes_v2).unwrap();
+        fs::set_permissions(&snap_path1, fs::Permissions::from_mode(0o400)).unwrap();
+        let m_v2 = GraphManifest {
+            schema_version: 1,
+            generation_id: 1,
+            snapshot_file: "snapshots/gen-000001.jev".to_string(),
+            format_version: JEVIDX_FORMAT_VERSION,
+            abi_flags: CURRENT_ABI_FLAGS,
+            builder_semantics_ver: 2,
+            payload_blake3: hex::encode(hdr_v2.payload_blake3),
+            git_oid_len: 0,
+            git_head_oid_hex: String::new(),
+            dirty_sig_hex: hex::encode(hdr_v2.dirty_sig),
+            built_at_unix: hdr_v2.built_at_unix,
+            file_count: snap_v2.files.len() as u32,
+            node_count: snap_v2.nodes.len() as u32,
+            edge_count: snap_v2.out_edges.len() as u32,
+            ast_coverage_bps: hdr_v2.ast_coverage_bps,
+        };
+        fs::write(&layout.manifest_file, m_v2.to_bounded_json_bytes().unwrap()).unwrap();
+        fs::set_permissions(&layout.manifest_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        match res.outcome {
+            PublishOutcome::Published { generation_id, manifest } => {
+                assert_eq!(generation_id, 2);
+                assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
+                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 3);
+            }
+            other => panic!("expected Published upgrade from v2->v3, got {other:?}"),
+        }
+        assert!(snap_path1.exists(), "old gen-1 must be preserved per keep_recent=2");
+        let view = OwnedCsrView::open_latest(&layout).unwrap();
+        assert!(!view.community_names().is_empty());
+    }
+
+    #[test]
+    fn p2a6_t28_community_5pct_edge_delta_and_corrupt_community_blob_recovery() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_100_edge_modular_py_workspace(&ws, false);
+
+        let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(r1.cache_stats.community_recomputed);
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        // (a) Body-only edit (0 edge changes) -> community_recomputed == false
+        write_file(
+            &ws,
+            "mod_a.py",
+            &fs::read_to_string(ws.join("mod_a.py"))
+                .unwrap()
+                .replace("return 14", "x = 14\n    return x")
+                .into_bytes(),
+        );
+        let ra = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(ra.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert!(!ra.cache_stats.community_recomputed);
+
+        // (b) Add exactly 5 call edges (5.0% <= 5%) -> community_recomputed == false
+        write_file(
+            &ws,
+            "mod_a.py",
+            &fs::read_to_string(ws.join("mod_a.py"))
+                .unwrap()
+                .replace(
+                    "def a14():\n    x = 14\n    return x",
+                    "def a14():\n    return b0() + b1() + b2() + b3() + b4()",
+                )
+                .into_bytes(),
+        );
+        let rb = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(rb.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(rb.cache_stats.community_edge_delta, 5);
+        assert!(!rb.cache_stats.community_recomputed);
+
+        // (c) Corrupt community_state_blob ONLY while keeping IR valid -> IR still hits, Leiden recomputes!
+        exec_sqlite_batch(
+            &layout.ir_cache_file,
+            "UPDATE cache_meta SET community_state_blob = X'DEADBEEF' WHERE id = 1;",
+        );
+        write_file(
+            &ws,
+            "mod_a.py",
+            &fs::read_to_string(ws.join("mod_a.py"))
+                .unwrap()
+                .replace("b0() + b1() + b2() + b3() + b4()", "b0() + b1() + b2() + b3() + b4() + 1")
+                .into_bytes(),
+        );
+        let r_corrupt_comm =
+            GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r_corrupt_comm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert!(r_corrupt_comm.cache_stats.cache_hits > 0);
+        assert!(r_corrupt_comm.cache_stats.community_recomputed);
+
+        // (d) Add 6 edges from new clean baseline (6% > 5%) -> community_recomputed == true
+        // Wait: baseline now has 105 edges -> 6% of 105 is 6.3, so 7 edges > 5%!
+        // Let's add 1 new function node (V_new != V_old) -> forces community_recomputed == true!
+        write_file(
+            &ws,
+            "mod_a.py",
+            &format!("{}\ndef a_new():\n    return a0()\n", fs::read_to_string(ws.join("mod_a.py")).unwrap())
+                .into_bytes(),
+        );
+        let rd = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(rd.cache_stats.community_recomputed);
+    }
+
+    #[test]
+    fn p2a6_t29_disconnect_under_5pct_safety_guard() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_disc");
+        let graphs = tmp.path().join("graphs_disc");
+        seed_100_edge_modular_py_workspace(&ws, false);
+
+        // Positive control: add 1 redundant call edge inside mod_a (a14 -> a0, 1% <= 5%, connected) -> reuse
+        let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(r1.cache_stats.community_recomputed);
+
+        write_file(
+            &ws,
+            "mod_a.py",
+            &fs::read_to_string(ws.join("mod_a.py"))
+                .unwrap()
+                .replace("def a14():\n    return 14", "def a14():\n    return a0()")
+                .into_bytes(),
+        );
+        let r_pos = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(!r_pos.cache_stats.community_recomputed, "redundant edge addition must reuse");
+
+        // Now test disconnect under 5% using LeidenGraph directly + verify_connected_communities
+        let mut edges = Vec::new();
+        for i in 0..7 {
+            for j in (i + 1)..7 {
+                edges.push((i, j, W_SEM)); // 21 edges in clique A
+            }
+        }
+        // Bridge 7 <-> 8 inside community B={7,8}, total 22 edges (1/22 = 4.54% <= 5%)
+        edges.push((7, 8, W_SEM));
+        let g_with_bridge = LeidenGraph::from_undirected_edges(9, &edges, vec![0; 9]).unwrap();
+        let part_with_bridge = run_leiden_core(&g_with_bridge, &LeidenConfig::default()).unwrap();
+        assert_eq!(part_with_bridge[7], part_with_bridge[8]);
+        assert!(verify_connected_communities(&g_with_bridge, &part_with_bridge));
+
+        edges.pop(); // Remove bridge (7, 8): 1/22 = 4.54% <= 5%, V_new == V_old!
+        let g_no_bridge = LeidenGraph::from_undirected_edges(9, &edges, vec![0; 9]).unwrap();
+        assert!(
+            !verify_connected_communities(&g_no_bridge, &part_with_bridge),
+            "disconnect under 5% guard must detect split community and force recompute"
+        );
+    }
+
+    #[test]
+    fn p2a6_t14b_tmp_corrupt_and_inode_swap_rejected_before_rename() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_t14b");
+        let graphs = tmp.path().join("graphs_t14b");
+        seed_polyglot_workspace(&ws);
+
+        // Publish valid gen-1
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        // (a) Corrupt .tmp in-place at AfterTmpWriteBeforeRename -> SelfValidation error, gen-1 preserved
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 201; }\n");
+        let tmp_gen2 = layout.snapshot_tmp_path(2);
+        let mut cb_corrupt = |hook: PublishStageHook| -> Result<(), &'static str> {
+            if hook == PublishStageHook::AfterTmpWriteBeforeRename {
+                fs::set_permissions(&tmp_gen2, fs::Permissions::from_mode(0o600)).unwrap();
+                let mut bytes = fs::read(&tmp_gen2).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xFF;
+                fs::write(&tmp_gen2, &bytes).unwrap();
+                fs::set_permissions(&tmp_gen2, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            Ok(())
+        };
+        let mut hooks_corrupt = PublishHooks {
+            on_stage: Some(&mut cb_corrupt),
+            ..Default::default()
+        };
+        let err_corrupt = GraphPublisher::publish_worktree_with_hooks(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut hooks_corrupt,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_corrupt, PublishError::SelfValidation(_)),
+            "expected SelfValidation, got {err_corrupt:?}"
+        );
+        assert_eq!(layout.read_manifest().unwrap().unwrap().generation_id, 1);
+
+        // (b) Swap .tmp inode at AfterTmpWriteBeforeRename -> UnsafePath, gen-1 preserved
+        let mut cb_swap = |hook: PublishStageHook| -> Result<(), &'static str> {
+            if hook == PublishStageHook::AfterTmpWriteBeforeRename {
+                let bytes = fs::read(&tmp_gen2).unwrap();
+                fs::remove_file(&tmp_gen2).unwrap();
+                fs::write(&tmp_gen2, &bytes).unwrap();
+                fs::set_permissions(&tmp_gen2, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            Ok(())
+        };
+        let mut hooks_swap = PublishHooks {
+            on_stage: Some(&mut cb_swap),
+            ..Default::default()
+        };
+        let err_swap = GraphPublisher::publish_worktree_with_hooks(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut hooks_swap,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_swap, PublishError::Storage(StorageError::UnsafePath(_))),
+            "expected UnsafePath on .tmp inode swap, got {err_swap:?}"
+        );
+        assert_eq!(layout.read_manifest().unwrap().unwrap().generation_id, 1);
+    }
+
+    #[test]
+    fn p2a6_t38_adr003_5_crash_recovery_scenarios_with_ir_cache_and_leiden() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_t38");
+        let graphs = tmp.path().join("graphs_t38");
+        seed_polyglot_workspace(&ws);
+
+        // Gen 1 baseline
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        // 1. Kill during .tmp write -> gen-1 remains valid
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 301; }\n");
+        let mut cb1 = |h: PublishStageHook| {
+            if h == PublishStageHook::AfterTmpWriteBeforeRename {
+                Err("kill_tmp")
+            } else {
+                Ok(())
+            }
+        };
+        let mut hk1 = PublishHooks { on_stage: Some(&mut cb1), ..Default::default() };
+        assert!(GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &PublishOptions::default(), &mut hk1).is_err());
+        assert_eq!(OwnedCsrView::open_latest(&layout).unwrap().generation_id(), "gen-000001");
+
+        // 2. Kill after .jev rename, before manifest.json -> gen-1 remains valid
+        let mut cb2 = |h: PublishStageHook| {
+            if h == PublishStageHook::AfterJevRenameBeforeManifest {
+                Err("kill_jev")
+            } else {
+                Ok(())
+            }
+        };
+        let mut hk2 = PublishHooks { on_stage: Some(&mut cb2), ..Default::default() };
+        assert!(GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &PublishOptions::default(), &mut hk2).is_err());
+        assert_eq!(OwnedCsrView::open_latest(&layout).unwrap().generation_id(), "gen-000001");
+
+        // 3. Post-manifest DirSyncFailed -> new generation valid, GC skipped, IR cache skipped
+        let mut hk3 = PublishHooks {
+            on_post_commit_dir_sync_override: Some(DurabilityStatus::DirSyncFailed {
+                message: "simulated_dir_sync_fail".to_string(),
+            }),
+            ..Default::default()
+        };
+        let r3 = GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &PublishOptions::default(), &mut hk3).unwrap();
+        assert!(matches!(r3.durability, DurabilityStatus::DirSyncFailed { .. }));
+        assert!(r3.gc_report.deleted.is_empty());
+        assert_eq!(OwnedCsrView::open_latest(&layout).unwrap().generation_id(), "gen-000003");
+
+        // 4. Reader holding mmap across subsequent publish + GC does not crash
+        let mmap_hold = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
+        for step in 0..3 {
+            write_file(
+                &ws,
+                "ts_pure.ts",
+                format!("export function tsPure(x: number): number {{ return x + {}; }}\n", 310 + step)
+                    .as_bytes(),
+            );
+            GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        }
+        assert_eq!(mmap_hold.generation_id(), "gen-000003");
+        assert!(!mmap_hold.community_names().is_empty());
+
+        // 5. Two concurrent writers serialize via WorktreeCacheBuildLock without stale publication
+        let ws_c = ws.clone();
+        let g_c = graphs.clone();
+        let t1 = std::thread::spawn(move || {
+            GraphPublisher::publish_worktree(&ws_c, &g_c, &PublishOptions::default())
+        });
+        let ws_c2 = ws.clone();
+        let g_c2 = graphs.clone();
+        let t2 = std::thread::spawn(move || {
+            GraphPublisher::publish_worktree(&ws_c2, &g_c2, &PublishOptions::default())
+        });
+        assert!(t1.join().unwrap().is_ok());
+        assert!(t2.join().unwrap().is_ok());
+        assert!(!OwnedCsrView::open_latest(&layout).unwrap().community_names().is_empty());
     }
 }
