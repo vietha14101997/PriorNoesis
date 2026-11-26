@@ -955,6 +955,61 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
     Ok((canonical_node_keys, graph, semantic_edges))
 }
 
+/// Compute canonical `FileRecord.community_id` majority vote for every file in `ir.files`.
+/// Majority of non-module symbols; ties break toward `<module>` node's community, then smallest `cid`.
+/// Files with 0 non-module symbols use `<module>`'s community, or `0` if the file has no nodes.
+pub(crate) fn compute_file_communities_majority_vote(
+    ir: &GraphIr,
+    canonical_node_keys: &[String],
+    node_communities_vec: &[u32],
+) -> BTreeMap<String, u32> {
+    let mut file_communities = BTreeMap::new();
+    for rel_path in ir.files.keys() {
+        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut module_cid: Option<u32> = None;
+
+        for (u, ck) in canonical_node_keys.iter().enumerate() {
+            let Some(ir_node) = ir.nodes.get(ck) else {
+                continue;
+            };
+            if ir_node.file_path != *rel_path {
+                continue;
+            }
+            let cid = node_communities_vec[u];
+            if ir_node.identity_kind == NodeIdentityKind::Module {
+                module_cid = Some(cid);
+            } else {
+                *counts.entry(cid).or_insert(0) += 1;
+            }
+        }
+
+        let file_cid = if counts.is_empty() {
+            module_cid.unwrap_or(0)
+        } else {
+            let mut best_cid = 0u32;
+            let mut best_cnt = 0usize;
+            for (&cid, &cnt) in &counts {
+                let is_better = if cnt != best_cnt {
+                    cnt > best_cnt
+                } else if Some(cid) == module_cid {
+                    true
+                } else if Some(best_cid) == module_cid {
+                    false
+                } else {
+                    cid < best_cid
+                };
+                if is_better {
+                    best_cid = cid;
+                    best_cnt = cnt;
+                }
+            }
+            best_cid
+        };
+        file_communities.insert(rel_path.clone(), file_cid);
+    }
+    file_communities
+}
+
 /// Materialize canonical 1-based community IDs, hub names, and FileRecord majority-vote IDs.
 pub fn materialize_community_assignment(
     ir: &GraphIr,
@@ -1041,50 +1096,8 @@ pub fn materialize_community_assignment(
     }
 
     // FileRecord.community_id: majority vote of non-module symbols (tie-break: module node community, then smallest cid).
-    let mut file_communities = BTreeMap::new();
-    for rel_path in ir.files.keys() {
-        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut module_cid: Option<u32> = None;
-
-        for (u, ck) in canonical_node_keys.iter().enumerate() {
-            let Some(ir_node) = ir.nodes.get(ck) else {
-                continue;
-            };
-            if ir_node.file_path != *rel_path {
-                continue;
-            }
-            let cid = node_communities_vec[u];
-            if ir_node.identity_kind == NodeIdentityKind::Module {
-                module_cid = Some(cid);
-            } else {
-                *counts.entry(cid).or_insert(0) += 1;
-            }
-        }
-
-        let file_cid = if counts.is_empty() {
-            module_cid.unwrap_or(0)
-        } else {
-            let mut best_cid = 0u32;
-            let mut best_cnt = 0usize;
-            for (&cid, &cnt) in &counts {
-                let is_better = if cnt != best_cnt {
-                    cnt > best_cnt
-                } else if Some(cid) == module_cid {
-                    true
-                } else if Some(best_cid) == module_cid {
-                    false
-                } else {
-                    cid < best_cid
-                };
-                if is_better {
-                    best_cid = cid;
-                    best_cnt = cnt;
-                }
-            }
-            best_cid
-        };
-        file_communities.insert(rel_path.clone(), file_cid);
-    }
+    let file_communities =
+        compute_file_communities_majority_vote(ir, canonical_node_keys, &node_communities_vec);
 
     Ok(CommunityAssignment {
         community_count: k_count,

@@ -577,10 +577,30 @@ pub fn compile_graph_ir_to_csr_with_communities(
                 ca.community_count
             )));
         }
+        if ir.nodes.is_empty() && ca.community_count != 0 {
+            return Err(CsrBuildError::InvalidCommunityAssignment(
+                "empty GraphIr cannot declare non-zero community_count".to_string(),
+            ));
+        }
         if !ir.nodes.is_empty() && ca.community_count == 0 {
             return Err(CsrBuildError::InvalidCommunityAssignment(
                 "non-empty GraphIr cannot have community_count == 0".to_string(),
             ));
+        }
+        if ca.node_communities.len() != ir.nodes.len() {
+            return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                "node_communities len {} != ir.nodes len {}",
+                ca.node_communities.len(),
+                ir.nodes.len()
+            )));
+        }
+        for rel_path in ca.file_communities.keys() {
+            if !ir.files.contains_key(rel_path) {
+                return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                    "file_communities contains unknown file '{}'",
+                    rel_path
+                )));
+            }
         }
         for (idx, cname) in ca.community_names.iter().enumerate() {
             if cname.is_empty() {
@@ -603,6 +623,9 @@ pub fn compile_graph_ir_to_csr_with_communities(
     let mut file_capabilities: Vec<CompactFileCapability> = Vec::with_capacity(ir.files.len());
     let mut nodes: Vec<NodeRecord> = Vec::with_capacity(ir.nodes.len());
     let mut key_to_node_id: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut comm_member_counts: Vec<usize> = vec![0usize; expected_comm_count as usize];
+    let mut lowered_node_keys: Vec<String> = Vec::with_capacity(ir.nodes.len());
+    let mut lowered_node_cids: Vec<u32> = Vec::with_capacity(ir.nodes.len());
 
     // Group nodes by file_path (BTreeMap ensures sorted canonical_key order within each file).
     let mut nodes_by_file: BTreeMap<&str, Vec<&crate::ir::IrNode>> = BTreeMap::new();
@@ -663,6 +686,9 @@ pub fn compile_graph_ir_to_csr_with_communities(
                             ir_node.canonical_key, cid, expected_comm_count
                         )));
                     }
+                    comm_member_counts[(cid - 1) as usize] += 1;
+                    lowered_node_keys.push(ir_node.canonical_key.clone());
+                    lowered_node_cids.push(cid);
                     cid
                 } else {
                     0
@@ -687,6 +713,13 @@ pub fn compile_graph_ir_to_csr_with_communities(
         let end_node = checked_u32(nodes.len(), "nodes")?;
         let file_cid = if let Some(ca) = communities {
             if start_node == end_node {
+                let actual = ca.file_communities.get(rel_path).copied().unwrap_or(0);
+                if actual != 0 {
+                    return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                        "empty file '{}' community_id {} != expected majority-vote 0",
+                        rel_path, actual
+                    )));
+                }
                 0
             } else {
                 let cid = ca.file_communities.get(rel_path).copied().ok_or_else(|| {
@@ -713,6 +746,45 @@ pub fn compile_graph_ir_to_csr_with_communities(
             community_id: file_cid,
             node_range: (start_node, end_node),
         });
+    }
+
+    if let Some(ca) = communities {
+        for (idx, &cnt) in comm_member_counts.iter().enumerate() {
+            if cnt == 0 {
+                return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                    "declared community {} has zero assigned nodes",
+                    idx + 1
+                )));
+            }
+        }
+        if !nodes.is_empty() {
+            let (proj_keys, proj_graph, _) = crate::leiden::project_graph_ir(ir)
+                .map_err(|e| CsrBuildError::InvalidCommunityAssignment(e.to_string()))?;
+            if proj_keys != lowered_node_keys {
+                return Err(CsrBuildError::InvalidCommunityAssignment(
+                    "projected canonical node order diverged from CSR lowering".to_string(),
+                ));
+            }
+            if !crate::leiden::verify_connected_communities(&proj_graph, &lowered_node_cids) {
+                return Err(CsrBuildError::InvalidCommunityAssignment(
+                    "community assignment contains a disconnected community".to_string(),
+                ));
+            }
+            let expected_file_cids = crate::leiden::compute_file_communities_majority_vote(
+                ir,
+                &proj_keys,
+                &lowered_node_cids,
+            );
+            for (rel_path, &expected_cid) in &expected_file_cids {
+                let actual_cid = ca.file_communities.get(rel_path).copied().unwrap_or(0);
+                if actual_cid != expected_cid {
+                    return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                        "file '{}' community_id {} != expected majority-vote {}",
+                        rel_path, actual_cid, expected_cid
+                    )));
+                }
+            }
+        }
     }
 
     let node_count = nodes.len();

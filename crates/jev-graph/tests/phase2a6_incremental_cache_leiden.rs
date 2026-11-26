@@ -2199,16 +2199,18 @@ mod checkpoint_c_w2_tests {
 #[cfg(all(unix, feature = "tier1a-langs"))]
 mod checkpoint_d_w3_tests {
     use jev_graph::{
-        compile_graph_ir_to_csr_with_communities,
+        compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities,
         leiden::{
-            compute_modularity_num_i128, detect_communities, exact_brute_force_modularity_oracle,
-            run_leiden_core, verify_connected_communities,
+            compute_modularity_num_i128, decide_or_recompute_communities, detect_communities,
+            exact_brute_force_modularity_oracle, project_graph_ir, run_leiden_core,
+            verify_connected_communities, CommunityAssignment, CommunityCacheState,
         },
         publish::{PublishHooks, PublishStageHook},
-        CacheLoadOutcome, CommunityPolicy, CsrHeaderMetadata, GraphIndexView, GraphPublisher,
-        LeidenConfig, LeidenError, LeidenGraph, MmapCsrView, OwnedCsrView, PublishError,
-        PublishOptions, PublishOutcome, WorkspaceGraphBuilder, CURRENT_ABI_FLAGS,
-        CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, W_SEM,
+        serialize_framed_snapshot, CacheLoadOutcome, CommunityPolicy, CsrBuildError,
+        CsrGraphSnapshot, CsrHeaderMetadata, GraphIndexView, GraphPublisher, LeidenConfig,
+        LeidenError, LeidenGraph, MmapCsrView, OwnedCsrView, PublishError, PublishOptions,
+        PublishOutcome, WorkspaceGraphBuilder, CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER,
+        JEVIDX_FORMAT_VERSION, PREAMBLE_SIZE, W_SEM,
     };
     use jev_storage::{DurabilityStatus, GraphManifest, StorageError};
     use std::collections::{BTreeMap, BTreeSet};
@@ -2462,6 +2464,300 @@ mod checkpoint_d_w3_tests {
     }
 
     #[test]
+    fn p2a6_d1_csr_lowering_rejects_invalid_community_assignments() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_d1");
+        seed_polyglot_workspace(&ws);
+
+        let full = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let ir = full.graph();
+        let ca = detect_communities(ir, &LeidenConfig::default()).unwrap();
+        assert!(ca.community_count >= 2);
+
+        let meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_764_096_000,
+        };
+
+        // Positive controls: valid community assignment + community-less compatibility path
+        assert!(compile_graph_ir_to_csr_with_communities(ir, meta, Some(&ca)).is_ok());
+        let snap_none = compile_graph_ir_to_csr(ir, meta).unwrap();
+        assert!(snap_none.community_names.is_empty());
+        assert!(snap_none.nodes.iter().all(|n| n.community_id == 0));
+        assert!(snap_none.files.iter().all(|f| f.community_id == 0));
+
+        // 1. Reject empty declared community (K+1 declared, 0 nodes assigned)
+        let mut ca_empty = ca.clone();
+        ca_empty.community_count += 1;
+        ca_empty.community_names.push("UnusedCommunity".to_string());
+        let err_empty = compile_graph_ir_to_csr_with_communities(ir, meta, Some(&ca_empty)).unwrap_err();
+        assert!(
+            matches!(err_empty, CsrBuildError::InvalidCommunityAssignment(ref m) if m.contains("zero assigned nodes")),
+            "expected empty declared community error, got {err_empty:?}"
+        );
+
+        // 2. Reject disconnected community assignment (merge disconnected ts_pure.ts + ts_keep.ts)
+        let mut ca_disc = ca.clone();
+        let c_pure = ca_disc.file_communities["ts_pure.ts"];
+        let c_keep = ca_disc.file_communities["ts_keep.ts"];
+        assert_ne!(c_pure, c_keep, "disconnected TS files should be in separate communities");
+        for (ck, node) in &ir.nodes {
+            if node.file_path == "ts_keep.ts" {
+                ca_disc.node_communities.insert(ck.clone(), c_pure);
+            }
+        }
+        ca_disc.file_communities.insert("ts_keep.ts".to_string(), c_pure);
+        // Compact IDs if c_keep became empty so only connectivity is violated
+        let c_keep_still_used = ca_disc.node_communities.values().any(|&c| c == c_keep);
+        if !c_keep_still_used {
+            ca_disc.community_names.remove((c_keep - 1) as usize);
+            ca_disc.community_count -= 1;
+            for cid in ca_disc.node_communities.values_mut() {
+                if *cid > c_keep {
+                    *cid -= 1;
+                }
+            }
+            for cid in ca_disc.file_communities.values_mut() {
+                if *cid > c_keep {
+                    *cid -= 1;
+                }
+            }
+        }
+        let err_disc = compile_graph_ir_to_csr_with_communities(ir, meta, Some(&ca_disc)).unwrap_err();
+        assert!(
+            matches!(err_disc, CsrBuildError::InvalidCommunityAssignment(ref m) if m.contains("disconnected")),
+            "expected disconnected community error, got {err_disc:?}"
+        );
+
+        // 3. Reject incorrect FileRecord majority-vote community_id
+        let mut ca_bad_file = ca.clone();
+        let actual_fc = ca_bad_file.file_communities["py_a.py"];
+        let wrong_fc = if actual_fc == 1 { 2 } else { 1 };
+        ca_bad_file.file_communities.insert("py_a.py".to_string(), wrong_fc);
+        let err_file = compile_graph_ir_to_csr_with_communities(ir, meta, Some(&ca_bad_file)).unwrap_err();
+        assert!(
+            matches!(err_file, CsrBuildError::InvalidCommunityAssignment(ref m) if m.contains("majority-vote")),
+            "expected majority-vote mismatch error, got {err_file:?}"
+        );
+
+        // 4. Reject empty GraphIr with non-zero community_count
+        let empty_ws = tmp.path().join("ws_empty_d1");
+        fs::create_dir_all(&empty_ws).unwrap();
+        let empty_full = WorkspaceGraphBuilder::build_full_from_dir(&empty_ws).unwrap();
+        let ca_ghost = CommunityAssignment {
+            community_count: 1,
+            community_names: vec!["Ghost".to_string()],
+            node_communities: BTreeMap::new(),
+            file_communities: BTreeMap::new(),
+            node_communities_vec: Vec::new(),
+            canonical_node_keys: Vec::new(),
+        };
+        let err_ghost =
+            compile_graph_ir_to_csr_with_communities(empty_full.graph(), meta, Some(&ca_ghost))
+                .unwrap_err();
+        assert!(
+            matches!(err_ghost, CsrBuildError::InvalidCommunityAssignment(_)),
+            "expected empty GraphIr non-zero community_count error, got {err_ghost:?}"
+        );
+
+        // 5. Reject extra orphan node_communities entry
+        let mut ca_extra = ca;
+        ca_extra.node_communities.insert("nonexistent.py::ghost".to_string(), 1);
+        let err_extra = compile_graph_ir_to_csr_with_communities(ir, meta, Some(&ca_extra)).unwrap_err();
+        assert!(matches!(err_extra, CsrBuildError::InvalidCommunityAssignment(_)));
+    }
+
+    fn deserialize_and_normalize_framed_bytes(raw_jev: &[u8]) -> (Vec<u8>, CsrGraphSnapshot) {
+        OwnedCsrView::from_bytes(raw_jev).unwrap();
+        let mut aligned = rkyv::util::AlignedVec::<16>::new();
+        aligned.extend_from_slice(&raw_jev[PREAMBLE_SIZE..]);
+        let orig = rkyv::from_bytes::<CsrGraphSnapshot, rkyv::rancor::Error>(&aligned).unwrap();
+        let mut norm = orig.clone();
+        norm.header.generation_id = 1;
+        norm.header.built_at_unix = 1_764_096_000;
+        let (bytes, _) = serialize_framed_snapshot(&norm).unwrap();
+        (bytes, orig)
+    }
+
+    fn copy_dir_filtered(src: &std::path::Path, dst: &std::path::Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".git" || name_str == "target" {
+                continue;
+            }
+            let sp = entry.path();
+            let dp = dst.join(&name);
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_filtered(&sp, &dp);
+            } else {
+                fs::copy(&sp, &dp).unwrap();
+            }
+        }
+    }
+
+    fn collect_workspace_sources_and_manifests(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        sources: &mut BTreeMap<String, Vec<u8>>,
+        manifests: &mut BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let p = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                collect_workspace_sources_and_manifests(root, &p, sources, manifests);
+                continue;
+            }
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if matches!(
+                rel.as_str(),
+                "Cargo.toml" | "tsconfig.json" | "jsconfig.json" | "package.json"
+            ) {
+                manifests.insert(rel, fs::read(&p).unwrap());
+            } else if [
+                ".py", ".pyi", ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".d.mts", ".d.cts", ".js",
+                ".jsx", ".mjs", ".cjs", ".rs",
+            ]
+            .iter()
+            .any(|ext| rel.ends_with(ext))
+            {
+                sources.insert(rel, fs::read(&p).unwrap());
+            }
+        }
+    }
+
+    fn assert_corpus_t23_framed_byte_determinism(
+        corpus_name: &str,
+        ws: &std::path::Path,
+        edit_rel: &str,
+        edit_append: &str,
+        rev_batch_size: usize,
+    ) {
+        let fixed_meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0xAB; 16],
+            built_at_unix: 1_764_096_000,
+        };
+
+        let full = WorkspaceGraphBuilder::build_full_from_dir(ws).unwrap();
+        let base_comm = detect_communities(full.graph(), &LeidenConfig::default()).unwrap();
+        assert!(
+            base_comm.community_count > 0,
+            "{corpus_name}: expected non-empty communities"
+        );
+        let base_snap =
+            compile_graph_ir_to_csr_with_communities(full.graph(), fixed_meta, Some(&base_comm))
+                .unwrap();
+        let (base_bytes, base_hdr) = serialize_framed_snapshot(&base_snap).unwrap();
+
+        // 10 repeated runs -> bit-for-bit identical framed CSR bytes
+        for run_idx in 0..10 {
+            let ca = detect_communities(full.graph(), &LeidenConfig::default()).unwrap();
+            let snap =
+                compile_graph_ir_to_csr_with_communities(full.graph(), fixed_meta, Some(&ca))
+                    .unwrap();
+            let (bytes, hdr) = serialize_framed_snapshot(&snap).unwrap();
+            assert_eq!(hdr, base_hdr, "{corpus_name}: header mismatch on run {run_idx}");
+            assert_eq!(bytes, base_bytes, "{corpus_name}: CSR bytes mismatch on run {run_idx}");
+        }
+
+        // Reversed file-insertion order -> bit-for-bit identical framed CSR bytes
+        let mut sources = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
+        collect_workspace_sources_and_manifests(ws, ws, &mut sources, &mut manifests);
+        let mut rev_builder =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&BTreeMap::new(), &manifests)
+                .unwrap();
+        let empty = BTreeMap::new();
+        let empty_set = BTreeSet::new();
+        let rev_entries: Vec<(String, Vec<u8>)> =
+            sources.into_iter().rev().collect();
+        for chunk in rev_entries.chunks(rev_batch_size.max(1)) {
+            let mut batch = BTreeMap::new();
+            for (rel, bytes) in chunk {
+                batch.insert(rel.clone(), bytes.clone());
+            }
+            rev_builder
+                .apply_changes(&batch, &empty_set, &empty, &empty_set)
+                .unwrap();
+        }
+        let rev_comm = detect_communities(rev_builder.graph(), &LeidenConfig::default()).unwrap();
+        let rev_snap = compile_graph_ir_to_csr_with_communities(
+            rev_builder.graph(),
+            fixed_meta,
+            Some(&rev_comm),
+        )
+        .unwrap();
+        let (rev_bytes, _) = serialize_framed_snapshot(&rev_snap).unwrap();
+        assert_eq!(
+            rev_bytes, base_bytes,
+            "{corpus_name}: reversed insertion order framed CSR bytes mismatch"
+        );
+
+        // Warm ForceRecompute vs Cold Fresh Build on actual GraphPublisher .jev outputs
+        let g_tmp = TempDir::new().unwrap();
+        let graphs_warm = g_tmp.path().join("graphs_warm");
+        let graphs_cold = g_tmp.path().join("graphs_cold");
+        let r_gen1 = GraphPublisher::publish_worktree(ws, &graphs_warm, &PublishOptions::default())
+            .unwrap();
+        assert!(r_gen1.cache_stats.community_recomputed);
+
+        let target_edit = ws.join(edit_rel);
+        let mut content = fs::read_to_string(&target_edit).unwrap();
+        content.push_str(edit_append);
+        fs::write(&target_edit, content.as_bytes()).unwrap();
+
+        let r_warm = GraphPublisher::publish_worktree_with_community_policy(
+            ws,
+            &graphs_warm,
+            &PublishOptions::default(),
+            CommunityPolicy::ForceRecompute,
+        )
+        .unwrap();
+        assert_eq!(
+            r_warm.cache_stats.load_outcome,
+            CacheLoadOutcome::Hit,
+            "{corpus_name}: warm ForceRecompute must hit IR cache"
+        );
+        assert!(r_warm.cache_stats.community_recomputed);
+
+        let _r_cold =
+            GraphPublisher::publish_worktree(ws, &graphs_cold, &PublishOptions::default()).unwrap();
+
+        let l_warm = GraphPublisher::layout_for_worktree(ws, &graphs_warm).unwrap();
+        let l_cold = GraphPublisher::layout_for_worktree(ws, &graphs_cold).unwrap();
+        let m_warm = l_warm.read_manifest().unwrap().unwrap();
+        let m_cold = l_cold.read_manifest().unwrap().unwrap();
+        let raw_warm = fs::read(l_warm.snapshot_path(m_warm.generation_id)).unwrap();
+        let raw_cold = fs::read(l_cold.snapshot_path(m_cold.generation_id)).unwrap();
+
+        let (warm_bytes, warm_orig) = deserialize_and_normalize_framed_bytes(&raw_warm);
+        let (cold_bytes, cold_orig) = deserialize_and_normalize_framed_bytes(&raw_cold);
+        assert_eq!(warm_orig.header.dirty_sig, cold_orig.header.dirty_sig);
+        assert_eq!(
+            warm_orig.header.ast_coverage_bps,
+            cold_orig.header.ast_coverage_bps
+        );
+        assert_eq!(
+            warm_bytes, cold_bytes,
+            "{corpus_name}: ForceRecompute warm vs cold framed CSR bytes must be bit-for-bit identical"
+        );
+    }
+
+    #[test]
     fn p2a6_t23_leiden_determinism_and_permutation_invariance() {
         let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -2475,44 +2771,191 @@ mod checkpoint_d_w3_tests {
         assert!(!code_only.contains("HashMap"), "leiden.rs must not use HashMap");
         assert!(!code_only.contains("HashSet"), "leiden.rs must not use HashSet");
         assert!(!code_only.contains("rayon"), "leiden.rs must not use rayon");
-        assert!(!code_only.contains("f32") && !code_only.contains("f64"), "leiden.rs must use zero floats");
+        assert!(
+            !code_only.contains("f32") && !code_only.contains("f64"),
+            "leiden.rs must use zero floats"
+        );
 
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
         let tmp = TempDir::new().unwrap();
-        let ws = tmp.path().join("ws");
-        seed_polyglot_workspace(&ws);
 
-        let full = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
-        let base_comm = detect_communities(full.graph(), &LeidenConfig::default()).unwrap();
+        // 1. python_auth
+        let ws_py = tmp.path().join("python_auth");
+        copy_dir_filtered(
+            &repo_root.join("tests/golden_fixtures/sample_repos/python_auth"),
+            &ws_py,
+        );
+        assert_corpus_t23_framed_byte_determinism(
+            "python_auth",
+            &ws_py,
+            "auth.py",
+            "\n# t23 warm edit\n",
+            1,
+        );
 
-        // 10 repeated runs -> bit-for-bit identical
-        for _ in 0..10 {
-            let run = detect_communities(full.graph(), &LeidenConfig::default()).unwrap();
-            assert_eq!(run, base_comm);
-        }
+        // 2. ts_service
+        let ws_ts = tmp.path().join("ts_service");
+        copy_dir_filtered(
+            &repo_root.join("tests/golden_fixtures/sample_repos/ts_service"),
+            &ws_ts,
+        );
+        assert_corpus_t23_framed_byte_determinism(
+            "ts_service",
+            &ws_ts,
+            "service.ts",
+            "\n// t23 warm edit\n",
+            1,
+        );
 
-        // Reversed insertion order into WorkspaceGraphBuilder -> bit-for-bit identical
-        let mut sources = BTreeMap::new();
-        for rel in ["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"] {
-            sources.insert(rel.to_string(), fs::read(ws.join(rel)).unwrap());
+        // 3. rust_mini
+        let ws_rs = tmp.path().join("rust_mini");
+        copy_dir_filtered(
+            &repo_root.join("tests/golden_fixtures/sample_repos/rust_mini"),
+            &ws_rs,
+        );
+        assert_corpus_t23_framed_byte_determinism(
+            "rust_mini",
+            &ws_rs,
+            "lib.rs",
+            "\n// t23 warm edit\n",
+            1,
+        );
+
+        // 4. crates/jev-core
+        let ws_core = tmp.path().join("jev_core");
+        copy_dir_filtered(&repo_root.join("crates/jev-core"), &ws_core);
+        assert_corpus_t23_framed_byte_determinism(
+            "crates/jev-core",
+            &ws_core,
+            "src/lib.rs",
+            "\n// t23 warm edit\n",
+            1,
+        );
+
+        // 5. synthetic_150_polyglot (50 .py + 50 .ts + 25 .js + 25 .rs)
+        let ws_150 = tmp.path().join("synthetic_150_polyglot");
+        write_file(
+            &ws_150,
+            "Cargo.toml",
+            b"[package]\nname = \"syn150\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            &ws_150,
+            "tsconfig.json",
+            br#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        );
+        for i in 0..50 {
+            let src = if i == 0 {
+                "def py_fn_0():\n    return 1\n".to_string()
+            } else {
+                let prev = i - 1;
+                format!("from py_{prev:02} import py_fn_{prev}\ndef py_fn_{i}():\n    return py_fn_{prev}()\n")
+            };
+            write_file(&ws_150, &format!("py_{i:02}.py"), src.as_bytes());
         }
-        let mut manifests = BTreeMap::new();
-        for mp in ["Cargo.toml", "tsconfig.json"] {
-            manifests.insert(mp.to_string(), fs::read(ws.join(mp)).unwrap());
+        for i in 0..50 {
+            let src = if i == 0 {
+                "export function tsFn0(): number { return 1; }\n".to_string()
+            } else {
+                let prev = i - 1;
+                format!("import {{ tsFn{prev} }} from './ts_{prev:02}';\nexport function tsFn{i}(): number {{ return tsFn{prev}(); }}\n")
+            };
+            write_file(&ws_150, &format!("ts_{i:02}.ts"), src.as_bytes());
         }
-        let mut rev_builder =
-            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&BTreeMap::new(), &manifests)
-                .unwrap();
-        let empty = BTreeMap::new();
-        let empty_set = BTreeSet::new();
-        for (rel, bytes) in sources.iter().rev() {
-            let mut one = BTreeMap::new();
-            one.insert(rel.clone(), bytes.clone());
-            rev_builder
-                .apply_changes(&one, &empty_set, &empty, &empty_set)
-                .unwrap();
+        for i in 0..25 {
+            let src = if i == 0 {
+                "export function jsFn0() { return 1; }\n".to_string()
+            } else {
+                let prev = i - 1;
+                format!("import {{ jsFn{prev} }} from './js_{prev:02}.js';\nexport function jsFn{i}() {{ return jsFn{prev}(); }}\n")
+            };
+            write_file(&ws_150, &format!("js_{i:02}.js"), src.as_bytes());
         }
-        let rev_comm = detect_communities(rev_builder.graph(), &LeidenConfig::default()).unwrap();
-        assert_eq!(rev_comm, base_comm);
+        let mut rs_lib = String::new();
+        for i in 0..24 {
+            rs_lib.push_str(&format!("pub mod rs_{i:02};\n"));
+        }
+        rs_lib.push_str("pub fn rs_root() -> i32 { rs_00::rs_fn_0() }\n");
+        write_file(&ws_150, "src/lib.rs", rs_lib.as_bytes());
+        for i in 0..24 {
+            write_file(
+                &ws_150,
+                &format!("src/rs_{i:02}.rs"),
+                format!("pub fn rs_fn_{i}() -> i32 {{ {i} }}\n").as_bytes(),
+            );
+        }
+        assert_corpus_t23_framed_byte_determinism(
+            "synthetic_150_polyglot",
+            &ws_150,
+            "py_00.py",
+            "\n# t23 warm edit\n",
+            15,
+        );
+
+        // 6. 4-clique barbell graph (both GraphIr CSR corpus and LeidenGraph permutation invariance)
+        let ws_barbell = tmp.path().join("four_clique_barbell");
+        for c in 0..4 {
+            let mut src = String::new();
+            if c > 0 {
+                let prev = c - 1;
+                src.push_str(&format!("from c{prev} import c{prev}_f3\n"));
+            }
+            for f in 0..4 {
+                let mut calls = Vec::new();
+                for g in 0..4 {
+                    if g != f {
+                        calls.push(format!("c{c}_f{g}()"));
+                    }
+                }
+                if c > 0 && f == 0 {
+                    let prev = c - 1;
+                    calls.push(format!("c{prev}_f3()"));
+                }
+                src.push_str(&format!("def c{c}_f{f}():\n    return {}\n", calls.join(" + ")));
+            }
+            write_file(&ws_barbell, &format!("c{c}.py"), src.as_bytes());
+        }
+        assert_corpus_t23_framed_byte_determinism(
+            "four_clique_barbell",
+            &ws_barbell,
+            "c0.py",
+            "\n# t23 warm edit\n",
+            1,
+        );
+
+        let mut bb_edges = Vec::new();
+        for base in [0usize, 4, 8, 12] {
+            for i in base..(base + 4) {
+                for j in (i + 1)..(base + 4) {
+                    bb_edges.push((i, j, W_SEM));
+                }
+            }
+        }
+        bb_edges.extend([(3, 4, W_SEM), (7, 8, W_SEM), (11, 12, W_SEM)]);
+        let g_bb = LeidenGraph::from_undirected_edges(16, &bb_edges, vec![0; 16]).unwrap();
+        let p_bb = run_leiden_core(&g_bb, &LeidenConfig::default()).unwrap();
+        assert_eq!(p_bb.iter().collect::<BTreeSet<_>>().len(), 4);
+        assert!(verify_connected_communities(&g_bb, &p_bb));
+
+        let rev_edges: Vec<(usize, usize, i128)> = bb_edges
+            .iter()
+            .map(|&(u, v, w)| (15 - u, 15 - v, w))
+            .collect();
+        let g_bb_rev = LeidenGraph::from_undirected_edges(16, &rev_edges, vec![0; 16]).unwrap();
+        let p_bb_rev = run_leiden_core(&g_bb_rev, &LeidenConfig::default()).unwrap();
+        assert_eq!(p_bb_rev.iter().collect::<BTreeSet<_>>().len(), 4);
+        for clique in 0..4 {
+            let cid_f = p_bb[clique * 4];
+            let cid_r = p_bb_rev[15 - clique * 4];
+            for k in 0..4 {
+                assert_eq!(p_bb[clique * 4 + k], cid_f);
+                assert_eq!(p_bb_rev[15 - (clique * 4 + k)], cid_r);
+            }
+        }
     }
 
     #[test]
@@ -2812,42 +3255,118 @@ mod checkpoint_d_w3_tests {
         let ws = tmp.path().join("ws_disc");
         let graphs = tmp.path().join("graphs_disc");
         seed_100_edge_modular_py_workspace(&ws, false);
-
-        // Positive control: add 1 redundant call edge inside mod_a (a14 -> a0, 1% <= 5%, connected) -> reuse
-        let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
-        assert!(r1.cache_stats.community_recomputed);
-
+        write_file(&ws, "br_left.py", b"def left_fn():\n    return 1\n");
         write_file(
             &ws,
-            "mod_a.py",
-            &fs::read_to_string(ws.join("mod_a.py"))
-                .unwrap()
-                .replace("def a14():\n    return 14", "def a14():\n    return a0()")
-                .into_bytes(),
+            "br_right.py",
+            b"from br_left import left_fn\ndef right_fn():\n    return left_fn()\n",
         );
+
+        // Gen-1 baseline publish
+        let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(r1.cache_stats.community_recomputed);
+        let base_edges = r1.cache_stats.community_baseline_edges;
+        assert!(base_edges >= 100);
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let v1 = OwnedCsrView::open_latest(&layout).unwrap();
+        let c_br = v1.file_community_id("br_left.py").unwrap();
+        assert_eq!(
+            v1.file_community_id("br_right.py").unwrap(),
+            c_br,
+            "br_left.py and br_right.py must start in the same Leiden community"
+        );
+
+        // Capture baseline GraphIr + CommunityCacheState for direct decision-path verification
+        let full_base = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let dec_base = decide_or_recompute_communities(
+            full_base.graph(),
+            None,
+            CommunityPolicy::IncrementalHysteresis { threshold_bps: 500 },
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+        let base_state: CommunityCacheState = dec_base.cache_state;
+
+        // Positive control: DELETE 1 redundant call edge inside mod_a (1 edge <= 5%, V_new == V_old, connected) -> reuse
+        let mod_a_orig = fs::read_to_string(ws.join("mod_a.py")).unwrap();
+        let mod_a_del_one = mod_a_orig.replacen(" + a14()", "", 1);
+        assert_ne!(mod_a_del_one, mod_a_orig);
+        write_file(&ws, "mod_a.py", mod_a_del_one.as_bytes());
+
         let r_pos = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
-        assert!(!r_pos.cache_stats.community_recomputed, "redundant edge addition must reuse");
-
-        // Now test disconnect under 5% using LeidenGraph directly + verify_connected_communities
-        let mut edges = Vec::new();
-        for i in 0..7 {
-            for j in (i + 1)..7 {
-                edges.push((i, j, W_SEM)); // 21 edges in clique A
-            }
-        }
-        // Bridge 7 <-> 8 inside community B={7,8}, total 22 edges (1/22 = 4.54% <= 5%)
-        edges.push((7, 8, W_SEM));
-        let g_with_bridge = LeidenGraph::from_undirected_edges(9, &edges, vec![0; 9]).unwrap();
-        let part_with_bridge = run_leiden_core(&g_with_bridge, &LeidenConfig::default()).unwrap();
-        assert_eq!(part_with_bridge[7], part_with_bridge[8]);
-        assert!(verify_connected_communities(&g_with_bridge, &part_with_bridge));
-
-        edges.pop(); // Remove bridge (7, 8): 1/22 = 4.54% <= 5%, V_new == V_old!
-        let g_no_bridge = LeidenGraph::from_undirected_edges(9, &edges, vec![0; 9]).unwrap();
+        assert_eq!(r_pos.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(r_pos.cache_stats.community_edge_delta, 1);
+        assert!((r_pos.cache_stats.community_edge_delta as u128) * 10_000 <= 500 * (base_edges as u128));
         assert!(
-            !verify_connected_communities(&g_no_bridge, &part_with_bridge),
-            "disconnect under 5% guard must detect split community and force recompute"
+            !r_pos.cache_stats.community_recomputed,
+            "redundant edge deletion under 5% must preserve community reuse"
         );
+
+        let full_pos = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let dec_pos = decide_or_recompute_communities(
+            full_pos.graph(),
+            Some(&base_state),
+            CommunityPolicy::IncrementalHysteresis { threshold_bps: 500 },
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+        assert!(!dec_pos.recomputed);
+        assert_eq!(dec_pos.edge_delta, 1);
+
+        // Adversarial case: DELETE cross-file bridge edges below 5% threshold (V_new == V_old) -> MUST recompute
+        write_file(&ws, "br_right.py", b"def right_fn():\n    return 1\n");
+        let r_bridge_del =
+            GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r_bridge_del.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert!(r_bridge_del.cache_stats.community_edge_delta > 0);
+        assert!(
+            (r_bridge_del.cache_stats.community_edge_delta as u128) * 10_000
+                <= 500 * (base_edges as u128),
+            "bridge deletion delta {} must remain <= 5% of baseline {}",
+            r_bridge_del.cache_stats.community_edge_delta,
+            base_edges
+        );
+        assert!(
+            r_bridge_del.cache_stats.community_recomputed,
+            "production path must override <=5% reuse and recompute when bridge deletion disconnects a community"
+        );
+
+        let v_after = OwnedCsrView::open_latest(&layout).unwrap();
+        assert_ne!(
+            v_after.file_community_id("br_left.py").unwrap(),
+            v_after.file_community_id("br_right.py").unwrap(),
+            "recomputed partition must separate disconnected br_left.py and br_right.py"
+        );
+
+        let full_disc = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let (disc_keys, disc_graph, _) = project_graph_ir(full_disc.graph()).unwrap();
+        assert_eq!(
+            base_state.baseline_node_keys, disc_keys,
+            "V_new must equal V_old"
+        );
+        let dec_disc = decide_or_recompute_communities(
+            full_disc.graph(),
+            Some(&base_state),
+            CommunityPolicy::IncrementalHysteresis { threshold_bps: 500 },
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+        assert!(dec_disc.recomputed);
+        assert!(
+            (dec_disc.edge_delta as u128) * 10_000 <= 500 * (base_edges as u128),
+            "direct decide_or_recompute_communities delta {} must be <= 5% of {}",
+            dec_disc.edge_delta,
+            base_edges
+        );
+        assert!(verify_connected_communities(
+            &disc_graph,
+            &dec_disc
+                .assignment
+                .node_communities_vec
+                .iter()
+                .map(|&c| c as usize)
+                .collect::<Vec<_>>(),
+        ));
     }
 
     #[test]
