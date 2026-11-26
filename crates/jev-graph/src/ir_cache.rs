@@ -1,0 +1,1415 @@
+use crate::csr::{CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION};
+use crate::ir::{
+    EdgeProvenance, EdgeProvenanceKind, FileIrSummary, IrEdge, IrIdentityStability,
+    IrInvariantError, IrNode, IrResolutionCompleteness, NodeIdentityKind, ProbeOutcome,
+    ProbedTarget, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
+};
+use crate::scanner::{enabled_tier1a_langs_mask, RESOLUTION_PROFILE_ID_V1};
+use crate::{Confidence, FileCapability, RelationKind};
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+use jev_storage::{
+    CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
+    IrCacheResetOutcome, IrCacheSnapshotData, StorageError, WorktreeBuildGuard,
+};
+use jev_storage::{GraphWorktreeLayout, IrCacheMetaRow};
+use jev_symbol::{Fingerprint, SymbolKey};
+use rkyv::rancor;
+use rkyv::util::AlignedVec;
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use thiserror::Error;
+
+pub const IR_CODEC_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CachePolicy {
+    #[default]
+    Enabled,
+    Bypass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheLoadOutcome {
+    Hit,
+    #[default]
+    ColdMiss,
+    IncompatibleReset,
+    CorruptReset,
+    BusyFallback,
+    CapExceededBypass,
+    UnsafeResetBypass,
+    Bypassed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CacheWriteStatus {
+    Written,
+    BusySkipped,
+    FailedSkipped { reason: String },
+    #[default]
+    Bypassed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PublishCacheStats {
+    pub load_outcome: CacheLoadOutcome,
+    pub write_status: CacheWriteStatus,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub files_reparsed: u64,
+    pub files_reresolved: u64,
+    pub reset_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrCacheCompatKey {
+    pub worktree_id: String,
+    pub builder_semantics_ver: u32,
+    pub ir_codec_version: u32,
+    pub normalizer_ver: u16,
+    pub py_grammar_epoch: u32,
+    pub ts_grammar_epoch: u32,
+    pub js_grammar_epoch: u32,
+    pub rs_grammar_epoch: u32,
+    pub enabled_langs_mask: u32,
+    pub resolution_profile_id: u32,
+}
+
+impl IrCacheCompatKey {
+    pub fn current_for_worktree(
+        worktree_id: impl Into<String>,
+        enabled_langs_mask: u32,
+        resolution_profile_id: u32,
+    ) -> Self {
+        #[cfg(any(
+            feature = "lang-python",
+            feature = "lang-typescript",
+            feature = "lang-javascript",
+            feature = "lang-rust"
+        ))]
+        let (norm, py, ts, js, rs) = (
+            crate::ast_v2::AST_V2_NORMALIZER_VER,
+            crate::ast_v2::PYTHON_GRAMMAR_EPOCH,
+            crate::ast_v2::TYPESCRIPT_GRAMMAR_EPOCH,
+            crate::ast_v2::JAVASCRIPT_GRAMMAR_EPOCH,
+            crate::ast_v2::RUST_GRAMMAR_EPOCH,
+        );
+        #[cfg(not(any(
+            feature = "lang-python",
+            feature = "lang-typescript",
+            feature = "lang-javascript",
+            feature = "lang-rust"
+        )))]
+        let (norm, py, ts, js, rs) = (1u16, 1u32, 1u32, 1u32, 1u32);
+
+        let _ = (JEVIDX_FORMAT_VERSION, enabled_tier1a_langs_mask);
+        Self {
+            worktree_id: worktree_id.into(),
+            builder_semantics_ver: CURRENT_BUILDER_SEMANTICS_VER,
+            ir_codec_version: IR_CODEC_VERSION,
+            normalizer_ver: norm,
+            py_grammar_epoch: py,
+            ts_grammar_epoch: ts,
+            js_grammar_epoch: js,
+            rs_grammar_epoch: rs,
+            enabled_langs_mask,
+            resolution_profile_id,
+        }
+    }
+
+    pub fn current_default_for_layout(layout: &GraphWorktreeLayout) -> Self {
+        Self::current_for_worktree(
+            layout.worktree_id.clone(),
+            enabled_tier1a_langs_mask(),
+            RESOLUTION_PROFILE_ID_V1,
+        )
+    }
+
+    pub fn matches_meta(&self, meta: &IrCacheMetaRow) -> bool {
+        meta.worktree_id == self.worktree_id
+            && meta.builder_semantics_ver == self.builder_semantics_ver
+            && meta.ir_codec_version == self.ir_codec_version
+            && meta.normalizer_ver == self.normalizer_ver
+            && meta.py_grammar_epoch == self.py_grammar_epoch
+            && meta.ts_grammar_epoch == self.ts_grammar_epoch
+            && meta.js_grammar_epoch == self.js_grammar_epoch
+            && meta.rs_grammar_epoch == self.rs_grammar_epoch
+            && meta.enabled_langs_mask == self.enabled_langs_mask
+            && meta.resolution_profile_id == self.resolution_profile_id
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum IrCacheError {
+    #[error("rkyv codec error: {0}")]
+    Codec(String),
+    #[error("IR cache integrity mismatch: {0}")]
+    Integrity(String),
+    #[error("IR cache cap exceeded: {0}")]
+    CapExceeded(String),
+    #[error("IR invariant error after hydration: {0}")]
+    Invariant(#[from] IrInvariantError),
+}
+
+// ---------------------------------------------------------------------------
+// Checked rkyv 0.8.18 encode / decode & BLAKE3-256 framing
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub(crate) fn encode_rkyv<T>(value: &T) -> Result<Vec<u8>, IrCacheError>
+where
+    T: for<'a> rkyv::Serialize<
+        rkyv::api::high::HighSerializer<
+            AlignedVec,
+            rkyv::ser::allocator::ArenaHandle<'a>,
+            rancor::Error,
+        >,
+    >,
+{
+    let aligned = rkyv::to_bytes::<rancor::Error>(value)
+        .map_err(|e| IrCacheError::Codec(e.to_string()))?;
+    Ok(aligned.into_vec())
+}
+
+#[allow(dead_code)]
+pub(crate) fn decode_rkyv<T>(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<T, IrCacheError>
+where
+    T: rkyv::Archive,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rancor::Error>>,
+{
+    if bytes.len() > max_blob_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "blob len {} exceeds max_blob_bytes {}",
+            bytes.len(),
+            max_blob_bytes
+        )));
+    }
+    let next_acc = decoded_acc.saturating_add(bytes.len());
+    if next_acc > max_total_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "total decoded bytes {next_acc} exceeds max_total_hydrated_bytes {max_total_bytes}"
+        )));
+    }
+    *decoded_acc = next_acc;
+
+    let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    let archived = rkyv::access::<T::Archived, rancor::Error>(&aligned)
+        .map_err(|e| IrCacheError::Codec(format!("rkyv::access failed: {e}")))?;
+    rkyv::deserialize::<T, rancor::Error>(archived)
+        .map_err(|e| IrCacheError::Codec(format!("rkyv::deserialize failed: {e}")))
+}
+
+#[allow(dead_code)]
+fn frame_part(h: &mut blake3::Hasher, tag: &[u8], data: &[u8]) {
+    h.update(&(tag.len() as u32).to_le_bytes());
+    h.update(tag);
+    h.update(&(data.len() as u64).to_le_bytes());
+    h.update(data);
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn compute_framed_blob_blake3(
+    kind_tag: &[u8],
+    rel_path: &str,
+    partition: &str,
+    content_blake3: &str,
+    body_fp: &str,
+    file_resolution_fp: &str,
+    resolution_fp: &str,
+    parse_status: &str,
+    completeness: &str,
+    payload: &[u8],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    frame_part(&mut h, b"KIND", kind_tag);
+    frame_part(&mut h, b"PATH", rel_path.as_bytes());
+    frame_part(&mut h, b"PART", partition.as_bytes());
+    frame_part(&mut h, b"CBLK", content_blake3.as_bytes());
+    frame_part(&mut h, b"BFP", body_fp.as_bytes());
+    frame_part(&mut h, b"FRFP", file_resolution_fp.as_bytes());
+    frame_part(&mut h, b"RFP", resolution_fp.as_bytes());
+    frame_part(&mut h, b"PSTS", parse_status.as_bytes());
+    frame_part(&mut h, b"COMP", completeness.as_bytes());
+    frame_part(&mut h, b"DATA", payload);
+    hex::encode(h.finalize().as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Shared rkyv DTOs for IR & Extraction types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) struct SymbolKeyDto {
+    pub rel_path: String,
+    pub container: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub sig_hash: Option<String>,
+}
+
+impl From<&SymbolKey> for SymbolKeyDto {
+    fn from(k: &SymbolKey) -> Self {
+        Self {
+            rel_path: k.rel_path.clone(),
+            container: k.container.clone(),
+            name: k.name.clone(),
+            kind: k.kind.clone(),
+            sig_hash: k.sig_hash.clone(),
+        }
+    }
+}
+
+impl From<SymbolKeyDto> for SymbolKey {
+    fn from(d: SymbolKeyDto) -> Self {
+        Self {
+            rel_path: d.rel_path,
+            container: d.container,
+            name: d.name,
+            kind: d.kind,
+            sig_hash: d.sig_hash,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum FingerprintDto {
+    LegacyV1(String),
+    AstV2 {
+        lang: String,
+        normalizer_ver: u16,
+        grammar_epoch: u32,
+        blake3_128: [u8; 16],
+    },
+}
+
+impl From<&Fingerprint> for FingerprintDto {
+    fn from(fp: &Fingerprint) -> Self {
+        match fp {
+            Fingerprint::LegacyV1(s) => Self::LegacyV1(s.clone()),
+            Fingerprint::AstV2 {
+                lang,
+                normalizer_ver,
+                grammar_epoch,
+                blake3_128,
+            } => Self::AstV2 {
+                lang: lang.clone(),
+                normalizer_ver: *normalizer_ver,
+                grammar_epoch: *grammar_epoch,
+                blake3_128: *blake3_128,
+            },
+        }
+    }
+}
+
+impl From<FingerprintDto> for Fingerprint {
+    fn from(d: FingerprintDto) -> Self {
+        match d {
+            FingerprintDto::LegacyV1(s) => Self::LegacyV1(s),
+            FingerprintDto::AstV2 {
+                lang,
+                normalizer_ver,
+                grammar_epoch,
+                blake3_128,
+            } => Self::AstV2 {
+                lang,
+                normalizer_ver,
+                grammar_epoch,
+                blake3_128,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) struct FileCapabilityDto {
+    pub language: String,
+    pub analysis_tier: u8,
+    pub parse_status: String,
+    pub symbol_resolution: String,
+    pub call_graph: String,
+    pub unresolved_references: u32,
+}
+
+impl From<&FileCapability> for FileCapabilityDto {
+    fn from(c: &FileCapability) -> Self {
+        Self {
+            language: c.language.clone(),
+            analysis_tier: c.analysis_tier,
+            parse_status: c.parse_status.clone(),
+            symbol_resolution: c.symbol_resolution.clone(),
+            call_graph: c.call_graph.clone(),
+            unresolved_references: c.unresolved_references,
+        }
+    }
+}
+
+impl From<FileCapabilityDto> for FileCapability {
+    fn from(d: FileCapabilityDto) -> Self {
+        Self {
+            language: d.language,
+            analysis_tier: d.analysis_tier,
+            parse_status: d.parse_status,
+            symbol_resolution: d.symbol_resolution,
+            call_graph: d.call_graph,
+            unresolved_references: d.unresolved_references,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum NodeIdentityKindDto {
+    Module,
+    Symbol,
+}
+
+impl From<NodeIdentityKind> for NodeIdentityKindDto {
+    fn from(v: NodeIdentityKind) -> Self {
+        match v {
+            NodeIdentityKind::Module => Self::Module,
+            NodeIdentityKind::Symbol => Self::Symbol,
+        }
+    }
+}
+
+impl From<NodeIdentityKindDto> for NodeIdentityKind {
+    fn from(v: NodeIdentityKindDto) -> Self {
+        match v {
+            NodeIdentityKindDto::Module => Self::Module,
+            NodeIdentityKindDto::Symbol => Self::Symbol,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum IrIdentityStabilityDto {
+    DurableCanonical,
+    SnapshotOrdinalOnly,
+}
+
+impl From<IrIdentityStability> for IrIdentityStabilityDto {
+    fn from(v: IrIdentityStability) -> Self {
+        match v {
+            IrIdentityStability::DurableCanonical => Self::DurableCanonical,
+            IrIdentityStability::SnapshotOrdinalOnly => Self::SnapshotOrdinalOnly,
+        }
+    }
+}
+
+impl From<IrIdentityStabilityDto> for IrIdentityStability {
+    fn from(v: IrIdentityStabilityDto) -> Self {
+        match v {
+            IrIdentityStabilityDto::DurableCanonical => Self::DurableCanonical,
+            IrIdentityStabilityDto::SnapshotOrdinalOnly => Self::SnapshotOrdinalOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum IrResolutionCompletenessDto {
+    ConservativeApproximate,
+    Complete,
+}
+
+impl From<IrResolutionCompleteness> for IrResolutionCompletenessDto {
+    fn from(v: IrResolutionCompleteness) -> Self {
+        match v {
+            IrResolutionCompleteness::ConservativeApproximate => Self::ConservativeApproximate,
+            IrResolutionCompleteness::Complete => Self::Complete,
+        }
+    }
+}
+
+impl From<IrResolutionCompletenessDto> for IrResolutionCompleteness {
+    fn from(v: IrResolutionCompletenessDto) -> Self {
+        match v {
+            IrResolutionCompletenessDto::ConservativeApproximate => Self::ConservativeApproximate,
+            IrResolutionCompletenessDto::Complete => Self::Complete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) struct FileIrSummaryDto {
+    pub rel_path: String,
+    pub module_name: String,
+    pub content_blake3: String,
+    pub body_fp: String,
+    pub resolution_fp: String,
+    pub resolution_completeness: IrResolutionCompletenessDto,
+    pub has_wildcard_import: bool,
+    pub parse_error_count: u32,
+    pub capability: FileCapabilityDto,
+}
+
+impl From<&FileIrSummary> for FileIrSummaryDto {
+    fn from(s: &FileIrSummary) -> Self {
+        Self {
+            rel_path: s.rel_path.clone(),
+            module_name: s.module_name.clone(),
+            content_blake3: s.content_blake3.clone(),
+            body_fp: s.body_fp.clone(),
+            resolution_fp: s.resolution_fp.clone(),
+            resolution_completeness: s.resolution_completeness.into(),
+            has_wildcard_import: s.has_wildcard_import,
+            parse_error_count: s.parse_error_count,
+            capability: (&s.capability).into(),
+        }
+    }
+}
+
+impl From<FileIrSummaryDto> for FileIrSummary {
+    fn from(d: FileIrSummaryDto) -> Self {
+        Self {
+            rel_path: d.rel_path,
+            module_name: d.module_name,
+            content_blake3: d.content_blake3,
+            body_fp: d.body_fp,
+            resolution_fp: d.resolution_fp,
+            resolution_completeness: d.resolution_completeness.into(),
+            has_wildcard_import: d.has_wildcard_import,
+            parse_error_count: d.parse_error_count,
+            capability: d.capability.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) struct IrNodeDto {
+    pub canonical_key: String,
+    pub file_path: String,
+    pub module_name: String,
+    pub container: Option<String>,
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub identity_kind: NodeIdentityKindDto,
+    pub identity_stability: IrIdentityStabilityDto,
+    pub has_parse_error: bool,
+    pub ast_v2_fp: Option<String>,
+    pub resolution_fp: String,
+    pub docstring: Option<String>,
+}
+
+impl From<&IrNode> for IrNodeDto {
+    fn from(n: &IrNode) -> Self {
+        Self {
+            canonical_key: n.canonical_key.clone(),
+            file_path: n.file_path.clone(),
+            module_name: n.module_name.clone(),
+            container: n.container.clone(),
+            name: n.name.clone(),
+            qualified_name: n.qualified_name.clone(),
+            kind: n.kind.clone(),
+            start_line: n.start_line,
+            end_line: n.end_line,
+            identity_kind: n.identity_kind.into(),
+            identity_stability: n.identity_stability.into(),
+            has_parse_error: n.has_parse_error,
+            ast_v2_fp: n.ast_v2_fp.clone(),
+            resolution_fp: n.resolution_fp.clone(),
+            docstring: n.docstring.clone(),
+        }
+    }
+}
+
+impl From<IrNodeDto> for IrNode {
+    fn from(d: IrNodeDto) -> Self {
+        Self {
+            canonical_key: d.canonical_key,
+            file_path: d.file_path,
+            module_name: d.module_name,
+            container: d.container,
+            name: d.name,
+            qualified_name: d.qualified_name,
+            kind: d.kind,
+            start_line: d.start_line,
+            end_line: d.end_line,
+            identity_kind: d.identity_kind.into(),
+            identity_stability: d.identity_stability.into(),
+            has_parse_error: d.has_parse_error,
+            ast_v2_fp: d.ast_v2_fp,
+            resolution_fp: d.resolution_fp,
+            docstring: d.docstring,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum EdgeProvenanceKindDto {
+    ExplicitImportModule,
+    ExplicitFromImportSymbol,
+    RelativeImportModule,
+    RelativeFromImportSymbol,
+    LexicalDirectCall,
+    ImportedDirectCall,
+    ModuleQualifiedCall,
+    SelfDirectMethodCall,
+    ExplicitClassBase,
+    LexicalSymbolReference,
+    ImportedSymbolReference,
+    DecoratorReference,
+    TypeAnnotationReference,
+    DocstringRationale,
+    ReExportChainImport,
+    WildcardImportResolution,
+    ConstructorBindingMethodDispatch,
+    TypeAnnotationMethodDispatch,
+    ReturnTypeMethodDispatch,
+    InferredReturnCalleeMethodDispatch,
+    InheritedMethodDispatch,
+    SuperMethodDispatch,
+    LocalCallableAlias,
+    OverloadImplementationDispatch,
+    EsNamedImport,
+    EsDefaultImport,
+    EsNamespaceImport,
+    EsSideEffectImport,
+    CommonJsStaticRequire,
+    TypeOnlyImport,
+    ImplementsInterface,
+    InterfaceExtends,
+    RustModDeclaration,
+    RustUseImport,
+    RustTraitImpl,
+    RustPathCall,
+    TsJsReExportChain,
+    TsJsWildcardImport,
+    RustPubUseReExport,
+    RustGlobUseImport,
+    RustTraitMethodDispatch,
+    RustTraitInterfaceDispatch,
+    RustMacroArgumentCall,
+}
+
+impl From<EdgeProvenanceKind> for EdgeProvenanceKindDto {
+    fn from(k: EdgeProvenanceKind) -> Self {
+        match k {
+            EdgeProvenanceKind::ExplicitImportModule => Self::ExplicitImportModule,
+            EdgeProvenanceKind::ExplicitFromImportSymbol => Self::ExplicitFromImportSymbol,
+            EdgeProvenanceKind::RelativeImportModule => Self::RelativeImportModule,
+            EdgeProvenanceKind::RelativeFromImportSymbol => Self::RelativeFromImportSymbol,
+            EdgeProvenanceKind::LexicalDirectCall => Self::LexicalDirectCall,
+            EdgeProvenanceKind::ImportedDirectCall => Self::ImportedDirectCall,
+            EdgeProvenanceKind::ModuleQualifiedCall => Self::ModuleQualifiedCall,
+            EdgeProvenanceKind::SelfDirectMethodCall => Self::SelfDirectMethodCall,
+            EdgeProvenanceKind::ExplicitClassBase => Self::ExplicitClassBase,
+            EdgeProvenanceKind::LexicalSymbolReference => Self::LexicalSymbolReference,
+            EdgeProvenanceKind::ImportedSymbolReference => Self::ImportedSymbolReference,
+            EdgeProvenanceKind::DecoratorReference => Self::DecoratorReference,
+            EdgeProvenanceKind::TypeAnnotationReference => Self::TypeAnnotationReference,
+            EdgeProvenanceKind::DocstringRationale => Self::DocstringRationale,
+            EdgeProvenanceKind::ReExportChainImport => Self::ReExportChainImport,
+            EdgeProvenanceKind::WildcardImportResolution => Self::WildcardImportResolution,
+            EdgeProvenanceKind::ConstructorBindingMethodDispatch => {
+                Self::ConstructorBindingMethodDispatch
+            }
+            EdgeProvenanceKind::TypeAnnotationMethodDispatch => Self::TypeAnnotationMethodDispatch,
+            EdgeProvenanceKind::ReturnTypeMethodDispatch => Self::ReturnTypeMethodDispatch,
+            EdgeProvenanceKind::InferredReturnCalleeMethodDispatch => {
+                Self::InferredReturnCalleeMethodDispatch
+            }
+            EdgeProvenanceKind::InheritedMethodDispatch => Self::InheritedMethodDispatch,
+            EdgeProvenanceKind::SuperMethodDispatch => Self::SuperMethodDispatch,
+            EdgeProvenanceKind::LocalCallableAlias => Self::LocalCallableAlias,
+            EdgeProvenanceKind::OverloadImplementationDispatch => {
+                Self::OverloadImplementationDispatch
+            }
+            EdgeProvenanceKind::EsNamedImport => Self::EsNamedImport,
+            EdgeProvenanceKind::EsDefaultImport => Self::EsDefaultImport,
+            EdgeProvenanceKind::EsNamespaceImport => Self::EsNamespaceImport,
+            EdgeProvenanceKind::EsSideEffectImport => Self::EsSideEffectImport,
+            EdgeProvenanceKind::CommonJsStaticRequire => Self::CommonJsStaticRequire,
+            EdgeProvenanceKind::TypeOnlyImport => Self::TypeOnlyImport,
+            EdgeProvenanceKind::ImplementsInterface => Self::ImplementsInterface,
+            EdgeProvenanceKind::InterfaceExtends => Self::InterfaceExtends,
+            EdgeProvenanceKind::RustModDeclaration => Self::RustModDeclaration,
+            EdgeProvenanceKind::RustUseImport => Self::RustUseImport,
+            EdgeProvenanceKind::RustTraitImpl => Self::RustTraitImpl,
+            EdgeProvenanceKind::RustPathCall => Self::RustPathCall,
+            EdgeProvenanceKind::TsJsReExportChain => Self::TsJsReExportChain,
+            EdgeProvenanceKind::TsJsWildcardImport => Self::TsJsWildcardImport,
+            EdgeProvenanceKind::RustPubUseReExport => Self::RustPubUseReExport,
+            EdgeProvenanceKind::RustGlobUseImport => Self::RustGlobUseImport,
+            EdgeProvenanceKind::RustTraitMethodDispatch => Self::RustTraitMethodDispatch,
+            EdgeProvenanceKind::RustTraitInterfaceDispatch => Self::RustTraitInterfaceDispatch,
+            EdgeProvenanceKind::RustMacroArgumentCall => Self::RustMacroArgumentCall,
+        }
+    }
+}
+
+impl From<EdgeProvenanceKindDto> for EdgeProvenanceKind {
+    fn from(k: EdgeProvenanceKindDto) -> Self {
+        match k {
+            EdgeProvenanceKindDto::ExplicitImportModule => Self::ExplicitImportModule,
+            EdgeProvenanceKindDto::ExplicitFromImportSymbol => Self::ExplicitFromImportSymbol,
+            EdgeProvenanceKindDto::RelativeImportModule => Self::RelativeImportModule,
+            EdgeProvenanceKindDto::RelativeFromImportSymbol => Self::RelativeFromImportSymbol,
+            EdgeProvenanceKindDto::LexicalDirectCall => Self::LexicalDirectCall,
+            EdgeProvenanceKindDto::ImportedDirectCall => Self::ImportedDirectCall,
+            EdgeProvenanceKindDto::ModuleQualifiedCall => Self::ModuleQualifiedCall,
+            EdgeProvenanceKindDto::SelfDirectMethodCall => Self::SelfDirectMethodCall,
+            EdgeProvenanceKindDto::ExplicitClassBase => Self::ExplicitClassBase,
+            EdgeProvenanceKindDto::LexicalSymbolReference => Self::LexicalSymbolReference,
+            EdgeProvenanceKindDto::ImportedSymbolReference => Self::ImportedSymbolReference,
+            EdgeProvenanceKindDto::DecoratorReference => Self::DecoratorReference,
+            EdgeProvenanceKindDto::TypeAnnotationReference => Self::TypeAnnotationReference,
+            EdgeProvenanceKindDto::DocstringRationale => Self::DocstringRationale,
+            EdgeProvenanceKindDto::ReExportChainImport => Self::ReExportChainImport,
+            EdgeProvenanceKindDto::WildcardImportResolution => Self::WildcardImportResolution,
+            EdgeProvenanceKindDto::ConstructorBindingMethodDispatch => {
+                Self::ConstructorBindingMethodDispatch
+            }
+            EdgeProvenanceKindDto::TypeAnnotationMethodDispatch => {
+                Self::TypeAnnotationMethodDispatch
+            }
+            EdgeProvenanceKindDto::ReturnTypeMethodDispatch => Self::ReturnTypeMethodDispatch,
+            EdgeProvenanceKindDto::InferredReturnCalleeMethodDispatch => {
+                Self::InferredReturnCalleeMethodDispatch
+            }
+            EdgeProvenanceKindDto::InheritedMethodDispatch => Self::InheritedMethodDispatch,
+            EdgeProvenanceKindDto::SuperMethodDispatch => Self::SuperMethodDispatch,
+            EdgeProvenanceKindDto::LocalCallableAlias => Self::LocalCallableAlias,
+            EdgeProvenanceKindDto::OverloadImplementationDispatch => {
+                Self::OverloadImplementationDispatch
+            }
+            EdgeProvenanceKindDto::EsNamedImport => Self::EsNamedImport,
+            EdgeProvenanceKindDto::EsDefaultImport => Self::EsDefaultImport,
+            EdgeProvenanceKindDto::EsNamespaceImport => Self::EsNamespaceImport,
+            EdgeProvenanceKindDto::EsSideEffectImport => Self::EsSideEffectImport,
+            EdgeProvenanceKindDto::CommonJsStaticRequire => Self::CommonJsStaticRequire,
+            EdgeProvenanceKindDto::TypeOnlyImport => Self::TypeOnlyImport,
+            EdgeProvenanceKindDto::ImplementsInterface => Self::ImplementsInterface,
+            EdgeProvenanceKindDto::InterfaceExtends => Self::InterfaceExtends,
+            EdgeProvenanceKindDto::RustModDeclaration => Self::RustModDeclaration,
+            EdgeProvenanceKindDto::RustUseImport => Self::RustUseImport,
+            EdgeProvenanceKindDto::RustTraitImpl => Self::RustTraitImpl,
+            EdgeProvenanceKindDto::RustPathCall => Self::RustPathCall,
+            EdgeProvenanceKindDto::TsJsReExportChain => Self::TsJsReExportChain,
+            EdgeProvenanceKindDto::TsJsWildcardImport => Self::TsJsWildcardImport,
+            EdgeProvenanceKindDto::RustPubUseReExport => Self::RustPubUseReExport,
+            EdgeProvenanceKindDto::RustGlobUseImport => Self::RustGlobUseImport,
+            EdgeProvenanceKindDto::RustTraitMethodDispatch => Self::RustTraitMethodDispatch,
+            EdgeProvenanceKindDto::RustTraitInterfaceDispatch => Self::RustTraitInterfaceDispatch,
+            EdgeProvenanceKindDto::RustMacroArgumentCall => Self::RustMacroArgumentCall,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) struct IrEdgeDto {
+    pub src: String,
+    pub dst: String,
+    pub relation: RelationKind,
+    pub confidence: Confidence,
+    pub prov_kind: EdgeProvenanceKindDto,
+    pub prov_site_file: String,
+    pub prov_site_line: u32,
+    pub prov_evidence: Vec<String>,
+}
+
+impl From<&IrEdge> for IrEdgeDto {
+    fn from(e: &IrEdge) -> Self {
+        Self {
+            src: e.src.clone(),
+            dst: e.dst.clone(),
+            relation: e.relation,
+            confidence: e.confidence,
+            prov_kind: e.provenance.kind.into(),
+            prov_site_file: e.provenance.site_file.clone(),
+            prov_site_line: e.provenance.site_line,
+            prov_evidence: e.provenance.evidence.clone(),
+        }
+    }
+}
+
+impl From<IrEdgeDto> for IrEdge {
+    fn from(d: IrEdgeDto) -> Self {
+        Self {
+            src: d.src,
+            dst: d.dst,
+            relation: d.relation,
+            confidence: d.confidence,
+            provenance: EdgeProvenance {
+                kind: d.prov_kind.into(),
+                site_file: d.prov_site_file,
+                site_line: d.prov_site_line,
+                evidence: d.prov_evidence,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum UnresolvedRefKindDto {
+    Import,
+    Call,
+    Inheritance,
+    Reference,
+}
+
+impl From<UnresolvedRefKind> for UnresolvedRefKindDto {
+    fn from(k: UnresolvedRefKind) -> Self {
+        match k {
+            UnresolvedRefKind::Import => Self::Import,
+            UnresolvedRefKind::Call => Self::Call,
+            UnresolvedRefKind::Inheritance => Self::Inheritance,
+            UnresolvedRefKind::Reference => Self::Reference,
+        }
+    }
+}
+
+impl From<UnresolvedRefKindDto> for UnresolvedRefKind {
+    fn from(k: UnresolvedRefKindDto) -> Self {
+        match k {
+            UnresolvedRefKindDto::Import => Self::Import,
+            UnresolvedRefKindDto::Call => Self::Call,
+            UnresolvedRefKindDto::Inheritance => Self::Inheritance,
+            UnresolvedRefKindDto::Reference => Self::Reference,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum UnresolvedRefReasonDto {
+    ExternalOrMissingModule,
+    SymbolNotFoundInModule,
+    UnboundName,
+    DynamicReceiver,
+    DynamicCallee,
+    AmbiguousTarget { candidates: Vec<String> },
+    SnapshotOrdinalOnlyTarget { candidates: Vec<String> },
+    ParseErrorInSite,
+    WildcardSourceUnavailable,
+    ReExportCycle,
+    DynamicImportOrRequire,
+    UnsupportedBuildConfig { detail: String },
+    MacroOrCfgUnsupported,
+    UnrepresentableSymbolName,
+}
+
+impl From<&UnresolvedRefReason> for UnresolvedRefReasonDto {
+    fn from(r: &UnresolvedRefReason) -> Self {
+        match r {
+            UnresolvedRefReason::ExternalOrMissingModule => Self::ExternalOrMissingModule,
+            UnresolvedRefReason::SymbolNotFoundInModule => Self::SymbolNotFoundInModule,
+            UnresolvedRefReason::UnboundName => Self::UnboundName,
+            UnresolvedRefReason::DynamicReceiver => Self::DynamicReceiver,
+            UnresolvedRefReason::DynamicCallee => Self::DynamicCallee,
+            UnresolvedRefReason::AmbiguousTarget { candidates } => Self::AmbiguousTarget {
+                candidates: candidates.clone(),
+            },
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                Self::SnapshotOrdinalOnlyTarget {
+                    candidates: candidates.clone(),
+                }
+            }
+            UnresolvedRefReason::ParseErrorInSite => Self::ParseErrorInSite,
+            UnresolvedRefReason::WildcardSourceUnavailable => Self::WildcardSourceUnavailable,
+            UnresolvedRefReason::ReExportCycle => Self::ReExportCycle,
+            UnresolvedRefReason::DynamicImportOrRequire => Self::DynamicImportOrRequire,
+            UnresolvedRefReason::UnsupportedBuildConfig { detail } => Self::UnsupportedBuildConfig {
+                detail: detail.clone(),
+            },
+            UnresolvedRefReason::MacroOrCfgUnsupported => Self::MacroOrCfgUnsupported,
+            UnresolvedRefReason::UnrepresentableSymbolName => Self::UnrepresentableSymbolName,
+        }
+    }
+}
+
+impl From<UnresolvedRefReasonDto> for UnresolvedRefReason {
+    fn from(r: UnresolvedRefReasonDto) -> Self {
+        match r {
+            UnresolvedRefReasonDto::ExternalOrMissingModule => Self::ExternalOrMissingModule,
+            UnresolvedRefReasonDto::SymbolNotFoundInModule => Self::SymbolNotFoundInModule,
+            UnresolvedRefReasonDto::UnboundName => Self::UnboundName,
+            UnresolvedRefReasonDto::DynamicReceiver => Self::DynamicReceiver,
+            UnresolvedRefReasonDto::DynamicCallee => Self::DynamicCallee,
+            UnresolvedRefReasonDto::AmbiguousTarget { candidates } => {
+                Self::AmbiguousTarget { candidates }
+            }
+            UnresolvedRefReasonDto::SnapshotOrdinalOnlyTarget { candidates } => {
+                Self::SnapshotOrdinalOnlyTarget { candidates }
+            }
+            UnresolvedRefReasonDto::ParseErrorInSite => Self::ParseErrorInSite,
+            UnresolvedRefReasonDto::WildcardSourceUnavailable => Self::WildcardSourceUnavailable,
+            UnresolvedRefReasonDto::ReExportCycle => Self::ReExportCycle,
+            UnresolvedRefReasonDto::DynamicImportOrRequire => Self::DynamicImportOrRequire,
+            UnresolvedRefReasonDto::UnsupportedBuildConfig { detail } => {
+                Self::UnsupportedBuildConfig { detail }
+            }
+            UnresolvedRefReasonDto::MacroOrCfgUnsupported => Self::MacroOrCfgUnsupported,
+            UnresolvedRefReasonDto::UnrepresentableSymbolName => Self::UnrepresentableSymbolName,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) struct UnresolvedReferenceDto {
+    pub file: String,
+    pub enclosing_symbol: Option<String>,
+    pub line: u32,
+    pub kind: UnresolvedRefKindDto,
+    pub raw_target: String,
+    pub reason: UnresolvedRefReasonDto,
+}
+
+impl From<&UnresolvedReference> for UnresolvedReferenceDto {
+    fn from(u: &UnresolvedReference) -> Self {
+        Self {
+            file: u.file.clone(),
+            enclosing_symbol: u.enclosing_symbol.clone(),
+            line: u.line,
+            kind: u.kind.into(),
+            raw_target: u.raw_target.clone(),
+            reason: (&u.reason).into(),
+        }
+    }
+}
+
+impl From<UnresolvedReferenceDto> for UnresolvedReference {
+    fn from(d: UnresolvedReferenceDto) -> Self {
+        Self {
+            file: d.file,
+            enclosing_symbol: d.enclosing_symbol,
+            line: d.line,
+            kind: d.kind.into(),
+            raw_target: d.raw_target,
+            reason: d.reason.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) enum ProbeOutcomeDto {
+    Positive,
+    Negative,
+    Rejected,
+}
+
+impl From<ProbeOutcome> for ProbeOutcomeDto {
+    fn from(o: ProbeOutcome) -> Self {
+        match o {
+            ProbeOutcome::Positive => Self::Positive,
+            ProbeOutcome::Negative => Self::Negative,
+            ProbeOutcome::Rejected => Self::Rejected,
+        }
+    }
+}
+
+impl From<ProbeOutcomeDto> for ProbeOutcome {
+    fn from(d: ProbeOutcomeDto) -> Self {
+        match d {
+            ProbeOutcomeDto::Positive => Self::Positive,
+            ProbeOutcomeDto::Negative => Self::Negative,
+            ProbeOutcomeDto::Rejected => Self::Rejected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(crate) struct ProbedTargetDto {
+    pub specifier: String,
+    pub probed_rel_path: String,
+    pub outcome: ProbeOutcomeDto,
+}
+
+impl From<&ProbedTarget> for ProbedTargetDto {
+    fn from(p: &ProbedTarget) -> Self {
+        Self {
+            specifier: p.specifier.clone(),
+            probed_rel_path: p.probed_rel_path.clone(),
+            outcome: p.outcome.into(),
+        }
+    }
+}
+
+impl From<ProbedTargetDto> for ProbedTarget {
+    fn from(d: ProbedTargetDto) -> Self {
+        Self {
+            specifier: d.specifier,
+            probed_rel_path: d.probed_rel_path,
+            outcome: d.outcome.into(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encapsulated Partition Export / Hydration Exchange Types
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct ExportedPartitionFile {
+    pub rel_path: String,
+    pub partition: &'static str,
+    pub content_blake3: String,
+    pub body_fp: String,
+    pub file_resolution_fp: String,
+    pub resolution_fp: String,
+    pub resolution_completeness: &'static str,
+    pub parse_status: String,
+    pub parse_error_count: u32,
+    pub has_wildcard_import: bool,
+    pub parsed_payload: Vec<u8>,
+    pub resolved_payload: Vec<u8>,
+    pub forward_file_deps: BTreeSet<String>,
+    pub unresolved_waiter_keys: BTreeSet<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct HydratedPartitionFile {
+    pub rel_path: String,
+    pub partition: String,
+    pub content_blake3: String,
+    pub body_fp: String,
+    pub file_resolution_fp: String,
+    pub resolution_fp: String,
+    pub resolution_completeness: String,
+    pub parse_status: String,
+    pub parse_error_count: u32,
+    pub has_wildcard_import: bool,
+    pub parsed_payload: Vec<u8>,
+    pub resolved_payload: Vec<u8>,
+    pub expected_file_deps: BTreeSet<String>,
+    pub expected_waiter_keys: BTreeSet<String>,
+}
+
+#[allow(dead_code)]
+pub(crate) fn completeness_str(c: IrResolutionCompleteness) -> &'static str {
+    match c {
+        IrResolutionCompleteness::Complete => "complete",
+        IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level IrCache Orchestration
+// ---------------------------------------------------------------------------
+
+pub struct IrCache;
+
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+impl IrCache {
+    pub(crate) fn load_and_hydrate(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeBuildGuard<'_>,
+        compat_key: &IrCacheCompatKey,
+        limits: IrCacheLimits,
+        policy: CachePolicy,
+    ) -> Result<(Option<crate::workspace_ir::WorkspaceGraphBuilder>, CacheLoadOutcome, u64), StorageError>
+    {
+        if policy == CachePolicy::Bypass {
+            return Ok((None, CacheLoadOutcome::Bypassed, 0));
+        }
+
+        let db = match IrCacheDb::open_existing(layout, limits) {
+            Ok(Some(db)) => db,
+            Ok(None) => return Ok((None, CacheLoadOutcome::ColdMiss, 0)),
+            Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
+                return Err(e.into_storage_error());
+            }
+            Err(e) if e.is_busy() => return Ok((None, CacheLoadOutcome::BusyFallback, 0)),
+            Err(IrCacheDbError::CapExceeded(_)) => {
+                return Ok((None, CacheLoadOutcome::CapExceededBypass, 0));
+            }
+            Err(IrCacheDbError::TransientIo(_)) => {
+                return Ok((None, CacheLoadOutcome::BusyFallback, 0));
+            }
+            Err(e) if e.is_corrupt_or_incompatible() => {
+                let outcome = match e {
+                    IrCacheDbError::SchemaVersionMismatch { .. } => {
+                        CacheLoadOutcome::IncompatibleReset
+                    }
+                    _ => CacheLoadOutcome::CorruptReset,
+                };
+                return Self::reset_after_failure(layout, guard, None, limits, outcome);
+            }
+            Err(_) => {
+                return Self::reset_after_failure(
+                    layout,
+                    guard,
+                    None,
+                    limits,
+                    CacheLoadOutcome::CorruptReset,
+                );
+            }
+        };
+
+        let db_dev_ino = db.db_dev_ino();
+        let snap_res = db.load_snapshot();
+        // Close IrCacheDb BEFORE any potential reset (so ACTIVE_IR_CACHE_CONNECTIONS == 0).
+        drop(db);
+
+        let Some(snap) = (match snap_res {
+            Ok(opt) => opt,
+            Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
+                return Err(e.into_storage_error());
+            }
+            Err(e) if e.is_busy() => return Ok((None, CacheLoadOutcome::BusyFallback, 0)),
+            Err(IrCacheDbError::CapExceeded(_)) => {
+                return Ok((None, CacheLoadOutcome::CapExceededBypass, 0));
+            }
+            Err(IrCacheDbError::TransientIo(_)) => {
+                return Ok((None, CacheLoadOutcome::BusyFallback, 0));
+            }
+            Err(_) => {
+                return Self::reset_after_failure(
+                    layout,
+                    guard,
+                    db_dev_ino,
+                    limits,
+                    CacheLoadOutcome::CorruptReset,
+                );
+            }
+        }) else {
+            return Ok((None, CacheLoadOutcome::ColdMiss, 0));
+        };
+
+        if !compat_key.matches_meta(&snap.meta) {
+            return Self::reset_after_failure(
+                layout,
+                guard,
+                db_dev_ino,
+                limits,
+                CacheLoadOutcome::IncompatibleReset,
+            );
+        }
+
+        match Self::validate_and_hydrate_snapshot(snap, limits) {
+            Ok(builder) => Ok((Some(builder), CacheLoadOutcome::Hit, 0)),
+            Err(IrCacheError::CapExceeded(_)) => {
+                Ok((None, CacheLoadOutcome::CapExceededBypass, 0))
+            }
+            Err(_) => Self::reset_after_failure(
+                layout,
+                guard,
+                db_dev_ino,
+                limits,
+                CacheLoadOutcome::CorruptReset,
+            ),
+        }
+    }
+
+    fn reset_after_failure(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeBuildGuard<'_>,
+        expected_db_dev_ino: Option<(u64, u64)>,
+        limits: IrCacheLimits,
+        intended_outcome: CacheLoadOutcome,
+    ) -> Result<(Option<crate::workspace_ir::WorkspaceGraphBuilder>, CacheLoadOutcome, u64), StorageError>
+    {
+        match IrCacheDb::try_safe_reset_under_lock(layout, guard, expected_db_dev_ino, limits) {
+            Ok(IrCacheResetOutcome::Reset) => Ok((None, intended_outcome, 1)),
+            Ok(IrCacheResetOutcome::Bypassed { .. }) => {
+                Ok((None, CacheLoadOutcome::UnsafeResetBypass, 0))
+            }
+            Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
+                Err(e.into_storage_error())
+            }
+            Err(_) => Ok((None, CacheLoadOutcome::UnsafeResetBypass, 0)),
+        }
+    }
+
+    fn validate_and_hydrate_snapshot(
+        snap: IrCacheSnapshotData,
+        limits: IrCacheLimits,
+    ) -> Result<crate::workspace_ir::WorkspaceGraphBuilder, IrCacheError> {
+        let mut manifests = BTreeMap::new();
+        for m in snap.manifests {
+            let actual_b3 = hex::encode(blake3::hash(&m.raw_bytes).as_bytes());
+            if actual_b3 != m.content_blake3 {
+                return Err(IrCacheError::Integrity(format!(
+                    "manifest '{}' content_blake3 mismatch",
+                    m.rel_path
+                )));
+            }
+            manifests.insert(m.rel_path, m.raw_bytes);
+        }
+
+        let mut deps_by_src: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (src, dst) in snap.file_deps {
+            deps_by_src.entry(src).or_default().insert(dst);
+        }
+        let mut waiters_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (wk, wf) in snap.unresolved_waiters {
+            waiters_by_file.entry(wf).or_default().insert(wk);
+        }
+
+        let mut file_set: BTreeSet<String> = BTreeSet::new();
+        let mut hydrated_files = Vec::with_capacity(snap.files.len());
+        for f in snap.files {
+            let expected_parsed_b3 = compute_framed_blob_blake3(
+                b"PARSED",
+                &f.rel_path,
+                &f.partition,
+                &f.content_blake3,
+                &f.body_fp,
+                &f.file_resolution_fp,
+                &f.resolution_fp,
+                &f.parse_status,
+                &f.resolution_completeness,
+                &f.parsed_payload,
+            );
+            if expected_parsed_b3 != f.parsed_payload_blake3 {
+                return Err(IrCacheError::Integrity(format!(
+                    "parsed_payload BLAKE3 mismatch for '{}'",
+                    f.rel_path
+                )));
+            }
+            let expected_resolved_b3 = compute_framed_blob_blake3(
+                b"RESOLVED",
+                &f.rel_path,
+                &f.partition,
+                &f.content_blake3,
+                &f.body_fp,
+                &f.file_resolution_fp,
+                &f.resolution_fp,
+                &f.parse_status,
+                &f.resolution_completeness,
+                &f.resolved_payload,
+            );
+            if expected_resolved_b3 != f.resolved_payload_blake3 {
+                return Err(IrCacheError::Integrity(format!(
+                    "resolved_payload BLAKE3 mismatch for '{}'",
+                    f.rel_path
+                )));
+            }
+
+            let expected_file_deps = deps_by_src.remove(&f.rel_path).unwrap_or_default();
+            let expected_waiter_keys = waiters_by_file.remove(&f.rel_path).unwrap_or_default();
+            file_set.insert(f.rel_path.clone());
+            hydrated_files.push(HydratedPartitionFile {
+                rel_path: f.rel_path,
+                partition: f.partition,
+                content_blake3: f.content_blake3,
+                body_fp: f.body_fp,
+                file_resolution_fp: f.file_resolution_fp,
+                resolution_fp: f.resolution_fp,
+                resolution_completeness: f.resolution_completeness,
+                parse_status: f.parse_status,
+                parse_error_count: f.parse_error_count,
+                has_wildcard_import: f.has_wildcard_import,
+                parsed_payload: f.parsed_payload,
+                resolved_payload: f.resolved_payload,
+                expected_file_deps,
+                expected_waiter_keys,
+            });
+        }
+
+        if !deps_by_src.is_empty() || !waiters_by_file.is_empty() {
+            return Err(IrCacheError::Integrity(
+                "orphan file_deps or unresolved_waiters rows referencing missing cached_files"
+                    .to_string(),
+            ));
+        }
+
+        for h in &hydrated_files {
+            for dst in &h.expected_file_deps {
+                if !file_set.contains(dst) {
+                    return Err(IrCacheError::Integrity(format!(
+                        "file_deps references missing dst '{}'",
+                        dst
+                    )));
+                }
+            }
+        }
+
+        crate::workspace_ir::WorkspaceGraphBuilder::from_hydrated_snapshot(
+            &hydrated_files,
+            &manifests,
+            limits.max_blob_bytes,
+            limits.max_total_hydrated_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_snapshot(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeBuildGuard<'_>,
+        compat_key: &IrCacheCompatKey,
+        builder: &crate::workspace_ir::WorkspaceGraphBuilder,
+        generation_id: u64,
+        dirty_sig_hex: &str,
+        limits: IrCacheLimits,
+        policy: CachePolicy,
+        already_reset: bool,
+    ) -> Result<CacheWriteStatus, StorageError> {
+        if policy == CachePolicy::Bypass {
+            return Ok(CacheWriteStatus::Bypassed);
+        }
+
+        let exported = match builder.export_cache_snapshot() {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(CacheWriteStatus::FailedSkipped {
+                    reason: e.to_string(),
+                });
+            }
+        };
+
+        let mut manifests = Vec::new();
+        for (rel_path, raw_bytes) in builder.cached_manifests() {
+            let partition = if crate::workspace_ir::is_rust_manifest(rel_path) {
+                "rust"
+            } else if crate::workspace_ir::is_ts_js_manifest(rel_path) {
+                "ts_js"
+            } else {
+                continue;
+            };
+            manifests.push(CachedManifestRow {
+                rel_path: rel_path.clone(),
+                partition: partition.to_string(),
+                content_blake3: hex::encode(blake3::hash(raw_bytes).as_bytes()),
+                raw_bytes: raw_bytes.clone(),
+            });
+        }
+
+        let mut files = Vec::with_capacity(exported.len());
+        let mut file_deps = Vec::new();
+        let mut unresolved_waiters = Vec::new();
+        for ef in exported {
+            for dst in &ef.forward_file_deps {
+                file_deps.push((ef.rel_path.clone(), dst.clone()));
+            }
+            for wk in &ef.unresolved_waiter_keys {
+                unresolved_waiters.push((wk.clone(), ef.rel_path.clone()));
+            }
+            let parsed_payload_blake3 = compute_framed_blob_blake3(
+                b"PARSED",
+                &ef.rel_path,
+                ef.partition,
+                &ef.content_blake3,
+                &ef.body_fp,
+                &ef.file_resolution_fp,
+                &ef.resolution_fp,
+                &ef.parse_status,
+                ef.resolution_completeness,
+                &ef.parsed_payload,
+            );
+            let resolved_payload_blake3 = compute_framed_blob_blake3(
+                b"RESOLVED",
+                &ef.rel_path,
+                ef.partition,
+                &ef.content_blake3,
+                &ef.body_fp,
+                &ef.file_resolution_fp,
+                &ef.resolution_fp,
+                &ef.parse_status,
+                ef.resolution_completeness,
+                &ef.resolved_payload,
+            );
+            files.push(CachedFileRow {
+                rel_path: ef.rel_path,
+                partition: ef.partition.to_string(),
+                content_blake3: ef.content_blake3,
+                body_fp: ef.body_fp,
+                file_resolution_fp: ef.file_resolution_fp,
+                resolution_fp: ef.resolution_fp,
+                resolution_completeness: ef.resolution_completeness.to_string(),
+                parse_status: ef.parse_status,
+                parse_error_count: ef.parse_error_count,
+                has_wildcard_import: ef.has_wildcard_import,
+                parsed_payload_blake3,
+                parsed_payload: ef.parsed_payload,
+                resolved_payload_blake3,
+                resolved_payload: ef.resolved_payload,
+                updated_at_unix: 0,
+            });
+        }
+
+        let snap = IrCacheSnapshotData {
+            meta: IrCacheMetaRow {
+                worktree_id: compat_key.worktree_id.clone(),
+                builder_semantics_ver: compat_key.builder_semantics_ver,
+                ir_codec_version: compat_key.ir_codec_version,
+                normalizer_ver: compat_key.normalizer_ver,
+                py_grammar_epoch: compat_key.py_grammar_epoch,
+                ts_grammar_epoch: compat_key.ts_grammar_epoch,
+                js_grammar_epoch: compat_key.js_grammar_epoch,
+                rs_grammar_epoch: compat_key.rs_grammar_epoch,
+                enabled_langs_mask: compat_key.enabled_langs_mask,
+                resolution_profile_id: compat_key.resolution_profile_id,
+                last_generation_id: generation_id,
+                last_dirty_sig_hex: dirty_sig_hex.to_string(),
+                community_state_blake3: String::new(),
+                community_state_blob: None,
+                updated_at_unix: 0,
+            },
+            manifests,
+            files,
+            file_deps,
+            unresolved_waiters,
+        };
+
+        let mut db = match IrCacheDb::open_or_create(layout, limits, guard) {
+            Ok(db) => db,
+            Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
+                return Err(e.into_storage_error());
+            }
+            Err(e) if e.is_busy() => return Ok(CacheWriteStatus::BusySkipped),
+            Err(e) if e.is_corrupt_or_incompatible() && !already_reset => {
+                match IrCacheDb::try_safe_reset_under_lock(layout, guard, None, limits) {
+                    Ok(IrCacheResetOutcome::Reset) => match IrCacheDb::open_or_create(layout, limits, guard) {
+                        Ok(db2) => db2,
+                        Err(e2) if e2.is_busy() => return Ok(CacheWriteStatus::BusySkipped),
+                        Err(e2) => {
+                            return Ok(CacheWriteStatus::FailedSkipped {
+                                reason: e2.to_string(),
+                            });
+                        }
+                    },
+                    Ok(IrCacheResetOutcome::Bypassed { reason }) => {
+                        return Ok(CacheWriteStatus::FailedSkipped { reason });
+                    }
+                    Err(e2) if e2.is_unsafe_path() => return Err(e2.into_storage_error()),
+                    Err(e2) => {
+                        return Ok(CacheWriteStatus::FailedSkipped {
+                            reason: e2.to_string(),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                return Ok(CacheWriteStatus::FailedSkipped {
+                    reason: e.to_string(),
+                });
+            }
+        };
+
+        match db.write_snapshot(&snap, guard) {
+            Ok(()) => Ok(CacheWriteStatus::Written),
+            Err(e) if e.is_unsafe_path() => Err(e.into_storage_error()),
+            Err(e) if e.is_busy() => Ok(CacheWriteStatus::BusySkipped),
+            Err(e) => Ok(CacheWriteStatus::FailedSkipped {
+                reason: e.to_string(),
+            }),
+        }
+    }
+}

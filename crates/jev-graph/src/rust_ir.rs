@@ -2823,3 +2823,480 @@ fn assemble_rust_graph(files: &BTreeMap<String, RustFileCacheEntry>) -> GraphIr 
     ir.dependencies.rebuild_from_forward();
     ir
 }
+
+mod cache_codec {
+    use super::*;
+    use crate::ir_cache::{
+        completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileCapabilityDto,
+        FileIrSummaryDto, FingerprintDto, HydratedPartitionFile, IrCacheError, IrEdgeDto,
+        IrIdentityStabilityDto, IrNodeDto, ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
+    };
+    use crate::rust_lang::{RustParseStatus, RustSymbol};
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum CfgStatusDto {
+        Unconditional,
+        CfgTest,
+        CfgUnknown(Vec<String>),
+    }
+
+    impl From<&CfgStatus> for CfgStatusDto {
+        fn from(c: &CfgStatus) -> Self {
+            match c {
+                CfgStatus::Unconditional => Self::Unconditional,
+                CfgStatus::CfgTest => Self::CfgTest,
+                CfgStatus::CfgUnknown(v) => Self::CfgUnknown(v.clone()),
+            }
+        }
+    }
+
+    impl From<CfgStatusDto> for CfgStatus {
+        fn from(d: CfgStatusDto) -> Self {
+            match d {
+                CfgStatusDto::Unconditional => Self::Unconditional,
+                CfgStatusDto::CfgTest => Self::CfgTest,
+                CfgStatusDto::CfgUnknown(v) => Self::CfgUnknown(v),
+            }
+        }
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ModDeclDto {
+        name: String,
+        path_attr: Option<String>,
+        has_non_literal_path: bool,
+        cfg: CfgStatusDto,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct UseDeclDto {
+        prefix: String,
+        segments: Vec<String>,
+        local_alias: String,
+        is_glob: bool,
+        is_pub: bool,
+        cfg: CfgStatusDto,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ImplDeclDto {
+        trait_name: Option<String>,
+        type_name: String,
+        cfg: CfgStatusDto,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum RustCallKindDto {
+        Path(String),
+        Method { receiver: String, method: String },
+        MacroArgPath(String),
+        UnsupportedMacro(String),
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RustCallSiteDto {
+        enclosing_key: String,
+        expr_kind: RustCallKindDto,
+        cfg: CfgStatusDto,
+        in_test_ctx: bool,
+        line: u32,
+        local_types: BTreeMap<String, (String, bool)>,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum RustParseStatusDto {
+        Ok,
+        PartialError,
+        Failed,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RustSymbolDto {
+        key: SymbolKeyDto,
+        name: String,
+        container: Option<String>,
+        qualified_name: String,
+        kind: String,
+        start_line: u32,
+        end_line: u32,
+        header_start_byte: u64,
+        decl_start_byte: u64,
+        decl_end_byte: u64,
+        name_start_byte: u64,
+        name_end_byte: u64,
+        identity_stability: IrIdentityStabilityDto,
+        has_parse_error: bool,
+        fingerprint: Option<FingerprintDto>,
+        docstring: Option<String>,
+        cfg_status: CfgStatusDto,
+        impl_trait: Option<String>,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RustFileExtractionDto {
+        rel_path: String,
+        module_name: String,
+        parse_status: RustParseStatusDto,
+        parse_error_count: u32,
+        symbols: Vec<RustSymbolDto>,
+        capability: FileCapabilityDto,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ParsedRustFileDto {
+        extraction: RustFileExtractionDto,
+        mod_decls: Vec<ModDeclDto>,
+        uses: Vec<UseDeclDto>,
+        impls: Vec<ImplDeclDto>,
+        calls: Vec<RustCallSiteDto>,
+        has_macro_or_cfg_unknown: bool,
+        has_impl_or_trait: bool,
+        content_blake3: String,
+        body_fp: String,
+        file_resolution_fp: String,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ResolvedRustFileDto {
+        summary: FileIrSummaryDto,
+        nodes: Vec<IrNodeDto>,
+        edges: Vec<IrEdgeDto>,
+        unresolved_references: Vec<UnresolvedReferenceDto>,
+        forward_file_deps: Vec<String>,
+        unresolved_waiters: Vec<String>,
+        probed_targets: Vec<ProbedTargetDto>,
+        probed_mod_edges: Vec<(String, String)>,
+    }
+
+    fn encode_parsed(p: &ParsedRustFile) -> Result<Vec<u8>, IrCacheError> {
+        let dto = ParsedRustFileDto {
+            extraction: RustFileExtractionDto {
+                rel_path: p.extraction.rel_path.clone(),
+                module_name: p.extraction.module_name.clone(),
+                parse_status: match p.extraction.parse_status {
+                    RustParseStatus::Ok => RustParseStatusDto::Ok,
+                    RustParseStatus::PartialError => RustParseStatusDto::PartialError,
+                    RustParseStatus::Failed => RustParseStatusDto::Failed,
+                },
+                parse_error_count: p.extraction.parse_error_count,
+                symbols: p
+                    .extraction
+                    .symbols
+                    .iter()
+                    .map(|s| RustSymbolDto {
+                        key: (&s.key).into(),
+                        name: s.name.clone(),
+                        container: s.container.clone(),
+                        qualified_name: s.qualified_name.clone(),
+                        kind: s.kind.clone(),
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                        header_start_byte: s.header_start_byte as u64,
+                        decl_start_byte: s.decl_start_byte as u64,
+                        decl_end_byte: s.decl_end_byte as u64,
+                        name_start_byte: s.name_start_byte as u64,
+                        name_end_byte: s.name_end_byte as u64,
+                        identity_stability: s.identity_stability.into(),
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.as_ref().map(Into::into),
+                        docstring: s.docstring.clone(),
+                        cfg_status: (&s.cfg_status).into(),
+                        impl_trait: s.impl_trait.clone(),
+                    })
+                    .collect(),
+                capability: (&p.extraction.capability).into(),
+            },
+            mod_decls: p
+                .mod_decls
+                .iter()
+                .map(|m| ModDeclDto {
+                    name: m.name.clone(),
+                    path_attr: m.path_attr.clone(),
+                    has_non_literal_path: m.has_non_literal_path,
+                    cfg: (&m.cfg).into(),
+                    line: m.line,
+                })
+                .collect(),
+            uses: p
+                .uses
+                .iter()
+                .map(|u| UseDeclDto {
+                    prefix: u.prefix.clone(),
+                    segments: u.segments.clone(),
+                    local_alias: u.local_alias.clone(),
+                    is_glob: u.is_glob,
+                    is_pub: u.is_pub,
+                    cfg: (&u.cfg).into(),
+                    line: u.line,
+                })
+                .collect(),
+            impls: p
+                .impls
+                .iter()
+                .map(|i| ImplDeclDto {
+                    trait_name: i.trait_name.clone(),
+                    type_name: i.type_name.clone(),
+                    cfg: (&i.cfg).into(),
+                    line: i.line,
+                })
+                .collect(),
+            calls: p
+                .calls
+                .iter()
+                .map(|c| RustCallSiteDto {
+                    enclosing_key: c.enclosing_key.clone(),
+                    expr_kind: match &c.expr_kind {
+                        RustCallKind::Path(s) => RustCallKindDto::Path(s.clone()),
+                        RustCallKind::Method { receiver, method } => RustCallKindDto::Method {
+                            receiver: receiver.clone(),
+                            method: method.clone(),
+                        },
+                        RustCallKind::MacroArgPath(s) => RustCallKindDto::MacroArgPath(s.clone()),
+                        RustCallKind::UnsupportedMacro(s) => {
+                            RustCallKindDto::UnsupportedMacro(s.clone())
+                        }
+                    },
+                    cfg: (&c.cfg).into(),
+                    in_test_ctx: c.in_test_ctx,
+                    line: c.line,
+                    local_types: c.local_types.clone(),
+                })
+                .collect(),
+            has_macro_or_cfg_unknown: p.has_macro_or_cfg_unknown,
+            has_impl_or_trait: p.has_impl_or_trait,
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+        };
+        encode_rkyv(&dto)
+    }
+
+    fn decode_parsed(
+        bytes: &[u8],
+        max_blob: usize,
+        max_total: usize,
+        acc: &mut usize,
+    ) -> Result<ParsedRustFile, IrCacheError> {
+        let d: ParsedRustFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        Ok(ParsedRustFile {
+            extraction: RustFileExtraction {
+                rel_path: d.extraction.rel_path,
+                module_name: d.extraction.module_name,
+                parse_status: match d.extraction.parse_status {
+                    RustParseStatusDto::Ok => RustParseStatus::Ok,
+                    RustParseStatusDto::PartialError => RustParseStatus::PartialError,
+                    RustParseStatusDto::Failed => RustParseStatus::Failed,
+                },
+                parse_error_count: d.extraction.parse_error_count,
+                symbols: d
+                    .extraction
+                    .symbols
+                    .into_iter()
+                    .map(|s| RustSymbol {
+                        key: s.key.into(),
+                        name: s.name,
+                        container: s.container,
+                        qualified_name: s.qualified_name,
+                        kind: s.kind,
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                        header_start_byte: s.header_start_byte as usize,
+                        decl_start_byte: s.decl_start_byte as usize,
+                        decl_end_byte: s.decl_end_byte as usize,
+                        name_start_byte: s.name_start_byte as usize,
+                        name_end_byte: s.name_end_byte as usize,
+                        identity_stability: s.identity_stability.into(),
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.map(Into::into),
+                        docstring: s.docstring,
+                        cfg_status: s.cfg_status.into(),
+                        impl_trait: s.impl_trait,
+                    })
+                    .collect(),
+                capability: d.extraction.capability.into(),
+            },
+            mod_decls: d
+                .mod_decls
+                .into_iter()
+                .map(|m| ModDecl {
+                    name: m.name,
+                    path_attr: m.path_attr,
+                    has_non_literal_path: m.has_non_literal_path,
+                    cfg: m.cfg.into(),
+                    line: m.line,
+                })
+                .collect(),
+            uses: d
+                .uses
+                .into_iter()
+                .map(|u| UseDecl {
+                    prefix: u.prefix,
+                    segments: u.segments,
+                    local_alias: u.local_alias,
+                    is_glob: u.is_glob,
+                    is_pub: u.is_pub,
+                    cfg: u.cfg.into(),
+                    line: u.line,
+                })
+                .collect(),
+            impls: d
+                .impls
+                .into_iter()
+                .map(|i| ImplDecl {
+                    trait_name: i.trait_name,
+                    type_name: i.type_name,
+                    cfg: i.cfg.into(),
+                    line: i.line,
+                })
+                .collect(),
+            calls: d
+                .calls
+                .into_iter()
+                .map(|c| RustCallSite {
+                    enclosing_key: c.enclosing_key,
+                    expr_kind: match c.expr_kind {
+                        RustCallKindDto::Path(s) => RustCallKind::Path(s),
+                        RustCallKindDto::Method { receiver, method } => {
+                            RustCallKind::Method { receiver, method }
+                        }
+                        RustCallKindDto::MacroArgPath(s) => RustCallKind::MacroArgPath(s),
+                        RustCallKindDto::UnsupportedMacro(s) => RustCallKind::UnsupportedMacro(s),
+                    },
+                    cfg: c.cfg.into(),
+                    in_test_ctx: c.in_test_ctx,
+                    line: c.line,
+                    local_types: c.local_types,
+                })
+                .collect(),
+            has_macro_or_cfg_unknown: d.has_macro_or_cfg_unknown,
+            has_impl_or_trait: d.has_impl_or_trait,
+            content_blake3: d.content_blake3,
+            body_fp: d.body_fp,
+            file_resolution_fp: d.file_resolution_fp,
+        })
+    }
+
+    fn encode_resolved(r: &ResolvedRustFile) -> Result<Vec<u8>, IrCacheError> {
+        let dto = ResolvedRustFileDto {
+            summary: (&r.summary).into(),
+            nodes: r.nodes.iter().map(Into::into).collect(),
+            edges: r.edges.iter().map(Into::into).collect(),
+            unresolved_references: r.unresolved_references.iter().map(Into::into).collect(),
+            forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
+            unresolved_waiters: r.unresolved_waiters.iter().cloned().collect(),
+            probed_targets: r.probed_targets.iter().map(Into::into).collect(),
+            probed_mod_edges: r.probed_mod_edges.iter().cloned().collect(),
+        };
+        encode_rkyv(&dto)
+    }
+
+    fn decode_resolved(
+        bytes: &[u8],
+        max_blob: usize,
+        max_total: usize,
+        acc: &mut usize,
+    ) -> Result<ResolvedRustFile, IrCacheError> {
+        let d: ResolvedRustFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        Ok(ResolvedRustFile {
+            summary: d.summary.into(),
+            nodes: d.nodes.into_iter().map(Into::into).collect(),
+            edges: d.edges.into_iter().map(Into::into).collect(),
+            unresolved_references: d.unresolved_references.into_iter().map(Into::into).collect(),
+            forward_file_deps: d.forward_file_deps.into_iter().collect(),
+            unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
+            probed_targets: d.probed_targets.into_iter().map(Into::into).collect(),
+            probed_mod_edges: d.probed_mod_edges.into_iter().collect(),
+        })
+    }
+
+    impl RustGraphBuilder {
+        pub(crate) fn export_cache_entries(
+            &self,
+        ) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
+            let mut out = Vec::with_capacity(self.files.len());
+            for (rel_path, entry) in &self.files {
+                let p = &entry.parsed;
+                let r = &entry.resolved;
+                let has_glob = p.uses.iter().any(|u| u.is_glob);
+                out.push(ExportedPartitionFile {
+                    rel_path: rel_path.clone(),
+                    partition: "rust",
+                    content_blake3: p.content_blake3.clone(),
+                    body_fp: p.body_fp.clone(),
+                    file_resolution_fp: p.file_resolution_fp.clone(),
+                    resolution_fp: r.summary.resolution_fp.clone(),
+                    resolution_completeness: completeness_str(r.summary.resolution_completeness),
+                    parse_status: p.extraction.parse_status.as_str().to_string(),
+                    parse_error_count: p.extraction.parse_error_count,
+                    has_wildcard_import: has_glob,
+                    parsed_payload: encode_parsed(p)?,
+                    resolved_payload: encode_resolved(r)?,
+                    forward_file_deps: r.forward_file_deps.clone(),
+                    unresolved_waiter_keys: r.unresolved_waiters.clone(),
+                });
+            }
+            Ok(out)
+        }
+
+        pub(crate) fn from_hydrated_entries(
+            entries: &[&HydratedPartitionFile],
+            manifests: BTreeMap<String, Vec<u8>>,
+            max_blob: usize,
+            max_total: usize,
+            decoded_acc: &mut usize,
+        ) -> Result<Self, IrCacheError> {
+            let mut norm_manifests = BTreeMap::new();
+            for (p, b) in manifests {
+                let np = normalize_rust_rel_path(&p);
+                if is_rust_manifest(&np) {
+                    norm_manifests.insert(np, b);
+                }
+            }
+            let mut files = BTreeMap::new();
+            let mut parsed_by_file = BTreeMap::new();
+            for h in entries {
+                let parsed = decode_parsed(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
+                let resolved =
+                    decode_resolved(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
+                if parsed.extraction.rel_path != h.rel_path
+                    || resolved.summary.rel_path != h.rel_path
+                    || parsed.content_blake3 != h.content_blake3
+                    || resolved.summary.content_blake3 != h.content_blake3
+                    || parsed.body_fp != h.body_fp
+                    || resolved.summary.body_fp != h.body_fp
+                    || parsed.file_resolution_fp != h.file_resolution_fp
+                    || resolved.summary.resolution_fp != h.resolution_fp
+                    || completeness_str(resolved.summary.resolution_completeness)
+                        != h.resolution_completeness
+                    || parsed.extraction.parse_status.as_str() != h.parse_status
+                    || parsed.extraction.parse_error_count != h.parse_error_count
+                    || resolved.forward_file_deps != h.expected_file_deps
+                    || resolved.unresolved_waiters != h.expected_waiter_keys
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated rust metadata mismatch for '{}'",
+                        h.rel_path
+                    )));
+                }
+                parsed_by_file.insert(h.rel_path.clone(), parsed.clone());
+                files.insert(
+                    h.rel_path.clone(),
+                    RustFileCacheEntry { parsed, resolved },
+                );
+            }
+            let source_set: BTreeSet<String> = parsed_by_file.keys().cloned().collect();
+            let topology = compute_rust_topology(&source_set, &parsed_by_file, &norm_manifests);
+            let graph = assemble_rust_graph(&files);
+            graph.validate_invariants()?;
+            Ok(Self {
+                files,
+                manifests: norm_manifests,
+                topology,
+                graph,
+            })
+        }
+    }
+}

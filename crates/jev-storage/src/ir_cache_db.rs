@@ -1,0 +1,1335 @@
+use crate::graph_store::{GraphWorktreeLayout, WorktreeDirHandle};
+use crate::locks::WorktreeBuildGuard;
+use crate::StorageError;
+use jev_core::now_unix_secs;
+use rusqlite::{params, Connection, OpenFlags};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+
+pub const IR_CACHE_SCHEMA_VERSION: i64 = 1;
+pub const IR_CACHE_BUSY_TIMEOUT_MS: u64 = 25;
+
+pub const MAX_IR_CACHE_DB_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_IR_CACHE_WAL_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_IR_CACHE_SHM_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_CACHED_FILES: usize = 250_000;
+pub const MAX_CACHED_MANIFESTS: usize = 10_000;
+pub const MAX_FILE_DEPS: usize = 2_000_000;
+pub const MAX_UNRESOLVED_WAITERS: usize = 1_000_000;
+pub const MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_TOTAL_HYDRATED_BYTES: usize = 512 * 1024 * 1024;
+
+const DB_FILE_NAME: &str = "ir_cache.sqlite";
+const WAL_FILE_NAME: &str = "ir_cache.sqlite-wal";
+const SHM_FILE_NAME: &str = "ir_cache.sqlite-shm";
+
+const IR_CACHE_SCHEMA_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS cache_meta (
+    id                      INTEGER PRIMARY KEY CHECK (id = 1),
+    worktree_id             TEXT NOT NULL,
+    builder_semantics_ver   INTEGER NOT NULL,
+    ir_codec_version        INTEGER NOT NULL,
+    normalizer_ver          INTEGER NOT NULL,
+    py_grammar_epoch        INTEGER NOT NULL,
+    ts_grammar_epoch        INTEGER NOT NULL,
+    js_grammar_epoch        INTEGER NOT NULL,
+    rs_grammar_epoch        INTEGER NOT NULL,
+    enabled_langs_mask      INTEGER NOT NULL,
+    resolution_profile_id   INTEGER NOT NULL,
+    last_generation_id      INTEGER NOT NULL DEFAULT 0,
+    last_dirty_sig_hex      TEXT NOT NULL DEFAULT '',
+    community_state_blake3  TEXT NOT NULL DEFAULT '',
+    community_state_blob    BLOB,
+    updated_at_unix         INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cached_manifests (
+    rel_path                TEXT PRIMARY KEY,
+    partition               TEXT NOT NULL CHECK (partition IN ('ts_js','rust')),
+    content_blake3          TEXT NOT NULL,
+    raw_bytes               BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cached_files (
+    rel_path                TEXT PRIMARY KEY,
+    partition               TEXT NOT NULL CHECK (partition IN ('python','ts_js','rust')),
+    content_blake3          TEXT NOT NULL,
+    body_fp                 TEXT NOT NULL,
+    file_resolution_fp      TEXT NOT NULL,
+    resolution_fp           TEXT NOT NULL,
+    resolution_completeness TEXT NOT NULL CHECK (resolution_completeness IN ('complete','conservative_approximate')),
+    parse_status            TEXT NOT NULL,
+    parse_error_count       INTEGER NOT NULL,
+    has_wildcard_import     INTEGER NOT NULL,
+    parsed_payload_blake3   TEXT NOT NULL,
+    parsed_payload          BLOB NOT NULL,
+    resolved_payload_blake3 TEXT NOT NULL,
+    resolved_payload        BLOB NOT NULL,
+    updated_at_unix         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cached_files_partition ON cached_files(partition);
+
+CREATE TABLE IF NOT EXISTS file_deps (
+    src_file                TEXT NOT NULL REFERENCES cached_files(rel_path) ON DELETE CASCADE,
+    dst_file                TEXT NOT NULL REFERENCES cached_files(rel_path) ON DELETE CASCADE,
+    PRIMARY KEY (src_file, dst_file)
+);
+CREATE INDEX IF NOT EXISTS idx_file_deps_dst ON file_deps(dst_file, src_file);
+
+CREATE TABLE IF NOT EXISTS unresolved_waiters (
+    waiter_key              TEXT NOT NULL,
+    waiting_file            TEXT NOT NULL REFERENCES cached_files(rel_path) ON DELETE CASCADE,
+    PRIMARY KEY (waiter_key, waiting_file)
+);
+CREATE INDEX IF NOT EXISTS idx_waiters_file ON unresolved_waiters(waiting_file);
+"#;
+
+static ACTIVE_IR_CACHE_CONNECTIONS: LazyLock<Mutex<HashMap<(u64, u64), usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrCacheLimits {
+    pub max_db_bytes: u64,
+    pub max_wal_bytes: u64,
+    pub max_shm_bytes: u64,
+    pub max_cached_files: usize,
+    pub max_cached_manifests: usize,
+    pub max_file_deps: usize,
+    pub max_unresolved_waiters: usize,
+    pub max_blob_bytes: usize,
+    pub max_total_hydrated_bytes: usize,
+}
+
+impl Default for IrCacheLimits {
+    fn default() -> Self {
+        Self {
+            max_db_bytes: MAX_IR_CACHE_DB_BYTES,
+            max_wal_bytes: MAX_IR_CACHE_WAL_BYTES,
+            max_shm_bytes: MAX_IR_CACHE_SHM_BYTES,
+            max_cached_files: MAX_CACHED_FILES,
+            max_cached_manifests: MAX_CACHED_MANIFESTS,
+            max_file_deps: MAX_FILE_DEPS,
+            max_unresolved_waiters: MAX_UNRESOLVED_WAITERS,
+            max_blob_bytes: MAX_BLOB_BYTES,
+            max_total_hydrated_bytes: MAX_TOTAL_HYDRATED_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrCacheMetaRow {
+    pub worktree_id: String,
+    pub builder_semantics_ver: u32,
+    pub ir_codec_version: u32,
+    pub normalizer_ver: u16,
+    pub py_grammar_epoch: u32,
+    pub ts_grammar_epoch: u32,
+    pub js_grammar_epoch: u32,
+    pub rs_grammar_epoch: u32,
+    pub enabled_langs_mask: u32,
+    pub resolution_profile_id: u32,
+    pub last_generation_id: u64,
+    pub last_dirty_sig_hex: String,
+    pub community_state_blake3: String,
+    pub community_state_blob: Option<Vec<u8>>,
+    pub updated_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedManifestRow {
+    pub rel_path: String,
+    pub partition: String,
+    pub content_blake3: String,
+    pub raw_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedFileRow {
+    pub rel_path: String,
+    pub partition: String,
+    pub content_blake3: String,
+    pub body_fp: String,
+    pub file_resolution_fp: String,
+    pub resolution_fp: String,
+    pub resolution_completeness: String,
+    pub parse_status: String,
+    pub parse_error_count: u32,
+    pub has_wildcard_import: bool,
+    pub parsed_payload_blake3: String,
+    pub parsed_payload: Vec<u8>,
+    pub resolved_payload_blake3: String,
+    pub resolved_payload: Vec<u8>,
+    pub updated_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrCacheSnapshotData {
+    pub meta: IrCacheMetaRow,
+    pub manifests: Vec<CachedManifestRow>,
+    pub files: Vec<CachedFileRow>,
+    pub file_deps: Vec<(String, String)>,
+    pub unresolved_waiters: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrCacheResetOutcome {
+    Reset,
+    Bypassed { reason: String },
+}
+
+#[derive(Debug, Error)]
+pub enum IrCacheDbError {
+    #[error("unsafe IR cache path: {0}")]
+    UnsafePath(String),
+    #[error("unsupported platform for fail-closed IR cache: {0}")]
+    UnsupportedPlatform(String),
+    #[error("IR cache SQLite lock wait budget exceeded ({budget_ms} ms): {message}")]
+    BusyTimeout { budget_ms: u64, message: String },
+    #[error("IR cache transient I/O or read-only error: {0}")]
+    TransientIo(String),
+    #[error("IR cache cap exceeded: {0}")]
+    CapExceeded(String),
+    #[error("IR cache schema user_version mismatch: actual={actual}, expected={expected}")]
+    SchemaVersionMismatch { actual: i64, expected: i64 },
+    #[error("IR cache corruption or invalid schema: {0}")]
+    Corrupt(String),
+}
+
+impl IrCacheDbError {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::BusyTimeout { .. })
+    }
+
+    pub fn is_unsafe_path(&self) -> bool {
+        matches!(self, Self::UnsafePath(_))
+    }
+
+    pub fn is_corrupt_or_incompatible(&self) -> bool {
+        matches!(
+            self,
+            Self::SchemaVersionMismatch { .. } | Self::Corrupt(_)
+        )
+    }
+
+    pub fn into_storage_error(self) -> StorageError {
+        match self {
+            Self::UnsafePath(msg) => StorageError::UnsafePath(msg),
+            Self::UnsupportedPlatform(msg) => StorageError::UnsupportedPlatform(msg),
+            Self::BusyTimeout { budget_ms, message } => {
+                StorageError::BusyTimeout { budget_ms, message }
+            }
+            Self::TransientIo(msg) => StorageError::Io(std::io::Error::other(msg)),
+            Self::CapExceeded(msg) | Self::Corrupt(msg) => StorageError::InvalidInput(msg),
+            Self::SchemaVersionMismatch { actual, expected } => StorageError::InvalidInput(format!(
+                "IR cache user_version {actual} != {expected}"
+            )),
+        }
+    }
+}
+
+impl From<StorageError> for IrCacheDbError {
+    fn from(err: StorageError) -> Self {
+        match err {
+            StorageError::UnsafePath(m) => Self::UnsafePath(m),
+            StorageError::UnsupportedPlatform(m) => Self::UnsupportedPlatform(m),
+            StorageError::BusyTimeout { budget_ms, message } => {
+                Self::BusyTimeout { budget_ms, message }
+            }
+            other => Self::TransientIo(other.to_string()),
+        }
+    }
+}
+
+fn map_sqlite_err(err: rusqlite::Error, budget_ms: u64) -> IrCacheDbError {
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi, _) => match ffi.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                IrCacheDbError::BusyTimeout {
+                    budget_ms,
+                    message: err.to_string(),
+                }
+            }
+            rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt => {
+                IrCacheDbError::Corrupt(err.to_string())
+            }
+            rusqlite::ErrorCode::ReadOnly
+            | rusqlite::ErrorCode::CannotOpen
+            | rusqlite::ErrorCode::SystemIoFailure => IrCacheDbError::TransientIo(err.to_string()),
+            _ => {
+                let msg = err.to_string();
+                let low = msg.to_ascii_lowercase();
+                if low.contains("no such table") || low.contains("malformed") {
+                    IrCacheDbError::Corrupt(msg)
+                } else {
+                    IrCacheDbError::TransientIo(msg)
+                }
+            }
+        },
+        _ => IrCacheDbError::Corrupt(err.to_string()),
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedStat {
+    dev: u64,
+    ino: u64,
+    size: u64,
+}
+
+#[cfg(unix)]
+fn validate_entry_fstatat(
+    wt_fd: std::os::unix::io::RawFd,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Option<ValidatedStat>, IrCacheDbError> {
+    use std::ffi::CString;
+
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| IrCacheDbError::UnsafePath(format!("invalid cache entry name '{name}'")))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(wt_fd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(IrCacheDbError::TransientIo(format!(
+            "fstatat({name}) failed: {err}"
+        )));
+    }
+
+    let file_type = st.st_mode & libc::S_IFMT;
+    if file_type != libc::S_IFREG {
+        return Err(IrCacheDbError::UnsafePath(format!(
+            "IR cache entry '{name}' is not a regular file (mode={:o})",
+            st.st_mode
+        )));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if st.st_uid != uid {
+        return Err(IrCacheDbError::UnsafePath(format!(
+            "IR cache entry '{name}' is not owned by current UID"
+        )));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(IrCacheDbError::UnsafePath(format!(
+            "IR cache entry '{name}' has unsafe permissions {:04o}",
+            st.st_mode & 0o777
+        )));
+    }
+    if st.st_nlink != 1 {
+        return Err(IrCacheDbError::UnsafePath(format!(
+            "IR cache entry '{name}' has unsafe link count {} (expected 1)",
+            st.st_nlink
+        )));
+    }
+    if st.st_size < 0 || (st.st_size as u64) > max_bytes {
+        return Err(IrCacheDbError::CapExceeded(format!(
+            "IR cache entry '{name}' size {} exceeds max {max_bytes} bytes",
+            st.st_size
+        )));
+    }
+    Ok(Some(ValidatedStat {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: st.st_size as u64,
+    }))
+}
+
+#[cfg(unix)]
+fn check_sqlite_has_moved(conn: &Connection) -> Result<(), IrCacheDbError> {
+    let mut moved: libc::c_int = 1;
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut libc::c_int).cast::<libc::c_void>(),
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK || moved != 0 {
+        return Err(IrCacheDbError::UnsafePath(format!(
+            "SQLITE_FCNTL_HAS_MOVED check failed (rc={rc}, moved={moved})"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_db_exclusive_and_close(
+    wt_fd: std::os::unix::io::RawFd,
+    max_db_bytes: u64,
+) -> Result<ValidatedStat, IrCacheDbError> {
+    use std::ffi::CString;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    let name_c = CString::new(DB_FILE_NAME).expect("static db filename");
+    let raw = unsafe {
+        libc::openat(
+            wt_fd,
+            name_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return validate_entry_fstatat(wt_fd, DB_FILE_NAME, max_db_bytes)?.ok_or_else(|| {
+                IrCacheDbError::TransientIo("ir_cache.sqlite vanished after EEXIST".to_string())
+            });
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(IrCacheDbError::UnsafePath(
+                "ir_cache.sqlite is a symlink".to_string(),
+            ));
+        }
+        return Err(IrCacheDbError::TransientIo(format!(
+            "openat(O_CREAT|O_EXCL) for ir_cache.sqlite failed: {err}"
+        )));
+    }
+    // Wrap in OwnedFd, fstat, and close strictly BEFORE any SQLite connection opens/locks the inode.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let fstat_rc = unsafe {
+        use std::os::unix::io::AsRawFd;
+        libc::fstat(fd.as_raw_fd(), &mut st)
+    };
+    drop(fd);
+    if fstat_rc != 0 {
+        return Err(IrCacheDbError::TransientIo(format!(
+            "fstat(created ir_cache.sqlite) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != uid
+        || (st.st_mode & 0o077) != 0
+        || st.st_nlink != 1
+    {
+        return Err(IrCacheDbError::UnsafePath(
+            "newly created ir_cache.sqlite failed fstat security checks".to_string(),
+        ));
+    }
+    Ok(ValidatedStat {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: st.st_size.max(0) as u64,
+    })
+}
+
+#[cfg(unix)]
+fn register_active_connection(wt_dev_ino: (u64, u64)) {
+    let mut map = ACTIVE_IR_CACHE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *map.entry(wt_dev_ino).or_insert(0) += 1;
+}
+
+#[cfg(unix)]
+fn unregister_active_connection(wt_dev_ino: (u64, u64)) {
+    let mut map = ACTIVE_IR_CACHE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(cnt) = map.get_mut(&wt_dev_ino) {
+        if *cnt <= 1 {
+            map.remove(&wt_dev_ino);
+        } else {
+            *cnt -= 1;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn active_connection_count(wt_dev_ino: (u64, u64)) -> usize {
+    let map = ACTIVE_IR_CACHE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.get(&wt_dev_ino).copied().unwrap_or(0)
+}
+
+/// Persistent SQLite IR cache connection anchored via `WorktreeDirHandle` (POSIX-safe Option R2-A).
+///
+/// Threat boundary (Stage D `R2` Option R2-A):
+/// - Protects against symlink/hardlink/FIFO/foreign-UID/unsafe-mode entries on `ir_cache.sqlite`,
+///   `-wal`, and `-shm` using `fstatat(wt_fd, ..., AT_SYMLINK_NOFOLLOW)` without opening/closing
+///   auxiliary descriptors on existing SQLite or `-shm` inodes (preserving POSIX `fcntl(F_SETLK)` locks).
+/// - `SQLITE_FCNTL_HAS_MOVED == 0` is a best-effort public-API check and does not prove complete
+///   pre-open inode identity or eliminate hostile same-UID double-swap TOCTOU inside `$JEV_CACHE_DIR`.
+pub struct IrCacheDb {
+    #[cfg(unix)]
+    conn: Option<Connection>,
+    #[cfg(unix)]
+    wt: WorktreeDirHandle,
+    #[cfg(unix)]
+    db_dev_ino: (u64, u64),
+    #[cfg(unix)]
+    limits: IrCacheLimits,
+}
+
+#[cfg(unix)]
+impl Drop for IrCacheDb {
+    fn drop(&mut self) {
+        // Explicitly close SQLite connection BEFORE decrementing active connection count.
+        let _ = self.conn.take();
+        unregister_active_connection(self.db_wt_key());
+    }
+}
+
+impl IrCacheDb {
+    #[cfg(unix)]
+    fn db_wt_key(&self) -> (u64, u64) {
+        self.wt.dev_ino()
+    }
+
+    pub fn db_dev_ino(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            Some(self.db_dev_ino)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Open an existing `ir_cache.sqlite` read-write with POSIX-safe R2-A validation.
+    /// Returns `Ok(None)` if `ir_cache.sqlite` does not exist yet.
+    pub fn open_existing(
+        layout: &GraphWorktreeLayout,
+        limits: IrCacheLimits,
+    ) -> Result<Option<Self>, IrCacheDbError> {
+        Self::open_impl(layout, limits, false)
+    }
+
+    /// Open or exclusively create `ir_cache.sqlite` with POSIX-safe R2-A validation.
+    pub fn open_or_create(
+        layout: &GraphWorktreeLayout,
+        limits: IrCacheLimits,
+        _guard: &WorktreeBuildGuard<'_>,
+    ) -> Result<Self, IrCacheDbError> {
+        Self::open_impl(layout, limits, true)?
+            .ok_or_else(|| IrCacheDbError::TransientIo("failed to create ir_cache.sqlite".to_string()))
+    }
+
+    fn open_impl(
+        layout: &GraphWorktreeLayout,
+        limits: IrCacheLimits,
+        create_if_missing: bool,
+    ) -> Result<Option<Self>, IrCacheDbError> {
+        #[cfg(not(unix))]
+        {
+            let _ = (layout, limits, create_if_missing);
+            Err(IrCacheDbError::UnsupportedPlatform(
+                "IR cache requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
+            let wt_fd = wt.as_raw_fd();
+            let canon_dir = wt.canonical_path()?;
+            let db_path = canon_dir.join(DB_FILE_NAME);
+
+            // Validate existing sidecars BEFORE opening SQLite (fstatat only; never open/close fds).
+            if let Some(wal_st) = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)? {
+                if wal_st.size > 0 && wal_st.size < 32 && !create_if_missing {
+                    return Err(IrCacheDbError::Corrupt(format!(
+                        "truncated {WAL_FILE_NAME} header ({} bytes)",
+                        wal_st.size
+                    )));
+                }
+            }
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
+
+            let pre_stat = match validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)? {
+                Some(st) => {
+                    if st.size == 0 && !create_if_missing {
+                        return Err(IrCacheDbError::Corrupt(
+                            "ir_cache.sqlite is zero-byte".to_string(),
+                        ));
+                    }
+                    st
+                }
+                None => {
+                    if !create_if_missing {
+                        return Ok(None);
+                    }
+                    create_db_exclusive_and_close(wt_fd, limits.max_db_bytes)?
+                }
+            };
+
+            let conn = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+            conn.busy_timeout(Duration::from_millis(IR_CACHE_BUSY_TIMEOUT_MS))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+            // Post-open verification: fstatat inode match + SQLITE_FCNTL_HAS_MOVED == 0.
+            let post_stat =
+                validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?.ok_or_else(
+                    || IrCacheDbError::UnsafePath("ir_cache.sqlite disappeared during open".to_string()),
+                )?;
+            if post_stat.dev != pre_stat.dev || post_stat.ino != pre_stat.ino {
+                drop(conn);
+                return Err(IrCacheDbError::UnsafePath(
+                    "ir_cache.sqlite inode changed across open".to_string(),
+                ));
+            }
+            if let Err(e) = check_sqlite_has_moved(&conn) {
+                drop(conn);
+                return Err(e);
+            }
+
+            // Initialize WAL / pragmas cleanly without unnecessary write locks if already WAL.
+            let current_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            if !current_mode.eq_ignore_ascii_case("wal") {
+                let new_mode: String = conn
+                    .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                if !new_mode.eq_ignore_ascii_case("wal") {
+                    drop(conn);
+                    return Err(IrCacheDbError::TransientIo(format!(
+                        "failed to enable WAL mode (got '{new_mode}')"
+                    )));
+                }
+            }
+            conn.execute_batch(
+                "PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+            // Post-WAL sidecar re-validation via fstatat (zero openat+close).
+            let post_wal_db =
+                validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?.ok_or_else(
+                    || IrCacheDbError::UnsafePath("ir_cache.sqlite missing post-WAL".to_string()),
+                )?;
+            if post_wal_db.dev != pre_stat.dev || post_wal_db.ino != pre_stat.ino {
+                drop(conn);
+                return Err(IrCacheDbError::UnsafePath(
+                    "ir_cache.sqlite inode changed during WAL init".to_string(),
+                ));
+            }
+            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
+
+            Self::validate_or_init_schema(&conn, create_if_missing)?;
+
+            register_active_connection(wt.dev_ino());
+            Ok(Some(Self {
+                conn: Some(conn),
+                wt,
+                db_dev_ino: (pre_stat.dev, pre_stat.ino),
+                limits,
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    fn validate_or_init_schema(
+        conn: &Connection,
+        create_if_missing: bool,
+    ) -> Result<(), IrCacheDbError> {
+        let user_ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        if user_ver == 0 {
+            let table_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('cache_meta','cached_manifests','cached_files','file_deps','unresolved_waiters')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            if table_count == 0 && create_if_missing {
+                conn.execute_batch("BEGIN IMMEDIATE;")
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                let res = (|| -> Result<(), IrCacheDbError> {
+                    conn.execute_batch(IR_CACHE_SCHEMA_V1)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    conn.execute_batch("PRAGMA user_version = 1;")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => conn
+                        .execute_batch("COMMIT;")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                        return Err(e);
+                    }
+                }
+            } else {
+                return Err(IrCacheDbError::SchemaVersionMismatch {
+                    actual: user_ver,
+                    expected: IR_CACHE_SCHEMA_VERSION,
+                });
+            }
+        } else if user_ver != IR_CACHE_SCHEMA_VERSION {
+            return Err(IrCacheDbError::SchemaVersionMismatch {
+                actual: user_ver,
+                expected: IR_CACHE_SCHEMA_VERSION,
+            });
+        }
+
+        let present_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('cache_meta','cached_manifests','cached_files','file_deps','unresolved_waiters')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        if present_tables != 5 {
+            return Err(IrCacheDbError::Corrupt(format!(
+                "IR cache missing required tables (found {present_tables}/5)"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn load_snapshot(&self) -> Result<Option<IrCacheSnapshotData>, IrCacheDbError> {
+        #[cfg(not(unix))]
+        {
+            Err(IrCacheDbError::UnsupportedPlatform(
+                "IR cache requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| IrCacheDbError::TransientIo("connection closed".to_string()))?;
+
+            conn.execute_batch("BEGIN DEFERRED;")
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let res = self.load_snapshot_tx(conn);
+            let _ = conn.execute_batch("ROLLBACK;");
+            res
+        }
+    }
+
+    #[cfg(unix)]
+    fn load_snapshot_tx(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<IrCacheSnapshotData>, IrCacheDbError> {
+        let mut meta_stmt = conn
+            .prepare(
+                "SELECT worktree_id, builder_semantics_ver, ir_codec_version, normalizer_ver,
+                        py_grammar_epoch, ts_grammar_epoch, js_grammar_epoch, rs_grammar_epoch,
+                        enabled_langs_mask, resolution_profile_id, last_generation_id,
+                        last_dirty_sig_hex, community_state_blake3, length(community_state_blob),
+                        community_state_blob, updated_at_unix
+                 FROM cache_meta WHERE id = 1",
+            )
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+        let mut meta_rows = meta_stmt
+            .query([])
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        let Some(row) = meta_rows
+            .next()
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+        else {
+            return Ok(None);
+        };
+
+        let comm_len: Option<i64> = row
+            .get(13)
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        if let Some(len) = comm_len {
+            if len < 0 || (len as usize) > self.limits.max_blob_bytes {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "community_state_blob size {len} exceeds {}",
+                    self.limits.max_blob_bytes
+                )));
+            }
+        }
+
+        let meta = IrCacheMetaRow {
+            worktree_id: row.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            builder_semantics_ver: row
+                .get::<_, i64>(1)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            ir_codec_version: row
+                .get::<_, i64>(2)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            normalizer_ver: row
+                .get::<_, i64>(3)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u16,
+            py_grammar_epoch: row
+                .get::<_, i64>(4)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            ts_grammar_epoch: row
+                .get::<_, i64>(5)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            js_grammar_epoch: row
+                .get::<_, i64>(6)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            rs_grammar_epoch: row
+                .get::<_, i64>(7)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            enabled_langs_mask: row
+                .get::<_, i64>(8)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            resolution_profile_id: row
+                .get::<_, i64>(9)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                as u32,
+            last_generation_id: row
+                .get::<_, i64>(10)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                .max(0) as u64,
+            last_dirty_sig_hex: row
+                .get(11)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            community_state_blake3: row
+                .get(12)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            community_state_blob: row
+                .get(14)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            updated_at_unix: row
+                .get::<_, i64>(15)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                .max(0) as u64,
+        };
+        drop(meta_rows);
+        drop(meta_stmt);
+
+        // Pre-allocation cap checks BEFORE reading any BLOBs into memory.
+        let file_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cached_files", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        if file_cnt < 0 || (file_cnt as usize) > self.limits.max_cached_files {
+            return Err(IrCacheDbError::CapExceeded(format!(
+                "cached_files count {file_cnt} exceeds {}",
+                self.limits.max_cached_files
+            )));
+        }
+        let man_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cached_manifests", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        if man_cnt < 0 || (man_cnt as usize) > self.limits.max_cached_manifests {
+            return Err(IrCacheDbError::CapExceeded(format!(
+                "cached_manifests count {man_cnt} exceeds {}",
+                self.limits.max_cached_manifests
+            )));
+        }
+        let dep_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_deps", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        if dep_cnt < 0 || (dep_cnt as usize) > self.limits.max_file_deps {
+            return Err(IrCacheDbError::CapExceeded(format!(
+                "file_deps count {dep_cnt} exceeds {}",
+                self.limits.max_file_deps
+            )));
+        }
+        let wait_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM unresolved_waiters", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        if wait_cnt < 0 || (wait_cnt as usize) > self.limits.max_unresolved_waiters {
+            return Err(IrCacheDbError::CapExceeded(format!(
+                "unresolved_waiters count {wait_cnt} exceeds {}",
+                self.limits.max_unresolved_waiters
+            )));
+        }
+
+        let (max_parsed, max_resolved, sum_file_blobs): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(MAX(length(parsed_payload)), 0),
+                        COALESCE(MAX(length(resolved_payload)), 0),
+                        COALESCE(SUM(length(parsed_payload) + length(resolved_payload)), 0)
+                 FROM cached_files",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        let (max_man_blob, sum_man_blobs): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(MAX(length(raw_bytes)), 0),
+                        COALESCE(SUM(length(raw_bytes)), 0)
+                 FROM cached_manifests",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+        let max_b = self.limits.max_blob_bytes as i64;
+        if max_parsed > max_b || max_resolved > max_b || max_man_blob > max_b {
+            return Err(IrCacheDbError::CapExceeded(format!(
+                "blob size exceeds max_blob_bytes ({})",
+                self.limits.max_blob_bytes
+            )));
+        }
+        let total_blob_bytes = sum_file_blobs
+            .saturating_add(sum_man_blobs)
+            .saturating_add(comm_len.unwrap_or(0));
+        if total_blob_bytes < 0 || (total_blob_bytes as usize) > self.limits.max_total_hydrated_bytes
+        {
+            return Err(IrCacheDbError::CapExceeded(format!(
+                "total hydrated blob bytes {total_blob_bytes} exceeds {}",
+                self.limits.max_total_hydrated_bytes
+            )));
+        }
+
+        let mut manifests = Vec::with_capacity(man_cnt as usize);
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rel_path, partition, content_blake3, raw_bytes
+                     FROM cached_manifests ORDER BY rel_path",
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+            {
+                manifests.push(CachedManifestRow {
+                    rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    content_blake3: r
+                        .get(2)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    raw_bytes: r.get(3).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                });
+            }
+        }
+
+        let mut files = Vec::with_capacity(file_cnt as usize);
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rel_path, partition, content_blake3, body_fp, file_resolution_fp,
+                            resolution_fp, resolution_completeness, parse_status,
+                            parse_error_count, has_wildcard_import, parsed_payload_blake3,
+                            parsed_payload, resolved_payload_blake3, resolved_payload,
+                            updated_at_unix
+                     FROM cached_files ORDER BY rel_path",
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+            {
+                files.push(CachedFileRow {
+                    rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    content_blake3: r
+                        .get(2)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    body_fp: r.get(3).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    file_resolution_fp: r
+                        .get(4)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    resolution_fp: r
+                        .get(5)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    resolution_completeness: r
+                        .get(6)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    parse_status: r
+                        .get(7)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    parse_error_count: r
+                        .get::<_, i64>(8)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                        .max(0) as u32,
+                    has_wildcard_import: r
+                        .get::<_, i64>(9)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                        != 0,
+                    parsed_payload_blake3: r
+                        .get(10)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    parsed_payload: r
+                        .get(11)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    resolved_payload_blake3: r
+                        .get(12)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    resolved_payload: r
+                        .get(13)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    updated_at_unix: r
+                        .get::<_, i64>(14)
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                        .max(0) as u64,
+                });
+            }
+        }
+
+        let mut file_deps = Vec::with_capacity(dep_cnt as usize);
+        {
+            let mut stmt = conn
+                .prepare("SELECT src_file, dst_file FROM file_deps ORDER BY src_file, dst_file")
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+            {
+                file_deps.push((
+                    r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                ));
+            }
+        }
+
+        let mut unresolved_waiters = Vec::with_capacity(wait_cnt as usize);
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT waiter_key, waiting_file FROM unresolved_waiters ORDER BY waiter_key, waiting_file",
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+            {
+                unresolved_waiters.push((
+                    r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                ));
+            }
+        }
+
+        Ok(Some(IrCacheSnapshotData {
+            meta,
+            manifests,
+            files,
+            file_deps,
+            unresolved_waiters,
+        }))
+    }
+
+    pub fn write_snapshot(
+        &mut self,
+        snap: &IrCacheSnapshotData,
+        _guard: &WorktreeBuildGuard<'_>,
+    ) -> Result<(), IrCacheDbError> {
+        #[cfg(not(unix))]
+        {
+            let _ = snap;
+            Err(IrCacheDbError::UnsupportedPlatform(
+                "IR cache requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            let wt_fd = self.wt.as_raw_fd();
+            let cur_db = validate_entry_fstatat(wt_fd, DB_FILE_NAME, self.limits.max_db_bytes)?
+                .ok_or_else(|| {
+                    IrCacheDbError::UnsafePath("ir_cache.sqlite missing before write".to_string())
+                })?;
+            if (cur_db.dev, cur_db.ino) != self.db_dev_ino {
+                return Err(IrCacheDbError::UnsafePath(
+                    "ir_cache.sqlite inode mismatch before write".to_string(),
+                ));
+            }
+            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, self.limits.max_wal_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, self.limits.max_shm_bytes)?;
+
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| IrCacheDbError::TransientIo("connection closed".to_string()))?;
+
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+            let write_res = (|| -> Result<(), IrCacheDbError> {
+                conn.execute_batch(
+                    "DELETE FROM unresolved_waiters;
+                     DELETE FROM file_deps;
+                     DELETE FROM cached_files;
+                     DELETE FROM cached_manifests;
+                     DELETE FROM cache_meta;",
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+                let ts = if snap.meta.updated_at_unix == 0 {
+                    now_unix_secs() as i64
+                } else {
+                    snap.meta.updated_at_unix as i64
+                };
+                conn.execute(
+                    "INSERT INTO cache_meta (
+                        id, worktree_id, builder_semantics_ver, ir_codec_version, normalizer_ver,
+                        py_grammar_epoch, ts_grammar_epoch, js_grammar_epoch, rs_grammar_epoch,
+                        enabled_langs_mask, resolution_profile_id, last_generation_id,
+                        last_dirty_sig_hex, community_state_blake3, community_state_blob, updated_at_unix
+                     ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        snap.meta.worktree_id,
+                        snap.meta.builder_semantics_ver as i64,
+                        snap.meta.ir_codec_version as i64,
+                        snap.meta.normalizer_ver as i64,
+                        snap.meta.py_grammar_epoch as i64,
+                        snap.meta.ts_grammar_epoch as i64,
+                        snap.meta.js_grammar_epoch as i64,
+                        snap.meta.rs_grammar_epoch as i64,
+                        snap.meta.enabled_langs_mask as i64,
+                        snap.meta.resolution_profile_id as i64,
+                        snap.meta.last_generation_id as i64,
+                        snap.meta.last_dirty_sig_hex,
+                        snap.meta.community_state_blake3,
+                        snap.meta.community_state_blob,
+                        ts,
+                    ],
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "INSERT INTO cached_manifests (rel_path, partition, content_blake3, raw_bytes)
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for m in &snap.manifests {
+                        stmt.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
+                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    }
+                }
+
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "INSERT INTO cached_files (
+                                rel_path, partition, content_blake3, body_fp, file_resolution_fp,
+                                resolution_fp, resolution_completeness, parse_status,
+                                parse_error_count, has_wildcard_import, parsed_payload_blake3,
+                                parsed_payload, resolved_payload_blake3, resolved_payload,
+                                updated_at_unix
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for f in &snap.files {
+                        stmt.execute(params![
+                            f.rel_path,
+                            f.partition,
+                            f.content_blake3,
+                            f.body_fp,
+                            f.file_resolution_fp,
+                            f.resolution_fp,
+                            f.resolution_completeness,
+                            f.parse_status,
+                            f.parse_error_count as i64,
+                            if f.has_wildcard_import { 1i64 } else { 0i64 },
+                            f.parsed_payload_blake3,
+                            f.parsed_payload,
+                            f.resolved_payload_blake3,
+                            f.resolved_payload,
+                            ts,
+                        ])
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    }
+                }
+
+                {
+                    let mut stmt = conn
+                        .prepare("INSERT INTO file_deps (src_file, dst_file) VALUES (?1, ?2)")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for (src, dst) in &snap.file_deps {
+                        stmt.execute(params![src, dst])
+                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    }
+                }
+
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "INSERT INTO unresolved_waiters (waiter_key, waiting_file) VALUES (?1, ?2)",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for (wk, wf) in &snap.unresolved_waiters {
+                        stmt.execute(params![wk, wf])
+                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    }
+                }
+
+                Ok(())
+            })();
+
+            match write_res {
+                Ok(()) => conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS)),
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Safely reset `ir_cache.sqlite` (and sidecars) ONLY when exclusive `WorktreeBuildLock` is held,
+    /// all local connections are closed, zero SQLite contention is detected, and every target passes
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` regular/UID/`0600`/`nlink==1` (+ DB `(dev, ino)` match).
+    /// Otherwise bypasses cache without destructive recovery.
+    pub fn try_safe_reset_under_lock(
+        layout: &GraphWorktreeLayout,
+        _guard: &WorktreeBuildGuard<'_>,
+        expected_db_dev_ino: Option<(u64, u64)>,
+        limits: IrCacheLimits,
+    ) -> Result<IrCacheResetOutcome, IrCacheDbError> {
+        #[cfg(not(unix))]
+        {
+            let _ = (layout, expected_db_dev_ino, limits);
+            Err(IrCacheDbError::UnsupportedPlatform(
+                "IR cache reset requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+
+            let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
+            let wt_fd = wt.as_raw_fd();
+            if active_connection_count(wt.dev_ino()) > 0 {
+                return Ok(IrCacheResetOutcome::Bypassed {
+                    reason: "active local IrCacheDb connection open".to_string(),
+                });
+            }
+
+            // Re-validate all 3 targets via fstatat before probing or unlinking.
+            let db_stat = validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
+
+            if let (Some(exp), Some(cur)) = (expected_db_dev_ino, db_stat) {
+                if (cur.dev, cur.ino) != exp {
+                    return Ok(IrCacheResetOutcome::Bypassed {
+                        reason: "ir_cache.sqlite inode changed before reset".to_string(),
+                    });
+                }
+            }
+
+            // Probe for external SQLite lock contention when DB exists and is non-empty.
+            if let Some(st) = db_stat {
+                if st.size > 0 {
+                    let canon_dir = wt.canonical_path()?;
+                    let db_path = canon_dir.join(DB_FILE_NAME);
+                    match Connection::open_with_flags(
+                        &db_path,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                    ) {
+                        Ok(probe) => {
+                            let _ = probe.busy_timeout(Duration::from_millis(0));
+                            let probe_res = probe.execute_batch("BEGIN EXCLUSIVE;");
+                            match probe_res {
+                                Ok(()) => {
+                                    let _ = probe.execute_batch("ROLLBACK;");
+                                }
+                                Err(e) => {
+                                    let mapped = map_sqlite_err(e, 0);
+                                    drop(probe);
+                                    if mapped.is_busy() || matches!(mapped, IrCacheDbError::TransientIo(_)) {
+                                        return Ok(IrCacheResetOutcome::Bypassed {
+                                            reason: format!("contention or transient error during reset probe: {mapped}"),
+                                        });
+                                    }
+                                    // Corrupt / NotADatabase -> safe to proceed with verified unlink.
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let mapped = map_sqlite_err(e, 0);
+                            if mapped.is_busy() || matches!(mapped, IrCacheDbError::TransientIo(_)) {
+                                return Ok(IrCacheResetOutcome::Bypassed {
+                                    reason: format!("open contention or transient error during reset probe: {mapped}"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if active_connection_count(wt.dev_ino()) > 0 {
+                return Ok(IrCacheResetOutcome::Bypassed {
+                    reason: "local IrCacheDb connection opened during reset".to_string(),
+                });
+            }
+
+            // Final fstatat verification immediately prior to unlinkat.
+            let final_db = validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
+            if let (Some(exp), Some(cur)) = (expected_db_dev_ino, final_db) {
+                if (cur.dev, cur.ino) != exp {
+                    return Ok(IrCacheResetOutcome::Bypassed {
+                        reason: "ir_cache.sqlite inode changed before final unlinkat".to_string(),
+                    });
+                }
+            }
+
+            for name in [WAL_FILE_NAME, SHM_FILE_NAME, DB_FILE_NAME] {
+                let name_c = CString::new(name).expect("static cache entry name");
+                let rc = unsafe { libc::unlinkat(wt_fd, name_c.as_ptr(), 0) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(IrCacheDbError::TransientIo(format!(
+                            "unlinkat({name}) failed: {err}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(IrCacheResetOutcome::Reset)
+        }
+    }
+}
+
+/// Helper to check whether `ir_cache.sqlite` currently exists without opening an fd.
+pub fn ir_cache_exists_nofollow(layout: &GraphWorktreeLayout) -> Result<bool, IrCacheDbError> {
+    #[cfg(not(unix))]
+    {
+        let _ = layout;
+        Err(IrCacheDbError::UnsupportedPlatform(
+            "IR cache requires Unix".to_string(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        if !Path::new(&layout.worktree_dir).exists() {
+            return Ok(false);
+        }
+        let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
+        let st = validate_entry_fstatat(wt.as_raw_fd(), DB_FILE_NAME, u64::MAX)?;
+        Ok(st.is_some())
+    }
+}

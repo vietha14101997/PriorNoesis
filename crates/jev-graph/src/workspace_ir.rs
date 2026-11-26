@@ -567,6 +567,152 @@ impl WorkspaceGraphBuilder {
         );
         Ok(combined)
     }
+
+    pub(crate) fn cached_manifests(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.manifests
+    }
+
+    pub(crate) fn cached_file_digests(&self) -> BTreeMap<String, String> {
+        self.graph
+            .files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.content_blake3.clone()))
+            .collect()
+    }
+
+    pub(crate) fn export_cache_snapshot(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        let mut out = Vec::new();
+        #[cfg(feature = "lang-python")]
+        if let Some(ref b) = self.py_builder {
+            out.extend(b.export_cache_entries()?);
+        }
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        if let Some(ref b) = self.ts_js_builder {
+            out.extend(b.export_cache_entries()?);
+        }
+        #[cfg(feature = "lang-rust")]
+        if let Some(ref b) = self.rust_builder {
+            out.extend(b.export_cache_entries()?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn from_hydrated_snapshot(
+        files: &[crate::ir_cache::HydratedPartitionFile],
+        manifests: &BTreeMap<String, Vec<u8>>,
+        max_blob_bytes: usize,
+        max_total_bytes: usize,
+    ) -> Result<Self, crate::ir_cache::IrCacheError> {
+        let mut py_entries: Vec<&crate::ir_cache::HydratedPartitionFile> = Vec::new();
+        let mut ts_entries: Vec<&crate::ir_cache::HydratedPartitionFile> = Vec::new();
+        let mut rs_entries: Vec<&crate::ir_cache::HydratedPartitionFile> = Vec::new();
+
+        for f in files {
+            match f.partition.as_str() {
+                "python" => py_entries.push(f),
+                "ts_js" => ts_entries.push(f),
+                "rust" => rs_entries.push(f),
+                other => {
+                    return Err(crate::ir_cache::IrCacheError::Integrity(format!(
+                        "unknown cached partition '{other}'"
+                    )));
+                }
+            }
+        }
+
+        let mut decoded_acc = 0usize;
+
+        #[cfg(feature = "lang-python")]
+        let py_builder = if py_entries.is_empty() {
+            None
+        } else {
+            Some(PythonGraphBuilder::from_hydrated_entries(
+                &py_entries,
+                max_blob_bytes,
+                max_total_bytes,
+                &mut decoded_acc,
+            )?)
+        };
+        #[cfg(not(feature = "lang-python"))]
+        if !py_entries.is_empty() {
+            return Err(crate::ir_cache::IrCacheError::Integrity(
+                "cached python entries present while lang-python is disabled".to_string(),
+            ));
+        }
+
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let ts_js_builder = if ts_entries.is_empty() {
+            None
+        } else {
+            let ts_manifests = project_ts_js_manifests(manifests);
+            Some(TsJsGraphBuilder::from_hydrated_entries(
+                &ts_entries,
+                ts_manifests,
+                max_blob_bytes,
+                max_total_bytes,
+                &mut decoded_acc,
+            )?)
+        };
+        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+        if !ts_entries.is_empty() {
+            return Err(crate::ir_cache::IrCacheError::Integrity(
+                "cached ts_js entries present while ts/js features are disabled".to_string(),
+            ));
+        }
+
+        #[cfg(feature = "lang-rust")]
+        let rust_builder = if rs_entries.is_empty() {
+            None
+        } else {
+            let rs_manifests = project_rust_manifests(manifests);
+            Some(RustGraphBuilder::from_hydrated_entries(
+                &rs_entries,
+                rs_manifests,
+                max_blob_bytes,
+                max_total_bytes,
+                &mut decoded_acc,
+            )?)
+        };
+        #[cfg(not(feature = "lang-rust"))]
+        if !rs_entries.is_empty() {
+            return Err(crate::ir_cache::IrCacheError::Integrity(
+                "cached rust entries present while lang-rust is disabled".to_string(),
+            ));
+        }
+
+        let _ = (max_blob_bytes, max_total_bytes, &mut decoded_acc);
+        let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
+        #[cfg(feature = "lang-python")]
+        if let Some(ref b) = py_builder {
+            parts.push(("py", b.graph()));
+        }
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        if let Some(ref b) = ts_js_builder {
+            parts.push(("tsjs", b.graph()));
+        }
+        #[cfg(feature = "lang-rust")]
+        if let Some(ref b) = rust_builder {
+            parts.push(("rs", b.graph()));
+        }
+
+        let graph = merge_graph_irs(&parts)?;
+        let mut norm_manifests = BTreeMap::new();
+        for (rel, bytes) in manifests {
+            norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
+        }
+        Ok(Self {
+            graph,
+            manifests: norm_manifests,
+            #[cfg(feature = "lang-python")]
+            py_builder,
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            ts_js_builder,
+            #[cfg(feature = "lang-rust")]
+            rust_builder,
+        })
+    }
 }
 
 #[cfg(all(

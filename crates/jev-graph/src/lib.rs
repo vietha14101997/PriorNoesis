@@ -7,6 +7,7 @@
 pub mod ast_v2;
 pub mod csr;
 pub mod ir;
+pub mod ir_cache;
 pub mod mmap_view;
 #[cfg(any(
     feature = "lang-python",
@@ -44,6 +45,10 @@ pub use csr::{
     ManifestExpectation, NodeRecord, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
     CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, JEVIDX_MAGIC, MAX_POSTING_SCORE_Q16,
     PREAMBLE_SIZE,
+};
+pub use ir_cache::{
+    CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey, IrCacheError,
+    PublishCacheStats, IR_CODEC_VERSION,
 };
 pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
 #[cfg(any(

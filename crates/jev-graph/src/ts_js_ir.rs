@@ -2760,3 +2760,500 @@ fn assemble_ts_js_graph(files: &BTreeMap<String, TsJsFileCacheEntry>) -> GraphIr
     ir.dependencies.rebuild_from_forward();
     ir
 }
+
+mod cache_codec {
+    use super::*;
+    use crate::ir_cache::{
+        completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileCapabilityDto,
+        FileIrSummaryDto, FingerprintDto, HydratedPartitionFile, IrCacheError, IrEdgeDto,
+        IrIdentityStabilityDto, IrNodeDto, ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
+    };
+    use crate::ts_js::{TsJsParseStatus, TsJsSymbol, UnrepresentableTsJsSymbol};
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ImportBindingDto {
+        local_name: String,
+        specifier: String,
+        imported_name: Option<String>,
+        is_type_only: bool,
+        is_require: bool,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ReExportDeclDto {
+        specifier: String,
+        items: Vec<(String, String)>,
+        is_wildcard: bool,
+        is_type_only: bool,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct CallSiteDto {
+        enclosing_key: String,
+        callee_expr: String,
+        line: u32,
+        local_types: BTreeMap<String, String>,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct DynamicSiteDto {
+        enclosing_key: String,
+        raw_target: String,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct HeritageSiteDto {
+        sub_key: String,
+        target_name: String,
+        is_implements: bool,
+        is_interface_extends: bool,
+        line: u32,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum TsJsParseStatusDto {
+        Ok,
+        PartialError,
+        Failed,
+        UnsupportedLanguage,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct TsJsSymbolDto {
+        key: SymbolKeyDto,
+        name: String,
+        container: Option<String>,
+        qualified_name: String,
+        kind: String,
+        start_line: u32,
+        end_line: u32,
+        header_start_byte: u64,
+        decl_start_byte: u64,
+        decl_end_byte: u64,
+        stmt_end_byte: u64,
+        name_start_byte: u64,
+        name_end_byte: u64,
+        identity_stability: IrIdentityStabilityDto,
+        has_parse_error: bool,
+        fingerprint: Option<FingerprintDto>,
+        docstring: Option<String>,
+        is_exported: bool,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct UnrepresentableTsJsSymbolDto {
+        raw_name: String,
+        container: Option<String>,
+        kind: String,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct TsJsFileExtractionDto {
+        rel_path: String,
+        module_name: String,
+        language: String,
+        parse_status: TsJsParseStatusDto,
+        parse_error_count: u32,
+        symbols: Vec<TsJsSymbolDto>,
+        unrepresentable_symbols: Vec<UnrepresentableTsJsSymbolDto>,
+        capability: FileCapabilityDto,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ParsedTsJsFileDto {
+        extraction: TsJsFileExtractionDto,
+        imports: Vec<ImportBindingDto>,
+        side_effect_imports: Vec<(String, u32)>,
+        reexports: Vec<ReExportDeclDto>,
+        exported_names: BTreeMap<String, String>,
+        calls: Vec<CallSiteDto>,
+        dynamics: Vec<DynamicSiteDto>,
+        heritage: Vec<HeritageSiteDto>,
+        inferred_returns: BTreeMap<String, String>,
+        has_unannotated_factory: bool,
+        has_exported_alias: bool,
+        content_blake3: String,
+        body_fp: String,
+        file_resolution_fp: String,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ResolvedTsJsFileDto {
+        summary: FileIrSummaryDto,
+        nodes: Vec<IrNodeDto>,
+        edges: Vec<IrEdgeDto>,
+        unresolved_references: Vec<UnresolvedReferenceDto>,
+        forward_file_deps: Vec<String>,
+        unresolved_waiters: Vec<String>,
+        probed_targets: Vec<ProbedTargetDto>,
+        has_unsupported_config: bool,
+    }
+
+    fn encode_parsed(p: &ParsedTsJsFile) -> Result<Vec<u8>, IrCacheError> {
+        let dto = ParsedTsJsFileDto {
+            extraction: TsJsFileExtractionDto {
+                rel_path: p.extraction.rel_path.clone(),
+                module_name: p.extraction.module_name.clone(),
+                language: p.extraction.language.to_string(),
+                parse_status: match p.extraction.parse_status {
+                    TsJsParseStatus::Ok => TsJsParseStatusDto::Ok,
+                    TsJsParseStatus::PartialError => TsJsParseStatusDto::PartialError,
+                    TsJsParseStatus::Failed => TsJsParseStatusDto::Failed,
+                    TsJsParseStatus::UnsupportedLanguage => TsJsParseStatusDto::UnsupportedLanguage,
+                },
+                parse_error_count: p.extraction.parse_error_count,
+                symbols: p
+                    .extraction
+                    .symbols
+                    .iter()
+                    .map(|s| TsJsSymbolDto {
+                        key: (&s.key).into(),
+                        name: s.name.clone(),
+                        container: s.container.clone(),
+                        qualified_name: s.qualified_name.clone(),
+                        kind: s.kind.clone(),
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                        header_start_byte: s.header_start_byte as u64,
+                        decl_start_byte: s.decl_start_byte as u64,
+                        decl_end_byte: s.decl_end_byte as u64,
+                        stmt_end_byte: s.stmt_end_byte as u64,
+                        name_start_byte: s.name_start_byte as u64,
+                        name_end_byte: s.name_end_byte as u64,
+                        identity_stability: s.identity_stability.into(),
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.as_ref().map(Into::into),
+                        docstring: s.docstring.clone(),
+                        is_exported: s.is_exported,
+                    })
+                    .collect(),
+                unrepresentable_symbols: p
+                    .extraction
+                    .unrepresentable_symbols
+                    .iter()
+                    .map(|u| UnrepresentableTsJsSymbolDto {
+                        raw_name: u.raw_name.clone(),
+                        container: u.container.clone(),
+                        kind: u.kind.clone(),
+                        line: u.line,
+                    })
+                    .collect(),
+                capability: (&p.extraction.capability).into(),
+            },
+            imports: p
+                .imports
+                .iter()
+                .map(|i| ImportBindingDto {
+                    local_name: i.local_name.clone(),
+                    specifier: i.specifier.clone(),
+                    imported_name: i.imported_name.clone(),
+                    is_type_only: i.is_type_only,
+                    is_require: i.is_require,
+                    line: i.line,
+                })
+                .collect(),
+            side_effect_imports: p.side_effect_imports.clone(),
+            reexports: p
+                .reexports
+                .iter()
+                .map(|r| ReExportDeclDto {
+                    specifier: r.specifier.clone(),
+                    items: r.items.clone(),
+                    is_wildcard: r.is_wildcard,
+                    is_type_only: r.is_type_only,
+                    line: r.line,
+                })
+                .collect(),
+            exported_names: p.exported_names.clone(),
+            calls: p
+                .calls
+                .iter()
+                .map(|c| CallSiteDto {
+                    enclosing_key: c.enclosing_key.clone(),
+                    callee_expr: c.callee_expr.clone(),
+                    line: c.line,
+                    local_types: c.local_types.clone(),
+                })
+                .collect(),
+            dynamics: p
+                .dynamics
+                .iter()
+                .map(|d| DynamicSiteDto {
+                    enclosing_key: d.enclosing_key.clone(),
+                    raw_target: d.raw_target.clone(),
+                    line: d.line,
+                })
+                .collect(),
+            heritage: p
+                .heritage
+                .iter()
+                .map(|h| HeritageSiteDto {
+                    sub_key: h.sub_key.clone(),
+                    target_name: h.target_name.clone(),
+                    is_implements: h.is_implements,
+                    is_interface_extends: h.is_interface_extends,
+                    line: h.line,
+                })
+                .collect(),
+            inferred_returns: p.inferred_returns.clone(),
+            has_unannotated_factory: p.has_unannotated_factory,
+            has_exported_alias: p.has_exported_alias,
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+        };
+        encode_rkyv(&dto)
+    }
+
+    fn decode_parsed(
+        bytes: &[u8],
+        max_blob: usize,
+        max_total: usize,
+        acc: &mut usize,
+    ) -> Result<ParsedTsJsFile, IrCacheError> {
+        let d: ParsedTsJsFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        let lang_static: &'static str = match d.extraction.language.as_str() {
+            "typescript" => "typescript",
+            "tsx" => "tsx",
+            "javascript" => "javascript",
+            "jsx" => "jsx",
+            other => {
+                return Err(IrCacheError::Integrity(format!(
+                    "unknown TS/JS language '{other}'"
+                )));
+            }
+        };
+        Ok(ParsedTsJsFile {
+            extraction: TsJsFileExtraction {
+                rel_path: d.extraction.rel_path,
+                module_name: d.extraction.module_name,
+                language: lang_static,
+                parse_status: match d.extraction.parse_status {
+                    TsJsParseStatusDto::Ok => TsJsParseStatus::Ok,
+                    TsJsParseStatusDto::PartialError => TsJsParseStatus::PartialError,
+                    TsJsParseStatusDto::Failed => TsJsParseStatus::Failed,
+                    TsJsParseStatusDto::UnsupportedLanguage => TsJsParseStatus::UnsupportedLanguage,
+                },
+                parse_error_count: d.extraction.parse_error_count,
+                symbols: d
+                    .extraction
+                    .symbols
+                    .into_iter()
+                    .map(|s| TsJsSymbol {
+                        key: s.key.into(),
+                        name: s.name,
+                        container: s.container,
+                        qualified_name: s.qualified_name,
+                        kind: s.kind,
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                        header_start_byte: s.header_start_byte as usize,
+                        decl_start_byte: s.decl_start_byte as usize,
+                        decl_end_byte: s.decl_end_byte as usize,
+                        stmt_end_byte: s.stmt_end_byte as usize,
+                        name_start_byte: s.name_start_byte as usize,
+                        name_end_byte: s.name_end_byte as usize,
+                        identity_stability: s.identity_stability.into(),
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.map(Into::into),
+                        docstring: s.docstring,
+                        is_exported: s.is_exported,
+                    })
+                    .collect(),
+                unrepresentable_symbols: d
+                    .extraction
+                    .unrepresentable_symbols
+                    .into_iter()
+                    .map(|u| UnrepresentableTsJsSymbol {
+                        raw_name: u.raw_name,
+                        container: u.container,
+                        kind: u.kind,
+                        line: u.line,
+                    })
+                    .collect(),
+                capability: d.extraction.capability.into(),
+            },
+            imports: d
+                .imports
+                .into_iter()
+                .map(|i| ImportBinding {
+                    local_name: i.local_name,
+                    specifier: i.specifier,
+                    imported_name: i.imported_name,
+                    is_type_only: i.is_type_only,
+                    is_require: i.is_require,
+                    line: i.line,
+                })
+                .collect(),
+            side_effect_imports: d.side_effect_imports,
+            reexports: d
+                .reexports
+                .into_iter()
+                .map(|r| ReExportDecl {
+                    specifier: r.specifier,
+                    items: r.items,
+                    is_wildcard: r.is_wildcard,
+                    is_type_only: r.is_type_only,
+                    line: r.line,
+                })
+                .collect(),
+            exported_names: d.exported_names,
+            calls: d
+                .calls
+                .into_iter()
+                .map(|c| CallSite {
+                    enclosing_key: c.enclosing_key,
+                    callee_expr: c.callee_expr,
+                    line: c.line,
+                    local_types: c.local_types,
+                })
+                .collect(),
+            dynamics: d
+                .dynamics
+                .into_iter()
+                .map(|x| DynamicSite {
+                    enclosing_key: x.enclosing_key,
+                    raw_target: x.raw_target,
+                    line: x.line,
+                })
+                .collect(),
+            heritage: d
+                .heritage
+                .into_iter()
+                .map(|h| HeritageSite {
+                    sub_key: h.sub_key,
+                    target_name: h.target_name,
+                    is_implements: h.is_implements,
+                    is_interface_extends: h.is_interface_extends,
+                    line: h.line,
+                })
+                .collect(),
+            inferred_returns: d.inferred_returns,
+            has_unannotated_factory: d.has_unannotated_factory,
+            has_exported_alias: d.has_exported_alias,
+            content_blake3: d.content_blake3,
+            body_fp: d.body_fp,
+            file_resolution_fp: d.file_resolution_fp,
+        })
+    }
+
+    fn encode_resolved(r: &ResolvedTsJsFile) -> Result<Vec<u8>, IrCacheError> {
+        let dto = ResolvedTsJsFileDto {
+            summary: (&r.summary).into(),
+            nodes: r.nodes.iter().map(Into::into).collect(),
+            edges: r.edges.iter().map(Into::into).collect(),
+            unresolved_references: r.unresolved_references.iter().map(Into::into).collect(),
+            forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
+            unresolved_waiters: r.unresolved_waiters.iter().cloned().collect(),
+            probed_targets: r.probed_targets.iter().map(Into::into).collect(),
+            has_unsupported_config: r.has_unsupported_config,
+        };
+        encode_rkyv(&dto)
+    }
+
+    fn decode_resolved(
+        bytes: &[u8],
+        max_blob: usize,
+        max_total: usize,
+        acc: &mut usize,
+    ) -> Result<ResolvedTsJsFile, IrCacheError> {
+        let d: ResolvedTsJsFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        Ok(ResolvedTsJsFile {
+            summary: d.summary.into(),
+            nodes: d.nodes.into_iter().map(Into::into).collect(),
+            edges: d.edges.into_iter().map(Into::into).collect(),
+            unresolved_references: d.unresolved_references.into_iter().map(Into::into).collect(),
+            forward_file_deps: d.forward_file_deps.into_iter().collect(),
+            unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
+            probed_targets: d.probed_targets.into_iter().map(Into::into).collect(),
+            has_unsupported_config: d.has_unsupported_config,
+        })
+    }
+
+    impl TsJsGraphBuilder {
+        pub(crate) fn export_cache_entries(
+            &self,
+        ) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
+            let mut out = Vec::with_capacity(self.files.len());
+            for (rel_path, entry) in &self.files {
+                let p = &entry.parsed;
+                let r = &entry.resolved;
+                let has_wildcard = p.reexports.iter().any(|re| re.is_wildcard);
+                out.push(ExportedPartitionFile {
+                    rel_path: rel_path.clone(),
+                    partition: "ts_js",
+                    content_blake3: p.content_blake3.clone(),
+                    body_fp: p.body_fp.clone(),
+                    file_resolution_fp: p.file_resolution_fp.clone(),
+                    resolution_fp: r.summary.resolution_fp.clone(),
+                    resolution_completeness: completeness_str(r.summary.resolution_completeness),
+                    parse_status: p.extraction.parse_status.as_str().to_string(),
+                    parse_error_count: p.extraction.parse_error_count,
+                    has_wildcard_import: has_wildcard,
+                    parsed_payload: encode_parsed(p)?,
+                    resolved_payload: encode_resolved(r)?,
+                    forward_file_deps: r.forward_file_deps.clone(),
+                    unresolved_waiter_keys: r.unresolved_waiters.clone(),
+                });
+            }
+            Ok(out)
+        }
+
+        pub(crate) fn from_hydrated_entries(
+            entries: &[&HydratedPartitionFile],
+            manifests: BTreeMap<String, Vec<u8>>,
+            max_blob: usize,
+            max_total: usize,
+            decoded_acc: &mut usize,
+        ) -> Result<Self, IrCacheError> {
+            let mut norm_manifests = BTreeMap::new();
+            for (p, b) in manifests {
+                let np = normalize_ts_js_rel_path(&p);
+                if is_ts_js_manifest(&np) {
+                    norm_manifests.insert(np, b);
+                }
+            }
+            let mut files = BTreeMap::new();
+            for h in entries {
+                let parsed = decode_parsed(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
+                let resolved =
+                    decode_resolved(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
+                if parsed.extraction.rel_path != h.rel_path
+                    || resolved.summary.rel_path != h.rel_path
+                    || parsed.content_blake3 != h.content_blake3
+                    || resolved.summary.content_blake3 != h.content_blake3
+                    || parsed.body_fp != h.body_fp
+                    || resolved.summary.body_fp != h.body_fp
+                    || parsed.file_resolution_fp != h.file_resolution_fp
+                    || resolved.summary.resolution_fp != h.resolution_fp
+                    || completeness_str(resolved.summary.resolution_completeness)
+                        != h.resolution_completeness
+                    || parsed.extraction.parse_status.as_str() != h.parse_status
+                    || parsed.extraction.parse_error_count != h.parse_error_count
+                    || resolved.forward_file_deps != h.expected_file_deps
+                    || resolved.unresolved_waiters != h.expected_waiter_keys
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated ts_js metadata mismatch for '{}'",
+                        h.rel_path
+                    )));
+                }
+                files.insert(
+                    h.rel_path.clone(),
+                    TsJsFileCacheEntry { parsed, resolved },
+                );
+            }
+            let graph = assemble_ts_js_graph(&files);
+            graph.validate_invariants()?;
+            Ok(Self {
+                files,
+                manifests: norm_manifests,
+                graph,
+            })
+        }
+    }
+}

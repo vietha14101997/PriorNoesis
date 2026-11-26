@@ -5383,6 +5383,947 @@ fn collect_recursive(root: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>
     }
 }
 
+mod cache_codec {
+    use super::*;
+    use crate::ir_cache::{
+        completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileCapabilityDto,
+        FileIrSummaryDto, FingerprintDto, HydratedPartitionFile, IrCacheError, IrEdgeDto,
+        IrNodeDto, ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
+    };
+    use crate::python::{
+        IdentityStability, LocalBinding, PythonImport, PythonParam, PythonParamKind, PythonScope,
+        ResolutionMetadataCompleteness, ScopeKind,
+    };
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum RawNameExprDto {
+        Simple(String),
+        Attribute {
+            receiver_chain: Vec<String>,
+            attr: String,
+        },
+        Dynamic(String),
+    }
+
+    impl From<&RawNameExpr> for RawNameExprDto {
+        fn from(v: &RawNameExpr) -> Self {
+            match v {
+                RawNameExpr::Simple(s) => Self::Simple(s.clone()),
+                RawNameExpr::Attribute {
+                    receiver_chain,
+                    attr,
+                } => Self::Attribute {
+                    receiver_chain: receiver_chain.clone(),
+                    attr: attr.clone(),
+                },
+                RawNameExpr::Dynamic(s) => Self::Dynamic(s.clone()),
+            }
+        }
+    }
+
+    impl From<RawNameExprDto> for RawNameExpr {
+        fn from(d: RawNameExprDto) -> Self {
+            match d {
+                RawNameExprDto::Simple(s) => Self::Simple(s),
+                RawNameExprDto::Attribute {
+                    receiver_chain,
+                    attr,
+                } => Self::Attribute {
+                    receiver_chain,
+                    attr,
+                },
+                RawNameExprDto::Dynamic(s) => Self::Dynamic(s),
+            }
+        }
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum RawCalleeExprDto {
+        Simple(String),
+        Attribute {
+            receiver_chain: Vec<String>,
+            attr: String,
+        },
+        SuperAttribute {
+            attr: String,
+        },
+        Dynamic(String),
+    }
+
+    impl From<&RawCalleeExpr> for RawCalleeExprDto {
+        fn from(v: &RawCalleeExpr) -> Self {
+            match v {
+                RawCalleeExpr::Simple(s) => Self::Simple(s.clone()),
+                RawCalleeExpr::Attribute {
+                    receiver_chain,
+                    attr,
+                } => Self::Attribute {
+                    receiver_chain: receiver_chain.clone(),
+                    attr: attr.clone(),
+                },
+                RawCalleeExpr::SuperAttribute { attr } => {
+                    Self::SuperAttribute { attr: attr.clone() }
+                }
+                RawCalleeExpr::Dynamic(s) => Self::Dynamic(s.clone()),
+            }
+        }
+    }
+
+    impl From<RawCalleeExprDto> for RawCalleeExpr {
+        fn from(d: RawCalleeExprDto) -> Self {
+            match d {
+                RawCalleeExprDto::Simple(s) => Self::Simple(s),
+                RawCalleeExprDto::Attribute {
+                    receiver_chain,
+                    attr,
+                } => Self::Attribute {
+                    receiver_chain,
+                    attr,
+                },
+                RawCalleeExprDto::SuperAttribute { attr } => Self::SuperAttribute { attr },
+                RawCalleeExprDto::Dynamic(s) => Self::Dynamic(s),
+            }
+        }
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RawCallSiteDto {
+        enclosing_symbol: String,
+        scope_id: u64,
+        callee: RawCalleeExprDto,
+        raw_text: String,
+        line: u32,
+        byte_offset: u64,
+        has_parse_error: bool,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum RawRefKindDto {
+        Decorator,
+        TypeAnnotation,
+        ValueAlias,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RawReferenceSiteDto {
+        enclosing_symbol: String,
+        scope_id: u64,
+        target: RawNameExprDto,
+        raw_text: String,
+        line: u32,
+        byte_offset: u64,
+        kind: RawRefKindDto,
+        has_parse_error: bool,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RawBaseSiteDto {
+        class_key: String,
+        enclosing_scope_id: u64,
+        raw_base: String,
+        base_expr: RawNameExprDto,
+        generic_arg_exprs: Vec<RawNameExprDto>,
+        line: u32,
+        byte_offset: u64,
+        has_parse_error: bool,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum RawReturnExprDto {
+        Call(RawCalleeExprDto),
+        Name(String),
+        NoneLiteral,
+        Other,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RawAliasDefDto {
+        target: RawNameExprDto,
+        is_conditional: bool,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct SelfAttrBindingDto {
+        attr_name: String,
+        type_hint: Option<RawNameExprDto>,
+        inferred_call: Option<RawCalleeExprDto>,
+        inferred_name: Option<String>,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct RawScopedImportDto {
+        scope_id: u64,
+        enclosing_symbol: String,
+        byte_offset: u64,
+        line: u32,
+        is_conditional: bool,
+        module: Option<String>,
+        names: Vec<(String, Option<String>)>,
+        relative_level: u64,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum ParseStatusDto {
+        Ok,
+        PartialError,
+        Failed,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum ScopeKindDto {
+        Module,
+        Class,
+        Function,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum BindingKindDto {
+        Parameter,
+        LocalVar,
+        AnnotatedVar,
+        Import,
+        Function,
+        Class,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum PythonParamKindDto {
+        PositionalOnly,
+        PositionalOrKeyword,
+        VarPositional,
+        KeywordOnly,
+        VarKeyword,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct PythonParamDto {
+        name: String,
+        kind: PythonParamKindDto,
+        annotation: Option<String>,
+        has_default: bool,
+        annotation_canonical_hash: Option<String>,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum ResolutionMetadataCompletenessDto {
+        ConservativeApproximate,
+        Complete,
+    }
+
+    #[derive(Copy, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    enum IdentityStabilityDto {
+        DurableCanonical,
+        SnapshotOrdinalOnly,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct LocalBindingDto {
+        name: String,
+        kind: BindingKindDto,
+        type_hint: Option<String>,
+        inferred_call: Option<String>,
+        defined_line: u32,
+        defined_byte: u64,
+        is_conditional: bool,
+        is_overload: bool,
+        symbol_key: Option<String>,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct PythonScopeDto {
+        id: u64,
+        parent: Option<u64>,
+        kind: ScopeKindDto,
+        name: String,
+        start_line: u32,
+        end_line: u32,
+        bindings: Vec<LocalBindingDto>,
+        global_names: Vec<String>,
+        nonlocal_names: Vec<String>,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct PythonImportDto {
+        module: Option<String>,
+        names: Vec<(String, Option<String>)>,
+        relative_level: u64,
+        line: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct PythonSymbolDto {
+        key: SymbolKeyDto,
+        qualified_name: String,
+        name: String,
+        kind: String,
+        container: Option<String>,
+        is_async: bool,
+        decorators: Vec<String>,
+        parameters: Vec<String>,
+        param_specs: Vec<PythonParamDto>,
+        return_annotation: Option<String>,
+        base_classes: Vec<String>,
+        docstring: Option<String>,
+        start_line: u32,
+        def_line: u32,
+        end_line: u32,
+        start_byte: u64,
+        end_byte: u64,
+        has_parse_error: bool,
+        fingerprint: Option<FingerprintDto>,
+        resolution_fp: String,
+        resolution_metadata: ResolutionMetadataCompletenessDto,
+        identity_stability: IdentityStabilityDto,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct PythonFileExtractionDto {
+        rel_path: String,
+        parse_status: ParseStatusDto,
+        symbols: Vec<PythonSymbolDto>,
+        imports: Vec<PythonImportDto>,
+        scopes: Vec<PythonScopeDto>,
+        capability: FileCapabilityDto,
+        parse_error_count: u32,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ParsedPythonFileDto {
+        rel_path: String,
+        module_name: String,
+        content_blake3: String,
+        body_fp: String,
+        resolution_fp: String,
+        resolution_completeness: crate::ir_cache::IrResolutionCompletenessDto,
+        extraction: PythonFileExtractionDto,
+        scoped_imports: Vec<RawScopedImportDto>,
+        call_sites: Vec<RawCallSiteDto>,
+        ref_sites: Vec<RawReferenceSiteDto>,
+        base_sites: Vec<RawBaseSiteDto>,
+        return_exprs: BTreeMap<String, Vec<RawReturnExprDto>>,
+        self_attr_bindings: BTreeMap<String, Vec<SelfAttrBindingDto>>,
+        module_aliases: BTreeMap<String, Vec<RawAliasDefDto>>,
+        static_all_exports: Option<Vec<String>>,
+        has_wildcard_import: bool,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    struct ResolvedPythonFileDto {
+        summary: FileIrSummaryDto,
+        nodes: Vec<IrNodeDto>,
+        edges: Vec<IrEdgeDto>,
+        unresolved_references: Vec<UnresolvedReferenceDto>,
+        forward_file_deps: Vec<String>,
+        unresolved_module_deps: Vec<String>,
+        probed_targets: Vec<ProbedTargetDto>,
+    }
+
+    fn encode_parsed(p: &ParsedPythonFileIr) -> Result<Vec<u8>, IrCacheError> {
+        let dto = ParsedPythonFileDto {
+            rel_path: p.rel_path.clone(),
+            module_name: p.module_name.clone(),
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            resolution_fp: p.resolution_fp.clone(),
+            resolution_completeness: p.resolution_completeness.into(),
+            extraction: PythonFileExtractionDto {
+                rel_path: p.extraction.rel_path.clone(),
+                parse_status: match p.extraction.parse_status {
+                    ParseStatus::Ok => ParseStatusDto::Ok,
+                    ParseStatus::PartialError => ParseStatusDto::PartialError,
+                    ParseStatus::Failed => ParseStatusDto::Failed,
+                },
+                symbols: p
+                    .extraction
+                    .symbols
+                    .iter()
+                    .map(|s| PythonSymbolDto {
+                        key: (&s.key).into(),
+                        qualified_name: s.qualified_name.clone(),
+                        name: s.name.clone(),
+                        kind: s.kind.clone(),
+                        container: s.container.clone(),
+                        is_async: s.is_async,
+                        decorators: s.decorators.clone(),
+                        parameters: s.parameters.clone(),
+                        param_specs: s
+                            .param_specs
+                            .iter()
+                            .map(|ps| PythonParamDto {
+                                name: ps.name.clone(),
+                                kind: match ps.kind {
+                                    PythonParamKind::PositionalOnly => {
+                                        PythonParamKindDto::PositionalOnly
+                                    }
+                                    PythonParamKind::PositionalOrKeyword => {
+                                        PythonParamKindDto::PositionalOrKeyword
+                                    }
+                                    PythonParamKind::VarPositional => {
+                                        PythonParamKindDto::VarPositional
+                                    }
+                                    PythonParamKind::KeywordOnly => PythonParamKindDto::KeywordOnly,
+                                    PythonParamKind::VarKeyword => PythonParamKindDto::VarKeyword,
+                                },
+                                annotation: ps.annotation.clone(),
+                                has_default: ps.has_default,
+                                annotation_canonical_hash: ps.annotation_canonical_hash.clone(),
+                            })
+                            .collect(),
+                        return_annotation: s.return_annotation.clone(),
+                        base_classes: s.base_classes.clone(),
+                        docstring: s.docstring.clone(),
+                        start_line: s.start_line,
+                        def_line: s.def_line,
+                        end_line: s.end_line,
+                        start_byte: s.start_byte as u64,
+                        end_byte: s.end_byte as u64,
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.as_ref().map(Into::into),
+                        resolution_fp: s.resolution_fp.clone(),
+                        resolution_metadata: match s.resolution_metadata {
+                            ResolutionMetadataCompleteness::ConservativeApproximate => {
+                                ResolutionMetadataCompletenessDto::ConservativeApproximate
+                            }
+                            ResolutionMetadataCompleteness::Complete => {
+                                ResolutionMetadataCompletenessDto::Complete
+                            }
+                        },
+                        identity_stability: match s.identity_stability {
+                            IdentityStability::DurableCanonical => {
+                                IdentityStabilityDto::DurableCanonical
+                            }
+                            IdentityStability::SnapshotOrdinalOnly => {
+                                IdentityStabilityDto::SnapshotOrdinalOnly
+                            }
+                        },
+                    })
+                    .collect(),
+                imports: p
+                    .extraction
+                    .imports
+                    .iter()
+                    .map(|i| PythonImportDto {
+                        module: i.module.clone(),
+                        names: i.names.clone(),
+                        relative_level: i.relative_level as u64,
+                        line: i.line,
+                    })
+                    .collect(),
+                scopes: p
+                    .extraction
+                    .scopes
+                    .iter()
+                    .map(|sc| PythonScopeDto {
+                        id: sc.id as u64,
+                        parent: sc.parent.map(|x| x as u64),
+                        kind: match sc.kind {
+                            ScopeKind::Module => ScopeKindDto::Module,
+                            ScopeKind::Class => ScopeKindDto::Class,
+                            ScopeKind::Function => ScopeKindDto::Function,
+                        },
+                        name: sc.name.clone(),
+                        start_line: sc.start_line,
+                        end_line: sc.end_line,
+                        bindings: sc
+                            .bindings
+                            .iter()
+                            .map(|b| LocalBindingDto {
+                                name: b.name.clone(),
+                                kind: match b.kind {
+                                    BindingKind::Parameter => BindingKindDto::Parameter,
+                                    BindingKind::LocalVar => BindingKindDto::LocalVar,
+                                    BindingKind::AnnotatedVar => BindingKindDto::AnnotatedVar,
+                                    BindingKind::Import => BindingKindDto::Import,
+                                    BindingKind::Function => BindingKindDto::Function,
+                                    BindingKind::Class => BindingKindDto::Class,
+                                },
+                                type_hint: b.type_hint.clone(),
+                                inferred_call: b.inferred_call.clone(),
+                                defined_line: b.defined_line,
+                                defined_byte: b.defined_byte as u64,
+                                is_conditional: b.is_conditional,
+                                is_overload: b.is_overload,
+                                symbol_key: b.symbol_key.clone(),
+                            })
+                            .collect(),
+                        global_names: sc.global_names.clone(),
+                        nonlocal_names: sc.nonlocal_names.clone(),
+                    })
+                    .collect(),
+                capability: (&p.extraction.capability).into(),
+                parse_error_count: p.extraction.parse_error_count,
+            },
+            scoped_imports: p
+                .scoped_imports
+                .iter()
+                .map(|si| RawScopedImportDto {
+                    scope_id: si.scope_id as u64,
+                    enclosing_symbol: si.enclosing_symbol.clone(),
+                    byte_offset: si.byte_offset as u64,
+                    line: si.line,
+                    is_conditional: si.is_conditional,
+                    module: si.module.clone(),
+                    names: si.names.clone(),
+                    relative_level: si.relative_level as u64,
+                })
+                .collect(),
+            call_sites: p
+                .call_sites
+                .iter()
+                .map(|c| RawCallSiteDto {
+                    enclosing_symbol: c.enclosing_symbol.clone(),
+                    scope_id: c.scope_id as u64,
+                    callee: (&c.callee).into(),
+                    raw_text: c.raw_text.clone(),
+                    line: c.line,
+                    byte_offset: c.byte_offset as u64,
+                    has_parse_error: c.has_parse_error,
+                })
+                .collect(),
+            ref_sites: p
+                .ref_sites
+                .iter()
+                .map(|r| RawReferenceSiteDto {
+                    enclosing_symbol: r.enclosing_symbol.clone(),
+                    scope_id: r.scope_id as u64,
+                    target: (&r.target).into(),
+                    raw_text: r.raw_text.clone(),
+                    line: r.line,
+                    byte_offset: r.byte_offset as u64,
+                    kind: match r.kind {
+                        RawRefKind::Decorator => RawRefKindDto::Decorator,
+                        RawRefKind::TypeAnnotation => RawRefKindDto::TypeAnnotation,
+                        RawRefKind::ValueAlias => RawRefKindDto::ValueAlias,
+                    },
+                    has_parse_error: r.has_parse_error,
+                })
+                .collect(),
+            base_sites: p
+                .base_sites
+                .iter()
+                .map(|b| RawBaseSiteDto {
+                    class_key: b.class_key.clone(),
+                    enclosing_scope_id: b.enclosing_scope_id as u64,
+                    raw_base: b.raw_base.clone(),
+                    base_expr: (&b.base_expr).into(),
+                    generic_arg_exprs: b.generic_arg_exprs.iter().map(Into::into).collect(),
+                    line: b.line,
+                    byte_offset: b.byte_offset as u64,
+                    has_parse_error: b.has_parse_error,
+                })
+                .collect(),
+            return_exprs: p
+                .return_exprs
+                .iter()
+                .map(|(k, vs)| {
+                    (
+                        k.clone(),
+                        vs.iter()
+                            .map(|re| match re {
+                                RawReturnExpr::Call(c) => RawReturnExprDto::Call(c.into()),
+                                RawReturnExpr::Name(n) => RawReturnExprDto::Name(n.clone()),
+                                RawReturnExpr::NoneLiteral => RawReturnExprDto::NoneLiteral,
+                                RawReturnExpr::Other => RawReturnExprDto::Other,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            self_attr_bindings: p
+                .self_attr_bindings
+                .iter()
+                .map(|(k, vs)| {
+                    (
+                        k.clone(),
+                        vs.iter()
+                            .map(|sa| SelfAttrBindingDto {
+                                attr_name: sa.attr_name.clone(),
+                                type_hint: sa.type_hint.as_ref().map(Into::into),
+                                inferred_call: sa.inferred_call.as_ref().map(Into::into),
+                                inferred_name: sa.inferred_name.clone(),
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            module_aliases: p
+                .module_aliases
+                .iter()
+                .map(|(k, vs)| {
+                    (
+                        k.clone(),
+                        vs.iter()
+                            .map(|a| RawAliasDefDto {
+                                target: (&a.target).into(),
+                                is_conditional: a.is_conditional,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            static_all_exports: p
+                .static_all_exports
+                .as_ref()
+                .map(|s| s.iter().cloned().collect()),
+            has_wildcard_import: p.has_wildcard_import,
+        };
+        encode_rkyv(&dto)
+    }
+
+    fn decode_parsed(
+        bytes: &[u8],
+        max_blob: usize,
+        max_total: usize,
+        acc: &mut usize,
+    ) -> Result<ParsedPythonFileIr, IrCacheError> {
+        let d: ParsedPythonFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        Ok(ParsedPythonFileIr {
+            rel_path: d.rel_path,
+            module_name: d.module_name,
+            content_blake3: d.content_blake3,
+            body_fp: d.body_fp,
+            resolution_fp: d.resolution_fp,
+            resolution_completeness: d.resolution_completeness.into(),
+            extraction: PythonFileExtraction {
+                rel_path: d.extraction.rel_path,
+                parse_status: match d.extraction.parse_status {
+                    ParseStatusDto::Ok => ParseStatus::Ok,
+                    ParseStatusDto::PartialError => ParseStatus::PartialError,
+                    ParseStatusDto::Failed => ParseStatus::Failed,
+                },
+                symbols: d
+                    .extraction
+                    .symbols
+                    .into_iter()
+                    .map(|s| PythonSymbol {
+                        key: s.key.into(),
+                        qualified_name: s.qualified_name,
+                        name: s.name,
+                        kind: s.kind,
+                        container: s.container,
+                        is_async: s.is_async,
+                        decorators: s.decorators,
+                        parameters: s.parameters,
+                        param_specs: s
+                            .param_specs
+                            .into_iter()
+                            .map(|ps| PythonParam {
+                                name: ps.name,
+                                kind: match ps.kind {
+                                    PythonParamKindDto::PositionalOnly => {
+                                        PythonParamKind::PositionalOnly
+                                    }
+                                    PythonParamKindDto::PositionalOrKeyword => {
+                                        PythonParamKind::PositionalOrKeyword
+                                    }
+                                    PythonParamKindDto::VarPositional => {
+                                        PythonParamKind::VarPositional
+                                    }
+                                    PythonParamKindDto::KeywordOnly => PythonParamKind::KeywordOnly,
+                                    PythonParamKindDto::VarKeyword => PythonParamKind::VarKeyword,
+                                },
+                                annotation: ps.annotation,
+                                has_default: ps.has_default,
+                                annotation_canonical_hash: ps.annotation_canonical_hash,
+                            })
+                            .collect(),
+                        return_annotation: s.return_annotation,
+                        base_classes: s.base_classes,
+                        docstring: s.docstring,
+                        start_line: s.start_line,
+                        def_line: s.def_line,
+                        end_line: s.end_line,
+                        start_byte: s.start_byte as usize,
+                        end_byte: s.end_byte as usize,
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.map(Into::into),
+                        resolution_fp: s.resolution_fp,
+                        resolution_metadata: match s.resolution_metadata {
+                            ResolutionMetadataCompletenessDto::ConservativeApproximate => {
+                                ResolutionMetadataCompleteness::ConservativeApproximate
+                            }
+                            ResolutionMetadataCompletenessDto::Complete => {
+                                ResolutionMetadataCompleteness::Complete
+                            }
+                        },
+                        identity_stability: match s.identity_stability {
+                            IdentityStabilityDto::DurableCanonical => {
+                                IdentityStability::DurableCanonical
+                            }
+                            IdentityStabilityDto::SnapshotOrdinalOnly => {
+                                IdentityStability::SnapshotOrdinalOnly
+                            }
+                        },
+                    })
+                    .collect(),
+                imports: d
+                    .extraction
+                    .imports
+                    .into_iter()
+                    .map(|i| PythonImport {
+                        module: i.module,
+                        names: i.names,
+                        relative_level: i.relative_level as usize,
+                        line: i.line,
+                    })
+                    .collect(),
+                scopes: d
+                    .extraction
+                    .scopes
+                    .into_iter()
+                    .map(|sc| PythonScope {
+                        id: sc.id as usize,
+                        parent: sc.parent.map(|x| x as usize),
+                        kind: match sc.kind {
+                            ScopeKindDto::Module => ScopeKind::Module,
+                            ScopeKindDto::Class => ScopeKind::Class,
+                            ScopeKindDto::Function => ScopeKind::Function,
+                        },
+                        name: sc.name,
+                        start_line: sc.start_line,
+                        end_line: sc.end_line,
+                        bindings: sc
+                            .bindings
+                            .into_iter()
+                            .map(|b| LocalBinding {
+                                name: b.name,
+                                kind: match b.kind {
+                                    BindingKindDto::Parameter => BindingKind::Parameter,
+                                    BindingKindDto::LocalVar => BindingKind::LocalVar,
+                                    BindingKindDto::AnnotatedVar => BindingKind::AnnotatedVar,
+                                    BindingKindDto::Import => BindingKind::Import,
+                                    BindingKindDto::Function => BindingKind::Function,
+                                    BindingKindDto::Class => BindingKind::Class,
+                                },
+                                type_hint: b.type_hint,
+                                inferred_call: b.inferred_call,
+                                defined_line: b.defined_line,
+                                defined_byte: b.defined_byte as usize,
+                                is_conditional: b.is_conditional,
+                                is_overload: b.is_overload,
+                                symbol_key: b.symbol_key,
+                            })
+                            .collect(),
+                        global_names: sc.global_names,
+                        nonlocal_names: sc.nonlocal_names,
+                    })
+                    .collect(),
+                capability: d.extraction.capability.into(),
+                parse_error_count: d.extraction.parse_error_count,
+            },
+            scoped_imports: d
+                .scoped_imports
+                .into_iter()
+                .map(|si| RawScopedImport {
+                    scope_id: si.scope_id as usize,
+                    enclosing_symbol: si.enclosing_symbol,
+                    byte_offset: si.byte_offset as usize,
+                    line: si.line,
+                    is_conditional: si.is_conditional,
+                    module: si.module,
+                    names: si.names,
+                    relative_level: si.relative_level as usize,
+                })
+                .collect(),
+            call_sites: d
+                .call_sites
+                .into_iter()
+                .map(|c| RawCallSite {
+                    enclosing_symbol: c.enclosing_symbol,
+                    scope_id: c.scope_id as usize,
+                    callee: c.callee.into(),
+                    raw_text: c.raw_text,
+                    line: c.line,
+                    byte_offset: c.byte_offset as usize,
+                    has_parse_error: c.has_parse_error,
+                })
+                .collect(),
+            ref_sites: d
+                .ref_sites
+                .into_iter()
+                .map(|r| RawReferenceSite {
+                    enclosing_symbol: r.enclosing_symbol,
+                    scope_id: r.scope_id as usize,
+                    target: r.target.into(),
+                    raw_text: r.raw_text,
+                    line: r.line,
+                    byte_offset: r.byte_offset as usize,
+                    kind: match r.kind {
+                        RawRefKindDto::Decorator => RawRefKind::Decorator,
+                        RawRefKindDto::TypeAnnotation => RawRefKind::TypeAnnotation,
+                        RawRefKindDto::ValueAlias => RawRefKind::ValueAlias,
+                    },
+                    has_parse_error: r.has_parse_error,
+                })
+                .collect(),
+            base_sites: d
+                .base_sites
+                .into_iter()
+                .map(|b| RawBaseSite {
+                    class_key: b.class_key,
+                    enclosing_scope_id: b.enclosing_scope_id as usize,
+                    raw_base: b.raw_base,
+                    base_expr: b.base_expr.into(),
+                    generic_arg_exprs: b.generic_arg_exprs.into_iter().map(Into::into).collect(),
+                    line: b.line,
+                    byte_offset: b.byte_offset as usize,
+                    has_parse_error: b.has_parse_error,
+                })
+                .collect(),
+            return_exprs: d
+                .return_exprs
+                .into_iter()
+                .map(|(k, vs)| {
+                    (
+                        k,
+                        vs.into_iter()
+                            .map(|re| match re {
+                                RawReturnExprDto::Call(c) => RawReturnExpr::Call(c.into()),
+                                RawReturnExprDto::Name(n) => RawReturnExpr::Name(n),
+                                RawReturnExprDto::NoneLiteral => RawReturnExpr::NoneLiteral,
+                                RawReturnExprDto::Other => RawReturnExpr::Other,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            self_attr_bindings: d
+                .self_attr_bindings
+                .into_iter()
+                .map(|(k, vs)| {
+                    (
+                        k,
+                        vs.into_iter()
+                            .map(|sa| SelfAttrBinding {
+                                attr_name: sa.attr_name,
+                                type_hint: sa.type_hint.map(Into::into),
+                                inferred_call: sa.inferred_call.map(Into::into),
+                                inferred_name: sa.inferred_name,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            module_aliases: d
+                .module_aliases
+                .into_iter()
+                .map(|(k, vs)| {
+                    (
+                        k,
+                        vs.into_iter()
+                            .map(|a| RawAliasDef {
+                                target: a.target.into(),
+                                is_conditional: a.is_conditional,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            static_all_exports: d.static_all_exports.map(|v| v.into_iter().collect()),
+            has_wildcard_import: d.has_wildcard_import,
+        })
+    }
+
+    fn encode_resolved(r: &ResolvedFileIr) -> Result<Vec<u8>, IrCacheError> {
+        let dto = ResolvedPythonFileDto {
+            summary: (&r.summary).into(),
+            nodes: r.nodes.iter().map(Into::into).collect(),
+            edges: r.edges.iter().map(Into::into).collect(),
+            unresolved_references: r.unresolved_references.iter().map(Into::into).collect(),
+            forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
+            unresolved_module_deps: r.unresolved_module_deps.iter().cloned().collect(),
+            probed_targets: r.probed_targets.iter().map(Into::into).collect(),
+        };
+        encode_rkyv(&dto)
+    }
+
+    fn decode_resolved(
+        bytes: &[u8],
+        max_blob: usize,
+        max_total: usize,
+        acc: &mut usize,
+    ) -> Result<ResolvedFileIr, IrCacheError> {
+        let d: ResolvedPythonFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        Ok(ResolvedFileIr {
+            summary: d.summary.into(),
+            nodes: d.nodes.into_iter().map(Into::into).collect(),
+            edges: d.edges.into_iter().map(Into::into).collect(),
+            unresolved_references: d.unresolved_references.into_iter().map(Into::into).collect(),
+            forward_file_deps: d.forward_file_deps.into_iter().collect(),
+            unresolved_module_deps: d.unresolved_module_deps.into_iter().collect(),
+            probed_targets: d.probed_targets.into_iter().map(Into::into).collect(),
+        })
+    }
+
+    impl PythonGraphBuilder {
+        pub(crate) fn export_cache_entries(
+            &self,
+        ) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
+            let mut out = Vec::with_capacity(self.files.len());
+            for (rel_path, entry) in &self.files {
+                let p = &entry.parsed;
+                let r = &entry.resolved;
+                out.push(ExportedPartitionFile {
+                    rel_path: rel_path.clone(),
+                    partition: "python",
+                    content_blake3: p.content_blake3.clone(),
+                    body_fp: p.body_fp.clone(),
+                    file_resolution_fp: p.resolution_fp.clone(),
+                    resolution_fp: r.summary.resolution_fp.clone(),
+                    resolution_completeness: completeness_str(r.summary.resolution_completeness),
+                    parse_status: p.extraction.parse_status.as_str().to_string(),
+                    parse_error_count: p.extraction.parse_error_count,
+                    has_wildcard_import: p.has_wildcard_import,
+                    parsed_payload: encode_parsed(p)?,
+                    resolved_payload: encode_resolved(r)?,
+                    forward_file_deps: r.forward_file_deps.clone(),
+                    unresolved_waiter_keys: r.unresolved_module_deps.clone(),
+                });
+            }
+            Ok(out)
+        }
+
+        pub(crate) fn from_hydrated_entries(
+            entries: &[&HydratedPartitionFile],
+            max_blob: usize,
+            max_total: usize,
+            decoded_acc: &mut usize,
+        ) -> Result<Self, IrCacheError> {
+            let mut files = BTreeMap::new();
+            for h in entries {
+                let parsed = decode_parsed(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
+                let resolved =
+                    decode_resolved(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
+                if parsed.rel_path != h.rel_path
+                    || resolved.summary.rel_path != h.rel_path
+                    || parsed.content_blake3 != h.content_blake3
+                    || resolved.summary.content_blake3 != h.content_blake3
+                    || parsed.body_fp != h.body_fp
+                    || resolved.summary.body_fp != h.body_fp
+                    || parsed.resolution_fp != h.file_resolution_fp
+                    || resolved.summary.resolution_fp != h.resolution_fp
+                    || completeness_str(resolved.summary.resolution_completeness)
+                        != h.resolution_completeness
+                    || parsed.extraction.parse_status.as_str() != h.parse_status
+                    || parsed.extraction.parse_error_count != h.parse_error_count
+                    || parsed.has_wildcard_import != h.has_wildcard_import
+                    || resolved.forward_file_deps != h.expected_file_deps
+                    || resolved.unresolved_module_deps != h.expected_waiter_keys
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated python metadata mismatch for '{}'",
+                        h.rel_path
+                    )));
+                }
+                files.insert(h.rel_path.clone(), FileIrCacheEntry { parsed, resolved });
+            }
+            let graph = assemble_graph_ir(&files);
+            graph.validate_invariants()?;
+            Ok(Self { files, graph })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

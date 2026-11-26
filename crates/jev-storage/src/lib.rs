@@ -1,5 +1,6 @@
 pub mod cache_db;
 pub mod graph_store;
+pub mod ir_cache_db;
 pub mod locks;
 pub mod state_db;
 
@@ -10,7 +11,14 @@ pub use graph_store::{
     gc_old_generations_with_unlink, max_on_disk_generation_including_tmp,
     open_nofollow_regular_readonly, prepare_manifest_tmp, sync_dir, validate_snapshot_rel_path,
     DurabilityStatus, GcReport, GraphManifest, GraphWorktreeLayout, PreparedManifestTmp,
-    MAX_MANIFEST_BYTES,
+    WorktreeDirHandle, MAX_MANIFEST_BYTES,
+};
+pub use ir_cache_db::{
+    ir_cache_exists_nofollow, CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError,
+    IrCacheLimits, IrCacheMetaRow, IrCacheResetOutcome, IrCacheSnapshotData,
+    IR_CACHE_BUSY_TIMEOUT_MS, IR_CACHE_SCHEMA_VERSION, MAX_BLOB_BYTES, MAX_CACHED_FILES,
+    MAX_CACHED_MANIFESTS, MAX_FILE_DEPS, MAX_IR_CACHE_DB_BYTES, MAX_IR_CACHE_SHM_BYTES,
+    MAX_IR_CACHE_WAL_BYTES, MAX_TOTAL_HYDRATED_BYTES, MAX_UNRESOLVED_WAITERS,
 };
 pub use locks::{AdvisoryFileLock, WorktreeBuildGuard, WorktreeBuildLock, WorktreeBuildLockHandle};
 pub use state_db::StateDb;

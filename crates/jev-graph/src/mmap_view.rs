@@ -6,7 +6,10 @@ use crate::csr::{
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
 use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHit};
-use jev_storage::{open_nofollow_regular_readonly, GraphManifest, GraphWorktreeLayout, StorageError};
+use jev_storage::{
+    open_nofollow_regular_readonly, GraphManifest, GraphWorktreeLayout, StorageError,
+    WorktreeDirHandle,
+};
 use jev_symbol::NodeId;
 use memmap2::{Mmap, MmapOptions};
 use rkyv::util::AlignedVec;
@@ -124,27 +127,39 @@ impl MmapCsrView {
     where
         F: FnMut(),
     {
+        let wt_handle = WorktreeDirHandle::open(&layout.worktree_dir)?;
         let mut last_path = String::new();
         for attempt in 0..=MAX_READER_GC_RETRIES {
-            let Some(manifest) = layout.read_manifest()? else {
+            let Some(manifest) = wt_handle.read_manifest()? else {
                 return Err(GraphOpenError::NotPublished);
             };
             let _ = layout.resolve_snapshot_path(&manifest.snapshot_file)?;
             last_path = manifest.snapshot_file.clone();
             on_after_manifest();
 
-            match unsafe { Self::open_for_manifest(layout, &manifest) } {
-                Ok(view) => return Ok(view),
-                Err(GraphOpenError::Io(e))
-                | Err(GraphOpenError::Storage(StorageError::Io(e)))
-                    if e.kind() == std::io::ErrorKind::NotFound =>
-                {
+            let expectation = manifest_to_expectation(&manifest)?;
+            match wt_handle.open_snapshot_nofollow(&manifest.snapshot_file) {
+                Ok(file) => {
+                    // SAFETY: `file` was opened via `wt_handle.open_snapshot_nofollow` on an
+                    // immutable-after-publish generation snapshot inside the private cache layout.
+                    let mmap = unsafe { MmapOptions::new().map(&file)? };
+                    let (header, _) = validate_framed_snapshot(&mmap, Some(&expectation))?;
+                    let generation_id = format!("gen-{:06}", header.generation_id);
+                    let source_revision = archived_source_revision(&header);
+                    return Ok(Self {
+                        mmap,
+                        header,
+                        generation_id,
+                        source_revision,
+                    });
+                }
+                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                     if attempt == MAX_READER_GC_RETRIES {
                         return Err(GraphOpenError::GcRaceExhausted { last_path });
                     }
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(GraphOpenError::Storage(e)),
             }
         }
         Err(GraphOpenError::GcRaceExhausted { last_path })
@@ -205,10 +220,11 @@ impl MmapCsrView {
     pub unsafe fn open_latest_header_only(
         layout: &GraphWorktreeLayout,
     ) -> Result<(Mmap, IndexHeader), GraphOpenError> {
-        let Some(manifest) = layout.read_manifest()? else {
+        let wt_handle = WorktreeDirHandle::open(&layout.worktree_dir)?;
+        let Some(manifest) = wt_handle.read_manifest()? else {
             return Err(GraphOpenError::NotPublished);
         };
-        let file = layout.open_snapshot_nofollow(&manifest.snapshot_file)?;
+        let file = wt_handle.open_snapshot_nofollow(&manifest.snapshot_file)?;
         // SAFETY: Published snapshots are immutable-after-publish inside the managed cache layout.
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         let hdr = decode_preamble(&mmap)?;
@@ -249,27 +265,34 @@ impl OwnedCsrView {
     where
         F: FnMut(),
     {
+        let wt_handle = WorktreeDirHandle::open(&layout.worktree_dir)?;
         let mut last_path = String::new();
         for attempt in 0..=MAX_READER_GC_RETRIES {
-            let Some(manifest) = layout.read_manifest()? else {
+            let Some(manifest) = wt_handle.read_manifest()? else {
                 return Err(GraphOpenError::NotPublished);
             };
             let _ = layout.resolve_snapshot_path(&manifest.snapshot_file)?;
             last_path = manifest.snapshot_file.clone();
             on_after_manifest();
 
-            match Self::open_for_manifest(layout, &manifest) {
-                Ok(view) => return Ok(view),
-                Err(GraphOpenError::Io(e))
-                | Err(GraphOpenError::Storage(StorageError::Io(e)))
-                    if e.kind() == std::io::ErrorKind::NotFound =>
-                {
+            let expectation = manifest_to_expectation(&manifest)?;
+            match wt_handle.open_snapshot_nofollow(&manifest.snapshot_file) {
+                Ok(file) => {
+                    let file_len = file.metadata()?.len();
+                    return Self::from_reader_bounded(
+                        file,
+                        Some(file_len),
+                        MAX_SNAPSHOT_BYTES,
+                        Some(&expectation),
+                    );
+                }
+                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                     if attempt == MAX_READER_GC_RETRIES {
                         return Err(GraphOpenError::GcRaceExhausted { last_path });
                     }
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(GraphOpenError::Storage(e)),
             }
         }
         Err(GraphOpenError::GcRaceExhausted { last_path })

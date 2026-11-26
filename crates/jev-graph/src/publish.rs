@@ -4,6 +4,9 @@ use crate::csr::{
     JEVIDX_FORMAT_VERSION,
 };
 use crate::ir::IrInvariantError;
+use crate::ir_cache::{
+    CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey, PublishCacheStats,
+};
 use crate::scanner::{
     scan_workspace_worktree_digest_only, scan_workspace_worktree_with_options, ScanHooks,
     ScanOptions, SnapshotScanError, WorktreeSnapshotDigest,
@@ -15,8 +18,9 @@ use jev_storage::{
     cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
     finalize_readonly_file, gc_old_generations, max_on_disk_generation_including_tmp,
     prepare_manifest_tmp, sync_dir, DurabilityStatus, GcReport, GraphManifest, GraphWorktreeLayout,
-    StorageError, WorktreeBuildLock,
+    IrCacheLimits, StorageError, WorktreeBuildLock, WorktreeDirHandle,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -57,6 +61,7 @@ pub struct PublishResult {
     pub outcome: PublishOutcome,
     pub durability: DurabilityStatus,
     pub gc_report: GcReport,
+    pub cache_stats: PublishCacheStats,
 }
 
 #[derive(Debug, Error)]
@@ -87,6 +92,7 @@ pub enum PublishStageHook {
     AfterJevRenameBeforeManifest,
     AfterManifestCommitBeforeDirSync,
     BeforePostBuildDigestCheck,
+    BeforeIrCacheWrite,
     BeforePostLockGc,
 }
 
@@ -141,16 +147,59 @@ impl GraphPublisher {
         hooks: &mut PublishHooks<'_>,
         scan_opts: ScanOptions,
     ) -> Result<PublishResult, PublishError> {
+        Self::publish_worktree_with_cache_options(
+            worktree_root,
+            graphs_dir,
+            opts,
+            hooks,
+            scan_opts,
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+    }
+
+    pub fn publish_worktree_with_cache_policy(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+        opts: &PublishOptions,
+        cache_policy: CachePolicy,
+    ) -> Result<PublishResult, PublishError> {
+        Self::publish_worktree_with_cache_options(
+            worktree_root,
+            graphs_dir,
+            opts,
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            cache_policy,
+            IrCacheLimits::default(),
+        )
+    }
+
+    pub fn publish_worktree_with_cache_options(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+        opts: &PublishOptions,
+        hooks: &mut PublishHooks<'_>,
+        scan_opts: ScanOptions,
+        cache_policy: CachePolicy,
+        cache_limits: IrCacheLimits,
+    ) -> Result<PublishResult, PublishError> {
         let layout = Self::layout_for_worktree(worktree_root, graphs_dir)?;
         layout.ensure_dirs()?;
+        let compat_key = IrCacheCompatKey::current_for_worktree(
+            layout.worktree_id.clone(),
+            scan_opts.enabled_langs_mask,
+            scan_opts.resolution_profile_id,
+        );
 
         // Step 1: Acquire per-worktree Single-Builder `build.lock`
         let mut lock_handle = WorktreeBuildLock::open(&layout.lock_file)?;
-        let (outcome, durability, published_gen_for_gc) = {
+        let (outcome, durability, published_gen_for_gc, cache_stats) = {
             let _guard = lock_handle.acquire()?;
+            let wt_handle = WorktreeDirHandle::open(&layout.worktree_dir)?;
 
             // Step 2: Re-read manifest.json (corrupt JSON/schema triggers rebuild; UnsafePath/Io fails closed)
-            let existing_manifest = match layout.read_manifest() {
+            let existing_manifest = match wt_handle.read_manifest() {
                 Ok(opt) => opt,
                 Err(StorageError::Json(_)) | Err(StorageError::InvalidInput(_)) => None,
                 Err(e) => return Err(PublishError::Storage(e)),
@@ -167,17 +216,17 @@ impl GraphPublisher {
                     &ScanHooks::default(),
                     scan_opts,
                 ) {
-                        Ok(s) => s,
-                        Err(SnapshotScanError::ConcurrentMutation { .. })
-                            if attempts < max_attempts =>
-                        {
-                            continue;
-                        }
-                        Err(SnapshotScanError::ConcurrentMutation { .. }) => {
-                            return Err(PublishError::WorktreeMutatedDuringBuild { attempts });
-                        }
-                        Err(e) => return Err(PublishError::Scan(e)),
-                    };
+                    Ok(s) => s,
+                    Err(SnapshotScanError::ConcurrentMutation { .. })
+                        if attempts < max_attempts =>
+                    {
+                        continue;
+                    }
+                    Err(SnapshotScanError::ConcurrentMutation { .. }) => {
+                        return Err(PublishError::WorktreeMutatedDuringBuild { attempts });
+                    }
+                    Err(e) => return Err(PublishError::Scan(e)),
+                };
 
                 // Fast-exit ONLY if manifest valid + ABI/semantics match + digest match + live 6-stage validation OK (P0-PUB-2A4-01)
                 if attempts == 1 {
@@ -195,6 +244,11 @@ impl GraphPublisher {
                                         .to_string(),
                                 },
                                 gc_report: GcReport::default(),
+                                cache_stats: PublishCacheStats {
+                                    load_outcome: CacheLoadOutcome::Bypassed,
+                                    write_status: CacheWriteStatus::Bypassed,
+                                    ..Default::default()
+                                },
                             });
                         }
                     }
@@ -209,10 +263,103 @@ impl GraphPublisher {
                     .ok_or(PublishError::GenerationIdOverflow)?;
                 let _ = cleanup_stale_tmp_under_lock(&layout)?;
 
-                let builder = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
-                    &pre_snap.sources,
-                    &pre_snap.manifests,
-                )?;
+                let mut cache_stats = PublishCacheStats::default();
+                let builder = if attempts == 1 {
+                    let (hydrated_opt, load_outcome, reset_cnt) = IrCache::load_and_hydrate(
+                        &layout,
+                        &_guard,
+                        &compat_key,
+                        cache_limits,
+                        cache_policy,
+                    )?;
+                    cache_stats.load_outcome = load_outcome;
+                    cache_stats.reset_count = reset_cnt;
+
+                    if let Some(mut hydrated) = hydrated_opt {
+                        let cached_digests = hydrated.cached_file_digests();
+                        let enabled_sources = filter_enabled_sources(&pre_snap.sources);
+                        let mut upd_src = BTreeMap::new();
+                        let mut rem_src = BTreeSet::new();
+                        let mut hits = 0u64;
+                        let mut misses = 0u64;
+
+                        for (rel, bytes) in &enabled_sources {
+                            let cur_b3 = hex::encode(blake3::hash(bytes).as_bytes());
+                            if cached_digests.get(rel) == Some(&cur_b3) {
+                                hits += 1;
+                            } else {
+                                misses += 1;
+                                upd_src.insert(rel.clone(), bytes.clone());
+                            }
+                        }
+                        for cached_rel in cached_digests.keys() {
+                            if !enabled_sources.contains_key(cached_rel) {
+                                rem_src.insert(cached_rel.clone());
+                            }
+                        }
+
+                        let cached_man = hydrated.cached_manifests().clone();
+                        let mut upd_man = BTreeMap::new();
+                        let mut rem_man = BTreeSet::new();
+                        for (mp, mbytes) in &pre_snap.manifests {
+                            if cached_man.get(mp) != Some(mbytes) {
+                                upd_man.insert(mp.clone(), mbytes.clone());
+                            }
+                        }
+                        for cached_mp in cached_man.keys() {
+                            if !pre_snap.manifests.contains_key(cached_mp) {
+                                rem_man.insert(cached_mp.clone());
+                            }
+                        }
+
+                        match hydrated.apply_changes(&upd_src, &rem_src, &upd_man, &rem_man) {
+                            Ok(rep) => {
+                                cache_stats.cache_hits = hits;
+                                cache_stats.cache_misses = misses;
+                                cache_stats.files_reparsed = rep.parsed_file_count;
+                                cache_stats.files_reresolved = rep.resolved_file_count;
+                                hydrated
+                            }
+                            Err(_) => {
+                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                                    &pre_snap.sources,
+                                    &pre_snap.manifests,
+                                )?;
+                                let n = b.graph().files.len() as u64;
+                                cache_stats.load_outcome = CacheLoadOutcome::CorruptReset;
+                                cache_stats.cache_hits = 0;
+                                cache_stats.cache_misses = n;
+                                cache_stats.files_reparsed = n;
+                                cache_stats.files_reresolved = n;
+                                b
+                            }
+                        }
+                    } else {
+                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                            &pre_snap.sources,
+                            &pre_snap.manifests,
+                        )?;
+                        let n = b.graph().files.len() as u64;
+                        cache_stats.cache_hits = 0;
+                        cache_stats.cache_misses = n;
+                        cache_stats.files_reparsed = n;
+                        cache_stats.files_reresolved = n;
+                        b
+                    }
+                } else {
+                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                        &pre_snap.sources,
+                        &pre_snap.manifests,
+                    )?;
+                    let n = b.graph().files.len() as u64;
+                    cache_stats.load_outcome = CacheLoadOutcome::Bypassed;
+                    cache_stats.cache_hits = 0;
+                    cache_stats.cache_misses = n;
+                    cache_stats.files_reparsed = n;
+                    cache_stats.files_reresolved = n;
+                    b
+                };
+
                 let ir = builder.graph();
                 let built_at_unix = now_unix_secs() as u64;
                 let meta = CsrHeaderMetadata {
@@ -337,6 +484,37 @@ impl GraphPublisher {
                     confirm_dir_sync(&layout.worktree_dir)
                 };
 
+                // Post-commit IR cache persistence (still under build.lock; failure NEVER fails publish)
+                let hook_skip_reason = if let Some(cb) = hooks.on_stage.as_mut() {
+                    cb(PublishStageHook::BeforeIrCacheWrite).err()
+                } else {
+                    None
+                };
+                if let Some(reason) = hook_skip_reason {
+                    cache_stats.write_status = CacheWriteStatus::FailedSkipped {
+                        reason: reason.to_string(),
+                    };
+                } else {
+                    match IrCache::persist_snapshot(
+                        &layout,
+                        &_guard,
+                        &compat_key,
+                        &builder,
+                        next_gen,
+                        &manifest.dirty_sig_hex,
+                        cache_limits,
+                        cache_policy,
+                        cache_stats.reset_count > 0,
+                    ) {
+                        Ok(ws) => cache_stats.write_status = ws,
+                        Err(e) => {
+                            cache_stats.write_status = CacheWriteStatus::FailedSkipped {
+                                reason: e.to_string(),
+                            };
+                        }
+                    }
+                }
+
                 break (
                     PublishOutcome::Published {
                         generation_id: next_gen,
@@ -344,6 +522,7 @@ impl GraphPublisher {
                     },
                     durability,
                     next_gen,
+                    cache_stats,
                 );
             };
             final_tuple
@@ -368,8 +547,35 @@ impl GraphPublisher {
             outcome,
             durability,
             gc_report,
+            cache_stats,
         })
     }
+}
+
+fn filter_enabled_sources(sources: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for (rel, bytes) in sources {
+        let keep = if rel.ends_with(".py") || rel.ends_with(".pyi") {
+            cfg!(feature = "lang-python")
+        } else if rel.ends_with(".rs") {
+            cfg!(feature = "lang-rust")
+        } else {
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            {
+                crate::ts_js::TsJsDialect::from_rel_path(rel)
+                    .and_then(|d| d.tree_sitter_language())
+                    .is_some()
+            }
+            #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+            {
+                false
+            }
+        };
+        if keep {
+            out.insert(rel.clone(), bytes.clone());
+        }
+    }
+    out
 }
 
 fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest) -> bool {

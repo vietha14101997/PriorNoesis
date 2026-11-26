@@ -1396,3 +1396,660 @@ mod checkpoint_b_w1_tests {
         assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B2_09 truthful counters");
     }
 }
+
+#[cfg(all(unix, feature = "tier1a-langs"))]
+mod checkpoint_c_w2_tests {
+    use jev_graph::{
+        python::{python_parse_stats, reset_python_parse_stats},
+        rust_lang::{reset_rust_parse_stats, rust_parse_stats},
+        ts_js::{reset_ts_js_parse_stats, ts_js_parse_stats},
+        CacheLoadOutcome, CachePolicy, CacheWriteStatus, GraphIndexView, GraphOpenError,
+        GraphPublisher, MmapCsrView, OwnedCsrView, PublishError, PublishOptions,
+    };
+    use jev_graph::publish::{PublishHooks, PublishStageHook};
+    use jev_storage::{
+        DurabilityStatus, GraphWorktreeLayout, IrCacheLimits, StorageError, StorageManager,
+    };
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    fn exec_sqlite_batch(db_path: &std::path::Path, sql: &str) {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()")
+            .arg(db_path)
+            .arg(sql)
+            .output()
+            .expect("spawn python3 sqlite3");
+        assert!(
+            out.status.success(),
+            "sqlite3 batch failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn assert_csr_views_equivalent(
+        ws: &std::path::Path,
+        graphs_a: &std::path::Path,
+        graphs_b: &std::path::Path,
+        files: &[&str],
+    ) {
+        let la = GraphPublisher::layout_for_worktree(ws, graphs_a).unwrap();
+        let lb = GraphPublisher::layout_for_worktree(ws, graphs_b).unwrap();
+        let va = OwnedCsrView::open_latest(&la).unwrap();
+        let vb = OwnedCsrView::open_latest(&lb).unwrap();
+        assert_eq!(va.node_count(), vb.node_count(), "node_count mismatch");
+        assert_eq!(va.edge_count(), vb.edge_count(), "edge_count mismatch");
+        for f in files {
+            assert_eq!(va.file_capability(f), vb.file_capability(f), "capability mismatch for {f}");
+            let syms_a = va.symbols_in_file(f);
+            let syms_b = vb.symbols_in_file(f);
+            assert_eq!(syms_a.len(), syms_b.len(), "symbol count mismatch for {f}");
+            for (sa, sb) in syms_a.iter().zip(syms_b.iter()) {
+                assert_eq!(sa.canonical_key, sb.canonical_key);
+                assert_eq!(sa.start_line, sb.start_line);
+                assert_eq!(sa.end_line, sb.end_line);
+                assert_eq!(
+                    va.outgoing_edges(sa.id).len(),
+                    vb.outgoing_edges(sb.id).len(),
+                    "outgoing edge count mismatch for {}",
+                    sa.canonical_key
+                );
+            }
+        }
+    }
+
+    fn query_sqlite_i64(db_path: &std::path::Path, sql: &str) -> i64 {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); print(c.execute(sys.argv[2]).fetchone()[0]); c.close()")
+            .arg(db_path)
+            .arg(sql)
+            .output()
+            .expect("spawn python3 sqlite3");
+        assert!(
+            out.status.success(),
+            "sqlite3 query failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    fn write_file(root: &std::path::Path, rel: &str, content: &[u8]) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    fn seed_polyglot_workspace(ws: &std::path::Path) {
+        write_file(
+            ws,
+            "Cargo.toml",
+            b"[package]\nname = \"ckptc\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            ws,
+            "tsconfig.json",
+            br#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        );
+        write_file(ws, "py_a.py", b"def py_a():\n    return 1\n");
+        write_file(ws, "py_b.py", b"from py_a import py_a\ndef py_b():\n    return py_a()\n");
+        write_file(ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 1; }\n");
+        write_file(ws, "ts_keep.ts", b"export function tsKeep(): number { return 10; }\n");
+        write_file(
+            ws,
+            "src/lib.rs",
+            b"mod util;\npub fn top() -> i32 { util::one() }\n",
+        );
+        write_file(ws, "src/util.rs", b"pub fn one() -> i32 { 1 }\n");
+    }
+
+    #[test]
+    fn p2a6_t13_warm_reopen_1_file_ts_and_rust_edit_zero_unchanged_reparses() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs_warm = tmp.path().join("graphs_warm");
+        let graphs_cold = tmp.path().join("graphs_cold");
+        seed_polyglot_workspace(&ws);
+
+        // Cold gen-1 publish
+        let r1 = GraphPublisher::publish_worktree(&ws, &graphs_warm, &PublishOptions::default()).unwrap();
+        assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+        assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r1.cache_stats.cache_misses, 6);
+
+        // Edit 1 Complete TS file + 1 Complete Rust file
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 2; }\n");
+        write_file(&ws, "src/util.rs", b"pub fn one() -> i32 { 2 }\n");
+
+        reset_python_parse_stats();
+        reset_ts_js_parse_stats();
+        reset_rust_parse_stats();
+
+        // Warm gen-2 publish (fresh process/builder state hydrated from ir_cache.sqlite)
+        let r2 = GraphPublisher::publish_worktree(&ws, &graphs_warm, &PublishOptions::default()).unwrap();
+        assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(r2.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r2.cache_stats.cache_hits, 4);
+        assert_eq!(r2.cache_stats.cache_misses, 2);
+        assert_eq!(r2.cache_stats.files_reparsed, 2);
+
+        let py_s = python_parse_stats();
+        let ts_s = ts_js_parse_stats();
+        let rs_s = rust_parse_stats();
+        assert_eq!(py_s.parse_calls, 0, "unchanged python files must not reparse");
+        assert_eq!(ts_s.parse_calls, 1, "only edited ts_pure.ts must reparse");
+        assert_eq!(rs_s.file_parse_calls, 1, "only edited src/util.rs must reparse");
+
+        // Compare warm gen-2 CSR against completely cold fresh publish
+        let _r_cold =
+            GraphPublisher::publish_worktree(&ws, &graphs_cold, &PublishOptions::default()).unwrap();
+        assert_csr_views_equivalent(
+            &ws,
+            &graphs_warm,
+            &graphs_cold,
+            &["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"],
+        );
+    }
+
+    #[test]
+    fn p2a6_t14_t09b_publish_symlink_and_perm_attacks_fail_closed() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"PROTECTED").unwrap();
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        // Replace ir_cache.sqlite with symlink to victim & modify source to force cache load
+        fs::remove_file(&layout.ir_cache_file).unwrap();
+        symlink(&victim, &layout.ir_cache_file).unwrap();
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 9; }\n");
+
+        let err = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, PublishError::Storage(StorageError::UnsafePath(_))),
+            "expected UnsafePath, got {err:?}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"PROTECTED");
+    }
+
+    #[test]
+    fn p2a6_t15_10_field_compatibility_mismatch_matrix() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        let graphs_cold = tmp.path().join("graphs_cold");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        let mutations = [
+            "PRAGMA user_version = 99;",
+            "UPDATE cache_meta SET worktree_id = 'wrong_wt' WHERE id = 1;",
+            "UPDATE cache_meta SET builder_semantics_ver = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET ir_codec_version = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET normalizer_ver = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET py_grammar_epoch = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET ts_grammar_epoch = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET js_grammar_epoch = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET rs_grammar_epoch = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET enabled_langs_mask = 1 WHERE id = 1;",
+            "UPDATE cache_meta SET resolution_profile_id = 999 WHERE id = 1;",
+        ];
+
+        for (idx, sql) in mutations.iter().enumerate() {
+            exec_sqlite_batch(&layout.ir_cache_file, sql);
+            write_file(
+                &ws,
+                "ts_pure.ts",
+                format!("export function tsPure(x: number): number {{ return x + {}; }}\n", idx + 10)
+                    .as_bytes(),
+            );
+            let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert_eq!(
+                res.cache_stats.load_outcome,
+                CacheLoadOutcome::IncompatibleReset,
+                "mutation '{sql}' must trigger IncompatibleReset"
+            );
+            assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
+        }
+
+        let _r_cold =
+            GraphPublisher::publish_worktree(&ws, &graphs_cold, &PublishOptions::default()).unwrap();
+        assert_csr_views_equivalent(
+            &ws,
+            &graphs,
+            &graphs_cold,
+            &["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"],
+        );
+    }
+
+    #[test]
+    fn p2a6_t16_same_mtime_same_size_content_mutation_clock_skew() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+
+        // Edit ts_pure.ts with exact same byte length ("x + 1" -> "x + 7") and restore original mtime
+        let target = ws.join("ts_pure.ts");
+        let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+        fs::write(
+            &target,
+            b"export function tsPure(x: number): number { return x + 7; }\n",
+        )
+        .unwrap();
+        fs::File::options().write(true).open(&target).unwrap().set_modified(orig_mtime).unwrap();
+
+        let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(res.cache_stats.cache_misses, 1);
+        assert_eq!(res.cache_stats.files_reparsed, 1);
+    }
+
+    #[test]
+    fn p2a6_t17_sqlite_file_corruption_matrix() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        let graphs_cold = tmp.path().join("graphs_cold");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        for (step, kind) in ["zero", "garbage", "trunc_mid", "bad_btree", "trunc_wal", "drop_table"]
+            .iter()
+            .enumerate()
+        {
+            match *kind {
+                "zero" => fs::write(&layout.ir_cache_file, b"").unwrap(),
+                "garbage" => fs::write(&layout.ir_cache_file, b"CORRUPT_RANDOM_BYTES_12345").unwrap(),
+                "trunc_mid" => {
+                    let bytes = fs::read(&layout.ir_cache_file).unwrap();
+                    fs::write(&layout.ir_cache_file, &bytes[..bytes.len().min(200)]).unwrap();
+                }
+                "bad_btree" => {
+                    let mut bytes = fs::read(&layout.ir_cache_file).unwrap();
+                    for b in bytes.iter_mut().take(16) {
+                        *b ^= 0xFF;
+                    }
+                    fs::write(&layout.ir_cache_file, &bytes).unwrap();
+                }
+                "trunc_wal" => {
+                    let wal = layout.worktree_dir.join("ir_cache.sqlite-wal");
+                    fs::write(&wal, b"BADWAL").unwrap();
+                    fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                "drop_table" => {
+                    exec_sqlite_batch(
+                        &layout.ir_cache_file,
+                        "DROP TABLE unresolved_waiters; DROP TABLE file_deps; DROP TABLE cached_files;",
+                    );
+                }
+                _ => unreachable!(),
+            }
+            fs::set_permissions(&layout.ir_cache_file, fs::Permissions::from_mode(0o600)).unwrap();
+            write_file(
+                &ws,
+                "ts_pure.ts",
+                format!("export function tsPure(x: number): number {{ return x + {}; }}\n", step + 20)
+                    .as_bytes(),
+            );
+            let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert_eq!(
+                res.cache_stats.load_outcome,
+                CacheLoadOutcome::CorruptReset,
+                "corruption kind '{kind}' must trigger CorruptReset"
+            );
+            assert!(layout.read_manifest().unwrap().is_some());
+        }
+
+        let _r_cold =
+            GraphPublisher::publish_worktree(&ws, &graphs_cold, &PublishOptions::default()).unwrap();
+        assert_csr_views_equivalent(
+            &ws,
+            &graphs,
+            &graphs_cold,
+            &["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"],
+        );
+    }
+
+    #[test]
+    fn p2a6_t18_per_blob_corruption_and_semantic_tampering() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        // (a) Flip 1 bit in parsed_payload -> framed BLAKE3 mismatch -> CorruptReset
+        {
+            let out = Command::new("python3")
+                .arg("-c")
+                .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); b = bytearray(c.execute(\"SELECT parsed_payload FROM cached_files WHERE rel_path='py_a.py'\").fetchone()[0]); b[0] ^= 1; c.execute(\"UPDATE cached_files SET parsed_payload=? WHERE rel_path='py_a.py'\", (bytes(b),)); c.commit(); c.close()")
+                .arg(&layout.ir_cache_file)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 31; }\n");
+        let r_a = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r_a.cache_stats.load_outcome, CacheLoadOutcome::CorruptReset);
+
+        // (b) Tamper parsed_payload AND recompute framed BLAKE3 with invalid rkyv bytes -> bytecheck fails
+        {
+            let out = Command::new("python3")
+                .arg("-c")
+                .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=? WHERE rel_path='py_a.py'\", (b'\\xde\\xad\\xbe\\xef', 'f'*64)); c.commit(); c.close()")
+                .arg(&layout.ir_cache_file)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 32; }\n");
+        let r_b = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r_b.cache_stats.load_outcome, CacheLoadOutcome::CorruptReset);
+
+        // (c) Delete a row from file_deps leaving forward_deps inconsistent with resolved_payload
+        exec_sqlite_batch(&layout.ir_cache_file, "DELETE FROM file_deps WHERE src_file = 'py_b.py';");
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 33; }\n");
+        let r_c = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r_c.cache_stats.load_outcome, CacheLoadOutcome::CorruptReset);
+    }
+
+    #[test]
+    fn p2a6_t19_offline_delete_add_manifest_drift_zero_orphans() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        let graphs_cold = tmp.path().join("graphs_cold");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+
+        // Offline drift: delete ts_keep.ts, add ts_new.ts, modify tsconfig.json
+        fs::remove_file(ws.join("ts_keep.ts")).unwrap();
+        write_file(&ws, "ts_new.ts", b"export function tsNew(): number { return 42; }\n");
+        write_file(
+            &ws,
+            "tsconfig.json",
+            br#"{"compilerOptions":{"moduleResolution":"NodeNext"}}"#,
+        );
+
+        reset_python_parse_stats();
+        reset_ts_js_parse_stats();
+        reset_rust_parse_stats();
+
+        let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(r2.cache_stats.cache_hits, 5);
+        assert_eq!(r2.cache_stats.cache_misses, 1);
+        assert_eq!(r2.cache_stats.files_reparsed, 1);
+        assert_eq!(python_parse_stats().parse_calls, 0);
+        assert_eq!(rust_parse_stats().file_parse_calls, 0);
+        assert_eq!(ts_js_parse_stats().parse_calls, 1);
+
+        let _r_cold =
+            GraphPublisher::publish_worktree(&ws, &graphs_cold, &PublishOptions::default()).unwrap();
+        assert_csr_views_equivalent(
+            &ws,
+            &graphs,
+            &graphs_cold,
+            &["py_a.py", "py_b.py", "ts_pure.ts", "ts_new.ts", "src/lib.rs", "src/util.rs"],
+        );
+
+        // Zero orphan rows in ir_cache.sqlite
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let deleted_cnt = query_sqlite_i64(
+            &layout.ir_cache_file,
+            "SELECT COUNT(*) FROM cached_files WHERE rel_path = 'ts_keep.ts'",
+        );
+        assert_eq!(deleted_cnt, 0);
+    }
+
+    #[test]
+    fn p2a6_t20_interrupted_publish_and_post_commit_cache_faults() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        // (a) Pre-commit fault before post-build digest check -> ir_cache.sqlite remains at gen-1
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 50; }\n");
+        let mut cb_pre = |hook: PublishStageHook| -> Result<(), &'static str> {
+            if hook == PublishStageHook::BeforePostBuildDigestCheck {
+                Err("injected_pre_commit")
+            } else {
+                Ok(())
+            }
+        };
+        let mut hooks_pre = PublishHooks {
+            on_stage: Some(&mut cb_pre),
+            ..Default::default()
+        };
+        assert!(GraphPublisher::publish_worktree_with_hooks(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut hooks_pre
+        )
+        .is_err());
+        let gen_id = query_sqlite_i64(
+            &layout.ir_cache_file,
+            "SELECT last_generation_id FROM cache_meta WHERE id = 1",
+        );
+        assert_eq!(gen_id, 1);
+
+        // (b) Fault injected at BeforeIrCacheWrite -> gen-2.jev & manifest.json valid,
+        // cache stays at gen-1, and next edit recovers cleanly.
+        let mut cb_post = |hook: PublishStageHook| -> Result<(), &'static str> {
+            if hook == PublishStageHook::BeforeIrCacheWrite {
+                Err("injected_post_commit_cache_skip")
+            } else {
+                Ok(())
+            }
+        };
+        let mut hooks_post = PublishHooks {
+            on_stage: Some(&mut cb_post),
+            ..Default::default()
+        };
+        let r2 = GraphPublisher::publish_worktree_with_hooks(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut hooks_post,
+        )
+        .unwrap();
+        assert_eq!(r2.durability, DurabilityStatus::Confirmed);
+        assert!(matches!(r2.cache_stats.write_status, CacheWriteStatus::FailedSkipped { .. }));
+        assert_eq!(layout.read_manifest().unwrap().unwrap().generation_id, 2);
+
+        // (c) Read-only 0400 ir_cache.sqlite -> publish still succeeds with FailedSkipped
+        fs::set_permissions(&layout.ir_cache_file, fs::Permissions::from_mode(0o400)).unwrap();
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 51; }\n");
+        let r3 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r3.durability, DurabilityStatus::Confirmed);
+        assert!(matches!(r3.cache_stats.write_status, CacheWriteStatus::FailedSkipped { .. }));
+    }
+
+    #[test]
+    fn p2a6_t21_t18b_external_lock_contention_bounded_and_no_reset() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1], timeout=5); c.execute('PRAGMA locking_mode = EXCLUSIVE'); c.execute('BEGIN EXCLUSIVE'); print('LOCKED', flush=True); time.sleep(0.3); c.rollback()",
+            )
+            .arg(&layout.ir_cache_file)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Read;
+        let mut buf = [0u8; 7];
+        child.stdout.as_mut().unwrap().read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"LOCKED\n");
+
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 77; }\n");
+        let start = Instant::now();
+        let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::BusyFallback);
+        assert_eq!(res.cache_stats.write_status, CacheWriteStatus::BusySkipped);
+        assert_eq!(res.cache_stats.reset_count, 0);
+        assert_eq!(res.durability, DurabilityStatus::Confirmed);
+        assert!(layout.ir_cache_file.exists());
+        assert!(
+            elapsed <= Duration::from_millis(2000),
+            "publish under contention unexpectedly stalled: {elapsed:?}"
+        );
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn p2a6_t22_adr002_wipe_cache_invariance() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        let cache_dir = tmp.path().join("cache");
+        let graphs = cache_dir.join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        fs::create_dir_all(&data_dir).unwrap();
+        let mut sm = StorageManager::new(Some(&ws));
+        sm.paths.data_dir = data_dir.clone();
+        sm.paths.state_db_file = data_dir.join("state.sqlite");
+        let state_db = sm.open_state_db(jev_storage::LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        state_db.conn().execute(
+            "CREATE TABLE IF NOT EXISTS owner_canary (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+            [],
+        ).unwrap();
+        state_db.conn().execute(
+            "INSERT INTO owner_canary (k, v) VALUES ('anchor', 'intact')",
+            [],
+        ).unwrap();
+        drop(state_db);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        fs::remove_dir_all(&cache_dir).unwrap();
+
+        let state_db_after = sm.open_state_db(jev_storage::LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let val: String = state_db_after
+            .conn()
+            .query_row("SELECT v FROM owner_canary WHERE k = 'anchor'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "intact");
+
+        let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+        assert_eq!(r2.cache_stats.write_status, CacheWriteStatus::Written);
+    }
+
+    #[test]
+    fn p2a6_t37_single_wt_fd_reader_open_security_and_gc_retry() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        let view = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
+        assert_eq!(view.generation_id(), "gen-000001");
+        let owned = OwnedCsrView::open_latest(&layout).unwrap();
+        assert_eq!(owned.generation_id(), "gen-000001");
+
+        // Symlinked cache ancestor rejected
+        let sym_graphs = tmp.path().join("sym_graphs");
+        symlink(&graphs, &sym_graphs).unwrap();
+        let sym_layout = GraphWorktreeLayout::new(&sym_graphs, &layout.worktree_id).unwrap();
+        assert!(matches!(
+            unsafe { MmapCsrView::open_latest(&sym_layout) },
+            Err(GraphOpenError::Storage(StorageError::UnsafePath(_)))
+        ));
+
+        // GC-race retry (3 retries) with OwnedCsrView
+        let mut attempts = 0usize;
+        let res = OwnedCsrView::open_latest_with_hook(&layout, || {
+            attempts += 1;
+            if attempts == 1 {
+                let _ = fs::remove_file(layout.snapshot_path(1));
+            }
+        });
+        assert!(matches!(res, Err(GraphOpenError::GcRaceExhausted { .. })));
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn p2a6_t38b_prealloc_caps_corrupt_rkyv_blake3_whole_state_recovery() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_polyglot_workspace(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 88; }\n");
+
+        // Tight cap forces CapExceededBypass without deleting the cache
+        let tight = IrCacheLimits {
+            max_total_hydrated_bytes: 32,
+            ..Default::default()
+        };
+        let res = GraphPublisher::publish_worktree_with_cache_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            Default::default(),
+            CachePolicy::Enabled,
+            tight,
+        )
+        .unwrap();
+        assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::CapExceededBypass);
+        assert_eq!(res.cache_stats.reset_count, 0);
+        assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
+
+        // Next normal publish with default limits hits warm cache cleanly
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 89; }\n");
+        let res2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(res2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(res2.cache_stats.files_reparsed, 1);
+    }
+}

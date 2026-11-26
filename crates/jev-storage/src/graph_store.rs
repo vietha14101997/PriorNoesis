@@ -86,6 +86,7 @@ pub struct GraphWorktreeLayout {
     pub lock_file: PathBuf,
     pub manifest_file: PathBuf,
     pub snapshots_dir: PathBuf,
+    pub ir_cache_file: PathBuf,
 }
 
 impl GraphWorktreeLayout {
@@ -105,12 +106,14 @@ impl GraphWorktreeLayout {
         let lock_file = worktree_dir.join("build.lock");
         let manifest_file = worktree_dir.join("manifest.json");
         let snapshots_dir = worktree_dir.join("snapshots");
+        let ir_cache_file = worktree_dir.join("ir_cache.sqlite");
         Ok(Self {
             worktree_id: wt_id,
             worktree_dir,
             lock_file,
             manifest_file,
             snapshots_dir,
+            ir_cache_file,
         })
     }
 
@@ -146,39 +149,12 @@ impl GraphWorktreeLayout {
 
     /// Descriptor-anchored no-follow open of `manifest.json` inside `worktree_dir`.
     pub fn open_manifest_nofollow(&self) -> Result<Option<File>, StorageError> {
-        #[cfg(unix)]
-        {
-            match open_worktree_leaf_nofollow(&self.worktree_dir, None, "manifest.json") {
-                Ok(f) => Ok(Some(f)),
-                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Err(StorageError::UnsupportedPlatform(
-                "descriptor-anchored no-follow manifest open requires Unix".to_string(),
-            ))
-        }
+        WorktreeDirHandle::open(&self.worktree_dir)?.open_manifest_nofollow()
     }
 
     /// Descriptor-anchored no-follow open of `snapshots/gen-XXXXXX.jev` inside `worktree_dir`.
     pub fn open_snapshot_nofollow(&self, snapshot_file: &str) -> Result<File, StorageError> {
-        let _gen = validate_snapshot_rel_path(snapshot_file)?;
-        let name = snapshot_file
-            .strip_prefix("snapshots/")
-            .ok_or_else(|| StorageError::UnsafePath(snapshot_file.to_string()))?;
-        #[cfg(unix)]
-        {
-            open_worktree_leaf_nofollow(&self.worktree_dir, Some("snapshots"), name)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(StorageError::UnsupportedPlatform(
-                "descriptor-anchored no-follow snapshot open requires Unix".to_string(),
-            ))
-        }
+        WorktreeDirHandle::open(&self.worktree_dir)?.open_snapshot_nofollow(snapshot_file)
     }
 
     pub fn resolve_snapshot_path(&self, snapshot_file: &str) -> Result<PathBuf, StorageError> {
@@ -288,114 +264,250 @@ fn open_dir_componentwise_nofollow(path: &Path) -> Result<std::os::unix::io::Own
     Ok(cur_fd)
 }
 
+/// Single-walk descriptor-anchored handle to `$JEV_CACHE_DIR/graphs/<worktree_id>/` (`0700`, owner UID).
 #[cfg(unix)]
-fn open_worktree_leaf_nofollow(
-    worktree_dir: &Path,
-    subdir: Option<&str>,
-    leaf_name: &str,
-) -> Result<File, StorageError> {
-    use std::ffi::CString;
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+pub struct WorktreeDirHandle {
+    wt_fd: std::os::unix::io::OwnedFd,
+    dev: u64,
+    ino: u64,
+    worktree_dir: PathBuf,
+}
 
-    let wt_fd = open_dir_componentwise_nofollow(worktree_dir)?;
-    let wt_file = unsafe { File::from_raw_fd(wt_fd.as_raw_fd()) };
-    let wt_meta_res = wt_file.metadata();
-    std::mem::forget(wt_file);
-    let wt_meta = wt_meta_res?;
-    let uid = unsafe { libc::geteuid() };
-    if wt_meta.uid() != uid || (wt_meta.mode() & 0o077) != 0 {
-        return Err(StorageError::UnsafePath(format!(
-            "worktree cache dir {} has unsafe ownership/permissions",
-            worktree_dir.display()
-        )));
+#[cfg(not(unix))]
+pub struct WorktreeDirHandle;
+
+impl WorktreeDirHandle {
+    /// Walk `worktree_dir` componentwise with `O_NOFOLLOW` once and verify `0700` + owner UID.
+    pub fn open(worktree_dir: &Path) -> Result<Self, StorageError> {
+        #[cfg(not(unix))]
+        {
+            let _ = worktree_dir;
+            Err(StorageError::UnsupportedPlatform(
+                "descriptor-anchored worktree handle requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let wt_fd = open_dir_componentwise_nofollow(worktree_dir)?;
+            let wt_file = unsafe { File::from_raw_fd(wt_fd.as_raw_fd()) };
+            let wt_meta_res = wt_file.metadata();
+            std::mem::forget(wt_file);
+            let wt_meta = wt_meta_res?;
+            let uid = unsafe { libc::geteuid() };
+            if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
+                return Err(StorageError::UnsafePath(format!(
+                    "worktree cache dir {} is not a directory",
+                    worktree_dir.display()
+                )));
+            }
+            if wt_meta.uid() != uid || (wt_meta.mode() & 0o077) != 0 {
+                return Err(StorageError::UnsafePath(format!(
+                    "worktree cache dir {} has unsafe ownership/permissions",
+                    worktree_dir.display()
+                )));
+            }
+            Ok(Self {
+                wt_fd,
+                dev: wt_meta.dev(),
+                ino: wt_meta.ino(),
+                worktree_dir: worktree_dir.to_path_buf(),
+            })
+        }
     }
 
-    let parent_owned: Option<OwnedFd> = if let Some(sub) = subdir {
-        let sub_c = CString::new(sub.as_bytes())
-            .map_err(|_| StorageError::UnsafePath(sub.to_string()))?;
-        let sub_raw = unsafe {
+    pub fn open_manifest_nofollow(&self) -> Result<Option<File>, StorageError> {
+        #[cfg(not(unix))]
+        {
+            Err(StorageError::UnsupportedPlatform(
+                "descriptor-anchored no-follow manifest open requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            match self.open_leaf_nofollow(None, "manifest.json") {
+                Ok(f) => Ok(Some(f)),
+                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    pub fn read_manifest(&self) -> Result<Option<GraphManifest>, StorageError> {
+        let Some(mut file) = self.open_manifest_nofollow()? else {
+            return Ok(None);
+        };
+        let mut buf = Vec::new();
+        use std::io::Read;
+        Read::by_ref(&mut file)
+            .take((MAX_MANIFEST_BYTES as u64) + 1)
+            .read_to_end(&mut buf)?;
+        let manifest = GraphManifest::from_validated_json_bytes(&buf)?;
+        Ok(Some(manifest))
+    }
+
+    pub fn open_snapshot_nofollow(&self, snapshot_file: &str) -> Result<File, StorageError> {
+        let _gen = validate_snapshot_rel_path(snapshot_file)?;
+        let name = snapshot_file
+            .strip_prefix("snapshots/")
+            .ok_or_else(|| StorageError::UnsafePath(snapshot_file.to_string()))?;
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            Err(StorageError::UnsupportedPlatform(
+                "descriptor-anchored no-follow snapshot open requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            self.open_leaf_nofollow(Some("snapshots"), name)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.wt_fd.as_raw_fd()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn dev_ino(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn canonical_path(&self) -> Result<PathBuf, StorageError> {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+
+        let fd = self.wt_fd.as_raw_fd();
+        let resolved: PathBuf = {
+            #[cfg(target_os = "macos")]
+            {
+                let mut buf = vec![0u8; libc::PATH_MAX as usize];
+                let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+                if rc < 0 {
+                    return Err(StorageError::Io(std::io::Error::last_os_error()));
+                }
+                let cstr = CStr::from_bytes_until_nul(&buf).map_err(|_| {
+                    StorageError::UnsafePath("F_GETPATH returned unterminated path".to_string())
+                })?;
+                PathBuf::from(std::ffi::OsString::from_vec(cstr.to_bytes().to_vec()))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                std::fs::read_link(format!("/proc/self/fd/{fd}"))?
+            }
+        };
+
+        let lmeta = std::fs::symlink_metadata(&resolved)?;
+        if lmeta.dev() != self.dev || lmeta.ino() != self.ino {
+            return Err(StorageError::UnsafePath(format!(
+                "canonical path {} inode mismatch for worktree dir {}",
+                resolved.display(),
+                self.worktree_dir.display()
+            )));
+        }
+        Ok(resolved)
+    }
+
+    #[cfg(unix)]
+    fn open_leaf_nofollow(&self, subdir: Option<&str>, leaf_name: &str) -> Result<File, StorageError> {
+        use std::ffi::CString;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let uid = unsafe { libc::geteuid() };
+        let parent_owned: Option<OwnedFd> = if let Some(sub) = subdir {
+            let sub_c = CString::new(sub.as_bytes())
+                .map_err(|_| StorageError::UnsafePath(sub.to_string()))?;
+            let sub_raw = unsafe {
+                libc::openat(
+                    self.wt_fd.as_raw_fd(),
+                    sub_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sub_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || err.raw_os_error() == Some(libc::ENOTDIR)
+                {
+                    return Err(StorageError::UnsafePath(format!(
+                        "snapshots dir under {} is a symlink or non-directory",
+                        self.worktree_dir.display()
+                    )));
+                }
+                return Err(StorageError::Io(err));
+            }
+            let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_raw) };
+            let sub_file = unsafe { File::from_raw_fd(sub_fd.as_raw_fd()) };
+            let sub_meta_res = sub_file.metadata();
+            std::mem::forget(sub_file);
+            let sub_meta = sub_meta_res?;
+            if sub_meta.uid() != uid || (sub_meta.mode() & 0o077) != 0 {
+                return Err(StorageError::UnsafePath(format!(
+                    "snapshots dir under {} has unsafe ownership/permissions {:o}",
+                    self.worktree_dir.display(),
+                    sub_meta.mode() & 0o777
+                )));
+            }
+            Some(sub_fd)
+        } else {
+            None
+        };
+
+        let dir_fd = parent_owned
+            .as_ref()
+            .map_or_else(|| self.wt_fd.as_raw_fd(), |f| f.as_raw_fd());
+        let leaf_c = CString::new(leaf_name.as_bytes())
+            .map_err(|_| StorageError::UnsafePath(leaf_name.to_string()))?;
+        let leaf_raw = unsafe {
             libc::openat(
-                wt_fd.as_raw_fd(),
-                sub_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                dir_fd,
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
-        if sub_raw < 0 {
+        if leaf_raw < 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP)
-                || err.raw_os_error() == Some(libc::ENOTDIR)
-            {
+            if err.raw_os_error() == Some(libc::ELOOP) {
                 return Err(StorageError::UnsafePath(format!(
-                    "snapshots dir under {} is a symlink or non-directory",
-                    worktree_dir.display()
+                    "cache file '{leaf_name}' is a symlink"
                 )));
             }
             return Err(StorageError::Io(err));
         }
-        let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_raw) };
-        let sub_file = unsafe { File::from_raw_fd(sub_fd.as_raw_fd()) };
-        let sub_meta_res = sub_file.metadata();
-        std::mem::forget(sub_file);
-        let sub_meta = sub_meta_res?;
-        if sub_meta.uid() != uid || (sub_meta.mode() & 0o077) != 0 {
+        let file = unsafe { File::from_raw_fd(leaf_raw) };
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(StorageError::UnsafePath(format!(
-                "snapshots dir under {} has unsafe ownership/permissions {:o}",
-                worktree_dir.display(),
-                sub_meta.mode() & 0o777
+                "cache file '{leaf_name}' is not a regular file"
             )));
         }
-        Some(sub_fd)
-    } else {
-        None
-    };
-
-    let dir_fd = parent_owned
-        .as_ref()
-        .map_or_else(|| wt_fd.as_raw_fd(), |f| f.as_raw_fd());
-    let leaf_c = CString::new(leaf_name.as_bytes())
-        .map_err(|_| StorageError::UnsafePath(leaf_name.to_string()))?;
-    let leaf_raw = unsafe {
-        libc::openat(
-            dir_fd,
-            leaf_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if leaf_raw < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
+        if meta.uid() != uid {
             return Err(StorageError::UnsafePath(format!(
-                "cache file '{leaf_name}' is a symlink"
+                "cache file '{leaf_name}' is not owned by current user"
             )));
         }
-        return Err(StorageError::Io(err));
-    }
-    let file = unsafe { File::from_raw_fd(leaf_raw) };
-    let meta = file.metadata()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(StorageError::UnsafePath(format!(
-            "cache file '{leaf_name}' is not a regular file"
-        )));
-    }
-    if meta.uid() != uid {
-        return Err(StorageError::UnsafePath(format!(
-            "cache file '{leaf_name}' is not owned by current user"
-        )));
-    }
-    let mode_bits = meta.mode() & 0o777;
-    if subdir == Some("snapshots") {
-        if (mode_bits & 0o277) != 0 {
+        let mode_bits = meta.mode() & 0o777;
+        if subdir == Some("snapshots") {
+            if (mode_bits & 0o277) != 0 {
+                return Err(StorageError::UnsafePath(format!(
+                    "snapshot file '{leaf_name}' has unsafe mode {mode_bits:04o} (expected read-only 0400)"
+                )));
+            }
+        } else if (mode_bits & 0o077) != 0 {
             return Err(StorageError::UnsafePath(format!(
-                "snapshot file '{leaf_name}' has unsafe mode {mode_bits:04o} (expected read-only 0400)"
+                "manifest file '{leaf_name}' has unsafe mode {mode_bits:04o} (expected 0600)"
             )));
         }
-    } else if (mode_bits & 0o077) != 0 {
-        return Err(StorageError::UnsafePath(format!(
-            "manifest file '{leaf_name}' has unsafe mode {mode_bits:04o} (expected 0600)"
-        )));
+        Ok(file)
     }
-    Ok(file)
 }
 
 /// Strictly validate `snapshots/gen-<digits>.jev` without path traversal.
