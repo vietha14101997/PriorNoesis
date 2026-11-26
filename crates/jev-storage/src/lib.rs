@@ -16,9 +16,10 @@ pub use graph_store::{
 pub use ir_cache_db::{
     ir_cache_exists_nofollow, CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError,
     IrCacheLimits, IrCacheMetaRow, IrCacheResetOutcome, IrCacheSnapshotData,
-    IR_CACHE_BUSY_TIMEOUT_MS, IR_CACHE_SCHEMA_VERSION, MAX_BLOB_BYTES, MAX_CACHED_FILES,
-    MAX_CACHED_MANIFESTS, MAX_FILE_DEPS, MAX_IR_CACHE_DB_BYTES, MAX_IR_CACHE_SHM_BYTES,
-    MAX_IR_CACHE_WAL_BYTES, MAX_TOTAL_HYDRATED_BYTES, MAX_UNRESOLVED_WAITERS,
+    WorktreeCacheBuildGuard, WorktreeCacheBuildLock, IR_CACHE_BUSY_TIMEOUT_MS,
+    IR_CACHE_SCHEMA_VERSION, MAX_BLOB_BYTES, MAX_CACHED_FILES, MAX_CACHED_MANIFESTS,
+    MAX_FILE_DEPS, MAX_IR_CACHE_DB_BYTES, MAX_IR_CACHE_SHM_BYTES, MAX_IR_CACHE_WAL_BYTES,
+    MAX_TOTAL_HYDRATED_BYTES, MAX_UNRESOLVED_WAITERS,
 };
 pub use locks::{AdvisoryFileLock, WorktreeBuildGuard, WorktreeBuildLock, WorktreeBuildLockHandle};
 pub use state_db::StateDb;

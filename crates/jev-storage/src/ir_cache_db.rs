@@ -1,5 +1,5 @@
 use crate::graph_store::{GraphWorktreeLayout, WorktreeDirHandle};
-use crate::locks::WorktreeBuildGuard;
+use crate::locks::{WorktreeBuildGuard, WorktreeBuildLock, WorktreeBuildLockHandle};
 use crate::StorageError;
 use jev_core::now_unix_secs;
 use rusqlite::{params, Connection, OpenFlags};
@@ -25,6 +25,8 @@ pub const MAX_TOTAL_HYDRATED_BYTES: usize = 512 * 1024 * 1024;
 const DB_FILE_NAME: &str = "ir_cache.sqlite";
 const WAL_FILE_NAME: &str = "ir_cache.sqlite-wal";
 const SHM_FILE_NAME: &str = "ir_cache.sqlite-shm";
+const LOCK_FILE_NAME: &str = "build.lock";
+const MAX_BUILD_LOCK_BYTES: u64 = 1024 * 1024;
 
 const IR_CACHE_SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS cache_meta (
@@ -87,7 +89,15 @@ CREATE TABLE IF NOT EXISTS unresolved_waiters (
 CREATE INDEX IF NOT EXISTS idx_waiters_file ON unresolved_waiters(waiting_file);
 "#;
 
-static ACTIVE_IR_CACHE_CONNECTIONS: LazyLock<Mutex<HashMap<(u64, u64), usize>>> =
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct LifecycleState {
+    active_handles: usize,
+    resetting: bool,
+}
+
+#[cfg(unix)]
+static IR_CACHE_LIFECYCLE: LazyLock<Mutex<HashMap<(u64, u64), LifecycleState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +204,8 @@ pub enum IrCacheDbError {
     CapExceeded(String),
     #[error("IR cache schema user_version mismatch: actual={actual}, expected={expected}")]
     SchemaVersionMismatch { actual: i64, expected: i64 },
+    #[error("IR cache invalid metadata value: {0}")]
+    InvalidMetadata(String),
     #[error("IR cache corruption or invalid schema: {0}")]
     Corrupt(String),
 }
@@ -210,7 +222,7 @@ impl IrCacheDbError {
     pub fn is_corrupt_or_incompatible(&self) -> bool {
         matches!(
             self,
-            Self::SchemaVersionMismatch { .. } | Self::Corrupt(_)
+            Self::SchemaVersionMismatch { .. } | Self::InvalidMetadata(_) | Self::Corrupt(_)
         )
     }
 
@@ -222,7 +234,9 @@ impl IrCacheDbError {
                 StorageError::BusyTimeout { budget_ms, message }
             }
             Self::TransientIo(msg) => StorageError::Io(std::io::Error::other(msg)),
-            Self::CapExceeded(msg) | Self::Corrupt(msg) => StorageError::InvalidInput(msg),
+            Self::CapExceeded(msg) | Self::InvalidMetadata(msg) | Self::Corrupt(msg) => {
+                StorageError::InvalidInput(msg)
+            }
             Self::SchemaVersionMismatch { actual, expected } => StorageError::InvalidInput(format!(
                 "IR cache user_version {actual} != {expected}"
             )),
@@ -419,43 +433,226 @@ fn create_db_exclusive_and_close(
     Ok(ValidatedStat {
         dev: st.st_dev as u64,
         ino: st.st_ino as u64,
-        size: st.st_size.max(0) as u64,
+        size: u64::try_from(st.st_size).map_err(|_| {
+            IrCacheDbError::Corrupt(format!("negative created ir_cache.sqlite size {}", st.st_size))
+        })?,
     })
 }
 
-#[cfg(unix)]
-fn register_active_connection(wt_dev_ino: (u64, u64)) {
-    let mut map = ACTIVE_IR_CACHE_CONNECTIONS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    *map.entry(wt_dev_ino).or_insert(0) += 1;
+/// Worktree-bound `build.lock` handle that pins `build.lock` to the target worktree's `(dev, ino)`
+/// and validates it via `fstatat(AT_SYMLINK_NOFOLLOW)` without adding extra lockfiles.
+pub struct WorktreeCacheBuildLock {
+    #[cfg(unix)]
+    inner: WorktreeBuildLockHandle,
+    #[cfg(unix)]
+    wt_dev_ino: (u64, u64),
+    #[cfg(not(unix))]
+    _not_unix: std::marker::PhantomData<()>,
+}
+
+/// Exclusive worktree-bound guard required for all cooperating `IrCacheDb` lifecycle operations.
+pub struct WorktreeCacheBuildGuard<'a> {
+    #[cfg(unix)]
+    _guard: WorktreeBuildGuard<'a>,
+    #[cfg(unix)]
+    wt_dev_ino: (u64, u64),
+    #[cfg(not(unix))]
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+impl WorktreeCacheBuildLock {
+    pub fn open(layout: &GraphWorktreeLayout) -> Result<Self, StorageError> {
+        #[cfg(not(unix))]
+        {
+            let _ = layout;
+            Err(StorageError::UnsupportedPlatform(
+                "IR cache requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            if layout.lock_file != layout.worktree_dir.join(LOCK_FILE_NAME) {
+                return Err(StorageError::UnsafePath(format!(
+                    "unexpected build.lock path {}",
+                    layout.lock_file.display()
+                )));
+            }
+            let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
+            let wt_dev_ino = wt.dev_ino();
+            let canon_dir = wt.canonical_path()?;
+            let _ = validate_entry_fstatat(wt.as_raw_fd(), LOCK_FILE_NAME, MAX_BUILD_LOCK_BYTES)
+                .map_err(IrCacheDbError::into_storage_error)?;
+            let inner = WorktreeBuildLock::open(&canon_dir.join(LOCK_FILE_NAME))?;
+            let _ = validate_entry_fstatat(wt.as_raw_fd(), LOCK_FILE_NAME, MAX_BUILD_LOCK_BYTES)
+                .map_err(IrCacheDbError::into_storage_error)?;
+            Ok(Self { inner, wt_dev_ino })
+        }
+    }
+
+    pub fn acquire(&mut self) -> Result<WorktreeCacheBuildGuard<'_>, StorageError> {
+        #[cfg(not(unix))]
+        {
+            Err(StorageError::UnsupportedPlatform(
+                "IR cache requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            let guard = self.inner.acquire()?;
+            Ok(WorktreeCacheBuildGuard {
+                _guard: guard,
+                wt_dev_ino: self.wt_dev_ino,
+            })
+        }
+    }
+}
+
+impl<'a> WorktreeCacheBuildGuard<'a> {
+    #[cfg(unix)]
+    pub fn wt_dev_ino(&self) -> (u64, u64) {
+        self.wt_dev_ino
+    }
 }
 
 #[cfg(unix)]
-fn unregister_active_connection(wt_dev_ino: (u64, u64)) {
-    let mut map = ACTIVE_IR_CACHE_CONNECTIONS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(cnt) = map.get_mut(&wt_dev_ino) {
-        if *cnt <= 1 {
-            map.remove(&wt_dev_ino);
-        } else {
-            *cnt -= 1;
+fn verify_guard_worktree(
+    guard: &WorktreeCacheBuildGuard<'_>,
+    wt_dev_ino: (u64, u64),
+) -> Result<(), IrCacheDbError> {
+    if guard.wt_dev_ino() != wt_dev_ino {
+        return Err(IrCacheDbError::UnsafePath(
+            "WorktreeCacheBuildGuard does not belong to target worktree".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct OpenLifecycleToken {
+    wt_dev_ino: (u64, u64),
+}
+
+#[cfg(unix)]
+impl Drop for OpenLifecycleToken {
+    fn drop(&mut self) {
+        let mut map = IR_CACHE_LIFECYCLE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(st) = map.get_mut(&self.wt_dev_ino) {
+            st.active_handles = st.active_handles.saturating_sub(1);
+            if st.active_handles == 0 && !st.resetting {
+                map.remove(&self.wt_dev_ino);
+            }
         }
     }
 }
 
 #[cfg(unix)]
-fn active_connection_count(wt_dev_ino: (u64, u64)) -> usize {
-    let map = ACTIVE_IR_CACHE_CONNECTIONS
+struct ResetLifecycleToken {
+    wt_dev_ino: (u64, u64),
+}
+
+#[cfg(unix)]
+impl Drop for ResetLifecycleToken {
+    fn drop(&mut self) {
+        let mut map = IR_CACHE_LIFECYCLE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(st) = map.get_mut(&self.wt_dev_ino) {
+            st.resetting = false;
+            if st.active_handles == 0 {
+                map.remove(&self.wt_dev_ino);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn try_enter_open(wt_dev_ino: (u64, u64)) -> Result<OpenLifecycleToken, IrCacheDbError> {
+    let mut map = IR_CACHE_LIFECYCLE
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    map.get(&wt_dev_ino).copied().unwrap_or(0)
+    let st = map.entry(wt_dev_ino).or_default();
+    if st.resetting {
+        return Err(IrCacheDbError::BusyTimeout {
+            budget_ms: 0,
+            message: "IR cache destructive reset in progress for worktree".to_string(),
+        });
+    }
+    st.active_handles += 1;
+    Ok(OpenLifecycleToken { wt_dev_ino })
+}
+
+#[cfg(unix)]
+fn try_enter_reset(wt_dev_ino: (u64, u64)) -> Option<ResetLifecycleToken> {
+    let mut map = IR_CACHE_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let st = map.entry(wt_dev_ino).or_default();
+    if st.resetting || st.active_handles > 0 {
+        return None;
+    }
+    st.resetting = true;
+    Some(ResetLifecycleToken { wt_dev_ino })
+}
+
+#[cfg(unix)]
+fn checked_u32(val: i64, field: &str, as_invalid_meta: bool) -> Result<u32, IrCacheDbError> {
+    u32::try_from(val).map_err(|_| {
+        let msg = format!("{field} out of u32 range: {val}");
+        if as_invalid_meta {
+            IrCacheDbError::InvalidMetadata(msg)
+        } else {
+            IrCacheDbError::Corrupt(msg)
+        }
+    })
+}
+
+#[cfg(unix)]
+fn checked_u16(val: i64, field: &str, as_invalid_meta: bool) -> Result<u16, IrCacheDbError> {
+    u16::try_from(val).map_err(|_| {
+        let msg = format!("{field} out of u16 range: {val}");
+        if as_invalid_meta {
+            IrCacheDbError::InvalidMetadata(msg)
+        } else {
+            IrCacheDbError::Corrupt(msg)
+        }
+    })
+}
+
+#[cfg(unix)]
+fn checked_u64(val: i64, field: &str, as_invalid_meta: bool) -> Result<u64, IrCacheDbError> {
+    u64::try_from(val).map_err(|_| {
+        let msg = format!("{field} out of u64 range: {val}");
+        if as_invalid_meta {
+            IrCacheDbError::InvalidMetadata(msg)
+        } else {
+            IrCacheDbError::Corrupt(msg)
+        }
+    })
+}
+
+#[cfg(unix)]
+fn checked_bool_01(val: i64, field: &str) -> Result<bool, IrCacheDbError> {
+    match val {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(IrCacheDbError::Corrupt(format!(
+            "{field} must be 0 or 1, got {val}"
+        ))),
+    }
 }
 
 /// Persistent SQLite IR cache connection anchored via `WorktreeDirHandle` (POSIX-safe Option R2-A).
 ///
-/// Threat boundary (Stage D `R2` Option R2-A):
+/// Concurrency & Threat boundary (Stage D `R2` Option R2-A + C1 closure):
+/// - All cooperating lifecycle operations (`open_existing`, `open_or_create`, `write_snapshot`,
+///   `try_safe_reset_under_lock`) require `&WorktreeCacheBuildGuard`, binding `build.lock` to the
+///   target worktree's `(dev, ino)` for cross-process exclusion with zero extra lockfiles.
+/// - Same-process lifecycle state (`IR_CACHE_LIFECYCLE`) serializes opening, closing, and reset
+///   from before `fstatat`/open until after `Connection` drop or `unlinkat`.
+/// - External WAL readers (active or idle) are detected via `PRAGMA locking_mode = EXCLUSIVE` +
+///   `BEGIN EXCLUSIVE; ROLLBACK;` + `PRAGMA journal_mode = DELETE;` before any reset.
 /// - Protects against symlink/hardlink/FIFO/foreign-UID/unsafe-mode entries on `ir_cache.sqlite`,
 ///   `-wal`, and `-shm` using `fstatat(wt_fd, ..., AT_SYMLINK_NOFOLLOW)` without opening/closing
 ///   auxiliary descriptors on existing SQLite or `-shm` inodes (preserving POSIX `fcntl(F_SETLK)` locks).
@@ -470,23 +667,20 @@ pub struct IrCacheDb {
     db_dev_ino: (u64, u64),
     #[cfg(unix)]
     limits: IrCacheLimits,
+    #[cfg(unix)]
+    _open_token: Option<OpenLifecycleToken>,
 }
 
 #[cfg(unix)]
 impl Drop for IrCacheDb {
     fn drop(&mut self) {
-        // Explicitly close SQLite connection BEFORE decrementing active connection count.
+        // Explicitly close SQLite connection BEFORE releasing the open lifecycle token.
         let _ = self.conn.take();
-        unregister_active_connection(self.db_wt_key());
+        let _ = self._open_token.take();
     }
 }
 
 impl IrCacheDb {
-    #[cfg(unix)]
-    fn db_wt_key(&self) -> (u64, u64) {
-        self.wt.dev_ino()
-    }
-
     pub fn db_dev_ino(&self) -> Option<(u64, u64)> {
         #[cfg(unix)]
         {
@@ -503,28 +697,42 @@ impl IrCacheDb {
     pub fn open_existing(
         layout: &GraphWorktreeLayout,
         limits: IrCacheLimits,
+        guard: &WorktreeCacheBuildGuard<'_>,
     ) -> Result<Option<Self>, IrCacheDbError> {
-        Self::open_impl(layout, limits, false)
+        Self::open_impl(layout, limits, false, guard, || {})
+    }
+
+    #[doc(hidden)]
+    pub fn open_existing_with_hook<F: FnOnce()>(
+        layout: &GraphWorktreeLayout,
+        limits: IrCacheLimits,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        after_enter_before_open: F,
+    ) -> Result<Option<Self>, IrCacheDbError> {
+        Self::open_impl(layout, limits, false, guard, after_enter_before_open)
     }
 
     /// Open or exclusively create `ir_cache.sqlite` with POSIX-safe R2-A validation.
     pub fn open_or_create(
         layout: &GraphWorktreeLayout,
         limits: IrCacheLimits,
-        _guard: &WorktreeBuildGuard<'_>,
+        guard: &WorktreeCacheBuildGuard<'_>,
     ) -> Result<Self, IrCacheDbError> {
-        Self::open_impl(layout, limits, true)?
+        Self::open_impl(layout, limits, true, guard, || {})?
             .ok_or_else(|| IrCacheDbError::TransientIo("failed to create ir_cache.sqlite".to_string()))
     }
 
-    fn open_impl(
+    fn open_impl<F: FnOnce()>(
         layout: &GraphWorktreeLayout,
         limits: IrCacheLimits,
         create_if_missing: bool,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        after_enter_before_open: F,
     ) -> Result<Option<Self>, IrCacheDbError> {
         #[cfg(not(unix))]
         {
-            let _ = (layout, limits, create_if_missing);
+            let _ = (layout, limits, create_if_missing, guard);
+            after_enter_before_open();
             Err(IrCacheDbError::UnsupportedPlatform(
                 "IR cache requires Unix".to_string(),
             ))
@@ -532,6 +740,10 @@ impl IrCacheDb {
         #[cfg(unix)]
         {
             let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
+            verify_guard_worktree(guard, wt.dev_ino())?;
+            let open_token = try_enter_open(wt.dev_ino())?;
+            after_enter_before_open();
+
             let wt_fd = wt.as_raw_fd();
             let canon_dir = wt.canonical_path()?;
             let db_path = canon_dir.join(DB_FILE_NAME);
@@ -626,12 +838,12 @@ impl IrCacheDb {
 
             Self::validate_or_init_schema(&conn, create_if_missing)?;
 
-            register_active_connection(wt.dev_ino());
             Ok(Some(Self {
                 conn: Some(conn),
                 wt,
                 db_dev_ino: (pre_stat.dev, pre_stat.ino),
                 limits,
+                _open_token: Some(open_token),
             }))
         }
     }
@@ -750,57 +962,85 @@ impl IrCacheDb {
         let comm_len: Option<i64> = row
             .get(13)
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-        if let Some(len) = comm_len {
-            if len < 0 || (len as usize) > self.limits.max_blob_bytes {
+        let comm_len_usize = if let Some(len) = comm_len {
+            let len_u = usize::try_from(len).map_err(|_| {
+                IrCacheDbError::CapExceeded(format!(
+                    "community_state_blob size {len} out of usize range"
+                ))
+            })?;
+            if len_u > self.limits.max_blob_bytes {
                 return Err(IrCacheDbError::CapExceeded(format!(
                     "community_state_blob size {len} exceeds {}",
                     self.limits.max_blob_bytes
                 )));
             }
-        }
+            len_u
+        } else {
+            0
+        };
 
         let meta = IrCacheMetaRow {
             worktree_id: row.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-            builder_semantics_ver: row
-                .get::<_, i64>(1)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            ir_codec_version: row
-                .get::<_, i64>(2)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            normalizer_ver: row
-                .get::<_, i64>(3)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u16,
-            py_grammar_epoch: row
-                .get::<_, i64>(4)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            ts_grammar_epoch: row
-                .get::<_, i64>(5)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            js_grammar_epoch: row
-                .get::<_, i64>(6)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            rs_grammar_epoch: row
-                .get::<_, i64>(7)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            enabled_langs_mask: row
-                .get::<_, i64>(8)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            resolution_profile_id: row
-                .get::<_, i64>(9)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                as u32,
-            last_generation_id: row
-                .get::<_, i64>(10)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                .max(0) as u64,
+            builder_semantics_ver: checked_u32(
+                row.get::<_, i64>(1)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.builder_semantics_ver",
+                true,
+            )?,
+            ir_codec_version: checked_u32(
+                row.get::<_, i64>(2)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.ir_codec_version",
+                true,
+            )?,
+            normalizer_ver: checked_u16(
+                row.get::<_, i64>(3)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.normalizer_ver",
+                true,
+            )?,
+            py_grammar_epoch: checked_u32(
+                row.get::<_, i64>(4)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.py_grammar_epoch",
+                true,
+            )?,
+            ts_grammar_epoch: checked_u32(
+                row.get::<_, i64>(5)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.ts_grammar_epoch",
+                true,
+            )?,
+            js_grammar_epoch: checked_u32(
+                row.get::<_, i64>(6)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.js_grammar_epoch",
+                true,
+            )?,
+            rs_grammar_epoch: checked_u32(
+                row.get::<_, i64>(7)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.rs_grammar_epoch",
+                true,
+            )?,
+            enabled_langs_mask: checked_u32(
+                row.get::<_, i64>(8)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.enabled_langs_mask",
+                true,
+            )?,
+            resolution_profile_id: checked_u32(
+                row.get::<_, i64>(9)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.resolution_profile_id",
+                true,
+            )?,
+            last_generation_id: checked_u64(
+                row.get::<_, i64>(10)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.last_generation_id",
+                false,
+            )?,
             last_dirty_sig_hex: row
                 .get(11)
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -810,10 +1050,12 @@ impl IrCacheDb {
             community_state_blob: row
                 .get(14)
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-            updated_at_unix: row
-                .get::<_, i64>(15)
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                .max(0) as u64,
+            updated_at_unix: checked_u64(
+                row.get::<_, i64>(15)
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                "cache_meta.updated_at_unix",
+                false,
+            )?,
         };
         drop(meta_rows);
         drop(meta_stmt);
@@ -822,39 +1064,51 @@ impl IrCacheDb {
         let file_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM cached_files", [], |r| r.get(0))
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-        if file_cnt < 0 || (file_cnt as usize) > self.limits.max_cached_files {
-            return Err(IrCacheDbError::CapExceeded(format!(
-                "cached_files count {file_cnt} exceeds {}",
-                self.limits.max_cached_files
-            )));
-        }
+        let file_cnt_usize = usize::try_from(file_cnt)
+            .ok()
+            .filter(|&c| c <= self.limits.max_cached_files)
+            .ok_or_else(|| {
+                IrCacheDbError::CapExceeded(format!(
+                    "cached_files count {file_cnt} exceeds {}",
+                    self.limits.max_cached_files
+                ))
+            })?;
         let man_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM cached_manifests", [], |r| r.get(0))
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-        if man_cnt < 0 || (man_cnt as usize) > self.limits.max_cached_manifests {
-            return Err(IrCacheDbError::CapExceeded(format!(
-                "cached_manifests count {man_cnt} exceeds {}",
-                self.limits.max_cached_manifests
-            )));
-        }
+        let man_cnt_usize = usize::try_from(man_cnt)
+            .ok()
+            .filter(|&c| c <= self.limits.max_cached_manifests)
+            .ok_or_else(|| {
+                IrCacheDbError::CapExceeded(format!(
+                    "cached_manifests count {man_cnt} exceeds {}",
+                    self.limits.max_cached_manifests
+                ))
+            })?;
         let dep_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM file_deps", [], |r| r.get(0))
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-        if dep_cnt < 0 || (dep_cnt as usize) > self.limits.max_file_deps {
-            return Err(IrCacheDbError::CapExceeded(format!(
-                "file_deps count {dep_cnt} exceeds {}",
-                self.limits.max_file_deps
-            )));
-        }
+        let dep_cnt_usize = usize::try_from(dep_cnt)
+            .ok()
+            .filter(|&c| c <= self.limits.max_file_deps)
+            .ok_or_else(|| {
+                IrCacheDbError::CapExceeded(format!(
+                    "file_deps count {dep_cnt} exceeds {}",
+                    self.limits.max_file_deps
+                ))
+            })?;
         let wait_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM unresolved_waiters", [], |r| r.get(0))
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-        if wait_cnt < 0 || (wait_cnt as usize) > self.limits.max_unresolved_waiters {
-            return Err(IrCacheDbError::CapExceeded(format!(
-                "unresolved_waiters count {wait_cnt} exceeds {}",
-                self.limits.max_unresolved_waiters
-            )));
-        }
+        let wait_cnt_usize = usize::try_from(wait_cnt)
+            .ok()
+            .filter(|&c| c <= self.limits.max_unresolved_waiters)
+            .ok_or_else(|| {
+                IrCacheDbError::CapExceeded(format!(
+                    "unresolved_waiters count {wait_cnt} exceeds {}",
+                    self.limits.max_unresolved_waiters
+                ))
+            })?;
 
         let (max_parsed, max_resolved, sum_file_blobs): (i64, i64, i64) = conn
             .query_row(
@@ -876,25 +1130,33 @@ impl IrCacheDb {
             )
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
-        let max_b = self.limits.max_blob_bytes as i64;
-        if max_parsed > max_b || max_resolved > max_b || max_man_blob > max_b {
+        let max_b = self.limits.max_blob_bytes;
+        let max_parsed_u = usize::try_from(max_parsed).unwrap_or(usize::MAX);
+        let max_resolved_u = usize::try_from(max_resolved).unwrap_or(usize::MAX);
+        let max_man_u = usize::try_from(max_man_blob).unwrap_or(usize::MAX);
+        if max_parsed_u > max_b || max_resolved_u > max_b || max_man_u > max_b {
             return Err(IrCacheDbError::CapExceeded(format!(
                 "blob size exceeds max_blob_bytes ({})",
                 self.limits.max_blob_bytes
             )));
         }
-        let total_blob_bytes = sum_file_blobs
-            .saturating_add(sum_man_blobs)
-            .saturating_add(comm_len.unwrap_or(0));
-        if total_blob_bytes < 0 || (total_blob_bytes as usize) > self.limits.max_total_hydrated_bytes
-        {
+        let sum_file_u = usize::try_from(sum_file_blobs).map_err(|_| {
+            IrCacheDbError::CapExceeded("sum of file blob bytes out of range".to_string())
+        })?;
+        let sum_man_u = usize::try_from(sum_man_blobs).map_err(|_| {
+            IrCacheDbError::CapExceeded("sum of manifest blob bytes out of range".to_string())
+        })?;
+        let total_blob_bytes = sum_file_u
+            .saturating_add(sum_man_u)
+            .saturating_add(comm_len_usize);
+        if total_blob_bytes > self.limits.max_total_hydrated_bytes {
             return Err(IrCacheDbError::CapExceeded(format!(
                 "total hydrated blob bytes {total_blob_bytes} exceeds {}",
                 self.limits.max_total_hydrated_bytes
             )));
         }
 
-        let mut manifests = Vec::with_capacity(man_cnt as usize);
+        let mut manifests = Vec::with_capacity(man_cnt_usize);
         {
             let mut stmt = conn
                 .prepare(
@@ -920,7 +1182,7 @@ impl IrCacheDb {
             }
         }
 
-        let mut files = Vec::with_capacity(file_cnt as usize);
+        let mut files = Vec::with_capacity(file_cnt_usize);
         {
             let mut stmt = conn
                 .prepare(
@@ -958,14 +1220,17 @@ impl IrCacheDb {
                     parse_status: r
                         .get(7)
                         .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                    parse_error_count: r
-                        .get::<_, i64>(8)
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                        .max(0) as u32,
-                    has_wildcard_import: r
-                        .get::<_, i64>(9)
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                        != 0,
+                    parse_error_count: checked_u32(
+                        r.get::<_, i64>(8)
+                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                        "cached_files.parse_error_count",
+                        false,
+                    )?,
+                    has_wildcard_import: checked_bool_01(
+                        r.get::<_, i64>(9)
+                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                        "cached_files.has_wildcard_import",
+                    )?,
                     parsed_payload_blake3: r
                         .get(10)
                         .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -978,15 +1243,17 @@ impl IrCacheDb {
                     resolved_payload: r
                         .get(13)
                         .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                    updated_at_unix: r
-                        .get::<_, i64>(14)
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
-                        .max(0) as u64,
+                    updated_at_unix: checked_u64(
+                        r.get::<_, i64>(14)
+                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                        "cached_files.updated_at_unix",
+                        false,
+                    )?,
                 });
             }
         }
 
-        let mut file_deps = Vec::with_capacity(dep_cnt as usize);
+        let mut file_deps = Vec::with_capacity(dep_cnt_usize);
         {
             let mut stmt = conn
                 .prepare("SELECT src_file, dst_file FROM file_deps ORDER BY src_file, dst_file")
@@ -1005,7 +1272,7 @@ impl IrCacheDb {
             }
         }
 
-        let mut unresolved_waiters = Vec::with_capacity(wait_cnt as usize);
+        let mut unresolved_waiters = Vec::with_capacity(wait_cnt_usize);
         {
             let mut stmt = conn
                 .prepare(
@@ -1038,17 +1305,18 @@ impl IrCacheDb {
     pub fn write_snapshot(
         &mut self,
         snap: &IrCacheSnapshotData,
-        _guard: &WorktreeBuildGuard<'_>,
+        guard: &WorktreeCacheBuildGuard<'_>,
     ) -> Result<(), IrCacheDbError> {
         #[cfg(not(unix))]
         {
-            let _ = snap;
+            let _ = (snap, guard);
             Err(IrCacheDbError::UnsupportedPlatform(
                 "IR cache requires Unix".to_string(),
             ))
         }
         #[cfg(unix)]
         {
+            verify_guard_worktree(guard, self.wt.dev_ino())?;
             let wt_fd = self.wt.as_raw_fd();
             let cur_db = validate_entry_fstatat(wt_fd, DB_FILE_NAME, self.limits.max_db_bytes)?
                 .ok_or_else(|| {
@@ -1083,8 +1351,19 @@ impl IrCacheDb {
                 let ts = if snap.meta.updated_at_unix == 0 {
                     now_unix_secs() as i64
                 } else {
-                    snap.meta.updated_at_unix as i64
+                    i64::try_from(snap.meta.updated_at_unix).map_err(|_| {
+                        IrCacheDbError::InvalidMetadata(format!(
+                            "updated_at_unix {} exceeds i64::MAX",
+                            snap.meta.updated_at_unix
+                        ))
+                    })?
                 };
+                let last_gen_i64 = i64::try_from(snap.meta.last_generation_id).map_err(|_| {
+                    IrCacheDbError::InvalidMetadata(format!(
+                        "last_generation_id {} exceeds i64::MAX",
+                        snap.meta.last_generation_id
+                    ))
+                })?;
                 conn.execute(
                     "INSERT INTO cache_meta (
                         id, worktree_id, builder_semantics_ver, ir_codec_version, normalizer_ver,
@@ -1094,16 +1373,16 @@ impl IrCacheDb {
                      ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         snap.meta.worktree_id,
-                        snap.meta.builder_semantics_ver as i64,
-                        snap.meta.ir_codec_version as i64,
-                        snap.meta.normalizer_ver as i64,
-                        snap.meta.py_grammar_epoch as i64,
-                        snap.meta.ts_grammar_epoch as i64,
-                        snap.meta.js_grammar_epoch as i64,
-                        snap.meta.rs_grammar_epoch as i64,
-                        snap.meta.enabled_langs_mask as i64,
-                        snap.meta.resolution_profile_id as i64,
-                        snap.meta.last_generation_id as i64,
+                        i64::from(snap.meta.builder_semantics_ver),
+                        i64::from(snap.meta.ir_codec_version),
+                        i64::from(snap.meta.normalizer_ver),
+                        i64::from(snap.meta.py_grammar_epoch),
+                        i64::from(snap.meta.ts_grammar_epoch),
+                        i64::from(snap.meta.js_grammar_epoch),
+                        i64::from(snap.meta.rs_grammar_epoch),
+                        i64::from(snap.meta.enabled_langs_mask),
+                        i64::from(snap.meta.resolution_profile_id),
+                        last_gen_i64,
                         snap.meta.last_dirty_sig_hex,
                         snap.meta.community_state_blake3,
                         snap.meta.community_state_blob,
@@ -1196,19 +1475,32 @@ impl IrCacheDb {
         }
     }
 
-    /// Safely reset `ir_cache.sqlite` (and sidecars) ONLY when exclusive `WorktreeBuildLock` is held,
-    /// all local connections are closed, zero SQLite contention is detected, and every target passes
+    /// Safely reset `ir_cache.sqlite` (and sidecars) ONLY when worktree-bound `WorktreeCacheBuildGuard`
+    /// is held, no local handle/reset is active in `IR_CACHE_LIFECYCLE`, zero SQLite reader/writer
+    /// contention (including active/idle WAL readers) is detected, and every target passes
     /// `fstatat(AT_SYMLINK_NOFOLLOW)` regular/UID/`0600`/`nlink==1` (+ DB `(dev, ino)` match).
     /// Otherwise bypasses cache without destructive recovery.
     pub fn try_safe_reset_under_lock(
         layout: &GraphWorktreeLayout,
-        _guard: &WorktreeBuildGuard<'_>,
+        guard: &WorktreeCacheBuildGuard<'_>,
         expected_db_dev_ino: Option<(u64, u64)>,
         limits: IrCacheLimits,
     ) -> Result<IrCacheResetOutcome, IrCacheDbError> {
+        Self::try_safe_reset_under_lock_with_hook(layout, guard, expected_db_dev_ino, limits, || {})
+    }
+
+    #[doc(hidden)]
+    pub fn try_safe_reset_under_lock_with_hook<F: FnOnce()>(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        expected_db_dev_ino: Option<(u64, u64)>,
+        limits: IrCacheLimits,
+        before_unlink: F,
+    ) -> Result<IrCacheResetOutcome, IrCacheDbError> {
         #[cfg(not(unix))]
         {
-            let _ = (layout, expected_db_dev_ino, limits);
+            let _ = (layout, guard, expected_db_dev_ino, limits);
+            before_unlink();
             Err(IrCacheDbError::UnsupportedPlatform(
                 "IR cache reset requires Unix".to_string(),
             ))
@@ -1218,12 +1510,14 @@ impl IrCacheDb {
             use std::ffi::CString;
 
             let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
-            let wt_fd = wt.as_raw_fd();
-            if active_connection_count(wt.dev_ino()) > 0 {
+            verify_guard_worktree(guard, wt.dev_ino())?;
+            let Some(_reset_token) = try_enter_reset(wt.dev_ino()) else {
                 return Ok(IrCacheResetOutcome::Bypassed {
-                    reason: "active local IrCacheDb connection open".to_string(),
+                    reason: "active local IrCacheDb handle or concurrent reset in progress"
+                        .to_string(),
                 });
-            }
+            };
+            let wt_fd = wt.as_raw_fd();
 
             // Re-validate all 3 targets via fstatat before probing or unlinking.
             let db_stat = validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?;
@@ -1238,7 +1532,8 @@ impl IrCacheDb {
                 }
             }
 
-            // Probe for external SQLite lock contention when DB exists and is non-empty.
+            // Probe for external SQLite lock contention (including active/idle WAL readers)
+            // when DB exists and is non-empty.
             if let Some(st) = db_stat {
                 if st.size > 0 {
                     let canon_dir = wt.canonical_path()?;
@@ -1249,28 +1544,62 @@ impl IrCacheDb {
                     ) {
                         Ok(probe) => {
                             let _ = probe.busy_timeout(Duration::from_millis(0));
-                            let probe_res = probe.execute_batch("BEGIN EXCLUSIVE;");
-                            match probe_res {
-                                Ok(()) => {
-                                    let _ = probe.execute_batch("ROLLBACK;");
+                            let probe_res: Result<(), rusqlite::Error> = (|| {
+                                let lock_mode: String = probe.query_row(
+                                    "PRAGMA locking_mode = EXCLUSIVE;",
+                                    [],
+                                    |r| r.get(0),
+                                )?;
+                                if !lock_mode.eq_ignore_ascii_case("exclusive") {
+                                    return Err(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                                        Some(format!("locking_mode stayed '{lock_mode}'")),
+                                    ));
                                 }
-                                Err(e) => {
-                                    let mapped = map_sqlite_err(e, 0);
-                                    drop(probe);
-                                    if mapped.is_busy() || matches!(mapped, IrCacheDbError::TransientIo(_)) {
-                                        return Ok(IrCacheResetOutcome::Bypassed {
-                                            reason: format!("contention or transient error during reset probe: {mapped}"),
-                                        });
+                                probe.execute_batch("BEGIN EXCLUSIVE;")?;
+                                let _ = probe.execute_batch("ROLLBACK;");
+                                let cur_jm: String =
+                                    probe.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+                                if cur_jm.eq_ignore_ascii_case("wal") {
+                                    let next_jm: String = probe.query_row(
+                                        "PRAGMA journal_mode = DELETE;",
+                                        [],
+                                        |r| r.get(0),
+                                    )?;
+                                    if !next_jm.eq_ignore_ascii_case("delete") {
+                                        return Err(rusqlite::Error::SqliteFailure(
+                                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                                            Some(format!(
+                                                "journal_mode failed to exit WAL (got '{next_jm}')"
+                                            )),
+                                        ));
                                     }
-                                    // Corrupt / NotADatabase -> safe to proceed with verified unlink.
                                 }
+                                Ok(())
+                            })();
+                            drop(probe);
+                            if let Err(e) = probe_res {
+                                let mapped = map_sqlite_err(e, 0);
+                                if mapped.is_busy()
+                                    || matches!(mapped, IrCacheDbError::TransientIo(_))
+                                {
+                                    return Ok(IrCacheResetOutcome::Bypassed {
+                                        reason: format!(
+                                            "contention or transient error during reset probe: {mapped}"
+                                        ),
+                                    });
+                                }
+                                // Corrupt / NotADatabase -> safe to proceed with verified unlink.
                             }
                         }
                         Err(e) => {
                             let mapped = map_sqlite_err(e, 0);
-                            if mapped.is_busy() || matches!(mapped, IrCacheDbError::TransientIo(_)) {
+                            if mapped.is_busy() || matches!(mapped, IrCacheDbError::TransientIo(_))
+                            {
                                 return Ok(IrCacheResetOutcome::Bypassed {
-                                    reason: format!("open contention or transient error during reset probe: {mapped}"),
+                                    reason: format!(
+                                        "open contention or transient error during reset probe: {mapped}"
+                                    ),
                                 });
                             }
                         }
@@ -1278,16 +1607,17 @@ impl IrCacheDb {
                 }
             }
 
-            if active_connection_count(wt.dev_ino()) > 0 {
-                return Ok(IrCacheResetOutcome::Bypassed {
-                    reason: "local IrCacheDb connection opened during reset".to_string(),
-                });
-            }
+            before_unlink();
 
             // Final fstatat verification immediately prior to unlinkat.
             let final_db = validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?;
             let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)?;
             let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
+            if db_stat.is_some() && final_db.is_none() {
+                return Ok(IrCacheResetOutcome::Bypassed {
+                    reason: "ir_cache.sqlite vanished before final unlinkat".to_string(),
+                });
+            }
             if let (Some(exp), Some(cur)) = (expected_db_dev_ino, final_db) {
                 if (cur.dev, cur.ino) != exp {
                     return Ok(IrCacheResetOutcome::Bypassed {

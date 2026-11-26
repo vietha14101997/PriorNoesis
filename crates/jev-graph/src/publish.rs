@@ -18,7 +18,7 @@ use jev_storage::{
     cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
     finalize_readonly_file, gc_old_generations, max_on_disk_generation_including_tmp,
     prepare_manifest_tmp, sync_dir, DurabilityStatus, GcReport, GraphManifest, GraphWorktreeLayout,
-    IrCacheLimits, StorageError, WorktreeBuildLock, WorktreeDirHandle,
+    IrCacheLimits, StorageError, WorktreeCacheBuildLock, WorktreeDirHandle,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -192,8 +192,8 @@ impl GraphPublisher {
             scan_opts.resolution_profile_id,
         );
 
-        // Step 1: Acquire per-worktree Single-Builder `build.lock`
-        let mut lock_handle = WorktreeBuildLock::open(&layout.lock_file)?;
+        // Step 1: Acquire per-worktree Single-Builder `build.lock` (bound to worktree dev/ino)
+        let mut lock_handle = WorktreeCacheBuildLock::open(&layout)?;
         let (outcome, durability, published_gen_for_gc, cache_stats) = {
             let _guard = lock_handle.acquire()?;
             let wt_handle = WorktreeDirHandle::open(&layout.worktree_dir)?;
@@ -484,35 +484,46 @@ impl GraphPublisher {
                     confirm_dir_sync(&layout.worktree_dir)
                 };
 
-                // Post-commit IR cache persistence (still under build.lock; failure NEVER fails publish)
-                let hook_skip_reason = if let Some(cb) = hooks.on_stage.as_mut() {
-                    cb(PublishStageHook::BeforeIrCacheWrite).err()
-                } else {
-                    None
-                };
-                if let Some(reason) = hook_skip_reason {
-                    cache_stats.write_status = CacheWriteStatus::FailedSkipped {
-                        reason: reason.to_string(),
+                // Post-commit IR cache persistence (still under build.lock; only after Confirmed durability; failure NEVER fails publish)
+                if matches!(durability, DurabilityStatus::Confirmed) {
+                    let hook_skip_reason = if let Some(cb) = hooks.on_stage.as_mut() {
+                        cb(PublishStageHook::BeforeIrCacheWrite).err()
+                    } else {
+                        None
                     };
-                } else {
-                    match IrCache::persist_snapshot(
-                        &layout,
-                        &_guard,
-                        &compat_key,
-                        &builder,
-                        next_gen,
-                        &manifest.dirty_sig_hex,
-                        cache_limits,
-                        cache_policy,
-                        cache_stats.reset_count > 0,
-                    ) {
-                        Ok(ws) => cache_stats.write_status = ws,
-                        Err(e) => {
-                            cache_stats.write_status = CacheWriteStatus::FailedSkipped {
-                                reason: e.to_string(),
-                            };
+                    if let Some(reason) = hook_skip_reason {
+                        cache_stats.write_status = CacheWriteStatus::FailedSkipped {
+                            reason: reason.to_string(),
+                        };
+                    } else {
+                        match IrCache::persist_snapshot(
+                            &layout,
+                            &_guard,
+                            &compat_key,
+                            &builder,
+                            next_gen,
+                            &manifest.dirty_sig_hex,
+                            cache_limits,
+                            cache_policy,
+                            cache_stats.reset_count > 0,
+                        ) {
+                            Ok(ws) => cache_stats.write_status = ws,
+                            Err(e) => {
+                                cache_stats.write_status = CacheWriteStatus::FailedSkipped {
+                                    reason: e.to_string(),
+                                };
+                            }
                         }
                     }
+                } else {
+                    cache_stats.write_status = if cache_policy == CachePolicy::Bypass {
+                        CacheWriteStatus::Bypassed
+                    } else {
+                        CacheWriteStatus::FailedSkipped {
+                            reason: "skipped IR cache write: publication durability unconfirmed"
+                                .to_string(),
+                        }
+                    };
                 }
 
                 break (

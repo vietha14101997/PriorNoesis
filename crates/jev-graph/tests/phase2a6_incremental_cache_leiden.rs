@@ -1600,14 +1600,21 @@ mod checkpoint_c_w2_tests {
             "PRAGMA user_version = 99;",
             "UPDATE cache_meta SET worktree_id = 'wrong_wt' WHERE id = 1;",
             "UPDATE cache_meta SET builder_semantics_ver = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET builder_semantics_ver = 4294967298 WHERE id = 1;",
+            "UPDATE cache_meta SET builder_semantics_ver = -1 WHERE id = 1;",
             "UPDATE cache_meta SET ir_codec_version = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET ir_codec_version = 4294967297 WHERE id = 1;",
             "UPDATE cache_meta SET normalizer_ver = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET normalizer_ver = 65537 WHERE id = 1;",
+            "UPDATE cache_meta SET normalizer_ver = -1 WHERE id = 1;",
             "UPDATE cache_meta SET py_grammar_epoch = 999 WHERE id = 1;",
             "UPDATE cache_meta SET ts_grammar_epoch = 999 WHERE id = 1;",
             "UPDATE cache_meta SET js_grammar_epoch = 999 WHERE id = 1;",
             "UPDATE cache_meta SET rs_grammar_epoch = 999 WHERE id = 1;",
             "UPDATE cache_meta SET enabled_langs_mask = 1 WHERE id = 1;",
+            "UPDATE cache_meta SET enabled_langs_mask = -1 WHERE id = 1;",
             "UPDATE cache_meta SET resolution_profile_id = 999 WHERE id = 1;",
+            "UPDATE cache_meta SET resolution_profile_id = 4294967297 WHERE id = 1;",
         ];
 
         for (idx, sql) in mutations.iter().enumerate() {
@@ -1623,6 +1630,30 @@ mod checkpoint_c_w2_tests {
                 res.cache_stats.load_outcome,
                 CacheLoadOutcome::IncompatibleReset,
                 "mutation '{sql}' must trigger IncompatibleReset"
+            );
+            assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
+        }
+
+        // Negative/invalid non-compat integers must trigger CorruptReset and clean rebuild
+        for (idx, sql) in [
+            "UPDATE cache_meta SET last_generation_id = -5 WHERE id = 1;",
+            "UPDATE cached_files SET has_wildcard_import = 2 WHERE rel_path = 'py_a.py';",
+        ]
+        .iter()
+        .enumerate()
+        {
+            exec_sqlite_batch(&layout.ir_cache_file, sql);
+            write_file(
+                &ws,
+                "ts_pure.ts",
+                format!("export function tsPure(x: number): number {{ return x + {}; }}\n", idx + 100)
+                    .as_bytes(),
+            );
+            let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert_eq!(
+                res.cache_stats.load_outcome,
+                CacheLoadOutcome::CorruptReset,
+                "mutation '{sql}' must trigger CorruptReset"
             );
             assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
         }
@@ -2051,5 +2082,116 @@ mod checkpoint_c_w2_tests {
         let res2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
         assert_eq!(res2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
         assert_eq!(res2.cache_stats.files_reparsed, 1);
+    }
+
+    #[test]
+    fn p2a6_c3_dir_sync_failed_skips_ir_cache_write_and_preserves_publish_outcome() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+
+        // Case A: Cold workspace with DirSyncFailed on gen-1 -> Published, DirSyncFailed, no GC, no ir_cache.sqlite
+        {
+            let ws_cold = tmp.path().join("ws_cold");
+            let graphs_cold = tmp.path().join("graphs_cold");
+            seed_polyglot_workspace(&ws_cold);
+            let layout_cold = GraphPublisher::layout_for_worktree(&ws_cold, &graphs_cold).unwrap();
+
+            let mut saw_before_ir_cache_write = false;
+            let mut cb = |hook: PublishStageHook| -> Result<(), &'static str> {
+                if hook == PublishStageHook::AfterManifestCommitBeforeDirSync {
+                    Err("injected_dir_sync_failure")
+                } else if hook == PublishStageHook::BeforeIrCacheWrite {
+                    saw_before_ir_cache_write = true;
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            };
+            let mut hooks = PublishHooks {
+                on_stage: Some(&mut cb),
+                ..Default::default()
+            };
+            let res1 = GraphPublisher::publish_worktree_with_hooks(
+                &ws_cold,
+                &graphs_cold,
+                &PublishOptions::default(),
+                &mut hooks,
+            )
+            .unwrap();
+            assert!(matches!(
+                res1.outcome,
+                jev_graph::PublishOutcome::Published { generation_id: 1, .. }
+            ));
+            assert!(matches!(res1.durability, DurabilityStatus::DirSyncFailed { .. }));
+            assert!(res1.gc_report.deleted.is_empty());
+            assert!(matches!(
+                res1.cache_stats.write_status,
+                CacheWriteStatus::FailedSkipped { .. }
+            ));
+            assert!(!saw_before_ir_cache_write, "BeforeIrCacheWrite must not run when DirSyncFailed");
+            assert!(!layout_cold.ir_cache_file.exists(), "ir_cache.sqlite must not be created on DirSyncFailed");
+        }
+
+        // Case B & C: Warm gen-1 Confirmed -> gen-2 DirSyncFailed leaves ir_cache.sqlite at gen-1 -> gen-3 recovers
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        let graphs_ref = tmp.path().join("graphs_ref");
+        seed_polyglot_workspace(&ws);
+
+        let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r1.durability, DurabilityStatus::Confirmed);
+        assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        assert_eq!(
+            query_sqlite_i64(&layout.ir_cache_file, "SELECT last_generation_id FROM cache_meta WHERE id = 1"),
+            1
+        );
+
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 91; }\n");
+        let mut hooks_dir_fail = PublishHooks {
+            on_post_commit_dir_sync_override: Some(DurabilityStatus::DirSyncFailed {
+                message: "simulated dir_sync failure".to_string(),
+            }),
+            ..Default::default()
+        };
+        let r2 = GraphPublisher::publish_worktree_with_hooks(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut hooks_dir_fail,
+        )
+        .unwrap();
+        assert!(matches!(
+            r2.outcome,
+            jev_graph::PublishOutcome::Published { generation_id: 2, .. }
+        ));
+        assert!(matches!(r2.durability, DurabilityStatus::DirSyncFailed { .. }));
+        assert!(r2.gc_report.deleted.is_empty());
+        assert!(matches!(
+            r2.cache_stats.write_status,
+            CacheWriteStatus::FailedSkipped { .. }
+        ));
+        assert_eq!(
+            query_sqlite_i64(&layout.ir_cache_file, "SELECT last_generation_id FROM cache_meta WHERE id = 1"),
+            1,
+            "ir_cache.sqlite must remain at generation 1 when gen-2 DirSyncFailed"
+        );
+
+        write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 92; }\n");
+        let r3 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert_eq!(r3.durability, DurabilityStatus::Confirmed);
+        assert_eq!(r3.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(
+            query_sqlite_i64(&layout.ir_cache_file, "SELECT last_generation_id FROM cache_meta WHERE id = 1"),
+            3
+        );
+
+        let _r_ref = GraphPublisher::publish_worktree(&ws, &graphs_ref, &PublishOptions::default()).unwrap();
+        assert_csr_views_equivalent(
+            &ws,
+            &graphs,
+            &graphs_ref,
+            &["py_a.py", "py_b.py", "ts_pure.ts", "ts_keep.ts", "src/lib.rs", "src/util.rs"],
+        );
     }
 }

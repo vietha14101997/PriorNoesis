@@ -14,7 +14,7 @@ use crate::{Confidence, FileCapability, RelationKind};
 ))]
 use jev_storage::{
     CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
-    IrCacheResetOutcome, IrCacheSnapshotData, StorageError, WorktreeBuildGuard,
+    IrCacheResetOutcome, IrCacheSnapshotData, StorageError, WorktreeCacheBuildGuard,
 };
 use jev_storage::{GraphWorktreeLayout, IrCacheMetaRow};
 use jev_symbol::{Fingerprint, SymbolKey};
@@ -1019,7 +1019,7 @@ pub struct IrCache;
 impl IrCache {
     pub(crate) fn load_and_hydrate(
         layout: &GraphWorktreeLayout,
-        guard: &WorktreeBuildGuard<'_>,
+        guard: &WorktreeCacheBuildGuard<'_>,
         compat_key: &IrCacheCompatKey,
         limits: IrCacheLimits,
         policy: CachePolicy,
@@ -1029,7 +1029,7 @@ impl IrCache {
             return Ok((None, CacheLoadOutcome::Bypassed, 0));
         }
 
-        let db = match IrCacheDb::open_existing(layout, limits) {
+        let db = match IrCacheDb::open_existing(layout, limits, guard) {
             Ok(Some(db)) => db,
             Ok(None) => return Ok((None, CacheLoadOutcome::ColdMiss, 0)),
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
@@ -1044,9 +1044,8 @@ impl IrCache {
             }
             Err(e) if e.is_corrupt_or_incompatible() => {
                 let outcome = match e {
-                    IrCacheDbError::SchemaVersionMismatch { .. } => {
-                        CacheLoadOutcome::IncompatibleReset
-                    }
+                    IrCacheDbError::SchemaVersionMismatch { .. }
+                    | IrCacheDbError::InvalidMetadata(_) => CacheLoadOutcome::IncompatibleReset,
                     _ => CacheLoadOutcome::CorruptReset,
                 };
                 return Self::reset_after_failure(layout, guard, None, limits, outcome);
@@ -1064,7 +1063,7 @@ impl IrCache {
 
         let db_dev_ino = db.db_dev_ino();
         let snap_res = db.load_snapshot();
-        // Close IrCacheDb BEFORE any potential reset (so ACTIVE_IR_CACHE_CONNECTIONS == 0).
+        // Close IrCacheDb BEFORE any potential reset (so lifecycle active_handles == 0).
         drop(db);
 
         let Some(snap) = (match snap_res {
@@ -1078,6 +1077,16 @@ impl IrCache {
             }
             Err(IrCacheDbError::TransientIo(_)) => {
                 return Ok((None, CacheLoadOutcome::BusyFallback, 0));
+            }
+            Err(IrCacheDbError::InvalidMetadata(_))
+            | Err(IrCacheDbError::SchemaVersionMismatch { .. }) => {
+                return Self::reset_after_failure(
+                    layout,
+                    guard,
+                    db_dev_ino,
+                    limits,
+                    CacheLoadOutcome::IncompatibleReset,
+                );
             }
             Err(_) => {
                 return Self::reset_after_failure(
@@ -1119,7 +1128,7 @@ impl IrCache {
 
     fn reset_after_failure(
         layout: &GraphWorktreeLayout,
-        guard: &WorktreeBuildGuard<'_>,
+        guard: &WorktreeCacheBuildGuard<'_>,
         expected_db_dev_ino: Option<(u64, u64)>,
         limits: IrCacheLimits,
         intended_outcome: CacheLoadOutcome,
@@ -1252,7 +1261,7 @@ impl IrCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn persist_snapshot(
         layout: &GraphWorktreeLayout,
-        guard: &WorktreeBuildGuard<'_>,
+        guard: &WorktreeCacheBuildGuard<'_>,
         compat_key: &IrCacheCompatKey,
         builder: &crate::workspace_ir::WorkspaceGraphBuilder,
         generation_id: u64,
