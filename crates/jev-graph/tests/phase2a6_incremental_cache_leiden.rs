@@ -369,7 +369,9 @@ fn p2a6_t36_polyglot_equivalence_and_counts() {
 #[cfg(feature = "tier1a-langs")]
 mod checkpoint_b_w1_tests {
     use jev_graph::ir::IrInvariantError;
-    use jev_graph::{TsJsGraphBuilder, WorkspaceGraphBuilder};
+    use jev_graph::{
+        GraphIr, PythonGraphBuilder, RustGraphBuilder, TsJsGraphBuilder, WorkspaceGraphBuilder,
+    };
     use std::collections::{BTreeMap, BTreeSet};
 
     fn assert_ws_eq_full(
@@ -857,5 +859,540 @@ mod checkpoint_b_w1_tests {
             .unwrap_err();
         assert!(matches!(err, IrInvariantError::DanglingEdgeSource { .. }));
         assert_eq!(ws.graph(), &snap_graph, "cross-partition rollback must be atomic");
+    }
+
+    #[test]
+    fn p2a6_b1_factory_body_swap_same_exports_ts_and_py() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // B1_01: TS factory body-only swap with BOTH Alpha and Beta already exported
+        let mut ts_srcs = BTreeMap::new();
+        ts_srcs.insert(
+            "d.ts".to_string(),
+            b"export class Alpha { run() { return 1; } }\nexport class Beta { run() { return 2; } }\nexport function makeD() { return new Alpha(); }\n".to_vec(),
+        );
+        ts_srcs.insert(
+            "c.ts".to_string(),
+            b"import { makeD } from './d';\nexport function makeC() { return makeD(); }\n".to_vec(),
+        );
+        ts_srcs.insert(
+            "b.ts".to_string(),
+            b"import { makeC } from './c';\nexport function makeB() { return makeC(); }\n".to_vec(),
+        );
+        ts_srcs.insert(
+            "a.ts".to_string(),
+            b"import { makeB } from './b';\nexport function useIt() { const v = makeB(); return v.run(); }\n".to_vec(),
+        );
+        let mut ws_ts =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ts_srcs, &BTreeMap::new())
+                .unwrap();
+        let mut u_ts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        u_ts.insert(
+            "d.ts".to_string(),
+            b"export class Alpha { run() { return 1; } }\nexport class Beta { run() { return 2; } }\nexport function makeD() { return new Beta(); }\n".to_vec(),
+        );
+        ts_srcs.insert("d.ts".to_string(), u_ts["d.ts"].clone());
+        let rep_ts = ws_ts
+            .apply_changes(&u_ts, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert!(rep_ts.conservative_fallback_triggered);
+        assert!(rep_ts.reresolved_files.contains("a.ts"));
+        assert_ws_eq_full(&ws_ts, &ts_srcs, &BTreeMap::new(), "B1_01 TS factory body swap");
+
+        // B1_02: Python factory body-only swap with BOTH Alpha and Beta already defined
+        let mut py_srcs = BTreeMap::new();
+        py_srcs.insert(
+            "d.py".to_string(),
+            b"class Alpha:\n    def run(self):\n        return 1\nclass Beta:\n    def run(self):\n        return 2\ndef make_d():\n    return Alpha()\n".to_vec(),
+        );
+        py_srcs.insert(
+            "c.py".to_string(),
+            b"from d import make_d\ndef make_c():\n    return make_d()\n".to_vec(),
+        );
+        py_srcs.insert(
+            "b.py".to_string(),
+            b"from c import make_c\ndef make_b():\n    return make_c()\n".to_vec(),
+        );
+        py_srcs.insert(
+            "a.py".to_string(),
+            b"from b import make_b\ndef use_it():\n    v = make_b()\n    return v.run()\n".to_vec(),
+        );
+        let mut ws_py =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&py_srcs, &BTreeMap::new())
+                .unwrap();
+        let mut u_py: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        u_py.insert(
+            "d.py".to_string(),
+            b"class Alpha:\n    def run(self):\n        return 1\nclass Beta:\n    def run(self):\n        return 2\ndef make_d():\n    return Beta()\n".to_vec(),
+        );
+        py_srcs.insert("d.py".to_string(), u_py["d.py"].clone());
+        let rep_py = ws_py
+            .apply_changes(&u_py, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert!(rep_py.conservative_fallback_triggered);
+        assert!(rep_py.reresolved_files.contains("a.py"));
+        assert_ws_eq_full(&ws_py, &py_srcs, &BTreeMap::new(), "B1_02 Python factory body swap");
+    }
+
+    #[test]
+    fn p2a6_b1_mixed_gen_multi_round_deps_ts_py_rust() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // B1_03: TS mixed-generation multi-round deps + wildcard barrel
+        {
+            let mut srcs = BTreeMap::new();
+            srcs.insert("u.ts".to_string(), b"import { p } from './p';\nexport function useU() { return p(); }\n".to_vec());
+            srcs.insert("p.ts".to_string(), b"import { old_f } from './old_m';\nexport function p() { return old_f(); }\n".to_vec());
+            srcs.insert("old_m.ts".to_string(), b"export function old_f() { return 1; }\n".to_vec());
+            srcs.insert("m.ts".to_string(), b"export * from './barrel';\n".to_vec());
+            srcs.insert("barrel.ts".to_string(), b"export function x() { return 2; }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("p.ts".to_string(), b"import { x } from './m';\nexport function p() { return x(); }\n".to_vec());
+            u1.insert("barrel.ts".to_string(), b"export * from './leaf';\n".to_vec());
+            u1.insert("leaf.ts".to_string(), b"export function x() { return eval('42'); }\n".to_vec());
+            for (k, v) in &u1 {
+                srcs.insert(k.clone(), v.clone());
+            }
+            ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B1_03 TS mixed-gen multi-round");
+        }
+
+        // B1_04: TS multi-round iter_new_deps reset stress
+        {
+            let mut srcs = BTreeMap::new();
+            srcs.insert("a.ts".to_string(), b"import { b } from './b';\nexport function fa() { return b(); }\n".to_vec());
+            srcs.insert("b.ts".to_string(), b"import { c } from './c';\nexport function b() { return c(); }\n".to_vec());
+            srcs.insert("d.ts".to_string(), b"export function d() { return 10; }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("c.ts".to_string(), b"import { d } from './d';\nexport function c() { return d(); }\n".to_vec());
+            u1.insert("d.ts".to_string(), b"import { e } from './e';\nexport function d() { return e(); }\n".to_vec());
+            u1.insert("e.ts".to_string(), b"export function e() { return eval('99'); }\n".to_vec());
+            for (k, v) in &u1 {
+                srcs.insert(k.clone(), v.clone());
+            }
+            ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B1_04 TS iter_new_deps stress");
+        }
+
+        // B1_05: Python .py/.pyi precedence shift + 3-hop consumers + wildcard import
+        {
+            let mut srcs = BTreeMap::new();
+            srcs.insert("pkg/__init__.py".to_string(), b"".to_vec());
+            srcs.insert("pkg/mod.py".to_string(), b"def calc():\n    return 1\n".to_vec());
+            srcs.insert("mid.py".to_string(), b"from pkg.mod import calc\ndef mid_calc():\n    return calc()\n".to_vec());
+            srcs.insert("top.py".to_string(), b"from mid import mid_calc\ndef top_calc():\n    return mid_calc()\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("pkg/mod.pyi".to_string(), b"def calc() -> int: ...\n".to_vec());
+            u1.insert("wc.py".to_string(), b"from pkg.mod import *\ndef use_wc():\n    return calc()\n".to_vec());
+            for (k, v) in &u1 {
+                srcs.insert(k.clone(), v.clone());
+            }
+            ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B1_05 Python py/pyi precedence");
+        }
+
+        // B1_06: Rust mixed-gen #[path] + pub use chain + negative probe wake + approx macro
+        {
+            let mut srcs = BTreeMap::new();
+            let mut manifests = BTreeMap::new();
+            manifests.insert("Cargo.toml".to_string(), b"[package]\nname = \"b106\"\nversion = \"0.1.0\"\n".to_vec());
+            srcs.insert("src/lib.rs".to_string(), b"#[path = \"v1.rs\"]\npub mod m;\npub mod b;\npub mod a;\n".to_vec());
+            srcs.insert("src/v1.rs".to_string(), b"pub fn leaf() -> i32 { 1 }\n".to_vec());
+            srcs.insert("src/v2.rs".to_string(), b"pub fn leaf() -> i32 { some_macro!(2); 2 }\n".to_vec());
+            srcs.insert("src/b.rs".to_string(), b"pub use crate::m::leaf;\n".to_vec());
+            srcs.insert("src/a.rs".to_string(), b"use crate::b::leaf;\npub fn top() -> i32 { leaf() }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("src/lib.rs".to_string(), b"#[path = \"v2.rs\"]\npub mod m;\npub mod b;\npub mod a;\npub mod late;\n".to_vec());
+            u1.insert("src/late.rs".to_string(), b"pub fn extra() -> i32 { 3 }\n".to_vec());
+            for (k, v) in &u1 {
+                srcs.insert(k.clone(), v.clone());
+            }
+            ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &manifests, "B1_06 Rust mixed-gen path+macro");
+        }
+
+        // B1_07: Real TS batch creating y.ts -> x.ts while q.ts -> p.ts -> y.ts already existed
+        {
+            let mut srcs = BTreeMap::new();
+            srcs.insert("y.ts".to_string(), b"export function fy() { return 1; }\n".to_vec());
+            srcs.insert("p.ts".to_string(), b"import { fy } from './y';\nexport function fp() { return fy(); }\n".to_vec());
+            srcs.insert("q.ts".to_string(), b"import { fp } from './p';\nexport function fq() { return fp(); }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("x.ts".to_string(), b"export function fx() { return eval('1'); }\n".to_vec());
+            u1.insert("y.ts".to_string(), b"import { fx } from './x';\nexport function fy() { return fx(); }\n".to_vec());
+            for (k, v) in &u1 {
+                srcs.insert(k.clone(), v.clone());
+            }
+            let rep = ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert!(rep.reresolved_files.contains("q.ts"));
+            assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B1_07 TS real mixed-gen q->p->y->x");
+        }
+
+        // B1_09: Added approx file + concurrent consumer + unchanged transitive caller
+        {
+            let mut srcs = BTreeMap::new();
+            srcs.insert("mid.ts".to_string(), b"export function midFn() { return 1; }\n".to_vec());
+            srcs.insert("top.ts".to_string(), b"import { midFn } from './mid';\nexport function topFn() { return midFn(); }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("new_approx.ts".to_string(), b"export function na() { return eval('1'); }\n".to_vec());
+            u1.insert("mid.ts".to_string(), b"import { na } from './new_approx';\nexport function midFn() { return na(); }\n".to_vec());
+            for (k, v) in &u1 {
+                srcs.insert(k.clone(), v.clone());
+            }
+            let rep = ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert!(rep.reresolved_files.contains("top.ts"));
+            assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B1_09 added approx concurrent consumer");
+        }
+    }
+
+    #[test]
+    fn p2a6_b1_deep_chain_and_unproven_closure_fallback() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut srcs = BTreeMap::new();
+        srcs.insert("f69.ts".to_string(), b"export function fn69() { return 69; }\n".to_vec());
+        for i in 0..69usize {
+            let next = i + 1;
+            srcs.insert(
+                format!("f{i}.ts"),
+                format!("import {{ fn{next} }} from './f{next}';\nexport function fn{i}() {{ return fn{next}(); }}\n").into_bytes(),
+            );
+        }
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+
+        let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        u1.insert("f69.ts".to_string(), b"export function fn69() { return eval('69'); }\n".to_vec());
+        srcs.insert("f69.ts".to_string(), u1["f69.ts"].clone());
+        let rep1 = ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert!(rep1.conservative_fallback_triggered);
+        assert!(rep1.reresolved_files.contains("f0.ts"));
+        assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B1_08 70-file deep chain");
+
+        let mut m1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        m1.insert("tsconfig.json".to_string(), br#"{"extends":["./base.json"]}"#.to_vec());
+        let rep2 = ws.apply_changes(&BTreeMap::new(), &BTreeSet::new(), &m1, &BTreeSet::new()).unwrap();
+        assert_eq!(rep2.partition_resolve_fallbacks, 1);
+        assert_eq!(rep2.parsed_file_count, 0);
+        assert_ws_eq_full(&ws, &srcs, &m1, "B1_08 unsupported tsconfig extends fallback");
+    }
+
+    #[test]
+    fn p2a6_b2_t05_rust_alias_cfg_impl_visibility_path_matrix() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // B2_01: pub use alias rename
+        {
+            let mut srcs = BTreeMap::new();
+            let mut manifests = BTreeMap::new();
+            manifests.insert("Cargo.toml".to_string(), b"[package]\nname = \"b201\"\nversion = \"0.1.0\"\n".to_vec());
+            srcs.insert("src/hmod.rs".to_string(), b"pub fn h() -> i32 { 1 }\n".to_vec());
+            srcs.insert("src/lib.rs".to_string(), b"mod hmod;\nmod caller;\npub use hmod::h as exported_h;\n".to_vec());
+            srcs.insert("src/caller.rs".to_string(), b"use crate::exported_h;\npub fn go() -> i32 { exported_h() }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("src/lib.rs".to_string(), b"mod hmod;\nmod caller;\npub use hmod::h as renamed_h;\n".to_vec());
+            srcs.insert("src/lib.rs".to_string(), u1["src/lib.rs"].clone());
+            ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &manifests, "B2_01 T05 pub use alias rename");
+        }
+
+        // B2_02: #[cfg] on mod, fn, impl
+        {
+            let mut srcs = BTreeMap::new();
+            let mut manifests = BTreeMap::new();
+            manifests.insert("Cargo.toml".to_string(), b"[package]\nname = \"b202\"\nversion = \"0.1.0\"\n".to_vec());
+            srcs.insert("src/sub.rs".to_string(), b"pub struct S;\nimpl S { pub fn m(&self) -> i32 { 1 } }\npub fn f() -> i32 { 1 }\n".to_vec());
+            srcs.insert("src/lib.rs".to_string(), b"pub mod sub;\npub fn go() -> i32 { sub::f() }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("src/sub.rs".to_string(), b"pub struct S;\n#[cfg(feature = \"extra\")]\nimpl S { pub fn m(&self) -> i32 { 1 } }\n#[cfg(test)]\npub fn f() -> i32 { 1 }\n".to_vec());
+            u1.insert("src/lib.rs".to_string(), b"#[cfg(test)]\npub mod sub;\npub fn go() -> i32 { sub::f() }\n".to_vec());
+            for (k, v) in &u1 {
+                srcs.insert(k.clone(), v.clone());
+            }
+            ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &manifests, "B2_02 T05 cfg on mod/fn/impl");
+        }
+
+        // B2_03: impl add/remove + trait method rename
+        {
+            let mut srcs = BTreeMap::new();
+            let mut manifests = BTreeMap::new();
+            manifests.insert("Cargo.toml".to_string(), b"[package]\nname = \"b203\"\nversion = \"0.1.0\"\n".to_vec());
+            srcs.insert("src/types.rs".to_string(), b"pub trait Tr { fn act(&self) -> i32; }\npub struct Item;\nimpl Tr for Item { fn act(&self) -> i32 { 1 } }\n".to_vec());
+            srcs.insert("src/lib.rs".to_string(), b"mod types;\nuse types::{Item, Tr};\npub fn run(x: Item) -> i32 { x.act() }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+            let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u1.insert("src/types.rs".to_string(), b"pub trait Tr { fn exec(&self) -> i32; }\npub struct Item;\nimpl Item { pub fn act(&self) -> i32 { 2 } }\nimpl Tr for Item { fn exec(&self) -> i32 { 1 } }\n".to_vec());
+            srcs.insert("src/types.rs".to_string(), u1["src/types.rs"].clone());
+            ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &manifests, "B2_03 T05 impl add + trait rename");
+
+            let mut u2: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            u2.insert("src/types.rs".to_string(), b"pub trait Tr { fn exec(&self) -> i32; }\npub struct Item;\nimpl Tr for Item { fn exec(&self) -> i32 { 1 } }\n".to_vec());
+            srcs.insert("src/types.rs".to_string(), u2["src/types.rs"].clone());
+            ws.apply_changes(&u2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            assert_ws_eq_full(&ws, &srcs, &manifests, "B2_03 T05 impl remove");
+        }
+
+        // B2_04: visibility matrix (pub -> pub(crate) -> pub(super) -> private)
+        {
+            let mut srcs = BTreeMap::new();
+            let mut manifests = BTreeMap::new();
+            manifests.insert("Cargo.toml".to_string(), b"[package]\nname = \"b204\"\nversion = \"0.1.0\"\n".to_vec());
+            srcs.insert("src/inner.rs".to_string(), b"pub fn vfn() -> i32 { 1 }\n".to_vec());
+            srcs.insert("src/lib.rs".to_string(), b"pub mod inner;\npub fn go() -> i32 { inner::vfn() }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+            for vis in ["pub(crate)", "pub(super)", ""] {
+                let code = if vis.is_empty() {
+                    "fn vfn() -> i32 { 1 }\n".to_string()
+                } else {
+                    format!("{vis} fn vfn() -> i32 {{ 1 }}\n")
+                };
+                let mut u: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+                u.insert("src/inner.rs".to_string(), code.into_bytes());
+                srcs.insert("src/inner.rs".to_string(), u["src/inner.rs"].clone());
+                ws.apply_changes(&u, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+                assert_ws_eq_full(&ws, &srcs, &manifests, &format!("B2_04 T05 visibility={vis}"));
+            }
+        }
+
+        // B2_05: #[path] add, change, remove
+        {
+            let mut srcs = BTreeMap::new();
+            let mut manifests = BTreeMap::new();
+            manifests.insert("Cargo.toml".to_string(), b"[package]\nname = \"b205\"\nversion = \"0.1.0\"\n".to_vec());
+            srcs.insert("src/hmod.rs".to_string(), b"pub fn h() -> i32 { 0 }\n".to_vec());
+            srcs.insert("src/alt.rs".to_string(), b"pub fn h() -> i32 { 1 }\n".to_vec());
+            srcs.insert("src/alt2.rs".to_string(), b"pub fn h() -> i32 { 2 }\n".to_vec());
+            srcs.insert("src/lib.rs".to_string(), b"mod hmod;\npub fn go() -> i32 { hmod::h() }\n".to_vec());
+            let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+            for (label, lib_src) in [
+                ("add", b"#[path = \"alt.rs\"]\nmod hmod;\npub fn go() -> i32 { hmod::h() }\n".to_vec()),
+                ("change", b"#[path = \"alt2.rs\"]\nmod hmod;\npub fn go() -> i32 { hmod::h() }\n".to_vec()),
+                ("remove", b"mod hmod;\npub fn go() -> i32 { hmod::h() }\n".to_vec()),
+            ] {
+                let mut u: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+                u.insert("src/lib.rs".to_string(), lib_src.clone());
+                srcs.insert("src/lib.rs".to_string(), lib_src);
+                ws.apply_changes(&u, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+                assert_ws_eq_full(&ws, &srcs, &manifests, &format!("B2_05 T05 #[path] {label}"));
+            }
+        }
+    }
+
+    #[test]
+    fn p2a6_b2_t06b_ts_wildcard_barrel_and_rust_path_glob() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut srcs = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
+        manifests.insert("Cargo.toml".to_string(), b"[package]\nname = \"b207\"\nversion = \"0.1.0\"\n".to_vec());
+        srcs.insert("leaf.ts".to_string(), b"export function leafFn() { return 1; }\n".to_vec());
+        srcs.insert("mid.ts".to_string(), b"export * from './leaf';\n".to_vec());
+        srcs.insert("top.ts".to_string(), b"import { leafFn } from './mid';\nexport function go() { return leafFn(); }\n".to_vec());
+        srcs.insert("src/inner_alt.rs".to_string(), b"pub fn g() -> i32 { 1 }\n".to_vec());
+        srcs.insert("src/mid.rs".to_string(), b"pub use crate::inner::g;\n".to_vec());
+        srcs.insert("src/lib.rs".to_string(), b"#[path = \"inner_alt.rs\"]\nmod inner;\npub mod mid;\nuse mid::*;\npub fn top() -> i32 { g() }\n".to_vec());
+
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+        let mut u1: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        u1.insert("leaf.ts".to_string(), b"export function otherFn() { return 2; }\n".to_vec());
+        u1.insert("src/mid.rs".to_string(), b"use crate::inner::g;\n".to_vec());
+        for (k, v) in &u1 {
+            srcs.insert(k.clone(), v.clone());
+        }
+        ws.apply_changes(&u1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_ws_eq_full(&ws, &srcs, &manifests, "B2_07 T06b barrel rename + rust pub drop");
+
+        let mut u2: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        u2.insert("src/mid.rs".to_string(), b"pub use crate::inner::g;\n".to_vec());
+        srcs.insert("src/mid.rs".to_string(), u2["src/mid.rs"].clone());
+        ws.apply_changes(&u2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_ws_eq_full(&ws, &srcs, &manifests, "B2_07 T06b rust pub restore");
+    }
+
+    #[test]
+    fn p2a6_b2_t11_manifest_add_modify_remove_matrix() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut srcs = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
+        srcs.insert("src/a.ts".to_string(), b"import { b } from '@app/b';\nexport function a() { return b(); }\n".to_vec());
+        srcs.insert("src/b.ts".to_string(), b"export function b() { return 1; }\n".to_vec());
+        srcs.insert("c.js".to_string(), b"const { b } = require('./src/b');\nconst { b: b2 } = require('@jsapp/b');\nfunction c() { return b() + b2(); }\n".to_vec());
+        srcs.insert("src/lib.rs".to_string(), b"pub fn r() -> i32 { 1 }\n".to_vec());
+        srcs.insert("custom_lib.rs".to_string(), b"pub fn r() -> i32 { 2 }\n".to_vec());
+        srcs.insert("py.py".to_string(), b"def p():\n    return 1\n".to_vec());
+
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+        // Complete ADD, MODIFY, and REMOVE matrix for all 4 manifests (including package.json & jsconfig.json modifications)
+        type ManifestOp<'a> = (&'a str, BTreeMap<String, Vec<u8>>, BTreeSet<String>, bool);
+        let ops: Vec<ManifestOp<'_>> = vec![
+            ("add tsconfig", [("tsconfig.json".to_string(), br#"{"compilerOptions":{"baseUrl":".","paths":{"@app/*":["src/*"]}}}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("mod tsconfig NodeNext", [("tsconfig.json".to_string(), br#"{"compilerOptions":{"moduleResolution":"NodeNext","baseUrl":".","paths":{"@app/*":["src/*"]}}}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("mod tsconfig extends", [("tsconfig.json".to_string(), br#"{"extends":["./base.json"]}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("rem tsconfig", BTreeMap::new(), ["tsconfig.json".to_string()].into_iter().collect(), true),
+            ("add package.json", [("package.json".to_string(), br#"{"name":"app","type":"commonjs","exports":{"./b":"./src/b.ts"}}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("mod package.json #1", [("package.json".to_string(), br#"{"name":"app","type":"module","exports":{"./b":"./src/b.ts","./alt":"./src/b.ts"}}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("mod package.json #2", [("package.json".to_string(), br#"{"name":"app","type":"module","main":"./src/b.ts"}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("rem package.json", BTreeMap::new(), ["package.json".to_string()].into_iter().collect(), true),
+            ("add jsconfig.json", [("jsconfig.json".to_string(), br#"{"compilerOptions":{"baseUrl":".","paths":{"@jsapp/*":["src/*"]}}}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("mod jsconfig.json #1", [("jsconfig.json".to_string(), br#"{"compilerOptions":{"baseUrl":"./src","paths":{"@jsapp/*":["*"]}}}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("mod jsconfig.json #2", [("jsconfig.json".to_string(), br#"{"extends":"./base.json"}"#.to_vec())].into_iter().collect(), BTreeSet::new(), true),
+            ("rem jsconfig.json", BTreeMap::new(), ["jsconfig.json".to_string()].into_iter().collect(), true),
+            ("add Cargo.toml", [("Cargo.toml".to_string(), b"[package]\nname = \"t11m\"\nversion = \"0.1.0\"\n[lib]\npath = \"custom_lib.rs\"\n".to_vec())].into_iter().collect(), BTreeSet::new(), false),
+            ("mod Cargo.toml", [("Cargo.toml".to_string(), b"[package]\nname = \"t11m\"\nversion = \"0.2.0\"\n[lib]\npath = \"src/lib.rs\"\n[dependencies]\nfoo = \"1.0\"\n".to_vec())].into_iter().collect(), BTreeSet::new(), false),
+            ("rem Cargo.toml", BTreeMap::new(), ["Cargo.toml".to_string()].into_iter().collect(), false),
+        ];
+
+        for (label, upd_m, rem_m, is_ts_js_manifest) in ops {
+            for (k, v) in &upd_m {
+                manifests.insert(k.clone(), v.clone());
+            }
+            for k in &rem_m {
+                manifests.remove(k);
+            }
+            let rep = ws
+                .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &upd_m, &rem_m)
+                .unwrap_or_else(|e| panic!("{label}: apply_changes failed: {e}"));
+            assert!(rep.reparsed_files.is_empty(), "{label}: expected empty reparsed_files");
+            assert_eq!(rep.parsed_file_count, 0, "{label}: parsed_file_count");
+            assert_eq!(rep.parser_init_count, 0, "{label}: parser_init_count");
+            assert_eq!(rep.parse_call_count, 0, "{label}: parse_call_count");
+            assert!(rep.unchanged_reused_files.contains("py.py"), "{label}: py.py must be reused");
+            if is_ts_js_manifest {
+                assert!(rep.unchanged_reused_files.contains("src/lib.rs"), "{label}: rust must be reused");
+            } else {
+                assert!(rep.unchanged_reused_files.contains("src/a.ts"), "{label}: ts must be reused");
+                assert!(rep.unchanged_reused_files.contains("c.js"), "{label}: js must be reused");
+            }
+            assert_ws_eq_full(&ws, &srcs, &manifests, &format!("T11 {label}"));
+        }
+    }
+
+    #[test]
+    fn p2a6_b2_atomic_rollback_all_four_builders() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let inj = |_g: &GraphIr| -> Result<(), IrInvariantError> {
+            Err(IrInvariantError::DanglingEdgeSource {
+                src: "injected".to_string(),
+            })
+        };
+
+        let py_srcs: BTreeMap<String, Vec<u8>> =
+            [("a.py".to_string(), b"def f():\n    return 1\n".to_vec())].into_iter().collect();
+        let mut py_b = PythonGraphBuilder::build_full_from_map(&py_srcs).unwrap();
+        let py_snap = py_b.graph().clone();
+        let py_upd: BTreeMap<String, Vec<u8>> =
+            [("a.py".to_string(), b"def f():\n    return 2\n".to_vec())].into_iter().collect();
+        let err_py = py_b.apply_changes_with_post_check(&py_upd, &BTreeSet::new(), inj).unwrap_err();
+        assert!(matches!(err_py, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(py_b.graph(), &py_snap);
+
+        let ts_srcs: BTreeMap<String, Vec<u8>> =
+            [("a.ts".to_string(), b"export function f() { return 1; }\n".to_vec())].into_iter().collect();
+        let mut ts_b = TsJsGraphBuilder::build_full_from_map(&ts_srcs).unwrap();
+        let ts_snap = ts_b.graph().clone();
+        let ts_upd: BTreeMap<String, Vec<u8>> =
+            [("a.ts".to_string(), b"export function f() { return 2; }\n".to_vec())].into_iter().collect();
+        let err_ts = ts_b
+            .apply_changes_with_post_check(&ts_upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), inj)
+            .unwrap_err();
+        assert!(matches!(err_ts, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(ts_b.graph(), &ts_snap);
+
+        let rs_srcs: BTreeMap<String, Vec<u8>> =
+            [("src/lib.rs".to_string(), b"pub fn f() -> i32 { 1 }\n".to_vec())].into_iter().collect();
+        let mut rs_b = RustGraphBuilder::build_full_from_map(&rs_srcs).unwrap();
+        let rs_snap = rs_b.graph().clone();
+        let rs_upd: BTreeMap<String, Vec<u8>> =
+            [("src/lib.rs".to_string(), b"pub fn f() -> i32 { 2 }\n".to_vec())].into_iter().collect();
+        let err_rs = rs_b
+            .apply_changes_with_post_check(&rs_upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), inj)
+            .unwrap_err();
+        assert!(matches!(err_rs, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(rs_b.graph(), &rs_snap);
+
+        let mut ws_srcs = BTreeMap::new();
+        ws_srcs.insert("a.py".to_string(), b"def f():\n    return 1\n".to_vec());
+        ws_srcs.insert("a.ts".to_string(), b"export function f() { return 1; }\n".to_vec());
+        ws_srcs.insert("src/lib.rs".to_string(), b"pub fn f() -> i32 { 1 }\n".to_vec());
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ws_srcs, &BTreeMap::new()).unwrap();
+        let ws_snap = ws.graph().clone();
+        let mut ws_fail = BTreeMap::new();
+        ws_fail.insert("a.py".to_string(), b"def f():\n    return 99\n".to_vec());
+        ws_fail.insert("a.ts".to_string(), b"export function f() { return 99; }\n".to_vec());
+        let err_ws = ws
+            .apply_changes_with_post_check(&ws_fail, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), inj)
+            .unwrap_err();
+        assert!(matches!(err_ws, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(ws.graph(), &ws_snap);
+
+        // Subsequent valid edit succeeds and matches full rebuild
+        let ws_ok: BTreeMap<String, Vec<u8>> =
+            [("a.ts".to_string(), b"export function f() { return 5; }\n".to_vec())].into_iter().collect();
+        ws_srcs.insert("a.ts".to_string(), ws_ok["a.ts"].clone());
+        ws.apply_changes(&ws_ok, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_ws_eq_full(&ws, &ws_srcs, &BTreeMap::new(), "B2_08 post-rollback valid edit");
+    }
+
+    #[test]
+    fn p2a6_b2_truthful_counters_matrix() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut srcs = BTreeMap::new();
+        srcs.insert("a.py".to_string(), b"def f():\n    return 1\n".to_vec());
+        srcs.insert("a.ts".to_string(), b"export function f() { return 1; }\n".to_vec());
+        srcs.insert("b.ts".to_string(), b"export function g() { return 2; }\n".to_vec());
+        srcs.insert("src/lib.rs".to_string(), b"pub fn f() -> i32 { 1 }\n".to_vec());
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+
+        let noop_upd: BTreeMap<String, Vec<u8>> =
+            [("a.ts".to_string(), srcs["a.ts"].clone())].into_iter().collect();
+        let r_noop = ws.apply_changes(&noop_upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(r_noop.parsed_file_count, 0);
+        assert_eq!(r_noop.parser_init_count, 0);
+        assert_eq!(r_noop.parse_call_count, 0);
+
+        let mut u_ts = BTreeMap::new();
+        u_ts.insert("a.ts".to_string(), b"export function f() { return 2; }\n".to_vec());
+        srcs.insert("a.ts".to_string(), u_ts["a.ts"].clone());
+        let r_ts = ws.apply_changes(&u_ts, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(r_ts.parsed_file_count, 1);
+        assert_eq!(r_ts.parser_init_count, 1);
+        assert_eq!(r_ts.parse_call_count, 1);
+        assert_eq!(r_ts.fully_reused_file_count, 3);
+
+        let mut u_comment = BTreeMap::new();
+        u_comment.insert("a.ts".to_string(), b"// shift\nexport function f() { return 2; }\n".to_vec());
+        srcs.insert("a.ts".to_string(), u_comment["a.ts"].clone());
+        let r_comment = ws.apply_changes(&u_comment, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(r_comment.parsed_file_count, 1);
+        assert_eq!(r_comment.parser_init_count, 1);
+        assert_eq!(r_comment.parse_call_count, 1);
+        assert_eq!(r_comment.fully_reused_file_count, 3);
+
+        srcs.remove("b.ts");
+        let r_del = ws
+            .apply_changes(&BTreeMap::new(), &["b.ts".to_string()].into_iter().collect(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(r_del.parsed_file_count, 0);
+        assert_eq!(r_del.parser_init_count, 0);
+        assert_eq!(r_del.parse_call_count, 0);
+        assert_ws_eq_full(&ws, &srcs, &BTreeMap::new(), "B2_09 truthful counters");
     }
 }

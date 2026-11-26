@@ -466,12 +466,12 @@ pub(crate) fn verify_p1_ir_01_postcondition(
             missed_dependent: first,
         });
     }
+    if approx_changed_files.is_empty() {
+        return Ok(());
+    }
+    let union_deps = union_dependency_index(old_deps, new_deps);
     for changed in approx_changed_files {
-        for dep in old_deps
-            .transitive_dependents(changed)
-            .into_iter()
-            .chain(new_deps.transitive_dependents(changed))
-        {
+        for dep in union_deps.transitive_dependents(changed) {
             if surviving_files.contains(&dep) && !report.reresolved_files.contains(&dep) {
                 return Err(IrInvariantError::ConservativeInvalidationViolated {
                     changed_file: changed.clone(),
@@ -749,5 +749,161 @@ impl GraphIr {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn p1_ir_01_postcondition_mixed_generation_b1_07_counterexample() {
+        // B1_07: old_deps has q.ts -> p.ts -> y.ts; new_deps has y.ts -> x.ts.
+        // Changing approx x.ts must require q.ts across the union of old_deps and new_deps.
+        let mut old_deps = ReverseDependencyIndex::default();
+        old_deps
+            .forward_deps
+            .insert("q.ts".to_string(), set(&["p.ts"]));
+        old_deps
+            .forward_deps
+            .insert("p.ts".to_string(), set(&["y.ts"]));
+        old_deps.rebuild_from_forward();
+
+        let mut new_deps = ReverseDependencyIndex::default();
+        new_deps
+            .forward_deps
+            .insert("y.ts".to_string(), set(&["x.ts"]));
+        new_deps.rebuild_from_forward();
+
+        let approx_changed = set(&["x.ts"]);
+        let surviving = set(&["x.ts", "y.ts", "p.ts", "q.ts"]);
+
+        let miss_q = IncrementalUpdateReport {
+            conservative_fallback_triggered: true,
+            reresolved_files: set(&["x.ts", "y.ts", "p.ts"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_p1_ir_01_postcondition(
+                &old_deps,
+                &new_deps,
+                &approx_changed,
+                &surviving,
+                &miss_q
+            ),
+            Err(IrInvariantError::ConservativeInvalidationViolated {
+                changed_file: "x.ts".to_string(),
+                missed_dependent: "q.ts".to_string(),
+            })
+        );
+
+        let miss_p_and_q = IncrementalUpdateReport {
+            conservative_fallback_triggered: true,
+            reresolved_files: set(&["x.ts", "y.ts"]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_p1_ir_01_postcondition(
+                &old_deps,
+                &new_deps,
+                &approx_changed,
+                &surviving,
+                &miss_p_and_q
+            ),
+            Err(IrInvariantError::ConservativeInvalidationViolated {
+                changed_file,
+                missed_dependent,
+            }) if changed_file == "x.ts" && (missed_dependent == "p.ts" || missed_dependent == "q.ts")
+        ));
+
+        let complete = IncrementalUpdateReport {
+            conservative_fallback_triggered: true,
+            reresolved_files: set(&["x.ts", "y.ts", "p.ts", "q.ts"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_p1_ir_01_postcondition(
+                &old_deps,
+                &new_deps,
+                &approx_changed,
+                &surviving,
+                &complete
+            ),
+            Ok(())
+        );
+
+        // Reverse mixed-generation direction: old_deps has y.ts -> x.ts; new_deps has q.ts -> p.ts -> y.ts.
+        assert_eq!(
+            verify_p1_ir_01_postcondition(
+                &new_deps,
+                &old_deps,
+                &approx_changed,
+                &surviving,
+                &miss_q
+            ),
+            Err(IrInvariantError::ConservativeInvalidationViolated {
+                changed_file: "x.ts".to_string(),
+                missed_dependent: "q.ts".to_string(),
+            })
+        );
+        assert_eq!(
+            verify_p1_ir_01_postcondition(
+                &new_deps,
+                &old_deps,
+                &approx_changed,
+                &surviving,
+                &complete
+            ),
+            Ok(())
+        );
+
+        // Deleted/non-surviving dependent (q.ts omitted from surviving) is not required.
+        let surviving_without_q = set(&["x.ts", "y.ts", "p.ts"]);
+        assert_eq!(
+            verify_p1_ir_01_postcondition(
+                &old_deps,
+                &new_deps,
+                &approx_changed,
+                &surviving_without_q,
+                &miss_q
+            ),
+            Ok(())
+        );
+
+        // Missing conservative_fallback_triggered flag when approx_changed is non-empty fails immediately.
+        let no_flag = IncrementalUpdateReport {
+            conservative_fallback_triggered: false,
+            reresolved_files: set(&["x.ts", "y.ts", "p.ts", "q.ts"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_p1_ir_01_postcondition(
+                &old_deps,
+                &new_deps,
+                &approx_changed,
+                &surviving,
+                &no_flag
+            ),
+            Err(IrInvariantError::ConservativeInvalidationViolated {
+                changed_file: "x.ts".to_string(),
+                missed_dependent: "x.ts".to_string(),
+            })
+        );
+
+        // Empty approx_changed_files succeeds even without conservative_fallback_triggered.
+        assert_eq!(
+            verify_p1_ir_01_postcondition(
+                &old_deps,
+                &new_deps,
+                &BTreeSet::new(),
+                &surviving,
+                &IncrementalUpdateReport::default()
+            ),
+            Ok(())
+        );
     }
 }
