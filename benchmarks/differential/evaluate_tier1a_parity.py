@@ -223,6 +223,24 @@ def _cand_symbol_identity(n: dict[str, Any], preserve_sig_hash: bool) -> str:
     return lbl
 
 
+def _parse_line_num(val: Any) -> int | None:
+    if isinstance(val, int) and val > 0:
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith("L") and s[1:].isdigit():
+            n = int(s[1:])
+            return n if n > 0 else None
+        if s.isdigit():
+            n = int(s)
+            return n if n > 0 else None
+    return None
+
+
+def _fmt_line_evidence(sf: str, line: int | None) -> str:
+    return f"{sf}:L{line}" if line and line > 0 else sf
+
+
 def normalize_candidate(cand_raw: dict[str, Any], preserve_sig_hash: bool = True) -> dict[str, Any]:
     nodes = cand_raw.get("nodes", [])
     links = cand_raw.get("links") or cand_raw.get("edges") or []
@@ -231,6 +249,7 @@ def normalize_candidate(cand_raw: dict[str, Any], preserve_sig_hash: bool = True
     syms: Counter[tuple[str, str]] = Counter()
     syms_by_lang: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     comm_by_sym: dict[str, str] = {}
+    sym_lines: dict[tuple[str, str], int] = {}
     for n in nodes:
         if not isinstance(n, dict):
             continue
@@ -241,6 +260,9 @@ def normalize_candidate(cand_raw: dict[str, Any], preserve_sig_hash: bool = True
         if sf and lbl and not is_mod:
             syms[(sf, lbl)] += 1
             syms_by_lang[lang][(sf, lbl)] += 1
+            ln = _parse_line_num(n.get("start_line") or n.get("line") or n.get("source_location"))
+            if ln is not None:
+                sym_lines.setdefault((sf, lbl), ln)
             if n.get("community") is not None:
                 comm_by_sym[f"{sf}::{lbl}"] = str(n["community"])
 
@@ -248,6 +270,7 @@ def normalize_candidate(cand_raw: dict[str, Any], preserve_sig_hash: bool = True
     edges_cross: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     edges_by_lang_all: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
     edges_by_lang_cross: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
+    edge_lines: dict[tuple[str, tuple[str, str]], int] = {}
 
     for e in links:
         if not isinstance(e, dict):
@@ -266,6 +289,9 @@ def normalize_candidate(cand_raw: dict[str, Any], preserve_sig_hash: bool = True
         is_cross = bool(e.get("cross_file", sf != tf))
         edges_all[rel][pair] += 1
         edges_by_lang_all[(lang, rel)][pair] += 1
+        ln = _parse_line_num(e.get("site_line") or e.get("line") or e.get("source_location"))
+        if ln is not None:
+            edge_lines.setdefault((rel, pair), ln)
         if is_cross:
             edges_cross[rel][pair] += 1
             edges_by_lang_cross[(lang, rel)][pair] += 1
@@ -278,6 +304,8 @@ def normalize_candidate(cand_raw: dict[str, Any], preserve_sig_hash: bool = True
         "edges_cross": edges_cross,
         "edges_by_lang_all": edges_by_lang_all,
         "edges_by_lang_cross": edges_by_lang_cross,
+        "sym_lines": sym_lines,
+        "edge_lines": edge_lines,
     }
 
 
@@ -496,6 +524,7 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
     symbols: Counter[tuple[str, str]] = Counter()
     symbols_by_lang: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     comm_by_sym: dict[str, str] = {}
+    sym_lines: dict[tuple[str, str], int] = {}
     unmatched_ambiguous: list[str] = []
     external_unmapped_nodes: list[str] = []
     rule_counts: dict[str, int] = defaultdict(int)
@@ -510,6 +539,9 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
         if not is_mod:
             symbols[(sf, norm_lbl)] += 1
             symbols_by_lang[_lang_from_path(sf)][(sf, norm_lbl)] += 1
+            ln = _parse_line_num(n.get("source_location") or n.get("start_line") or n.get("line"))
+            if ln is not None:
+                sym_lines.setdefault((sf, norm_lbl), ln)
             if not is_unmatched and n.get("community") is not None:
                 comm_by_sym[f"{sf}::{norm_lbl}"] = str(n["community"])
         if sf != str(n.get("source_file") or ""):
@@ -520,6 +552,7 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
     edges_all: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     edges_cross: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     edges_by_lang_cross: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
+    edge_lines: dict[tuple[str, tuple[str, str]], int] = {}
     deferred_edges: dict[str, set[tuple[str, str]]] = defaultdict(set)
     external_unmapped_edges = 0
 
@@ -552,6 +585,9 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
         else:
             rel = rel_raw
         edges_all[rel][pair] += 1
+        ln = _parse_line_num(e.get("source_location") or e.get("site_line") or e.get("line"))
+        if ln is not None:
+            edge_lines.setdefault((rel, pair), ln)
         if sf != tf:
             edges_cross[rel][pair] += 1
             edges_by_lang_cross[(_lang_from_path(sf), rel)][pair] += 1
@@ -563,6 +599,8 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
         "edges_all": edges_all,
         "edges_cross": edges_cross,
         "edges_by_lang_cross": edges_by_lang_cross,
+        "sym_lines": sym_lines,
+        "edge_lines": edge_lines,
         "deferred_edges": deferred_edges,
         "unmatched_ambiguous": sorted(set(unmatched_ambiguous)),
         "external_unmapped_nodes": sorted(set(external_unmapped_nodes)),
@@ -591,22 +629,33 @@ def evaluate_track1(
     ref_raw = json.loads(ref_path.read_text(encoding="utf-8"))
     # Track 1B compares against Graphify labels (which lack #sig_hash)
     cand = normalize_candidate(cand_raw, preserve_sig_hash=False)
+    cand_sig = normalize_candidate(cand_raw, preserve_sig_hash=True)
     ref = normalize_graphify_audited(ref_raw, is_rust=is_rust)
 
-    gt_syms_set: set[tuple[str, str]] = set()
-    gt_edges_set: set[tuple[str, str, str]] = set()
+    gt_syms_stripped: Counter[tuple[str, str]] = Counter()
+    gt_syms_sig: Counter[tuple[str, str]] = Counter()
+    gt_syms_has_sig = False
+    gt_edges_stripped: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    gt_edges_sig: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    gt_edges_has_sig = False
     has_gt = ground_truth_path is not None
     if ground_truth_path is not None:
         gt_raw = json.loads(ground_truth_path.read_text(encoding="utf-8"))
         for s in gt_raw.get("symbols", []):
             sf = _norm_path(str(s["file"]))
-            nm = str(s["name"]).split("#", 1)[0]
-            gt_syms_set.add((sf, nm))
+            raw_nm = str(s["name"])
+            if "#" in raw_nm:
+                gt_syms_has_sig = True
+            gt_syms_sig[(sf, raw_nm)] += 1
+            gt_syms_stripped[(sf, raw_nm.split("#", 1)[0])] += 1
         for e in gt_raw.get("edges", []):
             rel = str(e["relation"])
-            src = str(e["source"]).split("#", 1)[0]
-            dst = str(e["target"]).split("#", 1)[0]
-            gt_edges_set.add((rel, src, dst))
+            raw_src = str(e["source"])
+            raw_dst = str(e["target"])
+            if "#" in raw_src or "#" in raw_dst:
+                gt_edges_has_sig = True
+            gt_edges_sig[rel][(raw_src, raw_dst)] += 1
+            gt_edges_stripped[rel][(raw_src.split("#", 1)[0], raw_dst.split("#", 1)[0])] += 1
 
     sym_metrics = compute_prf1_multiset(cand["symbols"], ref["symbols"])
     all_langs = sorted(set(cand["symbols_by_lang"]) | set(ref["symbols_by_lang"]))
@@ -668,12 +717,20 @@ def evaluate_track1(
             "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
             "evidence": item.split("::", 1)[0],
         })
+    sym_omission_rem: dict[tuple[str, str], int] = {}
     for sf, nm in sorted((ref["symbols"] - cand["symbols"]).elements()):
-        adj = (
-            ("CANDIDATE_OMISSION_VS_GROUND_TRUTH" if (sf, nm) in gt_syms_set else "VERIFIED_GRAPHIFY_DEFECT")
-            if has_gt
-            else "UNREVIEWED_MISSING_IN_JEV"
-        )
+        k = (sf, nm)
+        if has_gt:
+            if k not in sym_omission_rem:
+                sym_omission_rem[k] = max(0, gt_syms_stripped[k] - cand["symbols"][k])
+            if sym_omission_rem[k] > 0:
+                adj = "CANDIDATE_OMISSION_VS_GROUND_TRUTH"
+                sym_omission_rem[k] -= 1
+            else:
+                adj = "VERIFIED_GRAPHIFY_SPURIOUS"
+        else:
+            adj = "UNREVIEWED_MISSING_IN_JEV"
+        ln = ref["sym_lines"].get(k) or cand["sym_lines"].get(k)
         ledger.append({
             "corpus": corpus,
             "track": "track1b",
@@ -683,14 +740,31 @@ def evaluate_track1(
             "status": "MISSING_IN_JEV",
             "adjudication": adj,
             "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
-            "evidence": sf,
+            "evidence": _fmt_line_evidence(sf, ln),
         })
+
+    sym_extra_rem: dict[tuple[str, str], int] = {}
     for sf, nm in sorted((cand["symbols"] - ref["symbols"]).elements()):
-        adj = (
-            ("VERIFIED_GRAPHIFY_DEFECT" if (sf, nm) in gt_syms_set else "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH")
-            if has_gt
-            else "UNREVIEWED_CANDIDATE_EXTRA"
-        )
+        k = (sf, nm)
+        if has_gt:
+            if k not in sym_extra_rem:
+                if gt_syms_has_sig:
+                    valid_cand = sum(
+                        min(cnt, gt_syms_sig[(csf, cnm)])
+                        for (csf, cnm), cnt in cand_sig["symbols"].items()
+                        if csf == sf and cnm.split("#", 1)[0] == nm
+                    )
+                else:
+                    valid_cand = min(cand["symbols"][k], gt_syms_stripped[k])
+                sym_extra_rem[k] = max(0, valid_cand - ref["symbols"][k])
+            if sym_extra_rem[k] > 0:
+                adj = "VERIFIED_GRAPHIFY_OMISSION"
+                sym_extra_rem[k] -= 1
+            else:
+                adj = "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"
+        else:
+            adj = "UNREVIEWED_CANDIDATE_EXTRA"
+        ln = cand["sym_lines"].get(k) or ref["sym_lines"].get(k)
         ledger.append({
             "corpus": corpus,
             "track": "track1b",
@@ -700,17 +774,30 @@ def evaluate_track1(
             "status": "EXTRA_IN_JEV",
             "adjudication": adj,
             "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
-            "evidence": sf,
+            "evidence": _fmt_line_evidence(sf, ln),
         })
     for rel in all_rels:
         gset = ref["edges_all"].get(rel, Counter())
         pset = cand["edges_all"].get(rel, Counter())
+        gt_rel_stripped = gt_edges_stripped.get(rel, Counter())
+        gt_rel_sig = gt_edges_sig.get(rel, Counter())
+        pset_sig = cand_sig["edges_all"].get(rel, Counter())
+
+        edge_omission_rem: dict[tuple[str, str], int] = {}
         for s, t in sorted((gset - pset).elements()):
-            adj = (
-                ("CANDIDATE_OMISSION_VS_GROUND_TRUTH" if (rel, s, t) in gt_edges_set else "VERIFIED_GRAPHIFY_DEFECT")
-                if has_gt
-                else "UNREVIEWED_MISSING_IN_JEV"
-            )
+            pair = (s, t)
+            if has_gt:
+                if pair not in edge_omission_rem:
+                    edge_omission_rem[pair] = max(0, gt_rel_stripped[pair] - pset[pair])
+                if edge_omission_rem[pair] > 0:
+                    adj = "CANDIDATE_OMISSION_VS_GROUND_TRUTH"
+                    edge_omission_rem[pair] -= 1
+                else:
+                    adj = "VERIFIED_GRAPHIFY_SPURIOUS"
+            else:
+                adj = "UNREVIEWED_MISSING_IN_JEV"
+            sf = s.split("::", 1)[0]
+            ln = ref["edge_lines"].get((rel, pair)) or cand["edge_lines"].get((rel, pair))
             ledger.append({
                 "corpus": corpus,
                 "track": "track1b",
@@ -720,14 +807,32 @@ def evaluate_track1(
                 "status": "MISSING_IN_JEV",
                 "adjudication": adj,
                 "rule_id": "R3_FROZEN_RELATION_MAP",
-                "evidence": s.split("::", 1)[0],
+                "evidence": _fmt_line_evidence(sf, ln),
             })
+
+        edge_extra_rem: dict[tuple[str, str], int] = {}
         for s, t in sorted((pset - gset).elements()):
-            adj = (
-                ("VERIFIED_GRAPHIFY_DEFECT" if (rel, s, t) in gt_edges_set else "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH")
-                if has_gt
-                else "UNREVIEWED_CANDIDATE_EXTRA"
-            )
+            pair = (s, t)
+            if has_gt:
+                if pair not in edge_extra_rem:
+                    if gt_edges_has_sig:
+                        valid_cand = sum(
+                            min(cnt, gt_rel_sig[(cs, ct)])
+                            for (cs, ct), cnt in pset_sig.items()
+                            if cs.split("#", 1)[0] == s and ct.split("#", 1)[0] == t
+                        )
+                    else:
+                        valid_cand = min(pset[pair], gt_rel_stripped[pair])
+                    edge_extra_rem[pair] = max(0, valid_cand - gset[pair])
+                if edge_extra_rem[pair] > 0:
+                    adj = "VERIFIED_GRAPHIFY_OMISSION"
+                    edge_extra_rem[pair] -= 1
+                else:
+                    adj = "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"
+            else:
+                adj = "UNREVIEWED_CANDIDATE_EXTRA"
+            sf = s.split("::", 1)[0]
+            ln = cand["edge_lines"].get((rel, pair)) or ref["edge_lines"].get((rel, pair))
             ledger.append({
                 "corpus": corpus,
                 "track": "track1b",
@@ -737,7 +842,7 @@ def evaluate_track1(
                 "status": "EXTRA_IN_JEV",
                 "adjudication": adj,
                 "rule_id": "R3_FROZEN_RELATION_MAP",
-                "evidence": s.split("::", 1)[0],
+                "evidence": _fmt_line_evidence(sf, ln),
             })
     for rel, dset in sorted(ref["deferred_edges"].items()):
         for s, t in sorted(dset):
@@ -1019,7 +1124,7 @@ def run_self_tests() -> int:
         assert "spurious_cross_edges:python:references=1" in t1_spur["track1b_failed_checks"]
         assert t1_spur["track1b_audited"]["deviation_adjudication_counts"]["UNREVIEWED_CANDIDATE_EXTRA"] == 1
 
-        # 13. Ground-truth adjudication distinguishes verified Graphify defects without changing denominators
+        # 13. Ground-truth adjudication distinguishes verified Graphify omissions without changing denominators
         t1_gt = evaluate_track1(
             cand_p2,
             ref_p2,
@@ -1029,9 +1134,63 @@ def run_self_tests() -> int:
         )
         assert t1_gt["track1b_threshold_verdict"] == "HOLD"
         assert t1_gt["track1b_audited"]["edges_cross_by_language_and_relation"]["python"]["references"] == t1_spur["track1b_audited"]["edges_cross_by_language_and_relation"]["python"]["references"]
-        assert t1_gt["track1b_audited"]["deviation_adjudication_counts"]["VERIFIED_GRAPHIFY_DEFECT"] == 1
+        assert t1_gt["track1b_audited"]["deviation_adjudication_counts"]["VERIFIED_GRAPHIFY_OMISSION"] == 1
 
-    emit_bounded({"verdict": "PASS", "mode": "self-test", "checks_passed": 13, "checks_total": 13})
+        # 14. Multiset excess adjudication (excess JEV copy vs GT -> CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH;
+        #     excess Graphify copy vs GT -> VERIFIED_GRAPHIFY_SPURIOUS)
+        cand_m = Path(td2) / "cand_m.json"
+        ref_m = Path(td2) / "ref_m.json"
+        gt_m = Path(td2) / "gt_m.json"
+        cand_m.write_text(json.dumps({
+            "nodes": [
+                {"id": "a1", "source_file": "a.py", "start_line": 10, "label": "f", "language": "python", "community": 1},
+                {"id": "a2", "source_file": "a.py", "start_line": 10, "label": "f", "language": "python", "community": 1},
+                {"id": "b1", "source_file": "b.py", "start_line": 20, "label": "g", "language": "python", "community": 1},
+            ],
+            "links": [],
+        }))
+        ref_m.write_text(json.dumps({
+            "nodes": [
+                {"id": "b1", "source_file": "b.py", "label": "g", "source_location": "L20"},
+                {"id": "b2", "source_file": "b.py", "label": "g", "source_location": "L21"},
+            ],
+            "links": [],
+        }))
+        gt_m.write_text(json.dumps({
+            "language": "python",
+            "symbols": [
+                {"file": "a.py", "name": "f", "language": "python", "community": "c1"},
+                {"file": "b.py", "name": "g", "language": "python", "community": "c1"},
+            ],
+            "edges": [],
+        }))
+        t1_multi = evaluate_track1(cand_m, ref_m, "self_t1_multi", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_m)
+        adj_m = t1_multi["track1b_audited"]["deviation_adjudication_counts"]
+        assert adj_m["VERIFIED_GRAPHIFY_OMISSION"] == 1
+        assert adj_m["CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"] == 1
+        assert adj_m["VERIFIED_GRAPHIFY_SPURIOUS"] == 1
+        assert any(d["evidence"] == "a.py:L10" for d in t1_multi["deviation_ledger"])
+
+        # 15. #sig_hash overload mismatch vs GT must NOT be rewarded as VERIFIED_GRAPHIFY_OMISSION
+        cand_s = Path(td2) / "cand_s.json"
+        ref_s = Path(td2) / "ref_s.json"
+        gt_s = Path(td2) / "gt_s.json"
+        cand_s.write_text(json.dumps({
+            "nodes": [{"id": "k1", "source_file": "svc.ts", "start_line": 5, "label": "Svc.run", "sig_hash": "sigB", "language": "typescript", "community": 1}],
+            "links": [],
+        }))
+        ref_s.write_text(json.dumps({"nodes": [], "links": []}))
+        gt_s.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [{"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript", "community": "c1"}],
+            "edges": [],
+        }))
+        t1_sig = evaluate_track1(cand_s, ref_s, "self_t1_sig", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_s)
+        adj_s = t1_sig["track1b_audited"]["deviation_adjudication_counts"]
+        assert adj_s.get("VERIFIED_GRAPHIFY_OMISSION", 0) == 0
+        assert adj_s["CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"] == 1
+
+    emit_bounded({"verdict": "PASS", "mode": "self-test", "checks_passed": 15, "checks_total": 15})
     return 0
 
 

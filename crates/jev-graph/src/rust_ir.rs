@@ -1268,6 +1268,26 @@ impl RustGraphBuilder {
     where
         F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
     {
+        self.apply_changes_with_staged_check(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            |next_graph, _| post_check(next_graph),
+        )
+    }
+
+    pub(crate) fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        post_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
         let old_deps = self.graph.dependencies.clone();
         let mut next_manifests = self.manifests.clone();
         for p in removed_manifests {
@@ -1618,7 +1638,7 @@ impl RustGraphBuilder {
             &report,
         )?;
         next_graph.validate_invariants()?;
-        post_check(&next_graph)?;
+        post_check(&next_graph, &report)?;
 
         self.files = next_files;
         self.manifests = next_manifests;

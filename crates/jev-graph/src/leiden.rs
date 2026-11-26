@@ -1548,4 +1548,376 @@ mod tests {
         assert_eq!(star_part.iter().collect::<BTreeSet<_>>().len(), 1);
         assert!(verify_connected_communities(&star, &star_part));
     }
+
+    /// Independent reference Leiden implementation using ordered `BTreeMap`/`BTreeSet`
+    /// structures (no dense stamp arrays) for differential equivalence verification.
+    fn run_leiden_core_reference_btreemap(
+        graph: &LeidenGraph,
+        cfg: &LeidenConfig,
+    ) -> Result<Vec<usize>, LeidenError> {
+        let n = graph.node_count;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let g_num = cfg.gamma_num;
+        let g_den = cfg.gamma_den;
+        if g_den <= 0 {
+            return Err(LeidenError::InvalidInput("gamma_den must be > 0".into()));
+        }
+        let mut cur_n = n;
+        let mut cur_adj: Vec<BTreeMap<usize, i128>> = vec![BTreeMap::new(); n];
+        for (u, nbrs) in graph.adj.iter().enumerate() {
+            for &(v, w) in nbrs {
+                if w > 0 {
+                    *cur_adj[u].entry(v).or_insert(0) += w;
+                }
+            }
+        }
+        let mut cur_self = graph.self_loops.clone();
+        let mut node_to_orig: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let mut cur_part: Vec<usize> = (0..n).collect();
+
+        for _level in 0..cfg.max_levels.max(1) {
+            let mut deg = vec![0i128; cur_n];
+            let mut m = 0i128;
+            for u in 0..cur_n {
+                let mut du = cur_self[u].checked_mul(2).ok_or(LeidenError::ArithmeticOverflow("2*self"))?;
+                for &w in cur_adj[u].values() {
+                    du = du.checked_add(w).ok_or(LeidenError::ArithmeticOverflow("deg"))?;
+                }
+                deg[u] = du;
+                m = m.checked_add(du).ok_or(LeidenError::ArithmeticOverflow("2m"))?;
+            }
+            if m == 0 {
+                break;
+            }
+
+            // Phase 1: Local Moving (BTreeMap-based)
+            let mut comm: Vec<usize> = (0..cur_n).collect();
+            let mut comm_members: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            let mut sigma: BTreeMap<usize, i128> = BTreeMap::new();
+            for (u, &du) in deg.iter().enumerate().take(cur_n) {
+                let mut s = BTreeSet::new();
+                s.insert(u);
+                comm_members.insert(u, s);
+                sigma.insert(u, du);
+            }
+            let mut active = vec![true; cur_n];
+            let mut queue: VecDeque<usize> = (0..cur_n).collect();
+            let max_visits = cfg.max_passes_per_level.saturating_mul(cur_n.max(1));
+            let mut visits = 0usize;
+            while let Some(u) = queue.pop_front() {
+                if visits >= max_visits {
+                    break;
+                }
+                visits += 1;
+                active[u] = false;
+                let c_old = comm[u];
+                let mut k_to: BTreeMap<usize, i128> = BTreeMap::new();
+                for (&v, &w) in &cur_adj[u] {
+                    *k_to.entry(comm[v]).or_insert(0) += w;
+                }
+                let k_u_old = *k_to.get(&c_old).unwrap_or(&0);
+                let sigma_old_wo = sigma[&c_old] - deg[u];
+
+                let mut best_c = c_old;
+                let mut best_gain = 0i128;
+                let mut best_cmin = *comm_members[&c_old].iter().next().unwrap();
+
+                for (&c_cand, &k_u_cand) in &k_to {
+                    if c_cand == c_old || k_u_cand <= 0 {
+                        continue;
+                    }
+                    let sigma_cand = sigma[&c_cand];
+                    let lhs = m * g_den * (k_u_cand - k_u_old);
+                    let rhs = g_num * deg[u] * (sigma_cand - sigma_old_wo);
+                    let gain = lhs - rhs;
+                    let c_min = *comm_members[&c_cand].iter().next().unwrap();
+                    if gain > best_gain || (gain == best_gain && gain > 0 && c_min < best_cmin) {
+                        best_gain = gain;
+                        best_c = c_cand;
+                        best_cmin = c_min;
+                    }
+                }
+                if best_c != c_old && best_gain > 0 {
+                    comm_members.get_mut(&c_old).unwrap().remove(&u);
+                    if comm_members[&c_old].is_empty() {
+                        comm_members.remove(&c_old);
+                        sigma.remove(&c_old);
+                    } else {
+                        *sigma.get_mut(&c_old).unwrap() -= deg[u];
+                    }
+                    comm_members.entry(best_c).or_default().insert(u);
+                    *sigma.entry(best_c).or_insert(0) += deg[u];
+                    comm[u] = best_c;
+                    for &v in cur_adj[u].keys() {
+                        if comm[v] != best_c && !active[v] {
+                            active[v] = true;
+                            queue.push_back(v);
+                        }
+                    }
+                }
+            }
+
+            let mut p1_sorted: Vec<Vec<usize>> = comm_members
+                .into_values()
+                .map(|s| s.into_iter().collect())
+                .collect();
+            p1_sorted.sort_by_key(|g| g[0]);
+            if p1_sorted.len() == cur_n {
+                cur_part = vec![0; cur_n];
+                for (cid, members) in p1_sorted.iter().enumerate() {
+                    for &u in members {
+                        cur_part[u] = cid;
+                    }
+                }
+                break;
+            }
+
+            // Phase 2: Refinement within each Phase-1 community P (BTreeMap-based)
+            let mut ref_comm: Vec<usize> = (0..cur_n).collect();
+            let mut ref_members: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            let mut ref_sigma: BTreeMap<usize, i128> = BTreeMap::new();
+            for (u, &du) in deg.iter().enumerate().take(cur_n) {
+                let mut s = BTreeSet::new();
+                s.insert(u);
+                ref_members.insert(u, s);
+                ref_sigma.insert(u, du);
+            }
+
+            for members in &p1_sorted {
+                if members.len() <= 1 {
+                    continue;
+                }
+                let p_set: BTreeSet<usize> = members.iter().copied().collect();
+                let sigma_p: i128 = members.iter().map(|&u| deg[u]).sum();
+                let mut e_in_p: BTreeMap<usize, i128> = BTreeMap::new();
+                for &u in members {
+                    let eu: i128 = cur_adj[u]
+                        .iter()
+                        .filter(|(v, _)| p_set.contains(v))
+                        .map(|(_, &w)| w)
+                        .sum();
+                    e_in_p.insert(u, eu);
+                }
+                let mut cut_in_p = e_in_p.clone();
+
+                for &u in members {
+                    let su = ref_comm[u];
+                    if ref_members[&su].len() != 1 {
+                        continue;
+                    }
+                    if !check_well_connected_i128(g_den, m, e_in_p[&u], g_num, deg[u], sigma_p - deg[u])? {
+                        continue;
+                    }
+                    let mut k_ut: BTreeMap<usize, i128> = BTreeMap::new();
+                    for (&v, &w) in &cur_adj[u] {
+                        if p_set.contains(&v) && ref_comm[v] != su {
+                            *k_ut.entry(ref_comm[v]).or_insert(0) += w;
+                        }
+                    }
+                    let mut best_t: Option<usize> = None;
+                    let mut best_gain = 0i128;
+                    let mut best_tmin = usize::MAX;
+                    for (&t, &w_ut) in &k_ut {
+                        if w_ut <= 0 {
+                            continue;
+                        }
+                        let st = ref_sigma[&t];
+                        if !check_well_connected_i128(g_den, m, cut_in_p[&t], g_num, st, sigma_p - st)? {
+                            continue;
+                        }
+                        let gain = m * g_den * w_ut - g_num * deg[u] * st;
+                        let tmin = *ref_members[&t].iter().next().unwrap();
+                        if gain > best_gain || (gain == best_gain && gain > 0 && tmin < best_tmin) {
+                            best_gain = gain;
+                            best_t = Some(t);
+                            best_tmin = tmin;
+                        }
+                    }
+                    if let Some(t) = best_t {
+                        let new_cut = cut_in_p[&t] + e_in_p[&u] - 2i128 * k_ut[&t];
+                        cut_in_p.insert(t, new_cut);
+                        ref_members.remove(&su);
+                        ref_sigma.remove(&su);
+                        ref_members.get_mut(&t).unwrap().insert(u);
+                        *ref_sigma.get_mut(&t).unwrap() += deg[u];
+                        ref_comm[u] = t;
+                    }
+                }
+            }
+
+            let mut ref_sorted: Vec<Vec<usize>> = ref_members
+                .into_values()
+                .map(|s| s.into_iter().collect())
+                .collect();
+            ref_sorted.sort_by_key(|g| g[0]);
+            if ref_sorted.len() == cur_n {
+                cur_part = vec![0; cur_n];
+                for (cid, members) in p1_sorted.iter().enumerate() {
+                    for &u in members {
+                        cur_part[u] = cid;
+                    }
+                }
+                break;
+            }
+
+            // Coarse aggregation (BTreeMap-based)
+            let next_n = ref_sorted.len();
+            let mut next_node_to_orig = vec![Vec::new(); next_n];
+            let mut u_to_new = vec![0usize; cur_n];
+            let mut next_self = vec![0i128; next_n];
+            for (nid, grp) in ref_sorted.iter().enumerate() {
+                for &u in grp {
+                    u_to_new[u] = nid;
+                    next_self[nid] += cur_self[u];
+                    next_node_to_orig[nid].extend_from_slice(&node_to_orig[u]);
+                }
+            }
+            let mut next_adj: Vec<BTreeMap<usize, i128>> = vec![BTreeMap::new(); next_n];
+            for u in 0..cur_n {
+                let nu = u_to_new[u];
+                for (&v, &w) in &cur_adj[u] {
+                    let nv = u_to_new[v];
+                    if nu == nv {
+                        if u < v {
+                            next_self[nu] += w;
+                        }
+                    } else {
+                        *next_adj[nu].entry(nv).or_insert(0) += w;
+                    }
+                }
+            }
+            cur_n = next_n;
+            cur_adj = next_adj;
+            cur_self = next_self;
+            node_to_orig = next_node_to_orig;
+            cur_part = (0..cur_n).collect();
+        }
+
+        let mut out = vec![0usize; n];
+        for (cid, origs) in node_to_orig.iter().enumerate() {
+            let assigned = cur_part[cid];
+            for &o in origs {
+                out[o] = assigned;
+            }
+        }
+        Ok(out)
+    }
+
+    fn compute_file_communities_majority_vote_reference(
+        ir: &GraphIr,
+        canonical_node_keys: &[String],
+        node_communities_vec: &[u32],
+    ) -> BTreeMap<String, u32> {
+        let mut out = BTreeMap::new();
+        for rel_path in ir.files.keys() {
+            let mut module_cid: Option<u32> = None;
+            let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+            for (u, ck) in canonical_node_keys.iter().enumerate() {
+                let Some(node) = ir.nodes.get(ck) else {
+                    continue;
+                };
+                if node.file_path != *rel_path {
+                    continue;
+                }
+                let cid = node_communities_vec[u];
+                if node.identity_kind == NodeIdentityKind::Module {
+                    module_cid = Some(cid);
+                } else {
+                    *counts.entry(cid).or_insert(0) += 1;
+                }
+            }
+            let best = if counts.is_empty() {
+                module_cid.unwrap_or(0)
+            } else {
+                counts
+                    .into_iter()
+                    .max_by(|(c1, n1), (c2, n2)| {
+                        n1.cmp(n2)
+                            .then_with(|| (Some(*c1) == module_cid).cmp(&(Some(*c2) == module_cid)))
+                            .then_with(|| c2.cmp(c1))
+                    })
+                    .map(|(c, _)| c)
+                    .unwrap_or(0)
+            };
+            out.insert(rel_path.clone(), best);
+        }
+        out
+    }
+
+    #[test]
+    fn dense_vec_leiden_matches_btreemap_reference_across_edge_cases() {
+        let cfg = LeidenConfig::default();
+
+        // 1. Equal-gain tie-breaking (symmetric 4-node diamond/bowtie)
+        let g_tie = LeidenGraph::from_undirected_edges(
+            4,
+            &[(0, 1, W_SEM), (0, 2, W_SEM), (1, 3, W_SEM), (2, 3, W_SEM)],
+            vec![0; 4],
+        )
+        .unwrap();
+        assert_eq!(
+            run_leiden_core(&g_tie, &cfg).unwrap(),
+            run_leiden_core_reference_btreemap(&g_tie, &cfg).unwrap()
+        );
+
+        // 2. Self-loops + multi-edges + multi-level aggregation (two dense cliques + weak bridge + self-loops)
+        let mut multi_edges = Vec::new();
+        for base in [0usize, 5] {
+            for i in base..(base + 5) {
+                for j in (i + 1)..(base + 5) {
+                    multi_edges.push((i, j, W_SEM));
+                    multi_edges.push((i, j, W_STRUCT));
+                }
+            }
+        }
+        multi_edges.push((4, 5, W_SEM));
+        let g_multi = LeidenGraph::from_undirected_edges(
+            10,
+            &multi_edges,
+            vec![W_SEM, 0, W_STRUCT, 0, 0, 0, W_SEM, 0, 0, W_STRUCT],
+        )
+        .unwrap();
+        assert_eq!(
+            run_leiden_core(&g_multi, &cfg).unwrap(),
+            run_leiden_core_reference_btreemap(&g_multi, &cfg).unwrap()
+        );
+
+        // 3. Traag et al. 2019 Fig. 2 refinement case (bridge node inside Phase-1 community)
+        let fig2_edges = vec![
+            (0, 1, W_SEM), (0, 2, W_SEM), (1, 2, W_SEM),
+            (2, 3, W_SEM),
+            (3, 4, W_SEM), (3, 5, W_SEM), (4, 5, W_SEM),
+            (0, 6, W_SEM), (5, 7, W_SEM),
+        ];
+        let g_fig2 = LeidenGraph::from_undirected_edges(8, &fig2_edges, vec![0; 8]).unwrap();
+        assert_eq!(
+            run_leiden_core(&g_fig2, &cfg).unwrap(),
+            run_leiden_core_reference_btreemap(&g_fig2, &cfg).unwrap()
+        );
+
+        // 4. Max-level / max-pass bounded execution
+        let cfg_bounded = LeidenConfig {
+            max_levels: 1,
+            max_passes_per_level: 2,
+            ..LeidenConfig::default()
+        };
+        assert_eq!(
+            run_leiden_core(&g_multi, &cfg_bounded).unwrap(),
+            run_leiden_core_reference_btreemap(&g_multi, &cfg_bounded).unwrap()
+        );
+
+        // 5. Majority vote equivalence on real WorkspaceGraphBuilder IR
+        let mut srcs = BTreeMap::new();
+        srcs.insert("a.py".to_string(), b"def f1():\n    return 1\ndef f2():\n    return f1()\n".to_vec());
+        srcs.insert("b.py".to_string(), b"from a import f1\ndef g():\n    return f1()\n".to_vec());
+        let ws = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+        let (keys, _, _) = project_graph_ir(ws.graph()).unwrap();
+        let ca = detect_communities(ws.graph(), &cfg).unwrap();
+        assert_eq!(
+            compute_file_communities_majority_vote(ws.graph(), &keys, &ca.node_communities_vec),
+            compute_file_communities_majority_vote_reference(ws.graph(), &keys, &ca.node_communities_vec)
+        );
+    }
 }

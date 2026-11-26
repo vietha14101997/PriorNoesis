@@ -1522,28 +1522,33 @@ mod w2_bench_tests {
         (v * 1000.0).round() / 1000.0
     }
 
-    fn summarize(samples: &[f64]) -> serde_json::Value {
-        let mut s = samples.to_vec();
-        s.sort_by(|a, b| a.total_cmp(b));
+    fn summarize_ns(samples_ns: &[u64]) -> serde_json::Value {
+        let mut s = samples_ns.to_vec();
+        s.sort_unstable();
         let n = s.len();
-        let min_ms = s[0];
-        let max_ms = s[n - 1];
-        let median_ms = if n.is_multiple_of(2) {
-            (s[n / 2 - 1] + s[n / 2]) / 2.0
+        let min_ns = s[0];
+        let max_ns = s[n - 1];
+        let median_ns = if n.is_multiple_of(2) {
+            (s[n / 2 - 1] + s[n / 2]) as f64 / 2.0
         } else {
-            s[n / 2]
+            s[n / 2] as f64
         };
         let p95_idx = ((0.95 * (n as f64)).ceil() as usize)
             .saturating_sub(1)
             .min(n - 1);
-        let p95_ms = s[p95_idx];
+        let p95_ns = s[p95_idx];
         serde_json::json!({
             "runs": n,
-            "min_ms": round3(min_ms),
-            "median_ms": round3(median_ms),
-            "p95_ms": round3(p95_ms),
-            "max_ms": round3(max_ms),
-            "raw_samples_ms": s.iter().map(|v| round3(*v)).collect::<Vec<_>>()
+            "min_ns": min_ns,
+            "median_ns": median_ns,
+            "p95_ns": p95_ns,
+            "max_ns": max_ns,
+            "raw_samples_ns": s,
+            "min_ms": round3(min_ns as f64 / 1_000_000.0),
+            "median_ms": round3(median_ns / 1_000_000.0),
+            "p95_ms": round3(p95_ns as f64 / 1_000_000.0),
+            "max_ms": round3(max_ns as f64 / 1_000_000.0),
+            "raw_samples_ms": s.iter().map(|v| round3(*v as f64 / 1_000_000.0)).collect::<Vec<_>>()
         })
     }
 
@@ -1641,10 +1646,10 @@ mod w2_bench_tests {
         for i in 0..(warmup + runs) {
             let t0 = Instant::now();
             let b = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ns = t0.elapsed().as_nanos() as u64;
             assert_eq!(b.graph().files.len(), 150);
             if i >= warmup {
-                cold_samples.push(ms);
+                cold_samples.push(ns);
             }
         }
 
@@ -1659,11 +1664,11 @@ mod w2_bench_tests {
                 CachePolicy::Enabled,
             )
             .unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ns = t0.elapsed().as_nanos() as u64;
             assert_eq!(outcome, CacheLoadOutcome::Hit);
             assert!(b_opt.is_some());
             if i >= warmup {
-                hydrate_only_samples.push(ms);
+                hydrate_only_samples.push(ns);
             }
         }
 
@@ -1692,12 +1697,12 @@ mod w2_bench_tests {
             let rep = b
                 .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
                 .unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ns = t0.elapsed().as_nanos() as u64;
             assert_eq!(outcome, CacheLoadOutcome::Hit);
             assert_eq!(rep.parsed_file_count, 1);
             assert_eq!(rep.resolved_file_count, 1);
             if i >= warmup {
-                w2_ts_samples.push(ms);
+                w2_ts_samples.push(ns);
             }
         }
 
@@ -1723,26 +1728,29 @@ mod w2_bench_tests {
             let rep = b
                 .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
                 .unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ns = t0.elapsed().as_nanos() as u64;
             assert_eq!(outcome, CacheLoadOutcome::Hit);
             assert_eq!(rep.parsed_file_count, 1);
             assert_eq!(rep.resolved_file_count, 1);
             if i >= warmup {
-                w2_rs_samples.push(ms);
+                w2_rs_samples.push(ns);
             }
         }
 
-        let cold_sum = summarize(&cold_samples);
-        let hydrate_sum = summarize(&hydrate_only_samples);
-        let w2_ts_sum = summarize(&w2_ts_samples);
-        let w2_rs_sum = summarize(&w2_rs_samples);
+        let cold_sum = summarize_ns(&cold_samples);
+        let hydrate_sum = summarize_ns(&hydrate_only_samples);
+        let w2_ts_sum = summarize_ns(&w2_ts_samples);
+        let w2_rs_sum = summarize_ns(&w2_rs_samples);
 
-        let cold_med = cold_sum["median_ms"].as_f64().unwrap();
-        let w2_ts_med = w2_ts_sum["median_ms"].as_f64().unwrap();
-        let w2_rs_med = w2_rs_sum["median_ms"].as_f64().unwrap();
-        let ts_ratio = round3(w2_ts_med / cold_med);
-        let rs_ratio = round3(w2_rs_med / cold_med);
-        let worst_ratio = ts_ratio.max(rs_ratio);
+        let cold_med = cold_sum["median_ns"].as_f64().unwrap();
+        let w2_ts_med = w2_ts_sum["median_ns"].as_f64().unwrap();
+        let w2_rs_med = w2_rs_sum["median_ns"].as_f64().unwrap();
+        let ts_ratio_exact = w2_ts_med / cold_med;
+        let rs_ratio_exact = w2_rs_med / cold_med;
+        let worst_ratio_exact = ts_ratio_exact.max(rs_ratio_exact);
+        let ts_ratio = round3(ts_ratio_exact);
+        let rs_ratio = round3(rs_ratio_exact);
+        let worst_ratio = round3(worst_ratio_exact);
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1774,7 +1782,7 @@ mod w2_bench_tests {
             "rs_compute_ratio": rs_ratio,
             "worst_compute_ratio": worst_ratio,
             "threshold_ratio": 0.50,
-            "passed": worst_ratio <= 0.50,
+            "passed": worst_ratio_exact <= 0.50,
         });
 
         if let Ok(out_path) = std::env::var("JEV_W2_BENCH_OUT") {

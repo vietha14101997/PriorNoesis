@@ -5007,6 +5007,20 @@ impl PythonGraphBuilder {
     where
         F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
     {
+        self.apply_changes_with_staged_check(updated, deleted, |next_graph, _| {
+            post_check(next_graph)
+        })
+    }
+
+    pub(crate) fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated: &BTreeMap<String, Vec<u8>>,
+        deleted: &BTreeSet<String>,
+        post_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
         let old_deps = self.graph.dependencies.clone();
         let old_mod_index = ModuleIndex::from_files(&self.files);
         let mut next_files = self.files.clone();
@@ -5308,7 +5322,7 @@ impl PythonGraphBuilder {
             &report,
         )?;
         next_graph.validate_invariants()?;
-        post_check(&next_graph)?;
+        post_check(&next_graph, &report)?;
 
         // Strongly atomic commit only after all invariants and post-checks succeed.
         self.files = next_files;

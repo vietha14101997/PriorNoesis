@@ -1,5 +1,6 @@
 use crate::ir::{
-    FileInvalidationRecord, GraphIr, IncrementalUpdateReport, InvalidationReason, IrInvariantError,
+    FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
+    IrEdge, IrInvariantError, IrNode, UnresolvedReference,
 };
 #[cfg(feature = "lang-python")]
 use crate::python_ir::PythonGraphBuilder;
@@ -58,6 +59,7 @@ pub struct WorkspaceGraphBuilder {
     ts_js_builder: Option<TsJsGraphBuilder>,
     #[cfg(feature = "lang-rust")]
     rust_builder: Option<RustGraphBuilder>,
+    last_apply_used_fast_delta: bool,
 }
 
 pub fn merge_graph_irs(parts: &[(&str, &GraphIr)]) -> Result<GraphIr, IrInvariantError> {
@@ -125,15 +127,107 @@ fn edge_range_lower(prefix: &str) -> crate::ir::IrEdge {
     }
 }
 
-fn apply_partition_delta_to_graph(
+struct GraphDeltaUndoLog {
+    touched: BTreeSet<String>,
+    old_files: BTreeMap<String, FileIrSummary>,
+    old_nodes: BTreeMap<String, IrNode>,
+    old_edges: Vec<IrEdge>,
+    old_forward_deps: BTreeMap<String, BTreeSet<String>>,
+    old_unresolved_refs: Vec<UnresolvedReference>,
+    old_waiters: BTreeMap<String, BTreeSet<String>>,
+    touched_waiter_keys: BTreeSet<String>,
+}
+
+impl GraphDeltaUndoLog {
+    fn rollback(self, graph: &mut GraphIr) {
+        let mut edges_to_remove: Vec<IrEdge> = Vec::new();
+        for f in &self.touched {
+            graph.files.remove(f);
+            let prefix = format!("{f}::");
+            let keys_to_remove: Vec<String> = graph
+                .nodes
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys_to_remove {
+                graph.nodes.remove(&k);
+            }
+            let low = edge_range_lower(&prefix);
+            for e in graph.edges.range(low..) {
+                if !e.src.starts_with(&prefix) {
+                    break;
+                }
+                edges_to_remove.push(e.clone());
+            }
+            if let Some(new_fwd) = graph.dependencies.forward_deps.remove(f) {
+                for dep in new_fwd {
+                    if let Some(revs) = graph.dependencies.reverse_deps.get_mut(&dep) {
+                        revs.remove(f);
+                        if revs.is_empty() {
+                            graph.dependencies.reverse_deps.remove(&dep);
+                        }
+                    }
+                }
+            }
+        }
+        for e in edges_to_remove {
+            graph.edges.remove(&e);
+        }
+        if !graph.unresolved_references.is_empty() {
+            graph
+                .unresolved_references
+                .retain(|u| !self.touched.contains(&u.file));
+        }
+        for k in &self.touched_waiter_keys {
+            graph.dependencies.unresolved_module_waiters.remove(k);
+        }
+
+        graph.files.extend(self.old_files);
+        graph.nodes.extend(self.old_nodes);
+        graph.edges.extend(self.old_edges);
+        for (f, old_fwd) in self.old_forward_deps {
+            for dep in &old_fwd {
+                if dep != &f {
+                    graph
+                        .dependencies
+                        .reverse_deps
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert(f.clone());
+                }
+            }
+            graph.dependencies.forward_deps.insert(f, old_fwd);
+        }
+        graph.unresolved_references.extend(self.old_unresolved_refs);
+        graph
+            .dependencies
+            .unresolved_module_waiters
+            .extend(self.old_waiters);
+    }
+}
+
+fn stage_partition_delta_with_undo(
     graph: &mut GraphIr,
     ns: &str,
     part: &GraphIr,
     touched: &BTreeSet<String>,
-) {
-    let mut edges_to_remove: Vec<crate::ir::IrEdge> = Vec::new();
+) -> GraphDeltaUndoLog {
+    let mut undo = GraphDeltaUndoLog {
+        touched: touched.clone(),
+        old_files: BTreeMap::new(),
+        old_nodes: BTreeMap::new(),
+        old_edges: Vec::new(),
+        old_forward_deps: BTreeMap::new(),
+        old_unresolved_refs: Vec::new(),
+        old_waiters: BTreeMap::new(),
+        touched_waiter_keys: BTreeSet::new(),
+    };
+
     for f in touched {
-        graph.files.remove(f);
+        if let Some(old_f) = graph.files.remove(f) {
+            undo.old_files.insert(f.clone(), old_f);
+        }
         let prefix = format!("{f}::");
         let keys_to_remove: Vec<String> = graph
             .nodes
@@ -142,49 +236,75 @@ fn apply_partition_delta_to_graph(
             .map(|(k, _)| k.clone())
             .collect();
         for k in keys_to_remove {
-            graph.nodes.remove(&k);
+            if let Some(node) = graph.nodes.remove(&k) {
+                undo.old_nodes.insert(k, node);
+            }
         }
         let low = edge_range_lower(&prefix);
+        let mut file_edges = Vec::new();
         for e in graph.edges.range(low..) {
             if !e.src.starts_with(&prefix) {
                 break;
             }
-            edges_to_remove.push(e.clone());
+            file_edges.push(e.clone());
+        }
+        for e in file_edges {
+            graph.edges.remove(&e);
+            undo.old_edges.push(e);
         }
         if let Some(old_fwd) = graph.dependencies.forward_deps.remove(f) {
-            for dep in old_fwd {
-                if let Some(revs) = graph.dependencies.reverse_deps.get_mut(&dep) {
+            for dep in &old_fwd {
+                if let Some(revs) = graph.dependencies.reverse_deps.get_mut(dep) {
                     revs.remove(f);
                     if revs.is_empty() {
-                        graph.dependencies.reverse_deps.remove(&dep);
+                        graph.dependencies.reverse_deps.remove(dep);
                     }
                 }
             }
+            undo.old_forward_deps.insert(f.clone(), old_fwd);
         }
-    }
-    for e in edges_to_remove {
-        graph.edges.remove(&e);
     }
 
     if !graph.unresolved_references.is_empty() {
-        graph
-            .unresolved_references
-            .retain(|u| !touched.contains(&u.file));
+        let mut kept = BTreeSet::new();
+        for u in std::mem::take(&mut graph.unresolved_references) {
+            if touched.contains(&u.file) {
+                undo.old_unresolved_refs.push(u);
+            } else {
+                kept.insert(u);
+            }
+        }
+        graph.unresolved_references = kept;
     }
 
     if !graph.dependencies.unresolved_module_waiters.is_empty() {
         let ns_prefix = format!("{ns}:");
-        graph
+        let existing_keys: Vec<String> = graph
             .dependencies
             .unresolved_module_waiters
-            .retain(|k, waiters| {
-                if k.starts_with(&ns_prefix) {
+            .keys()
+            .filter(|k| k.starts_with(&ns_prefix))
+            .cloned()
+            .collect();
+        for k in existing_keys {
+            let has_touched = graph
+                .dependencies
+                .unresolved_module_waiters
+                .get(&k)
+                .is_some_and(|w| touched.iter().any(|f| w.contains(f)));
+            if has_touched {
+                if let Some(mut w) = graph.dependencies.unresolved_module_waiters.remove(&k) {
+                    undo.touched_waiter_keys.insert(k.clone());
+                    undo.old_waiters.insert(k.clone(), w.clone());
                     for f in touched {
-                        waiters.remove(f);
+                        w.remove(f);
+                    }
+                    if !w.is_empty() {
+                        graph.dependencies.unresolved_module_waiters.insert(k, w);
                     }
                 }
-                !waiters.is_empty()
-            });
+            }
+        }
     }
 
     for f in touched {
@@ -241,6 +361,11 @@ fn apply_partition_delta_to_graph(
                 };
             for w in waiters {
                 if touched.contains(w) {
+                    if undo.touched_waiter_keys.insert(namespaced.clone()) {
+                        if let Some(existing) = graph.dependencies.unresolved_module_waiters.get(&namespaced) {
+                            undo.old_waiters.insert(namespaced.clone(), existing.clone());
+                        }
+                    }
                     graph
                         .dependencies
                         .unresolved_module_waiters
@@ -251,6 +376,125 @@ fn apply_partition_delta_to_graph(
             }
         }
     }
+
+    undo
+}
+
+fn validate_touched_slice_invariants(graph: &GraphIr, touched: &BTreeSet<String>) -> bool {
+    for f in touched {
+        if let Some(summary) = graph.files.get(f) {
+            if summary.rel_path != *f {
+                return false;
+            }
+        } else if graph.dependencies.reverse_deps.contains_key(f) {
+            return false;
+        }
+        let prefix = format!("{f}::");
+        let low = edge_range_lower(&prefix);
+        for e in graph.edges.range(low..) {
+            if !e.src.starts_with(&prefix) {
+                break;
+            }
+            if !graph.nodes.contains_key(&e.src) || !graph.nodes.contains_key(&e.dst) {
+                return false;
+            }
+        }
+        if let Some(fwd) = graph.dependencies.forward_deps.get(f) {
+            if !graph.files.contains_key(f) {
+                return false;
+            }
+            for dep in fwd {
+                if !graph.files.contains_key(dep) {
+                    return false;
+                }
+                if dep != f
+                    && !graph
+                        .dependencies
+                        .reverse_deps
+                        .get(dep)
+                        .is_some_and(|revs| revs.contains(f))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    for u in &graph.unresolved_references {
+        if touched.contains(&u.file) && !graph.files.contains_key(&u.file) {
+            return false;
+        }
+    }
+    true
+}
+
+fn stage_and_verify_single_partition_delta<F>(
+    ws_graph: &mut GraphIr,
+    ns: &str,
+    next_part: &GraphIr,
+    report: &IncrementalUpdateReport,
+    other_parts: &[(&str, &GraphIr)],
+    post_merge_check: F,
+    used_fast_delta: &mut bool,
+) -> Result<(), IrInvariantError>
+where
+    F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+{
+    let mut touched = BTreeSet::new();
+    touched.extend(report.reparsed_files.iter().cloned());
+    touched.extend(report.reresolved_files.iter().cloned());
+    touched.extend(report.removed_files.iter().cloned());
+
+    let mut all_parts = other_parts.to_vec();
+    if !next_part.files.is_empty() {
+        all_parts.push((ns, next_part));
+    }
+
+    if !next_part.files.is_empty()
+        && !report.conservative_fallback_triggered
+        && touched.len() <= 32
+    {
+        let undo = stage_partition_delta_with_undo(ws_graph, ns, next_part, &touched);
+        let mut exp_files = 0usize;
+        let mut exp_nodes = 0usize;
+        let mut exp_edges = 0usize;
+        let mut exp_unres = 0usize;
+        let mut exp_fwd = 0usize;
+        let mut exp_rev = 0usize;
+        let mut exp_waiters = 0usize;
+        for (_, g) in &all_parts {
+            exp_files += g.files.len();
+            exp_nodes += g.nodes.len();
+            exp_edges += g.edges.len();
+            exp_unres += g.unresolved_references.len();
+            exp_fwd += g.dependencies.forward_deps.len();
+            exp_rev += g.dependencies.reverse_deps.len();
+            exp_waiters += g.dependencies.unresolved_module_waiters.len();
+        }
+
+        let sums_match = ws_graph.files.len() == exp_files
+            && ws_graph.nodes.len() == exp_nodes
+            && ws_graph.edges.len() == exp_edges
+            && ws_graph.unresolved_references.len() == exp_unres
+            && ws_graph.dependencies.forward_deps.len() == exp_fwd
+            && ws_graph.dependencies.reverse_deps.len() == exp_rev
+            && ws_graph.dependencies.unresolved_module_waiters.len() == exp_waiters;
+
+        if sums_match && validate_touched_slice_invariants(ws_graph, &touched) {
+            if let Err(err) = post_merge_check(ws_graph) {
+                undo.rollback(ws_graph);
+                return Err(err);
+            }
+            *used_fast_delta = true;
+            return Ok(());
+        }
+        undo.rollback(ws_graph);
+    }
+
+    let merged = merge_graph_irs(&all_parts)?;
+    post_merge_check(&merged)?;
+    *ws_graph = merged;
+    *used_fast_delta = false;
+    Ok(())
 }
 
 impl WorkspaceGraphBuilder {
@@ -260,6 +504,11 @@ impl WorkspaceGraphBuilder {
 
     pub fn into_graph(self) -> GraphIr {
         self.graph
+    }
+
+    #[doc(hidden)]
+    pub fn last_apply_used_fast_delta(&self) -> bool {
+        self.last_apply_used_fast_delta
     }
 
     pub fn build_full_from_map_with_manifests(
@@ -347,6 +596,7 @@ impl WorkspaceGraphBuilder {
             ts_js_builder,
             #[cfg(feature = "lang-rust")]
             rust_builder,
+            last_apply_used_fast_delta: false,
         })
     }
 
@@ -418,7 +668,6 @@ impl WorkspaceGraphBuilder {
             removed_sources,
             updated_manifests,
             removed_manifests,
-            false,
             |_| Ok(()),
         )
     }
@@ -440,7 +689,6 @@ impl WorkspaceGraphBuilder {
             removed_sources,
             updated_manifests,
             removed_manifests,
-            true,
             post_check,
         )
     }
@@ -451,12 +699,12 @@ impl WorkspaceGraphBuilder {
         removed_sources: &BTreeSet<String>,
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
-        has_custom_post_check: bool,
         post_merge_check: F,
     ) -> Result<IncrementalUpdateReport, IrInvariantError>
     where
         F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
     {
+        self.last_apply_used_fast_delta = false;
         let mut combined = IncrementalUpdateReport::default();
 
         let mut ts_upd_manifests = BTreeMap::new();
@@ -557,8 +805,7 @@ impl WorkspaceGraphBuilder {
         let mutated_count =
             usize::from(py_changed) + usize::from(ts_changed) + usize::from(rs_changed);
 
-        let fast_eligible = !has_custom_post_check
-            && mutated_count == 1
+        let fast_eligible = mutated_count == 1
             && !ts_manifest_changed
             && !rs_manifest_changed
             && {
@@ -654,75 +901,212 @@ impl WorkspaceGraphBuilder {
             }
 
             let mut target_empty = false;
-            let mut target_ns = "";
+            let mut used_fast_delta = false;
             let mut single_report = IncrementalUpdateReport::default();
+            let ws_graph = &mut self.graph;
 
             #[cfg(feature = "lang-python")]
             if py_changed {
+                #[allow(unused_mut)]
+                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                if let Some(ref b) = self.ts_js_builder {
+                    let g = b.graph();
+                    let n = g.files.len() as u64;
+                    combined.parse_reused_file_count += n;
+                    combined.fully_reused_file_count += n;
+                    combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                    other_parts.push(("tsjs", g));
+                }
+                #[cfg(feature = "lang-rust")]
+                if let Some(ref b) = self.rust_builder {
+                    let g = b.graph();
+                    let n = g.files.len() as u64;
+                    combined.parse_reused_file_count += n;
+                    combined.fully_reused_file_count += n;
+                    combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                    other_parts.push(("rs", g));
+                }
                 if let Some(ref mut b) = self.py_builder {
-                    let r = b.apply_changes(&py_upd, &py_rem)?;
+                    let r = b.apply_changes_with_staged_check(&py_upd, &py_rem, |g, rep| {
+                        stage_and_verify_single_partition_delta(
+                            ws_graph,
+                            "py",
+                            g,
+                            rep,
+                            &other_parts,
+                            post_merge_check,
+                            &mut used_fast_delta,
+                        )
+                    })?;
                     target_empty = b.graph().files.is_empty();
-                    target_ns = "py";
                     single_report = r;
                 }
-            } else if let Some(ref b) = self.py_builder {
-                let n = b.graph().files.len() as u64;
-                combined.parse_reused_file_count += n;
-                combined.fully_reused_file_count += n;
-                combined
-                    .unchanged_reused_files
-                    .extend(b.graph().files.keys().cloned());
+            } else if ts_changed {
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                {
+                    #[allow(unused_mut)]
+                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
+                    if let Some(ref b) = self.py_builder {
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push(("py", g));
+                    }
+                    #[cfg(feature = "lang-rust")]
+                    if let Some(ref b) = self.rust_builder {
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push(("rs", g));
+                    }
+                    if let Some(ref mut b) = self.ts_js_builder {
+                        let r = b.apply_changes_with_staged_check(
+                            &ts_upd,
+                            &ts_rem,
+                            &ts_upd_manifests,
+                            &ts_rem_manifests,
+                            |g, rep| {
+                                stage_and_verify_single_partition_delta(
+                                    ws_graph,
+                                    "tsjs",
+                                    g,
+                                    rep,
+                                    &other_parts,
+                                    post_merge_check,
+                                    &mut used_fast_delta,
+                                )
+                            },
+                        )?;
+                        target_empty = b.graph().files.is_empty();
+                        single_report = r;
+                    }
+                }
+            } else if rs_changed {
+                #[cfg(feature = "lang-rust")]
+                {
+                    #[allow(unused_mut)]
+                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
+                    if let Some(ref b) = self.py_builder {
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push(("py", g));
+                    }
+                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                    if let Some(ref b) = self.ts_js_builder {
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push(("tsjs", g));
+                    }
+                    if let Some(ref mut b) = self.rust_builder {
+                        let r = b.apply_changes_with_staged_check(
+                            &rs_upd,
+                            &rs_rem,
+                            &rs_upd_manifests,
+                            &rs_rem_manifests,
+                            |g, rep| {
+                                stage_and_verify_single_partition_delta(
+                                    ws_graph,
+                                    "rs",
+                                    g,
+                                    rep,
+                                    &other_parts,
+                                    post_merge_check,
+                                    &mut used_fast_delta,
+                                )
+                            },
+                        )?;
+                        target_empty = b.graph().files.is_empty();
+                        single_report = r;
+                    }
+                }
             }
 
-            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            #[cfg(not(feature = "lang-python"))]
             if ts_changed {
-                if let Some(ref mut b) = self.ts_js_builder {
-                    let r = b.apply_changes(
-                        &ts_upd,
-                        &ts_rem,
-                        &ts_upd_manifests,
-                        &ts_rem_manifests,
-                    )?;
-                    target_empty = b.graph().files.is_empty();
-                    target_ns = "tsjs";
-                    single_report = r;
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                {
+                    #[allow(unused_mut)]
+                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
+                    #[cfg(feature = "lang-rust")]
+                    if let Some(ref b) = self.rust_builder {
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push(("rs", g));
+                    }
+                    if let Some(ref mut b) = self.ts_js_builder {
+                        let r = b.apply_changes_with_staged_check(
+                            &ts_upd,
+                            &ts_rem,
+                            &ts_upd_manifests,
+                            &ts_rem_manifests,
+                            |g, rep| {
+                                stage_and_verify_single_partition_delta(
+                                    ws_graph,
+                                    "tsjs",
+                                    g,
+                                    rep,
+                                    &other_parts,
+                                    post_merge_check,
+                                    &mut used_fast_delta,
+                                )
+                            },
+                        )?;
+                        target_empty = b.graph().files.is_empty();
+                        single_report = r;
+                    }
                 }
-            } else if let Some(ref b) = self.ts_js_builder {
-                let n = b.graph().files.len() as u64;
-                combined.parse_reused_file_count += n;
-                combined.fully_reused_file_count += n;
-                combined
-                    .unchanged_reused_files
-                    .extend(b.graph().files.keys().cloned());
+            } else if rs_changed {
+                #[cfg(feature = "lang-rust")]
+                {
+                    #[allow(unused_mut)]
+                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
+                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                    if let Some(ref b) = self.ts_js_builder {
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push(("tsjs", g));
+                    }
+                    if let Some(ref mut b) = self.rust_builder {
+                        let r = b.apply_changes_with_staged_check(
+                            &rs_upd,
+                            &rs_rem,
+                            &rs_upd_manifests,
+                            &rs_rem_manifests,
+                            |g, rep| {
+                                stage_and_verify_single_partition_delta(
+                                    ws_graph,
+                                    "rs",
+                                    g,
+                                    rep,
+                                    &other_parts,
+                                    post_merge_check,
+                                    &mut used_fast_delta,
+                                )
+                            },
+                        )?;
+                        target_empty = b.graph().files.is_empty();
+                        single_report = r;
+                    }
+                }
             }
 
-            #[cfg(feature = "lang-rust")]
-            if rs_changed {
-                if let Some(ref mut b) = self.rust_builder {
-                    let r = b.apply_changes(
-                        &rs_upd,
-                        &rs_rem,
-                        &rs_upd_manifests,
-                        &rs_rem_manifests,
-                    )?;
-                    target_empty = b.graph().files.is_empty();
-                    target_ns = "rs";
-                    single_report = r;
-                }
-            } else if let Some(ref b) = self.rust_builder {
-                let n = b.graph().files.len() as u64;
-                combined.parse_reused_file_count += n;
-                combined.fully_reused_file_count += n;
-                combined
-                    .unchanged_reused_files
-                    .extend(b.graph().files.keys().cloned());
-            }
-
-            let mut touched = BTreeSet::new();
-            touched.extend(single_report.reparsed_files.iter().cloned());
-            touched.extend(single_report.reresolved_files.iter().cloned());
-            touched.extend(single_report.removed_files.iter().cloned());
-            let fallback_triggered = single_report.conservative_fallback_triggered;
             combined.merge_from(single_report);
 
             if target_empty {
@@ -740,81 +1124,10 @@ impl WorkspaceGraphBuilder {
                 }
             }
 
-            let mut delta_applied = false;
-            if !target_empty && !fallback_triggered && touched.len() <= 32 {
-                #[cfg(feature = "lang-python")]
-                if target_ns == "py" {
-                    if let Some(ref b) = self.py_builder {
-                        apply_partition_delta_to_graph(&mut self.graph, "py", b.graph(), &touched);
-                        delta_applied = true;
-                    }
-                }
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                if target_ns == "tsjs" {
-                    if let Some(ref b) = self.ts_js_builder {
-                        apply_partition_delta_to_graph(
-                            &mut self.graph,
-                            "tsjs",
-                            b.graph(),
-                            &touched,
-                        );
-                        delta_applied = true;
-                    }
-                }
-                #[cfg(feature = "lang-rust")]
-                if target_ns == "rs" {
-                    if let Some(ref b) = self.rust_builder {
-                        apply_partition_delta_to_graph(&mut self.graph, "rs", b.graph(), &touched);
-                        delta_applied = true;
-                    }
-                }
-            }
-
-            let mut exp_files = 0usize;
-            let mut exp_nodes = 0usize;
-            let mut exp_edges = 0usize;
-            let mut exp_unres = 0usize;
-            let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
-            #[cfg(feature = "lang-python")]
-            if let Some(ref b) = self.py_builder {
-                let g = b.graph();
-                exp_files += g.files.len();
-                exp_nodes += g.nodes.len();
-                exp_edges += g.edges.len();
-                exp_unres += g.unresolved_references.len();
-                parts.push(("py", g));
-            }
-            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-            if let Some(ref b) = self.ts_js_builder {
-                let g = b.graph();
-                exp_files += g.files.len();
-                exp_nodes += g.nodes.len();
-                exp_edges += g.edges.len();
-                exp_unres += g.unresolved_references.len();
-                parts.push(("tsjs", g));
-            }
-            #[cfg(feature = "lang-rust")]
-            if let Some(ref b) = self.rust_builder {
-                let g = b.graph();
-                exp_files += g.files.len();
-                exp_nodes += g.nodes.len();
-                exp_edges += g.edges.len();
-                exp_unres += g.unresolved_references.len();
-                parts.push(("rs", g));
-            }
-
-            let counts_match = delta_applied
-                && self.graph.files.len() == exp_files
-                && self.graph.nodes.len() == exp_nodes
-                && self.graph.edges.len() == exp_edges
-                && self.graph.unresolved_references.len() == exp_unres;
-
-            if !counts_match {
-                self.graph = merge_graph_irs(&parts)?;
-            }
             if let Some(nm) = next_manifests.take() {
                 self.manifests = nm;
             }
+            self.last_apply_used_fast_delta = used_fast_delta;
             return Ok(combined);
         }
 
@@ -1181,6 +1494,7 @@ impl WorkspaceGraphBuilder {
             ts_js_builder,
             #[cfg(feature = "lang-rust")]
             rust_builder,
+            last_apply_used_fast_delta: false,
         })
     }
 }
@@ -1227,7 +1541,6 @@ mod tests {
                 &BTreeSet::new(),
                 &upd_manifests,
                 &BTreeSet::new(),
-                true,
                 |_| {
                     Err(IrInvariantError::DanglingEdgeSource {
                         src: "injected_post_merge_failure".to_string(),

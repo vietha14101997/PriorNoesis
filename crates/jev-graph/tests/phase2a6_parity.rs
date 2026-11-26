@@ -88,6 +88,7 @@ fn export_graph_ir(
             "canonical_key": ck,
             "sig_hash": sig_hash,
             "source_file": n.file_path,
+            "start_line": n.start_line,
             "label": label,
             "language": lang,
             "is_module": is_mod,
@@ -121,6 +122,7 @@ fn export_graph_ir(
             "source": e.src,
             "target": e.dst,
             "relation": rel,
+            "site_line": e.provenance.site_line,
             "cross_file": sn.file_path != tn.file_path,
             "language": lang_for_path(&sn.file_path)
         }));
@@ -328,10 +330,16 @@ fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
             assert_eq!(rep["track1b_threshold_verdict"].as_str(), Some("HOLD"));
             assert_eq!(rep["track1b_audited"]["ground_truth_corroboration_used"].as_bool(), Some(true));
             assert!(
-                rep["track1b_audited"]["deviation_adjudication_counts"]["VERIFIED_GRAPHIFY_DEFECT"]
+                rep["track1b_audited"]["deviation_adjudication_counts"]["VERIFIED_GRAPHIFY_OMISSION"]
                     .as_u64()
                     .unwrap_or(0)
                     > 0
+            );
+            assert!(
+                rep["deviation_ledger"].as_array().unwrap().iter().any(|d| {
+                    d["adjudication"] == "VERIFIED_GRAPHIFY_OMISSION"
+                        && d["evidence"].as_str().is_some_and(|ev| ev.contains(":L"))
+                })
             );
         } else if matches!(name, "python_auth" | "ts_service") {
             assert!(sym_r >= 0.98, "{name} Track 1B symbol recall {sym_r} < 0.98");
@@ -536,8 +544,8 @@ fn p2a6_t35_t28b_comparator_anti_gaming_and_threshold_integrity() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["verdict"].as_str(), Some("PASS"));
-    assert_eq!(v["checks_passed"].as_u64(), Some(13));
-    assert_eq!(v["checks_total"].as_u64(), Some(13));
+    assert_eq!(v["checks_passed"].as_u64(), Some(15));
+    assert_eq!(v["checks_total"].as_u64(), Some(15));
 }
 
 #[test]
@@ -613,7 +621,8 @@ fn p2a6_e1_js_jsx_class_heritage_regression() {
     assert!(b.graph().unresolved_references.is_empty());
     assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
 
-    // (d) UnknownWildcard (`export * from './missing.js'` alongside missing Base) -> WildcardSourceUnavailable + fdeps
+    // (d) UnknownWildcard (`export * from './missing_ext.js'`) -> WildcardSourceUnavailable + waiter,
+    //     then create ONLY `missing_ext.js` without editing `sub.jsx` or `barrel.js` -> recovers Inherits!
     let mut upd_wc = BTreeMap::new();
     upd_wc.insert("barrel.js".to_string(), b"export * from './missing_ext.js';\nexport * from './b.js';\n".to_vec());
     srcs.extend(upd_wc.clone());
@@ -624,7 +633,50 @@ fn p2a6_e1_js_jsx_class_heritage_regression() {
             && u.raw_target == "ns.Base"
             && matches!(u.reason, UnresolvedRefReason::WildcardSourceUnavailable)
     }));
+    assert!(b.graph().dependencies.unresolved_module_waiters.values().any(|w| w.contains("barrel.js")));
     assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
+
+    // Create ONLY `missing_ext.js` (no edit to `sub.jsx` or `barrel.js`)
+    let mut upd_rec = BTreeMap::new();
+    upd_rec.insert("missing_ext.js".to_string(), b"export class Base { ping() { return 42; } }\n".to_vec());
+    srcs.extend(upd_rec.clone());
+    let rec_rep = b.apply_changes(&upd_rec, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(!rec_rep.reparsed_files.contains("sub.jsx"));
+    assert!(!rec_rep.reparsed_files.contains("barrel.js"));
+    assert!(b.graph().edges.iter().any(|e| {
+        e.src == "sub.jsx::Sub#class"
+            && e.dst == "missing_ext.js::Base#class"
+            && e.relation == RelationKind::Inherits
+    }));
+    assert!(b.graph().unresolved_references.is_empty());
+    assert!(b.graph().dependencies.unresolved_module_waiters.is_empty());
+    assert!(b.graph().dependencies.forward_deps.get("barrel.js").is_some_and(|d| d.contains("missing_ext.js")));
+    assert!(b.graph().dependencies.reverse_deps.get("missing_ext.js").is_some_and(|d| d.contains("barrel.js")));
+    assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
+
+    // Nested `lib/missing_ext.js` recovery + warm `GraphPublisher` CSR verification
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    std::fs::create_dir_all(ws.join("lib")).unwrap();
+    std::fs::write(ws.join("sub.jsx"), b"import * as ns from './barrel';\nexport class Sub extends ns.Base {}\n").unwrap();
+    std::fs::write(ws.join("barrel.js"), b"export * from './lib/missing_ext.js';\n").unwrap();
+    let pub1 = jev_graph::GraphPublisher::publish_worktree(&ws, &graphs, &jev_graph::PublishOptions::default()).unwrap();
+    assert!(matches!(pub1.outcome, jev_graph::PublishOutcome::Published { generation_id: 1, .. }));
+
+    std::fs::write(ws.join("lib/missing_ext.js"), b"export class Base { ping() { return 7; } }\n").unwrap();
+    let pub2 = jev_graph::GraphPublisher::publish_worktree(&ws, &graphs, &jev_graph::PublishOptions::default()).unwrap();
+    assert!(matches!(pub2.outcome, jev_graph::PublishOutcome::Published { generation_id: 2, .. }));
+    use jev_graph::GraphIndexView;
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let view = jev_graph::OwnedCsrView::open_latest(&layout).unwrap();
+    let sub_nr = view.lookup_symbol("sub.jsx::Sub#class").unwrap();
+    let base_nr = view.lookup_symbol("lib/missing_ext.js::Base#class").unwrap();
+    let found_inherits = view
+        .outgoing_edges(sub_nr.id)
+        .iter()
+        .any(|e| e.dst == base_nr.id && e.relation == RelationKind::Inherits);
+    assert!(found_inherits, "warm GraphPublisher CSR must contain recovered Inherits edge");
 }
 
 #[test]
