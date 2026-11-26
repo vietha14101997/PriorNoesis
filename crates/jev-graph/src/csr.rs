@@ -354,6 +354,15 @@ pub enum SnapshotValidationError {
     CapabilityLengthMismatch { actual: usize, expected: usize },
     #[error("invalid FileKind {0}")]
     InvalidFileKind(u8),
+    #[error("file {file_id} ('{path}') has inconsistent kind={file_kind} (expected {expected_kind}) / capability language={capability_language} (expected {expected_language})")]
+    FileKindCapabilityMismatch {
+        file_id: usize,
+        path: String,
+        file_kind: u8,
+        expected_kind: u8,
+        capability_language: u8,
+        expected_language: u8,
+    },
     #[error("invalid FileCapability.{field} code {code}")]
     InvalidCapabilityCode { field: &'static str, code: u8 },
     #[error("invalid FileRecord.node_range for file {file_id}: {reason}")]
@@ -1016,6 +1025,24 @@ pub fn validate_framed_snapshot<'a>(
             unresolved_references: cap.unresolved_references.to_native(),
         };
         let _ = owned_cap.to_file_capability()?;
+        let expected_kind = FileKind::from_rel_path(path_str) as u8;
+        let expected_language = if expected_kind == (FileKind::Python as u8)
+            || expected_kind == (FileKind::PythonStub as u8)
+        {
+            1u8
+        } else {
+            0u8
+        };
+        if f.kind != expected_kind || owned_cap.language != expected_language {
+            return Err(SnapshotValidationError::FileKindCapabilityMismatch {
+                file_id: fid,
+                path: path_str.to_string(),
+                file_kind: f.kind,
+                expected_kind,
+                capability_language: owned_cap.language,
+                expected_language,
+            });
+        }
 
         let ns = f.node_range.0.to_native();
         let ne = f.node_range.1.to_native();

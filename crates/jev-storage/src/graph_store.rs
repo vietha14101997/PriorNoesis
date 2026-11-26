@@ -191,35 +191,114 @@ impl GraphWorktreeLayout {
 }
 
 #[cfg(unix)]
+fn open_dir_componentwise_nofollow(path: &Path) -> Result<std::os::unix::io::OwnedFd, StorageError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let slash = CString::new("/").expect("static slash");
+    let root_raw = unsafe {
+        libc::open(
+            slash.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(StorageError::Io(std::io::Error::last_os_error()));
+    }
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let mut depth = 0usize;
+
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(StorageError::UnsafePath(format!(
+                    "cache path {} contains unsupported path component",
+                    path.display()
+                )));
+            }
+            std::path::Component::Normal(seg) => {
+                let seg_c = CString::new(seg.as_bytes())
+                    .map_err(|_| StorageError::UnsafePath(path.display().to_string()))?;
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        seg_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw >= 0 {
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                    depth += 1;
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                let is_macos_os_alias = cfg!(target_os = "macos")
+                    && depth == 0
+                    && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+                    && matches!(seg.to_str(), Some("var" | "tmp" | "etc"));
+                if is_macos_os_alias {
+                    let priv_c = CString::new("private").expect("static private");
+                    let priv_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            priv_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if priv_raw < 0 {
+                        return Err(StorageError::Io(std::io::Error::last_os_error()));
+                    }
+                    let priv_fd = unsafe { OwnedFd::from_raw_fd(priv_raw) };
+                    let target_raw = unsafe {
+                        libc::openat(
+                            priv_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if target_raw < 0 {
+                        return Err(StorageError::Io(std::io::Error::last_os_error()));
+                    }
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
+                    depth += 2;
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || err.raw_os_error() == Some(libc::ENOTDIR)
+                {
+                    return Err(StorageError::UnsafePath(format!(
+                        "cache path {} traverses symlink or non-directory at '{}'",
+                        path.display(),
+                        seg.to_string_lossy()
+                    )));
+                }
+                return Err(StorageError::Io(err));
+            }
+        }
+    }
+
+    Ok(cur_fd)
+}
+
+#[cfg(unix)]
 fn open_worktree_leaf_nofollow(
     worktree_dir: &Path,
     subdir: Option<&str>,
     leaf_name: &str,
 ) -> Result<File, StorageError> {
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-    let wt_c = CString::new(worktree_dir.as_os_str().as_bytes())
-        .map_err(|_| StorageError::UnsafePath(worktree_dir.display().to_string()))?;
-    let wt_fd_raw = unsafe {
-        libc::open(
-            wt_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if wt_fd_raw < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
-            return Err(StorageError::UnsafePath(format!(
-                "worktree cache dir {} is a symlink or non-directory",
-                worktree_dir.display()
-            )));
-        }
-        return Err(StorageError::Io(err));
-    }
-    let wt_fd = unsafe { OwnedFd::from_raw_fd(wt_fd_raw) };
+    let wt_fd = open_dir_componentwise_nofollow(worktree_dir)?;
     let wt_file = unsafe { File::from_raw_fd(wt_fd.as_raw_fd()) };
     let wt_meta_res = wt_file.metadata();
     std::mem::forget(wt_file);
@@ -358,74 +437,176 @@ pub fn ensure_strict_private_dir(path: &Path) -> Result<(), StorageError> {
     }
     #[cfg(unix)]
     {
-        let mut cur = PathBuf::new();
-        for comp in path.components() {
-            cur.push(comp);
-            if matches!(
-                comp,
-                std::path::Component::Prefix(_) | std::path::Component::RootDir
-            ) {
-                continue;
-            }
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        // Allow OS-provided root aliases (e.g. /var -> /private/var on macOS) only if
-                        // we aren't inside a user-controlled cache leaf; fail closed on non-dir targets.
-                        if !cur.is_dir() {
-                            return Err(StorageError::UnsafePath(format!(
-                                "cache path component {} is a symlink to non-directory",
-                                cur.display()
-                            )));
-                        }
-                    } else if !meta.is_dir() {
-                        return Err(StorageError::UnsafePath(format!(
-                            "cache path component {} is not a directory",
-                            cur.display()
-                        )));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let mut builder = fs::DirBuilder::new();
-                    {
-                        use std::os::unix::fs::DirBuilderExt;
-                        builder.mode(0o700);
-                    }
-                    match builder.create(&cur) {
-                        Ok(()) => {}
-                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(ce) => return Err(StorageError::Io(ce)),
-                    }
-                }
-                Err(e) => return Err(StorageError::Io(e)),
-            }
-        }
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let meta = fs::symlink_metadata(path)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(StorageError::UnsafePath(format!(
-                    "target directory {} is not a real directory",
-                    path.display()
-                )));
-            }
-            let uid = unsafe { libc::geteuid() };
-            if meta.uid() != uid {
-                return Err(StorageError::UnsafePath(format!(
-                    "directory {} is not owned by current user",
-                    path.display()
-                )));
-            }
-            if (meta.mode() & 0o077) != 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-                let after = fs::symlink_metadata(path)?;
-                if (after.mode() & 0o077) != 0 {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+
+        let slash = CString::new("/").expect("static slash");
+        let root_raw = unsafe {
+            libc::open(
+                slash.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Err(StorageError::Io(std::io::Error::last_os_error()));
+        }
+        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        let mut depth = 0usize;
+
+        for comp in abs.components() {
+            match comp {
+                std::path::Component::RootDir | std::path::Component::CurDir => {}
+                std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
                     return Err(StorageError::UnsafePath(format!(
-                        "failed to enforce 0700 permissions on {}",
+                        "cache path {} contains unsupported path component",
                         path.display()
                     )));
                 }
+                std::path::Component::Normal(seg) => {
+                    let seg_c = CString::new(seg.as_bytes())
+                        .map_err(|_| StorageError::UnsafePath(path.display().to_string()))?;
+                    let next_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY
+                                | libc::O_DIRECTORY
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                        )
+                    };
+                    if next_raw >= 0 {
+                        cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                        depth += 1;
+                        continue;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    let is_macos_os_alias = cfg!(target_os = "macos")
+                        && depth == 0
+                        && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+                        && matches!(seg.to_str(), Some("var" | "tmp" | "etc"));
+                    if is_macos_os_alias {
+                        let priv_c = CString::new("private").expect("static private");
+                        let priv_raw = unsafe {
+                            libc::openat(
+                                cur_fd.as_raw_fd(),
+                                priv_c.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if priv_raw < 0 {
+                            return Err(StorageError::Io(std::io::Error::last_os_error()));
+                        }
+                        let priv_fd = unsafe { OwnedFd::from_raw_fd(priv_raw) };
+                        let target_raw = unsafe {
+                            libc::openat(
+                                priv_fd.as_raw_fd(),
+                                seg_c.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if target_raw < 0 {
+                            return Err(StorageError::Io(std::io::Error::last_os_error()));
+                        }
+                        cur_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
+                        depth += 2;
+                        continue;
+                    }
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        let mk_rc =
+                            unsafe { libc::mkdirat(cur_fd.as_raw_fd(), seg_c.as_ptr(), 0o700) };
+                        if mk_rc != 0 {
+                            let mk_err = std::io::Error::last_os_error();
+                            if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                                return Err(StorageError::Io(mk_err));
+                            }
+                        }
+                        let reopen_raw = unsafe {
+                            libc::openat(
+                                cur_fd.as_raw_fd(),
+                                seg_c.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if reopen_raw < 0 {
+                            let rerr = std::io::Error::last_os_error();
+                            if rerr.raw_os_error() == Some(libc::ELOOP)
+                                || rerr.raw_os_error() == Some(libc::ENOTDIR)
+                            {
+                                return Err(StorageError::UnsafePath(format!(
+                                    "cache path {} component '{}' is a symlink or non-directory",
+                                    path.display(),
+                                    seg.to_string_lossy()
+                                )));
+                            }
+                            return Err(StorageError::Io(rerr));
+                        }
+                        cur_fd = unsafe { OwnedFd::from_raw_fd(reopen_raw) };
+                        depth += 1;
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::ELOOP)
+                        || err.raw_os_error() == Some(libc::ENOTDIR)
+                    {
+                        return Err(StorageError::UnsafePath(format!(
+                            "cache path {} traverses symlink or non-directory at '{}'",
+                            path.display(),
+                            seg.to_string_lossy()
+                        )));
+                    }
+                    return Err(StorageError::Io(err));
+                }
+            }
+        }
+
+        let dir_file = unsafe { File::from_raw_fd(cur_fd.as_raw_fd()) };
+        let meta_res = dir_file.metadata();
+        std::mem::forget(dir_file);
+        let meta = meta_res?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(StorageError::UnsafePath(format!(
+                "target directory {} is not a real directory",
+                path.display()
+            )));
+        }
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(StorageError::UnsafePath(format!(
+                "directory {} is not owned by current user",
+                path.display()
+            )));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            let rc = unsafe { libc::fchmod(cur_fd.as_raw_fd(), 0o700) };
+            if rc != 0 {
+                return Err(StorageError::Io(std::io::Error::last_os_error()));
+            }
+            let dir_file2 = unsafe { File::from_raw_fd(cur_fd.as_raw_fd()) };
+            let after_res = dir_file2.metadata();
+            std::mem::forget(dir_file2);
+            let after = after_res?;
+            if (after.mode() & 0o077) != 0 {
+                return Err(StorageError::UnsafePath(format!(
+                    "failed to enforce 0700 permissions on {}",
+                    path.display()
+                )));
             }
         }
 
@@ -513,11 +694,8 @@ pub fn finalize_readonly_file(file: &File) -> Result<(), StorageError> {
 pub fn sync_dir(dir: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        opts.custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let d = opts.open(dir)?;
+        let fd = open_dir_componentwise_nofollow(dir)?;
+        let d = File::from(fd);
         d.sync_all()?;
         Ok(())
     }

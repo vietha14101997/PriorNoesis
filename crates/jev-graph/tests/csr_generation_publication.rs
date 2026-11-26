@@ -1627,9 +1627,21 @@ fn p2a4_h5_module_node_and_posting_target_validation() {
         Err(SnapshotValidationError::InvalidModuleNode { .. })
     ));
 
-    // 2) .pyi (FileKind::PythonStub) with 0 module nodes -> InvalidModuleNode
-    let mut s_stub_no_mod = base_snap.clone();
-    s_stub_no_mod.files[0].kind = 2; // FileKind::PythonStub
+    // 2) Genuine .pyi (FileKind::PythonStub + "python") with 0 module nodes -> InvalidModuleNode
+    let mut stub_sources = BTreeMap::new();
+    stub_sources.insert("stub.pyi".to_string(), b"def stub_fn() -> int: ...\n".to_vec());
+    let stub_builder = PythonGraphBuilder::build_full_from_map(&stub_sources).unwrap();
+    let mut s_stub_no_mod = compile_graph_ir_to_csr(
+        stub_builder.graph(),
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0x23u8; 16],
+            built_at_unix: 1,
+        },
+    )
+    .unwrap();
     for n in &mut s_stub_no_mod.nodes {
         n.is_file_node = false;
     }
@@ -1668,9 +1680,26 @@ fn p2a4_h5_module_node_and_posting_target_validation() {
         Err(SnapshotValidationError::InvalidModuleNode { .. })
     ));
 
-    // 5) Invalid posting target (FileKind::Unknown with 0 module nodes referenced by posting_file_ids)
+    // 5) Genuine non-Python validator fixture ("readme.txt", FileKind::Unknown, language="unknown",
+    //    0 module nodes, 1 posting targeting fid=0) -> InvalidPostings
     let mut s_bad_post = base_snap.clone();
+    let txt_path_off = s_bad_post.string_arena.len() as u32;
+    let txt_path = b"readme.txt";
+    s_bad_post.string_arena.extend_from_slice(txt_path);
+    s_bad_post.files.truncate(1);
+    s_bad_post.file_capabilities.truncate(1);
+    s_bad_post.files[0].path_off = txt_path_off;
+    s_bad_post.files[0].path_len = txt_path.len() as u16;
     s_bad_post.files[0].kind = 0; // FileKind::Unknown
+    s_bad_post.file_capabilities[0].language = 0; // "unknown"
+    let ns0 = s_bad_post.files[0].node_range.0 as usize;
+    let ne0 = s_bad_post.files[0].node_range.1 as usize;
+    s_bad_post.nodes = s_bad_post.nodes[ns0..ne0].to_vec();
+    s_bad_post.files[0].node_range = (0, s_bad_post.nodes.len() as u32);
+    s_bad_post.out_offsets = vec![0; s_bad_post.nodes.len() + 1];
+    s_bad_post.out_edges.clear();
+    s_bad_post.in_offsets = vec![0; s_bad_post.nodes.len() + 1];
+    s_bad_post.in_edges.clear();
     let term_off = s_bad_post.string_arena.len() as u32;
     s_bad_post.string_arena.extend_from_slice(b"zzz_post_term");
     s_bad_post.terms = vec![(term_off, 13)];
@@ -1679,18 +1708,27 @@ fn p2a4_h5_module_node_and_posting_target_validation() {
     s_bad_post.posting_file_ids = vec![0];
     s_bad_post.posting_scores_q16 = vec![100];
     let fn_ck_off = s_bad_post.string_arena.len() as u32;
-    let fn_ck = b"a.py::aa_not_mod#function";
+    let fn_ck = b"readme.txt::aa_not_mod#function";
     s_bad_post.string_arena.extend_from_slice(fn_ck);
     let fn_lbl_off = s_bad_post.string_arena.len() as u32;
     let fn_lbl = b"aa_not_mod";
     s_bad_post.string_arena.extend_from_slice(fn_lbl);
-    for n in &mut s_bad_post.nodes[s_bad_post.files[0].node_range.0 as usize..s_bad_post.files[0].node_range.1 as usize] {
-        if n.is_file_node {
-            n.is_file_node = false;
+    let mut prev_ok_ck_off = fn_ck_off;
+    for (idx, n) in s_bad_post.nodes.iter_mut().enumerate() {
+        n.is_file_node = false;
+        if idx == 0 {
             n.canonical_key_off = fn_ck_off;
             n.canonical_key_len = fn_ck.len() as u16;
             n.label_off = fn_lbl_off;
             n.label_len = fn_lbl.len() as u16;
+            prev_ok_ck_off = fn_ck_off;
+        } else {
+            let ck_s = format!("readme.txt::zz_sym_{idx}#function");
+            let off = s_bad_post.string_arena.len() as u32;
+            s_bad_post.string_arena.extend_from_slice(ck_s.as_bytes());
+            n.canonical_key_off = off;
+            n.canonical_key_len = ck_s.len() as u16;
+            let _ = prev_ok_ck_off;
         }
     }
     let b5 = reframe_with_valid_outer_checksums(s_bad_post);
@@ -1780,4 +1818,159 @@ fn p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot() {
 
     assert_eq!(fs::read(&layout.manifest_file).unwrap(), manifest_bytes);
     assert_eq!(fs::read(&snap_path).unwrap(), snap_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn p2a4_h4_r1_symlinked_cache_ancestor_rejected() {
+    use jev_storage::{ensure_strict_private_dir, StorageError};
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let real_parent = tmp.path().join("real_parent");
+    let real_graphs = real_parent.join("graphs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+
+    // Valid control
+    GraphPublisher::publish_worktree(&ws, &real_graphs, &PublishOptions::default()).unwrap();
+    let real_layout = GraphPublisher::layout_for_worktree(&ws, &real_graphs).unwrap();
+    assert!(OwnedCsrView::open_latest(&real_layout).is_ok());
+
+    // 1) Symlinked graphs_dir
+    let link_graphs = tmp.path().join("link_graphs");
+    symlink(&real_graphs, &link_graphs).unwrap();
+    let link_layout = GraphPublisher::layout_for_worktree(&ws, &link_graphs).unwrap();
+    assert!(matches!(
+        OwnedCsrView::open_latest(&link_layout),
+        Err(GraphOpenError::Storage(StorageError::UnsafePath(_)))
+    ));
+    assert!(matches!(
+        unsafe { MmapCsrView::open_latest(&link_layout) },
+        Err(GraphOpenError::Storage(StorageError::UnsafePath(_)))
+    ));
+    assert!(matches!(
+        ensure_strict_private_dir(&link_graphs.join("nested")),
+        Err(StorageError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        GraphPublisher::publish_worktree(&ws, &link_graphs, &PublishOptions::default()),
+        Err(PublishError::Storage(StorageError::UnsafePath(_)))
+    ));
+
+    // 2) Symlinked parent-of-graphs_dir
+    let link_parent = tmp.path().join("link_parent");
+    symlink(&real_parent, &link_parent).unwrap();
+    let parent_link_graphs = link_parent.join("graphs");
+    let parent_link_layout = GraphPublisher::layout_for_worktree(&ws, &parent_link_graphs).unwrap();
+    assert!(matches!(
+        OwnedCsrView::open_latest(&parent_link_layout),
+        Err(GraphOpenError::Storage(StorageError::UnsafePath(_)))
+    ));
+    assert!(matches!(
+        ensure_strict_private_dir(&parent_link_graphs.join("nested")),
+        Err(StorageError::UnsafePath(_))
+    ));
+}
+
+#[test]
+fn p2a4_h5_r1_path_kind_capability_consistency_and_empty_postings() {
+    let mut py_sources = BTreeMap::new();
+    py_sources.insert("a.py".to_string(), b"def foo():\n    return 1\n".to_vec());
+    let py_builder = PythonGraphBuilder::build_full_from_map(&py_sources).unwrap();
+    let mut base_py = compile_graph_ir_to_csr(
+        py_builder.graph(),
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0x55u8; 16],
+            built_at_unix: 1,
+        },
+    )
+    .unwrap();
+    base_py.terms.clear();
+    base_py.term_idf_q16.clear();
+    base_py.posting_offsets = vec![0];
+    base_py.posting_file_ids.clear();
+    base_py.posting_scores_q16.clear();
+
+    // 1) "a.py" + FileKind::Unknown (0) + language="python" (1) + 0 module nodes + empty postings
+    let mut c1 = base_py.clone();
+    c1.files[0].kind = 0;
+    let fn_ck_off = c1.string_arena.len() as u32;
+    let fn_ck = b"a.py::aa_fn#function";
+    c1.string_arena.extend_from_slice(fn_ck);
+    let fn_lbl_off = c1.string_arena.len() as u32;
+    let fn_lbl = b"aa_fn";
+    c1.string_arena.extend_from_slice(fn_lbl);
+    for n in &mut c1.nodes {
+        if n.is_file_node {
+            n.is_file_node = false;
+            n.canonical_key_off = fn_ck_off;
+            n.canonical_key_len = fn_ck.len() as u16;
+            n.label_off = fn_lbl_off;
+            n.label_len = fn_lbl.len() as u16;
+        }
+    }
+    let b1 = reframe_with_valid_outer_checksums(c1);
+    assert!(matches!(
+        validate_framed_snapshot(&b1, None),
+        Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
+    ));
+
+    // 2) "a.py" + FileKind::Python (1) + language="unknown" (0) + empty postings
+    let mut c2 = base_py.clone();
+    c2.file_capabilities[0].language = 0;
+    let b2 = reframe_with_valid_outer_checksums(c2);
+    assert!(matches!(
+        validate_framed_snapshot(&b2, None),
+        Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
+    ));
+
+    // 3) "a.py" + FileKind::PythonStub (2) + language="python" (1) + empty postings
+    let mut c3 = base_py.clone();
+    c3.files[0].kind = 2;
+    let b3 = reframe_with_valid_outer_checksums(c3);
+    assert!(matches!(
+        validate_framed_snapshot(&b3, None),
+        Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
+    ));
+
+    // 4) "readme.txt" + FileKind::Unknown (0) + language="python" (1) + empty postings
+    let mut c4 = base_py.clone();
+    let txt_off = c4.string_arena.len() as u32;
+    let txt = b"readme.txt";
+    c4.string_arena.extend_from_slice(txt);
+    c4.files[0].path_off = txt_off;
+    c4.files[0].path_len = txt.len() as u16;
+    c4.files[0].kind = 0;
+    c4.file_capabilities[0].language = 1;
+    let b4 = reframe_with_valid_outer_checksums(c4);
+    assert!(matches!(
+        validate_framed_snapshot(&b4, None),
+        Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
+    ));
+
+    // 5) Positive controls: genuine .py and genuine .pyi pass
+    let b_ok_py = reframe_with_valid_outer_checksums(base_py);
+    assert!(validate_framed_snapshot(&b_ok_py, None).is_ok());
+
+    let mut stub_sources = BTreeMap::new();
+    stub_sources.insert("stub.pyi".to_string(), b"def stub_fn() -> int: ...\n".to_vec());
+    let stub_builder = PythonGraphBuilder::build_full_from_map(&stub_sources).unwrap();
+    let stub_snap = compile_graph_ir_to_csr(
+        stub_builder.graph(),
+        CsrHeaderMetadata {
+            generation_id: 2,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0x66u8; 16],
+            built_at_unix: 2,
+        },
+    )
+    .unwrap();
+    let (b_ok_stub, _) = serialize_framed_snapshot(&stub_snap).unwrap();
+    assert!(validate_framed_snapshot(&b_ok_stub, None).is_ok());
 }
