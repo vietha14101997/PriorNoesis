@@ -27,6 +27,7 @@
     {"file": "billing_service.py", "name": "zero_money", "language": "python", "community": "billing"}
   ],
   "edges": [
+    {"source": "auth_handler.py::<module>", "target": "auth_base.py::<module>", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "auth_handler.py::<module>", "target": "auth_base.py::BaseAuthenticator", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "auth_handler.py::<module>", "target": "auth_base.py::TokenError", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "auth_handler.py::<module>", "target": "auth_base.py::format_claim", "relation": "imports_from", "cross_file": true, "language": "python"},
@@ -38,6 +39,7 @@
     {"source": "auth_handler.py::login_user", "target": "auth_handler.py::JwtAuthenticator.authenticate", "relation": "calls", "cross_file": false, "language": "python"},
     {"source": "auth_handler.py::default_error", "target": "auth_base.py::TokenError", "relation": "calls", "cross_file": true, "language": "python"},
     {"source": "auth_handler.py::default_error", "target": "auth_base.py::TokenError", "relation": "references", "cross_file": true, "language": "python"},
+    {"source": "billing_service.py::<module>", "target": "billing_base.py::<module>", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "billing_service.py::<module>", "target": "billing_base.py::BasePricer", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "billing_service.py::<module>", "target": "billing_base.py::Money", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "billing_service.py::<module>", "target": "billing_base.py::round_cents", "relation": "imports_from", "cross_file": true, "language": "python"},

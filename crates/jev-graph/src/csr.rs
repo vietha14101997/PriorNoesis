@@ -6,14 +6,14 @@ use crate::{
 use jev_symbol::{Fingerprint, NodeId, SymbolKey};
 use rkyv::rancor;
 use rkyv::util::AlignedVec;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
 pub const JEVIDX_FORMAT_VERSION: u32 = 2;
 pub const PREAMBLE_SIZE: usize = 128;
 pub const MAX_POSTING_SCORE_Q16: u16 = 65_520;
-pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 3;
+pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 4;
 pub const MAX_SNAPSHOT_BYTES: u64 = (u32::MAX as u64) + 128 * 1024 * 1024;
 pub const PHASE_2A4_ABI_SCHEMA_VER_1: u32 = 1 << 8;
 
@@ -624,8 +624,12 @@ pub fn compile_graph_ir_to_csr_with_communities(
     let mut nodes: Vec<NodeRecord> = Vec::with_capacity(ir.nodes.len());
     let mut key_to_node_id: BTreeMap<&str, u32> = BTreeMap::new();
     let mut comm_member_counts: Vec<usize> = vec![0usize; expected_comm_count as usize];
-    let mut lowered_node_keys: Vec<String> = Vec::with_capacity(ir.nodes.len());
-    let mut lowered_node_cids: Vec<u32> = Vec::with_capacity(ir.nodes.len());
+    let mut lowered_node_cids: Vec<u32> = Vec::with_capacity(if communities.is_some() { ir.nodes.len() } else { 0 });
+    let mut ast_adj: Vec<Vec<u32>> = if communities.is_some() {
+        vec![Vec::new(); ir.nodes.len()]
+    } else {
+        Vec::new()
+    };
 
     // Group nodes by file_path (BTreeMap ensures sorted canonical_key order within each file).
     let mut nodes_by_file: BTreeMap<&str, Vec<&crate::ir::IrNode>> = BTreeMap::new();
@@ -647,6 +651,12 @@ pub fn compile_graph_ir_to_csr_with_communities(
         file_capabilities.push(cap);
 
         let start_node = checked_u32(nodes.len(), "nodes")?;
+        let mut vote_module_cid: Option<u32> = None;
+        let mut vote_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut module_nid: Option<u32> = None;
+        let mut by_qname: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut by_name: BTreeMap<&str, u32> = BTreeMap::new();
+
         if let Some(file_nodes) = nodes_by_file.get(rel_path.as_str()) {
             for ir_node in file_nodes {
                 let nid = checked_u32(nodes.len(), "nodes")?;
@@ -687,8 +697,15 @@ pub fn compile_graph_ir_to_csr_with_communities(
                         )));
                     }
                     comm_member_counts[(cid - 1) as usize] += 1;
-                    lowered_node_keys.push(ir_node.canonical_key.clone());
                     lowered_node_cids.push(cid);
+                    if is_file_node {
+                        vote_module_cid = Some(cid);
+                        module_nid = Some(nid);
+                    } else {
+                        *vote_counts.entry(cid).or_insert(0) += 1;
+                        by_qname.insert(ir_node.qualified_name.as_str(), nid);
+                        by_name.entry(ir_node.name.as_str()).or_insert(nid);
+                    }
                     cid
                 } else {
                     0
@@ -708,6 +725,26 @@ pub fn compile_graph_ir_to_csr_with_communities(
                     is_file_node,
                 });
                 key_to_node_id.insert(ir_node.canonical_key.as_str(), nid);
+            }
+
+            if communities.is_some() {
+                for (offset, ir_node) in file_nodes.iter().enumerate() {
+                    if ir_node.identity_kind == NodeIdentityKind::Module {
+                        continue;
+                    }
+                    let nid = start_node + offset as u32;
+                    let parent_nid = ir_node
+                        .container
+                        .as_deref()
+                        .and_then(|c| by_qname.get(c).copied().or_else(|| by_name.get(c).copied()))
+                        .or(module_nid);
+                    if let Some(p) = parent_nid {
+                        if p != nid {
+                            ast_adj[p as usize].push(nid);
+                            ast_adj[nid as usize].push(p);
+                        }
+                    }
+                }
             }
         }
         let end_node = checked_u32(nodes.len(), "nodes")?;
@@ -734,6 +771,34 @@ pub fn compile_graph_ir_to_csr_with_communities(
                         rel_path, cid, expected_comm_count
                     )));
                 }
+                let expected_cid = if vote_counts.is_empty() {
+                    vote_module_cid.unwrap_or(0)
+                } else {
+                    let mut best_cid = 0u32;
+                    let mut best_cnt = 0usize;
+                    for (&vcid, &cnt) in &vote_counts {
+                        let is_better = if cnt != best_cnt {
+                            cnt > best_cnt
+                        } else if Some(vcid) == vote_module_cid {
+                            true
+                        } else if Some(best_cid) == vote_module_cid {
+                            false
+                        } else {
+                            vcid < best_cid
+                        };
+                        if is_better {
+                            best_cid = vcid;
+                            best_cnt = cnt;
+                        }
+                    }
+                    best_cid
+                };
+                if cid != expected_cid {
+                    return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                        "file '{}' community_id {} != expected majority-vote {}",
+                        rel_path, cid, expected_cid
+                    )));
+                }
                 cid
             }
         } else {
@@ -748,41 +813,13 @@ pub fn compile_graph_ir_to_csr_with_communities(
         });
     }
 
-    if let Some(ca) = communities {
+    if communities.is_some() {
         for (idx, &cnt) in comm_member_counts.iter().enumerate() {
             if cnt == 0 {
                 return Err(CsrBuildError::InvalidCommunityAssignment(format!(
                     "declared community {} has zero assigned nodes",
                     idx + 1
                 )));
-            }
-        }
-        if !nodes.is_empty() {
-            let (proj_keys, proj_graph, _) = crate::leiden::project_graph_ir(ir)
-                .map_err(|e| CsrBuildError::InvalidCommunityAssignment(e.to_string()))?;
-            if proj_keys != lowered_node_keys {
-                return Err(CsrBuildError::InvalidCommunityAssignment(
-                    "projected canonical node order diverged from CSR lowering".to_string(),
-                ));
-            }
-            if !crate::leiden::verify_connected_communities(&proj_graph, &lowered_node_cids) {
-                return Err(CsrBuildError::InvalidCommunityAssignment(
-                    "community assignment contains a disconnected community".to_string(),
-                ));
-            }
-            let expected_file_cids = crate::leiden::compute_file_communities_majority_vote(
-                ir,
-                &proj_keys,
-                &lowered_node_cids,
-            );
-            for (rel_path, &expected_cid) in &expected_file_cids {
-                let actual_cid = ca.file_communities.get(rel_path).copied().unwrap_or(0);
-                if actual_cid != expected_cid {
-                    return Err(CsrBuildError::InvalidCommunityAssignment(format!(
-                        "file '{}' community_id {} != expected majority-vote {}",
-                        rel_path, actual_cid, expected_cid
-                    )));
-                }
             }
         }
     }
@@ -803,6 +840,53 @@ pub fn compile_graph_ir_to_csr_with_communities(
         let line = edge.provenance.site_line;
         out_buckets[src_id as usize].insert((dst_id, rel_u8, conf_u8, line));
         in_buckets[dst_id as usize].insert((src_id, rel_u8, conf_u8, line));
+    }
+
+    if communities.is_some() && !nodes.is_empty() {
+        let mut comm_members: Vec<Vec<u32>> = vec![Vec::new(); expected_comm_count as usize];
+        for (u, &cid) in lowered_node_cids.iter().enumerate() {
+            comm_members[(cid - 1) as usize].push(u as u32);
+        }
+        let mut visited = vec![false; node_count];
+        let mut queue = VecDeque::new();
+        for members in &comm_members {
+            if members.len() <= 1 {
+                continue;
+            }
+            let start = members[0];
+            let target_cid = lowered_node_cids[start as usize];
+            visited[start as usize] = true;
+            queue.push_back(start);
+            let mut seen = 1usize;
+            while let Some(u) = queue.pop_front() {
+                for &v in &ast_adj[u as usize] {
+                    if lowered_node_cids[v as usize] == target_cid && !visited[v as usize] {
+                        visited[v as usize] = true;
+                        seen += 1;
+                        queue.push_back(v);
+                    }
+                }
+                for &(v, _, _, _) in &out_buckets[u as usize] {
+                    if lowered_node_cids[v as usize] == target_cid && !visited[v as usize] {
+                        visited[v as usize] = true;
+                        seen += 1;
+                        queue.push_back(v);
+                    }
+                }
+                for &(v, _, _, _) in &in_buckets[u as usize] {
+                    if lowered_node_cids[v as usize] == target_cid && !visited[v as usize] {
+                        visited[v as usize] = true;
+                        seen += 1;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            if seen != members.len() {
+                return Err(CsrBuildError::InvalidCommunityAssignment(
+                    "community assignment contains a disconnected community".to_string(),
+                ));
+            }
+        }
     }
 
     let mut out_offsets = Vec::with_capacity(node_count + 1);

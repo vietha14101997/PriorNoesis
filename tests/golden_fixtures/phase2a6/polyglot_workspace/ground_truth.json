@@ -34,6 +34,7 @@
     {"file": "rs/src/worker.rs", "name": "execute_job", "language": "rust", "community": "rs_worker"}
   ],
   "edges": [
+    {"source": "py/api.py::<module>", "target": "py/auth.py::<module>", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "py/api.py::<module>", "target": "py/auth.py::Policy", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "py/api.py::<module>", "target": "py/auth.py::normalize_key", "relation": "imports_from", "cross_file": true, "language": "python"},
     {"source": "py/api.py::AuthGuard", "target": "py/auth.py::Policy", "relation": "inherits", "cross_file": true, "language": "python"},

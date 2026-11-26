@@ -373,25 +373,31 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
         }
         check_overflow_bound(m, g_num, g_den)?;
 
-        // Phase 1: Fast Local Moving (deterministic FIFO queue)
+        // Phase 1: Fast Local Moving (deterministic FIFO queue, dense Vecs)
         let mut comm = cur_part.clone();
-        let mut sigma: BTreeMap<usize, i128> = BTreeMap::new();
-        let mut comm_members: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        let mut max_comm_id = 0usize;
+        let mut max_comm_id = comm.iter().copied().max().unwrap_or(0);
+        let init_cap = max_comm_id + 1;
+        let mut sigma: Vec<i128> = vec![0i128; init_cap];
+        let mut comm_members: Vec<Vec<usize>> = vec![Vec::new(); init_cap];
+        let mut comm_min: Vec<usize> = vec![usize::MAX; init_cap];
         for i in 0..cur_n {
             let c = comm[i];
-            max_comm_id = max_comm_id.max(c);
-            let s = sigma.entry(c).or_insert(0);
-            *s = s
+            sigma[c] = sigma[c]
                 .checked_add(deg[i])
                 .ok_or(LeidenError::ArithmeticOverflow("init sigma"))?;
-            comm_members.entry(c).or_default().insert(i);
+            comm_members[c].push(i);
+            comm_min[c] = comm_min[c].min(i);
         }
 
         let mut in_queue = vec![true; cur_n];
         let mut queue: VecDeque<usize> = (0..cur_n).collect();
         let max_visits = cfg.max_passes_per_level.saturating_mul(cur_n.max(1));
         let mut visits = 0usize;
+
+        let mut k_to_val: Vec<i128> = vec![0i128; init_cap];
+        let mut k_to_stamp: Vec<u32> = vec![0u32; init_cap];
+        let mut k_to_touched: Vec<usize> = Vec::with_capacity(16);
+        let mut visit_stamp: u32 = 0;
 
         while let Some(u) = queue.pop_front() {
             if visits >= max_visits {
@@ -400,35 +406,49 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
             in_queue[u] = false;
             visits += 1;
 
+            visit_stamp = visit_stamp.wrapping_add(1);
+            if visit_stamp == 0 {
+                k_to_stamp.fill(0);
+                visit_stamp = 1;
+            }
+            k_to_touched.clear();
+
             let c_old = comm[u];
             let k_u = deg[u];
 
-            let mut k_to: BTreeMap<usize, i128> = BTreeMap::new();
-            k_to.insert(c_old, 0);
+            k_to_stamp[c_old] = visit_stamp;
+            k_to_val[c_old] = 0;
+            k_to_touched.push(c_old);
+
             for &(v, w) in &cur_adj[u] {
                 let cv = comm[v];
-                let entry = k_to.entry(cv).or_insert(0);
-                *entry = entry
-                    .checked_add(w)
-                    .ok_or(LeidenError::ArithmeticOverflow("k_to sum"))?;
+                if k_to_stamp[cv] != visit_stamp {
+                    k_to_stamp[cv] = visit_stamp;
+                    k_to_val[cv] = w;
+                    k_to_touched.push(cv);
+                } else {
+                    k_to_val[cv] = k_to_val[cv]
+                        .checked_add(w)
+                        .ok_or(LeidenError::ArithmeticOverflow("k_to sum"))?;
+                }
             }
 
-            let sigma_old = sigma[&c_old];
+            let sigma_old = sigma[c_old];
             let sigma_old_excl = sigma_old
                 .checked_sub(k_u)
                 .ok_or(LeidenError::ArithmeticOverflow("sigma_old - k_u"))?;
-            let old_score = eval_gain_i128(g_den, m, k_to[&c_old], g_num, k_u, sigma_old_excl)?;
+            let old_score = eval_gain_i128(g_den, m, k_to_val[c_old], g_num, k_u, sigma_old_excl)?;
 
             let mut best_c = c_old;
             let mut best_score = old_score;
-            let mut best_min = *comm_members[&c_old].iter().next().unwrap_or(&u);
+            let mut best_min = comm_min[c_old];
 
-            for (&c_cand, &k_uc) in &k_to {
+            for &c_cand in &k_to_touched {
                 if c_cand == c_old {
                     continue;
                 }
-                let sc = eval_gain_i128(g_den, m, k_uc, g_num, k_u, sigma[&c_cand])?;
-                let c_min = *comm_members[&c_cand].iter().next().unwrap_or(&usize::MAX);
+                let sc = eval_gain_i128(g_den, m, k_to_val[c_cand], g_num, k_u, sigma[c_cand])?;
+                let c_min = comm_min[c_cand];
                 if sc > best_score || (sc == best_score && best_c != c_old && c_min < best_min) {
                     best_score = sc;
                     best_c = c_cand;
@@ -437,34 +457,40 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
             }
 
             // Moving to a new empty singleton community has score 0.
-            if comm_members[&c_old].len() > 1 && 0 > best_score {
+            if comm_members[c_old].len() > 1 && 0 > best_score {
                 max_comm_id += 1;
                 best_score = 0;
                 best_c = max_comm_id;
+                sigma.push(0);
+                comm_members.push(Vec::new());
+                comm_min.push(usize::MAX);
+                k_to_val.push(0);
+                k_to_stamp.push(0);
             }
 
             if best_c != c_old && best_score > old_score {
-                let old_sig_new = sigma[&c_old]
+                let old_sig_new = sigma[c_old]
                     .checked_sub(k_u)
                     .ok_or(LeidenError::ArithmeticOverflow("remove u sigma"))?;
-                if let Some(mset) = comm_members.get_mut(&c_old) {
-                    mset.remove(&u);
-                    if mset.is_empty() {
-                        comm_members.remove(&c_old);
-                        sigma.remove(&c_old);
-                    } else {
-                        sigma.insert(c_old, old_sig_new);
+                if let Some(pos) = comm_members[c_old].iter().position(|&x| x == u) {
+                    comm_members[c_old].swap_remove(pos);
+                }
+                if comm_members[c_old].is_empty() {
+                    sigma[c_old] = 0;
+                    comm_min[c_old] = usize::MAX;
+                } else {
+                    sigma[c_old] = old_sig_new;
+                    if u == comm_min[c_old] {
+                        comm_min[c_old] =
+                            comm_members[c_old].iter().copied().min().unwrap_or(usize::MAX);
                     }
                 }
                 comm[u] = best_c;
-                let new_sig = sigma
-                    .get(&best_c)
-                    .copied()
-                    .unwrap_or(0)
+                sigma[best_c] = sigma[best_c]
                     .checked_add(k_u)
                     .ok_or(LeidenError::ArithmeticOverflow("add u sigma"))?;
-                sigma.insert(best_c, new_sig);
-                comm_members.entry(best_c).or_default().insert(u);
+                comm_members[best_c].push(u);
+                comm_min[best_c] = comm_min[best_c].min(u);
 
                 for &(v, _) in &cur_adj[u] {
                     if comm[v] != best_c && !in_queue[v] {
@@ -476,11 +502,12 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
         }
 
         // Canonicalize Phase-1 partition
-        let mut p1_by_id: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut p1_by_id: Vec<Vec<usize>> = vec![Vec::new(); sigma.len()];
         for (i, &cid) in comm.iter().enumerate() {
-            p1_by_id.entry(cid).or_default().push(i);
+            p1_by_id[cid].push(i);
         }
-        let mut p1_sorted: Vec<Vec<usize>> = p1_by_id.into_values().collect();
+        let mut p1_sorted: Vec<Vec<usize>> =
+            p1_by_id.into_iter().filter(|g| !g.is_empty()).collect();
         p1_sorted.sort_by_key(|g| g[0]);
 
         if p1_sorted.len() == cur_n {
@@ -493,60 +520,82 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
             break;
         }
 
-        // Phase 2: Refinement within each Phase-1 community P (deterministic theta -> 0+)
+        // Phase 2: Refinement within each Phase-1 community P (deterministic theta -> 0+, dense Vecs)
         let mut ref_comm: Vec<usize> = (0..cur_n).collect();
-        let mut ref_members: BTreeMap<usize, BTreeSet<usize>> =
-            (0..cur_n).map(|i| (i, BTreeSet::from([i]))).collect();
-        let mut ref_sigma: BTreeMap<usize, i128> =
-            (0..cur_n).map(|i| (i, deg[i])).collect();
-        let mut ref_min: BTreeMap<usize, usize> = (0..cur_n).map(|i| (i, i)).collect();
+        let mut ref_size: Vec<usize> = vec![1usize; cur_n];
+        let mut ref_sigma: Vec<i128> = deg.clone();
+        let mut ref_min: Vec<usize> = (0..cur_n).collect();
+        let mut in_p_stamp: Vec<u32> = vec![0u32; cur_n];
+        let mut p_stamp: u32 = 0;
+        let mut e_in_p: Vec<i128> = vec![0i128; cur_n];
+        let mut cut_in_p: Vec<i128> = vec![0i128; cur_n];
+        let mut k_ut_val: Vec<i128> = vec![0i128; cur_n];
+        let mut k_ut_stamp: Vec<u32> = vec![0u32; cur_n];
+        let mut k_ut_touched: Vec<usize> = Vec::with_capacity(16);
+        let mut ut_stamp: u32 = 0;
 
         for members in &p1_sorted {
             if members.len() <= 1 {
                 continue;
             }
-            let member_set: BTreeSet<usize> = members.iter().copied().collect();
-            let mut sigma_p = 0i128;
-            let mut e_in_p: BTreeMap<usize, i128> = BTreeMap::new();
-            let mut cut_in_p: BTreeMap<usize, i128> = BTreeMap::new();
+            p_stamp = p_stamp.wrapping_add(1);
+            if p_stamp == 0 {
+                in_p_stamp.fill(0);
+                p_stamp = 1;
+            }
+            for &u in members {
+                in_p_stamp[u] = p_stamp;
+            }
 
+            let mut sigma_p = 0i128;
             for &u in members {
                 sigma_p = sigma_p
                     .checked_add(deg[u])
                     .ok_or(LeidenError::ArithmeticOverflow("sigma_P"))?;
                 let mut eu = 0i128;
                 for &(v, w) in &cur_adj[u] {
-                    if member_set.contains(&v) {
+                    if in_p_stamp[v] == p_stamp {
                         eu = eu
                             .checked_add(w)
                             .ok_or(LeidenError::ArithmeticOverflow("E(u, P)"))?;
                     }
                 }
-                e_in_p.insert(u, eu);
-                cut_in_p.insert(u, eu);
+                e_in_p[u] = eu;
+                cut_in_p[u] = eu;
             }
 
             for &u in members {
                 let su = ref_comm[u];
-                if ref_members.get(&su).map_or(0, BTreeSet::len) != 1 {
+                if ref_size[su] != 1 {
                     continue;
                 }
                 let rest_u = sigma_p
                     .checked_sub(deg[u])
                     .ok_or(LeidenError::ArithmeticOverflow("sigma_P - deg[u]"))?;
-                if !check_well_connected_i128(g_den, m, e_in_p[&u], g_num, deg[u], rest_u)? {
+                if !check_well_connected_i128(g_den, m, e_in_p[u], g_num, deg[u], rest_u)? {
                     continue;
                 }
 
-                let mut k_u_t: BTreeMap<usize, i128> = BTreeMap::new();
+                ut_stamp = ut_stamp.wrapping_add(1);
+                if ut_stamp == 0 {
+                    k_ut_stamp.fill(0);
+                    ut_stamp = 1;
+                }
+                k_ut_touched.clear();
+
                 for &(v, w) in &cur_adj[u] {
-                    if member_set.contains(&v) {
+                    if in_p_stamp[v] == p_stamp {
                         let tv = ref_comm[v];
                         if tv != su {
-                            let entry = k_u_t.entry(tv).or_insert(0);
-                            *entry = entry
-                                .checked_add(w)
-                                .ok_or(LeidenError::ArithmeticOverflow("k(u, T)"))?;
+                            if k_ut_stamp[tv] != ut_stamp {
+                                k_ut_stamp[tv] = ut_stamp;
+                                k_ut_val[tv] = w;
+                                k_ut_touched.push(tv);
+                            } else {
+                                k_ut_val[tv] = k_ut_val[tv]
+                                    .checked_add(w)
+                                    .ok_or(LeidenError::ArithmeticOverflow("k(u, T)"))?;
+                            }
                         }
                     }
                 }
@@ -555,20 +604,21 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
                 let mut best_gain: i128 = 0;
                 let mut best_tmin: usize = usize::MAX;
 
-                for (&t, &w_ut) in &k_u_t {
+                for &t in &k_ut_touched {
+                    let w_ut = k_ut_val[t];
                     if w_ut <= 0 {
                         continue;
                     }
-                    let sig_t = ref_sigma[&t];
+                    let sig_t = ref_sigma[t];
                     let rest_t = sigma_p
                         .checked_sub(sig_t)
                         .ok_or(LeidenError::ArithmeticOverflow("sigma_P - sigma_T"))?;
-                    if !check_well_connected_i128(g_den, m, cut_in_p[&t], g_num, sig_t, rest_t)? {
+                    if !check_well_connected_i128(g_den, m, cut_in_p[t], g_num, sig_t, rest_t)? {
                         continue;
                     }
                     let gain = eval_gain_i128(g_den, m, w_ut, g_num, deg[u], sig_t)?;
                     if gain > 0 {
-                        let tmin = ref_min[&t];
+                        let tmin = ref_min[t];
                         if best_t.is_none()
                             || gain > best_gain
                             || (gain == best_gain && tmin < best_tmin)
@@ -581,39 +631,33 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
                 }
 
                 if let Some(bt) = best_t {
-                    let w_ut = k_u_t[&bt];
+                    let w_ut = k_ut_val[bt];
                     let two_w_ut = w_ut
                         .checked_mul(2)
                         .ok_or(LeidenError::ArithmeticOverflow("2 * w_ut"))?;
-                    let new_cut = cut_in_p[&bt]
-                        .checked_add(e_in_p[&u])
+                    let new_cut = cut_in_p[bt]
+                        .checked_add(e_in_p[u])
                         .and_then(|v| v.checked_sub(two_w_ut))
                         .ok_or(LeidenError::ArithmeticOverflow("cut_in_P update"))?;
-                    cut_in_p.insert(bt, new_cut);
-                    cut_in_p.remove(&su);
+                    cut_in_p[bt] = new_cut;
 
                     ref_comm[u] = bt;
-                    if let Some(mset) = ref_members.get_mut(&bt) {
-                        mset.insert(u);
-                    }
-                    ref_members.remove(&su);
-                    let new_sig = ref_sigma[&bt]
+                    ref_size[bt] += 1;
+                    ref_size[su] = 0;
+                    ref_sigma[bt] = ref_sigma[bt]
                         .checked_add(deg[u])
                         .ok_or(LeidenError::ArithmeticOverflow("ref_sigma update"))?;
-                    ref_sigma.insert(bt, new_sig);
-                    ref_sigma.remove(&su);
-                    let new_min = ref_min[&bt].min(u);
-                    ref_min.insert(bt, new_min);
-                    ref_min.remove(&su);
+                    ref_min[bt] = ref_min[bt].min(u);
                 }
             }
         }
 
-        let mut ref_by_id: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut ref_by_id: Vec<Vec<usize>> = vec![Vec::new(); cur_n];
         for (i, &cid) in ref_comm.iter().enumerate() {
-            ref_by_id.entry(cid).or_default().push(i);
+            ref_by_id[cid].push(i);
         }
-        let mut ref_sorted: Vec<Vec<usize>> = ref_by_id.into_values().collect();
+        let mut ref_sorted: Vec<Vec<usize>> =
+            ref_by_id.into_iter().filter(|g| !g.is_empty()).collect();
         ref_sorted.sort_by_key(|g| g[0]);
         let next_n = ref_sorted.len();
 
@@ -692,6 +736,49 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
     Ok(connected_part)
 }
 
+fn community_modularity_contrib_i128(
+    graph: &LeidenGraph,
+    deg: &[i128],
+    m: i128,
+    members: &[usize],
+    g_num: i128,
+    g_den: i128,
+) -> Result<i128, LeidenError> {
+    let member_set: BTreeSet<usize> = members.iter().copied().collect();
+    let mut sigma = 0i128;
+    let mut two_ein = 0i128;
+    for &u in members {
+        sigma = sigma
+            .checked_add(deg[u])
+            .ok_or(LeidenError::ArithmeticOverflow("split_contrib sigma"))?;
+        let self_two = graph.self_loops[u]
+            .checked_mul(2)
+            .ok_or(LeidenError::ArithmeticOverflow("split_contrib 2*self"))?;
+        two_ein = two_ein
+            .checked_add(self_two)
+            .ok_or(LeidenError::ArithmeticOverflow("split_contrib self_ein"))?;
+        for &(v, w) in &graph.adj[u] {
+            if member_set.contains(&v) {
+                two_ein = two_ein
+                    .checked_add(w)
+                    .ok_or(LeidenError::ArithmeticOverflow("split_contrib ein"))?;
+            }
+        }
+    }
+    let t1 = g_den
+        .checked_mul(m)
+        .and_then(|v| v.checked_mul(two_ein))
+        .ok_or(LeidenError::ArithmeticOverflow("split_contrib t1"))?;
+    let sig2 = sigma
+        .checked_mul(sigma)
+        .ok_or(LeidenError::ArithmeticOverflow("split_contrib sigma^2"))?;
+    let t2 = g_num
+        .checked_mul(sig2)
+        .ok_or(LeidenError::ArithmeticOverflow("split_contrib t2"))?;
+    t1.checked_sub(t2)
+        .ok_or(LeidenError::ArithmeticOverflow("split_contrib sub"))
+}
+
 fn split_oversized_communities(
     graph: &LeidenGraph,
     mut partition: Vec<usize>,
@@ -699,6 +786,17 @@ fn split_oversized_communities(
     depth: usize,
 ) -> Result<Vec<usize>, LeidenError> {
     if depth >= cfg.max_split_depth || graph.node_count == 0 {
+        return Ok(partition);
+    }
+    let deg = graph.node_degrees()?;
+    let mut m = 0i128;
+    for &d in &deg {
+        m = m
+            .checked_add(d)
+            .ok_or(LeidenError::ArithmeticOverflow("split_oversized M"))?;
+    }
+    check_overflow_bound(m, cfg.gamma_num, cfg.gamma_den)?;
+    if m == 0 {
         return Ok(partition);
     }
     let limit = 10usize.max(graph.node_count / 4);
@@ -757,9 +855,38 @@ fn split_oversized_communities(
             }
             next_cid += 1;
         } else {
-            any_split = true;
-            for sg in sub_groups.into_values() {
-                for u in sg {
+            let base_contrib = community_modularity_contrib_i128(
+                graph,
+                &deg,
+                m,
+                &members,
+                cfg.gamma_num,
+                cfg.gamma_den,
+            )?;
+            let mut split_contrib = 0i128;
+            for sg in sub_groups.values() {
+                let c = community_modularity_contrib_i128(
+                    graph,
+                    &deg,
+                    m,
+                    sg,
+                    cfg.gamma_num,
+                    cfg.gamma_den,
+                )?;
+                split_contrib = split_contrib
+                    .checked_add(c)
+                    .ok_or(LeidenError::ArithmeticOverflow("split_contrib sum"))?;
+            }
+            if split_contrib > base_contrib {
+                any_split = true;
+                for sg in sub_groups.into_values() {
+                    for u in sg {
+                        updated[u] = next_cid;
+                    }
+                    next_cid += 1;
+                }
+            } else {
+                for &u in &members {
                     updated[u] = next_cid;
                 }
                 next_cid += 1;
@@ -963,47 +1090,47 @@ pub(crate) fn compute_file_communities_majority_vote(
     canonical_node_keys: &[String],
     node_communities_vec: &[u32],
 ) -> BTreeMap<String, u32> {
+    let mut by_file: BTreeMap<&str, (Option<u32>, BTreeMap<u32, usize>)> = BTreeMap::new();
+    for (u, ck) in canonical_node_keys.iter().enumerate() {
+        let Some(ir_node) = ir.nodes.get(ck) else {
+            continue;
+        };
+        let entry = by_file
+            .entry(ir_node.file_path.as_str())
+            .or_insert_with(|| (None, BTreeMap::new()));
+        let cid = node_communities_vec[u];
+        if ir_node.identity_kind == NodeIdentityKind::Module {
+            entry.0 = Some(cid);
+        } else {
+            *entry.1.entry(cid).or_insert(0) += 1;
+        }
+    }
+
     let mut file_communities = BTreeMap::new();
     for rel_path in ir.files.keys() {
-        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut module_cid: Option<u32> = None;
-
-        for (u, ck) in canonical_node_keys.iter().enumerate() {
-            let Some(ir_node) = ir.nodes.get(ck) else {
-                continue;
-            };
-            if ir_node.file_path != *rel_path {
-                continue;
-            }
-            let cid = node_communities_vec[u];
-            if ir_node.identity_kind == NodeIdentityKind::Module {
-                module_cid = Some(cid);
-            } else {
-                *counts.entry(cid).or_insert(0) += 1;
-            }
-        }
-
-        let file_cid = if counts.is_empty() {
-            module_cid.unwrap_or(0)
-        } else {
-            let mut best_cid = 0u32;
-            let mut best_cnt = 0usize;
-            for (&cid, &cnt) in &counts {
-                let is_better = if cnt != best_cnt {
-                    cnt > best_cnt
-                } else if Some(cid) == module_cid {
-                    true
-                } else if Some(best_cid) == module_cid {
-                    false
-                } else {
-                    cid < best_cid
-                };
-                if is_better {
-                    best_cid = cid;
-                    best_cnt = cnt;
+        let file_cid = match by_file.get(rel_path.as_str()) {
+            None => 0,
+            Some((module_cid, counts)) if counts.is_empty() => module_cid.unwrap_or(0),
+            Some((module_cid, counts)) => {
+                let mut best_cid = 0u32;
+                let mut best_cnt = 0usize;
+                for (&cid, &cnt) in counts {
+                    let is_better = if cnt != best_cnt {
+                        cnt > best_cnt
+                    } else if Some(cid) == *module_cid {
+                        true
+                    } else if Some(best_cid) == *module_cid {
+                        false
+                    } else {
+                        cid < best_cid
+                    };
+                    if is_better {
+                        best_cid = cid;
+                        best_cnt = cnt;
+                    }
                 }
+                best_cid
             }
-            best_cid
         };
         file_communities.insert(rel_path.clone(), file_cid);
     }
@@ -1337,5 +1464,88 @@ mod tests {
         let p_iso = run_leiden_core(&iso, &LeidenConfig::default()).unwrap();
         assert_eq!(p_iso, vec![0, 1, 2, 3, 4]);
         assert!(verify_connected_communities(&iso, &p_iso));
+    }
+
+    #[test]
+    fn community_modularity_contrib_delta_matches_full_modularity() {
+        let mut edges = Vec::new();
+        for base in [0usize, 6] {
+            for i in base..(base + 6) {
+                for j in (i + 1)..(base + 6) {
+                    edges.push((i, j, W_SEM));
+                }
+            }
+        }
+        edges.push((5, 6, W_SEM));
+        let g = LeidenGraph::from_undirected_edges(12, &edges, vec![0; 12]).unwrap();
+        let deg = g.node_degrees().unwrap();
+        let m = g.total_weight_m().unwrap();
+
+        let p_merged = vec![0usize; 12];
+        let p_split = vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
+        let q_merged = compute_modularity_num_i128(&g, &p_merged, 1, 1).unwrap();
+        let q_split = compute_modularity_num_i128(&g, &p_split, 1, 1).unwrap();
+
+        let c_merged = community_modularity_contrib_i128(
+            &g,
+            &deg,
+            m,
+            &(0..12).collect::<Vec<_>>(),
+            1,
+            1,
+        )
+        .unwrap();
+        let c_left =
+            community_modularity_contrib_i128(&g, &deg, m, &(0..6).collect::<Vec<_>>(), 1, 1)
+                .unwrap();
+        let c_right =
+            community_modularity_contrib_i128(&g, &deg, m, &(6..12).collect::<Vec<_>>(), 1, 1)
+                .unwrap();
+        assert_eq!(c_merged, q_merged);
+        assert_eq!(c_left + c_right, q_split);
+        assert_eq!((c_left + c_right) - c_merged, q_split - q_merged);
+    }
+
+    #[test]
+    fn split_oversized_admits_barbell_and_rejects_clique_and_star() {
+        let cfg = LeidenConfig::default();
+
+        // 1. Pre-merged 12-node barbell (2xK6 + 1 bridge) -> split strictly improves Q_orig -> ADMIT
+        let mut bb_edges = Vec::new();
+        for base in [0usize, 6] {
+            for i in base..(base + 6) {
+                for j in (i + 1)..(base + 6) {
+                    bb_edges.push((i, j, W_SEM));
+                }
+            }
+        }
+        bb_edges.push((5, 6, W_SEM));
+        let bb = LeidenGraph::from_undirected_edges(12, &bb_edges, vec![0; 12]).unwrap();
+        let bb_part = split_oversized_communities(&bb, vec![0; 12], &cfg, 0).unwrap();
+        assert_eq!(bb_part.iter().collect::<BTreeSet<_>>().len(), 2);
+        assert!(verify_connected_communities(&bb, &bb_part));
+        assert!(
+            compute_modularity_num_i128(&bb, &bb_part, 1, 1).unwrap()
+                > compute_modularity_num_i128(&bb, &[0; 12], 1, 1).unwrap()
+        );
+
+        // 2. Dense K12 clique -> split lowers Q_orig -> REJECT (remains 1 community)
+        let mut k12_edges = Vec::new();
+        for i in 0..12 {
+            for j in (i + 1)..12 {
+                k12_edges.push((i, j, W_SEM));
+            }
+        }
+        let k12 = LeidenGraph::from_undirected_edges(12, &k12_edges, vec![0; 12]).unwrap();
+        let k12_part = split_oversized_communities(&k12, vec![0; 12], &cfg, 0).unwrap();
+        assert_eq!(k12_part.iter().collect::<BTreeSet<_>>().len(), 1);
+        assert!(verify_connected_communities(&k12, &k12_part));
+
+        // 3. 14-node star S14 -> split lowers Q_orig -> REJECT (remains 1 connected community)
+        let star_edges: Vec<_> = (1..14).map(|i| (0, i, W_SEM)).collect();
+        let star = LeidenGraph::from_undirected_edges(14, &star_edges, vec![0; 14]).unwrap();
+        let star_part = split_oversized_communities(&star, vec![0; 14], &cfg, 0).unwrap();
+        assert_eq!(star_part.iter().collect::<BTreeSet<_>>().len(), 1);
+        assert!(verify_connected_communities(&star, &star_part));
     }
 }

@@ -110,6 +110,149 @@ pub fn merge_graph_irs(parts: &[(&str, &GraphIr)]) -> Result<GraphIr, IrInvarian
     Ok(merged)
 }
 
+fn edge_range_lower(prefix: &str) -> crate::ir::IrEdge {
+    crate::ir::IrEdge {
+        src: prefix.to_string(),
+        dst: String::new(),
+        relation: crate::RelationKind::Calls,
+        confidence: crate::Confidence::Extracted,
+        provenance: crate::ir::EdgeProvenance {
+            kind: crate::ir::EdgeProvenanceKind::ExplicitImportModule,
+            site_file: String::new(),
+            site_line: 0,
+            evidence: Vec::new(),
+        },
+    }
+}
+
+fn apply_partition_delta_to_graph(
+    graph: &mut GraphIr,
+    ns: &str,
+    part: &GraphIr,
+    touched: &BTreeSet<String>,
+) {
+    let mut edges_to_remove: Vec<crate::ir::IrEdge> = Vec::new();
+    for f in touched {
+        graph.files.remove(f);
+        let prefix = format!("{f}::");
+        let keys_to_remove: Vec<String> = graph
+            .nodes
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys_to_remove {
+            graph.nodes.remove(&k);
+        }
+        let low = edge_range_lower(&prefix);
+        for e in graph.edges.range(low..) {
+            if !e.src.starts_with(&prefix) {
+                break;
+            }
+            edges_to_remove.push(e.clone());
+        }
+        if let Some(old_fwd) = graph.dependencies.forward_deps.remove(f) {
+            for dep in old_fwd {
+                if let Some(revs) = graph.dependencies.reverse_deps.get_mut(&dep) {
+                    revs.remove(f);
+                    if revs.is_empty() {
+                        graph.dependencies.reverse_deps.remove(&dep);
+                    }
+                }
+            }
+        }
+    }
+    for e in edges_to_remove {
+        graph.edges.remove(&e);
+    }
+
+    if !graph.unresolved_references.is_empty() {
+        graph
+            .unresolved_references
+            .retain(|u| !touched.contains(&u.file));
+    }
+
+    if !graph.dependencies.unresolved_module_waiters.is_empty() {
+        let ns_prefix = format!("{ns}:");
+        graph
+            .dependencies
+            .unresolved_module_waiters
+            .retain(|k, waiters| {
+                if k.starts_with(&ns_prefix) {
+                    for f in touched {
+                        waiters.remove(f);
+                    }
+                }
+                !waiters.is_empty()
+            });
+    }
+
+    for f in touched {
+        if let Some(summary) = part.files.get(f) {
+            graph.files.insert(f.clone(), summary.clone());
+        }
+        let prefix = format!("{f}::");
+        for (k, node) in part
+            .nodes
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+        {
+            graph.nodes.insert(k.clone(), node.clone());
+        }
+        let low = edge_range_lower(&prefix);
+        for e in part.edges.range(low..) {
+            if !e.src.starts_with(&prefix) {
+                break;
+            }
+            graph.edges.insert(e.clone());
+        }
+        if let Some(new_fwd) = part.dependencies.forward_deps.get(f) {
+            graph
+                .dependencies
+                .forward_deps
+                .insert(f.clone(), new_fwd.clone());
+            for dep in new_fwd {
+                if dep != f {
+                    graph
+                        .dependencies
+                        .reverse_deps
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert(f.clone());
+                }
+            }
+        }
+    }
+
+    if !part.unresolved_references.is_empty() {
+        for u in &part.unresolved_references {
+            if touched.contains(&u.file) {
+                graph.unresolved_references.insert(u.clone());
+            }
+        }
+    }
+    if !part.dependencies.unresolved_module_waiters.is_empty() {
+        for (k, waiters) in &part.dependencies.unresolved_module_waiters {
+            let namespaced =
+                if k.starts_with("py:") || k.starts_with("tsjs:") || k.starts_with("rs:") {
+                    k.clone()
+                } else {
+                    format!("{ns}:{k}")
+                };
+            for w in waiters {
+                if touched.contains(w) {
+                    graph
+                        .dependencies
+                        .unresolved_module_waiters
+                        .entry(namespaced.clone())
+                        .or_default()
+                        .insert(w.clone());
+                }
+            }
+        }
+    }
+}
+
 impl WorkspaceGraphBuilder {
     pub fn graph(&self) -> &GraphIr {
         &self.graph
@@ -275,6 +418,7 @@ impl WorkspaceGraphBuilder {
             removed_sources,
             updated_manifests,
             removed_manifests,
+            false,
             |_| Ok(()),
         )
     }
@@ -296,6 +440,7 @@ impl WorkspaceGraphBuilder {
             removed_sources,
             updated_manifests,
             removed_manifests,
+            true,
             post_check,
         )
     }
@@ -306,13 +451,13 @@ impl WorkspaceGraphBuilder {
         removed_sources: &BTreeSet<String>,
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
+        has_custom_post_check: bool,
         post_merge_check: F,
     ) -> Result<IncrementalUpdateReport, IrInvariantError>
     where
         F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
     {
         let mut combined = IncrementalUpdateReport::default();
-        let mut next_manifests = self.manifests.clone();
 
         let mut ts_upd_manifests = BTreeMap::new();
         let mut ts_rem_manifests = BTreeSet::new();
@@ -321,42 +466,41 @@ impl WorkspaceGraphBuilder {
         let mut ts_manifest_changed = false;
         let mut rs_manifest_changed = false;
 
-        for raw_p in removed_manifests {
-            let p = normalize_ws_rel_path(raw_p);
-            if next_manifests.remove(&p).is_some() {
+        let mut next_manifests = if updated_manifests.is_empty() && removed_manifests.is_empty() {
+            None
+        } else {
+            let mut nm = self.manifests.clone();
+            for raw_p in removed_manifests {
+                let p = normalize_ws_rel_path(raw_p);
+                if nm.remove(&p).is_some() {
+                    if is_rust_manifest(&p) {
+                        rs_manifest_changed = true;
+                        rs_rem_manifests.insert(p);
+                    } else if is_ts_js_manifest(&p) {
+                        ts_manifest_changed = true;
+                        ts_rem_manifests.insert(p);
+                    }
+                }
+            }
+            for (raw_p, bytes) in updated_manifests {
+                let p = normalize_ws_rel_path(raw_p);
+                let changed = nm.get(&p) != Some(bytes);
                 if is_rust_manifest(&p) {
-                    rs_manifest_changed = true;
-                    rs_rem_manifests.insert(p);
+                    nm.insert(p.clone(), bytes.clone());
+                    if changed {
+                        rs_manifest_changed = true;
+                        rs_upd_manifests.insert(p, bytes.clone());
+                    }
                 } else if is_ts_js_manifest(&p) {
-                    ts_manifest_changed = true;
-                    ts_rem_manifests.insert(p);
+                    nm.insert(p.clone(), bytes.clone());
+                    if changed {
+                        ts_manifest_changed = true;
+                        ts_upd_manifests.insert(p, bytes.clone());
+                    }
                 }
             }
-        }
-        for (raw_p, bytes) in updated_manifests {
-            let p = normalize_ws_rel_path(raw_p);
-            let changed = next_manifests.get(&p) != Some(bytes);
-            if is_rust_manifest(&p) {
-                next_manifests.insert(p.clone(), bytes.clone());
-                if changed {
-                    rs_manifest_changed = true;
-                    rs_upd_manifests.insert(p, bytes.clone());
-                }
-            } else if is_ts_js_manifest(&p) {
-                next_manifests.insert(p.clone(), bytes.clone());
-                if changed {
-                    ts_manifest_changed = true;
-                    ts_upd_manifests.insert(p, bytes.clone());
-                }
-            }
-        }
-
-        #[cfg(feature = "lang-python")]
-        let mut next_py = self.py_builder.clone();
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        let mut next_ts_js = self.ts_js_builder.clone();
-        #[cfg(feature = "lang-rust")]
-        let mut next_rust = self.rust_builder.clone();
+            Some(nm)
+        };
 
         let mut py_upd = BTreeMap::new();
         let mut py_rem = BTreeSet::new();
@@ -387,7 +531,316 @@ impl WorkspaceGraphBuilder {
         }
 
         #[cfg(feature = "lang-python")]
-        if !py_upd.is_empty() || !py_rem.is_empty() {
+        let py_changed = !py_upd.is_empty() || !py_rem.is_empty();
+        #[cfg(not(feature = "lang-python"))]
+        let py_changed = false;
+
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let ts_has_enabled_upd = ts_upd.keys().any(|k| {
+            TsJsDialect::from_rel_path(k)
+                .and_then(|d| d.tree_sitter_language())
+                .is_some()
+        });
+        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+        let ts_has_enabled_upd = false;
+
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let ts_changed = ts_has_enabled_upd || !ts_rem.is_empty() || ts_manifest_changed;
+        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+        let ts_changed = false;
+
+        #[cfg(feature = "lang-rust")]
+        let rs_changed = !rs_upd.is_empty() || !rs_rem.is_empty() || rs_manifest_changed;
+        #[cfg(not(feature = "lang-rust"))]
+        let rs_changed = false;
+
+        let mutated_count =
+            usize::from(py_changed) + usize::from(ts_changed) + usize::from(rs_changed);
+
+        let fast_eligible = !has_custom_post_check
+            && mutated_count == 1
+            && !ts_manifest_changed
+            && !rs_manifest_changed
+            && {
+                #[cfg(feature = "lang-python")]
+                let ok_py = !py_changed || self.py_builder.is_some();
+                #[cfg(not(feature = "lang-python"))]
+                let ok_py = true;
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                let ok_ts = !ts_changed || self.ts_js_builder.is_some();
+                #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+                let ok_ts = true;
+                #[cfg(feature = "lang-rust")]
+                let ok_rs = !rs_changed || self.rust_builder.is_some();
+                #[cfg(not(feature = "lang-rust"))]
+                let ok_rs = true;
+                ok_py && ok_ts && ok_rs
+            };
+
+        if fast_eligible {
+            // Check cross-partition key disjointness before mutating the target builder.
+            if py_changed {
+                for k in py_upd.keys() {
+                    let _ = k;
+                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                    if self
+                        .ts_js_builder
+                        .as_ref()
+                        .is_some_and(|b| b.graph().files.contains_key(k))
+                    {
+                        return Err(IrInvariantError::DanglingEdgeSource {
+                            src: format!("duplicate file in workspace merge: {k}"),
+                        });
+                    }
+                    #[cfg(feature = "lang-rust")]
+                    if self
+                        .rust_builder
+                        .as_ref()
+                        .is_some_and(|b| b.graph().files.contains_key(k))
+                    {
+                        return Err(IrInvariantError::DanglingEdgeSource {
+                            src: format!("duplicate file in workspace merge: {k}"),
+                        });
+                    }
+                }
+            } else if ts_changed {
+                for k in ts_upd.keys() {
+                    let _ = k;
+                    #[cfg(feature = "lang-python")]
+                    if self
+                        .py_builder
+                        .as_ref()
+                        .is_some_and(|b| b.graph().files.contains_key(k))
+                    {
+                        return Err(IrInvariantError::DanglingEdgeSource {
+                            src: format!("duplicate file in workspace merge: {k}"),
+                        });
+                    }
+                    #[cfg(feature = "lang-rust")]
+                    if self
+                        .rust_builder
+                        .as_ref()
+                        .is_some_and(|b| b.graph().files.contains_key(k))
+                    {
+                        return Err(IrInvariantError::DanglingEdgeSource {
+                            src: format!("duplicate file in workspace merge: {k}"),
+                        });
+                    }
+                }
+            } else if rs_changed {
+                for k in rs_upd.keys() {
+                    let _ = k;
+                    #[cfg(feature = "lang-python")]
+                    if self
+                        .py_builder
+                        .as_ref()
+                        .is_some_and(|b| b.graph().files.contains_key(k))
+                    {
+                        return Err(IrInvariantError::DanglingEdgeSource {
+                            src: format!("duplicate file in workspace merge: {k}"),
+                        });
+                    }
+                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                    if self
+                        .ts_js_builder
+                        .as_ref()
+                        .is_some_and(|b| b.graph().files.contains_key(k))
+                    {
+                        return Err(IrInvariantError::DanglingEdgeSource {
+                            src: format!("duplicate file in workspace merge: {k}"),
+                        });
+                    }
+                }
+            }
+
+            let mut target_empty = false;
+            let mut target_ns = "";
+            let mut single_report = IncrementalUpdateReport::default();
+
+            #[cfg(feature = "lang-python")]
+            if py_changed {
+                if let Some(ref mut b) = self.py_builder {
+                    let r = b.apply_changes(&py_upd, &py_rem)?;
+                    target_empty = b.graph().files.is_empty();
+                    target_ns = "py";
+                    single_report = r;
+                }
+            } else if let Some(ref b) = self.py_builder {
+                let n = b.graph().files.len() as u64;
+                combined.parse_reused_file_count += n;
+                combined.fully_reused_file_count += n;
+                combined
+                    .unchanged_reused_files
+                    .extend(b.graph().files.keys().cloned());
+            }
+
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            if ts_changed {
+                if let Some(ref mut b) = self.ts_js_builder {
+                    let r = b.apply_changes(
+                        &ts_upd,
+                        &ts_rem,
+                        &ts_upd_manifests,
+                        &ts_rem_manifests,
+                    )?;
+                    target_empty = b.graph().files.is_empty();
+                    target_ns = "tsjs";
+                    single_report = r;
+                }
+            } else if let Some(ref b) = self.ts_js_builder {
+                let n = b.graph().files.len() as u64;
+                combined.parse_reused_file_count += n;
+                combined.fully_reused_file_count += n;
+                combined
+                    .unchanged_reused_files
+                    .extend(b.graph().files.keys().cloned());
+            }
+
+            #[cfg(feature = "lang-rust")]
+            if rs_changed {
+                if let Some(ref mut b) = self.rust_builder {
+                    let r = b.apply_changes(
+                        &rs_upd,
+                        &rs_rem,
+                        &rs_upd_manifests,
+                        &rs_rem_manifests,
+                    )?;
+                    target_empty = b.graph().files.is_empty();
+                    target_ns = "rs";
+                    single_report = r;
+                }
+            } else if let Some(ref b) = self.rust_builder {
+                let n = b.graph().files.len() as u64;
+                combined.parse_reused_file_count += n;
+                combined.fully_reused_file_count += n;
+                combined
+                    .unchanged_reused_files
+                    .extend(b.graph().files.keys().cloned());
+            }
+
+            let mut touched = BTreeSet::new();
+            touched.extend(single_report.reparsed_files.iter().cloned());
+            touched.extend(single_report.reresolved_files.iter().cloned());
+            touched.extend(single_report.removed_files.iter().cloned());
+            let fallback_triggered = single_report.conservative_fallback_triggered;
+            combined.merge_from(single_report);
+
+            if target_empty {
+                #[cfg(feature = "lang-python")]
+                if py_changed {
+                    self.py_builder = None;
+                }
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                if ts_changed {
+                    self.ts_js_builder = None;
+                }
+                #[cfg(feature = "lang-rust")]
+                if rs_changed {
+                    self.rust_builder = None;
+                }
+            }
+
+            let mut delta_applied = false;
+            if !target_empty && !fallback_triggered && touched.len() <= 32 {
+                #[cfg(feature = "lang-python")]
+                if target_ns == "py" {
+                    if let Some(ref b) = self.py_builder {
+                        apply_partition_delta_to_graph(&mut self.graph, "py", b.graph(), &touched);
+                        delta_applied = true;
+                    }
+                }
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                if target_ns == "tsjs" {
+                    if let Some(ref b) = self.ts_js_builder {
+                        apply_partition_delta_to_graph(
+                            &mut self.graph,
+                            "tsjs",
+                            b.graph(),
+                            &touched,
+                        );
+                        delta_applied = true;
+                    }
+                }
+                #[cfg(feature = "lang-rust")]
+                if target_ns == "rs" {
+                    if let Some(ref b) = self.rust_builder {
+                        apply_partition_delta_to_graph(&mut self.graph, "rs", b.graph(), &touched);
+                        delta_applied = true;
+                    }
+                }
+            }
+
+            let mut exp_files = 0usize;
+            let mut exp_nodes = 0usize;
+            let mut exp_edges = 0usize;
+            let mut exp_unres = 0usize;
+            let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
+            #[cfg(feature = "lang-python")]
+            if let Some(ref b) = self.py_builder {
+                let g = b.graph();
+                exp_files += g.files.len();
+                exp_nodes += g.nodes.len();
+                exp_edges += g.edges.len();
+                exp_unres += g.unresolved_references.len();
+                parts.push(("py", g));
+            }
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            if let Some(ref b) = self.ts_js_builder {
+                let g = b.graph();
+                exp_files += g.files.len();
+                exp_nodes += g.nodes.len();
+                exp_edges += g.edges.len();
+                exp_unres += g.unresolved_references.len();
+                parts.push(("tsjs", g));
+            }
+            #[cfg(feature = "lang-rust")]
+            if let Some(ref b) = self.rust_builder {
+                let g = b.graph();
+                exp_files += g.files.len();
+                exp_nodes += g.nodes.len();
+                exp_edges += g.edges.len();
+                exp_unres += g.unresolved_references.len();
+                parts.push(("rs", g));
+            }
+
+            let counts_match = delta_applied
+                && self.graph.files.len() == exp_files
+                && self.graph.nodes.len() == exp_nodes
+                && self.graph.edges.len() == exp_edges
+                && self.graph.unresolved_references.len() == exp_unres;
+
+            if !counts_match {
+                self.graph = merge_graph_irs(&parts)?;
+            }
+            if let Some(nm) = next_manifests.take() {
+                self.manifests = nm;
+            }
+            return Ok(combined);
+        }
+
+        let next_manifests_ref = next_manifests.as_ref().unwrap_or(&self.manifests);
+
+        #[cfg(feature = "lang-python")]
+        let mut next_py = if py_changed {
+            self.py_builder.clone()
+        } else {
+            None
+        };
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let mut next_ts_js = if ts_changed {
+            self.ts_js_builder.clone()
+        } else {
+            None
+        };
+        #[cfg(feature = "lang-rust")]
+        let mut next_rust = if rs_changed {
+            self.rust_builder.clone()
+        } else {
+            None
+        };
+
+        #[cfg(feature = "lang-python")]
+        if py_changed {
             if let Some(ref mut b) = next_py {
                 let r = b.apply_changes(&py_upd, &py_rem)?;
                 combined.merge_from(r);
@@ -413,7 +866,7 @@ impl WorkspaceGraphBuilder {
                 }
                 next_py = Some(b);
             }
-        } else if let Some(ref b) = next_py {
+        } else if let Some(ref b) = self.py_builder {
             let n = b.graph().files.len() as u64;
             combined.parse_reused_file_count += n;
             combined.fully_reused_file_count += n;
@@ -423,60 +876,53 @@ impl WorkspaceGraphBuilder {
         }
 
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        {
-            let ts_has_enabled_upd = ts_upd.keys().any(|k| {
-                TsJsDialect::from_rel_path(k)
-                    .and_then(|d| d.tree_sitter_language())
-                    .is_some()
-            });
-            if ts_has_enabled_upd || !ts_rem.is_empty() || ts_manifest_changed {
-                if let Some(ref mut b) = next_ts_js {
-                    let r = b.apply_changes(
-                        &ts_upd,
-                        &ts_rem,
-                        &ts_upd_manifests,
-                        &ts_rem_manifests,
-                    )?;
-                    combined.merge_from(r);
-                    if b.graph().files.is_empty() {
-                        next_ts_js = None;
-                    }
-                } else if ts_has_enabled_upd {
-                    let ts_manifests = project_ts_js_manifests(&next_manifests);
-                    let b = TsJsGraphBuilder::build_full_from_map_with_manifests(
-                        &ts_upd,
-                        &ts_manifests,
-                    )?;
-                    let n = b.graph().files.len() as u64;
-                    combined.parsed_file_count += n;
-                    combined.resolved_file_count += n;
-                    combined.parse_call_count += n;
-                    if n > 0 {
-                        combined.parser_init_count += 1;
-                    }
-                    combined.conservative_fallback_triggered = true;
-                    for f in b.graph().files.keys() {
-                        combined.reparsed_files.insert(f.clone());
-                        combined.reresolved_files.insert(f.clone());
-                        combined.invalidations.push(FileInvalidationRecord {
-                            file: f.clone(),
-                            reasons: [InvalidationReason::FileAdded].into_iter().collect(),
-                        });
-                    }
-                    next_ts_js = Some(b);
+        if ts_changed {
+            if let Some(ref mut b) = next_ts_js {
+                let r = b.apply_changes(
+                    &ts_upd,
+                    &ts_rem,
+                    &ts_upd_manifests,
+                    &ts_rem_manifests,
+                )?;
+                combined.merge_from(r);
+                if b.graph().files.is_empty() {
+                    next_ts_js = None;
                 }
-            } else if let Some(ref b) = next_ts_js {
+            } else if ts_has_enabled_upd {
+                let ts_manifests = project_ts_js_manifests(next_manifests_ref);
+                let b = TsJsGraphBuilder::build_full_from_map_with_manifests(
+                    &ts_upd,
+                    &ts_manifests,
+                )?;
                 let n = b.graph().files.len() as u64;
-                combined.parse_reused_file_count += n;
-                combined.fully_reused_file_count += n;
-                combined
-                    .unchanged_reused_files
-                    .extend(b.graph().files.keys().cloned());
+                combined.parsed_file_count += n;
+                combined.resolved_file_count += n;
+                combined.parse_call_count += n;
+                if n > 0 {
+                    combined.parser_init_count += 1;
+                }
+                combined.conservative_fallback_triggered = true;
+                for f in b.graph().files.keys() {
+                    combined.reparsed_files.insert(f.clone());
+                    combined.reresolved_files.insert(f.clone());
+                    combined.invalidations.push(FileInvalidationRecord {
+                        file: f.clone(),
+                        reasons: [InvalidationReason::FileAdded].into_iter().collect(),
+                    });
+                }
+                next_ts_js = Some(b);
             }
+        } else if let Some(ref b) = self.ts_js_builder {
+            let n = b.graph().files.len() as u64;
+            combined.parse_reused_file_count += n;
+            combined.fully_reused_file_count += n;
+            combined
+                .unchanged_reused_files
+                .extend(b.graph().files.keys().cloned());
         }
 
         #[cfg(feature = "lang-rust")]
-        if !rs_upd.is_empty() || !rs_rem.is_empty() || rs_manifest_changed {
+        if rs_changed {
             if let Some(ref mut b) = next_rust {
                 let r = b.apply_changes(
                     &rs_upd,
@@ -489,7 +935,7 @@ impl WorkspaceGraphBuilder {
                     next_rust = None;
                 }
             } else if !rs_upd.is_empty() {
-                let rs_manifests = project_rust_manifests(&next_manifests);
+                let rs_manifests = project_rust_manifests(next_manifests_ref);
                 let b =
                     RustGraphBuilder::build_full_from_map_with_manifests(&rs_upd, &rs_manifests)?;
                 let n = b.graph().files.len() as u64;
@@ -510,7 +956,7 @@ impl WorkspaceGraphBuilder {
                 }
                 next_rust = Some(b);
             }
-        } else if let Some(ref b) = next_rust {
+        } else if let Some(ref b) = self.rust_builder {
             let n = b.graph().files.len() as u64;
             combined.parse_reused_file_count += n;
             combined.fully_reused_file_count += n;
@@ -521,16 +967,37 @@ impl WorkspaceGraphBuilder {
 
         let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
         #[cfg(feature = "lang-python")]
-        if let Some(ref b) = next_py {
-            parts.push(("py", b.graph()));
+        {
+            let py_ref = if py_changed {
+                next_py.as_ref()
+            } else {
+                self.py_builder.as_ref()
+            };
+            if let Some(b) = py_ref {
+                parts.push(("py", b.graph()));
+            }
         }
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        if let Some(ref b) = next_ts_js {
-            parts.push(("tsjs", b.graph()));
+        {
+            let ts_ref = if ts_changed {
+                next_ts_js.as_ref()
+            } else {
+                self.ts_js_builder.as_ref()
+            };
+            if let Some(b) = ts_ref {
+                parts.push(("tsjs", b.graph()));
+            }
         }
         #[cfg(feature = "lang-rust")]
-        if let Some(ref b) = next_rust {
-            parts.push(("rs", b.graph()));
+        {
+            let rs_ref = if rs_changed {
+                next_rust.as_ref()
+            } else {
+                self.rust_builder.as_ref()
+            };
+            if let Some(b) = rs_ref {
+                parts.push(("rs", b.graph()));
+            }
         }
 
         let merged = merge_graph_irs(&parts)?;
@@ -538,17 +1005,19 @@ impl WorkspaceGraphBuilder {
 
         // Commit transactionally ONLY after merge + validate_invariants() + post_merge_check succeed
         self.graph = merged;
-        self.manifests = next_manifests;
+        if let Some(nm) = next_manifests {
+            self.manifests = nm;
+        }
         #[cfg(feature = "lang-python")]
-        {
+        if py_changed {
             self.py_builder = next_py;
         }
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        {
+        if ts_changed {
             self.ts_js_builder = next_ts_js;
         }
         #[cfg(feature = "lang-rust")]
-        {
+        if rs_changed {
             self.rust_builder = next_rust;
         }
         let _ = (
@@ -564,6 +1033,7 @@ impl WorkspaceGraphBuilder {
             &rs_rem_manifests,
             ts_manifest_changed,
             rs_manifest_changed,
+            ts_has_enabled_upd,
         );
         Ok(combined)
     }
@@ -757,6 +1227,7 @@ mod tests {
                 &BTreeSet::new(),
                 &upd_manifests,
                 &BTreeSet::new(),
+                true,
                 |_| {
                     Err(IrInvariantError::DanglingEdgeSource {
                         src: "injected_post_merge_failure".to_string(),

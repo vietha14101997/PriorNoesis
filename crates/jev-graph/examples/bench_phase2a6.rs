@@ -305,11 +305,22 @@ fn bench_worktree(name: &str, worktree: &Path, warmup: usize, runs: usize) -> Va
         for f in &sample_files {
             let _ = view.symbols_in_file(f);
             let _ = view.file_capability(f);
-            let _ = view.file_community_id(f);
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if i >= warmup {
             traversal_samples.push(ms);
+        }
+    }
+
+    let mut comm_lookup_samples = Vec::with_capacity(runs);
+    for i in 0..(warmup + runs) {
+        let t0 = Instant::now();
+        for f in &sample_files {
+            let _ = view.file_community_id(f);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if i >= warmup {
+            comm_lookup_samples.push(ms);
         }
     }
 
@@ -333,6 +344,7 @@ fn bench_worktree(name: &str, worktree: &Path, warmup: usize, runs: usize) -> Va
             "mmap_header_check": summarize_samples(&hdr_samples),
             "mmap_full_validated_open": summarize_samples(&full_open_samples),
             "csr_1hop_traversal": summarize_samples(&traversal_samples),
+            "csr_community_lookup": summarize_samples(&comm_lookup_samples),
         }
     })
 }
@@ -726,19 +738,41 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut out_path: Option<PathBuf> = None;
     let mut baseline_path: Option<PathBuf> = None;
+    let mut w2_isolated_path: Option<PathBuf> = None;
+    let mut warmup: usize = 3;
+    let mut runs: usize = 20;
+    let mut paired_009bca3c = false;
     let mut idx = 1;
     while idx < args.len() {
         if args[idx] == "--out" && idx + 1 < args.len() {
             out_path = Some(PathBuf::from(&args[idx + 1]));
             idx += 2;
-        } else if args[idx] == "--baseline-json" && idx + 1 < args.len() {
+        } else if (args[idx] == "--baseline-json" || args[idx] == "--baseline")
+            && idx + 1 < args.len()
+        {
             baseline_path = Some(PathBuf::from(&args[idx + 1]));
             idx += 2;
+        } else if args[idx] == "--w2-isolated-json" && idx + 1 < args.len() {
+            w2_isolated_path = Some(PathBuf::from(&args[idx + 1]));
+            idx += 2;
+        } else if args[idx] == "--runs" && idx + 1 < args.len() {
+            runs = args[idx + 1].parse().expect("valid --runs");
+            idx += 2;
+        } else if args[idx] == "--warmup" && idx + 1 < args.len() {
+            warmup = args[idx + 1].parse().expect("valid --warmup");
+            idx += 2;
+        } else if args[idx] == "--paired-009bca3c" {
+            paired_009bca3c = true;
+            runs = 10;
+            idx += 1;
         } else {
             idx += 1;
         }
     }
     let baseline_json: Option<Value> = baseline_path
+        .as_ref()
+        .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap());
+    let w2_isolated_json: Option<Value> = w2_isolated_path
         .as_ref()
         .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap());
 
@@ -753,39 +787,39 @@ fn main() {
     let syn500 = TempDir::new().unwrap();
     build_synthetic_polyglot_repo(syn500.path(), 500);
 
-    let warmup = 3usize;
-    let runs = 20usize;
+    let small_warmup = if paired_009bca3c { 3 } else { warmup };
+    let large_warmup = if paired_009bca3c { 2 } else { warmup };
 
     let mut corpora = BTreeMap::new();
-    corpora.insert("ts_service", bench_worktree("ts_service", &ts_service, warmup, runs));
-    corpora.insert("rust_mini", bench_worktree("rust_mini", &rust_mini, warmup, runs));
-    corpora.insert("python_auth", bench_worktree("python_auth", &python_auth, warmup, runs));
-    corpora.insert("crates_jev_core", bench_worktree("crates_jev_core", &jev_core, warmup, runs));
+    corpora.insert("ts_service", bench_worktree("ts_service", &ts_service, small_warmup, runs));
+    corpora.insert("rust_mini", bench_worktree("rust_mini", &rust_mini, small_warmup, runs));
+    corpora.insert("python_auth", bench_worktree("python_auth", &python_auth, small_warmup, runs));
+    corpora.insert("crates_jev_core", bench_worktree("crates_jev_core", &jev_core, large_warmup, runs));
     corpora.insert(
         "synthetic_150_polyglot",
-        bench_worktree("synthetic_150_polyglot", syn150.path(), warmup, runs),
+        bench_worktree("synthetic_150_polyglot", syn150.path(), large_warmup, runs),
     );
     corpora.insert(
         "synthetic_500_polyglot",
-        bench_worktree("synthetic_500_polyglot", syn500.path(), warmup, runs),
+        bench_worktree("synthetic_500_polyglot", syn500.path(), large_warmup, runs),
     );
 
     let ext_scripts = root.parent().unwrap().join("jev-suite-installer/scripts");
     if ext_scripts.exists() {
         corpora.insert(
             "jev_suite_v133_scripts",
-            bench_worktree("jev_suite_v133_scripts", &ext_scripts, warmup, runs),
+            bench_worktree("jev_suite_v133_scripts", &ext_scripts, large_warmup, runs),
         );
     }
 
-    let w1_150 = bench_w1_incremental("synthetic_150_polyglot", syn150.path(), warmup, runs);
-    let w1_500 = bench_w1_incremental("synthetic_500_polyglot", syn500.path(), warmup, runs);
-    let w2_150 = bench_w2_persistent_cache(syn150.path(), warmup, runs);
-    let core_stage = bench_crates_jev_core_stage_breakdown(&jev_core, warmup, runs);
+    let w1_150 = bench_w1_incremental("synthetic_150_polyglot", syn150.path(), large_warmup, runs);
+    let w1_500 = bench_w1_incremental("synthetic_500_polyglot", syn500.path(), large_warmup, runs);
+    let w2_150 = bench_w2_persistent_cache(syn150.path(), large_warmup, runs);
+    let core_stage = bench_crates_jev_core_stage_breakdown(&jev_core, large_warmup, runs);
     let stage_profiles = json!({
-        "crates_jev_core": bench_leiden_and_noop_stage_profiles("crates_jev_core", &jev_core, warmup, runs),
-        "synthetic_150_polyglot": bench_leiden_and_noop_stage_profiles("synthetic_150_polyglot", syn150.path(), warmup, runs),
-        "synthetic_500_polyglot": bench_leiden_and_noop_stage_profiles("synthetic_500_polyglot", syn500.path(), warmup, runs),
+        "crates_jev_core": bench_leiden_and_noop_stage_profiles("crates_jev_core", &jev_core, large_warmup, runs),
+        "synthetic_150_polyglot": bench_leiden_and_noop_stage_profiles("synthetic_150_polyglot", syn150.path(), large_warmup, runs),
+        "synthetic_500_polyglot": bench_leiden_and_noop_stage_profiles("synthetic_500_polyglot", syn500.path(), large_warmup, runs),
     });
 
     let med = |v: &Value, path: &[&str]| -> f64 {
@@ -868,7 +902,20 @@ fn main() {
         "syn500_ts_1file_le_2_0ms": {"actual_ms": w1_500_ts, "threshold_ms": 2.0, "passed": w1_500_ts <= 2.0},
         "syn500_rs_1file_le_2_0ms": {"actual_ms": w1_500_rs, "threshold_ms": 2.0, "passed": w1_500_rs <= 2.0},
         "syn150_w1_in_memory_ratio": {"actual_ms": w1_150_ts, "cold_ms": syn150_cold_parse, "actual_ratio": w1_150_ratio, "threshold_ratio": 0.50, "passed": w1_150_ratio <= 0.50},
-        "syn150_warm_ir_cache_compute_le_50pct": {"status": "UNMEASURED_IN_ISOLATION_PUB_CRATE_BOUNDARY", "passed": Value::Null},
+        "syn150_warm_ir_cache_compute_le_50pct": match w2_isolated_json.as_ref() {
+            Some(w2) => json!({
+                "hydrate_only_ms": w2["w2_hydrate_only"]["median_ms"],
+                "actual_ts_ms": w2["w2_hydrate_plus_1file_ts_apply"]["median_ms"],
+                "actual_rs_ms": w2["w2_hydrate_plus_1file_rs_apply"]["median_ms"],
+                "cold_ms": w2["cold_parse_and_ir_build"]["median_ms"],
+                "ts_compute_ratio": w2["ts_compute_ratio"],
+                "rs_compute_ratio": w2["rs_compute_ratio"],
+                "actual_ratio": w2["worst_compute_ratio"],
+                "threshold_ratio": 0.50,
+                "passed": w2["passed"],
+            }),
+            None => json!({"status": "UNMEASURED_IN_ISOLATION_PUB_CRATE_BOUNDARY", "passed": Value::Null}),
+        },
         "syn150_leiden_le_2_0ms": {"actual_ms": leiden_150, "threshold_ms": 2.0, "passed": leiden_150 <= 2.0},
         "syn500_leiden_le_15_0ms": {"actual_ms": leiden_500, "threshold_ms": 15.0, "passed": leiden_500 <= 15.0},
         "crates_jev_core_mmap_open_le_0_60ms": {"actual_ms": mmap_core, "threshold_ms": 0.60, "passed": mmap_core <= 0.60},

@@ -577,6 +577,7 @@ def evaluate_track1(
     corpus: str,
     normalize_script: Path,
     is_rust: bool = False,
+    ground_truth_path: Path | None = None,
 ) -> dict[str, Any]:
     raw_proc = subprocess.run(
         ["python3", str(normalize_script), "--candidate", str(cand_path), "--reference", str(ref_path)],
@@ -591,6 +592,21 @@ def evaluate_track1(
     # Track 1B compares against Graphify labels (which lack #sig_hash)
     cand = normalize_candidate(cand_raw, preserve_sig_hash=False)
     ref = normalize_graphify_audited(ref_raw, is_rust=is_rust)
+
+    gt_syms_set: set[tuple[str, str]] = set()
+    gt_edges_set: set[tuple[str, str, str]] = set()
+    has_gt = ground_truth_path is not None
+    if ground_truth_path is not None:
+        gt_raw = json.loads(ground_truth_path.read_text(encoding="utf-8"))
+        for s in gt_raw.get("symbols", []):
+            sf = _norm_path(str(s["file"]))
+            nm = str(s["name"]).split("#", 1)[0]
+            gt_syms_set.add((sf, nm))
+        for e in gt_raw.get("edges", []):
+            rel = str(e["relation"])
+            src = str(e["source"]).split("#", 1)[0]
+            dst = str(e["target"]).split("#", 1)[0]
+            gt_edges_set.add((rel, src, dst))
 
     sym_metrics = compute_prf1_multiset(cand["symbols"], ref["symbols"])
     all_langs = sorted(set(cand["symbols_by_lang"]) | set(ref["symbols_by_lang"]))
@@ -627,31 +643,117 @@ def evaluate_track1(
 
     t1b_failed: list[str] = []
     for lang, m in syms_by_lang.items():
-        if m["gold"] > 0 and ((m["precision"] or 0.0) < SYMBOL_THRESHOLD or (m["recall"] or 0.0) < SYMBOL_THRESHOLD):
+        if m["status"] == "FAIL_SPURIOUS_EDGES":
+            t1b_failed.append(f"spurious_symbols:{lang}={m['extra']}")
+        elif m["gold"] > 0 and ((m["precision"] or 0.0) < SYMBOL_THRESHOLD or (m["recall"] or 0.0) < SYMBOL_THRESHOLD):
             t1b_failed.append(f"symbol<{SYMBOL_THRESHOLD}:{lang}:P={m['precision']},R={m['recall']}")
     for lang in all_langs:
         for rel in CORE_RELATIONS:
             m = edge_cross_by_lang_rel[lang][rel]
-            if m["gold"] > 0 and ((m["precision"] or 0.0) < EDGE_THRESHOLD or (m["recall"] or 0.0) < EDGE_THRESHOLD):
+            if m["status"] == "FAIL_SPURIOUS_EDGES":
+                t1b_failed.append(f"spurious_cross_edges:{lang}:{rel}={m['extra']}")
+            elif m["gold"] > 0 and ((m["precision"] or 0.0) < EDGE_THRESHOLD or (m["recall"] or 0.0) < EDGE_THRESHOLD):
                 t1b_failed.append(f"cross_edge<{EDGE_THRESHOLD}:{lang}:{rel}:P={m['precision']},R={m['recall']}")
 
     ledger: list[dict[str, Any]] = []
     for item in ref["unmatched_ambiguous"]:
-        ledger.append({"corpus": corpus, "track": "track1b", "kind": "symbol", "relation": "symbol", "item": item, "status": "UNMATCHED_AMBIGUOUS_METHOD", "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION", "evidence": item.split("::", 1)[0]})
+        ledger.append({
+            "corpus": corpus,
+            "track": "track1b",
+            "kind": "symbol",
+            "relation": "symbol",
+            "item": item,
+            "status": "UNMATCHED_AMBIGUOUS_METHOD",
+            "adjudication": "GRAPHIFY_AMBIGUOUS_SCHEMA",
+            "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
+            "evidence": item.split("::", 1)[0],
+        })
     for sf, nm in sorted((ref["symbols"] - cand["symbols"]).elements()):
-        ledger.append({"corpus": corpus, "track": "track1b", "kind": "symbol", "relation": "symbol", "item": f"{sf}::{nm}", "status": "MISSING_IN_JEV", "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION", "evidence": sf})
+        adj = (
+            ("CANDIDATE_OMISSION_VS_GROUND_TRUTH" if (sf, nm) in gt_syms_set else "VERIFIED_GRAPHIFY_DEFECT")
+            if has_gt
+            else "UNREVIEWED_MISSING_IN_JEV"
+        )
+        ledger.append({
+            "corpus": corpus,
+            "track": "track1b",
+            "kind": "symbol",
+            "relation": "symbol",
+            "item": f"{sf}::{nm}",
+            "status": "MISSING_IN_JEV",
+            "adjudication": adj,
+            "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
+            "evidence": sf,
+        })
     for sf, nm in sorted((cand["symbols"] - ref["symbols"]).elements()):
-        ledger.append({"corpus": corpus, "track": "track1b", "kind": "symbol", "relation": "symbol", "item": f"{sf}::{nm}", "status": "EXTRA_IN_JEV", "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION", "evidence": sf})
+        adj = (
+            ("VERIFIED_GRAPHIFY_DEFECT" if (sf, nm) in gt_syms_set else "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH")
+            if has_gt
+            else "UNREVIEWED_CANDIDATE_EXTRA"
+        )
+        ledger.append({
+            "corpus": corpus,
+            "track": "track1b",
+            "kind": "symbol",
+            "relation": "symbol",
+            "item": f"{sf}::{nm}",
+            "status": "EXTRA_IN_JEV",
+            "adjudication": adj,
+            "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
+            "evidence": sf,
+        })
     for rel in all_rels:
         gset = ref["edges_all"].get(rel, Counter())
         pset = cand["edges_all"].get(rel, Counter())
         for s, t in sorted((gset - pset).elements()):
-            ledger.append({"corpus": corpus, "track": "track1b", "kind": "edge", "relation": rel, "item": f"{s} -> {t}", "status": "MISSING_IN_JEV", "rule_id": "R3_FROZEN_RELATION_MAP", "evidence": s.split("::", 1)[0]})
+            adj = (
+                ("CANDIDATE_OMISSION_VS_GROUND_TRUTH" if (rel, s, t) in gt_edges_set else "VERIFIED_GRAPHIFY_DEFECT")
+                if has_gt
+                else "UNREVIEWED_MISSING_IN_JEV"
+            )
+            ledger.append({
+                "corpus": corpus,
+                "track": "track1b",
+                "kind": "edge",
+                "relation": rel,
+                "item": f"{s} -> {t}",
+                "status": "MISSING_IN_JEV",
+                "adjudication": adj,
+                "rule_id": "R3_FROZEN_RELATION_MAP",
+                "evidence": s.split("::", 1)[0],
+            })
         for s, t in sorted((pset - gset).elements()):
-            ledger.append({"corpus": corpus, "track": "track1b", "kind": "edge", "relation": rel, "item": f"{s} -> {t}", "status": "EXTRA_IN_JEV", "rule_id": "R3_FROZEN_RELATION_MAP", "evidence": s.split("::", 1)[0]})
+            adj = (
+                ("VERIFIED_GRAPHIFY_DEFECT" if (rel, s, t) in gt_edges_set else "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH")
+                if has_gt
+                else "UNREVIEWED_CANDIDATE_EXTRA"
+            )
+            ledger.append({
+                "corpus": corpus,
+                "track": "track1b",
+                "kind": "edge",
+                "relation": rel,
+                "item": f"{s} -> {t}",
+                "status": "EXTRA_IN_JEV",
+                "adjudication": adj,
+                "rule_id": "R3_FROZEN_RELATION_MAP",
+                "evidence": s.split("::", 1)[0],
+            })
     for rel, dset in sorted(ref["deferred_edges"].items()):
         for s, t in sorted(dset):
-            ledger.append({"corpus": corpus, "track": "track1b", "kind": "edge", "relation": rel, "item": f"{s} -> {t}", "status": "DEFERRED_PHASE3_SCOPE", "rule_id": "R4_DEFERRED_PHASE3_CLASSIFICATION", "evidence": s.split("::", 1)[0]})
+            ledger.append({
+                "corpus": corpus,
+                "track": "track1b",
+                "kind": "edge",
+                "relation": rel,
+                "item": f"{s} -> {t}",
+                "status": "DEFERRED_PHASE3_SCOPE",
+                "adjudication": "DEFERRED_PHASE3_SCOPE",
+                "rule_id": "R4_DEFERRED_PHASE3_CLASSIFICATION",
+                "evidence": s.split("::", 1)[0],
+            })
+
+    adjudication_counts = dict(sorted(Counter(item["adjudication"] for item in ledger).items()))
 
     return {
         "schema_version": 1,
@@ -672,6 +774,8 @@ def evaluate_track1(
             "rule_application_counts": ref["rule_counts"],
             "external_unmapped_nodes_count": len(ref["external_unmapped_nodes"]),
             "external_unmapped_edges_count": ref["external_unmapped_edges"],
+            "ground_truth_corroboration_used": has_gt,
+            "deviation_adjudication_counts": adjudication_counts,
             "symbols": sym_metrics,
             "symbols_by_language": syms_by_lang,
             "edges_by_relation": edge_all_metrics,
@@ -879,7 +983,55 @@ def run_self_tests() -> int:
     assert r_unres["unresolved_verification"]["status"] == "HOLD"
     assert r_unres["verdict"] == "HOLD"
 
-    emit_bounded({"verdict": "PASS", "mode": "self-test", "checks_passed": 11, "checks_total": 11})
+    # 12. Track 1B zero-denominator spurious edges MUST yield HOLD
+    with tempfile.TemporaryDirectory() as td2:
+        cand_p2 = Path(td2) / "cand.json"
+        ref_p2 = Path(td2) / "ref.json"
+        gt_p2 = Path(td2) / "gt.json"
+        cand_p2.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.py", "label": "f", "language": "python", "community": 1},
+                {"id": "b", "source_file": "b.py", "label": "g", "language": "python", "community": 1},
+            ],
+            "links": [
+                {"source": "a", "target": "b", "relation": "references", "cross_file": True, "language": "python"},
+            ],
+        }))
+        ref_p2.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.py", "label": "f"},
+                {"id": "b", "source_file": "b.py", "label": "g"},
+            ],
+            "links": [],
+        }))
+        gt_p2.write_text(json.dumps({
+            "language": "python",
+            "symbols": [
+                {"file": "a.py", "name": "f", "language": "python", "community": "c1"},
+                {"file": "b.py", "name": "g", "language": "python", "community": "c1"},
+            ],
+            "edges": [
+                {"source": "a.py::f", "target": "b.py::g", "relation": "references", "cross_file": True, "language": "python"},
+            ],
+        }))
+        t1_spur = evaluate_track1(cand_p2, ref_p2, "self_t1_spur", Path(__file__).with_name("normalize_and_compare.py"))
+        assert t1_spur["track1b_threshold_verdict"] == "HOLD"
+        assert "spurious_cross_edges:python:references=1" in t1_spur["track1b_failed_checks"]
+        assert t1_spur["track1b_audited"]["deviation_adjudication_counts"]["UNREVIEWED_CANDIDATE_EXTRA"] == 1
+
+        # 13. Ground-truth adjudication distinguishes verified Graphify defects without changing denominators
+        t1_gt = evaluate_track1(
+            cand_p2,
+            ref_p2,
+            "self_t1_gt",
+            Path(__file__).with_name("normalize_and_compare.py"),
+            ground_truth_path=gt_p2,
+        )
+        assert t1_gt["track1b_threshold_verdict"] == "HOLD"
+        assert t1_gt["track1b_audited"]["edges_cross_by_language_and_relation"]["python"]["references"] == t1_spur["track1b_audited"]["edges_cross_by_language_and_relation"]["python"]["references"]
+        assert t1_gt["track1b_audited"]["deviation_adjudication_counts"]["VERIFIED_GRAPHIFY_DEFECT"] == 1
+
+    emit_bounded({"verdict": "PASS", "mode": "self-test", "checks_passed": 13, "checks_total": 13})
     return 0
 
 
@@ -891,6 +1043,7 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument("--corpus", default="unknown")
     ap.add_argument("--is-rust", action="store_true")
+    ap.add_argument("--ground-truth")
     ap.add_argument("--normalize-script", default=str(Path(__file__).with_name("normalize_and_compare.py")))
     ap.add_argument("--expand-deviations", action="store_true")
     ap.add_argument("--ledger")
@@ -929,6 +1082,7 @@ def main() -> int:
             corpus=args.corpus,
             normalize_script=Path(args.normalize_script),
             is_rust=args.is_rust,
+            ground_truth_path=Path(args.ground_truth) if args.ground_truth else None,
         )
 
     if args.out:

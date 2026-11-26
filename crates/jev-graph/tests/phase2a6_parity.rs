@@ -155,6 +155,7 @@ fn run_evaluator(
     corpus: &str,
     is_rust: bool,
     out_json: Option<&Path>,
+    ground_truth: Option<&Path>,
 ) -> Value {
     let script = repo_root().join("benchmarks/differential/evaluate_tier1a_parity.py");
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -172,6 +173,9 @@ fn run_evaluator(
         .arg(corpus);
     if is_rust {
         cmd.arg("--is-rust");
+    }
+    if let Some(gt) = ground_truth {
+        cmd.arg("--ground-truth").arg(gt);
     }
     let fallback_out = tempfile::NamedTempFile::new().unwrap();
     let out_target = out_json.unwrap_or_else(|| fallback_out.path());
@@ -259,6 +263,7 @@ fn p2a6_t30_track2_exhaustive_tier1a_4langs_4relations() {
             name,
             false,
             out_p.as_deref(),
+            None,
         );
         if rep["verdict"].as_str() != Some("PASS") {
             failures.push(format!("{name}: failed_checks={}", rep["failed_checks"]));
@@ -279,23 +284,32 @@ fn p2a6_t30_track2_exhaustive_tier1a_4langs_4relations() {
 fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
     let root = repo_root();
     let cases = [
-        ("python_auth", "tests/golden_fixtures/sample_repos/python_auth", "tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json", false),
-        ("ts_service", "tests/golden_fixtures/sample_repos/ts_service", "tests/golden_fixtures/graphify_0_9_112/ts_service.graph.json", false),
-        ("rust_mini", "tests/golden_fixtures/sample_repos/rust_mini", "tests/golden_fixtures/graphify_0_9_112/rust_mini.graph.json", true),
-        ("phase2a6_py_service", "tests/golden_fixtures/phase2a6/py_service", "tests/golden_fixtures/phase2a6/py_service/graphify_0_9_112.graph.json", false),
-        ("phase2a6_ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace/graphify_0_9_112.graph.json", false),
-        ("phase2a6_js_workspace", "tests/golden_fixtures/phase2a6/js_workspace", "tests/golden_fixtures/phase2a6/js_workspace/graphify_0_9_112.graph.json", false),
-        ("phase2a6_rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace/graphify_0_9_112.graph.json", true),
-        ("phase2a6_polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace/graphify_0_9_112.graph.json", false),
+        ("python_auth", "tests/golden_fixtures/sample_repos/python_auth", "tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json", false, None),
+        ("ts_service", "tests/golden_fixtures/sample_repos/ts_service", "tests/golden_fixtures/graphify_0_9_112/ts_service.graph.json", false, None),
+        ("rust_mini", "tests/golden_fixtures/sample_repos/rust_mini", "tests/golden_fixtures/graphify_0_9_112/rust_mini.graph.json", true, None),
+        ("phase2a6_py_service", "tests/golden_fixtures/phase2a6/py_service", "tests/golden_fixtures/phase2a6/py_service/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/py_service/ground_truth.json")),
+        ("phase2a6_ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/ts_workspace/ground_truth.json")),
+        ("phase2a6_js_workspace", "tests/golden_fixtures/phase2a6/js_workspace", "tests/golden_fixtures/phase2a6/js_workspace/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/js_workspace/ground_truth.json")),
+        ("phase2a6_rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace/graphify_0_9_112.graph.json", true, Some("tests/golden_fixtures/phase2a6/rust_workspace/ground_truth.json")),
+        ("phase2a6_polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/polyglot_workspace/ground_truth.json")),
     ];
 
-    for (name, ws_rel, ref_rel, is_rust) in cases {
+    for (name, ws_rel, ref_rel, is_rust, gt_rel) in cases {
         let builder = WorkspaceGraphBuilder::build_full_from_dir(&root.join(ws_rel)).unwrap();
         let ir = builder.graph();
         let ca = detect_communities(ir, &LeidenConfig::default()).unwrap();
         let cand = export_graph_ir(ir, Some(&ca), true);
         let out_p = parity_out_path(&format!("track1_{name}.json"));
-        let rep = run_evaluator(&cand, &root.join(ref_rel), "track1", name, is_rust, out_p.as_deref());
+        let gt_path = gt_rel.map(|p| root.join(p));
+        let rep = run_evaluator(
+            &cand,
+            &root.join(ref_rel),
+            "track1",
+            name,
+            is_rust,
+            out_p.as_deref(),
+            gt_path.as_deref(),
+        );
         assert_eq!(rep["report_status"].as_str(), Some("REPORTED"));
         assert!(matches!(
             rep["track1b_threshold_verdict"].as_str(),
@@ -304,10 +318,21 @@ fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
         let sym_r = rep["track1b_audited"]["symbols"]["recall"].as_f64().unwrap_or(0.0);
         if name == "rust_mini" {
             assert_eq!(rep["track1b_threshold_verdict"].as_str(), Some("HOLD"));
+            assert_eq!(rep["track1b_audited"]["ground_truth_corroboration_used"].as_bool(), Some(false));
             // Documented Graphify defect: Graphify emits flat `lib.rs::test_check_payload` instead of `lib.rs::tests::test_check_payload`
             let ledger = rep["deviation_ledger"].as_array().unwrap();
             assert!(ledger.iter().any(|d| d["item"] == "lib.rs::test_check_payload" && d["status"] == "MISSING_IN_JEV"));
-            assert!(ledger.iter().any(|d| d["item"] == "lib.rs::tests::test_check_payload" && d["status"] == "EXTRA_IN_JEV"));
+            assert!(ledger.iter().any(|d| d["item"] == "lib.rs::tests::test_check_payload" && d["status"] == "EXTRA_IN_JEV" && d["adjudication"] == "UNREVIEWED_CANDIDATE_EXTRA"));
+        } else if name == "phase2a6_py_service" {
+            // Zero-denominator spurious check closed: Track 1B now honestly reports HOLD on spurious_cross_edges:python:references=2
+            assert_eq!(rep["track1b_threshold_verdict"].as_str(), Some("HOLD"));
+            assert_eq!(rep["track1b_audited"]["ground_truth_corroboration_used"].as_bool(), Some(true));
+            assert!(
+                rep["track1b_audited"]["deviation_adjudication_counts"]["VERIFIED_GRAPHIFY_DEFECT"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0
+            );
         } else if matches!(name, "python_auth" | "ts_service") {
             assert!(sym_r >= 0.98, "{name} Track 1B symbol recall {sym_r} < 0.98");
         }
@@ -329,6 +354,7 @@ fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
             "jev_suite_v133_scripts",
             false,
             out_p.as_deref(),
+            None,
         );
         // Verify Q3 / T34 deferral is explicitly classified in Track 1B without altering Track 1A raw
         let def_counts = &rep["track1b_audited"]["deferred_phase3_counts"];
@@ -348,7 +374,7 @@ fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
         .position(|l| l["relation"] == "calls" && l["cross_file"] == true)
         .expect("cross-file call edge");
     links.remove(idx);
-    let rep_neg = run_evaluator(&cand_drop, &ws_py.join("ground_truth.json"), "track2", "neg_drop", false, None);
+    let rep_neg = run_evaluator(&cand_drop, &ws_py.join("ground_truth.json"), "track2", "neg_drop", false, None, None);
     assert_eq!(rep_neg["verdict"].as_str(), Some("HOLD"));
     assert!(rep_neg["edges_cross_by_relation"]["calls"]["recall"].as_f64().unwrap() < 0.95);
 }
@@ -370,7 +396,7 @@ fn p2a6_t32_community_partition_parity_pairwise_f1_and_ari() {
         let ca = detect_communities(ir, &LeidenConfig::default()).unwrap();
 
         let cand = export_graph_ir(ir, Some(&ca), true);
-        let rep = run_evaluator(&cand, &ws.join("ground_truth.json"), "track2", name, false, None);
+        let rep = run_evaluator(&cand, &ws.join("ground_truth.json"), "track2", name, false, None, None);
         let cm = &rep["community_agreement"];
         let ari = cm["ari"].as_f64().unwrap();
         let pf1 = cm["pairwise_f1"].as_f64().unwrap();
@@ -390,7 +416,7 @@ fn p2a6_t32_community_partition_parity_pairwise_f1_and_ari() {
                 n["community"] = json!((c * 17 + 5) % 97 + 100);
             }
         }
-        let rep_perm = run_evaluator(&permuted, &ws.join("ground_truth.json"), "track2", name, false, None);
+        let rep_perm = run_evaluator(&permuted, &ws.join("ground_truth.json"), "track2", name, false, None, None);
         assert_eq!(rep_perm["community_agreement"], rep["community_agreement"]);
 
         // Negative controls: single-community (all=1) and all-singleton fail ARI gate (ARI = 0.0)
@@ -398,7 +424,7 @@ fn p2a6_t32_community_partition_parity_pairwise_f1_and_ari() {
         for n in all_one["nodes"].as_array_mut().unwrap() {
             n["community"] = json!(1);
         }
-        let rep_one = run_evaluator(&all_one, &ws.join("ground_truth.json"), "track2", name, false, None);
+        let rep_one = run_evaluator(&all_one, &ws.join("ground_truth.json"), "track2", name, false, None, None);
         assert_eq!(rep_one["community_agreement"]["ari"].as_f64(), Some(0.0));
         assert_eq!(rep_one["verdict"].as_str(), Some("HOLD"));
 
@@ -406,7 +432,7 @@ fn p2a6_t32_community_partition_parity_pairwise_f1_and_ari() {
         for (i, n) in all_sing["nodes"].as_array_mut().unwrap().iter_mut().enumerate() {
             n["community"] = json!(i + 1);
         }
-        let rep_sing = run_evaluator(&all_sing, &ws.join("ground_truth.json"), "track2", name, false, None);
+        let rep_sing = run_evaluator(&all_sing, &ws.join("ground_truth.json"), "track2", name, false, None, None);
         assert_eq!(rep_sing["community_agreement"]["ari"].as_f64(), Some(0.0));
         assert_eq!(rep_sing["verdict"].as_str(), Some("HOLD"));
     }
@@ -510,12 +536,13 @@ fn p2a6_t35_t28b_comparator_anti_gaming_and_threshold_integrity() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["verdict"].as_str(), Some("PASS"));
-    assert_eq!(v["checks_passed"].as_u64(), Some(11));
-    assert_eq!(v["checks_total"].as_u64(), Some(11));
+    assert_eq!(v["checks_passed"].as_u64(), Some(13));
+    assert_eq!(v["checks_total"].as_u64(), Some(13));
 }
 
 #[test]
 fn p2a6_e1_js_jsx_class_heritage_regression() {
+    use jev_graph::{UnresolvedRefKind, UnresolvedRefReason};
     use std::collections::{BTreeMap, BTreeSet};
 
     // 1. Frozen js_workspace Track 2 passes 1.0000 across symbols, calls, imports_from, inherits, ARI, Pairwise F1, 0 unresolved
@@ -524,45 +551,80 @@ fn p2a6_e1_js_jsx_class_heritage_regression() {
     let ir = builder.graph();
     let ca = detect_communities(ir, &LeidenConfig::default()).unwrap();
     let cand = export_graph_ir(ir, Some(&ca), true);
-    let rep = run_evaluator(&cand, &ws.join("ground_truth.json"), "track2", "js_workspace_e1", false, None);
+    let rep = run_evaluator(&cand, &ws.join("ground_truth.json"), "track2", "js_workspace_e1", false, None, None);
     assert_eq!(rep["verdict"].as_str(), Some("PASS"), "js_workspace failed: {}", rep["failed_checks"]);
     assert_eq!(rep["edges_cross_by_relation"]["inherits"]["f1"].as_f64(), Some(1.0));
     assert_eq!(rep["unresolved_verification"]["status"].as_str(), Some("PASS"));
 
-    // 2. Namespace inheritance (`class Sub extends ns.Base`) + incremental apply_changes
-    let tmp = TempDir::new().unwrap();
-    let d = tmp.path();
-    fs::write(d.join("base.js"), b"export class Base { ping() { return 1; } }\n").unwrap();
-    fs::write(
-        d.join("sub.jsx"),
-        b"import * as ns from './base.js';\nexport class Sub extends ns.Base { render() { return <div />; } }\n",
-    )
-    .unwrap();
-    let mut b = WorkspaceGraphBuilder::build_full_from_dir(d).unwrap();
-    assert!(
-        b.graph().edges.iter().any(|e| {
-            e.src == "sub.jsx::Sub#class"
-                && e.dst == "base.js::Base#class"
-                && e.relation == RelationKind::Inherits
-        }),
-        "expected namespace JS/JSX Inherits edge Sub -> Base"
-    );
-
-    // Incremental update changing base class name
-    let mut upd = BTreeMap::new();
-    upd.insert(
+    // 2. Namespace inheritance (`class Sub extends ns.Base`) across Found (barrel), NotFound, Ambiguous, UnknownWildcard + incremental equivalence
+    let mut srcs = BTreeMap::new();
+    srcs.insert("a.js".to_string(), b"export class Base { ping() { return 1; } }\n".to_vec());
+    srcs.insert("b.js".to_string(), b"export class Other { pong() { return 2; } }\n".to_vec());
+    srcs.insert("barrel.js".to_string(), b"export * from './a.js';\nexport * from './b.js';\n".to_vec());
+    srcs.insert(
         "sub.jsx".to_string(),
-        b"import { Base } from './base.js';\nexport class Sub extends Base { render() { return <span />; } }\n".to_vec(),
+        b"import * as ns from './barrel.js';\nexport class Sub extends ns.Base { render() { return <div />; } }\n".to_vec(),
     );
-    b.apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
-    assert!(
-        b.graph().edges.iter().any(|e| {
-            e.src == "sub.jsx::Sub#class"
-                && e.dst == "base.js::Base#class"
-                && e.relation == RelationKind::Inherits
-        }),
-        "expected named JS/JSX Inherits edge Sub -> Base after incremental apply_changes"
-    );
+    let mut b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+    assert!(b.graph().edges.iter().any(|e| {
+        e.src == "sub.jsx::Sub#class"
+            && e.dst == "a.js::Base#class"
+            && e.relation == RelationKind::Inherits
+    }));
+    assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
+
+    // (b) Missing export (NotFound) -> preserves fdeps so adding export class Base back resolves incrementally
+    let mut upd_missing = BTreeMap::new();
+    upd_missing.insert("a.js".to_string(), b"export class NotBase { ping() { return 1; } }\n".to_vec());
+    srcs.extend(upd_missing.clone());
+    b.apply_changes(&upd_missing, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(b.graph().unresolved_references.iter().any(|u| {
+        u.file == "sub.jsx"
+            && u.kind == UnresolvedRefKind::Inheritance
+            && u.raw_target == "ns.Base"
+            && matches!(u.reason, UnresolvedRefReason::SymbolNotFoundInModule)
+    }));
+    assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
+
+    // (c) Ambiguous export across barrel (`a.js` & `b.js` both export Base) -> AmbiguousTarget + fdeps
+    let mut upd_ambig = BTreeMap::new();
+    upd_ambig.insert("a.js".to_string(), b"export class Base { ping() { return 1; } }\n".to_vec());
+    upd_ambig.insert("b.js".to_string(), b"export class Base { pong() { return 2; } }\n".to_vec());
+    srcs.extend(upd_ambig.clone());
+    b.apply_changes(&upd_ambig, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(b.graph().unresolved_references.iter().any(|u| {
+        u.file == "sub.jsx"
+            && u.kind == UnresolvedRefKind::Inheritance
+            && u.raw_target == "ns.Base"
+            && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+    }));
+    assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
+
+    // Disambiguate b.js -> resolves Inherits edge cleanly without touching sub.jsx
+    let mut upd_disambig = BTreeMap::new();
+    upd_disambig.insert("b.js".to_string(), b"export class Other { pong() { return 2; } }\n".to_vec());
+    srcs.extend(upd_disambig.clone());
+    b.apply_changes(&upd_disambig, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(b.graph().edges.iter().any(|e| {
+        e.src == "sub.jsx::Sub#class"
+            && e.dst == "a.js::Base#class"
+            && e.relation == RelationKind::Inherits
+    }));
+    assert!(b.graph().unresolved_references.is_empty());
+    assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
+
+    // (d) UnknownWildcard (`export * from './missing.js'` alongside missing Base) -> WildcardSourceUnavailable + fdeps
+    let mut upd_wc = BTreeMap::new();
+    upd_wc.insert("barrel.js".to_string(), b"export * from './missing_ext.js';\nexport * from './b.js';\n".to_vec());
+    srcs.extend(upd_wc.clone());
+    b.apply_changes(&upd_wc, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(b.graph().unresolved_references.iter().any(|u| {
+        u.file == "sub.jsx"
+            && u.kind == UnresolvedRefKind::Inheritance
+            && u.raw_target == "ns.Base"
+            && matches!(u.reason, UnresolvedRefReason::WildcardSourceUnavailable)
+    }));
+    assert_eq!(b.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap().graph());
 }
 
 #[test]
@@ -579,17 +641,18 @@ fn p2a6_e1_py_service_pre_post_oversized_split_diagnosis() {
     let ca_no_split = detect_communities(ir, &cfg_no_split).unwrap();
     assert_eq!(ca_no_split.community_count, 2);
     let cand_no_split = export_graph_ir(ir, Some(&ca_no_split), true);
-    let rep_no_split = run_evaluator(&cand_no_split, &ws.join("ground_truth.json"), "track2", "py_no_split", false, None);
+    let rep_no_split = run_evaluator(&cand_no_split, &ws.join("ground_truth.json"), "track2", "py_no_split", false, None, None);
     assert_eq!(rep_no_split["community_agreement"]["ari"].as_f64(), Some(1.0));
     assert_eq!(rep_no_split["community_agreement"]["pairwise_f1"].as_f64(), Some(1.0));
 
-    // With frozen default oversized split (`limit = max(10, N/4)` = 10 on N=24): splits 12-node subsystems
+    // With original-objective split admission enabled (`LeidenConfig::default()`): rejects quality-degrading
+    // splits of cohesive 12-node subsystems -> recovers exact 2-subsystem partition (ARI = 1.0, Pairwise F1 = 1.0)
     let ca_split = detect_communities(ir, &LeidenConfig::default()).unwrap();
-    assert!(ca_split.community_count > 2);
+    assert_eq!(ca_split.community_count, 2);
     let cand_split = export_graph_ir(ir, Some(&ca_split), true);
-    let rep_split = run_evaluator(&cand_split, &ws.join("ground_truth.json"), "track2", "py_split", false, None);
-    assert_eq!(rep_split["community_agreement"]["pairwise_precision"].as_f64(), Some(1.0));
-    assert_eq!(rep_split["community_agreement"]["ari"].as_f64(), Some(0.1854));
+    let rep_split = run_evaluator(&cand_split, &ws.join("ground_truth.json"), "track2", "py_split", false, None, None);
+    assert_eq!(rep_split["community_agreement"]["pairwise_f1"].as_f64(), Some(1.0));
+    assert_eq!(rep_split["community_agreement"]["ari"].as_f64(), Some(1.0));
 }
 
 #[test]

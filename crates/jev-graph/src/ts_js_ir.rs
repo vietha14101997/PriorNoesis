@@ -2508,19 +2508,24 @@ fn resolve_ts_js_file(
     }
 
     for her in &pf.heritage {
-        let local_target = pf
+        let direct_target = pf
             .extraction
             .symbols
             .iter()
             .find(|s| s.container.is_none() && s.name == her.target_name)
             .map(|s| s.key.to_canonical_string())
-            .or_else(|| imported_symbols.get(&her.target_name).cloned())
-            .or_else(|| {
-                let (ns, prop) = her.target_name.split_once('.')?;
-                let target_file = imported_namespaces.get(ns)?;
+            .or_else(|| imported_symbols.get(&her.target_name).cloned());
+
+        let local_target = if direct_target.is_some() {
+            direct_target
+        } else if let Some((ns, prop)) = her.target_name.split_once('.') {
+            if let Some(target_file) = imported_namespaces.get(ns) {
+                if target_file != rel {
+                    fdeps.insert(target_file.clone());
+                }
                 let mut visiting = BTreeSet::new();
                 let mut traversed = BTreeSet::new();
-                match resolve_export_symbol(
+                let lookup = resolve_export_symbol(
                     target_file,
                     prop,
                     parsed_by_file,
@@ -2530,16 +2535,54 @@ fn resolve_ts_js_file(
                     &mut visiting,
                     &mut traversed,
                     &mut probes,
-                ) {
-                    ExportLookup::Found(tck) => {
-                        for tf in traversed {
-                            fdeps.insert(tf);
-                        }
-                        Some(tck)
+                );
+                for tf in traversed {
+                    if tf != rel {
+                        fdeps.insert(tf);
                     }
-                    _ => None,
                 }
-            });
+                match lookup {
+                    ExportLookup::Found(tck) => Some(tck),
+                    ExportLookup::Ambiguous(candidates) => {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(her.sub_key.clone()),
+                            line: her.line,
+                            kind: UnresolvedRefKind::Inheritance,
+                            raw_target: her.target_name.clone(),
+                            reason: UnresolvedRefReason::AmbiguousTarget { candidates },
+                        });
+                        None
+                    }
+                    ExportLookup::UnknownWildcard => {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(her.sub_key.clone()),
+                            line: her.line,
+                            kind: UnresolvedRefKind::Inheritance,
+                            raw_target: her.target_name.clone(),
+                            reason: UnresolvedRefReason::WildcardSourceUnavailable,
+                        });
+                        None
+                    }
+                    ExportLookup::NotFound => {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(her.sub_key.clone()),
+                            line: her.line,
+                            kind: UnresolvedRefKind::Inheritance,
+                            raw_target: her.target_name.clone(),
+                            reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                        });
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(tkey) = local_target {
             if let Some((tf, _)) = tkey.split_once("::") {
                 if tf != rel {

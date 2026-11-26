@@ -1496,3 +1496,298 @@ impl IrCache {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+mod w2_bench_tests {
+    use super::*;
+    use crate::csr::compile_graph_ir_to_csr_with_communities;
+    use crate::leiden::detect_communities;
+    use crate::publish::{GraphPublisher, PublishOptions};
+    use crate::scanner::{enabled_tier1a_langs_mask, RESOLUTION_PROFILE_ID_V1};
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+    use crate::LeidenConfig;
+    use jev_storage::WorktreeCacheBuildLock;
+    use std::fs;
+    use std::path::Path;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    fn round3(v: f64) -> f64 {
+        (v * 1000.0).round() / 1000.0
+    }
+
+    fn summarize(samples: &[f64]) -> serde_json::Value {
+        let mut s = samples.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let n = s.len();
+        let min_ms = s[0];
+        let max_ms = s[n - 1];
+        let median_ms = if n.is_multiple_of(2) {
+            (s[n / 2 - 1] + s[n / 2]) / 2.0
+        } else {
+            s[n / 2]
+        };
+        let p95_idx = ((0.95 * (n as f64)).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        let p95_ms = s[p95_idx];
+        serde_json::json!({
+            "runs": n,
+            "min_ms": round3(min_ms),
+            "median_ms": round3(median_ms),
+            "p95_ms": round3(p95_ms),
+            "max_ms": round3(max_ms),
+            "raw_samples_ms": s.iter().map(|v| round3(*v)).collect::<Vec<_>>()
+        })
+    }
+
+    fn build_syn150(dir: &Path) {
+        let per_lang = 50usize;
+        fs::create_dir_all(dir.join("py")).unwrap();
+        fs::create_dir_all(dir.join("ts")).unwrap();
+        fs::create_dir_all(dir.join("rs/src")).unwrap();
+
+        fs::write(
+            dir.join("py/core.py"),
+            "def py_base(x):\n    return x + 1\n\nclass PyBase:\n    def work(self):\n        return py_base(1)\n",
+        )
+        .unwrap();
+        for i in 1..per_lang {
+            fs::write(
+                dir.join(format!("py/mod_{i:03}.py")),
+                format!(
+                    "from py.core import PyBase, py_base\n\nclass PyMod{i}(PyBase):\n    def run(self):\n        return py_base({i})\n"
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(
+            dir.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "moduleResolution": "bundler" } }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ts/base.ts"),
+            "export class TsBase {\n  ping(): number { return 1; }\n}\nexport function tsHelper(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        for i in 1..per_lang {
+            fs::write(
+                dir.join(format!("ts/mod_{i:03}.ts")),
+                format!(
+                    "import {{ TsBase, tsHelper }} from './base';\nexport function run_{i}(): number {{ const b = new TsBase(); return b.ping() + tsHelper({i}); }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(
+            dir.join("rs/Cargo.toml"),
+            "[package]\nname = \"poly_rs\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut lib_rs = String::from("pub fn rs_core() -> i32 { 1 }\n");
+        for i in 1..per_lang {
+            lib_rs.push_str(&format!("mod mod_{i:03};\n"));
+            fs::write(
+                dir.join(format!("rs/src/mod_{i:03}.rs")),
+                format!("use crate::rs_core;\npub fn rs_fn_{i}() -> i32 {{ rs_core() + {i} }}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("rs/src/lib.rs"), lib_rs).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn w2_isolated_hydrate_compute_bench() {
+        let _ = (compile_graph_ir_to_csr_with_communities, detect_communities, LeidenConfig::default());
+        let runs: usize = std::env::var("JEV_W2_BENCH_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        let warmup: usize = std::env::var("JEV_W2_BENCH_WARMUP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("syn150");
+        let graphs = tmp.path().join("graphs");
+        build_syn150(&ws);
+
+        let pub_res =
+            GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(matches!(
+            pub_res.outcome,
+            crate::PublishOutcome::Published { .. }
+        ));
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            layout.worktree_id.clone(),
+            enabled_tier1a_langs_mask(),
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let mut lock_handle = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock_handle.acquire().unwrap();
+        let limits = IrCacheLimits::default();
+
+        let mut cold_samples = Vec::with_capacity(runs);
+        for i in 0..(warmup + runs) {
+            let t0 = Instant::now();
+            let b = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(b.graph().files.len(), 150);
+            if i >= warmup {
+                cold_samples.push(ms);
+            }
+        }
+
+        let mut hydrate_only_samples = Vec::with_capacity(runs);
+        for i in 0..(warmup + runs) {
+            let t0 = Instant::now();
+            let (b_opt, _c_opt, outcome, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                limits,
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(outcome, CacheLoadOutcome::Hit);
+            assert!(b_opt.is_some());
+            if i >= warmup {
+                hydrate_only_samples.push(ms);
+            }
+        }
+
+        let ts_orig = fs::read_to_string(ws.join("ts/mod_001.ts")).unwrap();
+        let rs_orig = fs::read_to_string(ws.join("rs/src/mod_001.rs")).unwrap();
+
+        let mut w2_ts_samples = Vec::with_capacity(runs);
+        for i in 0..(warmup + runs) {
+            let mut upd = BTreeMap::new();
+            upd.insert(
+                "ts/mod_001.ts".to_string(),
+                ts_orig
+                    .replace("tsHelper(1)", &format!("tsHelper({})", i + 20))
+                    .into_bytes(),
+            );
+            let t0 = Instant::now();
+            let (b_opt, _c_opt, outcome, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                limits,
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            let mut b = b_opt.expect("hydrated builder");
+            let rep = b
+                .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(outcome, CacheLoadOutcome::Hit);
+            assert_eq!(rep.parsed_file_count, 1);
+            assert_eq!(rep.resolved_file_count, 1);
+            if i >= warmup {
+                w2_ts_samples.push(ms);
+            }
+        }
+
+        let mut w2_rs_samples = Vec::with_capacity(runs);
+        for i in 0..(warmup + runs) {
+            let mut upd = BTreeMap::new();
+            upd.insert(
+                "rs/src/mod_001.rs".to_string(),
+                rs_orig
+                    .replace("rs_core() + 1", &format!("rs_core() + {}", i + 20))
+                    .into_bytes(),
+            );
+            let t0 = Instant::now();
+            let (b_opt, _c_opt, outcome, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                limits,
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            let mut b = b_opt.expect("hydrated builder");
+            let rep = b
+                .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(outcome, CacheLoadOutcome::Hit);
+            assert_eq!(rep.parsed_file_count, 1);
+            assert_eq!(rep.resolved_file_count, 1);
+            if i >= warmup {
+                w2_rs_samples.push(ms);
+            }
+        }
+
+        let cold_sum = summarize(&cold_samples);
+        let hydrate_sum = summarize(&hydrate_only_samples);
+        let w2_ts_sum = summarize(&w2_ts_samples);
+        let w2_rs_sum = summarize(&w2_rs_samples);
+
+        let cold_med = cold_sum["median_ms"].as_f64().unwrap();
+        let w2_ts_med = w2_ts_sum["median_ms"].as_f64().unwrap();
+        let w2_rs_med = w2_rs_sum["median_ms"].as_f64().unwrap();
+        let ts_ratio = round3(w2_ts_med / cold_med);
+        let rs_ratio = round3(w2_rs_med / cold_med);
+        let worst_ratio = ts_ratio.max(rs_ratio);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let git_out = |arg: &str| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", arg])
+                .output()
+                .expect("git rev-parse");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "corpus": "synthetic_150_polyglot",
+            "code_sha": git_out("HEAD"),
+            "code_tree_sha": git_out("HEAD^{tree}"),
+            "warmup_runs": warmup,
+            "measured_runs": runs,
+            "cold_parse_and_ir_build": cold_sum,
+            "w2_hydrate_only": hydrate_sum,
+            "w2_hydrate_plus_1file_ts_apply": w2_ts_sum,
+            "w2_hydrate_plus_1file_rs_apply": w2_rs_sum,
+            "ts_compute_ratio": ts_ratio,
+            "rs_compute_ratio": rs_ratio,
+            "worst_compute_ratio": worst_ratio,
+            "threshold_ratio": 0.50,
+            "passed": worst_ratio <= 0.50,
+        });
+
+        if let Ok(out_path) = std::env::var("JEV_W2_BENCH_OUT") {
+            let p = Path::new(&out_path);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(
+                p,
+                format!("{}\n", serde_json::to_string_pretty(&payload).unwrap()),
+            )
+            .unwrap();
+        }
+        println!("{}", serde_json::to_string(&payload).unwrap());
+    }
+}

@@ -1631,7 +1631,7 @@ mod checkpoint_c_w2_tests {
                 CacheLoadOutcome::IncompatibleReset,
                 "mutation '{sql}' must trigger IncompatibleReset"
             );
-            assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
+            assert_eq!(res.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
         }
 
         // Negative/invalid non-compat integers must trigger CorruptReset and clean rebuild
@@ -1655,7 +1655,7 @@ mod checkpoint_c_w2_tests {
                 CacheLoadOutcome::CorruptReset,
                 "mutation '{sql}' must trigger CorruptReset"
             );
-            assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
+            assert_eq!(res.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
         }
 
         let _r_cold =
@@ -2075,7 +2075,7 @@ mod checkpoint_c_w2_tests {
         .unwrap();
         assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::CapExceededBypass);
         assert_eq!(res.cache_stats.reset_count, 0);
-        assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(res.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
 
         // Next normal publish with default limits hits warm cache cleanly
         write_file(&ws, "ts_pure.ts", b"export function tsPure(x: number): number { return x + 89; }\n");
@@ -3001,12 +3001,14 @@ mod checkpoint_d_w3_tests {
         assert_eq!(p2c.iter().collect::<BTreeSet<_>>().len(), 2);
         assert!(verify_connected_communities(&g2c, &p2c));
 
-        // (f) 14-node star super-hub (> 10 nodes and > 25% -> triggers oversized split with gamma=3/2)
+        // (f) 14-node star super-hub: under original-objective split admission, shattering into 0-edge
+        // singletons lowers Q_orig < 0, so the star remains 1 connected community (R4 Policy Addendum).
         let star_edges: Vec<_> = (1..14).map(|i| (0, i, W_SEM)).collect();
         let star = LeidenGraph::from_undirected_edges(14, &star_edges, vec![0; 14]).unwrap();
         let p_star = run_leiden_core(&star, &LeidenConfig::default()).unwrap();
-        assert!(p_star.iter().collect::<BTreeSet<_>>().len() > 1, "oversized star must split");
+        assert_eq!(p_star.iter().collect::<BTreeSet<_>>().len(), 1);
         assert!(verify_connected_communities(&star, &p_star));
+        assert_eq!(compute_modularity_num_i128(&star, &p_star, 1, 1).unwrap(), 0);
 
         // (g) Self-loops and multi-edges summed safely
         let multi = LeidenGraph::from_undirected_edges(
@@ -3017,6 +3019,18 @@ mod checkpoint_d_w3_tests {
         .unwrap();
         let p_multi = run_leiden_core(&multi, &LeidenConfig::default()).unwrap();
         assert!(verify_connected_communities(&multi, &p_multi));
+
+        // (h) Dense 12-clique stays 1 connected community
+        let mut k12_edges = Vec::new();
+        for i in 0..12 {
+            for j in (i + 1)..12 {
+                k12_edges.push((i, j, W_SEM));
+            }
+        }
+        let k12 = LeidenGraph::from_undirected_edges(12, &k12_edges, vec![0; 12]).unwrap();
+        let p_k12 = run_leiden_core(&k12, &LeidenConfig::default()).unwrap();
+        assert_eq!(p_k12.iter().collect::<BTreeSet<_>>().len(), 1);
+        assert!(verify_connected_communities(&k12, &p_k12));
     }
 
     #[test]
@@ -3165,7 +3179,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 3);
+                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 4);
             }
             other => panic!("expected Published upgrade from v2->v3, got {other:?}"),
         }
@@ -3517,5 +3531,181 @@ mod checkpoint_d_w3_tests {
         assert!(t1.join().unwrap().is_ok());
         assert!(t2.join().unwrap().is_ok());
         assert!(!OwnedCsrView::open_latest(&layout).unwrap().community_names().is_empty());
+    }
+
+    #[test]
+    fn p2a6_e_remed_v3_stale_snapshot_and_cache_invalidation_for_js_heritage() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_stale_v3");
+        let graphs = tmp.path().join("graphs_stale_v3");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("base.js"), b"export class Base { ping() { return 1; } }\n").unwrap();
+        fs::write(
+            ws.join("sub.jsx"),
+            b"import { Base } from './base.js';\nexport class Sub extends Base { render() { return <div />; } }\n",
+        )
+        .unwrap();
+
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        // 1. Publish once to generate real live dirty_sig, git_head_oid, gen-1 snapshot, and schema-valid ir_cache.sqlite (PRAGMA user_version = 1)
+        let r0 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let live_manifest = match r0.outcome {
+            PublishOutcome::Published { manifest, .. } => manifest,
+            other => panic!("expected initial Published, got {other:?}"),
+        };
+        let live_dirty_bytes = hex::decode(&live_manifest.dirty_sig_hex).unwrap();
+        let mut live_dirty_sig = [0u8; 16];
+        live_dirty_sig.copy_from_slice(&live_dirty_bytes);
+        let mut live_git_oid = [0u8; 32];
+        if !live_manifest.git_head_oid_hex.is_empty() {
+            let oid_bytes = hex::decode(&live_manifest.git_head_oid_hex).unwrap();
+            live_git_oid[..oid_bytes.len()].copy_from_slice(&oid_bytes);
+        }
+
+        // 2. Overwrite gen-000001.jev + manifest.json with a stale v3 snapshot (missing Inherits edge) & exact live digests
+        let mut stale_ir = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        stale_ir
+            .edges
+            .retain(|e| e.relation != jev_graph::RelationKind::Inherits);
+        let meta_v3 = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: live_manifest.git_oid_len,
+            git_head_oid: live_git_oid,
+            dirty_sig: live_dirty_sig,
+            built_at_unix: live_manifest.built_at_unix,
+        };
+        let snap_v3 = jev_graph::compile_graph_ir_to_csr(&stale_ir, meta_v3).unwrap();
+        let (bytes_v3, hdr_v3) = jev_graph::serialize_framed_snapshot(&snap_v3).unwrap();
+        let snap_path1 = layout.snapshot_path(1);
+        fs::set_permissions(&snap_path1, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&snap_path1, &bytes_v3).unwrap();
+        fs::set_permissions(&snap_path1, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let m_v3 = GraphManifest {
+            schema_version: 1,
+            generation_id: 1,
+            snapshot_file: "snapshots/gen-000001.jev".to_string(),
+            format_version: JEVIDX_FORMAT_VERSION,
+            abi_flags: CURRENT_ABI_FLAGS,
+            builder_semantics_ver: 3,
+            payload_blake3: hex::encode(hdr_v3.payload_blake3),
+            git_oid_len: live_manifest.git_oid_len,
+            git_head_oid_hex: live_manifest.git_head_oid_hex.clone(),
+            dirty_sig_hex: live_manifest.dirty_sig_hex.clone(),
+            built_at_unix: hdr_v3.built_at_unix,
+            file_count: snap_v3.files.len() as u32,
+            node_count: snap_v3.nodes.len() as u32,
+            edge_count: snap_v3.out_edges.len() as u32,
+            ast_coverage_bps: hdr_v3.ast_coverage_bps,
+        };
+        fs::write(&layout.manifest_file, m_v3.to_bounded_json_bytes().unwrap()).unwrap();
+        fs::set_permissions(&layout.manifest_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 3. Downgrade ONLY builder_semantics_ver = 3 in the real ir_cache.sqlite (preserving PRAGMA user_version = 1 & real blobs)
+        let py_status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cache_meta SET builder_semantics_ver = 3 WHERE id = 1'); c.commit(); c.close()")
+            .arg(&layout.ir_cache_file)
+            .status()
+            .expect("python3 sqlite3");
+        assert!(py_status.success());
+
+        // 4. Verify pre-rebuild v3 snapshot is readable and lacks the JS/JSX Inherits edge
+        let view_v3 = OwnedCsrView::open_latest(&layout).unwrap();
+        let sub_v3 = view_v3.lookup_symbol("sub.jsx::Sub#class").expect("Sub v3");
+        let base_v3 = view_v3.lookup_symbol("base.js::Base#class").expect("Base v3");
+        assert!(
+            !view_v3
+                .outgoing_edges(sub_v3.id)
+                .iter()
+                .any(|e| e.dst == base_v3.id && e.relation == jev_graph::RelationKind::Inherits),
+            "planted v3 snapshot must omit JS/JSX Inherits edge before rebuild"
+        );
+
+        // 5. Publish with UNCHANGED source bytes -> must NOT reuse v3 snapshot, must reset v3 cache, must publish v4
+        let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        match res.outcome {
+            PublishOutcome::Published { generation_id, manifest } => {
+                assert_eq!(generation_id, 2);
+                assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
+                assert_eq!(manifest.builder_semantics_ver, 4);
+            }
+            other => panic!("expected Published upgrade from stale v3->v4, got {other:?}"),
+        }
+        assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(res.cache_stats.reset_count, 1);
+        assert_eq!(res.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
+
+        let view = OwnedCsrView::open_latest(&layout).unwrap();
+        let sub_node = view.lookup_symbol("sub.jsx::Sub#class").expect("Sub node");
+        let base_node = view.lookup_symbol("base.js::Base#class").expect("Base node");
+        assert!(
+            view.outgoing_edges(sub_node.id)
+                .iter()
+                .any(|e| e.dst == base_node.id && e.relation == jev_graph::RelationKind::Inherits),
+            "rebuilt v4 snapshot must include JS/JSX Inherits edge"
+        );
+
+        // Subsequent publish with unchanged bytes reuses gen-2
+        let res2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(matches!(res2.outcome, PublishOutcome::ReusedExisting { generation_id: 2, .. }));
+    }
+
+    #[test]
+    fn p2a6_e_remed_workspace_delta_merge_equivalence_and_rollback() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert("py/a.py".to_string(), b"def f():\n    return 1\n".to_vec());
+        srcs.insert("ts/base.ts".to_string(), b"export function h(): number { return 1; }\n".to_vec());
+        srcs.insert("ts/app.ts".to_string(), b"import { h } from './base';\nexport function run(): number { return h(); }\n".to_vec());
+        srcs.insert("rs/src/lib.rs".to_string(), b"mod util;\npub fn top() -> i32 { util::v() }\n".to_vec());
+        srcs.insert("rs/src/util.rs".to_string(), b"pub fn v() -> i32 { 1 }\n".to_vec());
+        let mut manifests = BTreeMap::new();
+        manifests.insert("tsconfig.json".to_string(), br#"{ "compilerOptions": { "moduleResolution": "bundler" } }"#.to_vec());
+        manifests.insert("rs/Cargo.toml".to_string(), b"[package]\nname = \"w\"\nversion = \"0.1.0\"\n".to_vec());
+
+        let mut inc = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+        // 1. Single-partition TS body edit -> delta path
+        let mut upd1 = BTreeMap::new();
+        upd1.insert("ts/app.ts".to_string(), b"import { h } from './base';\nexport function run(): number { return h() + 2; }\n".to_vec());
+        srcs.extend(upd1.clone());
+        let r1 = inc.apply_changes(&upd1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(r1.parsed_file_count, 1);
+        let full1 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+        assert_eq!(inc.graph(), full1.graph());
+        assert!(inc.graph().validate_invariants().is_ok());
+
+        // 2. Single-partition Rust signature edit + new file -> delta path
+        let mut upd2 = BTreeMap::new();
+        upd2.insert("rs/src/util.rs".to_string(), b"pub fn v() -> i32 { 2 }\npub fn w() -> i32 { 3 }\n".to_vec());
+        upd2.insert("rs/src/extra.rs".to_string(), b"pub fn ex() -> i32 { 4 }\n".to_vec());
+        srcs.extend(upd2.clone());
+        let _r2 = inc.apply_changes(&upd2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let full2 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+        assert_eq!(inc.graph(), full2.graph());
+        assert!(inc.graph().validate_invariants().is_ok());
+
+        // 3. Single-partition Python file delete -> delta path
+        let mut rem3 = BTreeSet::new();
+        rem3.insert("py/a.py".to_string());
+        srcs.remove("py/a.py");
+        let _r3 = inc.apply_changes(&BTreeMap::new(), &rem3, &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let full3 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+        assert_eq!(inc.graph(), full3.graph());
+        assert!(inc.graph().validate_invariants().is_ok());
+
+        // 4. Forced post-check failure rolls back atomically
+        let snap_before = inc.graph().clone();
+        let mut upd4 = BTreeMap::new();
+        upd4.insert("ts/app.ts".to_string(), b"import { h } from './base';\nexport function run2(): number { return h(); }\n".to_vec());
+        let err = inc
+            .apply_changes_with_post_check(&upd4, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), |_| {
+                Err(jev_graph::IrInvariantError::DanglingEdgeSource { src: "forced".to_string() })
+            })
+            .unwrap_err();
+        assert!(matches!(err, jev_graph::IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(inc.graph(), &snap_before);
     }
 }

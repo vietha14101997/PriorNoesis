@@ -25,7 +25,7 @@
     "ts/types.ts": "2b58dfeff94bee09db544ed2980355a635cee90aaf069399a171eb612111412b",
     "tsconfig.json": "fbdb0715d8e390671a91d466ec4f1d74576da571227af4237b9d12b4ecf278da"
   },
-  "ground_truth_sha256": "bf42cb9152c9fb513d4d49f36565c9d864bec4a1aa039eca0cc5deb3e9a56172",
+  "ground_truth_sha256": "364b827afa5907bd0f442560121f0db093169513804a5042297b371abc08ed40",
   "graphify_version": "0.9.112",
   "graphify_sha256": "9710362e4ad632eac672f4bacdca6ca5c485fda8a279f8a49ef252f1615c4a2c"
 }
