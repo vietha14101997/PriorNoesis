@@ -1,11 +1,28 @@
 #[cfg(feature = "lang-python")]
 pub mod ast_v2;
+pub mod csr;
 pub mod ir;
+pub mod mmap_view;
+#[cfg(feature = "lang-python")]
+pub mod publish;
 #[cfg(feature = "lang-python")]
 pub mod python;
 #[cfg(feature = "lang-python")]
 pub mod python_ir;
+pub mod scanner;
 pub mod unified;
+
+pub use csr::{
+    compile_graph_ir_to_csr, quantize_posting_score_q16, serialize_framed_snapshot,
+    truncate_utf8_max_bytes, validate_framed_snapshot, CompactEdge, CompactFileCapability,
+    CsrBuildError, CsrGraphSnapshot, CsrHeaderMetadata, FileKind, FileRecord, IndexHeader,
+    ManifestExpectation, NodeRecord, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
+    CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, JEVIDX_MAGIC, MAX_POSTING_SCORE_Q16,
+    PREAMBLE_SIZE,
+};
+pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
+#[cfg(feature = "lang-python")]
+pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
 pub use ir::{
     EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr,
@@ -26,7 +43,22 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Clone, Copy))]
 #[repr(u8)]
 pub enum RelationKind {
     Calls = 0,
@@ -37,7 +69,22 @@ pub enum RelationKind {
     RationaleFor = 5,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Clone, Copy))]
 #[repr(u8)]
 pub enum Confidence {
     Extracted = 0,

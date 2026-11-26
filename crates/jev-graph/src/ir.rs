@@ -339,6 +339,36 @@ pub enum IrInvariantError {
         changed_file: String,
         missed_dependent: String,
     },
+    #[error("node map key '{map_key}' != node.canonical_key '{node_key}'")]
+    NodeKeyMismatch { map_key: String, node_key: String },
+    #[error("node '{canonical_key}' references missing file '{file_path}'")]
+    NodeFileMissing {
+        canonical_key: String,
+        file_path: String,
+    },
+    #[error("node '{canonical_key}' has invalid line range {start_line}..={end_line}")]
+    InvalidLineRange {
+        canonical_key: String,
+        start_line: u32,
+        end_line: u32,
+    },
+    #[error("node '{canonical_key}' does not have '{file_path}::' prefix")]
+    NodeKeyFilePrefixMismatch {
+        canonical_key: String,
+        file_path: String,
+    },
+    #[error("edge {src} -> {dst} provenance site_file '{site_file}' missing from files")]
+    EdgeSiteFileMissing {
+        src: String,
+        dst: String,
+        site_file: String,
+    },
+    #[error("unresolved reference '{raw_target}' references missing file '{file}'")]
+    UnresolvedFileMissing { file: String, raw_target: String },
+    #[error("dependency entry ('{file}' -> '{target}') references missing file")]
+    DependencyFileMissing { file: String, target: String },
+    #[error("unresolved module waiter '{waiter}' for '{module}' missing from files")]
+    WaiterFileMissing { module: String, waiter: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +496,82 @@ impl GraphIr {
                     capability_count: summary.capability.unresolved_references,
                     actual_count,
                 });
+            }
+        }
+
+        for (map_key, node) in &self.nodes {
+            if node.canonical_key != *map_key {
+                return Err(IrInvariantError::NodeKeyMismatch {
+                    map_key: map_key.clone(),
+                    node_key: node.canonical_key.clone(),
+                });
+            }
+            if !self.files.contains_key(&node.file_path) {
+                return Err(IrInvariantError::NodeFileMissing {
+                    canonical_key: node.canonical_key.clone(),
+                    file_path: node.file_path.clone(),
+                });
+            }
+            if node.start_line > node.end_line {
+                return Err(IrInvariantError::InvalidLineRange {
+                    canonical_key: node.canonical_key.clone(),
+                    start_line: node.start_line,
+                    end_line: node.end_line,
+                });
+            }
+            let expected_prefix = format!("{}::", node.file_path);
+            if !node.canonical_key.starts_with(&expected_prefix) {
+                return Err(IrInvariantError::NodeKeyFilePrefixMismatch {
+                    canonical_key: node.canonical_key.clone(),
+                    file_path: node.file_path.clone(),
+                });
+            }
+        }
+
+        for edge in &self.edges {
+            if !self.files.contains_key(&edge.provenance.site_file) {
+                return Err(IrInvariantError::EdgeSiteFileMissing {
+                    src: edge.src.clone(),
+                    dst: edge.dst.clone(),
+                    site_file: edge.provenance.site_file.clone(),
+                });
+            }
+        }
+
+        for u in &self.unresolved_references {
+            if !self.files.contains_key(&u.file) {
+                return Err(IrInvariantError::UnresolvedFileMissing {
+                    file: u.file.clone(),
+                    raw_target: u.raw_target.clone(),
+                });
+            }
+        }
+
+        for (file, deps) in &self.dependencies.forward_deps {
+            if !self.files.contains_key(file) {
+                return Err(IrInvariantError::DependencyFileMissing {
+                    file: file.clone(),
+                    target: file.clone(),
+                });
+            }
+            for dep in deps {
+                if !self.files.contains_key(dep) {
+                    return Err(IrInvariantError::DependencyFileMissing {
+                        file: file.clone(),
+                        target: dep.clone(),
+                    });
+                }
+            }
+        }
+
+        for (module, waiters) in &self.dependencies.unresolved_module_waiters {
+            for waiter in waiters {
+                if !self.files.contains_key(waiter) {
+                    return Err(IrInvariantError::WaiterFileMissing {
+                        module: module.clone(),
+                        waiter: waiter.clone(),
+                    });
+                }
             }
         }
 

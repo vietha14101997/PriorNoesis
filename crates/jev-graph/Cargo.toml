@@ -15,10 +15,15 @@ hex.workspace = true
 jev-core.workspace = true
 jev-storage.workspace = true
 jev-symbol.workspace = true
+memmap2.workspace = true
+rkyv.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

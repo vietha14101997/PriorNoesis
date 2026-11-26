@@ -4962,13 +4962,33 @@ impl PythonGraphBuilder {
         Self::build_full_from_map(&sources)
     }
 
+    pub fn try_build_full_from_dir(root: &Path) -> Result<Self, PythonDirBuildError> {
+        let snap = crate::scanner::scan_python_worktree(root)?;
+        let builder = Self::build_full_from_map(&snap.sources)?;
+        Ok(builder)
+    }
+
     pub fn apply_changes(
         &mut self,
         updated: &BTreeMap<String, Vec<u8>>,
         deleted: &BTreeSet<String>,
     ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_with_post_check(updated, deleted, |_| Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn apply_changes_with_post_check<F>(
+        &mut self,
+        updated: &BTreeMap<String, Vec<u8>>,
+        deleted: &BTreeSet<String>,
+        post_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
         let old_deps = self.graph.dependencies.clone();
         let old_mod_index = ModuleIndex::from_files(&self.files);
+        let mut next_files = self.files.clone();
         let mut report = IncrementalUpdateReport::default();
         let mut invalidation_map: BTreeMap<String, BTreeSet<InvalidationReason>> = BTreeMap::new();
         let mut dirty_resolve: BTreeSet<String> = BTreeSet::new();
@@ -4978,7 +4998,7 @@ impl PythonGraphBuilder {
 
         for raw_del in deleted {
             let norm = normalize_rel_path(raw_del);
-            if self.files.remove(&norm).is_some() {
+            if next_files.remove(&norm).is_some() {
                 report.removed_files.insert(norm.clone());
                 rev_invalidate_seeds.insert(norm);
             }
@@ -4987,7 +5007,7 @@ impl PythonGraphBuilder {
         for (raw_path, bytes) in updated {
             let norm = normalize_rel_path(raw_path);
             let new_hash = hex::encode(blake3::hash(bytes).as_bytes());
-            if let Some(existing) = self.files.get(&norm) {
+            if let Some(existing) = next_files.get(&norm) {
                 if existing.parsed.content_blake3 == new_hash {
                     continue;
                 }
@@ -4995,7 +5015,8 @@ impl PythonGraphBuilder {
                 report.reparsed_files.insert(norm.clone());
                 dirty_resolve.insert(norm.clone());
 
-                let mut reasons = evaluate_reverse_invalidation(&existing.resolved.summary, &new_parsed);
+                let mut reasons =
+                    evaluate_reverse_invalidation(&existing.resolved.summary, &new_parsed);
                 if reasons.contains(&InvalidationReason::ConservativeApproximateMetadata) {
                     report.conservative_fallback_triggered = true;
                     approx_body_changed.insert(norm.clone());
@@ -5004,10 +5025,13 @@ impl PythonGraphBuilder {
                     rev_invalidate_seeds.insert(norm.clone());
                 }
                 reasons.insert(InvalidationReason::FileContentChanged);
-                invalidation_map.entry(norm.clone()).or_default().extend(reasons);
+                invalidation_map
+                    .entry(norm.clone())
+                    .or_default()
+                    .extend(reasons);
 
                 let placeholder = existing.resolved.clone();
-                self.files.insert(
+                next_files.insert(
                     norm,
                     FileIrCacheEntry {
                         parsed: new_parsed,
@@ -5042,7 +5066,7 @@ impl PythonGraphBuilder {
                     forward_file_deps: BTreeSet::new(),
                     unresolved_module_deps: BTreeSet::new(),
                 };
-                self.files.insert(
+                next_files.insert(
                     norm,
                     FileIrCacheEntry {
                         parsed: new_parsed,
@@ -5052,7 +5076,7 @@ impl PythonGraphBuilder {
             }
         }
 
-        let mod_index = ModuleIndex::from_files(&self.files);
+        let mod_index = ModuleIndex::from_files(&next_files);
 
         // Diff old vs new ModuleIndex to catch precedence shifts (.py/.pyi, root/src, pkg/sub vs __init__)
         let all_mod_keys: BTreeSet<String> = old_mod_index
@@ -5084,7 +5108,7 @@ impl PythonGraphBuilder {
 
         // Wake up files waiting on newly added or changed modules (and expand their transitive dependents!)
         for waiter in old_deps.waiters_for_modules(&changed_module_keys) {
-            if self.files.contains_key(&waiter) {
+            if next_files.contains_key(&waiter) {
                 dirty_resolve.insert(waiter.clone());
                 rev_invalidate_seeds.insert(waiter.clone());
                 invalidation_map
@@ -5096,7 +5120,7 @@ impl PythonGraphBuilder {
 
         // Precedence-changed seed files & their transitive dependents
         for pseed in &precedence_seed_files {
-            if self.files.contains_key(pseed) {
+            if next_files.contains_key(pseed) {
                 dirty_resolve.insert(pseed.clone());
                 invalidation_map
                     .entry(pseed.clone())
@@ -5104,7 +5128,7 @@ impl PythonGraphBuilder {
                     .insert(InvalidationReason::ModuleResolutionPrecedenceChanged);
             }
             for dep in old_deps.transitive_dependents(pseed) {
-                if self.files.contains_key(&dep) {
+                if next_files.contains_key(&dep) {
                     dirty_resolve.insert(dep.clone());
                     let reasons = invalidation_map.entry(dep).or_default();
                     reasons.insert(InvalidationReason::ModuleResolutionPrecedenceChanged);
@@ -5116,7 +5140,7 @@ impl PythonGraphBuilder {
         // Transitive reverse-dependency invalidation
         for seed in &rev_invalidate_seeds {
             for dep in old_deps.transitive_dependents(seed) {
-                if self.files.contains_key(&dep) {
+                if next_files.contains_key(&dep) {
                     dirty_resolve.insert(dep.clone());
                     invalidation_map
                         .entry(dep)
@@ -5126,10 +5150,10 @@ impl PythonGraphBuilder {
             }
         }
 
-        let snapshot = self.files.clone();
-        for path in self.files.keys().cloned().collect::<Vec<_>>() {
+        let snapshot = next_files.clone();
+        for path in next_files.keys().cloned().collect::<Vec<_>>() {
             if dirty_resolve.contains(&path) {
-                if let Some(entry) = self.files.get_mut(&path) {
+                if let Some(entry) = next_files.get_mut(&path) {
                     entry.resolved = resolve_file(&entry.parsed, &snapshot, &mod_index);
                 }
                 report.reresolved_files.insert(path);
@@ -5143,9 +5167,14 @@ impl PythonGraphBuilder {
             .map(|(file, reasons)| FileInvalidationRecord { file, reasons })
             .collect();
 
-        verify_p1_ir_01_postcondition(&old_deps, &approx_body_changed, &self.files, &report)?;
-        self.graph = assemble_graph_ir(&self.files);
-        self.graph.validate_invariants()?;
+        verify_p1_ir_01_postcondition(&old_deps, &approx_body_changed, &next_files, &report)?;
+        let next_graph = assemble_graph_ir(&next_files);
+        next_graph.validate_invariants()?;
+        post_check(&next_graph)?;
+
+        // Strongly atomic commit only after all invariants and post-checks succeed.
+        self.files = next_files;
+        self.graph = next_graph;
 
         Ok(report)
     }
@@ -5160,6 +5189,25 @@ impl PythonGraphBuilder {
         }
         self.apply_changes(&current, &deleted)
     }
+
+    pub fn try_sync_dir(&mut self, root: &Path) -> Result<IncrementalUpdateReport, PythonDirBuildError> {
+        let snap = crate::scanner::scan_python_worktree(root)?;
+        let mut deleted = BTreeSet::new();
+        for existing in self.files.keys() {
+            if !snap.sources.contains_key(existing) {
+                deleted.insert(existing.clone());
+            }
+        }
+        Ok(self.apply_changes(&snap.sources, &deleted)?)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PythonDirBuildError {
+    #[error(transparent)]
+    Scan(#[from] crate::scanner::SnapshotScanError),
+    #[error(transparent)]
+    Invariant(#[from] IrInvariantError),
 }
 
 pub fn collect_python_sources(root: &Path) -> BTreeMap<String, Vec<u8>> {

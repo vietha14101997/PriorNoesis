@@ -1,0 +1,731 @@
+use crate::StorageError;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const MAX_MANIFEST_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DurabilityStatus {
+    Confirmed,
+    DirSyncFailed { message: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub deleted: Vec<u64>,
+    pub retained: Vec<u64>,
+    pub skipped_in_use: Vec<u64>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphManifest {
+    pub schema_version: u32,
+    pub generation_id: u64,
+    pub snapshot_file: String,
+    pub format_version: u32,
+    pub abi_flags: u32,
+    pub builder_semantics_ver: u32,
+    pub payload_blake3: String,
+    pub git_oid_len: u8,
+    pub git_head_oid_hex: String,
+    pub dirty_sig_hex: String,
+    pub built_at_unix: u64,
+    pub file_count: u32,
+    pub node_count: u32,
+    pub edge_count: u32,
+    pub ast_coverage_bps: u16,
+}
+
+impl GraphManifest {
+    pub fn to_bounded_json_bytes(&self) -> Result<Vec<u8>, StorageError> {
+        validate_snapshot_rel_path(&self.snapshot_file)?;
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(StorageError::InvalidInput(format!(
+                "manifest.json size {} exceeds {MAX_MANIFEST_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    pub fn from_validated_json_bytes(bytes: &[u8]) -> Result<Self, StorageError> {
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(StorageError::InvalidInput(format!(
+                "manifest.json size {} exceeds {MAX_MANIFEST_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+        let manifest: Self = serde_json::from_slice(bytes)?;
+        if manifest.schema_version != 1 {
+            return Err(StorageError::InvalidInput(format!(
+                "unsupported manifest schema_version {}",
+                manifest.schema_version
+            )));
+        }
+        let gen = validate_snapshot_rel_path(&manifest.snapshot_file)?;
+        if gen != manifest.generation_id {
+            return Err(StorageError::InvalidInput(format!(
+                "manifest generation_id {} mismatches snapshot_file '{}'",
+                manifest.generation_id, manifest.snapshot_file
+            )));
+        }
+        Ok(manifest)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphWorktreeLayout {
+    pub worktree_id: String,
+    pub worktree_dir: PathBuf,
+    pub lock_file: PathBuf,
+    pub manifest_file: PathBuf,
+    pub snapshots_dir: PathBuf,
+}
+
+impl GraphWorktreeLayout {
+    pub fn new(graphs_dir: &Path, worktree_id: impl Into<String>) -> Result<Self, StorageError> {
+        let wt_id = worktree_id.into();
+        if wt_id.is_empty()
+            || wt_id.contains('/')
+            || wt_id.contains('\\')
+            || wt_id.contains("..")
+            || wt_id.contains('\0')
+        {
+            return Err(StorageError::UnsafePath(format!(
+                "invalid worktree_id '{wt_id}'"
+            )));
+        }
+        let worktree_dir = graphs_dir.join(&wt_id);
+        let lock_file = worktree_dir.join("build.lock");
+        let manifest_file = worktree_dir.join("manifest.json");
+        let snapshots_dir = worktree_dir.join("snapshots");
+        Ok(Self {
+            worktree_id: wt_id,
+            worktree_dir,
+            lock_file,
+            manifest_file,
+            snapshots_dir,
+        })
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), StorageError> {
+        ensure_strict_private_dir(&self.worktree_dir)?;
+        ensure_strict_private_dir(&self.snapshots_dir)?;
+        Ok(())
+    }
+
+    pub fn snapshot_path(&self, generation_id: u64) -> PathBuf {
+        self.snapshots_dir
+            .join(format!("gen-{generation_id:06}.jev"))
+    }
+
+    pub fn snapshot_tmp_path(&self, generation_id: u64) -> PathBuf {
+        self.snapshots_dir
+            .join(format!("gen-{generation_id:06}.tmp"))
+    }
+
+    pub fn read_manifest(&self) -> Result<Option<GraphManifest>, StorageError> {
+        let Some(mut file) = self.open_manifest_nofollow()? else {
+            return Ok(None);
+        };
+        let mut buf = Vec::new();
+        use std::io::Read;
+        file.read_to_end(&mut buf)?;
+        let manifest = GraphManifest::from_validated_json_bytes(&buf)?;
+        Ok(Some(manifest))
+    }
+
+    /// Descriptor-anchored no-follow open of `manifest.json` inside `worktree_dir`.
+    pub fn open_manifest_nofollow(&self) -> Result<Option<File>, StorageError> {
+        #[cfg(unix)]
+        {
+            match open_worktree_leaf_nofollow(&self.worktree_dir, None, "manifest.json") {
+                Ok(f) => Ok(Some(f)),
+                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match open_nofollow_regular_readonly(&self.manifest_file) {
+                Ok(f) => Ok(Some(f)),
+                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    /// Descriptor-anchored no-follow open of `snapshots/gen-XXXXXX.jev` inside `worktree_dir`.
+    pub fn open_snapshot_nofollow(&self, snapshot_file: &str) -> Result<File, StorageError> {
+        let _gen = validate_snapshot_rel_path(snapshot_file)?;
+        let name = snapshot_file
+            .strip_prefix("snapshots/")
+            .ok_or_else(|| StorageError::UnsafePath(snapshot_file.to_string()))?;
+        #[cfg(unix)]
+        {
+            open_worktree_leaf_nofollow(&self.worktree_dir, Some("snapshots"), name)
+        }
+        #[cfg(not(unix))]
+        {
+            open_nofollow_regular_readonly(&self.snapshots_dir.join(name))
+        }
+    }
+
+    pub fn resolve_snapshot_path(&self, snapshot_file: &str) -> Result<PathBuf, StorageError> {
+        let _gen = validate_snapshot_rel_path(snapshot_file)?;
+        let name = snapshot_file
+            .strip_prefix("snapshots/")
+            .ok_or_else(|| StorageError::UnsafePath(snapshot_file.to_string()))?;
+        Ok(self.snapshots_dir.join(name))
+    }
+}
+
+#[cfg(unix)]
+fn open_worktree_leaf_nofollow(
+    worktree_dir: &Path,
+    subdir: Option<&str>,
+    leaf_name: &str,
+) -> Result<File, StorageError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let wt_c = CString::new(worktree_dir.as_os_str().as_bytes())
+        .map_err(|_| StorageError::UnsafePath(worktree_dir.display().to_string()))?;
+    let wt_fd_raw = unsafe {
+        libc::open(
+            wt_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if wt_fd_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Err(StorageError::UnsafePath(format!(
+                "worktree cache dir {} is a symlink or non-directory",
+                worktree_dir.display()
+            )));
+        }
+        return Err(StorageError::Io(err));
+    }
+    let wt_fd = unsafe { OwnedFd::from_raw_fd(wt_fd_raw) };
+    let wt_file = unsafe { File::from_raw_fd(wt_fd.as_raw_fd()) };
+    let wt_meta_res = wt_file.metadata();
+    std::mem::forget(wt_file);
+    let wt_meta = wt_meta_res?;
+    let uid = unsafe { libc::geteuid() };
+    if wt_meta.uid() != uid || (wt_meta.mode() & 0o077) != 0 {
+        return Err(StorageError::UnsafePath(format!(
+            "worktree cache dir {} has unsafe ownership/permissions",
+            worktree_dir.display()
+        )));
+    }
+
+    let parent_owned: Option<OwnedFd> = if let Some(sub) = subdir {
+        let sub_c = CString::new(sub.as_bytes())
+            .map_err(|_| StorageError::UnsafePath(sub.to_string()))?;
+        let sub_raw = unsafe {
+            libc::openat(
+                wt_fd.as_raw_fd(),
+                sub_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if sub_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                return Err(StorageError::UnsafePath(format!(
+                    "snapshots dir under {} is a symlink or non-directory",
+                    worktree_dir.display()
+                )));
+            }
+            return Err(StorageError::Io(err));
+        }
+        Some(unsafe { OwnedFd::from_raw_fd(sub_raw) })
+    } else {
+        None
+    };
+
+    let dir_fd = parent_owned
+        .as_ref()
+        .map_or_else(|| wt_fd.as_raw_fd(), |f| f.as_raw_fd());
+    let leaf_c = CString::new(leaf_name.as_bytes())
+        .map_err(|_| StorageError::UnsafePath(leaf_name.to_string()))?;
+    let leaf_raw = unsafe {
+        libc::openat(
+            dir_fd,
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if leaf_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(StorageError::UnsafePath(format!(
+                "cache file '{leaf_name}' is a symlink"
+            )));
+        }
+        return Err(StorageError::Io(err));
+    }
+    let file = unsafe { File::from_raw_fd(leaf_raw) };
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StorageError::UnsafePath(format!(
+            "cache file '{leaf_name}' is not a regular file"
+        )));
+    }
+    Ok(file)
+}
+
+/// Strictly validate `snapshots/gen-<digits>.jev` without path traversal.
+pub fn validate_snapshot_rel_path(rel: &str) -> Result<u64, StorageError> {
+    if rel.contains('\\') || rel.contains("..") || rel.contains('\0') {
+        return Err(StorageError::UnsafePath(format!(
+            "unsafe snapshot_file '{rel}'"
+        )));
+    }
+    let rest = rel
+        .strip_prefix("snapshots/gen-")
+        .and_then(|s| s.strip_suffix(".jev"))
+        .ok_or_else(|| StorageError::UnsafePath(format!("invalid snapshot_file '{rel}'")))?;
+    if rest.len() < 6 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StorageError::UnsafePath(format!(
+            "invalid generation digits in snapshot_file '{rel}'"
+        )));
+    }
+    rest.parse::<u64>()
+        .map_err(|_| StorageError::UnsafePath(format!("invalid generation id in '{rel}'")))
+}
+
+fn parse_gen_filename(name: &str, ext: &str) -> Option<u64> {
+    let inner = name.strip_prefix("gen-")?.strip_suffix(ext)?;
+    if inner.len() < 6 || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    inner.parse::<u64>().ok()
+}
+
+/// Ensure directory tree exists with creation-time 0700 permissions on Unix and no symlink traversal.
+pub fn ensure_strict_private_dir(path: &Path) -> Result<(), StorageError> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    // Allow OS-provided root aliases (e.g. /var -> /private/var on macOS) only if
+                    // we aren't inside a user-controlled cache leaf; fail closed on non-dir targets.
+                    if !cur.is_dir() {
+                        return Err(StorageError::UnsafePath(format!(
+                            "cache path component {} is a symlink to non-directory",
+                            cur.display()
+                        )));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(StorageError::UnsafePath(format!(
+                        "cache path component {} is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => return Err(StorageError::Io(ce)),
+                }
+            }
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(StorageError::UnsafePath(format!(
+                "target directory {} is not a real directory",
+                path.display()
+            )));
+        }
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(StorageError::UnsafePath(format!(
+                "directory {} is not owned by current user",
+                path.display()
+            )));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            let after = fs::symlink_metadata(path)?;
+            if (after.mode() & 0o077) != 0 {
+                return Err(StorageError::UnsafePath(format!(
+                    "failed to enforce 0700 permissions on {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Open a regular file read-only without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
+pub fn open_nofollow_regular_readonly(path: &Path) -> Result<File, StorageError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StorageError::UnsafePath(format!(
+            "path {} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Create a private temporary file (`O_CREAT | O_EXCL`, `0600` on Unix, no-follow).
+pub fn create_private_tmp_file(path: &Path) -> Result<File, StorageError> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    Ok(opts.open(path)?)
+}
+
+/// Mark a finalized snapshot file read-only (`0400` on Unix) before syncing and renaming.
+pub fn finalize_readonly_file(file: &File) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o400) };
+        if rc != 0 {
+            return Err(StorageError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Fsync a directory to persist rename/unlink metadata on POSIX.
+pub fn sync_dir(dir: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let d = opts.open(dir)?;
+        d.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+pub struct PreparedManifestTmp(tempfile::NamedTempFile);
+
+/// Pre-commit: create and fsync `.manifest.json.tmp.*` via `tempfile::NamedTempFile` (`0600` on Unix).
+pub fn prepare_manifest_tmp(
+    worktree_dir: &Path,
+    manifest_bytes: &[u8],
+) -> Result<PreparedManifestTmp, StorageError> {
+    let mut named = tempfile::Builder::new()
+        .prefix(".manifest.json.tmp.")
+        .tempfile_in(worktree_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(named.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    named.write_all(manifest_bytes)?;
+    named.as_file().sync_all()?;
+    Ok(PreparedManifestTmp(named))
+}
+
+/// Atomic Commit Point: replace `manifest.json` with prepared temporary file (`persist` = atomic replace).
+pub fn commit_manifest_tmp(
+    tmp: PreparedManifestTmp,
+    manifest_path: &Path,
+) -> Result<(), StorageError> {
+    tmp.0.persist(manifest_path).map_err(|e| StorageError::Io(e.error))?;
+    Ok(())
+}
+
+/// Post-commit durability confirmation (`sync_dir` on worktree directory).
+pub fn confirm_dir_sync(worktree_dir: &Path) -> DurabilityStatus {
+    match sync_dir(worktree_dir) {
+        Ok(()) => DurabilityStatus::Confirmed,
+        Err(e) => DurabilityStatus::DirSyncFailed {
+            message: e.to_string(),
+        },
+    }
+}
+
+pub fn max_on_disk_generation_including_tmp(layout: &GraphWorktreeLayout) -> Result<u64, StorageError> {
+    let entries = match fs::read_dir(&layout.snapshots_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let mut max_gen = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(g) = parse_gen_filename(name_str, ".jev")
+            .or_else(|| parse_gen_filename(name_str, ".tmp"))
+        {
+            max_gen = max_gen.max(g);
+        }
+    }
+    Ok(max_gen)
+}
+
+/// Clean orphaned `snapshots/*.tmp` files ONLY while caller holds `build.lock`.
+pub fn cleanup_stale_tmp_under_lock(layout: &GraphWorktreeLayout) -> Result<usize, StorageError> {
+    let entries = match fs::read_dir(&layout.snapshots_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if parse_gen_filename(name_str, ".tmp").is_some() {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Post-lock Safe GC (ADR-003 + P1-GC-2A4-01):
+/// - Re-reads & validates `manifest.json` first; aborts with 0 deletions if missing or invalid.
+/// - Never touches `*.tmp`.
+/// - Protects `current_manifest_gen`, `published_by_me`, and `keep_recent` recent gens `<= upper_bound`.
+/// - Strictly ignores any `gen > min(published_by_me, current_manifest_gen)`.
+pub fn gc_old_generations(
+    layout: &GraphWorktreeLayout,
+    published_by_me: u64,
+    keep_recent: usize,
+) -> GcReport {
+    gc_old_generations_with_unlink(layout, published_by_me, keep_recent, |p| fs::remove_file(p))
+}
+
+pub fn gc_old_generations_with_unlink<F>(
+    layout: &GraphWorktreeLayout,
+    published_by_me: u64,
+    keep_recent: usize,
+    mut unlink_fn: F,
+) -> GcReport
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let mut report = GcReport::default();
+    let manifest = match layout.read_manifest() {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            report
+                .warnings
+                .push("GC aborted: manifest.json missing".to_string());
+            return report;
+        }
+        Err(e) => {
+            report
+                .warnings
+                .push(format!("GC aborted: invalid manifest.json: {e}"));
+            return report;
+        }
+    };
+
+    let upper_bound = published_by_me.min(manifest.generation_id);
+    let entries = match fs::read_dir(&layout.snapshots_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            report
+                .warnings
+                .push(format!("GC aborted: failed to read snapshots dir: {e}"));
+            return report;
+        }
+    };
+
+    let mut eligible_gens: Vec<(u64, PathBuf)> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                report.warnings.push(format!("GC dir entry error: {e}"));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(gen_id) = parse_gen_filename(name_str, ".jev") {
+            if gen_id <= upper_bound {
+                eligible_gens.push((gen_id, entry.path()));
+            }
+        }
+    }
+
+    eligible_gens.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut retained_set: BTreeSet<u64> = BTreeSet::new();
+    retained_set.insert(manifest.generation_id);
+    retained_set.insert(published_by_me);
+    for (gen_id, _) in eligible_gens.iter().take(keep_recent.max(1)) {
+        retained_set.insert(*gen_id);
+    }
+
+    for (gen_id, path) in eligible_gens {
+        if gen_id < upper_bound && !retained_set.contains(&gen_id) {
+            match unlink_fn(&path) {
+                Ok(()) => report.deleted.push(gen_id),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e)
+                    if e.raw_os_error() == Some(32)
+                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    report.skipped_in_use.push(gen_id);
+                }
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("GC failed to remove gen-{gen_id:06}.jev: {e}"));
+                }
+            }
+        } else {
+            report.retained.push(gen_id);
+        }
+    }
+
+    report.deleted.sort_unstable();
+    report.retained.sort_unstable();
+    report.skipped_in_use.sort_unstable();
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_manifest(gen_id: u64) -> GraphManifest {
+        GraphManifest {
+            schema_version: 1,
+            generation_id: gen_id,
+            snapshot_file: format!("snapshots/gen-{gen_id:06}.jev"),
+            format_version: 2,
+            abi_flags: 1,
+            builder_semantics_ver: 1,
+            payload_blake3: "0".repeat(64),
+            git_oid_len: 0,
+            git_head_oid_hex: String::new(),
+            dirty_sig_hex: "0".repeat(32),
+            built_at_unix: 1_764_096_000,
+            file_count: 1,
+            node_count: 1,
+            edge_count: 0,
+            ast_coverage_bps: 10_000,
+        }
+    }
+
+    #[test]
+    fn manifest_path_traversal_and_size_rejected() {
+        let mut m = sample_manifest(1);
+        m.snapshot_file = "../evil.jev".to_string();
+        assert!(m.to_bounded_json_bytes().is_err());
+
+        let m_ok = sample_manifest(42);
+        let bytes = m_ok.to_bounded_json_bytes().unwrap();
+        assert!(bytes.len() <= MAX_MANIFEST_BYTES);
+        assert_eq!(GraphManifest::from_validated_json_bytes(&bytes).unwrap(), m_ok);
+    }
+
+    #[test]
+    fn gc_abort_on_invalid_manifest_and_simulated_sharing_violation() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_test").unwrap();
+        layout.ensure_dirs().unwrap();
+        for g in 1..=4u64 {
+            fs::write(layout.snapshot_path(g), b"jev").unwrap();
+        }
+
+        // Missing manifest -> 0 deletions
+        let r0 = gc_old_generations(&layout, 4, 2);
+        assert!(r0.deleted.is_empty());
+        assert!(!r0.warnings.is_empty());
+
+        // Valid manifest at gen 4, keep_recent = 2 -> retains {4, 3}, deletes {1, 2}
+        let m4 = sample_manifest(4);
+        fs::write(&layout.manifest_file, m4.to_bounded_json_bytes().unwrap()).unwrap();
+
+        // Simulated Windows ERROR_SHARING_VIOLATION (OS error 32) on gen-000001.jev
+        let r1 = gc_old_generations_with_unlink(&layout, 4, 2, |p| {
+            if p.ends_with("gen-000001.jev") {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                fs::remove_file(p)
+            }
+        });
+        assert_eq!(r1.deleted, vec![2]);
+        assert_eq!(r1.skipped_in_use, vec![1]);
+        assert_eq!(r1.retained, vec![3, 4]);
+    }
+}

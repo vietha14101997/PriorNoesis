@@ -1,0 +1,357 @@
+use crate::csr::{
+    archived_file_capability, archived_incoming_compact_edges, archived_incoming_edges,
+    archived_lookup_symbol, archived_outgoing_compact_edges, archived_outgoing_edges,
+    archived_search_terms, archived_source_revision, archived_symbols_in_file, decode_preamble,
+    validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
+    ManifestExpectation, SnapshotValidationError, PREAMBLE_SIZE,
+};
+use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHit};
+use jev_storage::{open_nofollow_regular_readonly, GraphManifest, GraphWorktreeLayout, StorageError};
+use jev_symbol::NodeId;
+use memmap2::{Mmap, MmapOptions};
+use std::path::Path;
+use thiserror::Error;
+
+pub const MAX_READER_GC_RETRIES: usize = 3;
+
+#[derive(Debug, Error)]
+pub enum GraphOpenError {
+    #[error("no graph snapshot published yet (manifest.json missing)")]
+    NotPublished,
+    #[error("reader GC-race retry budget ({MAX_READER_GC_RETRIES} retries) exhausted: {last_path}")]
+    GcRaceExhausted { last_path: String },
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("snapshot validation failed: {0}")]
+    Validation(#[from] SnapshotValidationError),
+    #[error("invalid hex metadata in manifest.json: {0}")]
+    InvalidManifestHex(String),
+}
+
+fn manifest_to_expectation(m: &GraphManifest) -> Result<ManifestExpectation, GraphOpenError> {
+    let payload_bytes = hex::decode(&m.payload_blake3)
+        .map_err(|e| GraphOpenError::InvalidManifestHex(format!("payload_blake3: {e}")))?;
+    if payload_bytes.len() != 32 {
+        return Err(GraphOpenError::InvalidManifestHex(
+            "payload_blake3 must be 32 bytes".to_string(),
+        ));
+    }
+    let mut payload_blake3 = [0u8; 32];
+    payload_blake3.copy_from_slice(&payload_bytes);
+
+    let mut git_head_oid = [0u8; 32];
+    if !matches!(m.git_oid_len, 0 | 20 | 32) {
+        return Err(GraphOpenError::InvalidManifestHex(format!(
+            "invalid git_oid_len {}",
+            m.git_oid_len
+        )));
+    }
+    let expected_hex_len = (m.git_oid_len as usize) * 2;
+    if m.git_head_oid_hex.len() != expected_hex_len {
+        return Err(GraphOpenError::InvalidManifestHex(format!(
+            "git_head_oid_hex len {} != expected {expected_hex_len}",
+            m.git_head_oid_hex.len()
+        )));
+    }
+    if expected_hex_len > 0 {
+        let oid_bytes = hex::decode(&m.git_head_oid_hex)
+            .map_err(|e| GraphOpenError::InvalidManifestHex(format!("git_head_oid_hex: {e}")))?;
+        git_head_oid[..m.git_oid_len as usize].copy_from_slice(&oid_bytes);
+    }
+
+    let dirty_bytes = hex::decode(&m.dirty_sig_hex)
+        .map_err(|e| GraphOpenError::InvalidManifestHex(format!("dirty_sig_hex: {e}")))?;
+    if dirty_bytes.len() != 16 {
+        return Err(GraphOpenError::InvalidManifestHex(
+            "dirty_sig_hex must be 16 bytes".to_string(),
+        ));
+    }
+    let mut dirty_sig = [0u8; 16];
+    dirty_sig.copy_from_slice(&dirty_bytes);
+
+    Ok(ManifestExpectation {
+        generation_id: m.generation_id,
+        format_version: m.format_version,
+        abi_flags: m.abi_flags,
+        payload_blake3,
+        git_oid_len: m.git_oid_len,
+        git_head_oid,
+        dirty_sig,
+        built_at_unix: m.built_at_unix,
+        file_count: m.file_count,
+        node_count: m.node_count,
+        edge_count: m.edge_count,
+        ast_coverage_bps: m.ast_coverage_bps,
+    })
+}
+
+/// Read-only memory-mapped CSR snapshot view implementing `GraphIndexView` (ADR-003).
+pub struct MmapCsrView {
+    mmap: Mmap,
+    header: IndexHeader,
+    generation_id: String,
+    source_revision: Option<String>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MmapCsrView>();
+};
+
+impl MmapCsrView {
+    /// Lock-free reader open with bounded `MAX_READER_GC_RETRIES = 3` GC-race retry.
+    pub fn open_latest(layout: &GraphWorktreeLayout) -> Result<Self, GraphOpenError> {
+        Self::open_latest_with_hook(layout, || {})
+    }
+
+    #[doc(hidden)]
+    pub fn open_latest_with_hook<F>(
+        layout: &GraphWorktreeLayout,
+        mut on_after_manifest: F,
+    ) -> Result<Self, GraphOpenError>
+    where
+        F: FnMut(),
+    {
+        let mut last_path = String::new();
+        for attempt in 0..=MAX_READER_GC_RETRIES {
+            let Some(manifest) = layout.read_manifest()? else {
+                return Err(GraphOpenError::NotPublished);
+            };
+            let _ = layout.resolve_snapshot_path(&manifest.snapshot_file)?;
+            last_path = manifest.snapshot_file.clone();
+            on_after_manifest();
+
+            match Self::open_for_manifest(layout, &manifest) {
+                Ok(view) => return Ok(view),
+                Err(GraphOpenError::Io(e))
+                | Err(GraphOpenError::Storage(StorageError::Io(e)))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    if attempt == MAX_READER_GC_RETRIES {
+                        return Err(GraphOpenError::GcRaceExhausted { last_path });
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(GraphOpenError::GcRaceExhausted { last_path })
+    }
+
+    /// Open and validate a specific manifest's snapshot file using descriptor-anchored no-follow open.
+    pub fn open_for_manifest(
+        layout: &GraphWorktreeLayout,
+        manifest: &GraphManifest,
+    ) -> Result<Self, GraphOpenError> {
+        let expectation = manifest_to_expectation(manifest)?;
+        let file = layout.open_snapshot_nofollow(&manifest.snapshot_file)?;
+        // SAFETY: `file` was opened via `open_snapshot_nofollow` on an immutable-after-publish
+        // generation snapshot inside the private managed worktree layout.
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let (header, _) = validate_framed_snapshot(&mmap, Some(&expectation))?;
+        let generation_id = format!("gen-{:06}", header.generation_id);
+        let source_revision = archived_source_revision(&header);
+        Ok(Self {
+            mmap,
+            header,
+            generation_id,
+            source_revision,
+        })
+    }
+
+    /// Map an arbitrary immutable snapshot file and run all 6 validation stages.
+    ///
+    /// # Safety
+    /// Callers must ensure the backing file is never mutated or truncated for the entire
+    /// lifetime of the returned `MmapCsrView`. External mutation/truncation of a mapped
+    /// file causes Rust Undefined Behavior (including but not limited to `SIGBUS`).
+    pub unsafe fn open_immutable_snapshot_unchecked_lifetime(
+        path: &Path,
+        expected_manifest: Option<&ManifestExpectation>,
+    ) -> Result<Self, GraphOpenError> {
+        let file = open_nofollow_regular_readonly(path)?;
+        // SAFETY: Caller guarantees backing file immutability for the mapping's lifetime.
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let (header, _) = validate_framed_snapshot(&mmap, expected_manifest)?;
+        let generation_id = format!("gen-{:06}", header.generation_id);
+        let source_revision = archived_source_revision(&header);
+        Ok(Self {
+            mmap,
+            header,
+            generation_id,
+            source_revision,
+        })
+    }
+
+    /// Fast O(1) preamble header check on the latest published snapshot (for benchmark comparison).
+    pub fn open_latest_header_only(
+        layout: &GraphWorktreeLayout,
+    ) -> Result<(Mmap, IndexHeader), GraphOpenError> {
+        let Some(manifest) = layout.read_manifest()? else {
+            return Err(GraphOpenError::NotPublished);
+        };
+        let file = layout.open_snapshot_nofollow(&manifest.snapshot_file)?;
+        // SAFETY: Published snapshots are immutable-after-publish inside the managed cache layout.
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let hdr = decode_preamble(&mmap)?;
+        Ok((mmap, hdr))
+    }
+
+    pub fn header(&self) -> &IndexHeader {
+        &self.header
+    }
+
+    fn archived(&self) -> &ArchivedCsrGraphSnapshot {
+        // SAFETY: `&self.mmap[PREAMBLE_SIZE..]` was validated via `rkyv::access` + BLAKE3 +
+        // 6-stage structural/semantic validation at construction time, and `PREAMBLE_SIZE` (128)
+        // is a multiple of `align_of::<ArchivedCsrGraphSnapshot>()`.
+        unsafe { rkyv::access_unchecked::<ArchivedCsrGraphSnapshot>(&self.mmap[PREAMBLE_SIZE..]) }
+    }
+
+    pub fn outgoing_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
+        archived_outgoing_compact_edges(self.archived(), node)
+    }
+
+    pub fn incoming_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
+        archived_incoming_compact_edges(self.archived(), node)
+    }
+}
+
+impl GraphIndexView for MmapCsrView {
+    fn generation_id(&self) -> &str {
+        &self.generation_id
+    }
+
+    fn source_revision(&self) -> Option<&str> {
+        self.source_revision.as_deref()
+    }
+
+    fn node_count(&self) -> usize {
+        self.archived().nodes.len()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.archived().out_edges.len()
+    }
+
+    fn lookup_symbol(&self, canonical_key: &str) -> Option<GraphNodeRef> {
+        archived_lookup_symbol(self.archived(), canonical_key)
+    }
+
+    fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef> {
+        archived_symbols_in_file(self.archived(), rel_path)
+    }
+
+    fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {
+        archived_incoming_edges(self.archived(), node)
+    }
+
+    fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {
+        archived_outgoing_edges(self.archived(), node)
+    }
+
+    fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
+        archived_search_terms(self.archived(), terms, limit)
+    }
+
+    fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {
+        archived_file_capability(self.archived(), rel_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csr::{
+        compile_graph_ir_to_csr, serialize_framed_snapshot, CsrHeaderMetadata,
+        CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION,
+    };
+    use crate::ir::{FileIrSummary, GraphIr, IrIdentityStability, IrNode, IrResolutionCompleteness, NodeIdentityKind};
+    use tempfile::TempDir;
+
+    #[test]
+    fn p2a4_t03_mmap_view_no_default_features_open_latest() {
+        let tmp = TempDir::new().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_nodef").unwrap();
+        layout.ensure_dirs().unwrap();
+
+        let mut ir = GraphIr::default();
+        let cap = FileCapability {
+            language: "python".to_string(),
+            analysis_tier: 1,
+            parse_status: "ok".to_string(),
+            symbol_resolution: "ast_v2_local".to_string(),
+            call_graph: "python_ast_v2_cross_file".to_string(),
+            unresolved_references: 0,
+        };
+        ir.files.insert(
+            "m.py".to_string(),
+            FileIrSummary {
+                rel_path: "m.py".to_string(),
+                module_name: "m".to_string(),
+                content_blake3: "0".repeat(64),
+                body_fp: "b".to_string(),
+                resolution_fp: "r".to_string(),
+                resolution_completeness: IrResolutionCompleteness::Complete,
+                has_wildcard_import: false,
+                parse_error_count: 0,
+                capability: cap.clone(),
+            },
+        );
+        ir.nodes.insert(
+            "m.py::<module>#module".to_string(),
+            IrNode {
+                canonical_key: "m.py::<module>#module".to_string(),
+                file_path: "m.py".to_string(),
+                module_name: "m".to_string(),
+                container: None,
+                name: "<module>".to_string(),
+                qualified_name: "m".to_string(),
+                kind: "module".to_string(),
+                start_line: 1,
+                end_line: 1,
+                identity_kind: NodeIdentityKind::Module,
+                identity_stability: IrIdentityStability::DurableCanonical,
+                has_parse_error: false,
+                ast_v2_fp: None,
+                resolution_fp: "r".to_string(),
+                docstring: None,
+            },
+        );
+        let meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_764_096_000,
+        };
+        let snap = compile_graph_ir_to_csr(&ir, meta).unwrap();
+        let (bytes, hdr) = serialize_framed_snapshot(&snap).unwrap();
+        std::fs::write(layout.snapshot_path(1), &bytes).unwrap();
+        let manifest = GraphManifest {
+            schema_version: 1,
+            generation_id: 1,
+            snapshot_file: "snapshots/gen-000001.jev".to_string(),
+            format_version: JEVIDX_FORMAT_VERSION,
+            abi_flags: CURRENT_ABI_FLAGS,
+            builder_semantics_ver: CURRENT_BUILDER_SEMANTICS_VER,
+            payload_blake3: hex::encode(hdr.payload_blake3),
+            git_oid_len: 0,
+            git_head_oid_hex: String::new(),
+            dirty_sig_hex: hex::encode(hdr.dirty_sig),
+            built_at_unix: hdr.built_at_unix,
+            file_count: 1,
+            node_count: 1,
+            edge_count: 0,
+            ast_coverage_bps: hdr.ast_coverage_bps,
+        };
+        std::fs::write(&layout.manifest_file, manifest.to_bounded_json_bytes().unwrap()).unwrap();
+
+        let view = MmapCsrView::open_latest(&layout).unwrap();
+        assert_eq!(view.generation_id(), "gen-000001");
+        assert_eq!(view.node_count(), 1);
+        assert_eq!(view.file_capability("m.py"), Some(cap));
+    }
+}

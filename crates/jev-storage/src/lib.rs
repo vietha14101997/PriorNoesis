@@ -1,9 +1,18 @@
 pub mod cache_db;
+pub mod graph_store;
 pub mod locks;
 pub mod state_db;
 
 pub use cache_db::{CacheDb, TelemetrySummary};
-pub use locks::AdvisoryFileLock;
+pub use graph_store::{
+    cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
+    ensure_strict_private_dir, finalize_readonly_file, gc_old_generations,
+    gc_old_generations_with_unlink, max_on_disk_generation_including_tmp,
+    open_nofollow_regular_readonly, prepare_manifest_tmp, sync_dir, validate_snapshot_rel_path,
+    DurabilityStatus, GcReport, GraphManifest, GraphWorktreeLayout, PreparedManifestTmp,
+    MAX_MANIFEST_BYTES,
+};
+pub use locks::{AdvisoryFileLock, WorktreeBuildGuard, WorktreeBuildLock, WorktreeBuildLockHandle};
 pub use state_db::StateDb;
 
 use jev_core::paths::{ensure_private_dir, ResolvedPaths};
@@ -79,6 +88,10 @@ pub enum StorageError {
     Path(#[from] jev_core::paths::PathError),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("unsafe path: {0}")]
+    UnsafePath(String),
+    #[error("invalid storage input: {0}")]
+    InvalidInput(String),
 }
 
 impl StorageError {

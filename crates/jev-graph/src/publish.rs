@@ -1,0 +1,354 @@
+use crate::csr::{
+    compile_graph_ir_to_csr, serialize_framed_snapshot, CsrBuildError, CsrHeaderMetadata,
+    OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER,
+    JEVIDX_FORMAT_VERSION,
+};
+use crate::ir::IrInvariantError;
+use crate::mmap_view::MmapCsrView;
+use crate::python_ir::PythonGraphBuilder;
+use crate::scanner::{
+    scan_python_worktree_digest_only, scan_python_worktree_with_hooks, ScanHooks,
+    SnapshotScanError, WorktreeSnapshotDigest,
+};
+use jev_core::git::derive_worktree_id;
+use jev_core::now_unix_secs;
+use jev_storage::{
+    cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
+    finalize_readonly_file, gc_old_generations, max_on_disk_generation_including_tmp,
+    prepare_manifest_tmp, sync_dir, DurabilityStatus, GcReport, GraphManifest, GraphWorktreeLayout,
+    StorageError, WorktreeBuildLock,
+};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use thiserror::Error;
+
+pub const DEFAULT_KEEP_RECENT_GENERATIONS: usize = 2;
+pub const DEFAULT_MAX_CONSISTENCY_RETRIES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishOptions {
+    pub keep_recent_generations: usize,
+    pub max_consistency_retries: usize,
+}
+
+impl Default for PublishOptions {
+    fn default() -> Self {
+        Self {
+            keep_recent_generations: DEFAULT_KEEP_RECENT_GENERATIONS,
+            max_consistency_retries: DEFAULT_MAX_CONSISTENCY_RETRIES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Published {
+        generation_id: u64,
+        manifest: GraphManifest,
+    },
+    ReusedExisting {
+        generation_id: u64,
+        manifest: GraphManifest,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishResult {
+    pub outcome: PublishOutcome,
+    pub durability: DurabilityStatus,
+    pub gc_report: GcReport,
+}
+
+#[derive(Debug, Error)]
+pub enum PublishError {
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("worktree scan failed: {0}")]
+    Scan(#[from] SnapshotScanError),
+    #[error("Graph IR invariant failed: {0}")]
+    IrInvariant(#[from] IrInvariantError),
+    #[error("CSR build failed: {0}")]
+    CsrBuild(#[from] CsrBuildError),
+    #[error("CSR self-validation failed: {0}")]
+    SelfValidation(#[from] SnapshotValidationError),
+    #[error("worktree mutated during build across {attempts} attempts; prior generation preserved")]
+    WorktreeMutatedDuringBuild { attempts: usize },
+    #[error("injected pre-commit fault at '{stage}'")]
+    InjectedPreCommitFault { stage: &'static str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishStageHook {
+    AfterTmpWriteBeforeRename,
+    AfterJevRenameBeforeManifest,
+    AfterManifestCommitBeforeDirSync,
+    BeforePostBuildDigestCheck,
+    BeforePostLockGc,
+}
+
+pub type PostLockGcHook<'a> = &'a mut dyn FnMut(&GraphWorktreeLayout, u64, usize) -> GcReport;
+pub type StageHook<'a> = &'a mut dyn FnMut(PublishStageHook) -> Result<(), &'static str>;
+
+#[derive(Default)]
+pub struct PublishHooks<'a> {
+    pub on_stage: Option<StageHook<'a>>,
+    pub on_post_commit_dir_sync_override: Option<DurabilityStatus>,
+    pub on_post_lock_gc_override: Option<PostLockGcHook<'a>>,
+}
+
+pub struct GraphPublisher;
+
+impl GraphPublisher {
+    pub fn layout_for_worktree(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+    ) -> Result<GraphWorktreeLayout, PublishError> {
+        let wt_id = derive_worktree_id(worktree_root)?;
+        Ok(GraphWorktreeLayout::new(graphs_dir, wt_id)?)
+    }
+
+    pub fn publish_worktree(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+        opts: &PublishOptions,
+    ) -> Result<PublishResult, PublishError> {
+        Self::publish_worktree_with_hooks(worktree_root, graphs_dir, opts, &mut PublishHooks::default())
+    }
+
+    pub fn publish_worktree_with_hooks(
+        worktree_root: &Path,
+        graphs_dir: &Path,
+        opts: &PublishOptions,
+        hooks: &mut PublishHooks<'_>,
+    ) -> Result<PublishResult, PublishError> {
+        let layout = Self::layout_for_worktree(worktree_root, graphs_dir)?;
+        layout.ensure_dirs()?;
+
+        // Step 1: Acquire per-worktree Single-Builder `build.lock`
+        let mut lock_handle = WorktreeBuildLock::open(&layout.lock_file)?;
+        let (outcome, durability, published_gen_for_gc) = {
+            let _guard = lock_handle.acquire()?;
+
+            // Step 2: Re-read manifest.json (corrupt JSON/schema triggers rebuild; UnsafePath/Io fails closed)
+            let existing_manifest = match layout.read_manifest() {
+                Ok(opt) => opt,
+                Err(StorageError::Json(_)) | Err(StorageError::InvalidInput(_)) => None,
+                Err(e) => return Err(PublishError::Storage(e)),
+            };
+
+            let mut attempts = 0usize;
+            let max_attempts = opts.max_consistency_retries.max(1);
+            let final_tuple = loop {
+                attempts += 1;
+
+                // Step 3: Safe no-follow worktree scan + Pre-Snapshot Digest
+                let pre_snap =
+                    match scan_python_worktree_with_hooks(worktree_root, &ScanHooks::default()) {
+                        Ok(s) => s,
+                        Err(SnapshotScanError::ConcurrentMutation { .. })
+                            if attempts < max_attempts =>
+                        {
+                            continue;
+                        }
+                        Err(SnapshotScanError::ConcurrentMutation { .. }) => {
+                            return Err(PublishError::WorktreeMutatedDuringBuild { attempts });
+                        }
+                        Err(e) => return Err(PublishError::Scan(e)),
+                    };
+
+                // Fast-exit ONLY if manifest valid + ABI/semantics match + digest match + live 6-stage validation OK (P0-PUB-2A4-01)
+                if attempts == 1 {
+                    if let Some(ref em) = existing_manifest {
+                        if manifest_matches_for_reuse(em, &pre_snap.digest)
+                            && MmapCsrView::open_for_manifest(&layout, em).is_ok()
+                        {
+                            return Ok(PublishResult {
+                                outcome: PublishOutcome::ReusedExisting {
+                                    generation_id: em.generation_id,
+                                    manifest: em.clone(),
+                                },
+                                durability: DurabilityStatus::Confirmed,
+                                gc_report: GcReport::default(),
+                            });
+                        }
+                    }
+                }
+
+                // Step 4: Allocate monotonic generation ID (including pre-cleanup .tmp max), clean stale .tmp under lock
+                let max_on_disk = max_on_disk_generation_including_tmp(&layout)?;
+                let valid_manifest_gen = existing_manifest.as_ref().map_or(0, |m| m.generation_id);
+                let next_gen = valid_manifest_gen.max(max_on_disk).saturating_add(1);
+                let _ = cleanup_stale_tmp_under_lock(&layout)?;
+
+                let builder = PythonGraphBuilder::build_full_from_map(&pre_snap.sources)?;
+                let ir = builder.graph();
+                let built_at_unix = now_unix_secs() as u64;
+                let meta = CsrHeaderMetadata {
+                    generation_id: next_gen,
+                    git_oid_len: pre_snap.digest.git_oid_len,
+                    git_head_oid: pre_snap.digest.git_head_oid,
+                    dirty_sig: pre_snap.digest.dirty_sig,
+                    built_at_unix,
+                };
+                let snapshot = compile_graph_ir_to_csr(ir, meta)?;
+                let (framed_bytes, hdr) = serialize_framed_snapshot(&snapshot)?;
+
+                let tmp_path = layout.snapshot_tmp_path(next_gen);
+                let mut tmp_file = create_private_tmp_file(&tmp_path)?;
+                if let Err(e) = tmp_file.write_all(&framed_bytes) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(PublishError::Io(e));
+                }
+                if let Err(e) = finalize_readonly_file(&tmp_file) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(PublishError::Storage(e));
+                }
+                drop(tmp_file);
+
+                if let Some(cb) = hooks.on_stage.as_mut() {
+                    if let Err(stage) = cb(PublishStageHook::AfterTmpWriteBeforeRename) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::InjectedPreCommitFault { stage });
+                    }
+                }
+
+                // Self-validate .tmp bytes using aligned OwnedCsrView (all 6 stages) before publication
+                let written_bytes = fs::read(&tmp_path)?;
+                if let Err(e) = OwnedCsrView::from_bytes(&written_bytes) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(PublishError::SelfValidation(e));
+                }
+
+                // Step 5: Post-Snapshot Consistency Check
+                if let Some(cb) = hooks.on_stage.as_mut() {
+                    if let Err(stage) = cb(PublishStageHook::BeforePostBuildDigestCheck) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::InjectedPreCommitFault { stage });
+                    }
+                }
+                let post_digest = match scan_python_worktree_digest_only(
+                    worktree_root,
+                    &ScanHooks::default(),
+                ) {
+                    Ok(d) => d,
+                    Err(SnapshotScanError::ConcurrentMutation { .. }) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        if attempts < max_attempts {
+                            continue;
+                        }
+                        return Err(PublishError::WorktreeMutatedDuringBuild { attempts });
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::Scan(e));
+                    }
+                };
+                if post_digest != pre_snap.digest {
+                    let _ = fs::remove_file(&tmp_path);
+                    if attempts < max_attempts {
+                        continue;
+                    }
+                    return Err(PublishError::WorktreeMutatedDuringBuild { attempts });
+                }
+
+                // Step 6 (Pre-Commit): Rename .tmp -> .jev + sync_dir(snapshots/) + prepare manifest.tmp
+                let jev_path = layout.snapshot_path(next_gen);
+                fs::rename(&tmp_path, &jev_path)?;
+                sync_dir(&layout.snapshots_dir)?;
+
+                if let Some(cb) = hooks.on_stage.as_mut() {
+                    if let Err(stage) = cb(PublishStageHook::AfterJevRenameBeforeManifest) {
+                        return Err(PublishError::InjectedPreCommitFault { stage });
+                    }
+                }
+
+                let git_head_oid_hex = if hdr.git_oid_len == 0 {
+                    String::new()
+                } else {
+                    hex::encode(&hdr.git_head_oid[..hdr.git_oid_len as usize])
+                };
+                let manifest = GraphManifest {
+                    schema_version: 1,
+                    generation_id: next_gen,
+                    snapshot_file: format!("snapshots/gen-{next_gen:06}.jev"),
+                    format_version: JEVIDX_FORMAT_VERSION,
+                    abi_flags: CURRENT_ABI_FLAGS,
+                    builder_semantics_ver: CURRENT_BUILDER_SEMANTICS_VER,
+                    payload_blake3: hex::encode(hdr.payload_blake3),
+                    git_oid_len: hdr.git_oid_len,
+                    git_head_oid_hex,
+                    dirty_sig_hex: hex::encode(hdr.dirty_sig),
+                    built_at_unix: hdr.built_at_unix,
+                    file_count: ir.files.len() as u32,
+                    node_count: ir.nodes.len() as u32,
+                    edge_count: snapshot.out_edges.len() as u32,
+                    ast_coverage_bps: hdr.ast_coverage_bps,
+                };
+                let manifest_bytes = manifest.to_bounded_json_bytes()?;
+                let manifest_tmp = prepare_manifest_tmp(&layout.worktree_dir, &manifest_bytes)?;
+
+                // ATOMIC VISIBILITY COMMIT POINT: replace manifest.json
+                commit_manifest_tmp(manifest_tmp, &layout.manifest_file)?;
+
+                // Post-commit: NEVER roll back after commit_manifest_tmp succeeds!
+                let durability = if let Some(override_dur) = hooks.on_post_commit_dir_sync_override.clone() {
+                    override_dur
+                } else if let Some(cb) = hooks.on_stage.as_mut() {
+                    match cb(PublishStageHook::AfterManifestCommitBeforeDirSync) {
+                        Ok(()) => confirm_dir_sync(&layout.worktree_dir),
+                        Err(msg) => DurabilityStatus::DirSyncFailed {
+                            message: msg.to_string(),
+                        },
+                    }
+                } else {
+                    confirm_dir_sync(&layout.worktree_dir)
+                };
+
+                break (
+                    PublishOutcome::Published {
+                        generation_id: next_gen,
+                        manifest,
+                    },
+                    durability,
+                    next_gen,
+                );
+            };
+            final_tuple
+        }; // <-- Step 7a: Release `build.lock` BEFORE running Safe GC!
+
+        if let Some(cb) = hooks.on_stage.as_mut() {
+            let _ = cb(PublishStageHook::BeforePostLockGc);
+        }
+
+        // Step 7b: Post-lock Safe GC (P1-GC-2A4-01)
+        let gc_report = if let Some(gc_fn) = hooks.on_post_lock_gc_override.as_mut() {
+            gc_fn(&layout, published_gen_for_gc, opts.keep_recent_generations)
+        } else {
+            gc_old_generations(&layout, published_gen_for_gc, opts.keep_recent_generations)
+        };
+
+        Ok(PublishResult {
+            outcome,
+            durability,
+            gc_report,
+        })
+    }
+}
+
+fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest) -> bool {
+    let expected_oid_hex = if digest.git_oid_len == 0 {
+        String::new()
+    } else {
+        hex::encode(&digest.git_head_oid[..digest.git_oid_len as usize])
+    };
+    m.schema_version == 1
+        && m.format_version == JEVIDX_FORMAT_VERSION
+        && m.abi_flags == CURRENT_ABI_FLAGS
+        && m.builder_semantics_ver == CURRENT_BUILDER_SEMANTICS_VER
+        && m.git_oid_len == digest.git_oid_len
+        && m.git_head_oid_hex == expected_oid_hex
+        && m.dirty_sig_hex == hex::encode(digest.dirty_sig)
+}

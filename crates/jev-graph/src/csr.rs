@@ -1,0 +1,1670 @@
+use crate::ir::{GraphIr, IrInvariantError, NodeIdentityKind};
+use crate::{
+    Confidence, FileCapability, FileId, GraphEdgeRef, GraphIndexView, GraphNodeRef, RelationKind,
+    SearchHit,
+};
+use jev_symbol::{Fingerprint, NodeId, SymbolKey};
+use rkyv::rancor;
+use rkyv::util::AlignedVec;
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
+pub const JEVIDX_FORMAT_VERSION: u32 = 2;
+pub const PREAMBLE_SIZE: usize = 128;
+pub const MAX_POSTING_SCORE_Q16: u16 = 65_520;
+pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 1;
+pub const MAX_SNAPSHOT_BYTES: u64 = (u32::MAX as u64) + 128 * 1024 * 1024;
+
+const ABI_LITTLE_ENDIAN: u32 = 0;
+const ABI_PTR_WIDTH_64: u32 = 2 << 1;
+const ABI_SCHEMA_VER: u32 = 1 << 8;
+
+pub const CURRENT_ABI_FLAGS: u32 = ABI_LITTLE_ENDIAN
+    | ABI_PTR_WIDTH_64
+    | ((std::mem::align_of::<ArchivedCsrGraphSnapshot>().trailing_zeros()) << 3)
+    | ABI_SCHEMA_VER;
+
+const _: () =
+    assert!(PREAMBLE_SIZE.is_multiple_of(std::mem::align_of::<ArchivedCsrGraphSnapshot>()));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FileKind {
+    Unknown = 0,
+    Python = 1,
+    PythonStub = 2,
+}
+
+impl FileKind {
+    pub fn from_rel_path(rel_path: &str) -> Self {
+        if rel_path.ends_with(".py") {
+            Self::Python
+        } else if rel_path.ends_with(".pyi") {
+            Self::PythonStub
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+#[derive(
+    rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq,
+)]
+#[repr(C)]
+pub struct IndexHeader {
+    pub magic: [u8; 8],
+    pub format_version: u32,
+    pub abi_flags: u32,
+    pub header_checksum: [u8; 8],
+    pub payload_blake3: [u8; 32],
+    pub generation_id: u64,
+    pub git_oid_len: u8,
+    pub git_head_oid: [u8; 32],
+    pub dirty_sig: [u8; 16],
+    pub built_at_unix: u64,
+    pub ast_coverage_bps: u16,
+}
+
+#[derive(
+    rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq,
+)]
+pub struct CompactEdge {
+    pub target_node: u32,
+    pub relation: RelationKind,
+    pub confidence: Confidence,
+    pub source_line: u32,
+}
+
+#[derive(
+    rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq,
+)]
+pub struct NodeRecord {
+    pub file_id: u32,
+    pub canonical_key_off: u32,
+    pub canonical_key_len: u16,
+    pub label_off: u32,
+    pub label_len: u16,
+    pub rationale_off: u32,
+    pub rationale_len: u16,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub community_id: u32,
+    pub ast_fp: [u8; 8],
+    pub is_file_node: bool,
+}
+
+#[derive(
+    rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq,
+)]
+pub struct FileRecord {
+    pub path_off: u32,
+    pub path_len: u16,
+    pub kind: u8,
+    pub community_id: u32,
+    pub node_range: (u32, u32),
+}
+
+#[derive(
+    rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq,
+)]
+pub struct CompactFileCapability {
+    pub language: u8,
+    pub analysis_tier: u8,
+    pub parse_status: u8,
+    pub symbol_resolution: u8,
+    pub call_graph: u8,
+    pub unresolved_references: u32,
+}
+
+impl CompactFileCapability {
+    pub fn from_file_capability(cap: &FileCapability) -> Result<Self, CsrBuildError> {
+        let language = match cap.language.as_str() {
+            "unknown" => 0,
+            "python" => 1,
+            other => {
+                return Err(CsrBuildError::UnsupportedCapabilityValue {
+                    field: "language",
+                    value: other.to_string(),
+                })
+            }
+        };
+        if !(1..=3).contains(&cap.analysis_tier) {
+            return Err(CsrBuildError::UnsupportedCapabilityValue {
+                field: "analysis_tier",
+                value: cap.analysis_tier.to_string(),
+            });
+        }
+        let parse_status = match cap.parse_status.as_str() {
+            "ok" => 0,
+            "partial_error" => 1,
+            "failed" => 2,
+            other => {
+                return Err(CsrBuildError::UnsupportedCapabilityValue {
+                    field: "parse_status",
+                    value: other.to_string(),
+                })
+            }
+        };
+        let symbol_resolution = match cap.symbol_resolution.as_str() {
+            "unavailable" => 0,
+            "ast_v2_local" => 1,
+            other => {
+                return Err(CsrBuildError::UnsupportedCapabilityValue {
+                    field: "symbol_resolution",
+                    value: other.to_string(),
+                })
+            }
+        };
+        let call_graph = match cap.call_graph.as_str() {
+            "unavailable" => 0,
+            "pending_2a3" => 1,
+            "python_ast_v2_cross_file" => 2,
+            other => {
+                return Err(CsrBuildError::UnsupportedCapabilityValue {
+                    field: "call_graph",
+                    value: other.to_string(),
+                })
+            }
+        };
+        Ok(Self {
+            language,
+            analysis_tier: cap.analysis_tier,
+            parse_status,
+            symbol_resolution,
+            call_graph,
+            unresolved_references: cap.unresolved_references,
+        })
+    }
+
+    pub fn to_file_capability(&self) -> Result<FileCapability, SnapshotValidationError> {
+        let language = match self.language {
+            0 => "unknown",
+            1 => "python",
+            v => {
+                return Err(SnapshotValidationError::InvalidCapabilityCode {
+                    field: "language",
+                    code: v,
+                })
+            }
+        };
+        if !(1..=3).contains(&self.analysis_tier) {
+            return Err(SnapshotValidationError::InvalidCapabilityCode {
+                field: "analysis_tier",
+                code: self.analysis_tier,
+            });
+        }
+        let parse_status = match self.parse_status {
+            0 => "ok",
+            1 => "partial_error",
+            2 => "failed",
+            v => {
+                return Err(SnapshotValidationError::InvalidCapabilityCode {
+                    field: "parse_status",
+                    code: v,
+                })
+            }
+        };
+        let symbol_resolution = match self.symbol_resolution {
+            0 => "unavailable",
+            1 => "ast_v2_local",
+            v => {
+                return Err(SnapshotValidationError::InvalidCapabilityCode {
+                    field: "symbol_resolution",
+                    code: v,
+                })
+            }
+        };
+        let call_graph = match self.call_graph {
+            0 => "unavailable",
+            1 => "pending_2a3",
+            2 => "python_ast_v2_cross_file",
+            v => {
+                return Err(SnapshotValidationError::InvalidCapabilityCode {
+                    field: "call_graph",
+                    code: v,
+                })
+            }
+        };
+        Ok(FileCapability {
+            language: language.to_string(),
+            analysis_tier: self.analysis_tier,
+            parse_status: parse_status.to_string(),
+            symbol_resolution: symbol_resolution.to_string(),
+            call_graph: call_graph.to_string(),
+            unresolved_references: self.unresolved_references,
+        })
+    }
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CsrGraphSnapshot {
+    pub header: IndexHeader,
+    pub string_arena: Vec<u8>,
+    pub files: Vec<FileRecord>,
+    pub file_capabilities: Vec<CompactFileCapability>,
+    pub nodes: Vec<NodeRecord>,
+    pub out_offsets: Vec<u32>,
+    pub out_edges: Vec<CompactEdge>,
+    pub in_offsets: Vec<u32>,
+    pub in_edges: Vec<CompactEdge>,
+    pub terms: Vec<(u32, u16)>,
+    pub term_idf_q16: Vec<u32>,
+    pub posting_offsets: Vec<u32>,
+    pub posting_file_ids: Vec<u32>,
+    pub posting_scores_q16: Vec<u16>,
+    pub community_names: Vec<(u32, u16)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsrHeaderMetadata {
+    pub generation_id: u64,
+    pub git_oid_len: u8,
+    pub git_head_oid: [u8; 32],
+    pub dirty_sig: [u8; 16],
+    pub built_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestExpectation {
+    pub generation_id: u64,
+    pub format_version: u32,
+    pub abi_flags: u32,
+    pub payload_blake3: [u8; 32],
+    pub git_oid_len: u8,
+    pub git_head_oid: [u8; 32],
+    pub dirty_sig: [u8; 16],
+    pub built_at_unix: u64,
+    pub file_count: u32,
+    pub node_count: u32,
+    pub edge_count: u32,
+    pub ast_coverage_bps: u16,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CsrBuildError {
+    #[error("IR invariant check failed before CSR lowering: {0}")]
+    IrInvariant(#[from] IrInvariantError),
+    #[error("{code}: field '{field}' actual={actual} exceeds limit={limit}")]
+    IndexLimitExceeded {
+        code: &'static str,
+        field: &'static str,
+        actual: u64,
+        limit: u64,
+    },
+    #[error("unsupported FileCapability.{field} value '{value}'")]
+    UnsupportedCapabilityValue {
+        field: &'static str,
+        value: String,
+    },
+    #[error("missing node key '{0}' during CSR lowering")]
+    MissingNodeKey(String),
+    #[error("rkyv serialization failed: {0}")]
+    SerializationFailed(String),
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SnapshotValidationError {
+    #[error("snapshot too small ({actual} < {min}) or exceeds max ({max})")]
+    InvalidFileSize { actual: u64, min: u64, max: u64 },
+    #[error("invalid magic bytes")]
+    InvalidMagic,
+    #[error("unsupported format_version {0}")]
+    InvalidFormatVersion(u32),
+    #[error("incompatible abi_flags 0x{actual:08x} != expected 0x{expected:08x}")]
+    IncompatibleAbiFlags { actual: u32, expected: u32 },
+    #[error("non-zero reserved bytes in preamble")]
+    NonZeroPreambleReserved,
+    #[error("header_checksum mismatch")]
+    HeaderChecksumMismatch,
+    #[error("invalid git_oid_len {0} or non-zero trailing git_head_oid bytes")]
+    InvalidGitOid(u8),
+    #[error("ast_coverage_bps {0} > 10000")]
+    InvalidAstCoverage(u16),
+    #[error("manifest-vs-preamble mismatch on '{0}'")]
+    ManifestPreambleMismatch(&'static str),
+    #[error("payload_blake3 mismatch")]
+    PayloadBlake3Mismatch,
+    #[error("rkyv bytecheck failed: {0}")]
+    RkyvBytecheck(String),
+    #[error("archived header checksum fields must be zero (P0-FMT-2A4-01)")]
+    ArchivedChecksumsNonZero,
+    #[error("archived header metadata mismatches preamble on '{0}'")]
+    ArchivedHeaderMismatch(&'static str),
+    #[error("manifest-vs-validated-root count mismatch on '{0}'")]
+    ManifestRootCountMismatch(&'static str),
+    #[error("invalid offset array '{array}': {reason}")]
+    InvalidOffsets {
+        array: &'static str,
+        reason: String,
+    },
+    #[error("string slice ({off}, {len}) out of bounds or overflow for arena len {arena_len}")]
+    StringSliceOutOfBounds {
+        off: u32,
+        len: u16,
+        arena_len: usize,
+    },
+    #[error("invalid UTF-8 string in arena at ({off}, {len})")]
+    InvalidUtf8 { off: u32, len: u16 },
+    #[error("invalid normalized file path '{0}'")]
+    InvalidFilePath(String),
+    #[error("file paths are not strictly sorted & unique at index {0}")]
+    UnsortedOrDuplicateFile(usize),
+    #[error("file_capabilities length {actual} != files length {expected}")]
+    CapabilityLengthMismatch { actual: usize, expected: usize },
+    #[error("invalid FileKind {0}")]
+    InvalidFileKind(u8),
+    #[error("invalid FileCapability.{field} code {code}")]
+    InvalidCapabilityCode { field: &'static str, code: u8 },
+    #[error("invalid FileRecord.node_range for file {file_id}: {reason}")]
+    InvalidFileNodeRange { file_id: usize, reason: String },
+    #[error("node {node} invalid: {reason}")]
+    InvalidNode { node: usize, reason: String },
+    #[error("invalid canonical_key '{0}'")]
+    InvalidCanonicalKey(String),
+    #[error("invalid module node {node}: {reason}")]
+    InvalidModuleNode { node: usize, reason: String },
+    #[error("community_id {community_id} out of bounds (community_names={community_count})")]
+    CommunityIdOutOfBounds {
+        community_id: u32,
+        community_count: usize,
+    },
+    #[error("edge at '{array}'[{index}] invalid: {reason}")]
+    InvalidEdge {
+        array: &'static str,
+        index: usize,
+        reason: String,
+    },
+    #[error("outgoing and incoming edge 5-tuple multisets do not match")]
+    EdgeMultisetMismatch,
+    #[error("invalid posting/term structure: {0}")]
+    InvalidPostings(String),
+    #[error("posting_scores_q16[{index}]={score} > {MAX_POSTING_SCORE_Q16}")]
+    PostingScoreOutOfRange { index: usize, score: u16 },
+    #[error("duplicate or unsorted posting file_id {file_id} in term {term_idx}")]
+    DuplicatePostingFileId { term_idx: usize, file_id: u32 },
+}
+
+pub fn quantize_posting_score_q16(score: f64) -> u16 {
+    if score.is_nan() {
+        return 0;
+    }
+    (score.clamp(0.0, 16.0) * 4095.0).round() as u16
+}
+
+pub fn truncate_utf8_max_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn limit_err(field: &'static str, actual: u64, limit: u64) -> CsrBuildError {
+    CsrBuildError::IndexLimitExceeded {
+        code: "INDEX_LIMIT_EXCEEDED",
+        field,
+        actual,
+        limit,
+    }
+}
+
+fn checked_u32(val: usize, field: &'static str) -> Result<u32, CsrBuildError> {
+    u32::try_from(val).map_err(|_| limit_err(field, val as u64, u32::MAX as u64))
+}
+
+pub fn checked_arena_add(off: u32, len: u16) -> Result<u32, CsrBuildError> {
+    off.checked_add(len as u32)
+        .ok_or_else(|| limit_err("string_arena", off as u64 + len as u64, u32::MAX as u64))
+}
+
+fn append_string_checked(
+    arena: &mut Vec<u8>,
+    s: &str,
+    field: &'static str,
+) -> Result<(u32, u16), CsrBuildError> {
+    let bytes = s.as_bytes();
+    let len_u16 = u16::try_from(bytes.len())
+        .map_err(|_| limit_err(field, bytes.len() as u64, u16::MAX as u64))?;
+    let off = checked_u32(arena.len(), "string_arena")?;
+    let _new_len = checked_arena_add(off, len_u16)?;
+    arena.extend_from_slice(bytes);
+    Ok((off, len_u16))
+}
+
+fn append_rationale_truncated(
+    arena: &mut Vec<u8>,
+    s: &str,
+) -> Result<(u32, u16), CsrBuildError> {
+    let truncated = truncate_utf8_max_bytes(s, u16::MAX as usize);
+    append_string_checked(arena, truncated, "rationale")
+}
+
+fn extract_ast_fp_prefix(ast_v2_fp: Option<&str>, has_parse_error: bool, is_module: bool) -> [u8; 8] {
+    if has_parse_error || is_module {
+        return [0u8; 8];
+    }
+    let Some(raw) = ast_v2_fp else {
+        return [0u8; 8];
+    };
+    let Some(meta) = Fingerprint::parse_ast_v2(raw) else {
+        return [0u8; 8];
+    };
+    let Ok(bytes) = hex::decode(&meta.hash_hex) else {
+        return [0u8; 8];
+    };
+    if bytes.len() < 8 {
+        return [0u8; 8];
+    }
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&bytes[..8]);
+    out
+}
+
+/// Compile a validated `GraphIr` into a deterministic `CsrGraphSnapshot`.
+pub fn compile_graph_ir_to_csr(
+    ir: &GraphIr,
+    meta: CsrHeaderMetadata,
+) -> Result<CsrGraphSnapshot, CsrBuildError> {
+    ir.validate_invariants()?;
+    if !matches!(meta.git_oid_len, 0 | 20 | 32)
+        || meta.git_head_oid[meta.git_oid_len as usize..]
+            .iter()
+            .any(|&b| b != 0)
+    {
+        return Err(CsrBuildError::UnsupportedCapabilityValue {
+            field: "git_oid_len",
+            value: meta.git_oid_len.to_string(),
+        });
+    }
+
+    let mut string_arena: Vec<u8> = Vec::new();
+    let mut files: Vec<FileRecord> = Vec::with_capacity(ir.files.len());
+    let mut file_capabilities: Vec<CompactFileCapability> = Vec::with_capacity(ir.files.len());
+    let mut nodes: Vec<NodeRecord> = Vec::with_capacity(ir.nodes.len());
+    let mut key_to_node_id: BTreeMap<&str, u32> = BTreeMap::new();
+
+    // Group nodes by file_path (BTreeMap ensures sorted canonical_key order within each file).
+    let mut nodes_by_file: BTreeMap<&str, Vec<&crate::ir::IrNode>> = BTreeMap::new();
+    for node in ir.nodes.values() {
+        nodes_by_file
+            .entry(node.file_path.as_str())
+            .or_default()
+            .push(node);
+    }
+
+    let mut clean_ast_files = 0u64;
+    for (file_idx, (rel_path, summary)) in ir.files.iter().enumerate() {
+        let fid = checked_u32(file_idx, "files")?;
+        if summary.parse_error_count == 0 && summary.capability.parse_status == "ok" {
+            clean_ast_files += 1;
+        }
+        let (path_off, path_len) = append_string_checked(&mut string_arena, rel_path, "file_path")?;
+        let cap = CompactFileCapability::from_file_capability(&summary.capability)?;
+        file_capabilities.push(cap);
+
+        let start_node = checked_u32(nodes.len(), "nodes")?;
+        if let Some(file_nodes) = nodes_by_file.get(rel_path.as_str()) {
+            for ir_node in file_nodes {
+                let nid = checked_u32(nodes.len(), "nodes")?;
+                let (ck_off, ck_len) = append_string_checked(
+                    &mut string_arena,
+                    &ir_node.canonical_key,
+                    "canonical_key",
+                )?;
+                let (lbl_off, lbl_len) =
+                    append_string_checked(&mut string_arena, &ir_node.name, "label")?;
+                let (rat_off, rat_len) = match ir_node.docstring.as_deref() {
+                    Some(doc) if !doc.is_empty() => {
+                        append_rationale_truncated(&mut string_arena, doc)?
+                    }
+                    _ => (0, 0),
+                };
+                let is_file_node = ir_node.identity_kind == NodeIdentityKind::Module;
+                let ast_fp = extract_ast_fp_prefix(
+                    ir_node.ast_v2_fp.as_deref(),
+                    ir_node.has_parse_error,
+                    is_file_node,
+                );
+                nodes.push(NodeRecord {
+                    file_id: fid,
+                    canonical_key_off: ck_off,
+                    canonical_key_len: ck_len,
+                    label_off: lbl_off,
+                    label_len: lbl_len,
+                    rationale_off: rat_off,
+                    rationale_len: rat_len,
+                    start_line: ir_node.start_line,
+                    end_line: ir_node.end_line,
+                    community_id: 0,
+                    ast_fp,
+                    is_file_node,
+                });
+                key_to_node_id.insert(ir_node.canonical_key.as_str(), nid);
+            }
+        }
+        let end_node = checked_u32(nodes.len(), "nodes")?;
+        files.push(FileRecord {
+            path_off,
+            path_len,
+            kind: FileKind::from_rel_path(rel_path) as u8,
+            community_id: 0,
+            node_range: (start_node, end_node),
+        });
+    }
+
+    let node_count = nodes.len();
+    let mut out_buckets: Vec<BTreeSet<(u32, u8, u8, u32)>> = vec![BTreeSet::new(); node_count];
+    let mut in_buckets: Vec<BTreeSet<(u32, u8, u8, u32)>> = vec![BTreeSet::new(); node_count];
+
+    for edge in &ir.edges {
+        let Some(&src_id) = key_to_node_id.get(edge.src.as_str()) else {
+            return Err(CsrBuildError::MissingNodeKey(edge.src.clone()));
+        };
+        let Some(&dst_id) = key_to_node_id.get(edge.dst.as_str()) else {
+            return Err(CsrBuildError::MissingNodeKey(edge.dst.clone()));
+        };
+        let rel_u8 = edge.relation as u8;
+        let conf_u8 = edge.confidence as u8;
+        let line = edge.provenance.site_line;
+        out_buckets[src_id as usize].insert((dst_id, rel_u8, conf_u8, line));
+        in_buckets[dst_id as usize].insert((src_id, rel_u8, conf_u8, line));
+    }
+
+    let mut out_offsets = Vec::with_capacity(node_count + 1);
+    let mut out_edges = Vec::new();
+    let mut cur_out: u32 = 0;
+    out_offsets.push(0);
+    for bucket in out_buckets {
+        for (target_node, rel_u8, conf_u8, source_line) in bucket {
+            out_edges.push(CompactEdge {
+                target_node,
+                relation: u8_to_relation(rel_u8),
+                confidence: u8_to_confidence(conf_u8),
+                source_line,
+            });
+            cur_out = cur_out
+                .checked_add(1)
+                .ok_or_else(|| limit_err("out_edges", cur_out as u64 + 1, u32::MAX as u64))?;
+        }
+        out_offsets.push(cur_out);
+    }
+
+    let mut in_offsets = Vec::with_capacity(node_count + 1);
+    let mut in_edges = Vec::new();
+    let mut cur_in: u32 = 0;
+    in_offsets.push(0);
+    for bucket in in_buckets {
+        for (src_node, rel_u8, conf_u8, source_line) in bucket {
+            in_edges.push(CompactEdge {
+                target_node: src_node,
+                relation: u8_to_relation(rel_u8),
+                confidence: u8_to_confidence(conf_u8),
+                source_line,
+            });
+            cur_in = cur_in
+                .checked_add(1)
+                .ok_or_else(|| limit_err("in_edges", cur_in as u64 + 1, u32::MAX as u64))?;
+        }
+        in_offsets.push(cur_in);
+    }
+
+    let ast_coverage_bps = if files.is_empty() {
+        0
+    } else {
+        ((clean_ast_files * 10_000) / (files.len() as u64)) as u16
+    };
+
+    let header = IndexHeader {
+        magic: JEVIDX_MAGIC,
+        format_version: JEVIDX_FORMAT_VERSION,
+        abi_flags: CURRENT_ABI_FLAGS,
+        header_checksum: [0u8; 8],
+        payload_blake3: [0u8; 32],
+        generation_id: meta.generation_id,
+        git_oid_len: meta.git_oid_len,
+        git_head_oid: meta.git_head_oid,
+        dirty_sig: meta.dirty_sig,
+        built_at_unix: meta.built_at_unix,
+        ast_coverage_bps,
+    };
+
+    Ok(CsrGraphSnapshot {
+        header,
+        string_arena,
+        files,
+        file_capabilities,
+        nodes,
+        out_offsets,
+        out_edges,
+        in_offsets,
+        in_edges,
+        terms: Vec::new(),
+        term_idf_q16: Vec::new(),
+        posting_offsets: vec![0],
+        posting_file_ids: Vec::new(),
+        posting_scores_q16: Vec::new(),
+        community_names: Vec::new(),
+    })
+}
+
+fn u8_to_relation(v: u8) -> RelationKind {
+    match v {
+        0 => RelationKind::Calls,
+        1 => RelationKind::ImportsFrom,
+        2 => RelationKind::Inherits,
+        3 => RelationKind::References,
+        4 => RelationKind::IndirectCall,
+        _ => RelationKind::RationaleFor,
+    }
+}
+
+fn u8_to_confidence(v: u8) -> Confidence {
+    if v == 0 {
+        Confidence::Extracted
+    } else {
+        Confidence::Inferred
+    }
+}
+
+pub fn encode_preamble(header: &IndexHeader) -> [u8; PREAMBLE_SIZE] {
+    let mut buf = [0u8; PREAMBLE_SIZE];
+    buf[0..8].copy_from_slice(&header.magic);
+    buf[8..12].copy_from_slice(&header.format_version.to_le_bytes());
+    buf[12..16].copy_from_slice(&header.abi_flags.to_le_bytes());
+    // [16..24] left zeroed while computing header_checksum
+    buf[24..56].copy_from_slice(&header.payload_blake3);
+    buf[56..64].copy_from_slice(&header.generation_id.to_le_bytes());
+    buf[64] = header.git_oid_len;
+    buf[65..97].copy_from_slice(&header.git_head_oid);
+    buf[97..113].copy_from_slice(&header.dirty_sig);
+    buf[113..121].copy_from_slice(&header.built_at_unix.to_le_bytes());
+    buf[121..123].copy_from_slice(&header.ast_coverage_bps.to_le_bytes());
+    // [123..128] reserved zero
+    let csum = blake3::hash(&buf);
+    buf[16..24].copy_from_slice(&csum.as_bytes()[..8]);
+    buf
+}
+
+pub fn decode_preamble(bytes: &[u8]) -> Result<IndexHeader, SnapshotValidationError> {
+    let min_size = (PREAMBLE_SIZE + std::mem::size_of::<ArchivedCsrGraphSnapshot>()) as u64;
+    if (bytes.len() as u64) < min_size || (bytes.len() as u64) > MAX_SNAPSHOT_BYTES {
+        return Err(SnapshotValidationError::InvalidFileSize {
+            actual: bytes.len() as u64,
+            min: min_size,
+            max: MAX_SNAPSHOT_BYTES,
+        });
+    }
+    let pre = &bytes[..PREAMBLE_SIZE];
+    let mut magic = [0u8; 8];
+    magic.copy_from_slice(&pre[0..8]);
+    if magic != JEVIDX_MAGIC {
+        return Err(SnapshotValidationError::InvalidMagic);
+    }
+    let format_version = u32::from_le_bytes(pre[8..12].try_into().unwrap());
+    if format_version != JEVIDX_FORMAT_VERSION {
+        return Err(SnapshotValidationError::InvalidFormatVersion(format_version));
+    }
+    let abi_flags = u32::from_le_bytes(pre[12..16].try_into().unwrap());
+    if abi_flags != CURRENT_ABI_FLAGS {
+        return Err(SnapshotValidationError::IncompatibleAbiFlags {
+            actual: abi_flags,
+            expected: CURRENT_ABI_FLAGS,
+        });
+    }
+    if pre[123..128].iter().any(|&b| b != 0) {
+        return Err(SnapshotValidationError::NonZeroPreambleReserved);
+    }
+    let mut expected_csum = [0u8; 8];
+    expected_csum.copy_from_slice(&pre[16..24]);
+    let mut zeroed = [0u8; PREAMBLE_SIZE];
+    zeroed.copy_from_slice(pre);
+    zeroed[16..24].fill(0);
+    let actual_csum = blake3::hash(&zeroed);
+    if actual_csum.as_bytes()[..8] != expected_csum {
+        return Err(SnapshotValidationError::HeaderChecksumMismatch);
+    }
+
+    let mut payload_blake3 = [0u8; 32];
+    payload_blake3.copy_from_slice(&pre[24..56]);
+    let generation_id = u64::from_le_bytes(pre[56..64].try_into().unwrap());
+    let git_oid_len = pre[64];
+    let mut git_head_oid = [0u8; 32];
+    git_head_oid.copy_from_slice(&pre[65..97]);
+    if !matches!(git_oid_len, 0 | 20 | 32)
+        || git_head_oid[git_oid_len as usize..].iter().any(|&b| b != 0)
+    {
+        return Err(SnapshotValidationError::InvalidGitOid(git_oid_len));
+    }
+    let mut dirty_sig = [0u8; 16];
+    dirty_sig.copy_from_slice(&pre[97..113]);
+    let built_at_unix = u64::from_le_bytes(pre[113..121].try_into().unwrap());
+    let ast_coverage_bps = u16::from_le_bytes(pre[121..123].try_into().unwrap());
+    if ast_coverage_bps > 10_000 {
+        return Err(SnapshotValidationError::InvalidAstCoverage(ast_coverage_bps));
+    }
+
+    Ok(IndexHeader {
+        magic,
+        format_version,
+        abi_flags,
+        header_checksum: expected_csum,
+        payload_blake3,
+        generation_id,
+        git_oid_len,
+        git_head_oid,
+        dirty_sig,
+        built_at_unix,
+        ast_coverage_bps,
+    })
+}
+
+/// Serialize `CsrGraphSnapshot` into non-circular 128B preamble + `rkyv 0.8` payload (P0-FMT-2A4-01).
+pub fn serialize_framed_snapshot(
+    snapshot: &CsrGraphSnapshot,
+) -> Result<(Vec<u8>, IndexHeader), CsrBuildError> {
+    let mut payload_snap = snapshot.clone();
+    payload_snap.header.header_checksum = [0u8; 8];
+    payload_snap.header.payload_blake3 = [0u8; 32];
+
+    let payload_bytes = rkyv::to_bytes::<rancor::Error>(&payload_snap)
+        .map_err(|e| CsrBuildError::SerializationFailed(e.to_string()))?;
+    let payload_blake3 = *blake3::hash(&payload_bytes).as_bytes();
+
+    let mut pre_hdr = payload_snap.header;
+    pre_hdr.payload_blake3 = payload_blake3;
+    let preamble = encode_preamble(&pre_hdr);
+    pre_hdr.header_checksum.copy_from_slice(&preamble[16..24]);
+
+    let mut out = Vec::with_capacity(PREAMBLE_SIZE + payload_bytes.len());
+    out.extend_from_slice(&preamble);
+    out.extend_from_slice(&payload_bytes);
+    Ok((out, pre_hdr))
+}
+
+fn read_arena_str(arena: &[u8], off: u32, len: u16) -> Result<&str, SnapshotValidationError> {
+    let end = off
+        .checked_add(len as u32)
+        .ok_or(SnapshotValidationError::StringSliceOutOfBounds {
+            off,
+            len,
+            arena_len: arena.len(),
+        })?;
+    if (end as usize) > arena.len() {
+        return Err(SnapshotValidationError::StringSliceOutOfBounds {
+            off,
+            len,
+            arena_len: arena.len(),
+        });
+    }
+    std::str::from_utf8(&arena[off as usize..end as usize])
+        .map_err(|_| SnapshotValidationError::InvalidUtf8 { off, len })
+}
+
+fn validate_normalized_rel_path(p: &str) -> Result<(), SnapshotValidationError> {
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.ends_with('/')
+        || p.contains('\\')
+        || p.contains("//")
+        || p.chars().any(|c| c.is_control())
+    {
+        return Err(SnapshotValidationError::InvalidFilePath(p.to_string()));
+    }
+    if p.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(SnapshotValidationError::InvalidFilePath(p.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_archived_offsets(
+    array: &'static str,
+    offsets: &[rkyv::rend::u32_le],
+    expected_len: usize,
+    edge_count: usize,
+) -> Result<(), SnapshotValidationError> {
+    if offsets.len() != expected_len {
+        return Err(SnapshotValidationError::InvalidOffsets {
+            array,
+            reason: format!("len {} != expected {}", offsets.len(), expected_len),
+        });
+    }
+    if offsets[0].to_native() != 0 {
+        return Err(SnapshotValidationError::InvalidOffsets {
+            array,
+            reason: format!("start offset {} != 0", offsets[0].to_native()),
+        });
+    }
+    for i in 0..offsets.len() - 1 {
+        let cur = offsets[i].to_native();
+        let nxt = offsets[i + 1].to_native();
+        if cur > nxt {
+            return Err(SnapshotValidationError::InvalidOffsets {
+                array,
+                reason: format!("non-monotonic at {i}: {cur} > {nxt}"),
+            });
+        }
+    }
+    let last = offsets[offsets.len() - 1].to_native();
+    if (last as usize) != edge_count {
+        return Err(SnapshotValidationError::InvalidOffsets {
+            array,
+            reason: format!("final offset {last} != target len {edge_count}"),
+        });
+    }
+    Ok(())
+}
+
+/// Full 6-stage validator for framed CSR snapshots (used by both Writer self-check and Reader open).
+pub fn validate_framed_snapshot<'a>(
+    bytes: &'a [u8],
+    manifest: Option<&ManifestExpectation>,
+) -> Result<(IndexHeader, &'a ArchivedCsrGraphSnapshot), SnapshotValidationError> {
+    // Stage 1: Preamble & Header (O(1))
+    let hdr = decode_preamble(bytes)?;
+
+    // Stage 2: Manifest-vs-Preamble (O(1))
+    if let Some(m) = manifest {
+        if hdr.generation_id != m.generation_id {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("generation_id"));
+        }
+        if hdr.format_version != m.format_version {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("format_version"));
+        }
+        if hdr.abi_flags != m.abi_flags {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("abi_flags"));
+        }
+        if hdr.payload_blake3 != m.payload_blake3 {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("payload_blake3"));
+        }
+        if hdr.git_oid_len != m.git_oid_len {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("git_oid_len"));
+        }
+        if hdr.git_head_oid != m.git_head_oid {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("git_head_oid"));
+        }
+        if hdr.dirty_sig != m.dirty_sig {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("dirty_sig"));
+        }
+        if hdr.built_at_unix != m.built_at_unix {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("built_at_unix"));
+        }
+        if hdr.ast_coverage_bps != m.ast_coverage_bps {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("ast_coverage_bps"));
+        }
+    }
+
+    // Stage 3: Payload BLAKE3 (O(file_size))
+    let payload = &bytes[PREAMBLE_SIZE..];
+    let actual_blake3 = blake3::hash(payload);
+    if actual_blake3.as_bytes() != &hdr.payload_blake3 {
+        return Err(SnapshotValidationError::PayloadBlake3Mismatch);
+    }
+
+    // Stage 4: rkyv 0.8 bytecheck + non-circular archived header check (P0-FMT-2A4-01)
+    let archived = rkyv::access::<ArchivedCsrGraphSnapshot, rancor::Error>(payload)
+        .map_err(|e| SnapshotValidationError::RkyvBytecheck(e.to_string()))?;
+
+    if archived.header.header_checksum != [0u8; 8] || archived.header.payload_blake3 != [0u8; 32] {
+        return Err(SnapshotValidationError::ArchivedChecksumsNonZero);
+    }
+    if archived.header.magic != hdr.magic {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("magic"));
+    }
+    if archived.header.format_version.to_native() != hdr.format_version {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("format_version"));
+    }
+    if archived.header.abi_flags.to_native() != hdr.abi_flags {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("abi_flags"));
+    }
+    if archived.header.generation_id.to_native() != hdr.generation_id {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("generation_id"));
+    }
+    if archived.header.git_oid_len != hdr.git_oid_len {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("git_oid_len"));
+    }
+    if archived.header.git_head_oid != hdr.git_head_oid {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("git_head_oid"));
+    }
+    if archived.header.dirty_sig != hdr.dirty_sig {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("dirty_sig"));
+    }
+    if archived.header.built_at_unix.to_native() != hdr.built_at_unix {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("built_at_unix"));
+    }
+    if archived.header.ast_coverage_bps.to_native() != hdr.ast_coverage_bps {
+        return Err(SnapshotValidationError::ArchivedHeaderMismatch("ast_coverage_bps"));
+    }
+
+    // Stage 5: Manifest-vs-Validated-Root (O(1))
+    if let Some(m) = manifest {
+        if archived.files.len() != m.file_count as usize {
+            return Err(SnapshotValidationError::ManifestRootCountMismatch("file_count"));
+        }
+        if archived.nodes.len() != m.node_count as usize {
+            return Err(SnapshotValidationError::ManifestRootCountMismatch("node_count"));
+        }
+        if archived.out_edges.len() != m.edge_count as usize {
+            return Err(SnapshotValidationError::ManifestRootCountMismatch("edge_count"));
+        }
+    }
+
+    // Stage 6: Full structural & semantic invariants
+    let arena = archived.string_arena.as_slice();
+    let file_count = archived.files.len();
+    let node_count = archived.nodes.len();
+    let edge_count = archived.out_edges.len();
+    let community_count = archived.community_names.len();
+
+    if archived.file_capabilities.len() != file_count {
+        return Err(SnapshotValidationError::CapabilityLengthMismatch {
+            actual: archived.file_capabilities.len(),
+            expected: file_count,
+        });
+    }
+    if archived.in_edges.len() != edge_count {
+        return Err(SnapshotValidationError::EdgeMultisetMismatch);
+    }
+    validate_archived_offsets("out_offsets", &archived.out_offsets, node_count + 1, edge_count)?;
+    validate_archived_offsets("in_offsets", &archived.in_offsets, node_count + 1, edge_count)?;
+
+    for cname in archived.community_names.iter() {
+        let s = read_arena_str(arena, cname.0.to_native(), cname.1.to_native())?;
+        if s.is_empty() {
+            return Err(SnapshotValidationError::InvalidPostings(
+                "empty community name".to_string(),
+            ));
+        }
+    }
+
+    // Validate files, capabilities, paths, and contiguous partition of 0..node_count
+    let mut prev_path: Option<&str> = None;
+    let mut expected_node_start: u32 = 0;
+    let mut file_paths: Vec<&str> = Vec::with_capacity(file_count);
+    for (fid, f) in archived.files.iter().enumerate() {
+        let path_str = read_arena_str(arena, f.path_off.to_native(), f.path_len.to_native())?;
+        validate_normalized_rel_path(path_str)?;
+        if let Some(prev) = prev_path {
+            if path_str <= prev {
+                return Err(SnapshotValidationError::UnsortedOrDuplicateFile(fid));
+            }
+        }
+        prev_path = Some(path_str);
+        file_paths.push(path_str);
+
+        if f.kind > 2 {
+            return Err(SnapshotValidationError::InvalidFileKind(f.kind));
+        }
+        let cid = f.community_id.to_native();
+        if cid != 0 && (cid as usize) > community_count {
+            return Err(SnapshotValidationError::CommunityIdOutOfBounds {
+                community_id: cid,
+                community_count,
+            });
+        }
+
+        let cap = &archived.file_capabilities[fid];
+        let owned_cap = CompactFileCapability {
+            language: cap.language,
+            analysis_tier: cap.analysis_tier,
+            parse_status: cap.parse_status,
+            symbol_resolution: cap.symbol_resolution,
+            call_graph: cap.call_graph,
+            unresolved_references: cap.unresolved_references.to_native(),
+        };
+        let _ = owned_cap.to_file_capability()?;
+
+        let ns = f.node_range.0.to_native();
+        let ne = f.node_range.1.to_native();
+        if ns != expected_node_start || ns > ne || (ne as usize) > node_count {
+            return Err(SnapshotValidationError::InvalidFileNodeRange {
+                file_id: fid,
+                reason: format!("range ({ns}, {ne}) invalid for expected_start={expected_node_start}, node_count={node_count}"),
+            });
+        }
+        expected_node_start = ne;
+    }
+    if expected_node_start as usize != node_count {
+        return Err(SnapshotValidationError::InvalidFileNodeRange {
+            file_id: file_count.saturating_sub(1),
+            reason: format!("final node_range end {expected_node_start} != node_count {node_count}"),
+        });
+    }
+
+    // Validate nodes inside each file's partition
+    for (fid, f) in archived.files.iter().enumerate() {
+        let ns = f.node_range.0.to_native() as usize;
+        let ne = f.node_range.1.to_native() as usize;
+        let fpath = file_paths[fid];
+        let mut prev_ck: Option<&str> = None;
+        let mut file_node_count = 0usize;
+
+        for (nid, n) in archived.nodes[ns..ne].iter().enumerate() {
+            let global_nid = ns + nid;
+            if n.file_id.to_native() as usize != fid {
+                return Err(SnapshotValidationError::InvalidNode {
+                    node: global_nid,
+                    reason: format!("file_id {} != partition fid {fid}", n.file_id.to_native()),
+                });
+            }
+            let ck = read_arena_str(
+                arena,
+                n.canonical_key_off.to_native(),
+                n.canonical_key_len.to_native(),
+            )?;
+            let sym_key = SymbolKey::from_canonical_string(ck)
+                .ok_or_else(|| SnapshotValidationError::InvalidCanonicalKey(ck.to_string()))?;
+            if sym_key.rel_path != fpath {
+                return Err(SnapshotValidationError::InvalidNode {
+                    node: global_nid,
+                    reason: format!("canonical_key rel_path '{}' != file '{}'", sym_key.rel_path, fpath),
+                });
+            }
+            if let Some(prev) = prev_ck {
+                if ck <= prev {
+                    return Err(SnapshotValidationError::InvalidNode {
+                        node: global_nid,
+                        reason: format!("unsorted or duplicate canonical_key '{ck}'"),
+                    });
+                }
+            }
+            prev_ck = Some(ck);
+
+            let lbl = read_arena_str(arena, n.label_off.to_native(), n.label_len.to_native())?;
+            if lbl.is_empty() {
+                return Err(SnapshotValidationError::InvalidNode {
+                    node: global_nid,
+                    reason: "empty label".to_string(),
+                });
+            }
+            let _ = read_arena_str(
+                arena,
+                n.rationale_off.to_native(),
+                n.rationale_len.to_native(),
+            )?;
+
+            if n.start_line.to_native() > n.end_line.to_native() {
+                return Err(SnapshotValidationError::InvalidNode {
+                    node: global_nid,
+                    reason: format!(
+                        "start_line {} > end_line {}",
+                        n.start_line.to_native(),
+                        n.end_line.to_native()
+                    ),
+                });
+            }
+            let ncid = n.community_id.to_native();
+            if ncid != 0 && (ncid as usize) > community_count {
+                return Err(SnapshotValidationError::CommunityIdOutOfBounds {
+                    community_id: ncid,
+                    community_count,
+                });
+            }
+            if n.is_file_node {
+                file_node_count += 1;
+                if file_node_count > 1 {
+                    return Err(SnapshotValidationError::InvalidModuleNode {
+                        node: global_nid,
+                        reason: format!("multiple is_file_node entries in file '{fpath}'"),
+                    });
+                }
+                if sym_key.kind != "module" || sym_key.name != "<module>" || lbl != "<module>" {
+                    return Err(SnapshotValidationError::InvalidModuleNode {
+                        node: global_nid,
+                        reason: format!("module node '{ck}' has unexpected kind/name/label"),
+                    });
+                }
+                if n.ast_fp != [0u8; 8] {
+                    return Err(SnapshotValidationError::InvalidModuleNode {
+                        node: global_nid,
+                        reason: "module node must have ast_fp = [0; 8]".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Validate out_edges & in_edges per-node strict sorting + full 5-tuple multiset symmetry
+    let mut out_tuples: BTreeMap<(u32, u32, u8, u8, u32), usize> = BTreeMap::new();
+    for src in 0..node_count {
+        let s = archived.out_offsets[src].to_native() as usize;
+        let e = archived.out_offsets[src + 1].to_native() as usize;
+        let mut prev: Option<(u32, u8, u8, u32)> = None;
+        for (idx, edge) in archived.out_edges[s..e].iter().enumerate() {
+            let dst = edge.target_node.to_native();
+            if (dst as usize) >= node_count {
+                return Err(SnapshotValidationError::InvalidEdge {
+                    array: "out_edges",
+                    index: s + idx,
+                    reason: format!("target_node {dst} >= node_count {node_count}"),
+                });
+            }
+            let tup = (
+                dst,
+                edge.relation as u8,
+                edge.confidence as u8,
+                edge.source_line.to_native(),
+            );
+            if let Some(p) = prev {
+                if tup <= p {
+                    return Err(SnapshotValidationError::InvalidEdge {
+                        array: "out_edges",
+                        index: s + idx,
+                        reason: "unsorted or duplicate edge 5-tuple".to_string(),
+                    });
+                }
+            }
+            prev = Some(tup);
+            *out_tuples
+                .entry((src as u32, dst, tup.1, tup.2, tup.3))
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut in_tuples: BTreeMap<(u32, u32, u8, u8, u32), usize> = BTreeMap::new();
+    for dst in 0..node_count {
+        let s = archived.in_offsets[dst].to_native() as usize;
+        let e = archived.in_offsets[dst + 1].to_native() as usize;
+        let mut prev: Option<(u32, u8, u8, u32)> = None;
+        for (idx, edge) in archived.in_edges[s..e].iter().enumerate() {
+            let src = edge.target_node.to_native();
+            if (src as usize) >= node_count {
+                return Err(SnapshotValidationError::InvalidEdge {
+                    array: "in_edges",
+                    index: s + idx,
+                    reason: format!("source_node {src} >= node_count {node_count}"),
+                });
+            }
+            let tup = (
+                src,
+                edge.relation as u8,
+                edge.confidence as u8,
+                edge.source_line.to_native(),
+            );
+            if let Some(p) = prev {
+                if tup <= p {
+                    return Err(SnapshotValidationError::InvalidEdge {
+                        array: "in_edges",
+                        index: s + idx,
+                        reason: "unsorted or duplicate edge 5-tuple".to_string(),
+                    });
+                }
+            }
+            prev = Some(tup);
+            *in_tuples
+                .entry((src, dst as u32, tup.1, tup.2, tup.3))
+                .or_insert(0) += 1;
+        }
+    }
+    if out_tuples != in_tuples {
+        return Err(SnapshotValidationError::EdgeMultisetMismatch);
+    }
+
+    // Validate inverted index & posting lists
+    let term_count = archived.terms.len();
+    if archived.term_idf_q16.len() != term_count {
+        return Err(SnapshotValidationError::InvalidPostings(format!(
+            "term_idf_q16 len {} != terms len {term_count}",
+            archived.term_idf_q16.len()
+        )));
+    }
+    if archived.posting_file_ids.len() != archived.posting_scores_q16.len() {
+        return Err(SnapshotValidationError::InvalidPostings(format!(
+            "posting_file_ids len {} != posting_scores_q16 len {}",
+            archived.posting_file_ids.len(),
+            archived.posting_scores_q16.len()
+        )));
+    }
+    validate_archived_offsets(
+        "posting_offsets",
+        &archived.posting_offsets,
+        term_count + 1,
+        archived.posting_file_ids.len(),
+    )?;
+
+    let mut prev_term: Option<&str> = None;
+    for (t_idx, term_pair) in archived.terms.iter().enumerate() {
+        let term = read_arena_str(arena, term_pair.0.to_native(), term_pair.1.to_native())?;
+        if term.is_empty() {
+            return Err(SnapshotValidationError::InvalidPostings(
+                "empty term".to_string(),
+            ));
+        }
+        if let Some(pt) = prev_term {
+            if term <= pt {
+                return Err(SnapshotValidationError::InvalidPostings(format!(
+                    "unsorted or duplicate term '{term}' at {t_idx}"
+                )));
+            }
+        }
+        prev_term = Some(term);
+
+        let ps = archived.posting_offsets[t_idx].to_native() as usize;
+        let pe = archived.posting_offsets[t_idx + 1].to_native() as usize;
+        let mut prev_fid: Option<u32> = None;
+        for pidx in ps..pe {
+            let fid = archived.posting_file_ids[pidx].to_native();
+            if (fid as usize) >= file_count {
+                return Err(SnapshotValidationError::InvalidPostings(format!(
+                    "posting file_id {fid} >= file_count {file_count}"
+                )));
+            }
+            if let Some(pf) = prev_fid {
+                if fid <= pf {
+                    return Err(SnapshotValidationError::DuplicatePostingFileId {
+                        term_idx: t_idx,
+                        file_id: fid,
+                    });
+                }
+            }
+            prev_fid = Some(fid);
+            let score = archived.posting_scores_q16[pidx].to_native();
+            if score > MAX_POSTING_SCORE_Q16 {
+                return Err(SnapshotValidationError::PostingScoreOutOfRange { index: pidx, score });
+            }
+        }
+    }
+
+    Ok((hdr, archived))
+}
+
+/// Shared query helpers over a validated `&ArchivedCsrGraphSnapshot` (reused by `OwnedCsrView` and `MmapCsrView`).
+pub(crate) fn archived_source_revision(hdr: &IndexHeader) -> Option<String> {
+    if hdr.git_oid_len == 0 {
+        None
+    } else {
+        Some(hex::encode(&hdr.git_head_oid[..hdr.git_oid_len as usize]))
+    }
+}
+
+pub(crate) fn archived_arena_str(
+    archived: &ArchivedCsrGraphSnapshot,
+    off: u32,
+    len: u16,
+) -> &str {
+    let start = off as usize;
+    let end = start + (len as usize);
+    std::str::from_utf8(&archived.string_arena[start..end]).unwrap_or("")
+}
+
+pub(crate) fn archived_node_ref(
+    archived: &ArchivedCsrGraphSnapshot,
+    nid: u32,
+) -> GraphNodeRef {
+    let n = &archived.nodes[nid as usize];
+    let ck = archived_arena_str(
+        archived,
+        n.canonical_key_off.to_native(),
+        n.canonical_key_len.to_native(),
+    );
+    let kind = SymbolKey::from_canonical_string(ck)
+        .map(|s| s.kind)
+        .unwrap_or_else(|| "unknown".to_string());
+    let name = archived_arena_str(archived, n.label_off.to_native(), n.label_len.to_native())
+        .to_string();
+    GraphNodeRef {
+        id: NodeId(nid),
+        file_id: FileId(n.file_id.to_native()),
+        canonical_key: ck.to_string(),
+        name,
+        kind,
+        start_line: n.start_line.to_native(),
+        end_line: n.end_line.to_native(),
+    }
+}
+
+pub(crate) fn archived_find_file_id(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> Option<usize> {
+    archived
+        .files
+        .binary_search_by(|f| {
+            let p = archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+            p.cmp(rel_path)
+        })
+        .ok()
+}
+
+pub(crate) fn archived_lookup_symbol(
+    archived: &ArchivedCsrGraphSnapshot,
+    canonical_key: &str,
+) -> Option<GraphNodeRef> {
+    let (file_part, _) = canonical_key.split_once("::")?;
+    let fid = archived_find_file_id(archived, file_part)?;
+    let f = &archived.files[fid];
+    let ns = f.node_range.0.to_native() as usize;
+    let ne = f.node_range.1.to_native() as usize;
+    let rel_idx = archived.nodes[ns..ne]
+        .binary_search_by(|n| {
+            let ck = archived_arena_str(
+                archived,
+                n.canonical_key_off.to_native(),
+                n.canonical_key_len.to_native(),
+            );
+            ck.cmp(canonical_key)
+        })
+        .ok()?;
+    Some(archived_node_ref(archived, (ns + rel_idx) as u32))
+}
+
+pub(crate) fn archived_symbols_in_file(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> Vec<GraphNodeRef> {
+    let Some(fid) = archived_find_file_id(archived, rel_path) else {
+        return Vec::new();
+    };
+    let f = &archived.files[fid];
+    let ns = f.node_range.0.to_native();
+    let ne = f.node_range.1.to_native();
+    (ns..ne)
+        .map(|nid| archived_node_ref(archived, nid))
+        .collect()
+}
+
+pub(crate) fn archived_outgoing_edges(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+) -> Vec<GraphEdgeRef> {
+    let idx = node.0 as usize;
+    if idx >= archived.nodes.len() {
+        return Vec::new();
+    }
+    let s = archived.out_offsets[idx].to_native() as usize;
+    let e = archived.out_offsets[idx + 1].to_native() as usize;
+    archived.out_edges[s..e]
+        .iter()
+        .map(|edge| GraphEdgeRef {
+            src: node,
+            dst: NodeId(edge.target_node.to_native()),
+            relation: u8_to_relation(edge.relation as u8),
+            confidence: u8_to_confidence(edge.confidence as u8),
+        })
+        .collect()
+}
+
+pub(crate) fn archived_incoming_edges(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+) -> Vec<GraphEdgeRef> {
+    let idx = node.0 as usize;
+    if idx >= archived.nodes.len() {
+        return Vec::new();
+    }
+    let s = archived.in_offsets[idx].to_native() as usize;
+    let e = archived.in_offsets[idx + 1].to_native() as usize;
+    archived.in_edges[s..e]
+        .iter()
+        .map(|edge| GraphEdgeRef {
+            src: NodeId(edge.target_node.to_native()),
+            dst: node,
+            relation: u8_to_relation(edge.relation as u8),
+            confidence: u8_to_confidence(edge.confidence as u8),
+        })
+        .collect()
+}
+
+pub(crate) fn archived_outgoing_compact_edges(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+) -> Vec<CompactEdge> {
+    let idx = node.0 as usize;
+    if idx >= archived.nodes.len() {
+        return Vec::new();
+    }
+    let s = archived.out_offsets[idx].to_native() as usize;
+    let e = archived.out_offsets[idx + 1].to_native() as usize;
+    archived.out_edges[s..e]
+        .iter()
+        .map(|edge| CompactEdge {
+            target_node: edge.target_node.to_native(),
+            relation: u8_to_relation(edge.relation as u8),
+            confidence: u8_to_confidence(edge.confidence as u8),
+            source_line: edge.source_line.to_native(),
+        })
+        .collect()
+}
+
+pub(crate) fn archived_incoming_compact_edges(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+) -> Vec<CompactEdge> {
+    let idx = node.0 as usize;
+    if idx >= archived.nodes.len() {
+        return Vec::new();
+    }
+    let s = archived.in_offsets[idx].to_native() as usize;
+    let e = archived.in_offsets[idx + 1].to_native() as usize;
+    archived.in_edges[s..e]
+        .iter()
+        .map(|edge| CompactEdge {
+            target_node: edge.target_node.to_native(),
+            relation: u8_to_relation(edge.relation as u8),
+            confidence: u8_to_confidence(edge.confidence as u8),
+            source_line: edge.source_line.to_native(),
+        })
+        .collect()
+}
+
+pub(crate) fn archived_search_terms(
+    archived: &ArchivedCsrGraphSnapshot,
+    terms: &[String],
+    limit: usize,
+) -> Vec<SearchHit> {
+    if terms.is_empty() || limit == 0 || archived.terms.is_empty() {
+        return Vec::new();
+    }
+    let unique_terms: BTreeSet<&str> = terms.iter().map(String::as_str).collect();
+    let mut file_scores: BTreeMap<u32, f64> = BTreeMap::new();
+    for qt in unique_terms {
+        let Ok(t_idx) = archived.terms.binary_search_by(|pair| {
+            let t = archived_arena_str(archived, pair.0.to_native(), pair.1.to_native());
+            t.cmp(qt)
+        }) else {
+            continue;
+        };
+        let idf = archived.term_idf_q16[t_idx].to_native() as f64 / 65536.0;
+        let ps = archived.posting_offsets[t_idx].to_native() as usize;
+        let pe = archived.posting_offsets[t_idx + 1].to_native() as usize;
+        for pidx in ps..pe {
+            let fid = archived.posting_file_ids[pidx].to_native();
+            let tf_score = archived.posting_scores_q16[pidx].to_native() as f64 / 4095.0;
+            *file_scores.entry(fid).or_insert(0.0) += idf * tf_score;
+        }
+    }
+
+    let mut hits: Vec<(NodeId, f64)> = Vec::new();
+    for (fid, score) in file_scores {
+        let f = &archived.files[fid as usize];
+        let ns = f.node_range.0.to_native();
+        let ne = f.node_range.1.to_native();
+        if ns == ne {
+            continue;
+        }
+        let target_nid = (ns..ne)
+            .find(|&nid| archived.nodes[nid as usize].is_file_node)
+            .unwrap_or(ns);
+        hits.push((NodeId(target_nid), score));
+    }
+
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+    hits.truncate(limit);
+    hits.into_iter()
+        .map(|(node_id, s)| SearchHit {
+            node_id,
+            score: s as f32,
+        })
+        .collect()
+}
+
+pub(crate) fn archived_file_capability(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> Option<FileCapability> {
+    let fid = archived_find_file_id(archived, rel_path)?;
+    let cap = &archived.file_capabilities[fid];
+    CompactFileCapability {
+        language: cap.language,
+        analysis_tier: cap.analysis_tier,
+        parse_status: cap.parse_status,
+        symbol_resolution: cap.symbol_resolution,
+        call_graph: cap.call_graph,
+        unresolved_references: cap.unresolved_references.to_native(),
+    }
+    .to_file_capability()
+    .ok()
+}
+
+/// Safe, non-`mmap`, aligned byte-buffer view for unit/corruption testing and offline inspection.
+pub struct OwnedCsrView {
+    buf: AlignedVec<16>,
+    header: IndexHeader,
+    generation_id: String,
+    source_revision: Option<String>,
+}
+
+impl OwnedCsrView {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotValidationError> {
+        let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        let (header, _) = validate_framed_snapshot(&aligned, None)?;
+        let generation_id = format!("gen-{:06}", header.generation_id);
+        let source_revision = archived_source_revision(&header);
+        Ok(Self {
+            buf: aligned,
+            header,
+            generation_id,
+            source_revision,
+        })
+    }
+
+    pub fn header(&self) -> &IndexHeader {
+        &self.header
+    }
+
+    fn archived(&self) -> &ArchivedCsrGraphSnapshot {
+        // SAFETY: `self.buf` is 16-byte aligned (`AlignedVec<16>`), `PREAMBLE_SIZE` (128)
+        // is a multiple of 16, and `&self.buf[PREAMBLE_SIZE..]` was validated via
+        // `validate_framed_snapshot` (`rkyv::access` + BLAKE3 + 6 stages) in `from_bytes`.
+        unsafe { rkyv::access_unchecked::<ArchivedCsrGraphSnapshot>(&self.buf[PREAMBLE_SIZE..]) }
+    }
+
+    pub fn outgoing_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
+        archived_outgoing_compact_edges(self.archived(), node)
+    }
+
+    pub fn incoming_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
+        archived_incoming_compact_edges(self.archived(), node)
+    }
+}
+
+impl GraphIndexView for OwnedCsrView {
+    fn generation_id(&self) -> &str {
+        &self.generation_id
+    }
+
+    fn source_revision(&self) -> Option<&str> {
+        self.source_revision.as_deref()
+    }
+
+    fn node_count(&self) -> usize {
+        self.archived().nodes.len()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.archived().out_edges.len()
+    }
+
+    fn lookup_symbol(&self, canonical_key: &str) -> Option<GraphNodeRef> {
+        archived_lookup_symbol(self.archived(), canonical_key)
+    }
+
+    fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef> {
+        archived_symbols_in_file(self.archived(), rel_path)
+    }
+
+    fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {
+        archived_incoming_edges(self.archived(), node)
+    }
+
+    fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {
+        archived_outgoing_edges(self.archived(), node)
+    }
+
+    fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
+        archived_search_terms(self.archived(), terms, limit)
+    }
+
+    fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {
+        archived_file_capability(self.archived(), rel_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{FileIrSummary, IrIdentityStability, IrNode, IrResolutionCompleteness};
+
+    #[test]
+    fn p2a4_t03_csr_no_default_features_roundtrip() {
+        let mut ir = GraphIr::default();
+        let cap = FileCapability {
+            language: "python".to_string(),
+            analysis_tier: 1,
+            parse_status: "ok".to_string(),
+            symbol_resolution: "ast_v2_local".to_string(),
+            call_graph: "python_ast_v2_cross_file".to_string(),
+            unresolved_references: 0,
+        };
+        ir.files.insert(
+            "a.py".to_string(),
+            FileIrSummary {
+                rel_path: "a.py".to_string(),
+                module_name: "a".to_string(),
+                content_blake3: "0".repeat(64),
+                body_fp: "b".to_string(),
+                resolution_fp: "r".to_string(),
+                resolution_completeness: IrResolutionCompleteness::Complete,
+                has_wildcard_import: false,
+                parse_error_count: 0,
+                capability: cap.clone(),
+            },
+        );
+        ir.nodes.insert(
+            "a.py::<module>#module".to_string(),
+            IrNode {
+                canonical_key: "a.py::<module>#module".to_string(),
+                file_path: "a.py".to_string(),
+                module_name: "a".to_string(),
+                container: None,
+                name: "<module>".to_string(),
+                qualified_name: "a".to_string(),
+                kind: "module".to_string(),
+                start_line: 1,
+                end_line: 1,
+                identity_kind: NodeIdentityKind::Module,
+                identity_stability: IrIdentityStability::DurableCanonical,
+                has_parse_error: false,
+                ast_v2_fp: None,
+                resolution_fp: "r".to_string(),
+                docstring: None,
+            },
+        );
+        let meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_764_096_000,
+        };
+        let snap = compile_graph_ir_to_csr(&ir, meta).unwrap();
+        let (bytes, _) = serialize_framed_snapshot(&snap).unwrap();
+        let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+        assert_eq!(view.node_count(), 1);
+        assert_eq!(view.file_capability("a.py"), Some(cap));
+    }
+}

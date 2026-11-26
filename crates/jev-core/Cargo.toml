@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
 directories.workspace = true
 gix-discover.workspace = true
 gix-ref.workspace = true

@@ -617,3 +617,356 @@ pub fn check_git_ancestry(repo_root: &Path, commit_sha: &str, target_ref: &str) 
         Err(_) => AncestryStatus::Unknown,
     }
 }
+
+/// Canonical per-worktree identifier (`wt_<blake3_128_hex>`), distinct from `$GIT_COMMON_DIR`-shared `store_key`.
+pub fn derive_worktree_id(root: &Path) -> Result<String, std::io::Error> {
+    let canon = fs::canonicalize(root)?;
+    let hash = blake3::hash(canon.to_string_lossy().as_bytes());
+    Ok(format!("wt_{}", hex::encode(&hash.as_bytes()[..16])))
+}
+
+/// Result of reading the Git HEAD object ID for CSR `IndexHeader` population (D4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitHeadOidResult {
+    Sha1([u8; 20]),
+    Sha256([u8; 32]),
+    NotGitRepo,
+    UnbornHead,
+}
+
+impl GitHeadOidResult {
+    /// Convert to `(git_oid_len, git_head_oid)` header fields.
+    pub fn to_header_fields(&self) -> (u8, [u8; 32]) {
+        let mut out = [0u8; 32];
+        match self {
+            Self::Sha1(bytes) => {
+                out[..20].copy_from_slice(bytes);
+                (20, out)
+            }
+            Self::Sha256(bytes) => {
+                out.copy_from_slice(bytes);
+                (32, out)
+            }
+            Self::NotGitRepo | Self::UnbornHead => (0, out),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum GitOidError {
+    #[error("git discovery failed: {0}")]
+    DiscoverFailed(String),
+    #[error("invalid git HEAD: {0}")]
+    InvalidHead(String),
+    #[error("git ref lookup failed: {0}")]
+    RefLookupFailed(String),
+    #[error("git object format mismatch: expected {expected_hex_len} hex chars, got {actual_hex_len}")]
+    ObjectFormatMismatch {
+        expected_hex_len: usize,
+        actual_hex_len: usize,
+    },
+    #[error("cyclic symbolic ref detected at '{0}'")]
+    CyclicSymRef(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+fn detect_repo_object_format(common_dir: &Path) -> Result<RepoObjectFormat, GitOidError> {
+    let cfg_path = common_dir.join("config");
+    let cfg = fs::read_to_string(&cfg_path).map_err(|e| {
+        GitOidError::DiscoverFailed(format!("failed to read {}: {e}", cfg_path.display()))
+    })?;
+    let mut in_extensions = false;
+    for raw_line in cfg.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_extensions = section.eq_ignore_ascii_case("extensions");
+            continue;
+        }
+        if in_extensions {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("objectformat") {
+                    let val = v.trim().to_ascii_lowercase();
+                    return match val.as_str() {
+                        "sha1" => Ok(RepoObjectFormat::Sha1),
+                        "sha256" => Ok(RepoObjectFormat::Sha256),
+                        other => Err(GitOidError::DiscoverFailed(format!(
+                            "unsupported git extensions.objectformat '{other}'"
+                        ))),
+                    };
+                }
+            }
+        }
+    }
+    Ok(RepoObjectFormat::Sha1)
+}
+
+fn decode_oid_hex(hex_str: &str, fmt: RepoObjectFormat) -> Result<GitHeadOidResult, GitOidError> {
+    let trimmed = hex_str.trim();
+    let expected_hex_len = match fmt {
+        RepoObjectFormat::Sha1 => 40,
+        RepoObjectFormat::Sha256 => 64,
+    };
+    if trimmed.len() != expected_hex_len {
+        return Err(GitOidError::ObjectFormatMismatch {
+            expected_hex_len,
+            actual_hex_len: trimmed.len(),
+        });
+    }
+    let decoded = hex::decode(trimmed).map_err(|e| {
+        GitOidError::InvalidHead(format!("invalid hex OID '{trimmed}': {e}"))
+    })?;
+    match fmt {
+        RepoObjectFormat::Sha1 => {
+            let mut arr = [0u8; 20];
+            arr.copy_from_slice(&decoded);
+            Ok(GitHeadOidResult::Sha1(arr))
+        }
+        RepoObjectFormat::Sha256 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&decoded);
+            Ok(GitHeadOidResult::Sha256(arr))
+        }
+    }
+}
+
+fn read_loose_ref(
+    git_dir: &Path,
+    common_dir: &Path,
+    ref_name: &str,
+) -> Result<Option<String>, GitOidError> {
+    if ref_name.is_empty()
+        || ref_name.starts_with('/')
+        || ref_name.contains("..")
+        || ref_name.contains('\0')
+    {
+        return Err(GitOidError::InvalidHead(format!(
+            "unsafe symbolic ref target '{ref_name}'"
+        )));
+    }
+    // Check per-worktree git_dir first (e.g., worktree-local refs), then common_dir.
+    for base in [git_dir, common_dir] {
+        let cand = base.join(ref_name);
+        match fs::read_to_string(&cand) {
+            Ok(s) => return Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(GitOidError::RefLookupFailed(format!(
+                    "failed to read ref {}: {e}",
+                    cand.display()
+                )))
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn read_packed_ref(common_dir: &Path, ref_name: &str) -> Result<Option<String>, GitOidError> {
+    let packed_path = common_dir.join("packed-refs");
+    let raw = match fs::read_to_string(&packed_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(GitOidError::RefLookupFailed(format!(
+                "failed to read packed-refs {}: {e}",
+                packed_path.display()
+            )))
+        }
+    };
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let Some((oid, name)) = line.split_once(' ') else {
+            return Err(GitOidError::RefLookupFailed(format!(
+                "malformed packed-refs line in {}",
+                packed_path.display()
+            )));
+        };
+        if name.trim() == ref_name {
+            return Ok(Some(oid.trim().to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Read the raw Git HEAD OID bytes (SHA-1 20B, SHA-256 32B, or 0B for confirmed non-Git / unborn HEAD).
+/// Fail-closed on any Git discovery, HEAD, or ref lookup error.
+pub fn read_git_head_oid_bytes(root: &Path) -> Result<GitHeadOidResult, GitOidError> {
+    let canon = fs::canonicalize(root).map_err(|e| {
+        GitOidError::DiscoverFailed(format!("failed to canonicalize {}: {e}", root.display()))
+    })?;
+
+    let (repo_path, _) = match gix_discover::upwards(&canon) {
+        Ok(ok) => ok,
+        Err(gix_discover::upwards::Error::NoGitRepository { .. }) => {
+            return Ok(GitHeadOidResult::NotGitRepo);
+        }
+        Err(e) => return Err(GitOidError::DiscoverFailed(e.to_string())),
+    };
+
+    let (git_dir_raw, _) = repo_path.into_repository_and_work_tree_directories();
+    let git_dir = fs::canonicalize(&git_dir_raw).unwrap_or(git_dir_raw);
+    let commondir_file = git_dir.join("commondir");
+    let common_dir = if commondir_file.is_file() {
+        let rel = fs::read_to_string(&commondir_file).map_err(|e| {
+            GitOidError::DiscoverFailed(format!("failed to read {}: {e}", commondir_file.display()))
+        })?;
+        let trimmed = rel.trim();
+        if trimmed.is_empty() {
+            return Err(GitOidError::DiscoverFailed(format!(
+                "empty commondir file {}",
+                commondir_file.display()
+            )));
+        }
+        let joined = git_dir.join(trimmed);
+        fs::canonicalize(&joined).map_err(|e| {
+            GitOidError::DiscoverFailed(format!(
+                "invalid commondir target {}: {e}",
+                joined.display()
+            ))
+        })?
+    } else {
+        git_dir.clone()
+    };
+
+    let fmt = detect_repo_object_format(&common_dir)?;
+    let head_path = git_dir.join("HEAD");
+    let mut cur_val = fs::read_to_string(&head_path).map_err(|e| {
+        GitOidError::InvalidHead(format!("failed to read {}: {e}", head_path.display()))
+    })?;
+    if cur_val.trim().is_empty() {
+        return Err(GitOidError::InvalidHead(format!(
+            "empty HEAD at {}",
+            head_path.display()
+        )));
+    }
+
+    let mut seen_refs = HashSet::new();
+    for _depth in 0..8 {
+        let trimmed = cur_val.trim();
+        if let Some(rest) = trimmed.strip_prefix("ref:") {
+            let ref_name = rest.trim();
+            if !seen_refs.insert(ref_name.to_string()) {
+                return Err(GitOidError::CyclicSymRef(ref_name.to_string()));
+            }
+            if let Some(next_val) = read_loose_ref(&git_dir, &common_dir, ref_name)? {
+                if next_val.trim().is_empty() {
+                    return Err(GitOidError::RefLookupFailed(format!(
+                        "empty loose ref '{ref_name}'"
+                    )));
+                }
+                cur_val = next_val;
+                continue;
+            }
+            if let Some(packed_oid) = read_packed_ref(&common_dir, ref_name)? {
+                return decode_oid_hex(&packed_oid, fmt);
+            }
+            return Ok(GitHeadOidResult::UnbornHead);
+        } else {
+            return decode_oid_hex(trimmed, fmt);
+        }
+    }
+
+    Err(GitOidError::CyclicSymRef("HEAD symref depth exceeded".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    #[test]
+    fn p2a4_t30_worktree_id_and_real_git_oid_variants() {
+        // 1. Non-Git directory -> NotGitRepo (git_oid_len = 0)
+        let non_git = TempDir::new().unwrap();
+        let res_nongit = read_git_head_oid_bytes(non_git.path()).unwrap();
+        assert_eq!(res_nongit, GitHeadOidResult::NotGitRepo);
+        assert_eq!(res_nongit.to_header_fields(), (0, [0u8; 32]));
+
+        // 2. Real SHA-1 repo: unborn HEAD -> UnbornHead, then committed -> 20B SHA-1, plus linked worktree
+        let sha1_repo = TempDir::new().unwrap();
+        run_git(sha1_repo.path(), &["init", "--object-format=sha1"]);
+        run_git(sha1_repo.path(), &["config", "user.email", "test@example.com"]);
+        run_git(sha1_repo.path(), &["config", "user.name", "Tester"]);
+        let res_unborn = read_git_head_oid_bytes(sha1_repo.path()).unwrap();
+        assert_eq!(res_unborn, GitHeadOidResult::UnbornHead);
+        assert_eq!(res_unborn.to_header_fields(), (0, [0u8; 32]));
+
+        fs::write(sha1_repo.path().join("a.py"), "x = 1\n").unwrap();
+        run_git(sha1_repo.path(), &["add", "a.py"]);
+        run_git(sha1_repo.path(), &["commit", "-m", "init"]);
+        let head1_hex = String::from_utf8_lossy(
+            &run_git(sha1_repo.path(), &["rev-parse", "HEAD"]).stdout,
+        )
+        .trim()
+        .to_string();
+        let res_sha1 = read_git_head_oid_bytes(sha1_repo.path()).unwrap();
+        let (len1, bytes1) = res_sha1.to_header_fields();
+        assert_eq!(len1, 20);
+        assert_eq!(hex::encode(&bytes1[..20]), head1_hex);
+        assert_eq!(&bytes1[20..], &[0u8; 12]);
+
+        // Linked worktree has distinct worktree_id but shared store_key
+        let wt_dir = TempDir::new().unwrap();
+        let wt_path = wt_dir.path().join("linked_wt");
+        run_git(
+            sha1_repo.path(),
+            &["worktree", "add", "-b", "wt-branch", &wt_path.to_string_lossy()],
+        );
+        let id_main = derive_worktree_id(sha1_repo.path()).unwrap();
+        let id_wt = derive_worktree_id(&wt_path).unwrap();
+        assert_ne!(id_main, id_wt);
+        assert_eq!(
+            resolve_store_context(sha1_repo.path()).store_key,
+            resolve_store_context(&wt_path).store_key
+        );
+        assert_eq!(read_git_head_oid_bytes(&wt_path).unwrap(), res_sha1);
+
+        // 3. Real SHA-256 repo -> 32B SHA-256
+        let sha256_repo = TempDir::new().unwrap();
+        run_git(sha256_repo.path(), &["init", "--object-format=sha256"]);
+        run_git(sha256_repo.path(), &["config", "user.email", "test@example.com"]);
+        run_git(sha256_repo.path(), &["config", "user.name", "Tester"]);
+        fs::write(sha256_repo.path().join("b.py"), "y = 2\n").unwrap();
+        run_git(sha256_repo.path(), &["add", "b.py"]);
+        run_git(sha256_repo.path(), &["commit", "-m", "init256"]);
+        let head256_hex = String::from_utf8_lossy(
+            &run_git(sha256_repo.path(), &["rev-parse", "HEAD"]).stdout,
+        )
+        .trim()
+        .to_string();
+        let res_sha256 = read_git_head_oid_bytes(sha256_repo.path()).unwrap();
+        let (len256, bytes256) = res_sha256.to_header_fields();
+        assert_eq!(len256, 32);
+        assert_eq!(hex::encode(bytes256), head256_hex);
+
+        // 4. Corrupt .git/HEAD -> fail closed Err
+        fs::write(sha1_repo.path().join(".git").join("HEAD"), "not-a-valid-head\n").unwrap();
+        assert!(read_git_head_oid_bytes(sha1_repo.path()).is_err());
+    }
+}
