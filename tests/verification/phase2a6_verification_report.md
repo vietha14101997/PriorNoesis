@@ -4,13 +4,15 @@
 
 | Revision Role | Git Commit SHA / Identifier | Tree / Artifact Binding |
 | :--- | :--- | :--- |
-| **Source Production Candidate Revision (WS5-Benchmarked)** | `f4d41bce23c755d03cedcf1a99bb2b803594c19d` | `tree: 64a0180a11f9b2741fa3860dccf73386dd4bb3aa` |
+| **Source Production Candidate Revision (WS5-Benchmarked, Immutable)** | `f4d41bce23c755d03cedcf1a99bb2b803594c19d` | `tree: 64a0180a11f9b2741fa3860dccf73386dd4bb3aa` |
 | **Original Checkpoint F Gate Revision** | `890b8c680f03c93fea723b8ba1bc14ea6026a30d` | `scripts/run_phase2a6_gate.sh` (`sha256: ebfe3c62fcd09f8f4d02879943c64c3b4772b6a6a5c220cae0e698e5a2910b6f`) |
 | **Original Checkpoint F Evidence Revision** | `d9612f90412d85f7d326ef0889c085d43b31a3f5` | `checkpoint_f_final_evidence.zip` (`sha256: 9c31527ed2f00d1a91faac2318f18bc20e1a23cb92a5a0b02ac3593cc591a0ef`) |
-| **Option A W7 Closure Revision (Comparator + Gate)** | `cdbfd79cebf9a72f9897dbd128d87f1663f689c4` | `evaluate_tier1a_parity.py` (`eb319f36...`), `run_phase2a6_gate.sh` (`55eeb539...`) — post-WS5 presentation/error closure only; NOT the benchmarked production revision |
-| **Final Corrected Evidence Revision** | Direct child of `cdbfd79cebf9a72f9897dbd128d87f1663f689c4` | Errata + targeted W7 closure records; recorded in `checkpoint_f_w7_closure_and_errata_evidence.zip` |
+| **Option A W7 Closure Revision (Comparator + Gate)** | `cdbfd79cebf9a72f9897dbd128d87f1663f689c4` | `evaluate_tier1a_parity.py` (`eb319f36...`), `run_phase2a6_gate.sh` (`55eeb539...`) |
+| **Prior Evidence Errata Revision (`F-V03`–`F-V05`)** | `73aa0c0fc20f0a86fa5eb2a9330c73abbc89d002` | `checkpoint_f_w7_closure_and_errata_evidence.zip` (`sha256: b4c66b6ab2c0891f5a4b6b830e5d33d44c1f9853dc91788cb2ce3685839b9e36`) |
+| **Final W7 Input-Boundary Closure (`W7-V01` & `W7-V02`)** | `5dfa72ad183c76a0a890558f9f22014ead4f35dc` | `evaluate_tier1a_parity.py` (`cf0f7cbc...`), `run_phase2a6_gate.sh` (`e14c5d53...`) |
+| **Final Accepted Release Snapshot (Supplemental Evidence)** | Direct child of `5dfa72ad183c76a0a890558f9f22014ead4f35dc` | Contains completed W7 fixes & final verification evidence; recorded in `checkpoint_f_w7_input_boundary_closure.zip` |
 | **Frozen Historical Baseline (`v2.0-phase2a5-accepted`)** | `009bca3c5253bde86a0b62bda35f98b828e3a55c` | `tree: 84b217cabfc73ae8a7a5cd12c599b6c4cbe236c7`; evidence `d0a7b21894c859fa21e8644f51e4a9e4475e1ec8` |
-| **`v2.0-phase2a6-accepted` Proposed Tag Target** | `f4d41bce23c755d03cedcf1a99bb2b803594c19d` (**NOT CREATED**) | Deferred pending independent review & final Owner acceptance; cites gate `890b8c6`, original evidence `d9612f9`, W7 closure `cdbfd79`, and final evidence revision |
+| **`v2.0-phase2a6-accepted` Proposed Tag Target** | Final Accepted Release Snapshot (**NOT CREATED**) | Identifies final checkout with W7 fixes & evidence; annotation cites `f4d41bc` (WS5-benchmarked), `890b8c6` (gate), `d9612f9` (orig evidence), `cdbfd79`/`5dfa72a` (W7 closures), `73aa0c0` (errata), and final evidence SHA |
 
 ## 2. Historical Annotated Tag Reconciliation (Read-Only)
 
@@ -146,6 +148,13 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 | `--expand-deviations --limit 999` (clamped `50`) | 0 | 3928 | 0 | 3928 | PASS | — |
 | Oversized `5,000 B` `evidence` first record (Option A) | 0 | 1094 | 0 | 1094 | PASS (`rec<=1024B`) | — |
 | Missing `--ledger` / Malformed JSON / Invalid Flag | 1/1/2 | <=260 | 0 | <=260 | PASS (valid JSON) | `null` |
+| **W7-V01** `2,100`-digit `--offset` (after `5dfa72a`) | 2 | 249 | 0 | 249 | PASS (was `4,310 B`, `rc=0`) | `null` |
+| **W7-V01** negative `--offset -1` (after `5dfa72a`) | 2 | 249 | 0 | 249 | PASS (valid JSON) | `null` |
+| **W7-V01** normal terminal `--offset 99` (preserved) | 0 | 114 | 0 | 114 | PASS (empty page) | — |
+| **W7-V02a** `5,000`-char `--cmd-manifest` (after `5dfa72a`) | 2 | 536 | 0 | 536 | PASS (was `5,133 B` stderr) | `null` |
+| **W7-V02b** `5,000`-char `--parity-out-dir` (after `5dfa72a`) | 2 | 536 | 0 | 536 | PASS (was `1,046 B` raw stderr) | `null` |
+
+- **Supplemental Input-Boundary Closure (`5dfa72a`):** `W7-V01` enforces `--offset` in `[0, 2_147_483_647]` (`MAX_PAGINATION_OFFSET`) in both `_parse_offset()` and `expand_deviations()`; `W7-V02` applies bounded `emit_cli_error` initialization handling (with `2>/dev/null` around `dirname` and `mktemp`) to `--cmd-manifest`, `--parity-out-dir`, `--full-log`, and temporary state files within application-controlled initialization boundaries.
 
 ## 5. Immutable WS5 Performance Evidence & Separate Owner Disposition
 
