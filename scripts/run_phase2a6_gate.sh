@@ -75,7 +75,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-mkdir -p "$(dirname "$FULL_LOG")"
+if ! mkdir -p "$(dirname "$FULL_LOG")" 2>/dev/null || ! : > "$FULL_LOG" 2>/dev/null; then
+    emit_cli_error "cannot open full log path: $FULL_LOG"
+fi
 if [ -n "$CMD_MANIFEST" ]; then
     mkdir -p "$(dirname "$CMD_MANIFEST")"
     : > "$CMD_MANIFEST"
@@ -561,6 +563,7 @@ if violations:
 
 cand_sha = 'f4d41bce23c755d03cedcf1a99bb2b803594c19d'
 allowed_ckpt_f = {
+    'benchmarks/differential/evaluate_tier1a_parity.py', # Option A W7 closure (presentation/pagination/bounded errors only)
     'scripts/run_phase2a6_gate.sh',
     'tests/verification/phase2a6_gate_log.txt',
     'tests/verification/phase2a6_verification_report.md',
@@ -638,13 +641,24 @@ PY"
 record_section_pass "11/13" "Dual-track parity and comparator"
 
 echo ""
-echo "--- [12/13] W7 Hard Output-Byte, Pagination, Record-Limit & Token-Provenance Contract (P2A6-T43..T45) ---"
+echo "--- [12/13] W7 Hard Output-Byte, Pagination, Full-Record & Error-Handling Contract (P2A6-T43..T45) ---"
 run_step "12/13" "S12_W7_CONTRACT_CHECKS" "python3 - <<'PY'
 from __future__ import annotations
 import json, pathlib, subprocess, sys, tempfile
 
 script = pathlib.Path('benchmarks/differential/evaluate_tier1a_parity.py')
 ledger_path = pathlib.Path('$PARITY_OUT_DIR/track1_jev_suite_v133_scripts.json')
+
+def check_page(res: subprocess.CompletedProcess[bytes], label: str) -> dict:
+    assert res.returncode == 0, f'{label}: exit={res.returncode}'
+    assert len(res.stderr) == 0, f'{label}: unexpected stderr={len(res.stderr)}B'
+    total = len(res.stdout) + len(res.stderr)
+    assert total <= 4096, f'{label}: stdout+stderr={total} > 4096'
+    page = json.loads(res.stdout.decode('utf-8'))
+    for idx, it in enumerate(page.get('items', [])):
+        rec_b = len(json.dumps(it, separators=(',', ':')).encode('utf-8'))
+        assert rec_b <= 1024, f'{label}[{idx}]: full serialized record={rec_b} > 1024'
+    return page
 
 # 1. Self-test bounded output + null host_measured_tokens
 res_st = subprocess.run(['python3', str(script), '--self-test'], capture_output=True, check=True)
@@ -656,49 +670,73 @@ assert st_json['ws1_checks_passed'] == 10
 assert st_json['host_measured_tokens'] is None
 assert st_json['output_bytes'] == len(res_st.stdout.strip())
 
-# 2. Default page (offset=0, limit=20)
-res_p1 = subprocess.run(
-    ['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', '0', '--limit', '20'],
-    capture_output=True, check=True,
+# 2. Live ledger default, max clamp (999 -> 50), and complete forward-progress traversal
+p1 = check_page(
+    subprocess.run(['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', '0', '--limit', '20'], capture_output=True),
+    'live_default_20',
 )
-assert len(res_p1.stdout) + len(res_p1.stderr) <= 4096, 'expand-deviations page 1 exceeded 4096 bytes'
-p1 = json.loads(res_p1.stdout.decode('utf-8'))
 assert p1['offset'] == 0 and p1['limit'] == 20
 assert p1['next_offset'] == len(p1['items'])
 assert p1['remaining_items'] == p1['omitted_count']
 
-# 3. Max clamp (limit=999 -> 50)
-res_max = subprocess.run(
-    ['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', '0', '--limit', '999'],
-    capture_output=True, check=True,
+pmax = check_page(
+    subprocess.run(['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', '0', '--limit', '999'], capture_output=True),
+    'live_clamp_999',
 )
-assert len(res_max.stdout) + len(res_max.stderr) <= 4096, 'expand-deviations max clamp exceeded 4096 bytes'
-pmax = json.loads(res_max.stdout.decode('utf-8'))
 assert pmax['limit'] == 50
 
-# 4. Stable second page
-res_p2 = subprocess.run(
-    ['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', str(p1['next_offset']), '--limit', '20'],
-    capture_output=True, check=True,
-)
-assert len(res_p2.stdout) + len(res_p2.stderr) <= 4096
-p2 = json.loads(res_p2.stdout.decode('utf-8'))
-assert p2['offset'] == p1['next_offset']
-
-# 5. Oversized-record 2500B truncation <= 1024B inside 4096B page
-with tempfile.TemporaryDirectory() as td:
-    syn = pathlib.Path(td) / 'oversized.json'
-    syn.write_text(json.dumps({'deviation_ledger': [{'item': 'Z' * 2500, 'corpus': 'w7_probe', 'status': 'EXTRA'} for _ in range(5)]}), encoding='utf-8')
-    res_ov = subprocess.run(
-        ['python3', str(script), '--expand-deviations', '--ledger', str(syn), '--offset', '0', '--limit', '20'],
-        capture_output=True, check=True,
+live_total = len(json.loads(ledger_path.read_text(encoding='utf-8')).get('deviation_ledger', []))
+off, seen = 0, 0
+while off < live_total:
+    pg = check_page(
+        subprocess.run(['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', str(off), '--limit', '20'], capture_output=True),
+        f'live_walk_{off}',
     )
-    assert len(res_ov.stdout) + len(res_ov.stderr) <= 4096
-    pov = json.loads(res_ov.stdout.decode('utf-8'))
-    assert len(pov['items']) > 0
-    for it in pov['items']:
-        assert it['record_truncated'] is True
-        assert len(it['item'].encode('utf-8')) <= 1024
+    assert pg['next_offset'] == off + len(pg['items']) and len(pg['items']) > 0
+    seen += len(pg['items'])
+    off = pg['next_offset']
+assert seen == live_total
+
+# 3. Synthetic full-record & first-record probes (item, evidence, multi-field, escaping, empty/terminal)
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    cases = [
+        ('gate_2500_item', [{'item': 'Z' * 2500, 'corpus': 'w7_probe', 'status': 'EXTRA'} for _ in range(5)], 5),
+        ('realistic_2500_item', [{'corpus': 'phase2a6_polyglot_workspace', 'track': 'track1b', 'kind': 'edge', 'relation': 'imports_from', 'item': 'Z' * 2500, 'status': 'EXTRA_IN_JEV', 'adjudication': 'UNREVIEWED_CANDIDATE_EXTRA', 'rule_id': 'R2_METHOD_AND_MODULE_RECONSTRUCTION', 'evidence': 'ts/client.ts:L42'}], 1),
+        ('oversized_5000_evidence', [{'corpus': 'c', 'item': 'short', 'evidence': 'E' * 5000, 'status': 'EXTRA'}], 1),
+        ('multi_field_unicode_escape', [{'corpus': 'c', 'status': 'EXTRA', 'item': '\"\\\\\\n🚀' * 300, 'evidence': '\"\\\\' * 1500, 'extra': 'Q' * 2000} for _ in range(3)], 3),
+    ]
+    for cname, items, exp_n in cases:
+        lp = td_p / f'{cname}.json'
+        lp.write_text(json.dumps({'deviation_ledger': items}), encoding='utf-8')
+        o, s = 0, 0
+        while o < exp_n:
+            pg = check_page(
+                subprocess.run(['python3', str(script), '--expand-deviations', '--ledger', str(lp), '--offset', str(o), '--limit', '20'], capture_output=True),
+                f'{cname}_{o}',
+            )
+            assert len(pg['items']) > 0 and pg['items'][0]['record_truncated'] is True
+            s += len(pg['items'])
+            o = pg['next_offset']
+        assert s == exp_n
+
+    empty_lp = td_p / 'empty.json'
+    empty_lp.write_text(json.dumps({'deviation_ledger': []}), encoding='utf-8')
+    pe = check_page(subprocess.run(['python3', str(script), '--expand-deviations', '--ledger', str(empty_lp)], capture_output=True), 'empty')
+    assert pe['items'] == [] and pe['next_offset'] == 0 and pe['remaining_items'] == 0
+
+    bad_lp = td_p / 'malformed.json'
+    bad_lp.write_text('{not valid json', encoding='utf-8')
+    for err_label, cmd in [
+        ('missing_ledger', ['python3', str(script), '--expand-deviations', '--ledger', str(td_p / 'missing.json')]),
+        ('malformed_json', ['python3', str(script), '--expand-deviations', '--ledger', str(bad_lp)]),
+        ('invalid_cli_flag', ['python3', str(script), '--nonexistent-w7-flag']),
+    ]:
+        er = subprocess.run(cmd, capture_output=True)
+        assert er.returncode != 0, f'{err_label} unexpectedly exited 0'
+        assert len(er.stdout) + len(er.stderr) <= 4096, f'{err_label} exceeded 4096B'
+        ej = json.loads(er.stdout.decode('utf-8'))
+        assert ej['verdict'] == 'ERROR' and ej['host_measured_tokens'] is None
 
 print('W7_OUTPUT_AND_PAGINATION_VERIFIED')
 PY"

@@ -25,6 +25,29 @@ DEFERRED_PHASE3_RELATIONS = {"rationale_for", "indirect_call"}
 STRUCTURAL_GRAPHIFY_RELATIONS = {"contains", "method", "defines"}
 
 
+def _json_bytes(obj: Any) -> int:
+    return len(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+
+def _truncate_str_for_json_budget(text: str, max_json_bytes: int) -> tuple[str, bool]:
+    """Truncate text on codepoint boundaries so json.dumps(res) fits within max_json_bytes."""
+    if _json_bytes(text) <= max_json_bytes:
+        return text, False
+    if max_json_bytes < 2:
+        return "", bool(text)
+    lo, hi = 0, len(text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = text[:mid]
+        if _json_bytes(cand) <= max_json_bytes:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best, True
+
+
 def truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
     raw = text.encode("utf-8")
     if len(raw) <= max_bytes:
@@ -41,34 +64,66 @@ def emit_bounded(payload: dict[str, Any], cap: int = HARD_STDOUT_CAP) -> None:
     payload["output_bytes"] = 0
     payload["estimated_tokens_heuristic"] = 0
     payload["truncated"] = False
-    raw = json.dumps(payload, separators=(",", ":"))
-    if len(raw.encode("utf-8")) <= cap - 32:
-        for _ in range(3):
-            b = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-            payload["output_bytes"] = b
-            payload["estimated_tokens_heuristic"] = b // 4
-        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+    def _stamp(d: dict[str, Any]) -> bytes:
+        d = dict(d)
+        for _ in range(4):
+            b = len(json.dumps(d, separators=(",", ":")).encode("utf-8"))
+            d["output_bytes"] = b
+            d["estimated_tokens_heuristic"] = b // 4
+        return json.dumps(d, separators=(",", ":")).encode("utf-8")
+
+    raw = _stamp(payload)
+    if len(raw) + 1 <= cap:
+        sys.stdout.write(raw.decode("utf-8") + "\n")
         return
 
-    compact = {
+    compact: dict[str, Any] = {
         "verdict": payload.get("verdict"),
         "report_status": payload.get("report_status"),
         "mode": payload.get("mode"),
         "corpus": payload.get("corpus"),
         "artifact_path": payload.get("artifact_path"),
-        "failed_checks": payload.get("failed_checks", [])[:5],
+        "failed_checks": list(payload.get("failed_checks") or [])[:5],
         "truncated": True,
         "host_measured_tokens": None,
         "output_bytes": 0,
         "estimated_tokens_heuristic": 0,
     }
-    for _ in range(3):
-        b = len(json.dumps(compact, separators=(",", ":")).encode("utf-8"))
-        compact["output_bytes"] = b
-        compact["estimated_tokens_heuristic"] = b // 4
-    out = json.dumps(compact, separators=(",", ":"))
-    clipped, _ = truncate_utf8_bytes(out, cap - 1)
-    sys.stdout.write(clipped + "\n")
+    if "error_type" in payload:
+        compact["error_type"] = payload.get("error_type")
+    if "error" in payload:
+        compact["error"] = payload.get("error")
+
+    raw_c = _stamp(compact)
+    if len(raw_c) + 1 > cap:
+        for k in ("error", "artifact_path", "corpus", "error_type", "mode", "report_status", "verdict"):
+            if k in compact and isinstance(compact[k], str) and len(_stamp(compact)) + 1 > cap:
+                compact[k], _ = _truncate_str_for_json_budget(compact[k], 160)
+        while compact.get("failed_checks") and len(_stamp(compact)) + 1 > cap:
+            compact["failed_checks"].pop()
+        if compact.get("failed_checks"):
+            compact["failed_checks"] = [
+                _truncate_str_for_json_budget(str(x), 120)[0] for x in compact["failed_checks"]
+            ]
+        raw_c = _stamp(compact)
+        if len(raw_c) + 1 > cap:
+            for k in ("artifact_path", "failed_checks", "error", "corpus", "error_type"):
+                if k in compact and len(_stamp(compact)) + 1 > cap:
+                    compact.pop(k, None)
+            raw_c = _stamp(compact)
+        if len(raw_c) + 1 > cap:
+            minimal = {
+                "verdict": str(payload.get("verdict") or "ERROR")[:32],
+                "mode": str(payload.get("mode") or "unknown")[:32],
+                "truncated": True,
+                "host_measured_tokens": None,
+                "output_bytes": 0,
+                "estimated_tokens_heuristic": 0,
+            }
+            raw_c = _stamp(minimal)
+
+    sys.stdout.write(raw_c.decode("utf-8") + "\n")
 
 
 def compute_prf1_multiset(pred: Counter[Any], gold: Counter[Any]) -> dict[str, Any]:
@@ -1419,33 +1474,151 @@ def evaluate_track1(
     }
 
 
-def expand_deviations(ledger_items: list[dict[str, Any]], offset: int, limit: int) -> dict[str, Any]:
+_CORE_PRIORITY_FIELDS = (
+    "corpus",
+    "status",
+    "adjudication",
+    "kind",
+    "relation",
+    "track",
+    "verification_tier",
+    "rule_id",
+    "adjudication_basis",
+    "evidence_origin",
+    "item",
+    "evidence",
+)
+
+
+def bound_deviation_record(item: Any, max_bytes: int = MAX_RECORD_BYTES) -> dict[str, Any]:
+    """Return a shallow-copied JSON-valid record whose complete serialized bytes <= max_bytes."""
+    if not isinstance(item, dict):
+        rec: dict[str, Any] = {"item": str(item), "record_truncated": True}
+        was_truncated = True
+    else:
+        rec = dict(item)
+        rec["record_truncated"] = False
+        if _json_bytes(rec) <= max_bytes:
+            return rec
+        was_truncated = True
+
+    rec["record_truncated"] = True
+
+    # Step A: Trim or drop non-core extra fields first in deterministic reverse-sorted order.
+    extra_keys = sorted((k for k in rec if k not in _CORE_PRIORITY_FIELDS and k != "record_truncated"), reverse=True)
+    for k in extra_keys:
+        if _json_bytes(rec) <= max_bytes:
+            break
+        val = rec[k]
+        if isinstance(val, str):
+            without = {kk: vv for kk, vv in rec.items() if kk != k}
+            avail = max_bytes - _json_bytes(without) - (_json_bytes(k) + 2)
+            if avail >= 32:
+                rec[k], _ = _truncate_str_for_json_budget(val, avail)
+                if _json_bytes(rec) <= max_bytes:
+                    break
+        rec.pop(k, None)
+
+    # Step B: Trim evidence first (preserving item if evidence trim suffices; otherwise reserving item space).
+    if _json_bytes(rec) > max_bytes and "evidence" in rec:
+        ev_val = rec["evidence"]
+        ev_str = ev_val if isinstance(ev_val, str) else json.dumps(ev_val, separators=(",", ":"))
+        without = {kk: vv for kk, vv in rec.items() if kk != "evidence"}
+        avail = max_bytes - _json_bytes(without) - (_json_bytes("evidence") + 2)
+        if avail >= 16:
+            trimmed, _ = _truncate_str_for_json_budget(ev_str, avail)
+            rec["evidence"] = trimmed
+        if _json_bytes(rec) > max_bytes:
+            rec["evidence"], _ = _truncate_str_for_json_budget(ev_str, min(160, max(2, avail)))
+
+    # Step C: Trim item to remaining budget.
+    if _json_bytes(rec) > max_bytes and "item" in rec:
+        it_val = rec["item"]
+        it_str = it_val if isinstance(it_val, str) else json.dumps(it_val, separators=(",", ":"))
+        without = {kk: vv for kk, vv in rec.items() if kk != "item"}
+        avail = max_bytes - _json_bytes(without) - (_json_bytes("item") + 2)
+        if avail >= 2:
+            rec["item"], _ = _truncate_str_for_json_budget(it_str, avail)
+
+    # Step D: Exact reverse-priority trim/drop pass across remaining core fields.
+    if _json_bytes(rec) > max_bytes:
+        for k in reversed(_CORE_PRIORITY_FIELDS):
+            if _json_bytes(rec) <= max_bytes:
+                break
+            if k not in rec:
+                continue
+            val = rec[k]
+            sval = val if isinstance(val, str) else json.dumps(val, separators=(",", ":"))
+            without = {kk: vv for kk, vv in rec.items() if kk != k}
+            avail = max_bytes - _json_bytes(without) - (_json_bytes(k) + 2)
+            if avail >= 2:
+                rec[k], _ = _truncate_str_for_json_budget(sval, avail)
+            else:
+                rec.pop(k, None)
+
+    # Step E: Guaranteed valid-JSON minimal fallback within max_bytes.
+    if _json_bytes(rec) > max_bytes:
+        fallback: dict[str, Any] = {"record_truncated": True}
+        for k in ("corpus", "status", "adjudication", "kind", "relation", "item", "evidence"):
+            if isinstance(item, dict) and k in item:
+                sval = item[k] if isinstance(item[k], str) else json.dumps(item[k], separators=(",", ":"))
+                overhead = _json_bytes(fallback) + _json_bytes(k) + 2
+                avail = max_bytes - overhead
+                if avail >= 2:
+                    fallback[k], _ = _truncate_str_for_json_budget(sval, min(avail, 128 if k not in ("item", "evidence") else avail))
+        rec = fallback
+
+    rec["record_truncated"] = was_truncated
+    return rec
+
+
+def expand_deviations(
+    ledger_items: list[dict[str, Any]],
+    offset: int,
+    limit: int,
+    max_page_bytes: int = HARD_STDOUT_CAP,
+) -> dict[str, Any]:
     eff_limit = max(1, min(limit, MAX_PAGE_LIMIT))
     eff_offset = max(0, offset)
     slice_items = ledger_items[eff_offset : eff_offset + eff_limit]
     page_items: list[dict[str, Any]] = []
-    used = 128
-    for item in slice_items:
-        rec = dict(item)
-        raw_item = str(rec.get("item", ""))
-        clipped, was_tr = truncate_utf8_bytes(raw_item, MAX_RECORD_BYTES)
-        rec["item"] = clipped
-        rec["record_truncated"] = was_tr
-        rec_bytes = len(json.dumps(rec, separators=(",", ":")).encode("utf-8")) + 2
-        if page_items and used + rec_bytes > HARD_STDOUT_CAP:
-            break
-        page_items.append(rec)
-        used += rec_bytes
-    next_offset = eff_offset + len(page_items)
-    remaining = max(0, len(ledger_items) - next_offset)
-    return {
-        "offset": eff_offset,
-        "limit": eff_limit,
-        "next_offset": next_offset,
-        "remaining_items": remaining,
-        "omitted_count": remaining,
-        "items": page_items,
-    }
+    page_truncated = False
+
+    def _build_page(items_list: list[dict[str, Any]], trunc_flag: bool) -> dict[str, Any]:
+        next_off = eff_offset + len(items_list)
+        rem = max(0, len(ledger_items) - next_off)
+        return {
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "next_offset": next_off,
+            "remaining_items": rem,
+            "omitted_count": rem,
+            "page_truncated": trunc_flag,
+            "items": items_list,
+        }
+
+    for raw_item in slice_items:
+        rec = bound_deviation_record(raw_item, MAX_RECORD_BYTES)
+        cand_items = page_items + [rec]
+        cand_page = _build_page(cand_items, True)
+        if _json_bytes(cand_page) + 1 <= max_page_bytes:
+            page_items.append(rec)
+            continue
+        if not page_items:
+            # First record could only exceed max_page_bytes if max_page_bytes < MAX_RECORD_BYTES + envelope;
+            # re-bound against available page budget so forward progress is still guaranteed.
+            env_bytes = _json_bytes(_build_page([], True))
+            rec = bound_deviation_record(raw_item, max(64, max_page_bytes - env_bytes - 4))
+            cand_page = _build_page([rec], True)
+            if _json_bytes(cand_page) + 1 <= max_page_bytes:
+                page_items.append(rec)
+                continue
+        page_truncated = True
+        break
+
+    if len(page_items) < len(slice_items):
+        page_truncated = True
+    return _build_page(page_items, page_truncated)
 
 
 def run_self_tests() -> int:
@@ -1539,13 +1712,57 @@ def run_self_tests() -> int:
     m_sing = compute_community_agreement({"a": "1", "b": "2", "c": "3", "d": "4"}, ref_c, 4)
     assert m_all1["ari"] == 0.0 and m_sing["ari"] == 0.0
 
-    # 7. W7 pagination & record truncation
-    big_items = [{"item": "x" * 2500, "corpus": "c", "status": "EXTRA"} for _ in range(10)]
+    # 7. W7 pagination, full serialized record cap, escaping, error & fallback bounds
+    big_items = [
+        {
+            "corpus": "phase2a6_polyglot_workspace",
+            "track": "track1b",
+            "kind": "edge",
+            "relation": "imports_from",
+            "item": "x" * 2500,
+            "status": "EXTRA_IN_JEV",
+            "adjudication": "UNREVIEWED_CANDIDATE_EXTRA",
+            "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
+            "evidence": "ts/client.ts:L42",
+        }
+        for _ in range(10)
+    ]
     page = expand_deviations(big_items, offset=0, limit=20)
-    page_bytes = len(json.dumps(page, separators=(",", ":")).encode("utf-8"))
+    page_bytes = len((json.dumps(page, separators=(",", ":")) + "\n").encode("utf-8"))
     assert page_bytes <= HARD_STDOUT_CAP
     assert len(page["items"]) > 0
-    assert all(it["record_truncated"] and len(it["item"].encode("utf-8")) <= MAX_RECORD_BYTES for it in page["items"])
+    assert all(
+        it["record_truncated"] and _json_bytes(it) <= MAX_RECORD_BYTES
+        for it in page["items"]
+    )
+    # Oversized evidence & escaping on first record
+    esc_items = [
+        {
+            "corpus": "c",
+            "status": "EXTRA",
+            "item": "\"\\\n🚀" * 300,
+            "evidence": "E" * 5000,
+            "extra_blob": "B" * 2000,
+        }
+    ]
+    esc_page = expand_deviations(esc_items, offset=0, limit=20)
+    assert len((json.dumps(esc_page, separators=(",", ":")) + "\n").encode("utf-8")) <= HARD_STDOUT_CAP
+    assert len(esc_page["items"]) == 1
+    assert esc_page["items"][0]["record_truncated"] is True
+    assert _json_bytes(esc_page["items"][0]) <= MAX_RECORD_BYTES
+    # Empty ledger and past-end terminal page
+    empty_page = expand_deviations([], offset=0, limit=20)
+    assert empty_page["items"] == [] and empty_page["next_offset"] == 0 and empty_page["remaining_items"] == 0
+    # Multi-page forward progress across all 10 items
+    seen_count = 0
+    off = 0
+    while off < len(big_items):
+        pg = expand_deviations(big_items, offset=off, limit=50)
+        assert len((json.dumps(pg, separators=(",", ":")) + "\n").encode("utf-8")) <= HARD_STDOUT_CAP
+        assert pg["next_offset"] > off
+        seen_count += len(pg["items"])
+        off = pg["next_offset"]
+    assert seen_count == len(big_items)
 
     # 8. Unmatched ambiguous Graphify .method() node & edge stay in Track 1B denominators
     ambig_graphify = {
@@ -2134,8 +2351,17 @@ def run_self_tests() -> int:
     return 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
+class _CLIError(Exception):
+    pass
+
+
+class BoundedArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise _CLIError(message)
+
+
+def _run_main() -> int:
+    ap = BoundedArgumentParser()
     ap.add_argument("--candidate")
     ap.add_argument("--reference")
     ap.add_argument("--mode", choices=["track1", "track2"])
@@ -2156,15 +2382,22 @@ def main() -> int:
 
     if args.expand_deviations:
         if not args.ledger:
-            raise SystemExit("--ledger is required with --expand-deviations")
+            raise _CLIError("--ledger is required with --expand-deviations")
         raw = json.loads(Path(args.ledger).read_text(encoding="utf-8"))
-        items = raw.get("deviation_ledger", raw if isinstance(raw, list) else [])
+        if isinstance(raw, dict):
+            items = raw.get("deviation_ledger", [])
+            if not isinstance(items, list):
+                raise _CLIError("deviation_ledger must be a JSON list")
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            raise _CLIError("ledger JSON must be an object or list")
         page = expand_deviations(items, args.offset, args.limit)
         sys.stdout.write(json.dumps(page, separators=(",", ":")) + "\n")
         return 0
 
     if not args.candidate or not args.reference or not args.mode:
-        raise SystemExit("--candidate, --reference, and --mode are required")
+        raise _CLIError("--candidate, --reference, and --mode are required")
 
     cand_path = Path(args.candidate)
     ref_path = Path(args.reference)
@@ -2209,6 +2442,30 @@ def main() -> int:
         summary["ledger_count"] = len(report["deviation_ledger"])
     emit_bounded(summary)
     return 0
+
+
+def main() -> int:
+    mode_hint = "expand_deviations" if "--expand-deviations" in sys.argv else ("self-test" if "--self-test" in sys.argv else "cli")
+    try:
+        return _run_main()
+    except _CLIError as exc:
+        emit_bounded({
+            "verdict": "ERROR",
+            "report_status": "ERROR",
+            "mode": mode_hint,
+            "error_type": "CLIError",
+            "error": str(exc),
+        })
+        return 2
+    except Exception as exc:
+        emit_bounded({
+            "verdict": "ERROR",
+            "report_status": "ERROR",
+            "mode": mode_hint,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        })
+        return 1
 
 
 if __name__ == "__main__":
