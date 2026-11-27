@@ -1908,16 +1908,84 @@ mod tests {
             run_leiden_core_reference_btreemap(&g_multi, &cfg_bounded).unwrap()
         );
 
-        // 5. Majority vote equivalence on real WorkspaceGraphBuilder IR
-        let mut srcs = BTreeMap::new();
-        srcs.insert("a.py".to_string(), b"def f1():\n    return 1\ndef f2():\n    return f1()\n".to_vec());
-        srcs.insert("b.py".to_string(), b"from a import f1\ndef g():\n    return f1()\n".to_vec());
-        let ws = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
-        let (keys, _, _) = project_graph_ir(ws.graph()).unwrap();
-        let ca = detect_communities(ws.graph(), &cfg).unwrap();
-        assert_eq!(
-            compute_file_communities_majority_vote(ws.graph(), &keys, &ca.node_communities_vec),
-            compute_file_communities_majority_vote_reference(ws.graph(), &keys, &ca.node_communities_vec)
-        );
+        // 5. Majority vote equivalence on synthetic GraphIr (feature-independent) + real Python IR
+        {
+            use crate::ir::{
+                FileIrSummary, GraphIr, IrIdentityStability, IrNode, IrResolutionCompleteness,
+            };
+            use crate::FileCapability;
+            let mut syn_ir = GraphIr::default();
+            for (rel, mod_name) in [("a.x", "a"), ("b.x", "b")] {
+                syn_ir.files.insert(
+                    rel.to_string(),
+                    FileIrSummary {
+                        rel_path: rel.to_string(),
+                        module_name: mod_name.to_string(),
+                        content_blake3: "0".repeat(64),
+                        body_fp: "b".to_string(),
+                        resolution_fp: "r".to_string(),
+                        resolution_completeness: IrResolutionCompleteness::Complete,
+                        has_wildcard_import: false,
+                        parse_error_count: 0,
+                        capability: FileCapability {
+                            language: "unknown".to_string(),
+                            analysis_tier: 0,
+                            parse_status: "ok".to_string(),
+                            symbol_resolution: "none".to_string(),
+                            call_graph: "none".to_string(),
+                            unresolved_references: 0,
+                        },
+                    },
+                );
+            }
+            for (ck, fp, mod_name, id_kind, kind, name) in [
+                ("a.x::<module>", "a.x", "a", NodeIdentityKind::Module, "module", "<module>"),
+                ("a.x::f1#function", "a.x", "a", NodeIdentityKind::Symbol, "function", "f1"),
+                ("a.x::f2#function", "a.x", "a", NodeIdentityKind::Symbol, "function", "f2"),
+                ("b.x::<module>", "b.x", "b", NodeIdentityKind::Module, "module", "<module>"),
+                ("b.x::g#function", "b.x", "b", NodeIdentityKind::Symbol, "function", "g"),
+            ] {
+                syn_ir.nodes.insert(
+                    ck.to_string(),
+                    IrNode {
+                        canonical_key: ck.to_string(),
+                        file_path: fp.to_string(),
+                        module_name: mod_name.to_string(),
+                        container: None,
+                        name: name.to_string(),
+                        qualified_name: name.to_string(),
+                        kind: kind.to_string(),
+                        start_line: 1,
+                        end_line: 1,
+                        identity_kind: id_kind,
+                        identity_stability: IrIdentityStability::DurableCanonical,
+                        has_parse_error: false,
+                        ast_v2_fp: None,
+                        resolution_fp: "r".to_string(),
+                        docstring: None,
+                    },
+                );
+            }
+            let (keys, _, _) = project_graph_ir(&syn_ir).unwrap();
+            let ca = detect_communities(&syn_ir, &cfg).unwrap();
+            assert_eq!(
+                compute_file_communities_majority_vote(&syn_ir, &keys, &ca.node_communities_vec),
+                compute_file_communities_majority_vote_reference(&syn_ir, &keys, &ca.node_communities_vec)
+            );
+        }
+
+        #[cfg(feature = "lang-python")]
+        {
+            let mut srcs = BTreeMap::new();
+            srcs.insert("a.py".to_string(), b"def f1():\n    return 1\ndef f2():\n    return f1()\n".to_vec());
+            srcs.insert("b.py".to_string(), b"from a import f1\ndef g():\n    return f1()\n".to_vec());
+            let ws = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new()).unwrap();
+            let (keys, _, _) = project_graph_ir(ws.graph()).unwrap();
+            let ca = detect_communities(ws.graph(), &cfg).unwrap();
+            assert_eq!(
+                compute_file_communities_majority_vote(ws.graph(), &keys, &ca.node_communities_vec),
+                compute_file_communities_majority_vote_reference(ws.graph(), &keys, &ca.node_communities_vec)
+            );
+        }
     }
 }

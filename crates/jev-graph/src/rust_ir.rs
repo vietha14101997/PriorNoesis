@@ -4626,4 +4626,98 @@ mod tests {
         assert_eq!(spawned.load(Ordering::SeqCst), 3);
         assert_eq!(siblings.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn ws4_d2_v03_complete_6file_observed_active_workers_and_equivalence() {
+        use std::fmt::Write as _;
+
+        let mut srcs = BTreeMap::new();
+        let mut lib_src = String::from(
+            "pub mod f1;\npub mod f2;\npub mod f3;\npub mod f4;\npub mod f5;\n\
+             pub fn root_entry(x: i32) -> i32 {\n    let base = x + 1;\n    base + f1::helper_1(x)\n}\n",
+        );
+        for i in 0..140 {
+            let _ = writeln!(lib_src, "pub fn pad_lib_{i}(x: i32) -> i32 {{ x + {i} }}");
+        }
+        srcs.insert("src/lib.rs".to_string(), lib_src.into_bytes());
+        for m in 1..=5 {
+            let mut mod_src = format!(
+                "pub fn helper_{m}(x: i32) -> i32 {{\n    let v = x + {m};\n    v * 2\n}}\n"
+            );
+            for i in 0..140 {
+                let _ = writeln!(mod_src, "pub fn pad_m{m}_{i}(x: i32) -> i32 {{ x + {i} }}");
+            }
+            srcs.insert(format!("src/f{m}.rs"), mod_src.into_bytes());
+        }
+        let total_bytes: usize = srcs.values().map(Vec::len).sum();
+        assert_eq!(srcs.len(), 6);
+        assert!(total_bytes >= 36 * 1024);
+
+        // Distinguish policy eligibility, selected workers, spawned workers, and actually active workers.
+        let selected_w = select_rust_extraction_workers_with_avail(srcs.len(), total_bytes, 4);
+        assert_eq!(selected_w, 4);
+
+        let rendezvous = std::sync::Arc::new(BoundedRendezvous::new(
+            2,
+            std::time::Duration::from_secs(5),
+        ));
+        let _abort_guard = RendezvousAbortGuard(&rendezvous);
+        let rv = rendezvous.clone();
+        let (parsed_par, obs_par) = extract_rust_files_with_obs(
+            &srcs,
+            selected_w,
+            TestTaskSchedule::DescBytes,
+            None,
+            &|_wid, _reused| {
+                assert!(rv.arrive_and_wait(), "expected >= 2 active workers to rendezvous");
+                crate::rust_lang::new_rust_parser()
+            },
+        );
+        assert_eq!(obs_par.selected_workers, 4);
+        assert_eq!(obs_par.spawned_workers, 4);
+        assert!(obs_par.active_workers >= 2, "expected >= 2 active workers, got {}", obs_par.active_workers);
+        assert_eq!(obs_par.file_parse_calls, 6);
+        assert_eq!(obs_par.idle_worker_parser_inits, 0);
+
+        let (parsed_seq, obs_seq) = extract_rust_files_with_obs(
+            &srcs,
+            1,
+            TestTaskSchedule::DescBytes,
+            None,
+            &|_, _| crate::rust_lang::new_rust_parser(),
+        );
+        assert_eq!(obs_seq.selected_workers, 1);
+        assert_eq!(obs_seq.spawned_workers, 0);
+        assert_eq!(obs_seq.active_workers, 1);
+
+        let mut manifests = BTreeMap::new();
+        manifests.insert(
+            "Cargo.toml".to_string(),
+            b"[package]\nname = \"exact_ws4_d2_v03\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_vec(),
+        );
+        let source_set: BTreeSet<String> = srcs.keys().cloned().collect();
+        let eff_man = compute_effective_rust_manifest_fp(&manifests);
+        let assemble = |parsed_by_file: BTreeMap<String, ParsedRustFile>| {
+            let topology = compute_rust_topology(&source_set, &parsed_by_file, &manifests);
+            let mut files = BTreeMap::new();
+            for (rel, pf) in &parsed_by_file {
+                let resolved = resolve_rust_file(
+                    rel,
+                    pf,
+                    &parsed_by_file,
+                    &source_set,
+                    &topology,
+                    &eff_man,
+                );
+                files.insert(rel.clone(), RustFileCacheEntry { parsed: pf.clone(), resolved });
+            }
+            let g = assemble_rust_graph(&files);
+            g.validate_invariants().unwrap();
+            for summary in g.files.values() {
+                assert_eq!(summary.resolution_completeness, IrResolutionCompleteness::Complete);
+            }
+            g
+        };
+        assert_eq!(assemble(parsed_par), assemble(parsed_seq));
+    }
 }

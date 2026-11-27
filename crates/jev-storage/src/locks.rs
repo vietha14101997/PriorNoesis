@@ -807,37 +807,18 @@ mod tests {
         let parent_ok = make_stat(10, 20, libc::S_IFDIR as u32 | 0o700, uid, 2, 0);
         let name_c = CString::new("build.lock").unwrap();
 
-        // Unrelated EACCES -> zero retries
-        let mut ops_eacces = ScriptedLockOpenOps::new();
-        ops_eacces.parent_stats.push_back(Ok(parent_ok));
-        ops_eacces
-            .open_calls
-            .push_back(Err(std::io::Error::from_raw_os_error(libc::EACCES)));
-        let err = open_lock_fd_in_dir_with_ops(
-            3,
-            (10, 20),
-            OsStr::new("build.lock"),
-            &name_c,
-            uid,
-            true,
-            Some(1024),
-            &mut ops_eacces,
-        )
-        .unwrap_err();
-        assert!(matches!(err, StorageError::Io(ref e) if e.raw_os_error() == Some(libc::EACCES)));
-        assert_eq!(ops_eacces.fstatat_entry_count, 0);
-
-        // Unlinked parent during recovery (st_nlink == 0)
-        let mut ops_unlinked = ScriptedLockOpenOps::new();
-        ops_unlinked.parent_stats.push_back(Ok(parent_ok));
-        ops_unlinked
-            .open_calls
-            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
-        ops_unlinked
-            .parent_stats
-            .push_back(Ok(make_stat(10, 20, libc::S_IFDIR as u32 | 0o700, uid, 0, 0)));
-        assert!(matches!(
-            open_lock_fd_in_dir_with_ops(
+        // Unrelated EACCES -> zero retries (Io), ELOOP/ENOTDIR -> zero retries (UnsafePath)
+        for (raw_err, expect_unsafe) in [
+            (libc::EACCES, false),
+            (libc::ELOOP, true),
+            (libc::ENOTDIR, true),
+        ] {
+            let mut ops_err = ScriptedLockOpenOps::new();
+            ops_err.parent_stats.push_back(Ok(parent_ok));
+            ops_err
+                .open_calls
+                .push_back(Err(std::io::Error::from_raw_os_error(raw_err)));
+            let err = open_lock_fd_in_dir_with_ops(
                 3,
                 (10, 20),
                 OsStr::new("build.lock"),
@@ -845,10 +826,48 @@ mod tests {
                 uid,
                 true,
                 Some(1024),
-                &mut ops_unlinked,
-            ),
-            Err(StorageError::UnsafePath(_))
-        ));
+                &mut ops_err,
+            )
+            .unwrap_err();
+            if expect_unsafe {
+                assert!(matches!(err, StorageError::UnsafePath(_)));
+            } else {
+                assert!(matches!(err, StorageError::Io(ref e) if e.raw_os_error() == Some(raw_err)));
+            }
+            assert_eq!(ops_err.fstat_parent_count, 1);
+            assert_eq!(ops_err.fstatat_entry_count, 0);
+            assert_eq!(ops_err.observed_open_flags.len(), 1);
+        }
+
+        // Recovery-time parent rejections after primary ENOENT: unlinked (nlink=0), dev/ino mismatch, unsafe mode 0o755
+        for bad_parent in [
+            make_stat(10, 20, libc::S_IFDIR as u32 | 0o700, uid, 0, 0),
+            make_stat(10, 999, libc::S_IFDIR as u32 | 0o700, uid, 2, 0),
+            make_stat(10, 20, libc::S_IFDIR as u32 | 0o755, uid, 2, 0),
+        ] {
+            let mut ops_parent = ScriptedLockOpenOps::new();
+            ops_parent.parent_stats.push_back(Ok(parent_ok));
+            ops_parent
+                .open_calls
+                .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+            ops_parent.parent_stats.push_back(Ok(bad_parent));
+            assert!(matches!(
+                open_lock_fd_in_dir_with_ops(
+                    3,
+                    (10, 20),
+                    OsStr::new("build.lock"),
+                    &name_c,
+                    uid,
+                    true,
+                    Some(1024),
+                    &mut ops_parent,
+                ),
+                Err(StorageError::UnsafePath(_))
+            ));
+            assert_eq!(ops_parent.fstat_parent_count, 2);
+            assert_eq!(ops_parent.fstatat_entry_count, 0);
+            assert_eq!(ops_parent.observed_open_flags.len(), 1);
+        }
 
         // Strict metadata rejections at fstatat before opening: symlink, bad perms, nlink=2, oversize
         let bad_entries = [
@@ -883,7 +902,7 @@ mod tests {
             assert_eq!(ops.observed_open_flags.len(), 1, "must reject before opening");
         }
 
-        // Post-open validation failure closes opened fd cleanly (EBADF on F_GETFD)
+        // Post-open validation failure closes opened fd cleanly (private-fixture flock release; immune to fd-number reuse)
         let tmp = tempfile::tempdir().unwrap();
         let layout = GraphWorktreeLayout::new(tmp.path(), "wt_pub01_fd_close").unwrap();
         let anchored = layout.ensure_dirs_anchored().unwrap();
@@ -902,6 +921,20 @@ mod tests {
                 0,
             )
             .unwrap();
+        assert_eq!(unsafe { libc::flock(real_fd, libc::LOCK_SH | libc::LOCK_NB) }, 0);
+        let probe_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&layout.lock_file)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(probe_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EWOULDBLOCK)
+        );
         let (dev, ino) = anchored.dev_ino();
         let mut ops_close = ScriptedLockOpenOps::new();
         ops_close
@@ -919,11 +952,12 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(err, StorageError::UnsafePath(_)));
-        let fd_rc = unsafe { libc::fcntl(real_fd, libc::F_GETFD) };
-        assert_eq!(fd_rc, -1);
         assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
+            unsafe { libc::flock(probe_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "closing rejected real_fd must release its kernel flock"
         );
+        unsafe { libc::flock(probe_file.as_raw_fd(), libc::LOCK_UN) };
+        drop(probe_file);
     }
 }

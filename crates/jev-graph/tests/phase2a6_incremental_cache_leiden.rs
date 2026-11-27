@@ -559,13 +559,24 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
         bytes
     };
 
-    // 2) Parallel cold publish -> unchanged reuse -> sequential hydration after true body-only edit (ConservativeApproximate) & declaration/resolution edit
+    // 2) Parallel-eligible cold publish -> unchanged reuse -> sequential hydration after true body-only edit (ConservativeApproximate) & declaration/resolution edit
+    // Note: integration tests establish parallel-policy eligibility (file_count >= 6, bytes >= 36 KiB);
+    // actual active-worker concurrency is verified in crate-internal `ws4_d2_v03_complete_6file_observed_active_workers_and_equivalence`.
+    let rs_file_count = srcs.keys().filter(|k| k.ends_with(".rs")).count();
+    let rs_total_bytes: usize = srcs.iter().filter(|(k, _)| k.ends_with(".rs")).map(|(_, v)| v.len()).sum();
+    assert!(rs_file_count >= 6 && rs_total_bytes >= 36 * 1024, "fixture must satisfy parallel policy eligibility");
+
     let p1 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
     let p1_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
     assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
     assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
     assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p1_b.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+    assert_eq!(p1_b.cache_stats.write_status, CacheWriteStatus::Written);
     assert!(p1.cache_stats.community_count > 0);
+    assert_eq!(p1.cache_stats.community_count, p1_b.cache_stats.community_count);
+    assert_eq!(p1.cache_stats.community_recomputed, p1_b.cache_stats.community_recomputed);
+    assert!(p1.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p1), norm_csr(graphs_warm_2.path(), &p1_b));
 
     let p2 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
@@ -615,9 +626,15 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
     assert!(matches!(p3.outcome, PublishOutcome::Published { generation_id: 2, .. }));
     assert_eq!(p3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
     assert_eq!(p3.cache_stats.reset_count, 0);
+    assert_eq!(p3.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p3_b.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p3_b.cache_stats.reset_count, 0);
+    assert_eq!(p3_b.cache_stats.write_status, CacheWriteStatus::Written);
     assert_eq!(p3.cache_stats.files_reparsed, 1);
     assert_eq!(p3.cache_stats.files_reresolved, 6);
     assert!(p3.cache_stats.community_count > 0);
+    assert_eq!(p3.cache_stats.community_count, p3_b.cache_stats.community_count);
+    assert_eq!(p3.cache_stats.community_recomputed, p3_b.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p3), norm_csr(graphs_warm_2.path(), &p3_b));
 
     // Declaration / resolution-surface mutation (appended pub fn)
@@ -645,8 +662,14 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
     assert!(matches!(p4.outcome, PublishOutcome::Published { generation_id: 3, .. }));
     assert_eq!(p4.cache_stats.load_outcome, CacheLoadOutcome::Hit);
     assert_eq!(p4.cache_stats.reset_count, 0);
+    assert_eq!(p4.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p4_b.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p4_b.cache_stats.reset_count, 0);
+    assert_eq!(p4_b.cache_stats.write_status, CacheWriteStatus::Written);
     assert_eq!(p4.cache_stats.files_reparsed, 1);
     assert!(p4.cache_stats.community_count > 0);
+    assert_eq!(p4.cache_stats.community_count, p4_b.cache_stats.community_count);
+    assert_eq!(p4.cache_stats.community_recomputed, p4_b.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p4), norm_csr(graphs_warm_2.path(), &p4_b));
 
     // 3) ForceRecompute warm vs cold normalized CSR equality (preserving real community assignments)
@@ -677,6 +700,9 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
     )
     .unwrap();
 
+    assert_eq!(p_warm_f.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p_cold_f.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(p_warm_f.cache_stats.community_recomputed && p_cold_f.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p_warm_f), norm_csr(graphs_cold.path(), &p_cold_f));
 }
 
@@ -761,13 +787,18 @@ fn p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache() {
     let before_lib = ws_b.graph().files["src/lib.rs"].clone();
     let before_f2 = ws_b.graph().files["src/f2.rs"].clone();
 
-    // 1) Parallel cold publish -> Written (two independent warm histories)
+    // 1) Parallel-policy-eligible cold publish -> Written (two independent warm histories)
     let p1 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
     let p1_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
     assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
     assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
     assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p1_b.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+    assert_eq!(p1_b.cache_stats.write_status, CacheWriteStatus::Written);
     assert!(p1.cache_stats.community_count > 0);
+    assert_eq!(p1.cache_stats.community_count, p1_b.cache_stats.community_count);
+    assert_eq!(p1.cache_stats.community_recomputed, p1_b.cache_stats.community_recomputed);
+    assert!(p1.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p1), norm_csr(graphs_warm_2.path(), &p1_b));
 
     // 2) Unchanged reuse
@@ -809,9 +840,15 @@ fn p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache() {
     assert!(matches!(p3.outcome, PublishOutcome::Published { generation_id: 2, .. }));
     assert_eq!(p3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
     assert_eq!(p3.cache_stats.reset_count, 0);
+    assert_eq!(p3.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p3_b.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p3_b.cache_stats.reset_count, 0);
+    assert_eq!(p3_b.cache_stats.write_status, CacheWriteStatus::Written);
     assert_eq!(p3.cache_stats.files_reparsed, 1);
     assert_eq!(p3.cache_stats.files_reresolved, 1);
     assert!(p3.cache_stats.community_count > 0);
+    assert_eq!(p3.cache_stats.community_count, p3_b.cache_stats.community_count);
+    assert_eq!(p3.cache_stats.community_recomputed, p3_b.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p3), norm_csr(graphs_warm_2.path(), &p3_b));
 
     // 4) Declaration / resolution-surface mutation on f2.rs
@@ -839,8 +876,14 @@ fn p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache() {
     assert!(matches!(p4.outcome, PublishOutcome::Published { generation_id: 3, .. }));
     assert_eq!(p4.cache_stats.load_outcome, CacheLoadOutcome::Hit);
     assert_eq!(p4.cache_stats.reset_count, 0);
+    assert_eq!(p4.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p4_b.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p4_b.cache_stats.reset_count, 0);
+    assert_eq!(p4_b.cache_stats.write_status, CacheWriteStatus::Written);
     assert_eq!(p4.cache_stats.files_reparsed, 1);
     assert!(p4.cache_stats.community_count > 0);
+    assert_eq!(p4.cache_stats.community_count, p4_b.cache_stats.community_count);
+    assert_eq!(p4.cache_stats.community_recomputed, p4_b.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p4), norm_csr(graphs_warm_2.path(), &p4_b));
 
     // 5) ForceRecompute warm vs cold normalized CSR equality
@@ -867,6 +910,9 @@ fn p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache() {
     )
     .unwrap();
 
+    assert_eq!(p_warm_f.cache_stats.write_status, CacheWriteStatus::Written);
+    assert_eq!(p_cold_f.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(p_warm_f.cache_stats.community_recomputed && p_cold_f.cache_stats.community_recomputed);
     assert_eq!(norm_csr(graphs_warm.path(), &p_warm_f), norm_csr(graphs_cold.path(), &p_cold_f));
 }
 

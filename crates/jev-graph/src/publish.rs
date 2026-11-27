@@ -676,11 +676,7 @@ impl GraphPublisher {
 fn filter_enabled_sources(sources: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     for (rel, bytes) in sources {
-        let keep = if rel.ends_with(".py") || rel.ends_with(".pyi") {
-            cfg!(feature = "lang-python")
-        } else if rel.ends_with(".rs") {
-            cfg!(feature = "lang-rust")
-        } else {
+        let is_ts_js = {
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             {
                 crate::ts_js::TsJsDialect::from_rel_path(rel)
@@ -692,6 +688,9 @@ fn filter_enabled_sources(sources: &BTreeMap<String, Vec<u8>>) -> BTreeMap<Strin
                 false
             }
         };
+        let keep = (cfg!(feature = "lang-python") && (rel.ends_with(".py") || rel.ends_with(".pyi")))
+            || (cfg!(feature = "lang-rust") && rel.ends_with(".rs"))
+            || is_ts_js;
         if keep {
             out.insert(rel.clone(), bytes.clone());
         }
@@ -717,6 +716,7 @@ fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[cfg(feature = "lang-rust")]
     use crate::GraphIndexView;
     use std::os::unix::fs::symlink;
 

@@ -7,6 +7,13 @@ use crate::csr::{
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
 use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHit};
+#[cfg(any(
+    test,
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
 use jev_storage::graph_store::AnchoredWorktreeLayout;
 use jev_storage::{
     open_nofollow_regular_readonly, GraphManifest, GraphWorktreeLayout, StorageError,
@@ -333,6 +340,13 @@ impl OwnedCsrView {
     }
 
     /// Descriptor-anchored bounded read & validation reusing an already-verified `AnchoredWorktreeLayout`.
+    #[cfg(any(
+        test,
+        feature = "lang-python",
+        feature = "lang-typescript",
+        feature = "lang-javascript",
+        feature = "lang-rust"
+    ))]
     pub(crate) fn open_for_manifest_anchored(
         anchored: &AnchoredWorktreeLayout,
         manifest: &GraphManifest,
@@ -341,6 +355,13 @@ impl OwnedCsrView {
     }
 
     /// Descriptor-anchored bounded read & validation with an explicit maximum byte budget.
+    #[cfg(any(
+        test,
+        feature = "lang-python",
+        feature = "lang-typescript",
+        feature = "lang-javascript",
+        feature = "lang-rust"
+    ))]
     pub(crate) fn open_for_manifest_anchored_with_max_bytes(
         anchored: &AnchoredWorktreeLayout,
         manifest: &GraphManifest,

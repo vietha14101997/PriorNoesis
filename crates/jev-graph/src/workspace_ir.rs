@@ -778,7 +778,12 @@ impl WorkspaceGraphBuilder {
         self.graph
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "lang-python",
+        feature = "lang-typescript",
+        feature = "lang-rust"
+    ))]
     pub(crate) fn last_apply_fast_delta_outcome(&self) -> FastDeltaOutcome {
         self.last_apply_fast_delta_outcome
     }
