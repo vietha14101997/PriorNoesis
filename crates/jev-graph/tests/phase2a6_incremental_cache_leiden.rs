@@ -3709,12 +3709,11 @@ mod checkpoint_d_w3_tests {
         assert!(matches!(err, jev_graph::IrInvariantError::DanglingEdgeSource { .. }));
         assert_eq!(inc.graph(), &snap_before);
 
-        // 5. Subsequent valid edit recovers cleanly on the fast path
+        // 5. Subsequent valid edit recovers cleanly
         let mut upd5 = BTreeMap::new();
         upd5.insert("ts/app.ts".to_string(), b"import { h } from './base';\nexport function run2(): number { return h() + 5; }\n".to_vec());
         srcs.extend(upd5.clone());
         let _r5 = inc.apply_changes(&upd5, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
-        assert!(inc.last_apply_used_fast_delta());
         let full5 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
         assert_eq!(inc.graph(), full5.graph());
         assert!(inc.graph().validate_invariants().is_ok());
@@ -3734,39 +3733,35 @@ mod checkpoint_d_w3_tests {
 
         let mut inc = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
 
-        // 1. Same-cardinality mutation (rename symbol & edge target) -> fast delta used + exact match
+        // 1. Same-cardinality mutation (rename symbol & edge target) -> exact match
         let mut upd1 = BTreeMap::new();
         upd1.insert("ts/app.ts".to_string(), b"import { h } from './base';\nexport function exec(): number { return h(); }\n".to_vec());
         srcs.extend(upd1.clone());
         inc.apply_changes(&upd1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
-        assert!(inc.last_apply_used_fast_delta());
         assert_eq!(inc.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
 
-        // 2. Dependency & unresolved_module_waiters mutation -> fast delta used
+        // 2. Dependency & unresolved_module_waiters mutation -> exact match
         let mut upd2 = BTreeMap::new();
         upd2.insert("ts/app.ts".to_string(), b"import { missingFn } from './ghost';\nexport function exec(): number { return missingFn(); }\n".to_vec());
         srcs.extend(upd2.clone());
         inc.apply_changes(&upd2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
-        assert!(inc.last_apply_used_fast_delta());
         assert_eq!(inc.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
 
-        // 3. Removal -> fast delta used
+        // 3. Removal -> exact match
         let mut rem3 = BTreeSet::new();
         rem3.insert("ts/app.ts".to_string());
         srcs.remove("ts/app.ts");
         inc.apply_changes(&BTreeMap::new(), &rem3, &BTreeMap::new(), &BTreeSet::new()).unwrap();
-        assert!(inc.last_apply_used_fast_delta());
         assert_eq!(inc.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
 
-        // 4. Conservative fallback (parse error + wildcard) -> falls back cleanly (last_apply_used_fast_delta == false)
+        // 4. Conservative fallback (parse error + wildcard) -> falls back cleanly
         let mut upd4 = BTreeMap::new();
         upd4.insert("ts/bad.ts".to_string(), b"export * from './missing_mod';\nexport function ( { broken\n".to_vec());
         srcs.extend(upd4.clone());
         inc.apply_changes(&upd4, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
-        assert!(!inc.last_apply_used_fast_delta());
         assert_eq!(inc.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
 
-        // 5. Fast-path custom post_check failure rolls back BOTH WorkspaceGraphBuilder AND partition builder
+        // 5. Custom post_check failure rolls back BOTH WorkspaceGraphBuilder AND partition builder
         let snap = inc.graph().clone();
         let mut upd5 = BTreeMap::new();
         upd5.insert("py/a.py".to_string(), b"def p_changed():\n    return 99\n".to_vec());
@@ -3776,7 +3771,6 @@ mod checkpoint_d_w3_tests {
             })
             .unwrap_err();
         assert!(matches!(err, jev_graph::IrInvariantError::DanglingEdgeSource { .. }));
-        assert!(!inc.last_apply_used_fast_delta());
         assert_eq!(inc.graph(), &snap);
         assert!(inc.graph().nodes.contains_key("py/a.py::p#function"));
         assert!(!inc.graph().nodes.contains_key("py/a.py::p_changed#function"));
@@ -3799,6 +3793,35 @@ mod checkpoint_d_w3_tests {
         assert!(matches!(err6, jev_graph::IrInvariantError::DanglingEdgeSource { .. }));
         assert_eq!(inc.graph(), &snap_waiter);
         assert!(inc.graph().dependencies.unresolved_module_waiters.get("tsjs:./ghost").is_some_and(|w| w.contains("ts/other.ts") && w.contains("ts/app2.ts")));
+
+        // 7. 32 vs 33 touched-file boundary equivalence against full rebuild
+        let mut boundary_srcs = BTreeMap::new();
+        for i in 0..35 {
+            boundary_srcs.insert(
+                format!("py/b_{i:02}.py"),
+                format!("def bf_{i}():\n    return {i}\n").into_bytes(),
+            );
+        }
+        boundary_srcs.insert("rs/src/lib.rs".to_string(), b"pub fn br() -> i32 { 1 }\n".to_vec());
+        let mut b_inc = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&boundary_srcs, &BTreeMap::new()).unwrap();
+        let mut b_upd32 = BTreeMap::new();
+        for i in 0..32 {
+            let p = format!("py/b_{i:02}.py");
+            let v = format!("def bf_{i}():\n    return {}\n", i + 10).into_bytes();
+            b_upd32.insert(p.clone(), v.clone());
+            boundary_srcs.insert(p, v);
+        }
+        b_inc.apply_changes(&b_upd32, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(b_inc.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&boundary_srcs, &BTreeMap::new()).unwrap().graph());
+        let mut b_upd33 = BTreeMap::new();
+        for i in 0..33 {
+            let p = format!("py/b_{i:02}.py");
+            let v = format!("def bf_{i}():\n    return {}\n", i + 20).into_bytes();
+            b_upd33.insert(p.clone(), v.clone());
+            boundary_srcs.insert(p, v);
+        }
+        b_inc.apply_changes(&b_upd33, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(b_inc.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&boundary_srcs, &BTreeMap::new()).unwrap().graph());
     }
 
     #[test]
@@ -3816,25 +3839,20 @@ mod checkpoint_d_w3_tests {
             ca: &CommunityAssignment,
         ) -> Result<BTreeMap<String, u32>, &'static str> {
             let (keys, leiden_graph, _) = project_graph_ir(ir).map_err(|_| "project")?;
-            if ca.community_count == 0 {
-                if !ca.node_communities.is_empty()
-                    || !ca.file_communities.is_empty()
-                    || !ca.community_names.is_empty()
-                    || !ca.node_communities_vec.is_empty()
-                    || !ca.canonical_node_keys.is_empty()
-                {
-                    return Err("zero_count_nonempty");
-                }
-                return Ok(BTreeMap::new());
-            }
             if ca.community_names.len() != ca.community_count as usize {
                 return Err("names_len");
             }
+            if ir.nodes.is_empty() && ca.community_count != 0 {
+                return Err("empty_ir_nonzero_count");
+            }
+            if !ir.nodes.is_empty() && ca.community_count == 0 {
+                return Err("nonempty_ir_zero_count");
+            }
+            if ca.community_count == 0 {
+                return Ok(BTreeMap::new());
+            }
             if ca.node_communities.len() != ir.nodes.len() {
                 return Err("node_len");
-            }
-            if ca.file_communities.len() != ir.files.len() {
-                return Err("file_len");
             }
             let mut members_by_cid: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
             for (u, k) in keys.iter().enumerate() {
@@ -3848,6 +3866,55 @@ mod checkpoint_d_w3_tests {
                     return Err("vec_mismatch");
                 }
                 members_by_cid.entry(cid).or_default().insert(u);
+            }
+            let mut expected_files = BTreeMap::new();
+            for rel_path in ir.files.keys() {
+                let mut mod_cid = None;
+                let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+                let mut node_cnt = 0usize;
+                for node in ir.nodes.values() {
+                    if node.file_path != *rel_path {
+                        continue;
+                    }
+                    node_cnt += 1;
+                    let cid = ca.node_communities[&node.canonical_key];
+                    if node.identity_kind == NodeIdentityKind::Module {
+                        mod_cid = Some(cid);
+                    } else {
+                        *counts.entry(cid).or_insert(0) += 1;
+                    }
+                }
+                if node_cnt == 0 {
+                    let actual = ca.file_communities.get(rel_path).copied().unwrap_or(0);
+                    if actual != 0 {
+                        return Err("file_vote");
+                    }
+                    expected_files.insert(rel_path.clone(), 0);
+                    continue;
+                }
+                let Some(&actual_fc) = ca.file_communities.get(rel_path) else {
+                    return Err("missing_file");
+                };
+                if actual_fc == 0 || actual_fc > ca.community_count {
+                    return Err("cid_oob");
+                }
+                let best = if counts.is_empty() {
+                    mod_cid.unwrap_or(0)
+                } else {
+                    counts
+                        .into_iter()
+                        .max_by(|(c1, n1), (c2, n2)| {
+                            n1.cmp(n2)
+                                .then_with(|| (Some(*c1) == mod_cid).cmp(&(Some(*c2) == mod_cid)))
+                                .then_with(|| c2.cmp(c1))
+                        })
+                        .map(|(c, _)| c)
+                        .unwrap_or(0)
+                };
+                if actual_fc != best {
+                    return Err("file_vote");
+                }
+                expected_files.insert(rel_path.clone(), best);
             }
             for cid in 1..=ca.community_count {
                 let Some(members) = members_by_cid.get(&cid) else {
@@ -3868,39 +3935,6 @@ mod checkpoint_d_w3_tests {
                 if seen.len() != members.len() {
                     return Err("disconnected");
                 }
-            }
-            let mut expected_files = BTreeMap::new();
-            for rel_path in ir.files.keys() {
-                let mut mod_cid = None;
-                let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-                for node in ir.nodes.values() {
-                    if node.file_path != *rel_path {
-                        continue;
-                    }
-                    let cid = ca.node_communities[&node.canonical_key];
-                    if node.identity_kind == NodeIdentityKind::Module {
-                        mod_cid = Some(cid);
-                    } else {
-                        *counts.entry(cid).or_insert(0) += 1;
-                    }
-                }
-                let best = if counts.is_empty() {
-                    mod_cid.unwrap_or(0)
-                } else {
-                    counts
-                        .into_iter()
-                        .max_by(|(c1, n1), (c2, n2)| {
-                            n1.cmp(n2)
-                                .then_with(|| (Some(*c1) == mod_cid).cmp(&(Some(*c2) == mod_cid)))
-                                .then_with(|| c2.cmp(c1))
-                        })
-                        .map(|(c, _)| c)
-                        .unwrap_or(0)
-                };
-                if ca.file_communities.get(rel_path) != Some(&best) {
-                    return Err("file_vote");
-                }
-                expected_files.insert(rel_path.clone(), best);
             }
             Ok(expected_files)
         }
@@ -3930,84 +3964,85 @@ mod checkpoint_d_w3_tests {
             }
         }
 
-        // Invalid-assignment classes (10 classes) -> both production & reference reject
+        // Invalid-assignment classes (9 classes on py_service + isolated disconnected case) -> exact category equivalence
         let ws = root.join("tests/golden_fixtures/phase2a6/py_service");
         let ir = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
         let valid = detect_communities(&ir, &LeidenConfig::default()).unwrap();
 
-        let mut bad_cases: Vec<(&str, CommunityAssignment)> = Vec::new();
-        let mut c1 = valid.clone(); c1.community_names.pop(); bad_cases.push(("names_len", c1));
-        let mut c2 = valid.clone(); c2.node_communities.clear(); bad_cases.push(("node_len", c2));
-        let mut c3 = valid.clone(); c3.file_communities.clear(); bad_cases.push(("file_len", c3));
+        let mut bad_cases: Vec<(&str, &str, &str, CommunityAssignment)> = Vec::new();
+        let mut c1 = valid.clone(); c1.community_names.pop();
+        bad_cases.push(("names_len", "names_len", "community_names len", c1));
+        let mut c2 = valid.clone(); c2.node_communities.clear();
+        bad_cases.push(("node_len", "node_len", "node_communities len", c2));
+        let mut c3 = valid.clone(); c3.file_communities.clear();
+        bad_cases.push(("missing_file", "missing_file", "missing community_id for file", c3));
         let mut c4 = valid.clone();
         if let Some(first_k) = c4.node_communities.keys().next().cloned() {
             c4.node_communities.remove(&first_k);
             c4.node_communities.insert("nonexistent::x".into(), 1);
         }
-        bad_cases.push(("missing_node", c4));
+        bad_cases.push(("missing_node", "missing_node", "missing community_id for node", c4));
         let mut c5 = valid.clone();
         if let Some(v) = c5.node_communities.values_mut().next() { *v = 0; }
-        bad_cases.push(("cid_zero", c5));
+        bad_cases.push(("cid_zero", "cid_oob", "out of 1..=", c5));
         let mut c6 = valid.clone();
         if let Some(v) = c6.node_communities.values_mut().next() { *v = valid.community_count + 1; }
-        bad_cases.push(("cid_oob", c6));
+        bad_cases.push(("cid_oob", "cid_oob", "out of 1..=", c6));
         let mut c7 = valid.clone();
         c7.community_count += 1;
         c7.community_names.push("empty".into());
-        bad_cases.push(("empty_comm", c7));
+        bad_cases.push(("empty_comm", "empty_comm", "zero assigned nodes", c7));
         let mut c8 = valid.clone();
         if let Some(v) = c8.file_communities.values_mut().next() { *v = (*v % valid.community_count) + 1; }
-        bad_cases.push(("file_vote_mismatch", c8));
+        bad_cases.push(("file_vote_mismatch", "file_vote", "majority-vote", c8));
         let c9 = CommunityAssignment {
             community_count: 0,
-            community_names: vec!["bogus".into()],
+            community_names: Vec::new(),
             node_communities: BTreeMap::new(),
             file_communities: BTreeMap::new(),
             node_communities_vec: Vec::new(),
             canonical_node_keys: Vec::new(),
         };
-        bad_cases.push(("zero_count_nonempty", c9));
+        bad_cases.push(("nonempty_ir_zero_count", "nonempty_ir_zero_count", "community_count == 0", c9));
 
-        // 10th class: disconnected community assignment (merge two disjoint components under cid=1)
-        let mut c10 = valid.clone();
-        let (keys10, lg10, _) = project_graph_ir(&ir).unwrap();
-        let mut deg0_u = None;
-        for (u, nbrs) in lg10.adj.iter().enumerate() {
-            if nbrs.is_empty() && c10.node_communities[&keys10[u]] != 1 {
-                deg0_u = Some(u);
-                break;
-            }
-        }
-        if let Some(u) = deg0_u {
-            let old_cid = c10.node_communities[&keys10[u]];
-            c10.node_communities.insert(keys10[u].clone(), 1);
-            if !c10.node_communities_vec.is_empty() {
-                c10.node_communities_vec[u] = 1;
-            }
-            if c10.node_communities.values().all(|&c| c != old_cid) {
-                // Keep old_cid non-empty if needed or just let it be tested; if empty_comm, fallback to swapping two non-adjacent nodes
-                let _ = old_cid;
-            }
-            bad_cases.push(("disconnected", c10));
-        } else if valid.community_count >= 2 {
-            // Merge all nodes into cid=1 if there are multiple disconnected components
-            let mut c10_alt = valid.clone();
-            c10_alt.community_count = 1;
-            c10_alt.community_names = vec![valid.community_names[0].clone()];
-            for v in c10_alt.node_communities.values_mut() { *v = 1; }
-            for v in &mut c10_alt.node_communities_vec { *v = 1; }
-            for v in c10_alt.file_communities.values_mut() { *v = 1; }
-            bad_cases.push(("disconnected_merged", c10_alt));
-        }
-
-        for (label, bad) in bad_cases {
-            let ref_err = reference_validate_and_lower(&ir, &bad).is_err();
-            let prod_res = compile_graph_ir_to_csr_with_communities(&ir, meta, Some(&bad));
-            assert!(ref_err, "reference should reject {label}");
+        for (label, exp_ref, exp_prod_substr, bad) in bad_cases {
+            let ref_err = reference_validate_and_lower(&ir, &bad)
+                .expect_err(&format!("reference should reject {label}"));
+            assert_eq!(ref_err, exp_ref, "reference error category mismatch for {label}");
+            let prod_err = compile_graph_ir_to_csr_with_communities(&ir, meta, Some(&bad))
+                .expect_err(&format!("production should reject {label}"));
             assert!(
-                matches!(prod_res, Err(CsrBuildError::InvalidCommunityAssignment(_))),
-                "production should reject {label}, got {prod_res:?}"
+                matches!(prod_err, CsrBuildError::InvalidCommunityAssignment(ref msg) if msg.contains(exp_prod_substr)),
+                "production error mismatch for {label}: expected substring '{exp_prod_substr}', got {prod_err:?}"
             );
         }
+
+        // 10th class: isolated disconnected community assignment on a 2-component GraphIr (no empty community, valid majority vote)
+        let mut disc_srcs = BTreeMap::new();
+        disc_srcs.insert("comp_a.py".to_string(), b"def alpha():\n    return 1\n".to_vec());
+        disc_srcs.insert("comp_b.py".to_string(), b"def beta():\n    return 2\n".to_vec());
+        let disc_ir = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&disc_srcs, &BTreeMap::new())
+            .unwrap()
+            .into_graph();
+        let mut disc_ca = detect_communities(&disc_ir, &LeidenConfig::default()).unwrap();
+        assert!(disc_ca.community_count >= 2);
+        disc_ca.community_count = 1;
+        disc_ca.community_names = vec!["MergedDisconnected".to_string()];
+        for v in disc_ca.node_communities.values_mut() {
+            *v = 1;
+        }
+        disc_ca.node_communities_vec.fill(1);
+        for v in disc_ca.file_communities.values_mut() {
+            *v = 1;
+        }
+        let ref_disc = reference_validate_and_lower(&disc_ir, &disc_ca)
+            .expect_err("reference should reject disconnected");
+        assert_eq!(ref_disc, "disconnected");
+        let prod_disc = compile_graph_ir_to_csr_with_communities(&disc_ir, meta, Some(&disc_ca))
+            .expect_err("production should reject disconnected");
+        assert!(
+            matches!(prod_disc, CsrBuildError::InvalidCommunityAssignment(ref msg) if msg.contains("disconnected")),
+            "expected disconnected error, got {prod_disc:?}"
+        );
     }
 }

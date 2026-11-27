@@ -49,6 +49,15 @@ fn project_rust_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<Str
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FastDeltaOutcome {
+    #[default]
+    NotAttempted,
+    Committed,
+    ValidationRollbackFallback,
+    PostCheckRollback,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceGraphBuilder {
     graph: GraphIr,
@@ -59,7 +68,28 @@ pub struct WorkspaceGraphBuilder {
     ts_js_builder: Option<TsJsGraphBuilder>,
     #[cfg(feature = "lang-rust")]
     rust_builder: Option<RustGraphBuilder>,
-    last_apply_used_fast_delta: bool,
+    last_apply_fast_delta_outcome: FastDeltaOutcome,
+}
+
+fn workspace_waiter_key(ns: &str, raw_key: &str) -> String {
+    match ns {
+        "py" => format!("py:{raw_key}"),
+        "tsjs" => {
+            if raw_key.starts_with("tsjs:") {
+                raw_key.to_string()
+            } else {
+                format!("tsjs:{raw_key}")
+            }
+        }
+        "rs" => {
+            if raw_key.starts_with("rs:") {
+                raw_key.to_string()
+            } else {
+                format!("rs:{raw_key}")
+            }
+        }
+        _ => format!("{ns}:{raw_key}"),
+    }
 }
 
 pub fn merge_graph_irs(parts: &[(&str, &GraphIr)]) -> Result<GraphIr, IrInvariantError> {
@@ -94,11 +124,7 @@ pub fn merge_graph_irs(parts: &[(&str, &GraphIr)]) -> Result<GraphIr, IrInvarian
                 .extend(deps.iter().cloned());
         }
         for (k, waiters) in &part.dependencies.unresolved_module_waiters {
-            let namespaced = if k.starts_with("py:") || k.starts_with("tsjs:") || k.starts_with("rs:") {
-                k.clone()
-            } else {
-                format!("{ns}:{k}")
-            };
+            let namespaced = workspace_waiter_key(ns, k);
             merged
                 .dependencies
                 .unresolved_module_waiters
@@ -127,8 +153,9 @@ fn edge_range_lower(prefix: &str) -> crate::ir::IrEdge {
     }
 }
 
+const FAST_DELTA_MAX_TOUCHED: usize = 32;
+
 struct GraphDeltaUndoLog {
-    touched: BTreeSet<String>,
     old_files: BTreeMap<String, FileIrSummary>,
     old_nodes: BTreeMap<String, IrNode>,
     old_edges: Vec<IrEdge>,
@@ -136,30 +163,25 @@ struct GraphDeltaUndoLog {
     old_unresolved_refs: Vec<UnresolvedReference>,
     old_waiters: BTreeMap<String, BTreeSet<String>>,
     touched_waiter_keys: BTreeSet<String>,
+    inserted_files: Vec<String>,
+    inserted_node_keys: Vec<String>,
+    inserted_edges: Vec<IrEdge>,
+    inserted_forward_deps: Vec<String>,
+    inserted_unresolved_refs: Vec<UnresolvedReference>,
 }
 
 impl GraphDeltaUndoLog {
     fn rollback(self, graph: &mut GraphIr) {
-        let mut edges_to_remove: Vec<IrEdge> = Vec::new();
-        for f in &self.touched {
+        for f in &self.inserted_files {
             graph.files.remove(f);
-            let prefix = format!("{f}::");
-            let keys_to_remove: Vec<String> = graph
-                .nodes
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys_to_remove {
-                graph.nodes.remove(&k);
-            }
-            let low = edge_range_lower(&prefix);
-            for e in graph.edges.range(low..) {
-                if !e.src.starts_with(&prefix) {
-                    break;
-                }
-                edges_to_remove.push(e.clone());
-            }
+        }
+        for k in &self.inserted_node_keys {
+            graph.nodes.remove(k);
+        }
+        for e in &self.inserted_edges {
+            graph.edges.remove(e);
+        }
+        for f in &self.inserted_forward_deps {
             if let Some(new_fwd) = graph.dependencies.forward_deps.remove(f) {
                 for dep in new_fwd {
                     if let Some(revs) = graph.dependencies.reverse_deps.get_mut(&dep) {
@@ -171,13 +193,8 @@ impl GraphDeltaUndoLog {
                 }
             }
         }
-        for e in edges_to_remove {
-            graph.edges.remove(&e);
-        }
-        if !graph.unresolved_references.is_empty() {
-            graph
-                .unresolved_references
-                .retain(|u| !self.touched.contains(&u.file));
+        for u in &self.inserted_unresolved_refs {
+            graph.unresolved_references.remove(u);
         }
         for k in &self.touched_waiter_keys {
             graph.dependencies.unresolved_module_waiters.remove(k);
@@ -212,9 +229,8 @@ fn stage_partition_delta_with_undo(
     ns: &str,
     part: &GraphIr,
     touched: &BTreeSet<String>,
-) -> GraphDeltaUndoLog {
+) -> (GraphDeltaUndoLog, bool) {
     let mut undo = GraphDeltaUndoLog {
-        touched: touched.clone(),
         old_files: BTreeMap::new(),
         old_nodes: BTreeMap::new(),
         old_edges: Vec::new(),
@@ -222,7 +238,13 @@ fn stage_partition_delta_with_undo(
         old_unresolved_refs: Vec::new(),
         old_waiters: BTreeMap::new(),
         touched_waiter_keys: BTreeSet::new(),
+        inserted_files: Vec::new(),
+        inserted_node_keys: Vec::new(),
+        inserted_edges: Vec::new(),
+        inserted_forward_deps: Vec::new(),
+        inserted_unresolved_refs: Vec::new(),
     };
+    let mut ownership_ok = true;
 
     for f in touched {
         if let Some(old_f) = graph.files.remove(f) {
@@ -237,6 +259,9 @@ fn stage_partition_delta_with_undo(
             .collect();
         for k in keys_to_remove {
             if let Some(node) = graph.nodes.remove(&k) {
+                if node.file_path != *f || node.canonical_key != k {
+                    ownership_ok = false;
+                }
                 undo.old_nodes.insert(k, node);
             }
         }
@@ -249,6 +274,9 @@ fn stage_partition_delta_with_undo(
             file_edges.push(e.clone());
         }
         for e in file_edges {
+            if e.provenance.site_file != *f || !undo.old_nodes.contains_key(&e.src) {
+                ownership_ok = false;
+            }
             graph.edges.remove(&e);
             undo.old_edges.push(e);
         }
@@ -282,9 +310,9 @@ fn stage_partition_delta_with_undo(
         let existing_keys: Vec<String> = graph
             .dependencies
             .unresolved_module_waiters
-            .keys()
-            .filter(|k| k.starts_with(&ns_prefix))
-            .cloned()
+            .range(ns_prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&ns_prefix))
+            .map(|(k, _)| k.clone())
             .collect();
         for k in existing_keys {
             let has_touched = graph
@@ -309,7 +337,12 @@ fn stage_partition_delta_with_undo(
 
     for f in touched {
         if let Some(summary) = part.files.get(f) {
-            graph.files.insert(f.clone(), summary.clone());
+            if graph.files.contains_key(f) {
+                ownership_ok = false;
+            } else {
+                graph.files.insert(f.clone(), summary.clone());
+                undo.inserted_files.push(f.clone());
+            }
         }
         let prefix = format!("{f}::");
         for (k, node) in part
@@ -317,28 +350,44 @@ fn stage_partition_delta_with_undo(
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
         {
+            if node.file_path != *f || node.canonical_key != *k || graph.nodes.contains_key(k) {
+                ownership_ok = false;
+                continue;
+            }
             graph.nodes.insert(k.clone(), node.clone());
+            undo.inserted_node_keys.push(k.clone());
         }
         let low = edge_range_lower(&prefix);
         for e in part.edges.range(low..) {
             if !e.src.starts_with(&prefix) {
                 break;
             }
+            let src_owned = part.nodes.get(&e.src).is_some_and(|n| n.file_path == *f);
+            if e.provenance.site_file != *f || !src_owned || graph.edges.contains(e) {
+                ownership_ok = false;
+                continue;
+            }
             graph.edges.insert(e.clone());
+            undo.inserted_edges.push(e.clone());
         }
         if let Some(new_fwd) = part.dependencies.forward_deps.get(f) {
-            graph
-                .dependencies
-                .forward_deps
-                .insert(f.clone(), new_fwd.clone());
-            for dep in new_fwd {
-                if dep != f {
-                    graph
-                        .dependencies
-                        .reverse_deps
-                        .entry(dep.clone())
-                        .or_default()
-                        .insert(f.clone());
+            if graph.dependencies.forward_deps.contains_key(f) {
+                ownership_ok = false;
+            } else {
+                graph
+                    .dependencies
+                    .forward_deps
+                    .insert(f.clone(), new_fwd.clone());
+                undo.inserted_forward_deps.push(f.clone());
+                for dep in new_fwd {
+                    if dep != f {
+                        graph
+                            .dependencies
+                            .reverse_deps
+                            .entry(dep.clone())
+                            .or_default()
+                            .insert(f.clone());
+                    }
                 }
             }
         }
@@ -346,23 +395,20 @@ fn stage_partition_delta_with_undo(
 
     if !part.unresolved_references.is_empty() {
         for u in &part.unresolved_references {
-            if touched.contains(&u.file) {
-                graph.unresolved_references.insert(u.clone());
+            if touched.contains(&u.file) && graph.unresolved_references.insert(u.clone()) {
+                undo.inserted_unresolved_refs.push(u.clone());
             }
         }
     }
     if !part.dependencies.unresolved_module_waiters.is_empty() {
         for (k, waiters) in &part.dependencies.unresolved_module_waiters {
-            let namespaced =
-                if k.starts_with("py:") || k.starts_with("tsjs:") || k.starts_with("rs:") {
-                    k.clone()
-                } else {
-                    format!("{ns}:{k}")
-                };
+            let namespaced = workspace_waiter_key(ns, k);
             for w in waiters {
                 if touched.contains(w) {
                     if undo.touched_waiter_keys.insert(namespaced.clone()) {
-                        if let Some(existing) = graph.dependencies.unresolved_module_waiters.get(&namespaced) {
+                        if let Some(existing) =
+                            graph.dependencies.unresolved_module_waiters.get(&namespaced)
+                        {
                             undo.old_waiters.insert(namespaced.clone(), existing.clone());
                         }
                     }
@@ -377,53 +423,208 @@ fn stage_partition_delta_with_undo(
         }
     }
 
-    undo
+    (undo, ownership_ok)
 }
 
-fn validate_touched_slice_invariants(graph: &GraphIr, touched: &BTreeSet<String>) -> bool {
+fn validate_touched_slice_invariants(
+    graph: &GraphIr,
+    touched: &BTreeSet<String>,
+    touched_waiter_keys: &BTreeSet<String>,
+) -> bool {
+    let mut unres_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for u in &graph.unresolved_references {
+        if touched.contains(&u.file) {
+            if !graph.files.contains_key(&u.file) {
+                return false;
+            }
+            *unres_counts.entry(u.file.as_str()).or_insert(0) += 1;
+        }
+    }
+
     for f in touched {
+        let prefix = format!("{f}::");
+        let low = edge_range_lower(&prefix);
         if let Some(summary) = graph.files.get(f) {
             if summary.rel_path != *f {
                 return false;
             }
-        } else if graph.dependencies.reverse_deps.contains_key(f) {
-            return false;
-        }
-        let prefix = format!("{f}::");
-        let low = edge_range_lower(&prefix);
-        for e in graph.edges.range(low..) {
-            if !e.src.starts_with(&prefix) {
-                break;
-            }
-            if !graph.nodes.contains_key(&e.src) || !graph.nodes.contains_key(&e.dst) {
+            let actual_unres = unres_counts.get(f.as_str()).copied().unwrap_or(0);
+            if summary.capability.unresolved_references as usize != actual_unres {
                 return false;
             }
-        }
-        if let Some(fwd) = graph.dependencies.forward_deps.get(f) {
-            if !graph.files.contains_key(f) {
-                return false;
-            }
-            for dep in fwd {
-                if !graph.files.contains_key(dep) {
-                    return false;
-                }
-                if dep != f
-                    && !graph
-                        .dependencies
-                        .reverse_deps
-                        .get(dep)
-                        .is_some_and(|revs| revs.contains(f))
+            for (k, node) in graph
+                .nodes
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                if node.canonical_key != *k
+                    || node.file_path != *f
+                    || node.start_line > node.end_line
                 {
                     return false;
                 }
             }
+            for e in graph.edges.range(low..) {
+                if !e.src.starts_with(&prefix) {
+                    break;
+                }
+                if e.provenance.site_file != *f
+                    || !graph.files.contains_key(&e.provenance.site_file)
+                    || e.confidence != e.provenance.kind.expected_confidence()
+                    || !graph.nodes.contains_key(&e.src)
+                    || !graph.nodes.contains_key(&e.dst)
+                {
+                    return false;
+                }
+            }
+            if let Some(fwd) = graph.dependencies.forward_deps.get(f) {
+                for dep in fwd {
+                    if !graph.files.contains_key(dep) {
+                        return false;
+                    }
+                    if dep != f
+                        && !graph
+                            .dependencies
+                            .reverse_deps
+                            .get(dep)
+                            .is_some_and(|revs| revs.contains(f))
+                    {
+                        return false;
+                    }
+                }
+            }
+            if let Some(revs) = graph.dependencies.reverse_deps.get(f) {
+                for rev in revs {
+                    if !graph.files.contains_key(rev)
+                        || !graph
+                            .dependencies
+                            .forward_deps
+                            .get(rev)
+                            .is_some_and(|fwd| fwd.contains(f))
+                    {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            if graph
+                .nodes
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix))
+            {
+                return false;
+            }
+            if graph
+                .edges
+                .range(low..)
+                .next()
+                .is_some_and(|e| e.src.starts_with(&prefix))
+            {
+                return false;
+            }
+            if graph.dependencies.forward_deps.contains_key(f)
+                || graph.dependencies.reverse_deps.contains_key(f)
+            {
+                return false;
+            }
         }
     }
-    for u in &graph.unresolved_references {
-        if touched.contains(&u.file) && !graph.files.contains_key(&u.file) {
+
+    for wk in touched_waiter_keys {
+        if let Some(waiters) = graph.dependencies.unresolved_module_waiters.get(wk) {
+            if waiters.is_empty() || waiters.iter().any(|w| !graph.files.contains_key(w)) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn fast_delta_preconditions_met(
+    ws_graph: &GraphIr,
+    ns: &str,
+    next_part: &GraphIr,
+    report: &IncrementalUpdateReport,
+    other_parts: &[(&str, &GraphIr)],
+    touched: &BTreeSet<String>,
+) -> bool {
+    if next_part.files.is_empty()
+        || report.conservative_fallback_triggered
+        || touched.is_empty()
+        || touched.len() > FAST_DELTA_MAX_TOUCHED
+    {
+        return false;
+    }
+
+    // Authoritative touched-set completeness
+    if !report.reparsed_files.is_subset(&report.reresolved_files)
+        || !report.unchanged_reused_files.is_disjoint(touched)
+        || report.unchanged_reused_files.len() + report.reresolved_files.len()
+            != next_part.files.len()
+    {
+        return false;
+    }
+    for f in touched {
+        if report.reresolved_files.contains(f) {
+            if !next_part.files.contains_key(f) {
+                return false;
+            }
+        } else if !report.removed_files.contains(f) || next_part.files.contains_key(f) {
             return false;
         }
     }
+
+    // Cross-partition disjointness and `::` path / prefix collision guards
+    for f in touched {
+        if f.contains("::") {
+            return false;
+        }
+        if other_parts.iter().any(|(_, g)| g.files.contains_key(f)) {
+            return false;
+        }
+        let prefix = format!("{f}::");
+        if ws_graph
+            .files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+        {
+            return false;
+        }
+        if next_part
+            .files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+        {
+            return false;
+        }
+    }
+
+    // Waiter namespace ownership
+    match ns {
+        "tsjs"
+            if next_part
+                .dependencies
+                .unresolved_module_waiters
+                .keys()
+                .any(|k| !k.starts_with("tsjs:")) =>
+        {
+            return false;
+        }
+        "rs" if next_part
+            .dependencies
+            .unresolved_module_waiters
+            .keys()
+            .any(|k| !k.starts_with("rs:")) =>
+        {
+            return false;
+        }
+        _ => {}
+    }
+
     true
 }
 
@@ -434,7 +635,7 @@ fn stage_and_verify_single_partition_delta<F>(
     report: &IncrementalUpdateReport,
     other_parts: &[(&str, &GraphIr)],
     post_merge_check: F,
-    used_fast_delta: &mut bool,
+    outcome: &mut FastDeltaOutcome,
 ) -> Result<(), IrInvariantError>
 where
     F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
@@ -449,11 +650,10 @@ where
         all_parts.push((ns, next_part));
     }
 
-    if !next_part.files.is_empty()
-        && !report.conservative_fallback_triggered
-        && touched.len() <= 32
-    {
-        let undo = stage_partition_delta_with_undo(ws_graph, ns, next_part, &touched);
+    *outcome = FastDeltaOutcome::NotAttempted;
+
+    if fast_delta_preconditions_met(ws_graph, ns, next_part, report, other_parts, &touched) {
+        let (undo, ownership_ok) = stage_partition_delta_with_undo(ws_graph, ns, next_part, &touched);
         let mut exp_files = 0usize;
         let mut exp_nodes = 0usize;
         let mut exp_edges = 0usize;
@@ -479,21 +679,39 @@ where
             && ws_graph.dependencies.reverse_deps.len() == exp_rev
             && ws_graph.dependencies.unresolved_module_waiters.len() == exp_waiters;
 
-        if sums_match && validate_touched_slice_invariants(ws_graph, &touched) {
+        if ownership_ok
+            && sums_match
+            && validate_touched_slice_invariants(ws_graph, &touched, &undo.touched_waiter_keys)
+        {
+            #[cfg(any(debug_assertions, test))]
+            {
+                match merge_graph_irs(&all_parts) {
+                    Ok(expected) if *ws_graph == expected => {}
+                    Ok(_) => {
+                        undo.rollback(ws_graph);
+                        panic!("fast-delta GraphIr diverged from merge_graph_irs");
+                    }
+                    Err(e) => {
+                        undo.rollback(ws_graph);
+                        panic!("merge_graph_irs failed while fast-delta checks passed: {e}");
+                    }
+                }
+            }
             if let Err(err) = post_merge_check(ws_graph) {
                 undo.rollback(ws_graph);
+                *outcome = FastDeltaOutcome::PostCheckRollback;
                 return Err(err);
             }
-            *used_fast_delta = true;
+            *outcome = FastDeltaOutcome::Committed;
             return Ok(());
         }
         undo.rollback(ws_graph);
+        *outcome = FastDeltaOutcome::ValidationRollbackFallback;
     }
 
     let merged = merge_graph_irs(&all_parts)?;
     post_merge_check(&merged)?;
     *ws_graph = merged;
-    *used_fast_delta = false;
     Ok(())
 }
 
@@ -506,9 +724,9 @@ impl WorkspaceGraphBuilder {
         self.graph
     }
 
-    #[doc(hidden)]
-    pub fn last_apply_used_fast_delta(&self) -> bool {
-        self.last_apply_used_fast_delta
+    #[cfg(test)]
+    pub(crate) fn last_apply_fast_delta_outcome(&self) -> FastDeltaOutcome {
+        self.last_apply_fast_delta_outcome
     }
 
     pub fn build_full_from_map_with_manifests(
@@ -596,7 +814,7 @@ impl WorkspaceGraphBuilder {
             ts_js_builder,
             #[cfg(feature = "lang-rust")]
             rust_builder,
-            last_apply_used_fast_delta: false,
+            last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
 
@@ -704,7 +922,7 @@ impl WorkspaceGraphBuilder {
     where
         F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
     {
-        self.last_apply_used_fast_delta = false;
+        self.last_apply_fast_delta_outcome = FastDeltaOutcome::NotAttempted;
         let mut combined = IncrementalUpdateReport::default();
 
         let mut ts_upd_manifests = BTreeMap::new();
@@ -901,9 +1119,9 @@ impl WorkspaceGraphBuilder {
             }
 
             let mut target_empty = false;
-            let mut used_fast_delta = false;
             let mut single_report = IncrementalUpdateReport::default();
             let ws_graph = &mut self.graph;
+            let outcome_slot = &mut self.last_apply_fast_delta_outcome;
 
             #[cfg(feature = "lang-python")]
             if py_changed {
@@ -936,7 +1154,7 @@ impl WorkspaceGraphBuilder {
                             rep,
                             &other_parts,
                             post_merge_check,
-                            &mut used_fast_delta,
+                            outcome_slot,
                         )
                     })?;
                     target_empty = b.graph().files.is_empty();
@@ -978,7 +1196,7 @@ impl WorkspaceGraphBuilder {
                                     rep,
                                     &other_parts,
                                     post_merge_check,
-                                    &mut used_fast_delta,
+                                    outcome_slot,
                                 )
                             },
                         )?;
@@ -1022,7 +1240,7 @@ impl WorkspaceGraphBuilder {
                                     rep,
                                     &other_parts,
                                     post_merge_check,
-                                    &mut used_fast_delta,
+                                    outcome_slot,
                                 )
                             },
                         )?;
@@ -1061,7 +1279,7 @@ impl WorkspaceGraphBuilder {
                                     rep,
                                     &other_parts,
                                     post_merge_check,
-                                    &mut used_fast_delta,
+                                    outcome_slot,
                                 )
                             },
                         )?;
@@ -1097,7 +1315,7 @@ impl WorkspaceGraphBuilder {
                                     rep,
                                     &other_parts,
                                     post_merge_check,
-                                    &mut used_fast_delta,
+                                    outcome_slot,
                                 )
                             },
                         )?;
@@ -1107,6 +1325,7 @@ impl WorkspaceGraphBuilder {
                 }
             }
 
+            let _ = outcome_slot;
             combined.merge_from(single_report);
 
             if target_empty {
@@ -1127,10 +1346,14 @@ impl WorkspaceGraphBuilder {
             if let Some(nm) = next_manifests.take() {
                 self.manifests = nm;
             }
-            self.last_apply_used_fast_delta = used_fast_delta;
             return Ok(combined);
         }
 
+        #[cfg(any(
+            feature = "lang-typescript",
+            feature = "lang-javascript",
+            feature = "lang-rust"
+        ))]
         let next_manifests_ref = next_manifests.as_ref().unwrap_or(&self.manifests);
 
         #[cfg(feature = "lang-python")]
@@ -1494,7 +1717,7 @@ impl WorkspaceGraphBuilder {
             ts_js_builder,
             #[cfg(feature = "lang-rust")]
             rust_builder,
-            last_apply_used_fast_delta: false,
+            last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
 }
@@ -1568,5 +1791,454 @@ mod tests {
             .expect("fresh full build");
         assert_eq!(ws.graph(), full.graph());
         assert_eq!(ws.manifests, full.manifests);
+    }
+
+    #[test]
+    fn ws1_fast_delta_outcomes_committed_post_check_rollback_and_recovery() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert("py/a.py".to_string(), b"def p():\n    return 1\n".to_vec());
+        srcs.insert(
+            "ts/other.ts".to_string(),
+            b"import { g1 } from './ghost';\nexport function other(): number { return g1(); }\n"
+                .to_vec(),
+        );
+        srcs.insert(
+            "ts/app.ts".to_string(),
+            b"import { g2 } from './ghost';\nexport function app(): number { return g2(); }\n"
+                .to_vec(),
+        );
+        srcs.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub fn top() -> i32 { 1 }\n".to_vec(),
+        );
+        let mut manifests = BTreeMap::new();
+        manifests.insert(
+            "tsconfig.json".to_string(),
+            br#"{ "compilerOptions": { "moduleResolution": "bundler" } }"#.to_vec(),
+        );
+        manifests.insert(
+            "rs/Cargo.toml".to_string(),
+            b"[package]\nname = \"ws1_test\"\nversion = \"0.1.0\"\n".to_vec(),
+        );
+
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+            .expect("initial build");
+
+        // 1. Clean single-partition edit -> Committed
+        let mut upd1 = BTreeMap::new();
+        upd1.insert(
+            "ts/app.ts".to_string(),
+            b"import { g2 } from './ghost';\nexport function app(): number { return g2() + 1; }\n"
+                .to_vec(),
+        );
+        srcs.extend(upd1.clone());
+        ws.apply_changes(&upd1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(ws.last_apply_fast_delta_outcome(), FastDeltaOutcome::Committed);
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+                .unwrap()
+                .graph()
+        );
+
+        // 2. Post-check failure on fast-delta path -> PostCheckRollback + exact pre-state restored
+        let snap_before = ws.graph().clone();
+        let mut upd_fail = BTreeMap::new();
+        upd_fail.insert(
+            "ts/app.ts".to_string(),
+            b"export function app_renamed(): number { return 42; }\n".to_vec(),
+        );
+        let err = ws
+            .apply_changes_with_post_check(
+                &upd_fail,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                |_| {
+                    Err(IrInvariantError::DanglingEdgeSource {
+                        src: "forced_post_check".to_string(),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(
+            ws.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::PostCheckRollback
+        );
+        assert_eq!(ws.graph(), &snap_before);
+        assert!(ws
+            .graph()
+            .dependencies
+            .unresolved_module_waiters
+            .get("tsjs:./ghost")
+            .is_some_and(|w| w.contains("ts/other.ts") && w.contains("ts/app.ts")));
+
+        // 3. Subsequent valid edit recovers cleanly -> Committed
+        srcs.extend(upd_fail.clone());
+        ws.apply_changes(
+            &upd_fail,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(ws.last_apply_fast_delta_outcome(), FastDeltaOutcome::Committed);
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+                .unwrap()
+                .graph()
+        );
+    }
+
+    #[test]
+    fn ws1_fast_delta_32_vs_33_touched_boundary() {
+        let mut srcs = BTreeMap::new();
+        for i in 0..40 {
+            srcs.insert(
+                format!("ts/m_{i:02}.ts"),
+                format!("export function f_{i}(): number {{ return {i}; }}\n").into_bytes(),
+            );
+        }
+        srcs.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub fn r() -> i32 { 1 }\n".to_vec(),
+        );
+
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+            .expect("initial build");
+
+        // 32 touched files -> Committed via fast-delta
+        let mut upd32 = BTreeMap::new();
+        for i in 0..32 {
+            let p = format!("ts/m_{i:02}.ts");
+            let b = format!("export function f_{i}(): number {{ return {}; }}\n", i + 100).into_bytes();
+            upd32.insert(p.clone(), b.clone());
+            srcs.insert(p, b);
+        }
+        ws.apply_changes(&upd32, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(ws.last_apply_fast_delta_outcome(), FastDeltaOutcome::Committed);
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+                .unwrap()
+                .graph()
+        );
+
+        // 33 touched files -> rejected pre-mutation (NotAttempted, NOT rollback), uses validated merge
+        let mut upd33 = BTreeMap::new();
+        for i in 0..33 {
+            let p = format!("ts/m_{i:02}.ts");
+            let b = format!("export function f_{i}(): number {{ return {}; }}\n", i + 200).into_bytes();
+            upd33.insert(p.clone(), b.clone());
+            srcs.insert(p, b);
+        }
+        ws.apply_changes(&upd33, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(
+            ws.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::NotAttempted
+        );
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+                .unwrap()
+                .graph()
+        );
+    }
+
+    #[test]
+    fn ws1_double_colon_paths_rejected_before_mutation_without_rollback() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert("a.py".to_string(), b"def alpha():\n    return 1\n".to_vec());
+        srcs.insert(
+            "a.py::extra.py".to_string(),
+            b"def beta():\n    return 2\n".to_vec(),
+        );
+        srcs.insert(
+            "dir::sub/c.py".to_string(),
+            b"def gamma():\n    return 3\n".to_vec(),
+        );
+        srcs.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub fn r() -> i32 { 1 }\n".to_vec(),
+        );
+
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+            .expect("initial build");
+
+        // Editing `a.py` detects prefix collision with `a.py::extra.py` pre-mutation -> NotAttempted
+        let mut upd_a = BTreeMap::new();
+        upd_a.insert("a.py".to_string(), b"def alpha_v2():\n    return 11\n".to_vec());
+        srcs.extend(upd_a.clone());
+        ws.apply_changes(&upd_a, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(
+            ws.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::NotAttempted
+        );
+        assert!(ws.graph().files.contains_key("a.py::extra.py"));
+        assert!(ws
+            .graph()
+            .nodes
+            .contains_key("a.py::extra.py::beta#function"));
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+                .unwrap()
+                .graph()
+        );
+
+        // Editing `dir::sub/c.py` (contains `::`) -> NotAttempted
+        let mut upd_c = BTreeMap::new();
+        upd_c.insert(
+            "dir::sub/c.py".to_string(),
+            b"def gamma_v2():\n    return 33\n".to_vec(),
+        );
+        srcs.extend(upd_c.clone());
+        ws.apply_changes(&upd_c, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(
+            ws.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::NotAttempted
+        );
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+                .unwrap()
+                .graph()
+        );
+    }
+
+    #[test]
+    fn ws1_validation_rollback_fallback_restores_exact_state() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert("py/a.py".to_string(), b"def p():\n    return 1\n".to_vec());
+        srcs.insert("py/b.py".to_string(), b"def q():\n    return 2\n".to_vec());
+        srcs.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub fn top() -> i32 { 1 }\n".to_vec(),
+        );
+        let ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+            .expect("initial build");
+
+        let mut ws_graph = ws.graph().clone();
+        let py_part = ws.py_builder.as_ref().unwrap().graph().clone();
+        let rs_part = ws.rust_builder.as_ref().unwrap().graph().clone();
+
+        // Synthetic anomalous next_part: edge `src` is in `py/a.py` while `provenance.site_file` claims `py/b.py`.
+        let mut bad_next = py_part.clone();
+        bad_next.edges.insert(IrEdge::new(
+            "py/a.py::p#function",
+            "py/b.py::q#function",
+            crate::RelationKind::Calls,
+            crate::ir::EdgeProvenanceKind::LexicalDirectCall,
+            "py/b.py",
+            1,
+            vec!["q()".to_string()],
+        ));
+        let mut rep = IncrementalUpdateReport::default();
+        rep.reparsed_files.insert("py/a.py".to_string());
+        rep.reresolved_files.insert("py/a.py".to_string());
+        rep.unchanged_reused_files.insert("py/b.py".to_string());
+
+        let mut outcome = FastDeltaOutcome::NotAttempted;
+        stage_and_verify_single_partition_delta(
+            &mut ws_graph,
+            "py",
+            &bad_next,
+            &rep,
+            &[("rs", &rs_part)],
+            |_| Ok(()),
+            &mut outcome,
+        )
+        .expect("validated fallback succeeds");
+        assert_eq!(outcome, FastDeltaOutcome::ValidationRollbackFallback);
+        let expected = merge_graph_irs(&[("py", &bad_next), ("rs", &rs_part)]).unwrap();
+        assert_eq!(ws_graph, expected);
+    }
+
+    #[test]
+    fn ws1_partition_owned_waiter_canonicalization_and_disjointness() {
+        let mut py_g = GraphIr::default();
+        let py_sum = FileIrSummary {
+            rel_path: "a.py".to_string(),
+            module_name: "a".to_string(),
+            content_blake3: "aa".to_string(),
+            body_fp: "bb".to_string(),
+            resolution_fp: "cc".to_string(),
+            resolution_completeness: crate::ir::IrResolutionCompleteness::Complete,
+            has_wildcard_import: false,
+            parse_error_count: 0,
+            capability: crate::FileCapability {
+                language: "python".to_string(),
+                analysis_tier: 1,
+                parse_status: "ok".to_string(),
+                symbol_resolution: "complete".to_string(),
+                call_graph: "complete".to_string(),
+                unresolved_references: 0,
+            },
+        };
+        py_g.files.insert("a.py".to_string(), py_sum);
+        py_g.dependencies
+            .unresolved_module_waiters
+            .insert("pkg.missing".to_string(), ["a.py".to_string()].into_iter().collect());
+        // Even if a Python module literally starts with `tsjs:`, partition-owned canonicalization namespaces it under `py:`
+        py_g.dependencies
+            .unresolved_module_waiters
+            .insert("tsjs:spoof".to_string(), ["a.py".to_string()].into_iter().collect());
+
+        let mut ts_g = GraphIr::default();
+        ts_g.files.insert(
+            "b.ts".to_string(),
+            FileIrSummary {
+                rel_path: "b.ts".to_string(),
+                module_name: "b".to_string(),
+                content_blake3: "dd".to_string(),
+                body_fp: "ee".to_string(),
+                resolution_fp: "ff".to_string(),
+                resolution_completeness: crate::ir::IrResolutionCompleteness::Complete,
+                has_wildcard_import: false,
+                parse_error_count: 0,
+                capability: crate::FileCapability {
+                    language: "typescript".to_string(),
+                    analysis_tier: 1,
+                    parse_status: "ok".to_string(),
+                    symbol_resolution: "complete".to_string(),
+                    call_graph: "complete".to_string(),
+                    unresolved_references: 0,
+                },
+            },
+        );
+        ts_g.dependencies
+            .unresolved_module_waiters
+            .insert("tsjs:./ghost".to_string(), ["b.ts".to_string()].into_iter().collect());
+
+        let merged = merge_graph_irs(&[("py", &py_g), ("tsjs", &ts_g)]).unwrap();
+        assert!(merged
+            .dependencies
+            .unresolved_module_waiters
+            .contains_key("py:pkg.missing"));
+        assert!(merged
+            .dependencies
+            .unresolved_module_waiters
+            .contains_key("py:tsjs:spoof"));
+        assert!(merged
+            .dependencies
+            .unresolved_module_waiters
+            .contains_key("tsjs:./ghost"));
+
+        // Delta staging produces identical waiter keys
+        let mut delta_ws = merged.clone();
+        let mut rep = IncrementalUpdateReport::default();
+        rep.reparsed_files.insert("a.py".to_string());
+        rep.reresolved_files.insert("a.py".to_string());
+        let mut outcome = FastDeltaOutcome::NotAttempted;
+        stage_and_verify_single_partition_delta(
+            &mut delta_ws,
+            "py",
+            &py_g,
+            &rep,
+            &[("tsjs", &ts_g)],
+            |_| Ok(()),
+            &mut outcome,
+        )
+        .unwrap();
+        assert_eq!(outcome, FastDeltaOutcome::Committed);
+        assert_eq!(delta_ws, merged);
+    }
+
+    #[test]
+    fn ws1_warm_cache_hydration_fast_delta_and_rollback() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert("py/a.py".to_string(), b"def p():\n    return 1\n".to_vec());
+        srcs.insert(
+            "ts/app.ts".to_string(),
+            b"export function go(): number { return 1; }\n".to_vec(),
+        );
+        srcs.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub fn r() -> i32 { 1 }\n".to_vec(),
+        );
+        let ws_cold = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+            .expect("cold build");
+        let exported = ws_cold.export_cache_snapshot().expect("export");
+        let hydrated: Vec<crate::ir_cache::HydratedPartitionFile> = exported
+            .into_iter()
+            .map(|ef| crate::ir_cache::HydratedPartitionFile {
+                rel_path: ef.rel_path,
+                partition: ef.partition.to_string(),
+                content_blake3: ef.content_blake3,
+                body_fp: ef.body_fp,
+                file_resolution_fp: ef.file_resolution_fp,
+                resolution_fp: ef.resolution_fp,
+                resolution_completeness: ef.resolution_completeness.to_string(),
+                parse_status: ef.parse_status,
+                parse_error_count: ef.parse_error_count,
+                has_wildcard_import: ef.has_wildcard_import,
+                parsed_payload: ef.parsed_payload,
+                resolved_payload: ef.resolved_payload,
+                expected_file_deps: ef.forward_file_deps,
+                expected_waiter_keys: ef.unresolved_waiter_keys,
+            })
+            .collect();
+
+        let mut ws_warm = WorkspaceGraphBuilder::from_hydrated_snapshot(
+            &hydrated,
+            &BTreeMap::new(),
+            16 * 1024 * 1024,
+            128 * 1024 * 1024,
+        )
+        .expect("hydrate");
+        assert_eq!(ws_warm.graph(), ws_cold.graph());
+
+        let snap_warm = ws_warm.graph().clone();
+        let mut upd_fail = BTreeMap::new();
+        upd_fail.insert(
+            "ts/app.ts".to_string(),
+            b"export function go(): number { return 2; }\n".to_vec(),
+        );
+        let err = ws_warm
+            .apply_changes_with_post_check(
+                &upd_fail,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                |_| {
+                    Err(IrInvariantError::DanglingEdgeSource {
+                        src: "warm_abort".to_string(),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(
+            ws_warm.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::PostCheckRollback
+        );
+        assert_eq!(ws_warm.graph(), &snap_warm);
+
+        srcs.extend(upd_fail.clone());
+        ws_warm
+            .apply_changes(
+                &upd_fail,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            ws_warm.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::Committed
+        );
+        assert_eq!(
+            ws_warm.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+                .unwrap()
+                .graph()
+        );
     }
 }

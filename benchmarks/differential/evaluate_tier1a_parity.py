@@ -515,7 +515,8 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
             if len(owners) == 1:
                 owner_id = next(iter(owners))
                 owner_lbl = str(by_id.get(owner_id, {}).get("label") or "").rstrip("()")
-                sep = "::" if is_rust else "."
+                file_lang = _lang_from_path(sf)
+                sep = "::" if (file_lang == "rust" or (is_rust and file_lang == "unknown")) else "."
                 return sf, f"{owner_lbl}{sep}{rest}", False, False, False
             # Preserve unmatched ambiguous node in denominators with deterministic sentinel
             return sf, f"__UNMATCHED_AMBIGUOUS__::{lbl}::{nid}", False, True, False
@@ -609,6 +610,153 @@ def normalize_graphify_audited(raw: dict[str, Any], is_rust: bool = False) -> di
     }
 
 
+def _reconcile_base_with_gt(
+    cand_stripped_count: int,
+    ref_stripped_count: int,
+    cand_signed_variants: Counter[Any],
+    gt_signed_variants: Counter[Any],
+    gt_unsigned_count: int,
+    is_signed_fn: Any,
+) -> dict[str, int]:
+    """Symmetric, single-consumption per-base GT accounting.
+
+    Each GT occurrence (signed or unsigned) on a stripped base key is consumed at most once:
+      1) Exact signed candidate hits consume matching signed GT occurrences.
+      2) Unsigned candidate hits consume unsigned GT occurrences.
+      3) Unmatched signed candidate hits against remaining unsigned GT occurrences:
+         - Multiple distinct unmatched signed variants, count > remaining unsigned GT, or mixed
+           signed+unsigned GT on the same base => AMBIGUOUS_OVERLOAD_UNADJUDICATED.
+         - Single unambiguous signed candidate variant with unsigned-only GT => GT_CORROBORATED.
+      4) Any unconsumed GT capacity (signed or unsigned) backs MISSING_IN_JEV as
+         CANDIDATE_OMISSION_VS_GROUND_TRUTH (symmetrically catching wrong-signature JEV keys).
+    """
+    rem_signed = Counter(gt_signed_variants)
+    rem_unsigned = gt_unsigned_count
+
+    cand_unsigned = sum(cnt for key, cnt in cand_signed_variants.items() if not is_signed_fn(key))
+    cand_signed_only = Counter(
+        {key: cnt for key, cnt in cand_signed_variants.items() if is_signed_fn(key)}
+    )
+
+    valid_cand_hits = 0
+    unmatched_signed: Counter[Any] = Counter()
+    for sk, cnt in cand_signed_only.items():
+        take = min(cnt, rem_signed.get(sk, 0))
+        if take:
+            rem_signed[sk] -= take
+            if rem_signed[sk] == 0:
+                del rem_signed[sk]
+            valid_cand_hits += take
+        if cnt > take:
+            unmatched_signed[sk] = cnt - take
+
+    take_u = min(cand_unsigned, rem_unsigned)
+    rem_unsigned -= take_u
+    valid_cand_hits += take_u
+
+    ambig_extra = 0
+    unmatched_signed_total = sum(unmatched_signed.values())
+    if unmatched_signed_total > 0 and rem_unsigned > 0:
+        has_mixed_gt = bool(gt_signed_variants)
+        is_ambiguous = (
+            has_mixed_gt
+            or len(unmatched_signed) > 1
+            or unmatched_signed_total > rem_unsigned
+        )
+        take_s_vs_u = min(unmatched_signed_total, rem_unsigned)
+        rem_unsigned -= take_s_vs_u
+        if is_ambiguous:
+            ambig_extra = take_s_vs_u
+        else:
+            valid_cand_hits += take_s_vs_u
+
+    extra_n = max(0, cand_stripped_count - ref_stripped_count)
+    gt_extra = min(extra_n, max(0, valid_cand_hits - ref_stripped_count))
+    ambig_out = min(extra_n - gt_extra, ambig_extra)
+    cand_extra_not_gt = extra_n - gt_extra - ambig_out
+
+    missing_n = max(0, ref_stripped_count - cand_stripped_count)
+    gt_unmatched = sum(rem_signed.values()) + rem_unsigned
+    cand_omissions = min(missing_n, gt_unmatched)
+    ref_extra_over_gt = missing_n - cand_omissions
+
+    return {
+        "gt_extra": gt_extra,
+        "ambig_extra": ambig_out,
+        "cand_extra_not_gt": cand_extra_not_gt,
+        "cand_omissions": cand_omissions,
+        "ref_extra_over_gt": ref_extra_over_gt,
+    }
+
+
+def _classify_edge_policy_disagreement(
+    rel: str,
+    pair: tuple[str, str],
+    status: str,
+    cand: dict[str, Any],
+    gt_edges_stripped: dict[str, Counter[tuple[str, str]]],
+) -> str | None:
+    s, t = pair
+    sf = s.split("::", 1)[0]
+    tf = t.split("::", 1)[0]
+    if status == "MISSING_IN_JEV":
+        # 1. Cross-relation swap: TS `import type` (Graphify: imports_from; JEV+GT: references)
+        if (
+            rel == "imports_from"
+            and cand["edges_all"].get("references", Counter())[pair] > 0
+            and gt_edges_stripped.get("references", Counter())[pair] > 0
+            and gt_edges_stripped.get("imports_from", Counter())[pair] == 0
+        ):
+            return "cross_relation_import_type_vs_references"
+        # 2. Module-vs-symbol imports_from granularity: Graphify emits file<module> -> file<module>,
+        #    while JEV+GT emit file<module> -> file::symbol
+        if (
+            rel == "imports_from"
+            and s.endswith("::<module>")
+            and t.endswith("::<module>")
+            and sf != tf
+            and gt_edges_stripped.get("imports_from", Counter())[pair] == 0
+        ):
+            has_sym_import = any(
+                cs == s
+                and ct.startswith(f"{tf}::")
+                and not ct.endswith("::<module>")
+                and cand["edges_all"].get("imports_from", Counter())[(cs, ct)] > 0
+                for (cs, ct), cnt in gt_edges_stripped.get("imports_from", Counter()).items()
+                if cnt > 0
+            )
+            if has_sym_import:
+                return "module_vs_symbol_import_granularity"
+        # 3. Stage D Q2 constructor call policy: Graphify emits `fn -> Class`, while JEV+GT emit
+        #    `fn -> Class.method` (JS/TS)
+        if (
+            rel == "calls"
+            and _lang_from_path(sf) in ("javascript", "typescript")
+            and "::" in t
+            and gt_edges_stripped.get("calls", Counter())[pair] == 0
+        ):
+            cls_name = t.split("::", 1)[1]
+            if cls_name and cls_name != "<module>" and "." not in cls_name:
+                meth_prefix = f"{tf}::{cls_name}."
+                has_meth_call = any(
+                    cs == s
+                    and ct.startswith(meth_prefix)
+                    and cand["edges_all"].get("calls", Counter())[(cs, ct)] > 0
+                    for (cs, ct), cnt in gt_edges_stripped.get("calls", Counter()).items()
+                    if cnt > 0
+                )
+                if has_meth_call:
+                    return "js_ts_constructor_call_policy"
+    elif status == "EXTRA_IN_JEV":
+        # Paired side of cross-relation import-type disagreement
+        if (
+            rel == "references"
+            and gt_edges_stripped.get("references", Counter())[pair] > 0
+        ):
+            return None  # handled explicitly when paired ref['imports_from'] missing exists
+    return None
+
+
 def evaluate_track1(
     cand_path: Path,
     ref_path: Path,
@@ -633,29 +781,44 @@ def evaluate_track1(
     ref = normalize_graphify_audited(ref_raw, is_rust=is_rust)
 
     gt_syms_stripped: Counter[tuple[str, str]] = Counter()
-    gt_syms_sig: Counter[tuple[str, str]] = Counter()
-    gt_syms_has_sig = False
+    gt_syms_by_base_signed: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
+    gt_syms_by_base_unsigned: Counter[tuple[str, str]] = Counter()
+    cand_syms_by_base_signed: dict[tuple[str, str], Counter[tuple[str, str]]] = defaultdict(Counter)
+
     gt_edges_stripped: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
-    gt_edges_sig: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
-    gt_edges_has_sig = False
+    gt_edges_by_base_signed: dict[str, dict[tuple[str, str], Counter[tuple[str, str]]]] = defaultdict(lambda: defaultdict(Counter))
+    gt_edges_by_base_unsigned: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    cand_edges_by_base_signed: dict[str, dict[tuple[str, str], Counter[tuple[str, str]]]] = defaultdict(lambda: defaultdict(Counter))
+
+    for (csf, cnm), cnt in cand_sig["symbols"].items():
+        cand_syms_by_base_signed[(csf, cnm.split("#", 1)[0])][(csf, cnm)] += cnt
+    for rel_k, pmap in cand_sig["edges_all"].items():
+        for (cs, ct), cnt in pmap.items():
+            base_pair = (cs.split("#", 1)[0], ct.split("#", 1)[0])
+            cand_edges_by_base_signed[rel_k][base_pair][(cs, ct)] += cnt
+
     has_gt = ground_truth_path is not None
     if ground_truth_path is not None:
         gt_raw = json.loads(ground_truth_path.read_text(encoding="utf-8"))
         for s in gt_raw.get("symbols", []):
             sf = _norm_path(str(s["file"]))
             raw_nm = str(s["name"])
+            base_k = (sf, raw_nm.split("#", 1)[0])
+            gt_syms_stripped[base_k] += 1
             if "#" in raw_nm:
-                gt_syms_has_sig = True
-            gt_syms_sig[(sf, raw_nm)] += 1
-            gt_syms_stripped[(sf, raw_nm.split("#", 1)[0])] += 1
+                gt_syms_by_base_signed[base_k][(sf, raw_nm)] += 1
+            else:
+                gt_syms_by_base_unsigned[base_k] += 1
         for e in gt_raw.get("edges", []):
             rel = str(e["relation"])
             raw_src = str(e["source"])
             raw_dst = str(e["target"])
+            base_pair = (raw_src.split("#", 1)[0], raw_dst.split("#", 1)[0])
+            gt_edges_stripped[rel][base_pair] += 1
             if "#" in raw_src or "#" in raw_dst:
-                gt_edges_has_sig = True
-            gt_edges_sig[rel][(raw_src, raw_dst)] += 1
-            gt_edges_stripped[rel][(raw_src.split("#", 1)[0], raw_dst.split("#", 1)[0])] += 1
+                gt_edges_by_base_signed[rel][base_pair][(raw_src, raw_dst)] += 1
+            else:
+                gt_edges_by_base_unsigned[rel][base_pair] += 1
 
     sym_metrics = compute_prf1_multiset(cand["symbols"], ref["symbols"])
     all_langs = sorted(set(cand["symbols_by_lang"]) | set(ref["symbols_by_lang"]))
@@ -714,23 +877,53 @@ def evaluate_track1(
             "item": item,
             "status": "UNMATCHED_AMBIGUOUS_METHOD",
             "adjudication": "GRAPHIFY_AMBIGUOUS_SCHEMA",
+            "adjudication_basis": "GRAPHIFY_AMBIGUOUS_SCHEMA",
+            "verification_tier": "AMBIGUOUS_UNADJUDICATED",
+            "evidence_origin": "path_only",
             "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
             "evidence": item.split("::", 1)[0],
         })
-    sym_omission_rem: dict[tuple[str, str], int] = {}
+
+    def _is_sym_signed(k: tuple[str, str]) -> bool:
+        return "#" in k[1]
+
+    def _is_edge_signed(p: tuple[str, str]) -> bool:
+        return "#" in p[0] or "#" in p[1]
+
+    sym_bases = sorted(set((ref["symbols"] - cand["symbols"]).keys()) | set((cand["symbols"] - ref["symbols"]).keys()))
+    sym_reconciled: dict[tuple[str, str], dict[str, int]] = {}
+    if has_gt:
+        for bk in sym_bases:
+            sym_reconciled[bk] = _reconcile_base_with_gt(
+                cand["symbols"][bk],
+                ref["symbols"][bk],
+                cand_syms_by_base_signed.get(bk, Counter()),
+                gt_syms_by_base_signed.get(bk, Counter()),
+                gt_syms_by_base_unsigned.get(bk, 0),
+                _is_sym_signed,
+            )
+
+    sym_missing_queues: dict[tuple[str, str], list[str]] = {}
     for sf, nm in sorted((ref["symbols"] - cand["symbols"]).elements()):
         k = (sf, nm)
         if has_gt:
-            if k not in sym_omission_rem:
-                sym_omission_rem[k] = max(0, gt_syms_stripped[k] - cand["symbols"][k])
-            if sym_omission_rem[k] > 0:
-                adj = "CANDIDATE_OMISSION_VS_GROUND_TRUTH"
-                sym_omission_rem[k] -= 1
-            else:
-                adj = "VERIFIED_GRAPHIFY_SPURIOUS"
+            if k not in sym_missing_queues:
+                rec = sym_reconciled[k]
+                sym_missing_queues[k] = (
+                    ["CANDIDATE_OMISSION_VS_GROUND_TRUTH"] * rec["cand_omissions"]
+                    + ["GT_CORROBORATED_GRAPHIFY_EXTRA"] * rec["ref_extra_over_gt"]
+                )
+            adj = sym_missing_queues[k].pop(0) if sym_missing_queues[k] else "GT_CORROBORATED_GRAPHIFY_EXTRA"
+            basis = adj
+            tier = "GT_CORROBORATED_ONLY"
         else:
             adj = "UNREVIEWED_MISSING_IN_JEV"
-        ln = ref["sym_lines"].get(k) or cand["sym_lines"].get(k)
+            basis = adj
+            tier = "UNREVIEWED"
+        ref_ln = ref["sym_lines"].get(k)
+        cand_ln = cand["sym_lines"].get(k)
+        ln = ref_ln or cand_ln
+        ev_orig = "graphify_line" if ref_ln else ("candidate_line" if cand_ln else "path_only")
         ledger.append({
             "corpus": corpus,
             "track": "track1b",
@@ -739,32 +932,42 @@ def evaluate_track1(
             "item": f"{sf}::{nm}",
             "status": "MISSING_IN_JEV",
             "adjudication": adj,
+            "adjudication_basis": basis,
+            "verification_tier": tier,
+            "evidence_origin": ev_orig,
             "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
             "evidence": _fmt_line_evidence(sf, ln),
         })
 
-    sym_extra_rem: dict[tuple[str, str], int] = {}
+    sym_extra_queues: dict[tuple[str, str], list[str]] = {}
     for sf, nm in sorted((cand["symbols"] - ref["symbols"]).elements()):
         k = (sf, nm)
         if has_gt:
-            if k not in sym_extra_rem:
-                if gt_syms_has_sig:
-                    valid_cand = sum(
-                        min(cnt, gt_syms_sig[(csf, cnm)])
-                        for (csf, cnm), cnt in cand_sig["symbols"].items()
-                        if csf == sf and cnm.split("#", 1)[0] == nm
-                    )
-                else:
-                    valid_cand = min(cand["symbols"][k], gt_syms_stripped[k])
-                sym_extra_rem[k] = max(0, valid_cand - ref["symbols"][k])
-            if sym_extra_rem[k] > 0:
-                adj = "VERIFIED_GRAPHIFY_OMISSION"
-                sym_extra_rem[k] -= 1
+            if k not in sym_extra_queues:
+                rec = sym_reconciled[k]
+                sym_extra_queues[k] = (
+                    ["VERIFIED_GRAPHIFY_OMISSION"] * rec["gt_extra"]
+                    + ["AMBIGUOUS_OVERLOAD_UNADJUDICATED"] * rec["ambig_extra"]
+                    + ["CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"] * rec["cand_extra_not_gt"]
+                )
+            adj = sym_extra_queues[k].pop(0) if sym_extra_queues[k] else "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"
+            if adj == "VERIFIED_GRAPHIFY_OMISSION":
+                basis = "GT_CORROBORATED_CANDIDATE_EXTRA"
+                tier = "GT_CORROBORATED_ONLY"
+            elif adj == "AMBIGUOUS_OVERLOAD_UNADJUDICATED":
+                basis = adj
+                tier = "AMBIGUOUS_UNADJUDICATED"
             else:
-                adj = "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"
+                basis = adj
+                tier = "GT_CORROBORATED_ONLY"
         else:
             adj = "UNREVIEWED_CANDIDATE_EXTRA"
-        ln = cand["sym_lines"].get(k) or ref["sym_lines"].get(k)
+            basis = adj
+            tier = "UNREVIEWED"
+        cand_ln = cand["sym_lines"].get(k)
+        ref_ln = ref["sym_lines"].get(k)
+        ln = cand_ln or ref_ln
+        ev_orig = "candidate_line" if cand_ln else ("graphify_line" if ref_ln else "path_only")
         ledger.append({
             "corpus": corpus,
             "track": "track1b",
@@ -773,32 +976,74 @@ def evaluate_track1(
             "item": f"{sf}::{nm}",
             "status": "EXTRA_IN_JEV",
             "adjudication": adj,
+            "adjudication_basis": basis,
+            "verification_tier": tier,
+            "evidence_origin": ev_orig,
             "rule_id": "R2_METHOD_AND_MODULE_RECONSTRUCTION",
             "evidence": _fmt_line_evidence(sf, ln),
         })
+
+    # Pre-detect paired import_type cross-relation swaps (imports_from MISSING_IN_JEV <-> references EXTRA_IN_JEV)
+    paired_import_type_swaps: set[tuple[str, str]] = set()
+    if has_gt:
+        imp_missing = ref["edges_all"].get("imports_from", Counter()) - cand["edges_all"].get("imports_from", Counter())
+        ref_extra = cand["edges_all"].get("references", Counter()) - ref["edges_all"].get("references", Counter())
+        for pair in imp_missing:
+            if (
+                ref_extra[pair] > 0
+                and gt_edges_stripped.get("references", Counter())[pair] > 0
+                and gt_edges_stripped.get("imports_from", Counter())[pair] == 0
+            ):
+                paired_import_type_swaps.add(pair)
+
     for rel in all_rels:
         gset = ref["edges_all"].get(rel, Counter())
         pset = cand["edges_all"].get(rel, Counter())
-        gt_rel_stripped = gt_edges_stripped.get(rel, Counter())
-        gt_rel_sig = gt_edges_sig.get(rel, Counter())
-        pset_sig = cand_sig["edges_all"].get(rel, Counter())
+        gt_rel_signed = gt_edges_by_base_signed.get(rel, {})
+        gt_rel_unsigned = gt_edges_by_base_unsigned.get(rel, Counter())
+        pset_by_base = cand_edges_by_base_signed.get(rel, {})
 
-        edge_omission_rem: dict[tuple[str, str], int] = {}
+        edge_bases = sorted(set((gset - pset).keys()) | set((pset - gset).keys()))
+        edge_reconciled: dict[tuple[str, str], dict[str, int]] = {}
+        if has_gt:
+            for bp in edge_bases:
+                edge_reconciled[bp] = _reconcile_base_with_gt(
+                    pset[bp],
+                    gset[bp],
+                    pset_by_base.get(bp, Counter()),
+                    gt_rel_signed.get(bp, Counter()),
+                    gt_rel_unsigned.get(bp, 0),
+                    _is_edge_signed,
+                )
+
+        edge_missing_queues: dict[tuple[str, str], list[str]] = {}
         for s, t in sorted((gset - pset).elements()):
             pair = (s, t)
+            policy_reason = None
             if has_gt:
-                if pair not in edge_omission_rem:
-                    edge_omission_rem[pair] = max(0, gt_rel_stripped[pair] - pset[pair])
-                if edge_omission_rem[pair] > 0:
-                    adj = "CANDIDATE_OMISSION_VS_GROUND_TRUTH"
-                    edge_omission_rem[pair] -= 1
-                else:
-                    adj = "VERIFIED_GRAPHIFY_SPURIOUS"
+                if pair not in edge_missing_queues:
+                    rec = edge_reconciled[pair]
+                    edge_missing_queues[pair] = (
+                        ["CANDIDATE_OMISSION_VS_GROUND_TRUTH"] * rec["cand_omissions"]
+                        + ["GT_CORROBORATED_GRAPHIFY_EXTRA"] * rec["ref_extra_over_gt"]
+                    )
+                adj = edge_missing_queues[pair].pop(0) if edge_missing_queues[pair] else "GT_CORROBORATED_GRAPHIFY_EXTRA"
+                if adj == "GT_CORROBORATED_GRAPHIFY_EXTRA":
+                    policy_reason = _classify_edge_policy_disagreement(rel, pair, "MISSING_IN_JEV", cand, gt_edges_stripped)
+                    if policy_reason:
+                        adj = "SEMANTIC_OR_POLICY_DISAGREEMENT"
+                basis = adj
+                tier = "STRUCTURAL_POLICY_DIFF" if policy_reason else "GT_CORROBORATED_ONLY"
             else:
                 adj = "UNREVIEWED_MISSING_IN_JEV"
+                basis = adj
+                tier = "UNREVIEWED"
             sf = s.split("::", 1)[0]
-            ln = ref["edge_lines"].get((rel, pair)) or cand["edge_lines"].get((rel, pair))
-            ledger.append({
+            ref_ln = ref["edge_lines"].get((rel, pair))
+            cand_ln = cand["edge_lines"].get((rel, pair))
+            ln = ref_ln or cand_ln
+            ev_orig = "graphify_line" if ref_ln else ("candidate_line" if cand_ln else "path_only")
+            row = {
                 "corpus": corpus,
                 "track": "track1b",
                 "kind": "edge",
@@ -806,34 +1051,54 @@ def evaluate_track1(
                 "item": f"{s} -> {t}",
                 "status": "MISSING_IN_JEV",
                 "adjudication": adj,
+                "adjudication_basis": basis,
+                "verification_tier": tier,
+                "evidence_origin": ev_orig,
                 "rule_id": "R3_FROZEN_RELATION_MAP",
                 "evidence": _fmt_line_evidence(sf, ln),
-            })
+            }
+            if policy_reason:
+                row["policy_reason"] = policy_reason
+            ledger.append(row)
 
-        edge_extra_rem: dict[tuple[str, str], int] = {}
+        edge_extra_queues: dict[tuple[str, str], list[str]] = {}
         for s, t in sorted((pset - gset).elements()):
             pair = (s, t)
+            policy_reason = None
             if has_gt:
-                if pair not in edge_extra_rem:
-                    if gt_edges_has_sig:
-                        valid_cand = sum(
-                            min(cnt, gt_rel_sig[(cs, ct)])
-                            for (cs, ct), cnt in pset_sig.items()
-                            if cs.split("#", 1)[0] == s and ct.split("#", 1)[0] == t
-                        )
-                    else:
-                        valid_cand = min(pset[pair], gt_rel_stripped[pair])
-                    edge_extra_rem[pair] = max(0, valid_cand - gset[pair])
-                if edge_extra_rem[pair] > 0:
-                    adj = "VERIFIED_GRAPHIFY_OMISSION"
-                    edge_extra_rem[pair] -= 1
+                if pair not in edge_extra_queues:
+                    rec = edge_reconciled[pair]
+                    edge_extra_queues[pair] = (
+                        ["VERIFIED_GRAPHIFY_OMISSION"] * rec["gt_extra"]
+                        + ["AMBIGUOUS_OVERLOAD_UNADJUDICATED"] * rec["ambig_extra"]
+                        + ["CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"] * rec["cand_extra_not_gt"]
+                    )
+                adj = edge_extra_queues[pair].pop(0) if edge_extra_queues[pair] else "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"
+                if adj == "VERIFIED_GRAPHIFY_OMISSION" and rel == "references" and pair in paired_import_type_swaps:
+                    adj = "SEMANTIC_OR_POLICY_DISAGREEMENT"
+                    policy_reason = "cross_relation_import_type_vs_references"
+                if adj == "VERIFIED_GRAPHIFY_OMISSION":
+                    basis = "GT_CORROBORATED_CANDIDATE_EXTRA"
+                    tier = "GT_CORROBORATED_ONLY"
+                elif adj == "SEMANTIC_OR_POLICY_DISAGREEMENT":
+                    basis = adj
+                    tier = "STRUCTURAL_POLICY_DIFF"
+                elif adj == "AMBIGUOUS_OVERLOAD_UNADJUDICATED":
+                    basis = adj
+                    tier = "AMBIGUOUS_UNADJUDICATED"
                 else:
-                    adj = "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"
+                    basis = adj
+                    tier = "GT_CORROBORATED_ONLY"
             else:
                 adj = "UNREVIEWED_CANDIDATE_EXTRA"
+                basis = adj
+                tier = "UNREVIEWED"
             sf = s.split("::", 1)[0]
-            ln = cand["edge_lines"].get((rel, pair)) or ref["edge_lines"].get((rel, pair))
-            ledger.append({
+            cand_ln = cand["edge_lines"].get((rel, pair))
+            ref_ln = ref["edge_lines"].get((rel, pair))
+            ln = cand_ln or ref_ln
+            ev_orig = "candidate_line" if cand_ln else ("graphify_line" if ref_ln else "path_only")
+            row = {
                 "corpus": corpus,
                 "track": "track1b",
                 "kind": "edge",
@@ -841,9 +1106,15 @@ def evaluate_track1(
                 "item": f"{s} -> {t}",
                 "status": "EXTRA_IN_JEV",
                 "adjudication": adj,
+                "adjudication_basis": basis,
+                "verification_tier": tier,
+                "evidence_origin": ev_orig,
                 "rule_id": "R3_FROZEN_RELATION_MAP",
                 "evidence": _fmt_line_evidence(sf, ln),
-            })
+            }
+            if policy_reason:
+                row["policy_reason"] = policy_reason
+            ledger.append(row)
     for rel, dset in sorted(ref["deferred_edges"].items()):
         for s, t in sorted(dset):
             ledger.append({
@@ -854,11 +1125,16 @@ def evaluate_track1(
                 "item": f"{s} -> {t}",
                 "status": "DEFERRED_PHASE3_SCOPE",
                 "adjudication": "DEFERRED_PHASE3_SCOPE",
+                "adjudication_basis": "DEFERRED_PHASE3_SCOPE",
+                "verification_tier": "DEFERRED_SCOPE",
+                "evidence_origin": "path_only",
                 "rule_id": "R4_DEFERRED_PHASE3_CLASSIFICATION",
                 "evidence": s.split("::", 1)[0],
             })
 
     adjudication_counts = dict(sorted(Counter(item["adjudication"] for item in ledger).items()))
+    adjudication_basis_counts = dict(sorted(Counter(item["adjudication_basis"] for item in ledger).items()))
+    verification_tier_counts = dict(sorted(Counter(item["verification_tier"] for item in ledger).items()))
 
     return {
         "schema_version": 1,
@@ -881,6 +1157,13 @@ def evaluate_track1(
             "external_unmapped_edges_count": ref["external_unmapped_edges"],
             "ground_truth_corroboration_used": has_gt,
             "deviation_adjudication_counts": adjudication_counts,
+            "adjudication_basis_counts": adjudication_basis_counts,
+            "verification_tier_counts": verification_tier_counts,
+            "independently_source_verified_defect_count": 0,
+            "legacy_adjudication_compat_note": (
+                "VERIFIED_GRAPHIFY_OMISSION in deviation_adjudication_counts reflects "
+                "verification_tier=GT_CORROBORATED_ONLY for frozen test compatibility."
+            ),
             "symbols": sym_metrics,
             "symbols_by_language": syms_by_lang,
             "edges_by_relation": edge_all_metrics,
@@ -1137,7 +1420,7 @@ def run_self_tests() -> int:
         assert t1_gt["track1b_audited"]["deviation_adjudication_counts"]["VERIFIED_GRAPHIFY_OMISSION"] == 1
 
         # 14. Multiset excess adjudication (excess JEV copy vs GT -> CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH;
-        #     excess Graphify copy vs GT -> VERIFIED_GRAPHIFY_SPURIOUS)
+        #     excess Graphify copy vs GT -> GT_CORROBORATED_GRAPHIFY_EXTRA)
         cand_m = Path(td2) / "cand_m.json"
         ref_m = Path(td2) / "ref_m.json"
         gt_m = Path(td2) / "gt_m.json"
@@ -1168,8 +1451,9 @@ def run_self_tests() -> int:
         adj_m = t1_multi["track1b_audited"]["deviation_adjudication_counts"]
         assert adj_m["VERIFIED_GRAPHIFY_OMISSION"] == 1
         assert adj_m["CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"] == 1
-        assert adj_m["VERIFIED_GRAPHIFY_SPURIOUS"] == 1
-        assert any(d["evidence"] == "a.py:L10" for d in t1_multi["deviation_ledger"])
+        assert adj_m["GT_CORROBORATED_GRAPHIFY_EXTRA"] == 1
+        assert t1_multi["track1b_audited"]["independently_source_verified_defect_count"] == 0
+        assert any(d["evidence"] == "a.py:L10" and d["verification_tier"] == "GT_CORROBORATED_ONLY" for d in t1_multi["deviation_ledger"])
 
         # 15. #sig_hash overload mismatch vs GT must NOT be rewarded as VERIFIED_GRAPHIFY_OMISSION
         cand_s = Path(td2) / "cand_s.json"
@@ -1190,7 +1474,217 @@ def run_self_tests() -> int:
         assert adj_s.get("VERIFIED_GRAPHIFY_OMISSION", 0) == 0
         assert adj_s["CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"] == 1
 
-    emit_bounded({"verdict": "PASS", "mode": "self-test", "checks_passed": 15, "checks_total": 15})
+        # WS1 Check 1: Per-file Rust `::` vs Python/TS `.` normalization in polyglot corpus (is_rust=False)
+        poly_ref = {
+            "nodes": [
+                {"id": "rc", "source_file": "rs/src/lib.rs", "label": "Job"},
+                {"id": "rm", "source_file": "rs/src/lib.rs", "label": ".run()"},
+                {"id": "pc", "source_file": "py/api.py", "label": "Auth"},
+                {"id": "pm", "source_file": "py/api.py", "label": ".check()"},
+            ],
+            "links": [
+                {"source": "rc", "target": "rm", "relation": "method"},
+                {"source": "pc", "target": "pm", "relation": "method"},
+            ],
+        }
+        poly_norm = normalize_graphify_audited(poly_ref, is_rust=False)
+        assert ("rs/src/lib.rs", "Job::run") in poly_norm["symbols"]
+        assert ("py/api.py", "Auth.check") in poly_norm["symbols"]
+
+        # WS1 Check 2: Mixed signed/unsigned GT on same base + single-consumption
+        cand_mix = Path(td2) / "cand_mix.json"
+        ref_mix = Path(td2) / "ref_mix.json"
+        gt_mix = Path(td2) / "gt_mix.json"
+        cand_mix.write_text(json.dumps({
+            "nodes": [
+                {"id": "k1", "source_file": "svc.ts", "start_line": 1, "label": "Svc.run", "sig_hash": "sigA", "language": "typescript"},
+                {"id": "k2", "source_file": "svc.ts", "start_line": 2, "label": "Svc.run", "sig_hash": "sigX", "language": "typescript"},
+            ],
+            "links": [],
+        }))
+        ref_mix.write_text(json.dumps({"nodes": [], "links": []}))
+        gt_mix.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [
+                {"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript"},
+                {"file": "svc.ts", "name": "Svc.run", "language": "typescript"},
+            ],
+            "edges": [],
+        }))
+        t1_mix = evaluate_track1(cand_mix, ref_mix, "ws1_mix", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_mix)
+        adj_mix = t1_mix["track1b_audited"]["deviation_adjudication_counts"]
+        assert adj_mix.get("VERIFIED_GRAPHIFY_OMISSION") == 1
+        assert adj_mix.get("AMBIGUOUS_OVERLOAD_UNADJUDICATED") == 1
+
+        # WS1 Check 3: Symmetric signature-aware omission when JEV emits wrong #sig_hash and Graphify has unsigned match
+        cand_sym_om = Path(td2) / "cand_sym_om.json"
+        ref_sym_om = Path(td2) / "ref_sym_om.json"
+        gt_sym_om = Path(td2) / "gt_sym_om.json"
+        cand_sym_om.write_text(json.dumps({
+            "nodes": [{"id": "k1", "source_file": "svc.ts", "start_line": 1, "label": "Svc.run", "sig_hash": "wrongSig", "language": "typescript"}],
+            "links": [],
+        }))
+        ref_sym_om.write_text(json.dumps({
+            "nodes": [
+                {"id": "r1", "source_file": "svc.ts", "label": "Svc"},
+                {"id": "r2", "source_file": "svc.ts", "label": ".run()"},
+            ],
+            "links": [{"source": "r1", "target": "r2", "relation": "method"}],
+        }))
+        gt_sym_om.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [
+                {"file": "svc.ts", "name": "Svc", "language": "typescript"},
+                {"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript"},
+            ],
+            "edges": [],
+        }))
+        t1_sym_om = evaluate_track1(cand_sym_om, ref_sym_om, "ws1_sym_om", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_sym_om)
+        adj_so = t1_sym_om["track1b_audited"]["deviation_adjudication_counts"]
+        # Graphify's `Svc.run` has MISSING_IN_JEV (0? wait: stripped cand has Svc.run, ref has Svc.run -> 0 diff on Svc.run, Svc is missing in JEV)
+        assert adj_so.get("CANDIDATE_OMISSION_VS_GROUND_TRUTH", 0) >= 1
+
+        # WS1 Check 4: Wrong-signature JEV edge vs Graphify edge -> symmetric CANDIDATE_OMISSION_VS_GROUND_TRUTH
+        cand_eo = Path(td2) / "cand_eo.json"
+        ref_eo = Path(td2) / "ref_eo.json"
+        gt_eo = Path(td2) / "gt_eo.json"
+        cand_eo.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.ts", "label": "go", "language": "typescript"},
+                {"id": "b", "source_file": "b.ts", "label": "Svc.run", "sig_hash": "wrong", "language": "typescript"},
+            ],
+            "links": [
+                {"source": "a", "target": "b", "relation": "calls", "cross_file": True, "language": "typescript"},
+            ],
+        }))
+        ref_eo.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.ts", "label": "go"},
+                {"id": "c", "source_file": "b.ts", "label": "Svc"},
+                {"id": "m1", "source_file": "b.ts", "label": ".run()"},
+                {"id": "m2", "source_file": "b.ts", "label": ".run()"},
+            ],
+            "links": [
+                {"source": "c", "target": "m1", "relation": "method"},
+                {"source": "c", "target": "m2", "relation": "method"},
+                {"source": "a", "target": "m1", "relation": "calls"},
+                {"source": "a", "target": "m2", "relation": "calls"},
+            ],
+        }))
+        gt_eo.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [
+                {"file": "a.ts", "name": "go"},
+                {"file": "b.ts", "name": "Svc.run#sig1"},
+                {"file": "b.ts", "name": "Svc.run#sig2"},
+            ],
+            "edges": [
+                {"source": "a.ts::go", "target": "b.ts::Svc.run#sig1", "relation": "calls", "cross_file": True},
+                {"source": "a.ts::go", "target": "b.ts::Svc.run#sig2", "relation": "calls", "cross_file": True},
+            ],
+        }))
+        t1_eo = evaluate_track1(cand_eo, ref_eo, "ws1_eo", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_eo)
+        assert t1_eo["track1b_audited"]["deviation_adjudication_counts"].get("CANDIDATE_OMISSION_VS_GROUND_TRUTH", 0) >= 1
+
+        # WS1 Check 5: Duplicate edge occurrences + single consumption (1 GT edge backs only 1 extra, 2nd is CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH)
+        cand_dup = Path(td2) / "cand_dup.json"
+        ref_dup = Path(td2) / "ref_dup.json"
+        gt_dup = Path(td2) / "gt_dup.json"
+        cand_dup.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.py", "label": "f", "language": "python"},
+                {"id": "b", "source_file": "b.py", "label": "g", "language": "python"},
+            ],
+            "links": [
+                {"source": "a", "target": "b", "relation": "calls", "cross_file": True, "site_line": 3},
+                {"source": "a", "target": "b", "relation": "calls", "cross_file": True, "site_line": 4},
+            ],
+        }))
+        ref_dup.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.py", "label": "f"},
+                {"id": "b", "source_file": "b.py", "label": "g"},
+            ],
+            "links": [],
+        }))
+        gt_dup.write_text(json.dumps({
+            "language": "python",
+            "symbols": [{"file": "a.py", "name": "f"}, {"file": "b.py", "name": "g"}],
+            "edges": [{"source": "a.py::f", "target": "b.py::g", "relation": "calls", "cross_file": True}],
+        }))
+        t1_dup = evaluate_track1(cand_dup, ref_dup, "ws1_dup", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_dup)
+        adj_dup = t1_dup["track1b_audited"]["deviation_adjudication_counts"]
+        assert adj_dup["VERIFIED_GRAPHIFY_OMISSION"] == 1
+        assert adj_dup["CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH"] == 1
+
+        # WS1 Check 6: Structural semantic/policy disagreement (import type swap + module-vs-symbol + constructor call)
+        cand_pol = Path(td2) / "cand_pol.json"
+        ref_pol = Path(td2) / "ref_pol.json"
+        gt_pol = Path(td2) / "gt_pol.json"
+        cand_pol.write_text(json.dumps({
+            "nodes": [
+                {"id": "m1", "source_file": "a.ts", "label": "<module>", "is_module": True, "language": "typescript"},
+                {"id": "f1", "source_file": "a.ts", "label": "go", "language": "typescript"},
+                {"id": "m2", "source_file": "b.ts", "label": "<module>", "is_module": True, "language": "typescript"},
+                {"id": "t1", "source_file": "b.ts", "label": "Ty", "language": "typescript"},
+                {"id": "c1", "source_file": "b.ts", "label": "Cls", "language": "typescript"},
+                {"id": "cm", "source_file": "b.ts", "label": "Cls.run", "language": "typescript"},
+            ],
+            "links": [
+                {"source": "m1", "target": "t1", "relation": "references", "cross_file": True, "site_line": 1},
+                {"source": "m1", "target": "c1", "relation": "imports_from", "cross_file": True, "site_line": 2},
+                {"source": "f1", "target": "cm", "relation": "calls", "cross_file": True, "site_line": 5},
+            ],
+        }))
+        ref_pol.write_text(json.dumps({
+            "nodes": [
+                {"id": "m1", "source_file": "a.ts", "label": "a.ts"},
+                {"id": "f1", "source_file": "a.ts", "label": "go()"},
+                {"id": "m2", "source_file": "b.ts", "label": "b.ts"},
+                {"id": "t1", "source_file": "b.ts", "label": "Ty"},
+                {"id": "c1", "source_file": "b.ts", "label": "Cls"},
+            ],
+            "links": [
+                {"source": "m1", "target": "t1", "relation": "imports", "source_location": "L1"},
+                {"source": "m1", "target": "m2", "relation": "imports", "source_location": "L2"},
+                {"source": "f1", "target": "c1", "relation": "calls", "source_location": "L5"},
+            ],
+        }))
+        gt_pol.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [
+                {"file": "a.ts", "name": "go"},
+                {"file": "b.ts", "name": "Ty"},
+                {"file": "b.ts", "name": "Cls"},
+                {"file": "b.ts", "name": "Cls.run"},
+            ],
+            "edges": [
+                {"source": "a.ts::<module>", "target": "b.ts::Ty", "relation": "references", "cross_file": True},
+                {"source": "a.ts::<module>", "target": "b.ts::Cls", "relation": "imports_from", "cross_file": True},
+                {"source": "a.ts::go", "target": "b.ts::Cls.run", "relation": "calls", "cross_file": True},
+            ],
+        }))
+        t1_pol = evaluate_track1(cand_pol, ref_pol, "ws1_pol", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_pol)
+        pol_reasons = {d.get("policy_reason") for d in t1_pol["deviation_ledger"] if d.get("policy_reason")}
+        assert pol_reasons == {
+            "cross_relation_import_type_vs_references",
+            "module_vs_symbol_import_granularity",
+            "js_ts_constructor_call_policy",
+        }
+
+        # WS1 Check 7: Verification tier & evidence_origin separation (no independent source claim from GT alone)
+        assert t1_pol["track1b_audited"]["independently_source_verified_defect_count"] == 0
+        assert "STRUCTURAL_POLICY_DIFF" in t1_pol["track1b_audited"]["verification_tier_counts"]
+        assert t1_spur["track1b_audited"]["verification_tier_counts"] == {"UNREVIEWED": 1}
+
+    emit_bounded({
+        "verdict": "PASS",
+        "mode": "self-test",
+        "checks_passed": 15,
+        "checks_total": 15,
+        "ws1_checks_passed": 7,
+        "ws1_checks_total": 7,
+    })
     return 0
 
 
