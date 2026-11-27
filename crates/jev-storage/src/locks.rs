@@ -6,7 +6,7 @@ use crate::StorageError;
 use fd_lock::RwLock;
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -71,6 +71,241 @@ pub struct WorktreeBuildGuard<'a> {
     _process_guard: MutexGuard<'a, ()>,
 }
 
+#[cfg(unix)]
+const MAX_OPENAT_ENOENT_RECOVERY_ATTEMPTS: usize = 4;
+
+#[cfg(unix)]
+trait LockOpenOps {
+    fn fstat_parent(&mut self, parent_fd: RawFd) -> Result<libc::stat, std::io::Error>;
+    fn fstatat_entry(&mut self, parent_fd: RawFd, name_c: &CStr)
+        -> Result<libc::stat, std::io::Error>;
+    fn openat_lock(
+        &mut self,
+        parent_fd: RawFd,
+        name_c: &CStr,
+        flags: libc::c_int,
+        mode: libc::c_uint,
+    ) -> Result<RawFd, std::io::Error>;
+}
+
+#[cfg(unix)]
+struct RealLockOpenOps;
+
+#[cfg(unix)]
+impl LockOpenOps for RealLockOpenOps {
+    fn fstat_parent(&mut self, parent_fd: RawFd) -> Result<libc::stat, std::io::Error> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(parent_fd, &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn fstatat_entry(
+        &mut self,
+        parent_fd: RawFd,
+        name_c: &CStr,
+    ) -> Result<libc::stat, std::io::Error> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                parent_fd,
+                name_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn openat_lock(
+        &mut self,
+        parent_fd: RawFd,
+        name_c: &CStr,
+        flags: libc::c_int,
+        mode: libc::c_uint,
+    ) -> Result<RawFd, std::io::Error> {
+        let raw_fd = if (flags & libc::O_CREAT) != 0 {
+            unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags, mode) }
+        } else {
+            unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags) }
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(raw_fd)
+    }
+}
+
+#[cfg(unix)]
+fn validate_lock_parent_fd<O: LockOpenOps>(
+    parent_fd: RawFd,
+    expected_parent_dev_ino: (u64, u64),
+    uid: libc::uid_t,
+    ops: &mut O,
+) -> Result<libc::stat, StorageError> {
+    let st = ops.fstat_parent(parent_fd).map_err(StorageError::Io)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(StorageError::UnsafePath(
+            "lock parent descriptor is not a directory".to_string(),
+        ));
+    }
+    if st.st_uid != uid || (st.st_mode & 0o077) != 0 {
+        return Err(StorageError::UnsafePath(
+            "lock parent directory has unsafe ownership or permissions".to_string(),
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_dev as u64, st.st_ino as u64) != expected_parent_dev_ino {
+        return Err(StorageError::UnsafePath(
+            "lock parent descriptor dev/ino mismatch".to_string(),
+        ));
+    }
+    Ok(st)
+}
+
+#[cfg(unix)]
+fn check_strict_stat_metadata(
+    file_name: &OsStr,
+    uid: libc::uid_t,
+    entry_uid: u32,
+    entry_mode: u32,
+    entry_nlink: u64,
+    entry_size: i64,
+    max_bytes: Option<u64>,
+) -> Result<(), StorageError> {
+    if entry_uid != uid {
+        return Err(StorageError::UnsafePath(format!(
+            "build.lock '{}' is not owned by current user",
+            file_name.to_string_lossy()
+        )));
+    }
+    if (entry_mode & 0o077) != 0 {
+        return Err(StorageError::UnsafePath(format!(
+            "build.lock '{}' has unsafe permissions {:o}",
+            file_name.to_string_lossy(),
+            entry_mode
+        )));
+    }
+    if entry_nlink != 1 {
+        return Err(StorageError::UnsafePath(format!(
+            "build.lock '{}' has unexpected link count {}",
+            file_name.to_string_lossy(),
+            entry_nlink
+        )));
+    }
+    if let Some(limit) = max_bytes {
+        let size_u64 = u64::try_from(entry_size).map_err(|_| {
+            StorageError::InvalidInput(format!(
+                "build.lock '{}' has negative size {}",
+                file_name.to_string_lossy(),
+                entry_size
+            ))
+        })?;
+        if size_u64 > limit {
+            return Err(StorageError::InvalidInput(format!(
+                "build.lock '{}' exceeds max size {} bytes ({})",
+                file_name.to_string_lossy(),
+                limit,
+                size_u64
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn map_openat_non_enoent(file_name: &OsStr, err: std::io::Error) -> StorageError {
+    if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+        StorageError::UnsafePath(format!(
+            "build.lock '{}' is a symlink or non-regular path",
+            file_name.to_string_lossy()
+        ))
+    } else {
+        StorageError::Io(err)
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn open_lock_fd_in_dir_with_ops<O: LockOpenOps>(
+    parent_fd: RawFd,
+    expected_parent_dev_ino: (u64, u64),
+    file_name: &OsStr,
+    name_c: &CStr,
+    uid: libc::uid_t,
+    enforce_strict_lock_meta: bool,
+    max_bytes: Option<u64>,
+    ops: &mut O,
+) -> Result<RawFd, StorageError> {
+    let _ = validate_lock_parent_fd(parent_fd, expected_parent_dev_ino, uid, ops)?;
+
+    let create_flags = libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let existing_flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let create_mode = 0o600 as libc::c_uint;
+
+    let orig_err = match ops.openat_lock(parent_fd, name_c, create_flags, create_mode) {
+        Ok(fd) => return Ok(fd),
+        Err(e) => e,
+    };
+
+    if orig_err.raw_os_error() != Some(libc::ENOENT) {
+        return Err(map_openat_non_enoent(file_name, orig_err));
+    }
+
+    for _ in 0..MAX_OPENAT_ENOENT_RECOVERY_ATTEMPTS {
+        let pst = validate_lock_parent_fd(parent_fd, expected_parent_dev_ino, uid, ops)?;
+        if pst.st_nlink == 0 {
+            return Err(StorageError::UnsafePath(
+                "lock parent directory has been unlinked".to_string(),
+            ));
+        }
+
+        match ops.fstatat_entry(parent_fd, name_c) {
+            Ok(est) => {
+                if (est.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(StorageError::UnsafePath(format!(
+                        "build.lock '{}' is not a regular file",
+                        file_name.to_string_lossy()
+                    )));
+                }
+                if enforce_strict_lock_meta {
+                    #[allow(clippy::unnecessary_cast)]
+                    check_strict_stat_metadata(
+                        file_name,
+                        uid,
+                        est.st_uid as u32,
+                        est.st_mode as u32,
+                        est.st_nlink as u64,
+                        est.st_size as i64,
+                        max_bytes,
+                    )?;
+                }
+                match ops.openat_lock(parent_fd, name_c, existing_flags, 0) {
+                    Ok(fd) => return Ok(fd),
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                    Err(e) => return Err(map_openat_non_enoent(file_name, e)),
+                }
+            }
+            Err(st_err) => {
+                if st_err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(map_openat_non_enoent(file_name, st_err));
+                }
+                match ops.openat_lock(parent_fd, name_c, create_flags, create_mode) {
+                    Ok(fd) => return Ok(fd),
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                    Err(e) => return Err(map_openat_non_enoent(file_name, e)),
+                }
+            }
+        }
+    }
+
+    Err(StorageError::Io(orig_err))
+}
+
 impl WorktreeBuildLock {
     #[cfg(unix)]
     pub(crate) fn open_in_dir(
@@ -79,6 +314,25 @@ impl WorktreeBuildLock {
         file_name: &OsStr,
         enforce_strict_lock_meta: bool,
         max_bytes: Option<u64>,
+    ) -> Result<(WorktreeBuildLockHandle, (u64, u64)), StorageError> {
+        Self::open_in_dir_with_ops(
+            parent_fd,
+            expected_parent_dev_ino,
+            file_name,
+            enforce_strict_lock_meta,
+            max_bytes,
+            &mut RealLockOpenOps,
+        )
+    }
+
+    #[cfg(unix)]
+    fn open_in_dir_with_ops<O: LockOpenOps>(
+        parent_fd: RawFd,
+        expected_parent_dev_ino: (u64, u64),
+        file_name: &OsStr,
+        enforce_strict_lock_meta: bool,
+        max_bytes: Option<u64>,
+        ops: &mut O,
     ) -> Result<(WorktreeBuildLockHandle, (u64, u64)), StorageError> {
         if file_name.is_empty() || file_name == "." || file_name == ".." {
             return Err(StorageError::UnsafePath(
@@ -92,50 +346,19 @@ impl WorktreeBuildLock {
             ));
         }
 
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(parent_fd, &mut st) } != 0 {
-            return Err(StorageError::Io(std::io::Error::last_os_error()));
-        }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            return Err(StorageError::UnsafePath(
-                "lock parent descriptor is not a directory".to_string(),
-            ));
-        }
         let uid = unsafe { libc::geteuid() };
-        if st.st_uid != uid || (st.st_mode & 0o077) != 0 {
-            return Err(StorageError::UnsafePath(
-                "lock parent directory has unsafe ownership or permissions".to_string(),
-            ));
-        }
-        #[allow(clippy::unnecessary_cast)]
-        if (st.st_dev as u64, st.st_ino as u64) != expected_parent_dev_ino {
-            return Err(StorageError::UnsafePath(
-                "lock parent descriptor dev/ino mismatch".to_string(),
-            ));
-        }
-
         let name_c = CString::new(name_bytes)
             .map_err(|_| StorageError::UnsafePath("build.lock name contains NUL".to_string()))?;
-        let raw_fd = unsafe {
-            libc::openat(
-                parent_fd,
-                name_c.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP)
-                || err.raw_os_error() == Some(libc::ENOTDIR)
-            {
-                return Err(StorageError::UnsafePath(format!(
-                    "build.lock '{}' is a symlink or non-regular path",
-                    file_name.to_string_lossy()
-                )));
-            }
-            return Err(StorageError::Io(err));
-        }
+        let raw_fd = open_lock_fd_in_dir_with_ops(
+            parent_fd,
+            expected_parent_dev_ino,
+            file_name,
+            &name_c,
+            uid,
+            enforce_strict_lock_meta,
+            max_bytes,
+            ops,
+        )?;
         let file = unsafe { File::from_raw_fd(raw_fd) };
         let meta = file.metadata()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -367,5 +590,340 @@ mod tests {
 
         let err = WorktreeBuildLock::open(&layout.lock_file).err().unwrap();
         assert!(matches!(err, StorageError::UnsafePath(_)));
+    }
+
+    struct ScriptedLockOpenOps {
+        parent_stats: std::collections::VecDeque<Result<libc::stat, std::io::Error>>,
+        entry_stats: std::collections::VecDeque<Result<libc::stat, std::io::Error>>,
+        open_calls: std::collections::VecDeque<Result<RawFd, std::io::Error>>,
+        fstat_parent_count: usize,
+        fstatat_entry_count: usize,
+        observed_open_flags: Vec<(libc::c_int, libc::c_uint)>,
+    }
+
+    impl ScriptedLockOpenOps {
+        fn new() -> Self {
+            Self {
+                parent_stats: std::collections::VecDeque::new(),
+                entry_stats: std::collections::VecDeque::new(),
+                open_calls: std::collections::VecDeque::new(),
+                fstat_parent_count: 0,
+                fstatat_entry_count: 0,
+                observed_open_flags: Vec::new(),
+            }
+        }
+    }
+
+    impl LockOpenOps for ScriptedLockOpenOps {
+        fn fstat_parent(&mut self, _parent_fd: RawFd) -> Result<libc::stat, std::io::Error> {
+            self.fstat_parent_count += 1;
+            self.parent_stats.pop_front().expect("unexpected fstat_parent")
+        }
+
+        fn fstatat_entry(
+            &mut self,
+            _parent_fd: RawFd,
+            _name_c: &CStr,
+        ) -> Result<libc::stat, std::io::Error> {
+            self.fstatat_entry_count += 1;
+            self.entry_stats.pop_front().expect("unexpected fstatat_entry")
+        }
+
+        fn openat_lock(
+            &mut self,
+            _parent_fd: RawFd,
+            _name_c: &CStr,
+            flags: libc::c_int,
+            mode: libc::c_uint,
+        ) -> Result<RawFd, std::io::Error> {
+            self.observed_open_flags.push((flags, mode));
+            self.open_calls.pop_front().expect("unexpected openat_lock")
+        }
+    }
+
+    fn make_stat(dev: u64, ino: u64, mode: u32, uid: u32, nlink: u64, size: i64) -> libc::stat {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_dev = dev as _;
+        st.st_ino = ino as _;
+        st.st_mode = mode as _;
+        st.st_uid = uid as _;
+        st.st_nlink = nlink as _;
+        st.st_size = size as _;
+        st
+    }
+
+    #[test]
+    fn pub01_primary_success_performs_zero_recovery_calls() {
+        let uid = unsafe { libc::geteuid() };
+        let mut ops = ScriptedLockOpenOps::new();
+        ops.parent_stats
+            .push_back(Ok(make_stat(10, 20, libc::S_IFDIR as u32 | 0o700, uid, 2, 0)));
+        ops.open_calls.push_back(Ok(42));
+        let name_c = CString::new("build.lock").unwrap();
+
+        let fd = open_lock_fd_in_dir_with_ops(
+            3,
+            (10, 20),
+            OsStr::new("build.lock"),
+            &name_c,
+            uid,
+            true,
+            Some(1024),
+            &mut ops,
+        )
+        .unwrap();
+        assert_eq!(fd, 42);
+        assert_eq!(ops.fstat_parent_count, 1);
+        assert_eq!(ops.fstatat_entry_count, 0);
+        assert_eq!(ops.observed_open_flags.len(), 1);
+        assert_ne!(ops.observed_open_flags[0].0 & libc::O_CREAT, 0);
+    }
+
+    #[test]
+    fn pub01_enoent_recovers_via_existing_entry_without_o_creat_and_preserves_mutex_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_pub01_existing").unwrap();
+        let anchored = layout.ensure_dirs_anchored().unwrap();
+        std::fs::write(&layout.lock_file, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&layout.lock_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let h_raw = WorktreeBuildLock::open(&layout.lock_file).unwrap();
+
+        let real_fd = {
+            let mut real_ops = RealLockOpenOps;
+            let name_c = CString::new("build.lock").unwrap();
+            real_ops
+                .openat_lock(
+                    anchored.worktree_handle().as_raw_fd(),
+                    &name_c,
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0,
+                )
+                .unwrap()
+        };
+
+        let uid = unsafe { libc::geteuid() };
+        let (dev, ino) = anchored.dev_ino();
+        let mut ops = ScriptedLockOpenOps::new();
+        ops.parent_stats
+            .push_back(Ok(make_stat(dev, ino, libc::S_IFDIR as u32 | 0o700, uid, 3, 0)));
+        ops.open_calls
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        ops.parent_stats
+            .push_back(Ok(make_stat(dev, ino, libc::S_IFDIR as u32 | 0o700, uid, 3, 0)));
+        ops.entry_stats
+            .push_back(Ok(make_stat(dev, 999, libc::S_IFREG as u32 | 0o600, uid, 1, 0)));
+        ops.open_calls.push_back(Ok(real_fd));
+
+        let (h_dir, _) = WorktreeBuildLock::open_in_dir_with_ops(
+            anchored.worktree_handle().as_raw_fd(),
+            (dev, ino),
+            OsStr::new("build.lock"),
+            true,
+            Some(1024 * 1024),
+            &mut ops,
+        )
+        .unwrap();
+        assert_eq!(ops.fstat_parent_count, 2);
+        assert_eq!(ops.fstatat_entry_count, 1);
+        assert_eq!(ops.observed_open_flags.len(), 2);
+        assert_eq!(ops.observed_open_flags[1].0 & libc::O_CREAT, 0);
+        assert_eq!(h_raw.process_mutex_ptr(), h_dir.process_mutex_ptr());
+    }
+
+    #[test]
+    fn pub01_enoent_recovers_via_bounded_creation_retry_and_exhausts_at_bound() {
+        let uid = unsafe { libc::geteuid() };
+        let parent_ok = make_stat(10, 20, libc::S_IFDIR as u32 | 0o700, uid, 2, 0);
+        let name_c = CString::new("build.lock").unwrap();
+
+        // Creation retry succeeds on 2nd recovery attempt
+        let mut ops = ScriptedLockOpenOps::new();
+        ops.parent_stats.push_back(Ok(parent_ok));
+        ops.open_calls
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        ops.parent_stats.push_back(Ok(parent_ok));
+        ops.entry_stats
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        ops.open_calls
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        ops.parent_stats.push_back(Ok(parent_ok));
+        ops.entry_stats
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        ops.open_calls.push_back(Ok(77));
+
+        let fd = open_lock_fd_in_dir_with_ops(
+            3,
+            (10, 20),
+            OsStr::new("build.lock"),
+            &name_c,
+            uid,
+            true,
+            Some(1024),
+            &mut ops,
+        )
+        .unwrap();
+        assert_eq!(fd, 77);
+        assert_eq!(ops.observed_open_flags.len(), 3);
+        assert_ne!(ops.observed_open_flags[2].0 & libc::O_CREAT, 0);
+
+        // Exhaustion after MAX_OPENAT_ENOENT_RECOVERY_ATTEMPTS preserves original ENOENT
+        let mut ex = ScriptedLockOpenOps::new();
+        ex.parent_stats.push_back(Ok(parent_ok));
+        ex.open_calls
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        for _ in 0..MAX_OPENAT_ENOENT_RECOVERY_ATTEMPTS {
+            ex.parent_stats.push_back(Ok(parent_ok));
+            ex.entry_stats
+                .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+            ex.open_calls
+                .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        }
+        let err = open_lock_fd_in_dir_with_ops(
+            3,
+            (10, 20),
+            OsStr::new("build.lock"),
+            &name_c,
+            uid,
+            true,
+            Some(1024),
+            &mut ex,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StorageError::Io(ref e) if e.raw_os_error() == Some(libc::ENOENT)));
+        assert_eq!(
+            ex.observed_open_flags.len(),
+            1 + MAX_OPENAT_ENOENT_RECOVERY_ATTEMPTS
+        );
+    }
+
+    #[test]
+    fn pub01_rejects_unrelated_errors_unsafe_entries_invalid_parent_and_closes_post_open_fd() {
+        let uid = unsafe { libc::geteuid() };
+        let parent_ok = make_stat(10, 20, libc::S_IFDIR as u32 | 0o700, uid, 2, 0);
+        let name_c = CString::new("build.lock").unwrap();
+
+        // Unrelated EACCES -> zero retries
+        let mut ops_eacces = ScriptedLockOpenOps::new();
+        ops_eacces.parent_stats.push_back(Ok(parent_ok));
+        ops_eacces
+            .open_calls
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::EACCES)));
+        let err = open_lock_fd_in_dir_with_ops(
+            3,
+            (10, 20),
+            OsStr::new("build.lock"),
+            &name_c,
+            uid,
+            true,
+            Some(1024),
+            &mut ops_eacces,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StorageError::Io(ref e) if e.raw_os_error() == Some(libc::EACCES)));
+        assert_eq!(ops_eacces.fstatat_entry_count, 0);
+
+        // Unlinked parent during recovery (st_nlink == 0)
+        let mut ops_unlinked = ScriptedLockOpenOps::new();
+        ops_unlinked.parent_stats.push_back(Ok(parent_ok));
+        ops_unlinked
+            .open_calls
+            .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+        ops_unlinked
+            .parent_stats
+            .push_back(Ok(make_stat(10, 20, libc::S_IFDIR as u32 | 0o700, uid, 0, 0)));
+        assert!(matches!(
+            open_lock_fd_in_dir_with_ops(
+                3,
+                (10, 20),
+                OsStr::new("build.lock"),
+                &name_c,
+                uid,
+                true,
+                Some(1024),
+                &mut ops_unlinked,
+            ),
+            Err(StorageError::UnsafePath(_))
+        ));
+
+        // Strict metadata rejections at fstatat before opening: symlink, bad perms, nlink=2, oversize
+        let bad_entries = [
+            (make_stat(10, 99, libc::S_IFLNK as u32 | 0o777, uid, 1, 0), true),
+            (make_stat(10, 99, libc::S_IFREG as u32 | 0o644, uid, 1, 0), true),
+            (make_stat(10, 99, libc::S_IFREG as u32 | 0o600, uid, 2, 0), true),
+            (make_stat(10, 99, libc::S_IFREG as u32 | 0o600, uid + 1, 1, 0), true),
+            (make_stat(10, 99, libc::S_IFREG as u32 | 0o600, uid, 1, 2048), false),
+        ];
+        for (est, is_unsafe) in bad_entries {
+            let mut ops = ScriptedLockOpenOps::new();
+            ops.parent_stats.push_back(Ok(parent_ok));
+            ops.open_calls
+                .push_back(Err(std::io::Error::from_raw_os_error(libc::ENOENT)));
+            ops.parent_stats.push_back(Ok(parent_ok));
+            ops.entry_stats.push_back(Ok(est));
+            let res = open_lock_fd_in_dir_with_ops(
+                3,
+                (10, 20),
+                OsStr::new("build.lock"),
+                &name_c,
+                uid,
+                true,
+                Some(1024),
+                &mut ops,
+            );
+            if is_unsafe {
+                assert!(matches!(res, Err(StorageError::UnsafePath(_))));
+            } else {
+                assert!(matches!(res, Err(StorageError::InvalidInput(_))));
+            }
+            assert_eq!(ops.observed_open_flags.len(), 1, "must reject before opening");
+        }
+
+        // Post-open validation failure closes opened fd cleanly (EBADF on F_GETFD)
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_pub01_fd_close").unwrap();
+        let anchored = layout.ensure_dirs_anchored().unwrap();
+        std::fs::write(&layout.lock_file, b"too-big").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&layout.lock_file, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        let real_fd = RealLockOpenOps
+            .openat_lock(
+                anchored.worktree_handle().as_raw_fd(),
+                &name_c,
+                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap();
+        let (dev, ino) = anchored.dev_ino();
+        let mut ops_close = ScriptedLockOpenOps::new();
+        ops_close
+            .parent_stats
+            .push_back(Ok(make_stat(dev, ino, libc::S_IFDIR as u32 | 0o700, uid, 3, 0)));
+        ops_close.open_calls.push_back(Ok(real_fd));
+        let err = WorktreeBuildLock::open_in_dir_with_ops(
+            anchored.worktree_handle().as_raw_fd(),
+            (dev, ino),
+            OsStr::new("build.lock"),
+            true,
+            Some(1024),
+            &mut ops_close,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, StorageError::UnsafePath(_)));
+        let fd_rc = unsafe { libc::fcntl(real_fd, libc::F_GETFD) };
+        assert_eq!(fd_rc, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
     }
 }
