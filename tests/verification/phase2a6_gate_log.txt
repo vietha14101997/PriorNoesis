@@ -1,0 +1,2446 @@
+=== JEV Suite v2.0 Phase 2A.6 Checkpoint F Verification Gate ===
+timestamp_utc: 2026-11-27T09:26:11Z
+git_head_sha: 890b8c680f03c93fea723b8ba1bc14ea6026a30d
+git_tree_sha: 1c0f70fd38f6f7c00f634768e23c97fb67031fc7
+JEV_REQUIRE_EXTERNAL_FIXTURES: 1
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo: cargo 1.100.0 (3acc79c0c 2026-11-05)
+clippy: clippy 0.1.100 (0ef1bc3860 2026-11-09)
+cargo_deny: cargo-deny 0.22.1
+
+[CMD 0/13 PREBIND_WS5_ZIP] python3 -c '
+import hashlib, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    print(f"ERROR: missing --ws5-zip: {p}", file=sys.stderr); sys.exit(1)
+got = hashlib.sha256(p.read_bytes()).hexdigest()
+exp = "e2f878f1fe6653950943ba0f9912ef14b3b980eebb324ea14898ced2dbfa6f8a"
+if got != exp:
+    print(f"ERROR: WS5 zip sha256 mismatch: {got} != {exp}", file=sys.stderr); sys.exit(1)
+print(f"WS5_ZIP_SHA256_OK: {got}")
+' "/Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/ws5_final_acceptance_evidence.zip"
+WS5_ZIP_SHA256_OK: e2f878f1fe6653950943ba0f9912ef14b3b980eebb324ea14898ced2dbfa6f8a
+[CMD 0/13 PREBIND_MEM01_ZIP] python3 -c '
+import hashlib, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    print(f"ERROR: missing --mem01-zip: {p}", file=sys.stderr); sys.exit(1)
+got = hashlib.sha256(p.read_bytes()).hexdigest()
+exp = "381dc92fdbf64cbd30705c35f11ad337546b930f6e2d9ba8ac48371e85c398d6"
+if got != exp:
+    print(f"ERROR: MEM01 zip sha256 mismatch: {got} != {exp}", file=sys.stderr); sys.exit(1)
+print(f"MEM01_ZIP_SHA256_OK: {got}")
+' "/Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/ws4_mem01_final_diagnostic_evidence.zip"
+MEM01_ZIP_SHA256_OK: 381dc92fdbf64cbd30705c35f11ad337546b930f6e2d9ba8ac48371e85c398d6
+--- [1/13] Annotated Historical Git Tag & Source Lineage Verification (Read-Only) ---
+[CMD 1/13 S01_TAGS_AND_LINEAGE] python3 - <<'PY'
+from __future__ import annotations
+import subprocess, sys
+
+expected_tags = [
+    ('v2.0-phase2a1-accepted', '401474af8b8bfb7840fa60da52ecc0f6dab62517', '9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f', '63940c15474b02f06a39d06de0e6ad28d260da34'),
+    ('v2.0-phase2a2-accepted', 'a67dd64192e0c761edf09ac321a9a62364956380', '611048678f966fdbcd0aeffba066e88b0a6091db', '919fae9b1fad2e395eec29b2e11e62ac68e2acfb'),
+    ('v2.0-phase2a3-accepted', 'b38eee8eab5f32e6f7662eab56f014d36401a3b1', '92c0855731a88977079642dd24bea952c62c09a5', '5454f0da933513a4a074a323eded50ce951283fc'),
+    ('v2.0-phase2a4-accepted', '020f2bf4f51459b732acfc45d5f028671b3d73e9', '84d40823c0f371eb79ea1dd521e2165904ff86c0', '02e479258809435dcf5836e3c01ff9229f4d0cdf'),
+    ('v2.0-phase2a5-accepted', 'b10ee4a1b6e45cb15f197aea5f7de944fc818dd9', '009bca3c5253bde86a0b62bda35f98b828e3a55c', 'd0a7b21894c859fa21e8644f51e4a9e4475e1ec8'),
+]
+
+for tag, exp_obj, exp_commit, exp_evidence in expected_tags:
+    obj_type = subprocess.check_output(['git', 'cat-file', '-t', f'refs/tags/{tag}'], text=True).strip()
+    if obj_type != 'tag':
+        print(f'ERROR: {tag} is {obj_type}, expected annotated tag', file=sys.stderr)
+        sys.exit(1)
+    obj_sha = subprocess.check_output(['git', 'rev-parse', f'refs/tags/{tag}'], text=True).strip()
+    peeled = subprocess.check_output(['git', 'rev-parse', f'{tag}^{{commit}}'], text=True).strip()
+    body = subprocess.check_output(['git', 'cat-file', '-p', obj_sha], text=True)
+    if obj_sha != exp_obj or peeled != exp_commit or exp_evidence not in body:
+        print(f'ERROR: {tag} mismatch: obj={obj_sha} peeled={peeled}', file=sys.stderr)
+        sys.exit(1)
+    print(f'TAG_OK: {tag} obj={obj_sha} peeled={peeled} evidence={exp_evidence}')
+
+cand_sha = 'f4d41bce23c755d03cedcf1a99bb2b803594c19d'
+cand_tree = '64a0180a11f9b2741fa3860dccf73386dd4bb3aa'
+subprocess.check_call(['git', 'merge-base', '--is-ancestor', cand_sha, 'HEAD'])
+actual_cand_tree = subprocess.check_output(['git', 'rev-parse', f'{cand_sha}^{{tree}}'], text=True).strip()
+if actual_cand_tree != cand_tree:
+    print(f'ERROR: candidate tree mismatch {actual_cand_tree} != {cand_tree}', file=sys.stderr)
+    sys.exit(1)
+tag2a6 = subprocess.run(['git', 'rev-parse', '--verify', 'refs/tags/v2.0-phase2a6-accepted'], capture_output=True, text=True)
+print(f'SOURCE_CANDIDATE_OK: {cand_sha} tree={actual_cand_tree} | v2.0-phase2a6-accepted_present={tag2a6.returncode == 0}')
+PY
+TAG_OK: v2.0-phase2a1-accepted obj=401474af8b8bfb7840fa60da52ecc0f6dab62517 peeled=9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f evidence=63940c15474b02f06a39d06de0e6ad28d260da34
+TAG_OK: v2.0-phase2a2-accepted obj=a67dd64192e0c761edf09ac321a9a62364956380 peeled=611048678f966fdbcd0aeffba066e88b0a6091db evidence=919fae9b1fad2e395eec29b2e11e62ac68e2acfb
+TAG_OK: v2.0-phase2a3-accepted obj=b38eee8eab5f32e6f7662eab56f014d36401a3b1 peeled=92c0855731a88977079642dd24bea952c62c09a5 evidence=5454f0da933513a4a074a323eded50ce951283fc
+TAG_OK: v2.0-phase2a4-accepted obj=020f2bf4f51459b732acfc45d5f028671b3d73e9 peeled=84d40823c0f371eb79ea1dd521e2165904ff86c0 evidence=02e479258809435dcf5836e3c01ff9229f4d0cdf
+TAG_OK: v2.0-phase2a5-accepted obj=b10ee4a1b6e45cb15f197aea5f7de944fc818dd9 peeled=009bca3c5253bde86a0b62bda35f98b828e3a55c evidence=d0a7b21894c859fa21e8644f51e4a9e4475e1ec8
+SOURCE_CANDIDATE_OK: f4d41bce23c755d03cedcf1a99bb2b803594c19d tree=64a0180a11f9b2741fa3860dccf73386dd4bb3aa | v2.0-phase2a6-accepted_present=False
+
+--- [2/13] Workspace, Tier 1A & 5 Isolated-Feature Test Matrix (P2A6-T40, P2A6-T42, D2 C01/C02/C03/C07..C11) ---
+[CMD 2/13 C01_WORKSPACE_TESTS] cargo test --offline --workspace --tests
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+   Compiling jev-client v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-client)
+   Compiling jev-hooks v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-hooks)
+   Compiling jev-memory v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-memory)
+   Compiling jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
+   Compiling jev-anchor v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-anchor)
+   Compiling jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
+   Compiling jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.76s
+     Running unittests src/lib.rs (target/debug/build/jev-anchor/70729e05d4d9e2b1/out/jev_anchor-70729e05d4d9e2b1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/jev-cli/b503f64871a46c7a/out/jev-b503f64871a46c7a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contract_v1_anchor_hooks.rs (target/debug/build/jev-cli/2b6ad466ba1d52e2/out/contract_v1_anchor_hooks-2b6ad466ba1d52e2)
+
+running 4 tests
+test adaptive_meter_4_tier_and_audit_fail_closed_on_refusal ... ok
+test devin_2_5s_dedup_and_codex_5s_compact_dedup ... ok
+test worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones ... ok
+test antigravity_posttooluse_queues_pending_and_preinvocation_flushes_with_checkpoint ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
+
+     Running tests/migration_and_storage.rs (target/debug/build/jev-cli/2b1bbb1c6f7d845c/out/migration_and_storage-2b1bbb1c6f7d845c)
+
+running 5 tests
+test lock_contention_on_cache_db_fails_open_under_40ms ... ok
+test v1_migration_idempotency_and_post_cutover_online_backup ... ok
+test cache_wipe_never_loses_memory_shards_or_manual_capsules ... ok
+test partial_migration_failure_and_rebind_rollback_via_durable_journal ... ok
+test v1_to_v2_migration_recall_e2e_multi_shard_rebind_and_scoped_rollback ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+     Running tests/phase1_soak_and_latency.rs (target/debug/build/jev-cli/602200308acb383a/out/phase1_soak_and_latency-602200308acb383a)
+
+running 1 test
+test hook_cli_latency_p95_under_50ms_and_16_thread_soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.97s
+
+     Running tests/phase2a2_unified_resolver.rs (target/debug/build/jev-cli/b1d9ad7b23a37487/out/phase2a2_unified_resolver-b1d9ad7b23a37487)
+
+running 11 tests
+test p2a2_ast_v2_version_compatibility_enforced_before_durable_write_and_on_read ... ok
+test p2a2_ordinal_discriminator_refused_as_durable_identity_on_write_verify_and_upgrade ... ok
+test p2a2_doctor_relocation_uses_ast_v2_and_preserves_anchor_id_and_updates_canonical_key ... ok
+test p2a2_anchor_pin_verification_and_hook_file_recall_use_unified_resolver ... ok
+test p2a2_h1_rebind_rollback_restores_null_nonnull_and_legacy_journal ... ok
+test p2a2_h2_strict_canonical_identity_transitions_mismatch_malformed_and_contradictory_sig ... ok
+test p2a2_overload_and_property_disambiguation_and_ambiguous_fail_closed ... ok
+test p2a2_python_ast_v2_remember_recall_invariance_mutation_and_parse_error ... ok
+test p2a2_single_buffer_legacy_upgrade_preserves_anchor_id_and_fails_closed_on_drift_or_error ... ok
+test p2a2_h3_upgrade_legacy_anchors_row_level_cas_prevents_stale_overwrite ... ok
+test p2a2_h4_cpython_v133_legacy_migration_and_upgrade_e2e ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.16s
+
+     Running unittests src/lib.rs (target/debug/build/jev-client/87b91271f4df1541/out/jev_client-87b91271f4df1541)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contract_v1_jev_client.rs (target/debug/build/jev-client/35ab070ca5799c54/out/contract_v1_jev_client-35ab070ca5799c54)
+
+running 11 tests
+test budget_config_loads_toml_and_env_and_fails_closed_on_invalid ... ok
+test budget_fail_closed_on_db_error_timeout_unknown_missing_usage_and_per_attempt_retry ... ok
+test circuit_breaker_trips_redacts_secret_and_resets_on_verify ... ok
+test budget_sql_error_fails_closed_and_4xx_without_usage_holds_unknown ... ok
+test budget_in_flight_ttl_expiry_transitions_to_unknown_and_settle_is_idempotent ... ok
+test outbound_policy_matrix_r2_01_to_r2_07_and_r05 ... ok
+test policy_before_cache_blocks_even_warm_cache_and_scrubs_secrets ... ok
+test read_box_compact_format_batch_and_session_identity_precedence ... ok
+test request_aware_validator_fails_closed_strips_unrequested_and_marks_partial_degraded ... ok
+test request_aware_validator_full_6_case_matrix ... ok
+test retry_after_above_five_seconds_honored_up_to_cap ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running unittests src/lib.rs (target/debug/build/jev-core/6f2323deae6bd995/out/jev_core-6f2323deae6bd995)
+
+running 5 tests
+test tests::exit_codes_match_v133_contract ... ok
+test tests::estimate_tokens_matches_v133 ... ok
+test paths::tests::home_as_workspace_routes_cache_outside_home ... ok
+test secrets::tests::scrubs_api_keys_and_bearer_tokens ... ok
+test git::tests::p2a4_t30_worktree_id_and_real_git_oid_variants ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+     Running unittests src/lib.rs (target/debug/build/jev-graph/3635543f7df2000e/out/jev_graph-3635543f7df2000e)
+
+running 34 tests
+test ir_cache::w2_bench_tests::w2_isolated_hydrate_compute_bench ... ignored
+test leiden::tests::checked_i128_overflow_fails_closed ... ok
+test leiden::tests::empty_singleton_and_disconnected_topologies ... ok
+test ast_v2::tests::p2a5_t14_sig_hash_64_to_128_collision_expansion_and_duplicate_ordinal ... ok
+test ir::tests::p1_ir_01_postcondition_mixed_generation_b1_07_counterexample ... ok
+test leiden::tests::community_modularity_contrib_delta_matches_full_modularity ... ok
+test leiden::tests::traag_fig2_bridge_graph_remains_connected ... ok
+test leiden::tests::split_oversized_admits_barbell_and_rejects_clique_and_star ... ok
+test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test leiden::tests::small_graph_matches_exact_brute_force_oracle ... ok
+test csr::tests::p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections ... ok
+test python_ir::tests::c3_mro_cross_file_cycle_exercises_cyclic_branch ... ok
+test leiden::tests::dense_vec_leiden_matches_btreemap_reference_across_edge_cases ... ok
+test rust_ir::tests::ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles ... ok
+test ast_v2::tests::ws4_a1_rust_ast_v2_d_matches_recursive_oracle_and_bounds_buffer ... ok
+test rust_ir::tests::ws4_a2_v04_mixed_failure_retry_parity_and_panic_join ... ok
+test rust_lang::tests::ws4_a1_rust_lang_extraction_preserves_malformed_nested_and_oversized ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
+test unified::isolated_feature_runtime_tests::p2a5_isolated_feature_runtime_matrix ... ok
+test workspace_ir::tests::p2a5_t24_failed_apply_changes_rolls_back_graph_builders_and_manifests ... ok
+test rust_ir::tests::ws4_a2_c01_incremental_report_compatibility ... ok
+test workspace_ir::tests::ws1_double_colon_paths_rejected_before_mutation_without_rollback ... ok
+test workspace_ir::tests::ws1_fast_delta_outcomes_committed_post_check_rollback_and_recovery ... ok
+test workspace_ir::tests::ws1_partition_owned_waiter_canonicalization_and_disjointness ... ok
+test workspace_ir::tests::ws1_rust_foreign_src_trait_impl_guard_and_regression ... ok
+test workspace_ir::tests::ws1_validation_rollback_fallback_restores_exact_state ... ok
+test workspace_ir::tests::ws1_warm_cache_hydration_fast_delta_and_rollback ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
+test workspace_ir::tests::ws1_fast_delta_32_vs_33_touched_boundary ... ok
+test rust_ir::tests::ws4_a2_layer1_t36_exact_observations_and_idle_workers ... ok
+test publish::tests::anchored_publish_cold_warm_reuse_and_symlink_rejection ... ok
+test rust_ir::tests::ws4_d2_v03_complete_6file_observed_active_workers_and_equivalence ... ok
+test rust_ir::tests::ws4_a2_v03_schedule_and_task_order_determinism ... ok
+test publish::tests::ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock ... ok
+
+test result: ok. 33 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.88s
+
+     Running tests/csr_generation_publication.rs (target/debug/build/jev-graph/1cf762ddfca39790/out/csr_generation_publication-1cf762ddfca39790)
+
+running 26 tests
+test crash_child_helper_entrypoint ... ok
+test multi_process_lock_child_entrypoint ... ok
+test p2a4_h5_r1_path_kind_capability_consistency_and_empty_postings ... ok
+test p2a4_h5_module_node_and_posting_target_validation ... ok
+test p2a4_t01_byte_for_byte_determinism ... ok
+test p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot ... ok
+test p2a4_t04_t05_t06_checked_limits_utf8_truncation_quantization_and_oid ... ok
+test p2a4_t07_t08_t10_t11_t12_t23_t29_layer_isolated_corruption_and_non_circular_framing ... ok
+test p2a4_h3_scanner_rejects_symlink_parent_root_toctou_and_path_collisions ... ok
+test p2a4_t13_expanded_graph_ir_validator ... ok
+test p2a4_h4_r1_symlinked_cache_ancestor_rejected ... ok
+test p2a4_h4_owned_view_parity_permissions_and_bounded_reads ... ok
+test p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc ... ok
+test p2a4_t09_manifest_tampering_and_path_traversal ... ok
+test p2a4_t20_unreadable_file_and_dir_fail_closed ... ok
+test p2a4_t21_t27_symlink_fifo_and_deterministic_toctou_mutation ... ok
+test p2a4_t22_builder_apply_changes_failure_atomicity ... ok
+test p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen ... ok
+test p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries ... ok
+test p2a4_t19_bounded_pre_post_snapshot_consistency_retries ... ok
+test p2a4_t24_fast_exit_noop_and_corrupt_missing_snapshot_recovery ... ok
+test p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable ... ok
+test p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults ... ok
+test p2a4_t26_concurrent_post_lock_gc_vs_newer_writer_interleaving ... ok
+
+running 1 test
+
+running 1 test
+test multi_process_lock_child_entrypoint ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.03s
+
+test multi_process_lock_child_entrypoint ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.03s
+
+test p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30 ... ok
+test p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.12s
+
+     Running tests/graph_ir_cross_file.rs (target/debug/build/jev-graph/db3e7d4b3285a034/out/graph_ir_cross_file-db3e7d4b3285a034)
+
+running 15 tests
+test p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed ... ok
+test p2a3_determinism_across_file_ordering ... ok
+test p2a3_imports_relative_aliases_reexports_wildcards_and_cycles ... ok
+test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
+test p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports ... ok
+test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
+test p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation ... ok
+test p2a3_inheritance_mro_super_self_and_overloads ... ok
+test p2a3_p1_ir_01_conservative_invalidation_and_mutation_tests ... ok
+test p2a3_python_auth_golden_ground_truth_and_provenance ... ok
+test p2a3_h5_conditional_reexport_and_wildcard_fail_closed ... ok
+test p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression ... ok
+test p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle ... ok
+test p2a3_h7_recursive_unresolved_wildcard_and_direct_wildcard_closure ... ok
+test p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.04s
+
+     Running tests/phase2a5_multilang.rs (target/debug/build/jev-graph/6452b2a27687cb62/out/phase2a5_multilang-6452b2a27687cb62)
+
+running 16 tests
+test p2a5_t09_t10_t11_rust_ast_v2_attrs_impl_raw_strings_and_parse_isolation ... ok
+test p2a5_t05_t06_ts_js_ast_v2_comments_pragmas_decorators_exports_directives ... ok
+test p2a5_ast_v2_epoch1_golden_lock ... ok
+test p2a5_t07_t08_jsx_literal_fidelity_and_parse_error_isolation ... ok
+test p2a5_t12_t13_t14_canonical_identity_overloads_traits_and_collisions ... ok
+test p2a5_t17_t18_ts_js_profiles_t17_precedence_and_wildcards ... ok
+test p2a5_t19_rust_mini_ground_truth_and_macro_argument_call ... ok
+test p2a5_h3_r1_normalized_alias_occupancy_and_collisions ... ok
+test p2a5_t16_ts_service_ground_truth_and_inferred_dispatch ... ok
+test p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros ... ok
+test p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality ... ok
+test p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence ... ok
+test p2a5_t15_r1_same_target_legacy_proof_and_no_silent_downgrade ... ok
+test p2a5_t25_t26_t27_t28_polyglot_publish_owned_mmap_parity_abi_v1_and_dirty_sig_v2 ... ok
+test p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism ... ok
+test p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+     Running tests/phase2a6_incremental_cache_leiden.rs (target/debug/build/jev-graph/b3c9daf6202a1ead/out/phase2a6_incremental_cache_leiden-b3c9daf6202a1ead)
+
+running 59 tests
+test checkpoint_b_w1_tests::p2a6_b2_t05_rust_alias_cfg_impl_visibility_path_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b1_deep_chain_and_unproven_closure_fallback ... ok
+test checkpoint_b_w1_tests::p2a6_b1_mixed_gen_multi_round_deps_ts_py_rust ... ok
+test checkpoint_b_w1_tests::p2a6_b2_t06b_ts_wildcard_barrel_and_rust_path_glob ... ok
+test checkpoint_b_w1_tests::p2a6_b2_t11_manifest_add_modify_remove_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b2_truthful_counters_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b2_atomic_rollback_all_four_builders ... ok
+test checkpoint_b_w1_tests::p2a6_b1_factory_body_swap_same_exports_ts_and_py ... ok
+test checkpoint_b_w1_tests::p2a6_t01_ts_js_body_only_edit_and_comment_control ... ok
+test checkpoint_b_w1_tests::p2a6_t01b_positional_provenance_negative_waiter_multihop_deps ... ok
+test checkpoint_b_w1_tests::p2a6_t02_rust_body_only_edit_and_p1_ir_01_control ... ok
+test checkpoint_b_w1_tests::p2a6_t03_ts_class_method_rename_and_overload_sig_hash ... ok
+test checkpoint_b_w1_tests::p2a6_t04_ts_reexport_alias_and_import_rename ... ok
+test checkpoint_b_w1_tests::p2a6_t05_rust_path_pub_use_alias_cfg_impl_mutations ... ok
+test checkpoint_b_w1_tests::p2a6_t06_transitive_3hop_factory_chain_and_p1_ir_01_postcondition_rollback ... ok
+test checkpoint_b_w1_tests::p2a6_t06b_ts_js_and_rust_path_glob_use_visibility_and_fallback ... ok
+test checkpoint_b_w1_tests::p2a6_t07_rust_inherent_shadowing_trait_and_p1_ir_01 ... ok
+test checkpoint_b_w1_tests::p2a6_t08_parse_error_mid_edit_and_recovery_all_langs ... ok
+test checkpoint_b_w1_tests::p2a6_t09_ts_js_ambiguity_injection_barrel_and_js_ext_mapping ... ok
+test checkpoint_b_w1_tests::p2a6_t10_rust_e0761_ambiguity_orphan_recovery_and_multihop_use ... ok
+test checkpoint_b_w1_tests::p2a6_t11_manifest_matrix_zero_source_reparses ... ok
+test checkpoint_b_w1_tests::p2a6_t12_cross_language_25_step_fuzz_reversed_order_and_atomic_rollback ... ok
+test checkpoint_c_w2_tests::p2a6_c3_dir_sync_failed_skips_ir_cache_write_and_preserves_publish_outcome ... ok
+test checkpoint_c_w2_tests::p2a6_t13_warm_reopen_1_file_ts_and_rust_edit_zero_unchanged_reparses ... ok
+test checkpoint_c_w2_tests::p2a6_t14_t09b_publish_symlink_and_perm_attacks_fail_closed ... ok
+test checkpoint_c_w2_tests::p2a6_t15_10_field_compatibility_mismatch_matrix ... ok
+test checkpoint_c_w2_tests::p2a6_t16_same_mtime_same_size_content_mutation_clock_skew ... ok
+test checkpoint_c_w2_tests::p2a6_t17_sqlite_file_corruption_matrix ... ok
+test checkpoint_c_w2_tests::p2a6_t18_per_blob_corruption_and_semantic_tampering ... ok
+test checkpoint_c_w2_tests::p2a6_t19_offline_delete_add_manifest_drift_zero_orphans ... ok
+test checkpoint_c_w2_tests::p2a6_t20_interrupted_publish_and_post_commit_cache_faults ... ok
+test checkpoint_c_w2_tests::p2a6_t21_t18b_external_lock_contention_bounded_and_no_reset ... ok
+test checkpoint_c_w2_tests::p2a6_t22_adr002_wipe_cache_invariance ... ok
+test checkpoint_c_w2_tests::p2a6_t37_single_wt_fd_reader_open_security_and_gc_retry ... ok
+test checkpoint_c_w2_tests::p2a6_t38b_prealloc_caps_corrupt_rkyv_blake3_whole_state_recovery ... ok
+test checkpoint_d_w3_tests::p2a6_d1_csr_lowering_rejects_invalid_community_assignments ... ok
+test checkpoint_d_w3_tests::p2a6_t24_pathological_graph_topologies_and_oversized_split ... ok
+test checkpoint_d_w3_tests::p2a6_t25_traag_fig2_bridge_node_refinement_connectivity_counterexample ... ok
+test checkpoint_d_w3_tests::p2a6_e_closure_csr_reference_acceptance_and_rejection_equivalence ... ok
+test checkpoint_d_w3_tests::p2a6_e_closure_workspace_fast_path_atomicity_and_recovery ... ok
+test checkpoint_d_w3_tests::p2a6_e_remed_v3_stale_snapshot_and_cache_invalidation_for_js_heritage ... ok
+test checkpoint_d_w3_tests::p2a6_e_remed_workspace_delta_merge_equivalence_and_rollback ... ok
+test checkpoint_d_w3_tests::p2a6_t14b_tmp_corrupt_and_inode_swap_rejected_before_rename ... ok
+test checkpoint_d_w3_tests::p2a6_t21b_i128_leiden_self_loops_overflow_brute_force_oracle_and_cumulative_hysteresis ... ok
+test checkpoint_d_w3_tests::p2a6_t23_leiden_determinism_and_permutation_invariance ... ok
+test checkpoint_d_w3_tests::p2a6_t26_csr_6stage_validation_and_owned_mmap_community_parity ... ok
+test checkpoint_d_w3_tests::p2a6_t27_phase2a5_v2_to_phase2a6_v3_manifest_upgrade ... ok
+test p2a6_t36_polyglot_equivalence_and_counts ... ok
+test checkpoint_d_w3_tests::p2a6_t28_community_5pct_edge_delta_and_corrupt_community_blob_recovery ... ok
+test p2a6_t36_rust_single_parse_and_macro_reuse ... ok
+test checkpoint_d_w3_tests::p2a6_t29_disconnect_under_5pct_safety_guard ... ok
+test checkpoint_d_w3_tests::p2a6_t38_adr003_5_crash_recovery_scenarios_with_ir_cache_and_leiden ... ok
+test checkpoint_d_w3_tests::p2a6_ws4_d1_v4_incompatible_active_reader_and_writer_recovery ... ok
+test p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache ... ok
+test checkpoint_d_w3_tests::p2a6_ws4_d1_v4_to_v5_constructed_rust_trait_impl_upgrade ... ok
+test p2a6_t36_js_single_parse_equivalence ... ok
+test p2a6_t36_python_single_parse_and_ast_v2_lock ... ok
+test p2a6_t36_ts_single_parse_equivalence ... ok
+test p2a6_ws4_a2_v03_production_equivalence_communities_and_cache ... ok
+
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.29s
+
+     Running tests/phase2a6_parity.rs (target/debug/build/jev-graph/77cd233a75caffee/out/phase2a6_parity-77cd233a75caffee)
+
+running 8 tests
+test p2a6_e2_near_linear_majority_vote_equivalence_proof ... ok
+test p2a6_t33_mutation_and_adversarial_parity_suite ... ok
+test p2a6_e1_js_jsx_class_heritage_regression ... ok
+test p2a6_e1_py_service_pre_post_oversized_split_diagnosis ... ok
+test p2a6_t35_t28b_comparator_anti_gaming_and_threshold_integrity ... ok
+test p2a6_t30_track2_exhaustive_tier1a_4langs_4relations ... ok
+test p2a6_t32_community_partition_parity_pairwise_f1_and_ari ... ok
+test p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112 ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.05s
+
+     Running tests/python_ast_v2.rs (target/debug/build/jev-graph/c8754f7952342cb1/out/python_ast_v2-c8754f7952342cb1)
+
+running 16 tests
+test mutation_py_return_type_swap_changes_ast_v2_and_resolution_fp ... ok
+test mutation_py_indent_shift_changes_ast_v2_fingerprint ... ok
+test mutation_syntax_error_mid_edit_is_verification_unavailable ... ok
+test p1_ir_01_conservative_resolution_metadata_marker ... ok
+test extracts_python_auth_golden_fixture_symbols_and_capability ... ok
+test epoch_and_family_mismatch_returns_verification_unavailable ... ok
+test p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity ... ok
+test p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects ... ok
+test ast_v2_invariance_comments_formatting_docstrings_and_sensitivity_pragmas_decorators_framing ... ok
+test p0_ast_01_r1_whitespace_only_literals_and_formatting_policy ... ok
+test p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace ... ok
+test vg_2a1_01_differential_symbol_parity_python_auth_ground_truth_and_graphify ... ok
+test scope_resolution_legb_nested_containers_overloads_and_ambiguity ... ok
+test p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys ... ok
+test vg_2a1_01_differential_symbol_parity_v133_scripts_against_graphify ... ok
+test real_world_v133_python_scripts_parse_cleanly_and_deterministically ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+     Running unittests src/lib.rs (target/debug/build/jev-hooks/a7fde77ccdb85ca9/out/jev_hooks-a7fde77ccdb85ca9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/jev-judgment/b731da6b8b8c0624/out/jev_judgment-b731da6b8b8c0624)
+
+running 3 tests
+test readers::tests::noul_band_is_fail_closed ... ok
+test readers::tests::request_aware_choice_and_score_bounds ... ok
+test linter::tests::unpaired_choice_warns_until_paired_with_noul ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/debug/build/jev-locate/4ef73e97aad9abb6/out/jev_locate-4ef73e97aad9abb6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/jev-memory/ba779f61e2bff881/out/jev_memory-ba779f61e2bff881)
+
+running 1 test
+test tests::decay_matches_v133_half_lives ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/contract_v1_memory.rs (target/debug/build/jev-memory/d30198ea6dfff356/out/contract_v1_memory-d30198ea6dfff356)
+
+running 9 tests
+test indexed_recall_scales_across_200_shards_with_conflict_partners ... ok
+test multi_anchor_partial_removal_and_doctor_relocation ... ok
+test forget_and_prune_bump_namespace_revision ... ok
+test two_shards_same_symbol_no_anchor_id_collision_and_relocation_preserves_anchor_id ... ok
+test concurrent_namespace_cas_detects_opposing_polarity_and_preserves_conflict_group ... ok
+test cross_worktree_sharing_and_git_evidence_merge_rename_ancestry ... ok
+test hook_file_recall_fail_open_without_lifecycle_tracked_and_dedups_when_tracked ... ok
+test jev_contradiction_does_not_supersede_tentative_and_import_downgrades_unverified ... ok
+test unified_write_gate_checks_empty_store_and_single_call_with_candidates ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.62s
+
+     Running unittests src/lib.rs (target/debug/build/jev-storage/1aa364fbdb6f222b/out/jev_storage-1aa364fbdb6f222b)
+
+running 13 tests
+test ir_cache_db::reset_probe_classification_tests::only_not_a_database_and_database_corrupt_are_recoverable_corruption ... ok
+test locks::tests::pub01_enoent_recovers_via_bounded_creation_retry_and_exhausts_at_bound ... ok
+test graph_store::tests::manifest_path_traversal_and_size_rejected ... ok
+test locks::tests::pub01_primary_success_performs_zero_recovery_calls ... ok
+test locks::tests::pub01_rejects_unrelated_errors_unsafe_entries_invalid_parent_and_closes_post_open_fd ... ok
+test cache_db::tests::ws2_silent_hook_bucket_total_checked_conversion_boundaries ... ok
+test locks::tests::pub01_enoent_recovers_via_existing_entry_without_o_creat_and_preserves_mutex_identity ... ok
+test locks::tests::process_mutex_identity_matches_across_aliases_and_open_in_dir ... ok
+test graph_store::tests::anchored_layout_validates_paths_aliases_and_rejects_symlinks ... ok
+test graph_store::tests::gc_abort_on_invalid_manifest_and_simulated_sharing_violation ... ok
+test locks::tests::rejects_symlink_and_non_regular_lock_file ... ok
+test ir_cache_db::reset_probe_classification_tests::anchored_cache_lock_identity_security_and_guard_binding ... ok
+test locks::tests::mixed_entry_same_process_serialization ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/phase2a6_ir_cache_security.rs (target/debug/build/jev-storage/296123d66e1f5d72/out/phase2a6_ir_cache_security-296123d66e1f5d72)
+
+running 11 tests
+test p2a6_c1_reset_probe_fails_closed_on_non_corruption_errors ... ok
+test p2a6_c1_wrong_worktree_guard_rejected_across_all_lifecycle_ops ... ok
+test p2a6_t37_worktree_dir_handle_single_walk_security_parity ... ok
+test p2a6_c2_unsafe_reset_bypass_and_safe_corrupt_reset ... ok
+test p2a6_t38b_storage_preallocation_caps_rejected_before_blob_alloc ... ok
+test p2a6_t09b_t14_ir_cache_symlink_hardlink_fifo_and_perm_attacks_fail_closed ... ok
+test p2a6_c2_checked_sqlite_integer_boundaries_reject_overflow_and_negatives ... ok
+test p2a6_c2_posix_fcntl_lock_preservation_across_same_process_open_and_cross_process_probe ... ok
+test p2a6_c1_deterministic_open_close_reset_lifecycle_interleavings ... ok
+test p2a6_c1_active_wal_reader_same_process_and_cross_process_bypass_reset ... ok
+test p2a6_t18b_concurrent_wal_contention_bounded_and_no_reset ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running unittests src/lib.rs (target/debug/build/jev-symbol/e88e4a647bb8ecd3/out/jev_symbol-e88e4a647bb8ecd3)
+
+running 3 tests
+test legacy_v1::tests::missing_or_mismatched_saved_fp_returns_verification_unavailable ... ok
+test legacy_v1::tests::symbol_resolver_uses_explicit_code_root_and_detects_ambiguity ... ok
+test legacy_v1::tests::brace_fingerprint_ignores_comments_and_unrelated_functions ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[CMD 2/13 C02_JEV_GRAPH_TIER1A_TESTS] cargo test --offline -p jev-graph --features tier1a-langs --tests
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.84s
+     Running unittests src/lib.rs (target/debug/build/jev-graph/1159ad8dbbc029fb/out/jev_graph-1159ad8dbbc029fb)
+
+running 34 tests
+test ir_cache::w2_bench_tests::w2_isolated_hydrate_compute_bench ... ignored
+test leiden::tests::checked_i128_overflow_fails_closed ... ok
+test leiden::tests::empty_singleton_and_disconnected_topologies ... ok
+test leiden::tests::community_modularity_contrib_delta_matches_full_modularity ... ok
+test ast_v2::tests::p2a5_t14_sig_hash_64_to_128_collision_expansion_and_duplicate_ordinal ... ok
+test ir::tests::p1_ir_01_postcondition_mixed_generation_b1_07_counterexample ... ok
+test leiden::tests::traag_fig2_bridge_graph_remains_connected ... ok
+test leiden::tests::small_graph_matches_exact_brute_force_oracle ... ok
+test leiden::tests::split_oversized_admits_barbell_and_rejects_clique_and_star ... ok
+test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test csr::tests::p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections ... ok
+test python_ir::tests::c3_mro_cross_file_cycle_exercises_cyclic_branch ... ok
+test leiden::tests::dense_vec_leiden_matches_btreemap_reference_across_edge_cases ... ok
+test rust_ir::tests::ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles ... ok
+test ast_v2::tests::ws4_a1_rust_ast_v2_d_matches_recursive_oracle_and_bounds_buffer ... ok
+test rust_ir::tests::ws4_a2_v04_mixed_failure_retry_parity_and_panic_join ... ok
+test rust_lang::tests::ws4_a1_rust_lang_extraction_preserves_malformed_nested_and_oversized ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
+test rust_ir::tests::ws4_a2_c01_incremental_report_compatibility ... ok
+test workspace_ir::tests::p2a5_t24_failed_apply_changes_rolls_back_graph_builders_and_manifests ... ok
+test unified::isolated_feature_runtime_tests::p2a5_isolated_feature_runtime_matrix ... ok
+test workspace_ir::tests::ws1_double_colon_paths_rejected_before_mutation_without_rollback ... ok
+test workspace_ir::tests::ws1_fast_delta_outcomes_committed_post_check_rollback_and_recovery ... ok
+test workspace_ir::tests::ws1_partition_owned_waiter_canonicalization_and_disjointness ... ok
+test workspace_ir::tests::ws1_rust_foreign_src_trait_impl_guard_and_regression ... ok
+test workspace_ir::tests::ws1_validation_rollback_fallback_restores_exact_state ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
+test workspace_ir::tests::ws1_warm_cache_hydration_fast_delta_and_rollback ... ok
+test rust_ir::tests::ws4_a2_layer1_t36_exact_observations_and_idle_workers ... ok
+test workspace_ir::tests::ws1_fast_delta_32_vs_33_touched_boundary ... ok
+test publish::tests::anchored_publish_cold_warm_reuse_and_symlink_rejection ... ok
+test rust_ir::tests::ws4_d2_v03_complete_6file_observed_active_workers_and_equivalence ... ok
+test rust_ir::tests::ws4_a2_v03_schedule_and_task_order_determinism ... ok
+test publish::tests::ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock ... ok
+
+test result: ok. 33 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.97s
+
+     Running tests/csr_generation_publication.rs (target/debug/build/jev-graph/a564d08e0ec8c0c6/out/csr_generation_publication-a564d08e0ec8c0c6)
+
+running 26 tests
+test multi_process_lock_child_entrypoint ... ok
+test crash_child_helper_entrypoint ... ok
+test p2a4_h5_r1_path_kind_capability_consistency_and_empty_postings ... ok
+test p2a4_h5_module_node_and_posting_target_validation ... ok
+test p2a4_t01_byte_for_byte_determinism ... ok
+test p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot ... ok
+test p2a4_t04_t05_t06_checked_limits_utf8_truncation_quantization_and_oid ... ok
+test p2a4_t07_t08_t10_t11_t12_t23_t29_layer_isolated_corruption_and_non_circular_framing ... ok
+test p2a4_h3_scanner_rejects_symlink_parent_root_toctou_and_path_collisions ... ok
+test p2a4_t13_expanded_graph_ir_validator ... ok
+test p2a4_h4_owned_view_parity_permissions_and_bounded_reads ... ok
+test p2a4_h4_r1_symlinked_cache_ancestor_rejected ... ok
+test p2a4_t09_manifest_tampering_and_path_traversal ... ok
+test p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc ... ok
+test p2a4_t20_unreadable_file_and_dir_fail_closed ... ok
+test p2a4_t21_t27_symlink_fifo_and_deterministic_toctou_mutation ... ok
+test p2a4_t22_builder_apply_changes_failure_atomicity ... ok
+test p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen ... ok
+test p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries ... ok
+test p2a4_t19_bounded_pre_post_snapshot_consistency_retries ... ok
+test p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable ... ok
+test p2a4_t24_fast_exit_noop_and_corrupt_missing_snapshot_recovery ... ok
+test p2a4_t26_concurrent_post_lock_gc_vs_newer_writer_interleaving ... ok
+test p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults ... ok
+
+running 1 test
+
+running 1 test
+test multi_process_lock_child_entrypoint ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.03s
+
+test multi_process_lock_child_entrypoint ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.03s
+
+test p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30 ... ok
+test p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.28s
+
+     Running tests/graph_ir_cross_file.rs (target/debug/build/jev-graph/6f2ac7a4eb675650/out/graph_ir_cross_file-6f2ac7a4eb675650)
+
+running 15 tests
+test p2a3_determinism_across_file_ordering ... ok
+test p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed ... ok
+test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
+test p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports ... ok
+test p2a3_imports_relative_aliases_reexports_wildcards_and_cycles ... ok
+test p2a3_inheritance_mro_super_self_and_overloads ... ok
+test p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation ... ok
+test p2a3_p1_ir_01_conservative_invalidation_and_mutation_tests ... ok
+test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
+test p2a3_python_auth_golden_ground_truth_and_provenance ... ok
+test p2a3_h5_conditional_reexport_and_wildcard_fail_closed ... ok
+test p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression ... ok
+test p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle ... ok
+test p2a3_h7_recursive_unresolved_wildcard_and_direct_wildcard_closure ... ok
+test p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.15s
+
+     Running tests/phase2a5_multilang.rs (target/debug/build/jev-graph/108f9f33b5560c9a/out/phase2a5_multilang-108f9f33b5560c9a)
+
+running 16 tests
+test p2a5_t05_t06_ts_js_ast_v2_comments_pragmas_decorators_exports_directives ... ok
+test p2a5_t09_t10_t11_rust_ast_v2_attrs_impl_raw_strings_and_parse_isolation ... ok
+test p2a5_t07_t08_jsx_literal_fidelity_and_parse_error_isolation ... ok
+test p2a5_ast_v2_epoch1_golden_lock ... ok
+test p2a5_t12_t13_t14_canonical_identity_overloads_traits_and_collisions ... ok
+test p2a5_h3_r1_normalized_alias_occupancy_and_collisions ... ok
+test p2a5_t17_t18_ts_js_profiles_t17_precedence_and_wildcards ... ok
+test p2a5_t16_ts_service_ground_truth_and_inferred_dispatch ... ok
+test p2a5_t19_rust_mini_ground_truth_and_macro_argument_call ... ok
+test p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros ... ok
+test p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality ... ok
+test p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence ... ok
+test p2a5_t15_r1_same_target_legacy_proof_and_no_silent_downgrade ... ok
+test p2a5_t25_t26_t27_t28_polyglot_publish_owned_mmap_parity_abi_v1_and_dirty_sig_v2 ... ok
+test p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism ... ok
+test p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+     Running tests/phase2a6_incremental_cache_leiden.rs (target/debug/build/jev-graph/7cd7dee9b2cac7f9/out/phase2a6_incremental_cache_leiden-7cd7dee9b2cac7f9)
+
+running 59 tests
+test checkpoint_b_w1_tests::p2a6_b2_t11_manifest_add_modify_remove_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b1_factory_body_swap_same_exports_ts_and_py ... ok
+test checkpoint_b_w1_tests::p2a6_b2_t06b_ts_wildcard_barrel_and_rust_path_glob ... ok
+test checkpoint_b_w1_tests::p2a6_b2_truthful_counters_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b2_atomic_rollback_all_four_builders ... ok
+test checkpoint_b_w1_tests::p2a6_b1_mixed_gen_multi_round_deps_ts_py_rust ... ok
+test checkpoint_b_w1_tests::p2a6_b2_t05_rust_alias_cfg_impl_visibility_path_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b1_deep_chain_and_unproven_closure_fallback ... ok
+test checkpoint_b_w1_tests::p2a6_t01_ts_js_body_only_edit_and_comment_control ... ok
+test checkpoint_b_w1_tests::p2a6_t01b_positional_provenance_negative_waiter_multihop_deps ... ok
+test checkpoint_b_w1_tests::p2a6_t02_rust_body_only_edit_and_p1_ir_01_control ... ok
+test checkpoint_b_w1_tests::p2a6_t03_ts_class_method_rename_and_overload_sig_hash ... ok
+test checkpoint_b_w1_tests::p2a6_t04_ts_reexport_alias_and_import_rename ... ok
+test checkpoint_b_w1_tests::p2a6_t05_rust_path_pub_use_alias_cfg_impl_mutations ... ok
+test checkpoint_b_w1_tests::p2a6_t06_transitive_3hop_factory_chain_and_p1_ir_01_postcondition_rollback ... ok
+test checkpoint_b_w1_tests::p2a6_t06b_ts_js_and_rust_path_glob_use_visibility_and_fallback ... ok
+test checkpoint_b_w1_tests::p2a6_t07_rust_inherent_shadowing_trait_and_p1_ir_01 ... ok
+test checkpoint_b_w1_tests::p2a6_t08_parse_error_mid_edit_and_recovery_all_langs ... ok
+test checkpoint_b_w1_tests::p2a6_t09_ts_js_ambiguity_injection_barrel_and_js_ext_mapping ... ok
+test checkpoint_b_w1_tests::p2a6_t10_rust_e0761_ambiguity_orphan_recovery_and_multihop_use ... ok
+test checkpoint_b_w1_tests::p2a6_t11_manifest_matrix_zero_source_reparses ... ok
+test checkpoint_b_w1_tests::p2a6_t12_cross_language_25_step_fuzz_reversed_order_and_atomic_rollback ... ok
+test checkpoint_c_w2_tests::p2a6_c3_dir_sync_failed_skips_ir_cache_write_and_preserves_publish_outcome ... ok
+test checkpoint_c_w2_tests::p2a6_t13_warm_reopen_1_file_ts_and_rust_edit_zero_unchanged_reparses ... ok
+test checkpoint_c_w2_tests::p2a6_t14_t09b_publish_symlink_and_perm_attacks_fail_closed ... ok
+test checkpoint_c_w2_tests::p2a6_t15_10_field_compatibility_mismatch_matrix ... ok
+test checkpoint_c_w2_tests::p2a6_t16_same_mtime_same_size_content_mutation_clock_skew ... ok
+test checkpoint_c_w2_tests::p2a6_t17_sqlite_file_corruption_matrix ... ok
+test checkpoint_c_w2_tests::p2a6_t18_per_blob_corruption_and_semantic_tampering ... ok
+test checkpoint_c_w2_tests::p2a6_t19_offline_delete_add_manifest_drift_zero_orphans ... ok
+test checkpoint_c_w2_tests::p2a6_t20_interrupted_publish_and_post_commit_cache_faults ... ok
+test checkpoint_c_w2_tests::p2a6_t21_t18b_external_lock_contention_bounded_and_no_reset ... ok
+test checkpoint_c_w2_tests::p2a6_t22_adr002_wipe_cache_invariance ... ok
+test checkpoint_c_w2_tests::p2a6_t37_single_wt_fd_reader_open_security_and_gc_retry ... ok
+test checkpoint_c_w2_tests::p2a6_t38b_prealloc_caps_corrupt_rkyv_blake3_whole_state_recovery ... ok
+test checkpoint_d_w3_tests::p2a6_d1_csr_lowering_rejects_invalid_community_assignments ... ok
+test checkpoint_d_w3_tests::p2a6_t24_pathological_graph_topologies_and_oversized_split ... ok
+test checkpoint_d_w3_tests::p2a6_t25_traag_fig2_bridge_node_refinement_connectivity_counterexample ... ok
+test checkpoint_d_w3_tests::p2a6_e_closure_csr_reference_acceptance_and_rejection_equivalence ... ok
+test checkpoint_d_w3_tests::p2a6_e_closure_workspace_fast_path_atomicity_and_recovery ... ok
+test checkpoint_d_w3_tests::p2a6_e_remed_v3_stale_snapshot_and_cache_invalidation_for_js_heritage ... ok
+test checkpoint_d_w3_tests::p2a6_e_remed_workspace_delta_merge_equivalence_and_rollback ... ok
+test checkpoint_d_w3_tests::p2a6_t14b_tmp_corrupt_and_inode_swap_rejected_before_rename ... ok
+test checkpoint_d_w3_tests::p2a6_t21b_i128_leiden_self_loops_overflow_brute_force_oracle_and_cumulative_hysteresis ... ok
+test checkpoint_d_w3_tests::p2a6_t23_leiden_determinism_and_permutation_invariance ... ok
+test checkpoint_d_w3_tests::p2a6_t26_csr_6stage_validation_and_owned_mmap_community_parity ... ok
+test checkpoint_d_w3_tests::p2a6_t27_phase2a5_v2_to_phase2a6_v3_manifest_upgrade ... ok
+test p2a6_t36_polyglot_equivalence_and_counts ... ok
+test checkpoint_d_w3_tests::p2a6_t28_community_5pct_edge_delta_and_corrupt_community_blob_recovery ... ok
+test p2a6_t36_rust_single_parse_and_macro_reuse ... ok
+test checkpoint_d_w3_tests::p2a6_t29_disconnect_under_5pct_safety_guard ... ok
+test checkpoint_d_w3_tests::p2a6_t38_adr003_5_crash_recovery_scenarios_with_ir_cache_and_leiden ... ok
+test checkpoint_d_w3_tests::p2a6_ws4_d1_v4_incompatible_active_reader_and_writer_recovery ... ok
+test p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache ... ok
+test checkpoint_d_w3_tests::p2a6_ws4_d1_v4_to_v5_constructed_rust_trait_impl_upgrade ... ok
+test p2a6_t36_js_single_parse_equivalence ... ok
+test p2a6_t36_python_single_parse_and_ast_v2_lock ... ok
+test p2a6_t36_ts_single_parse_equivalence ... ok
+test p2a6_ws4_a2_v03_production_equivalence_communities_and_cache ... ok
+
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.56s
+
+     Running tests/phase2a6_parity.rs (target/debug/build/jev-graph/926e95ef85af4db8/out/phase2a6_parity-926e95ef85af4db8)
+
+running 8 tests
+test p2a6_e2_near_linear_majority_vote_equivalence_proof ... ok
+test p2a6_t33_mutation_and_adversarial_parity_suite ... ok
+test p2a6_e1_js_jsx_class_heritage_regression ... ok
+test p2a6_e1_py_service_pre_post_oversized_split_diagnosis ... ok
+test p2a6_t35_t28b_comparator_anti_gaming_and_threshold_integrity ... ok
+test p2a6_t30_track2_exhaustive_tier1a_4langs_4relations ... ok
+test p2a6_t32_community_partition_parity_pairwise_f1_and_ari ... ok
+test p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112 ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.08s
+
+     Running tests/python_ast_v2.rs (target/debug/build/jev-graph/866d09f6cba6a1cf/out/python_ast_v2-866d09f6cba6a1cf)
+
+running 16 tests
+test mutation_py_indent_shift_changes_ast_v2_fingerprint ... ok
+test mutation_py_return_type_swap_changes_ast_v2_and_resolution_fp ... ok
+test mutation_syntax_error_mid_edit_is_verification_unavailable ... ok
+test epoch_and_family_mismatch_returns_verification_unavailable ... ok
+test ast_v2_invariance_comments_formatting_docstrings_and_sensitivity_pragmas_decorators_framing ... ok
+test p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects ... ok
+test p1_ir_01_conservative_resolution_metadata_marker ... ok
+test extracts_python_auth_golden_fixture_symbols_and_capability ... ok
+test p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity ... ok
+test p0_ast_01_r1_whitespace_only_literals_and_formatting_policy ... ok
+test p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace ... ok
+test vg_2a1_01_differential_symbol_parity_python_auth_ground_truth_and_graphify ... ok
+test p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys ... ok
+test scope_resolution_legb_nested_containers_overloads_and_ambiguity ... ok
+test vg_2a1_01_differential_symbol_parity_v133_scripts_against_graphify ... ok
+test real_world_v133_python_scripts_parse_cleanly_and_deterministically ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+[CMD 2/13 C03_JEV_STORAGE_TESTS] cargo test --offline -p jev-storage
+   Compiling jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.57s
+     Running unittests src/lib.rs (target/debug/build/jev-storage/dc702f3f481e5cb0/out/jev_storage-dc702f3f481e5cb0)
+
+running 13 tests
+test ir_cache_db::reset_probe_classification_tests::only_not_a_database_and_database_corrupt_are_recoverable_corruption ... ok
+test locks::tests::pub01_enoent_recovers_via_bounded_creation_retry_and_exhausts_at_bound ... ok
+test graph_store::tests::manifest_path_traversal_and_size_rejected ... ok
+test locks::tests::pub01_primary_success_performs_zero_recovery_calls ... ok
+test locks::tests::pub01_rejects_unrelated_errors_unsafe_entries_invalid_parent_and_closes_post_open_fd ... ok
+test locks::tests::pub01_enoent_recovers_via_existing_entry_without_o_creat_and_preserves_mutex_identity ... ok
+test locks::tests::process_mutex_identity_matches_across_aliases_and_open_in_dir ... ok
+test cache_db::tests::ws2_silent_hook_bucket_total_checked_conversion_boundaries ... ok
+test graph_store::tests::anchored_layout_validates_paths_aliases_and_rejects_symlinks ... ok
+test graph_store::tests::gc_abort_on_invalid_manifest_and_simulated_sharing_violation ... ok
+test locks::tests::rejects_symlink_and_non_regular_lock_file ... ok
+test ir_cache_db::reset_probe_classification_tests::anchored_cache_lock_identity_security_and_guard_binding ... ok
+test locks::tests::mixed_entry_same_process_serialization ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/phase2a6_ir_cache_security.rs (target/debug/build/jev-storage/f59af61fde2f9d76/out/phase2a6_ir_cache_security-f59af61fde2f9d76)
+
+running 11 tests
+test p2a6_c1_reset_probe_fails_closed_on_non_corruption_errors ... ok
+test p2a6_c1_wrong_worktree_guard_rejected_across_all_lifecycle_ops ... ok
+test p2a6_t37_worktree_dir_handle_single_walk_security_parity ... ok
+test p2a6_c2_unsafe_reset_bypass_and_safe_corrupt_reset ... ok
+test p2a6_t38b_storage_preallocation_caps_rejected_before_blob_alloc ... ok
+test p2a6_t09b_t14_ir_cache_symlink_hardlink_fifo_and_perm_attacks_fail_closed ... ok
+test p2a6_c2_checked_sqlite_integer_boundaries_reject_overflow_and_negatives ... ok
+test p2a6_c2_posix_fcntl_lock_preservation_across_same_process_open_and_cross_process_probe ... ok
+test p2a6_c1_deterministic_open_close_reset_lifecycle_interleavings ... ok
+test p2a6_c1_active_wal_reader_same_process_and_cross_process_bypass_reset ... ok
+test p2a6_t18b_concurrent_wal_contention_bounded_and_no_reset ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+   Doc-tests jev_storage
+
+running 4 tests
+test crates/jev-storage/src/ir_cache_db.rs - ir_cache_db::IrCacheDb (line 734) - compile ... ok
+test crates/jev-storage/src/ir_cache_db.rs - ir_cache_db::IrCacheDb (line 709) - compile fail ... ok
+test crates/jev-storage/src/ir_cache_db.rs - ir_cache_db::IrCacheDb (line 697) - compile fail ... ok
+test crates/jev-storage/src/ir_cache_db.rs - ir_cache_db::IrCacheDb (line 723) - compile fail ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+[CMD 2/13 C07_NO_DEFAULT_FEATURES_LIB] cargo test --offline -p jev-graph --lib --no-default-features
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/lib.rs (target/debug/build/jev-graph/cec0c61bfaff852e/out/jev_graph-cec0c61bfaff852e)
+
+running 14 tests
+test leiden::tests::checked_i128_overflow_fails_closed ... ok
+test leiden::tests::empty_singleton_and_disconnected_topologies ... ok
+test leiden::tests::community_modularity_contrib_delta_matches_full_modularity ... ok
+test leiden::tests::traag_fig2_bridge_graph_remains_connected ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
+test ir::tests::p1_ir_01_postcondition_mixed_generation_b1_07_counterexample ... ok
+test leiden::tests::small_graph_matches_exact_brute_force_oracle ... ok
+test leiden::tests::split_oversized_admits_barbell_and_rejects_clique_and_star ... ok
+test unified::isolated_feature_runtime_tests::p2a5_isolated_feature_runtime_matrix ... ok
+test leiden::tests::dense_vec_leiden_matches_btreemap_reference_across_edge_cases ... ok
+test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test csr::tests::p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
+test unified::disabled_lang_tests::p2a5_t15_disabled_lang_rust_never_silently_downgrades_ast_v2 ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[CMD 2/13 C08_LANG_PYTHON_LIB] cargo test --offline -p jev-graph --lib --no-default-features --features lang-python
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.83s
+     Running unittests src/lib.rs (target/debug/build/jev-graph/8d8a6103acd8eb90/out/jev_graph-8d8a6103acd8eb90)
+
+running 17 tests
+test leiden::tests::checked_i128_overflow_fails_closed ... ok
+test leiden::tests::empty_singleton_and_disconnected_topologies ... ok
+test ast_v2::tests::p2a5_t14_sig_hash_64_to_128_collision_expansion_and_duplicate_ordinal ... ok
+test ir::tests::p1_ir_01_postcondition_mixed_generation_b1_07_counterexample ... ok
+test leiden::tests::community_modularity_contrib_delta_matches_full_modularity ... ok
+test leiden::tests::traag_fig2_bridge_graph_remains_connected ... ok
+test leiden::tests::split_oversized_admits_barbell_and_rejects_clique_and_star ... ok
+test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test leiden::tests::small_graph_matches_exact_brute_force_oracle ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
+test csr::tests::p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections ... ok
+test leiden::tests::dense_vec_leiden_matches_btreemap_reference_across_edge_cases ... ok
+test unified::isolated_feature_runtime_tests::p2a5_isolated_feature_runtime_matrix ... ok
+test python_ir::tests::c3_mro_cross_file_cycle_exercises_cyclic_branch ... ok
+test unified::disabled_lang_tests::p2a5_t15_disabled_lang_rust_never_silently_downgrades_ast_v2 ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
+test publish::tests::anchored_publish_cold_warm_reuse_and_symlink_rejection ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+[CMD 2/13 C09_LANG_TYPESCRIPT_LIB] cargo test --offline -p jev-graph --lib --no-default-features --features lang-typescript
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.41s
+     Running unittests src/lib.rs (target/debug/build/jev-graph/68ed009921194dff/out/jev_graph-68ed009921194dff)
+
+running 16 tests
+test leiden::tests::checked_i128_overflow_fails_closed ... ok
+test leiden::tests::empty_singleton_and_disconnected_topologies ... ok
+test ast_v2::tests::p2a5_t14_sig_hash_64_to_128_collision_expansion_and_duplicate_ordinal ... ok
+test leiden::tests::community_modularity_contrib_delta_matches_full_modularity ... ok
+test ir::tests::p1_ir_01_postcondition_mixed_generation_b1_07_counterexample ... ok
+test leiden::tests::traag_fig2_bridge_graph_remains_connected ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
+test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test leiden::tests::split_oversized_admits_barbell_and_rejects_clique_and_star ... ok
+test leiden::tests::small_graph_matches_exact_brute_force_oracle ... ok
+test csr::tests::p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections ... ok
+test leiden::tests::dense_vec_leiden_matches_btreemap_reference_across_edge_cases ... ok
+test unified::disabled_lang_tests::p2a5_t15_disabled_lang_rust_never_silently_downgrades_ast_v2 ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
+test unified::isolated_feature_runtime_tests::p2a5_isolated_feature_runtime_matrix ... ok
+test publish::tests::anchored_publish_cold_warm_reuse_and_symlink_rejection ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+[CMD 2/13 C10_LANG_JAVASCRIPT_LIB] cargo test --offline -p jev-graph --lib --no-default-features --features lang-javascript
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.35s
+     Running unittests src/lib.rs (target/debug/build/jev-graph/6da2ead120ab9bd4/out/jev_graph-6da2ead120ab9bd4)
+
+running 16 tests
+test leiden::tests::checked_i128_overflow_fails_closed ... ok
+test leiden::tests::empty_singleton_and_disconnected_topologies ... ok
+test ast_v2::tests::p2a5_t14_sig_hash_64_to_128_collision_expansion_and_duplicate_ordinal ... ok
+test ir::tests::p1_ir_01_postcondition_mixed_generation_b1_07_counterexample ... ok
+test leiden::tests::community_modularity_contrib_delta_matches_full_modularity ... ok
+test leiden::tests::traag_fig2_bridge_graph_remains_connected ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
+test leiden::tests::small_graph_matches_exact_brute_force_oracle ... ok
+test leiden::tests::split_oversized_admits_barbell_and_rejects_clique_and_star ... ok
+test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test leiden::tests::dense_vec_leiden_matches_btreemap_reference_across_edge_cases ... ok
+test csr::tests::p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections ... ok
+test unified::disabled_lang_tests::p2a5_t15_disabled_lang_rust_never_silently_downgrades_ast_v2 ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
+test unified::isolated_feature_runtime_tests::p2a5_isolated_feature_runtime_matrix ... ok
+test publish::tests::anchored_publish_cold_warm_reuse_and_symlink_rejection ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+[CMD 2/13 C11_LANG_RUST_LIB] cargo test --offline -p jev-graph --lib --no-default-features --features lang-rust
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/lib.rs (target/debug/build/jev-graph/fa108d8f29e9ba8e/out/jev_graph-fa108d8f29e9ba8e)
+
+running 24 tests
+test leiden::tests::checked_i128_overflow_fails_closed ... ok
+test leiden::tests::empty_singleton_and_disconnected_topologies ... ok
+test ast_v2::tests::p2a5_t14_sig_hash_64_to_128_collision_expansion_and_duplicate_ordinal ... ok
+test ir::tests::p1_ir_01_postcondition_mixed_generation_b1_07_counterexample ... ok
+test leiden::tests::community_modularity_contrib_delta_matches_full_modularity ... ok
+test leiden::tests::traag_fig2_bridge_graph_remains_connected ... ok
+test leiden::tests::small_graph_matches_exact_brute_force_oracle ... ok
+test leiden::tests::split_oversized_admits_barbell_and_rejects_clique_and_star ... ok
+test leiden::tests::dense_vec_leiden_matches_btreemap_reference_across_edge_cases ... ok
+test csr::tests::p2a4_t03_csr_no_default_features_roundtrip ... ok
+test csr::tests::p2a5_t01_t25_t26_t27_csr_no_default_features_multilang_and_rejections ... ok
+test rust_ir::tests::ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles ... ok
+test ast_v2::tests::ws4_a1_rust_ast_v2_d_matches_recursive_oracle_and_bounds_buffer ... ok
+test rust_ir::tests::ws4_a2_v04_mixed_failure_retry_parity_and_panic_join ... ok
+test rust_lang::tests::ws4_a1_rust_lang_extraction_preserves_malformed_nested_and_oversized ... ok
+test tests::csr_validator_accepts_valid_and_rejects_corrupted_arrays ... ok
+test mmap_view::tests::p2a4_t03_mmap_view_no_default_features_open_latest ... ok
+test unified::isolated_feature_runtime_tests::p2a5_isolated_feature_runtime_matrix ... ok
+test rust_ir::tests::ws4_a2_c01_incremental_report_compatibility ... ok
+test publish::tests::anchored_publish_cold_warm_reuse_and_symlink_rejection ... ok
+test rust_ir::tests::ws4_a2_layer1_t36_exact_observations_and_idle_workers ... ok
+test rust_ir::tests::ws4_d2_v03_complete_6file_observed_active_workers_and_equivalence ... ok
+test rust_ir::tests::ws4_a2_v03_schedule_and_task_order_determinism ... ok
+test publish::tests::ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+
+
+--- [3/13] Strict Clippy, Accepted D2 Isolated Library Checks & Single-Feature Compilation ---
+[CMD 3/13 C04_CLIPPY_WORKSPACE] cargo clippy --offline --workspace --all-targets -- -D warnings
+    Checking jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Checking jev-memory v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-memory)
+    Checking jev-anchor v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-anchor)
+    Checking jev-client v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-client)
+    Checking jev-hooks v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-hooks)
+    Checking jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
+    Checking jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
+warning: unused dependency `jev-locate`
+  --> crates/jev-cli/Cargo.toml:28:1
+   |
+28 | jev-locate.workspace = true
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `jev-locate`
+warning: `jev-cli` (manifest) generated 1 warning
+warning: unused dependency `jev-graph`
+ --> crates/jev-locate/Cargo.toml:9:1
+  |
+9 | jev-graph.workspace = true
+  | ^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `jev-graph`
+warning: unused dependency `jev-judgment`
+  --> crates/jev-locate/Cargo.toml:10:1
+   |
+10 | jev-judgment.workspace = true
+   | ^^^^^^^^^^^^
+   |
+help: consider removing the dependency on `jev-judgment`
+warning: `jev-locate` (manifest) generated 2 warnings
+warning: unused dependency `jev-core`
+  --> crates/jev-symbol/Cargo.toml:11:1
+   |
+11 | jev-core.workspace = true
+   | ^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `jev-core`
+warning: `jev-symbol` (manifest) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.12s
+[CMD 3/13 C05_CLIPPY_TIER1A] cargo clippy --offline -p jev-graph --all-targets --features tier1a-langs -- -D warnings
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.19s
+[CMD 3/13 C12_CLIPPY_NO_DEFAULT_LIB] cargo clippy --offline -p jev-graph --lib --no-default-features -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.16s
+[CMD 3/13 C13_CLIPPY_PYTHON_LIB] cargo clippy --offline -p jev-graph --lib --no-default-features --features lang-python -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s
+[CMD 3/13 C14_CLIPPY_TS_LIB] cargo clippy --offline -p jev-graph --lib --no-default-features --features lang-typescript -- -D warnings
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.85s
+[CMD 3/13 C15_CLIPPY_JS_LIB] cargo clippy --offline -p jev-graph --lib --no-default-features --features lang-javascript -- -D warnings
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.89s
+[CMD 3/13 C16_CLIPPY_RUST_LIB] cargo clippy --offline -p jev-graph --lib --no-default-features --features lang-rust -- -D warnings
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.87s
+[CMD 3/13 C18_CLIPPY_PYTHON_LIB_TESTS] cargo clippy --offline -p jev-graph --lib --tests --no-default-features --features lang-python -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+[CMD 3/13 C24_CHECK_PYTHON] cargo check --offline -p jev-graph --no-default-features --features lang-python
+    Checking jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.65s
+[CMD 3/13 C25_CHECK_TS] cargo check --offline -p jev-graph --no-default-features --features lang-typescript
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.94s
+[CMD 3/13 C26_CHECK_JS] cargo check --offline -p jev-graph --no-default-features --features lang-javascript
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.93s
+[CMD 3/13 C27_CHECK_RUST] cargo check --offline -p jev-graph --no-default-features --features lang-rust
+    Checking jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.93s
+D2_DIAGNOSTIC_NOTE: Accepted unsupported-target diagnostics C17, C19..C23 are non-mandatory boundary diagnostics documented in WS4-D2.
+
+--- [4/13] ADR-004 & Dependency Boundary Audit (P2A6-T41, D2 C06d) ---
+[CMD 4/13 C06D_ADR004_BOUNDARIES] python3 - <<'PY'
+from __future__ import annotations
+import json, re, subprocess, sys
+
+for crate in ('jev-symbol', 'jev-memory', 'jev-anchor', 'jev-hooks'):
+    tree = subprocess.check_output(['cargo', 'tree', '--offline', '-p', crate], text=True)
+    if re.search(r'tree-sitter|rkyv', tree):
+        print(f'ERROR: {crate} must not depend on tree-sitter or rkyv', file=sys.stderr)
+        sys.exit(1)
+
+meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--offline', '--format-version', '1'], text=True))
+resolve_nodes = {n['id']: n for n in meta['resolve']['nodes']}
+pkg_by_id = {p['id']: p for p in meta['packages']}
+memmap2_ids = {p['id'] for p in meta['packages'] if p['name'] == 'memmap2'}
+rusqlite_ids = {p['id'] for p in meta['packages'] if p['name'] == 'rusqlite'}
+
+actual_memmap2 = set()
+jev_graph_direct_rusqlite = False
+for nid, node in resolve_nodes.items():
+    pname = pkg_by_id[nid]['name']
+    for dep in node.get('deps', []):
+        if dep['pkg'] in memmap2_ids:
+            actual_memmap2.add(pname)
+        if pname == 'jev-graph' and dep['pkg'] in rusqlite_ids:
+            jev_graph_direct_rusqlite = True
+
+if jev_graph_direct_rusqlite:
+    print('ERROR: jev-graph must not depend directly on rusqlite', file=sys.stderr)
+    sys.exit(1)
+unexpected = actual_memmap2 - {'jev-graph', 'gix-ref'}
+if unexpected:
+    print(f'ERROR: Unexpected direct dependents of memmap2: {sorted(unexpected)}', file=sys.stderr)
+    sys.exit(1)
+ts_versions = sorted({p['version'] for p in meta['packages'] if p['name'] == 'tree-sitter'})
+if len(ts_versions) != 1:
+    print(f'ERROR: Expected single tree-sitter version, found {ts_versions}', file=sys.stderr)
+    sys.exit(1)
+print(f'ADR004_BOUNDARIES_CLEAN: memmap2={sorted(actual_memmap2)} | tree-sitter={ts_versions} | jev-graph_rusqlite=False')
+PY
+ADR004_BOUNDARIES_CLEAN: memmap2=['gix-ref', 'jev-graph'] | tree-sitter=['0.25.10'] | jev-graph_rusqlite=False
+
+--- [5/13] Online & Offline jev-cli Release Builds (P2A6-T41, D2 C06a/C06b) ---
+[CMD 5/13 C06A_RELEASE_BUILD_DEFAULT] cargo build --offline --release -p jev-cli
+   Compiling gix-features v0.45.2
+   Compiling gix-date v0.12.1
+   Compiling hashbrown v0.16.1
+   Compiling foldhash v0.2.0
+   Compiling libsqlite3-sys v0.39.1
+   Compiling hashbrown v0.17.2
+   Compiling gix-fs v0.18.2
+   Compiling gix-hash v0.21.2
+   Compiling gix-actor v0.37.1
+   Compiling gix-hashtable v0.11.0
+   Compiling gix-tempfile v20.0.1
+   Compiling hashlink v0.12.2
+   Compiling gix-object v0.54.1
+   Compiling rkyv v0.8.18
+   Compiling gix-lock v20.0.1
+   Compiling gix-ref v0.57.0
+   Compiling gix-discover v0.45.0
+   Compiling jev-core v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-core)
+   Compiling jev-symbol v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-symbol)
+   Compiling jev-judgment v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-judgment)
+   Compiling rusqlite v0.41.1
+   Compiling jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
+   Compiling jev-memory v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-memory)
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+   Compiling jev-anchor v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-anchor)
+   Compiling jev-client v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-client)
+   Compiling jev-hooks v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-hooks)
+   Compiling jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
+   Compiling jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
+warning: unused dependency `jev-locate`
+  --> crates/jev-cli/Cargo.toml:28:1
+   |
+28 | jev-locate.workspace = true
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `jev-locate`
+warning: `jev-cli` (manifest) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 38.96s
+[CMD 5/13 C06B_RELEASE_BUILD_OFFLINE_FEATURES] cargo build --offline --release -p jev-cli --no-default-features --features tier1a-langs,tier1b-langs
+   Compiling gix-features v0.45.2
+   Compiling gix-date v0.12.1
+   Compiling rusqlite v0.41.1
+   Compiling rkyv v0.8.18
+   Compiling gix-fs v0.18.2
+   Compiling gix-hash v0.21.2
+   Compiling gix-actor v0.37.1
+   Compiling gix-tempfile v20.0.1
+   Compiling gix-hashtable v0.11.0
+   Compiling gix-object v0.54.1
+   Compiling gix-lock v20.0.1
+   Compiling gix-ref v0.57.0
+   Compiling gix-discover v0.45.0
+   Compiling jev-core v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-core)
+   Compiling jev-symbol v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-symbol)
+   Compiling jev-storage v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-storage)
+   Compiling jev-judgment v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-judgment)
+   Compiling jev-graph v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-graph)
+   Compiling jev-memory v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-memory)
+   Compiling jev-anchor v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-anchor)
+   Compiling jev-hooks v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-hooks)
+   Compiling jev-locate v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-locate)
+   Compiling jev-cli v2.0.0-alpha.0 (/Users/os_hanv/JEV_Suite/JEV-Suite/crates/jev-cli)
+warning: unused dependency `jev-locate`
+  --> crates/jev-cli/Cargo.toml:28:1
+   |
+28 | jev-locate.workspace = true
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `jev-locate`
+warning: `jev-cli` (manifest) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 21.92s
+
+--- [6/13] Zero-Network jev-offline Tree Audit (P2A6-T41, D2 C06c) ---
+[CMD 6/13 C06C_ZERO_NETWORK_TREE] python3 - <<'PY'
+from __future__ import annotations
+import re, subprocess, sys
+
+tree = subprocess.check_output(
+    ['cargo', 'tree', '--offline', '-p', 'jev-cli', '--no-default-features', '--features', 'tier1a-langs,tier1b-langs'],
+    text=True,
+)
+forbidden = re.findall(r'jev-client|reqwest|hyper|rustls|tokio|curl|gix-transport|gix-protocol', tree)
+if forbidden:
+    print(f'ERROR: Forbidden network crates in jev-offline: {sorted(set(forbidden))}', file=sys.stderr)
+    sys.exit(1)
+for g in ('tree-sitter-python', 'tree-sitter-typescript', 'tree-sitter-javascript', 'tree-sitter-rust'):
+    if g not in tree:
+        print(f'ERROR: Missing Tier 1A grammar {g} in jev-offline', file=sys.stderr)
+        sys.exit(1)
+print('OFFLINE_TREE_CLEAN: zero network crates, all 4 Tier 1A grammars present')
+PY
+OFFLINE_TREE_CLEAN: zero network crates, all 4 Tier 1A grammars present
+
+--- [7/13] License, Ban, Source & External Wildcard/Git Dependency Guard (P2A6-T41) ---
+[CMD 7/13 S07_CARGO_DENY_OFFLINE] cargo deny --offline check licenses bans sources
+warning[license-not-encountered]: license was not encountered
+  ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/deny.toml:9:6
+  │
+9 │     "BSD-2-Clause",
+  │      ━━━━━━━━━━━━ unmatched license allowance
+
+warning[duplicate]: found 2 duplicate entries for crate 'base64'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:10:1
+   │  
+10 │ ╭ base64 0.22.1 registry+https://github.com/rust-lang/crates.io-index
+11 │ │ base64 0.23.1 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰───────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ base64 v0.22.1
+     └── reqwest v0.12.28
+         └── jev-client v2.0.0-alpha.0
+             └── jev-cli v2.0.0-alpha.0
+   ├ base64 v0.23.1
+     └── hyper-util v0.1.21
+         ├── hyper-rustls v0.27.10
+         │   └── reqwest v0.12.28
+         │       └── jev-client v2.0.0-alpha.0
+         │           └── jev-cli v2.0.0-alpha.0
+         └── reqwest v0.12.28 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'cpufeatures'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:31:1
+   │  
+31 │ ╭ cpufeatures 0.2.17 registry+https://github.com/rust-lang/crates.io-index
+32 │ │ cpufeatures 0.3.1 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰───────────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ cpufeatures v0.2.17
+     ├── sha1 v0.10.7
+     │   ├── jev-anchor v2.0.0-alpha.0
+     │   │   ├── jev-cli v2.0.0-alpha.0
+     │   │   └── jev-hooks v2.0.0-alpha.0
+     │   │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │   ├── jev-symbol v2.0.0-alpha.0
+     │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   ├── jev-graph v2.0.0-alpha.0
+     │   │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │   └── jev-locate v2.0.0-alpha.0
+     │   │   │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   └── jev-memory v2.0.0-alpha.0
+     │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+     │   └── sha1-checked v0.10.0
+     │       └── gix-hash v0.21.2
+     │           ├── gix-discover v0.45.0
+     │           │   └── jev-core v2.0.0-alpha.0
+     │           │       ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-client v2.0.0-alpha.0
+     │           │       │   └── jev-cli v2.0.0-alpha.0 (*)
+     │           │       ├── jev-graph v2.0.0-alpha.0 (*)
+     │           │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │           │       ├── jev-judgment v2.0.0-alpha.0
+     │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       │   └── jev-memory v2.0.0-alpha.0 (*)
+     │           │       ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       ├── jev-memory v2.0.0-alpha.0 (*)
+     │           │       ├── jev-storage v2.0.0-alpha.0
+     │           │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │           │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │           │       │   └── jev-memory v2.0.0-alpha.0 (*)
+     │           │       └── jev-symbol v2.0.0-alpha.0 (*)
+     │           ├── gix-hashtable v0.11.0
+     │           │   └── gix-object v0.54.1
+     │           │       └── gix-ref v0.57.0
+     │           │           ├── gix-discover v0.45.0 (*)
+     │           │           └── jev-core v2.0.0-alpha.0 (*)
+     │           ├── gix-object v0.54.1 (*)
+     │           └── gix-ref v0.57.0 (*)
+     └── sha2 v0.10.9
+         ├── jev-anchor v2.0.0-alpha.0 (*)
+         ├── jev-core v2.0.0-alpha.0 (*)
+         └── jev-memory v2.0.0-alpha.0 (*)
+   ├ cpufeatures v0.3.1
+     └── blake3 v1.8.7
+         ├── jev-anchor v2.0.0-alpha.0
+         │   ├── jev-cli v2.0.0-alpha.0
+         │   └── jev-hooks v2.0.0-alpha.0
+         │       └── jev-cli v2.0.0-alpha.0 (*)
+         ├── jev-client v2.0.0-alpha.0
+         │   └── jev-cli v2.0.0-alpha.0 (*)
+         ├── jev-core v2.0.0-alpha.0
+         │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   ├── jev-graph v2.0.0-alpha.0
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   └── jev-locate v2.0.0-alpha.0
+         │   │       └── jev-cli v2.0.0-alpha.0 (*)
+         │   ├── jev-hooks v2.0.0-alpha.0 (*)
+         │   ├── jev-judgment v2.0.0-alpha.0
+         │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   │   └── jev-memory v2.0.0-alpha.0
+         │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+         │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   ├── jev-memory v2.0.0-alpha.0 (*)
+         │   ├── jev-storage v2.0.0-alpha.0
+         │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+         │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+         │   │   ├── jev-client v2.0.0-alpha.0 (*)
+         │   │   ├── jev-graph v2.0.0-alpha.0 (*)
+         │   │   ├── jev-hooks v2.0.0-alpha.0 (*)
+         │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+         │   │   └── jev-memory v2.0.0-alpha.0 (*)
+         │   └── jev-symbol v2.0.0-alpha.0
+         │       ├── jev-anchor v2.0.0-alpha.0 (*)
+         │       ├── jev-cli v2.0.0-alpha.0 (*)
+         │       ├── jev-graph v2.0.0-alpha.0 (*)
+         │       └── jev-memory v2.0.0-alpha.0 (*)
+         ├── jev-graph v2.0.0-alpha.0 (*)
+         ├── jev-hooks v2.0.0-alpha.0 (*)
+         ├── jev-memory v2.0.0-alpha.0 (*)
+         └── jev-symbol v2.0.0-alpha.0 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'getrandom'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:54:1
+   │  
+54 │ ╭ getrandom 0.2.17 registry+https://github.com/rust-lang/crates.io-index
+55 │ │ getrandom 0.4.3 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰─────────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ getrandom v0.2.17
+     └── ring v0.17.14
+         ├── rustls v0.23.46
+         │   ├── hyper-rustls v0.27.10
+         │   │   └── reqwest v0.12.28
+         │   │       └── jev-client v2.0.0-alpha.0
+         │   │           └── jev-cli v2.0.0-alpha.0
+         │   ├── reqwest v0.12.28 (*)
+         │   └── tokio-rustls v0.26.6
+         │       ├── hyper-rustls v0.27.10 (*)
+         │       └── reqwest v0.12.28 (*)
+         └── rustls-webpki v0.103.17
+             └── rustls v0.23.46 (*)
+   ├ getrandom v0.4.3
+     ├── gix-utils v0.3.6
+     │   ├── gix-actor v0.37.1
+     │   │   ├── gix-object v0.54.1
+     │   │   │   └── gix-ref v0.57.0
+     │   │   │       ├── gix-discover v0.45.0
+     │   │   │       │   └── jev-core v2.0.0-alpha.0
+     │   │   │       │       ├── jev-anchor v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0
+     │   │   │       │       │   └── jev-hooks v2.0.0-alpha.0
+     │   │   │       │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-client v2.0.0-alpha.0
+     │   │   │       │       │   └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-graph v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │   └── jev-locate v2.0.0-alpha.0
+     │   │   │       │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-judgment v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │   │   │       │       │   └── jev-memory v2.0.0-alpha.0
+     │   │   │       │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │       └── jev-hooks v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-locate v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-memory v2.0.0-alpha.0 (*)
+     │   │   │       │       ├── jev-storage v2.0.0-alpha.0
+     │   │   │       │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │   │   │       │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │   │   │       │       │   └── jev-memory v2.0.0-alpha.0 (*)
+     │   │   │       │       └── jev-symbol v2.0.0-alpha.0
+     │   │   │       │           ├── jev-anchor v2.0.0-alpha.0 (*)
+     │   │   │       │           ├── jev-cli v2.0.0-alpha.0 (*)
+     │   │   │       │           ├── jev-graph v2.0.0-alpha.0 (*)
+     │   │   │       │           └── jev-memory v2.0.0-alpha.0 (*)
+     │   │   │       └── jev-core v2.0.0-alpha.0 (*)
+     │   │   └── gix-ref v0.57.0 (*)
+     │   ├── gix-features v0.45.2
+     │   │   ├── gix-fs v0.18.2
+     │   │   │   ├── gix-discover v0.45.0 (*)
+     │   │   │   ├── gix-ref v0.57.0 (*)
+     │   │   │   └── gix-tempfile v20.0.1
+     │   │   │       ├── gix-lock v20.0.1
+     │   │   │       │   └── gix-ref v0.57.0 (*)
+     │   │   │       └── gix-ref v0.57.0 (*)
+     │   │   ├── gix-hash v0.21.2
+     │   │   │   ├── gix-discover v0.45.0 (*)
+     │   │   │   ├── gix-hashtable v0.11.0
+     │   │   │   │   └── gix-object v0.54.1 (*)
+     │   │   │   ├── gix-object v0.54.1 (*)
+     │   │   │   └── gix-ref v0.57.0 (*)
+     │   │   ├── gix-object v0.54.1 (*)
+     │   │   └── gix-ref v0.57.0 (*)
+     │   ├── gix-fs v0.18.2 (*)
+     │   ├── gix-lock v20.0.1 (*)
+     │   ├── gix-object v0.54.1 (*)
+     │   └── gix-ref v0.57.0 (*)
+     └── tempfile v3.27.0
+         ├── gix-tempfile v20.0.1 (*)
+         ├── (dev) jev-anchor v2.0.0-alpha.0 (*)
+         ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+         ├── (dev) jev-client v2.0.0-alpha.0 (*)
+         ├── (dev) jev-core v2.0.0-alpha.0 (*)
+         ├── (dev) jev-graph v2.0.0-alpha.0 (*)
+         ├── (dev) jev-hooks v2.0.0-alpha.0 (*)
+         ├── (dev) jev-memory v2.0.0-alpha.0 (*)
+         ├── (dev) jev-storage v2.0.0-alpha.0 (*)
+         └── (dev) jev-symbol v2.0.0-alpha.0 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'hashbrown'
+   ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:73:1
+   │  
+73 │ ╭ hashbrown 0.16.1 registry+https://github.com/rust-lang/crates.io-index
+74 │ │ hashbrown 0.17.2 registry+https://github.com/rust-lang/crates.io-index
+   │ ╰──────────────────────────────────────────────────────────────────────┘ lock entries
+   │  
+   ├ hashbrown v0.16.1
+     └── gix-hashtable v0.11.0
+         └── gix-object v0.54.1
+             └── gix-ref v0.57.0
+                 ├── gix-discover v0.45.0
+                 │   └── jev-core v2.0.0-alpha.0
+                 │       ├── jev-anchor v2.0.0-alpha.0
+                 │       │   ├── jev-cli v2.0.0-alpha.0
+                 │       │   └── jev-hooks v2.0.0-alpha.0
+                 │       │       └── jev-cli v2.0.0-alpha.0 (*)
+                 │       ├── jev-cli v2.0.0-alpha.0 (*)
+                 │       ├── jev-client v2.0.0-alpha.0
+                 │       │   └── jev-cli v2.0.0-alpha.0 (*)
+                 │       ├── jev-graph v2.0.0-alpha.0
+                 │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+                 │       │   └── jev-locate v2.0.0-alpha.0
+                 │       │       └── jev-cli v2.0.0-alpha.0 (*)
+                 │       ├── jev-hooks v2.0.0-alpha.0 (*)
+                 │       ├── jev-judgment v2.0.0-alpha.0
+                 │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-client v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+                 │       │   └── jev-memory v2.0.0-alpha.0
+                 │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+                 │       │       └── jev-hooks v2.0.0-alpha.0 (*)
+                 │       ├── jev-locate v2.0.0-alpha.0 (*)
+                 │       ├── jev-memory v2.0.0-alpha.0 (*)
+                 │       ├── jev-storage v2.0.0-alpha.0
+                 │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-client v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+                 │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+                 │       │   └── jev-memory v2.0.0-alpha.0 (*)
+                 │       └── jev-symbol v2.0.0-alpha.0
+                 │           ├── jev-anchor v2.0.0-alpha.0 (*)
+                 │           ├── jev-cli v2.0.0-alpha.0 (*)
+                 │           ├── jev-graph v2.0.0-alpha.0 (*)
+                 │           └── jev-memory v2.0.0-alpha.0 (*)
+                 └── jev-core v2.0.0-alpha.0 (*)
+   ├ hashbrown v0.17.2
+     ├── hashlink v0.12.2
+     │   └── rusqlite v0.41.1
+     │       ├── jev-anchor v2.0.0-alpha.0
+     │       │   ├── jev-cli v2.0.0-alpha.0
+     │       │   └── jev-hooks v2.0.0-alpha.0
+     │       │       └── jev-cli v2.0.0-alpha.0 (*)
+     │       ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+     │       ├── jev-client v2.0.0-alpha.0
+     │       │   └── jev-cli v2.0.0-alpha.0 (*)
+     │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │       ├── jev-memory v2.0.0-alpha.0
+     │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   └── jev-hooks v2.0.0-alpha.0 (*)
+     │       └── jev-storage v2.0.0-alpha.0
+     │           ├── jev-anchor v2.0.0-alpha.0 (*)
+     │           ├── jev-cli v2.0.0-alpha.0 (*)
+     │           ├── jev-client v2.0.0-alpha.0 (*)
+     │           ├── jev-graph v2.0.0-alpha.0
+     │           │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │           │   └── jev-locate v2.0.0-alpha.0
+     │           │       └── jev-cli v2.0.0-alpha.0 (*)
+     │           ├── jev-hooks v2.0.0-alpha.0 (*)
+     │           ├── jev-locate v2.0.0-alpha.0 (*)
+     │           └── jev-memory v2.0.0-alpha.0 (*)
+     ├── indexmap v2.14.2
+     │   └── serde_json v1.0.154
+     │       ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │       ├── jev-client v2.0.0-alpha.0 (*)
+     │       ├── jev-core v2.0.0-alpha.0
+     │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   ├── jev-client v2.0.0-alpha.0 (*)
+     │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+     │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+     │       │   ├── jev-judgment v2.0.0-alpha.0
+     │       │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-client v2.0.0-alpha.0 (*)
+     │       │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │       │   │   └── jev-memory v2.0.0-alpha.0 (*)
+     │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+     │       │   ├── jev-memory v2.0.0-alpha.0 (*)
+     │       │   ├── jev-storage v2.0.0-alpha.0 (*)
+     │       │   └── jev-symbol v2.0.0-alpha.0
+     │       │       ├── jev-anchor v2.0.0-alpha.0 (*)
+     │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+     │       │       ├── jev-graph v2.0.0-alpha.0 (*)
+     │       │       └── jev-memory v2.0.0-alpha.0 (*)
+     │       ├── (dev) jev-graph v2.0.0-alpha.0 (*)
+     │       ├── jev-hooks v2.0.0-alpha.0 (*)
+     │       ├── jev-judgment v2.0.0-alpha.0 (*)
+     │       ├── jev-memory v2.0.0-alpha.0 (*)
+     │       ├── jev-storage v2.0.0-alpha.0 (*)
+     │       ├── reqwest v0.12.28
+     │       │   └── jev-client v2.0.0-alpha.0 (*)
+     │       └── (build) tree-sitter v0.25.10
+     │           └── jev-graph v2.0.0-alpha.0 (*)
+     └── rkyv v0.8.18
+         └── jev-graph v2.0.0-alpha.0 (*)
+
+warning[duplicate]: found 2 duplicate entries for crate 'syn'
+    ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:189:1
+    │  
+189 │ ╭ syn 2.0.119 registry+https://github.com/rust-lang/crates.io-index
+190 │ │ syn 3.0.10 registry+https://github.com/rust-lang/crates.io-index
+    │ ╰────────────────────────────────────────────────────────────────┘ lock entries
+    │  
+    ├ syn v2.0.119
+      └── munge_macro v0.4.7
+          └── munge v0.4.7
+              └── rkyv v0.8.18
+                  └── jev-graph v2.0.0-alpha.0
+                      ├── jev-cli v2.0.0-alpha.0
+                      └── jev-locate v2.0.0-alpha.0
+                          └── jev-cli v2.0.0-alpha.0 (*)
+    ├ syn v3.0.10
+      ├── bytecheck_derive v0.8.3
+      │   └── bytecheck v0.8.3
+      │       ├── rend v0.5.4
+      │       │   └── rkyv v0.8.18
+      │       │       └── jev-graph v2.0.0-alpha.0
+      │       │           ├── jev-cli v2.0.0-alpha.0
+      │       │           └── jev-locate v2.0.0-alpha.0
+      │       │               └── jev-cli v2.0.0-alpha.0 (*)
+      │       └── rkyv v0.8.18 (*)
+      ├── clap_derive v4.6.9
+      │   └── clap v4.6.10
+      │       └── jev-cli v2.0.0-alpha.0 (*)
+      ├── displaydoc v0.2.7
+      │   ├── icu_collections v2.4.0
+      │   │   ├── icu_normalizer v2.4.0
+      │   │   │   └── idna_adapter v1.2.2
+      │   │   │       └── idna v1.1.0
+      │   │   │           └── url v2.5.9
+      │   │   │               ├── reqwest v0.12.28
+      │   │   │               │   └── jev-client v2.0.0-alpha.0
+      │   │   │               │       └── jev-cli v2.0.0-alpha.0 (*)
+      │   │   │               └── tower-http v0.6.11
+      │   │   │                   └── reqwest v0.12.28 (*)
+      │   │   └── icu_properties v2.4.0
+      │   │       └── idna_adapter v1.2.2 (*)
+      │   ├── icu_locale_core v2.4.0
+      │   │   ├── icu_properties v2.4.0 (*)
+      │   │   └── icu_provider v2.4.0
+      │   │       ├── icu_normalizer v2.4.0 (*)
+      │   │       └── icu_properties v2.4.0 (*)
+      │   ├── icu_properties v2.4.0 (*)
+      │   ├── icu_provider v2.4.0 (*)
+      │   ├── tinystr v0.8.5
+      │   │   └── icu_locale_core v2.4.0 (*)
+      │   └── zerotrie v0.2.5
+      │       ├── icu_properties v2.4.0 (*)
+      │       └── icu_provider v2.4.0 (*)
+      ├── ptr_meta_derive v0.3.2
+      │   └── ptr_meta v0.3.2
+      │       ├── bytecheck v0.8.3 (*)
+      │       ├── rancor v0.1.3
+      │       │   ├── bytecheck v0.8.3 (*)
+      │       │   └── rkyv v0.8.18 (*)
+      │       └── rkyv v0.8.18 (*)
+      ├── rkyv_derive v0.8.18
+      │   └── rkyv v0.8.18 (*)
+      ├── serde_derive v1.0.229
+      │   └── serde v1.0.229
+      │       ├── jev-anchor v2.0.0-alpha.0
+      │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   └── jev-hooks v2.0.0-alpha.0
+      │       │       └── jev-cli v2.0.0-alpha.0 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── jev-core v2.0.0-alpha.0
+      │       │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   ├── jev-client v2.0.0-alpha.0 (*)
+      │       │   ├── jev-graph v2.0.0-alpha.0 (*)
+      │       │   ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       │   ├── jev-judgment v2.0.0-alpha.0
+      │       │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-client v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │       │   │   └── jev-memory v2.0.0-alpha.0
+      │       │   │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   │       └── jev-hooks v2.0.0-alpha.0 (*)
+      │       │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │       │   ├── jev-memory v2.0.0-alpha.0 (*)
+      │       │   ├── jev-storage v2.0.0-alpha.0
+      │       │   │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-client v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-graph v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       │   │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │       │   │   └── jev-memory v2.0.0-alpha.0 (*)
+      │       │   └── jev-symbol v2.0.0-alpha.0
+      │       │       ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │       ├── jev-graph v2.0.0-alpha.0 (*)
+      │       │       └── jev-memory v2.0.0-alpha.0 (*)
+      │       ├── jev-graph v2.0.0-alpha.0 (*)
+      │       ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       ├── jev-judgment v2.0.0-alpha.0 (*)
+      │       ├── jev-locate v2.0.0-alpha.0 (*)
+      │       ├── jev-memory v2.0.0-alpha.0 (*)
+      │       ├── jev-storage v2.0.0-alpha.0 (*)
+      │       ├── jev-symbol v2.0.0-alpha.0 (*)
+      │       ├── reqwest v0.12.28 (*)
+      │       └── serde_urlencoded v0.7.1
+      │           └── reqwest v0.12.28 (*)
+      ├── synstructure v0.14.0
+      │   ├── yoke-derive v0.8.4
+      │   │   └── yoke v0.8.4
+      │   │       ├── icu_collections v2.4.0 (*)
+      │   │       ├── icu_provider v2.4.0 (*)
+      │   │       ├── zerotrie v0.2.5 (*)
+      │   │       └── zerovec v0.11.9
+      │   │           ├── icu_collections v2.4.0 (*)
+      │   │           ├── icu_locale_core v2.4.0 (*)
+      │   │           ├── icu_normalizer v2.4.0 (*)
+      │   │           ├── icu_properties v2.4.0 (*)
+      │   │           ├── icu_provider v2.4.0 (*)
+      │   │           ├── potential_utf v0.1.6
+      │   │           │   └── icu_collections v2.4.0 (*)
+      │   │           └── tinystr v0.8.5 (*)
+      │   └── zerofrom-derive v0.1.8
+      │       └── zerofrom v0.1.8
+      │           ├── icu_collections v2.4.0 (*)
+      │           ├── icu_provider v2.4.0 (*)
+      │           ├── yoke v0.8.4 (*)
+      │           ├── zerotrie v0.2.5 (*)
+      │           └── zerovec v0.11.9 (*)
+      ├── thiserror-impl v2.0.21
+      │   └── thiserror v2.0.21
+      │       ├── gix-actor v0.37.1
+      │       │   ├── gix-object v0.54.1
+      │       │   │   └── gix-ref v0.57.0
+      │       │   │       ├── gix-discover v0.45.0
+      │       │   │       │   └── jev-core v2.0.0-alpha.0 (*)
+      │       │   │       └── jev-core v2.0.0-alpha.0 (*)
+      │       │   └── gix-ref v0.57.0 (*)
+      │       ├── gix-date v0.12.1
+      │       │   ├── gix-actor v0.37.1 (*)
+      │       │   └── gix-object v0.54.1 (*)
+      │       ├── gix-discover v0.45.0 (*)
+      │       ├── gix-fs v0.18.2
+      │       │   ├── gix-discover v0.45.0 (*)
+      │       │   ├── gix-ref v0.57.0 (*)
+      │       │   └── gix-tempfile v20.0.1
+      │       │       ├── gix-lock v20.0.1
+      │       │       │   └── gix-ref v0.57.0 (*)
+      │       │       └── gix-ref v0.57.0 (*)
+      │       ├── gix-hash v0.21.2
+      │       │   ├── gix-discover v0.45.0 (*)
+      │       │   ├── gix-hashtable v0.11.0
+      │       │   │   └── gix-object v0.54.1 (*)
+      │       │   ├── gix-object v0.54.1 (*)
+      │       │   └── gix-ref v0.57.0 (*)
+      │       ├── gix-lock v20.0.1 (*)
+      │       ├── gix-object v0.54.1 (*)
+      │       ├── gix-path v0.10.22
+      │       │   ├── gix-discover v0.45.0 (*)
+      │       │   ├── gix-features v0.45.2
+      │       │   │   ├── gix-fs v0.18.2 (*)
+      │       │   │   ├── gix-hash v0.21.2 (*)
+      │       │   │   ├── gix-object v0.54.1 (*)
+      │       │   │   └── gix-ref v0.57.0 (*)
+      │       │   ├── gix-fs v0.18.2 (*)
+      │       │   ├── gix-object v0.54.1 (*)
+      │       │   ├── gix-ref v0.57.0 (*)
+      │       │   └── gix-sec v0.12.2
+      │       │       └── gix-discover v0.45.0 (*)
+      │       ├── gix-ref v0.57.0 (*)
+      │       ├── gix-validate v0.10.1
+      │       │   ├── gix-object v0.54.1 (*)
+      │       │   ├── gix-path v0.10.22 (*)
+      │       │   └── gix-ref v0.57.0 (*)
+      │       ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── jev-core v2.0.0-alpha.0 (*)
+      │       ├── jev-graph v2.0.0-alpha.0 (*)
+      │       ├── jev-hooks v2.0.0-alpha.0 (*)
+      │       ├── jev-judgment v2.0.0-alpha.0 (*)
+      │       ├── jev-locate v2.0.0-alpha.0 (*)
+      │       ├── jev-memory v2.0.0-alpha.0 (*)
+      │       ├── jev-storage v2.0.0-alpha.0 (*)
+      │       ├── jev-symbol v2.0.0-alpha.0 (*)
+      │       ├── redox_users v0.5.3
+      │       │   └── dirs-sys v0.5.0
+      │       │       └── directories v6.0.0
+      │       │           ├── jev-anchor v2.0.0-alpha.0 (*)
+      │       │           ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │           └── jev-core v2.0.0-alpha.0 (*)
+      │       └── rsqlite-vfs v0.2.0
+      │           └── sqlite-wasm-rs v0.6.3
+      │               └── rusqlite v0.41.1
+      │                   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │                   ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+      │                   ├── jev-client v2.0.0-alpha.0 (*)
+      │                   ├── jev-hooks v2.0.0-alpha.0 (*)
+      │                   ├── jev-memory v2.0.0-alpha.0 (*)
+      │                   └── jev-storage v2.0.0-alpha.0 (*)
+      ├── tokio-macros v2.7.2
+      │   └── tokio v1.54.1
+      │       ├── hyper v1.13.0
+      │       │   ├── hyper-rustls v0.27.10
+      │       │   │   └── reqwest v0.12.28 (*)
+      │       │   ├── hyper-util v0.1.21
+      │       │   │   ├── hyper-rustls v0.27.10 (*)
+      │       │   │   └── reqwest v0.12.28 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── hyper-rustls v0.27.10 (*)
+      │       ├── hyper-util v0.1.21 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── reqwest v0.12.28 (*)
+      │       ├── tokio-rustls v0.26.6
+      │       │   ├── hyper-rustls v0.27.10 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── tower v0.5.3
+      │       │   ├── reqwest v0.12.28 (*)
+      │       │   └── tower-http v0.6.11 (*)
+      │       └── wasm-bindgen-futures v0.4.80
+      │           └── reqwest v0.12.28 (*)
+      ├── wasm-bindgen-macro-support v0.2.130
+      │   └── wasm-bindgen-macro v0.2.130
+      │       └── wasm-bindgen v0.2.130
+      │           ├── js-sys v0.3.107
+      │           │   ├── reqwest v0.12.28 (*)
+      │           │   ├── wasm-bindgen-futures v0.4.80 (*)
+      │           │   └── web-sys v0.3.107
+      │           │       └── reqwest v0.12.28 (*)
+      │           ├── reqwest v0.12.28 (*)
+      │           ├── wasm-bindgen-futures v0.4.80 (*)
+      │           └── web-sys v0.3.107 (*)
+      ├── yoke-derive v0.8.4 (*)
+      ├── zerofrom-derive v0.1.8 (*)
+      └── zerovec-derive v0.11.7
+          └── zerovec v0.11.9 (*)
+
+warning[duplicate]: found 3 duplicate entries for crate 'windows-sys'
+    ┌─ /Users/os_hanv/JEV_Suite/JEV-Suite/Cargo.lock:235:1
+    │  
+235 │ ╭ windows-sys 0.52.0 registry+https://github.com/rust-lang/crates.io-index
+236 │ │ windows-sys 0.59.0 registry+https://github.com/rust-lang/crates.io-index
+237 │ │ windows-sys 0.61.2 registry+https://github.com/rust-lang/crates.io-index
+    │ ╰────────────────────────────────────────────────────────────────────────┘ lock entries
+    │  
+    ├ windows-sys v0.52.0
+      └── ring v0.17.14
+          ├── rustls v0.23.46
+          │   ├── hyper-rustls v0.27.10
+          │   │   └── reqwest v0.12.28
+          │   │       └── jev-client v2.0.0-alpha.0
+          │   │           └── jev-cli v2.0.0-alpha.0
+          │   ├── reqwest v0.12.28 (*)
+          │   └── tokio-rustls v0.26.6
+          │       ├── hyper-rustls v0.27.10 (*)
+          │       └── reqwest v0.12.28 (*)
+          └── rustls-webpki v0.103.17
+              └── rustls v0.23.46 (*)
+    ├ windows-sys v0.59.0
+      └── fd-lock v4.0.4
+          └── jev-storage v2.0.0-alpha.0
+              ├── jev-anchor v2.0.0-alpha.0
+              │   ├── jev-cli v2.0.0-alpha.0
+              │   └── jev-hooks v2.0.0-alpha.0
+              │       └── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-client v2.0.0-alpha.0
+              │   └── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-graph v2.0.0-alpha.0
+              │   ├── jev-cli v2.0.0-alpha.0 (*)
+              │   └── jev-locate v2.0.0-alpha.0
+              │       └── jev-cli v2.0.0-alpha.0 (*)
+              ├── jev-hooks v2.0.0-alpha.0 (*)
+              ├── jev-locate v2.0.0-alpha.0 (*)
+              └── jev-memory v2.0.0-alpha.0
+                  ├── jev-cli v2.0.0-alpha.0 (*)
+                  └── jev-hooks v2.0.0-alpha.0 (*)
+    ├ windows-sys v0.61.2
+      ├── anstyle-query v1.1.5
+      │   └── anstream v1.0.0
+      │       └── clap_builder v4.6.10
+      │           └── clap v4.6.10
+      │               └── jev-cli v2.0.0-alpha.0
+      ├── anstyle-wincon v3.0.11
+      │   └── anstream v1.0.0 (*)
+      ├── dirs-sys v0.5.0
+      │   └── directories v6.0.0
+      │       ├── jev-anchor v2.0.0-alpha.0
+      │       │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │       │   └── jev-hooks v2.0.0-alpha.0
+      │       │       └── jev-cli v2.0.0-alpha.0 (*)
+      │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │       └── jev-core v2.0.0-alpha.0
+      │           ├── jev-anchor v2.0.0-alpha.0 (*)
+      │           ├── jev-cli v2.0.0-alpha.0 (*)
+      │           ├── jev-client v2.0.0-alpha.0
+      │           │   └── jev-cli v2.0.0-alpha.0 (*)
+      │           ├── jev-graph v2.0.0-alpha.0
+      │           │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │   └── jev-locate v2.0.0-alpha.0
+      │           │       └── jev-cli v2.0.0-alpha.0 (*)
+      │           ├── jev-hooks v2.0.0-alpha.0 (*)
+      │           ├── jev-judgment v2.0.0-alpha.0
+      │           │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │           │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │   ├── jev-client v2.0.0-alpha.0 (*)
+      │           │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │           │   └── jev-memory v2.0.0-alpha.0
+      │           │       ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │       └── jev-hooks v2.0.0-alpha.0 (*)
+      │           ├── jev-locate v2.0.0-alpha.0 (*)
+      │           ├── jev-memory v2.0.0-alpha.0 (*)
+      │           ├── jev-storage v2.0.0-alpha.0
+      │           │   ├── jev-anchor v2.0.0-alpha.0 (*)
+      │           │   ├── jev-cli v2.0.0-alpha.0 (*)
+      │           │   ├── jev-client v2.0.0-alpha.0 (*)
+      │           │   ├── jev-graph v2.0.0-alpha.0 (*)
+      │           │   ├── jev-hooks v2.0.0-alpha.0 (*)
+      │           │   ├── jev-locate v2.0.0-alpha.0 (*)
+      │           │   └── jev-memory v2.0.0-alpha.0 (*)
+      │           └── jev-symbol v2.0.0-alpha.0
+      │               ├── jev-anchor v2.0.0-alpha.0 (*)
+      │               ├── jev-cli v2.0.0-alpha.0 (*)
+      │               ├── jev-graph v2.0.0-alpha.0 (*)
+      │               └── jev-memory v2.0.0-alpha.0 (*)
+      ├── errno v0.3.15
+      │   └── rustix v1.1.6
+      │       ├── fd-lock v4.0.4
+      │       │   └── jev-storage v2.0.0-alpha.0 (*)
+      │       └── tempfile v3.27.0
+      │           ├── gix-tempfile v20.0.1
+      │           │   ├── gix-lock v20.0.1
+      │           │   │   └── gix-ref v0.57.0
+      │           │   │       ├── gix-discover v0.45.0
+      │           │   │       │   └── jev-core v2.0.0-alpha.0 (*)
+      │           │   │       └── jev-core v2.0.0-alpha.0 (*)
+      │           │   └── gix-ref v0.57.0 (*)
+      │           ├── (dev) jev-anchor v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-cli v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-client v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-core v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-graph v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-hooks v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-memory v2.0.0-alpha.0 (*)
+      │           ├── (dev) jev-storage v2.0.0-alpha.0 (*)
+      │           └── (dev) jev-symbol v2.0.0-alpha.0 (*)
+      ├── gix-sec v0.12.2
+      │   └── gix-discover v0.45.0 (*)
+      ├── mio v1.2.5
+      │   └── tokio v1.54.1
+      │       ├── hyper v1.13.0
+      │       │   ├── hyper-rustls v0.27.10
+      │       │   │   └── reqwest v0.12.28
+      │       │   │       └── jev-client v2.0.0-alpha.0 (*)
+      │       │   ├── hyper-util v0.1.21
+      │       │   │   ├── hyper-rustls v0.27.10 (*)
+      │       │   │   └── reqwest v0.12.28 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── hyper-rustls v0.27.10 (*)
+      │       ├── hyper-util v0.1.21 (*)
+      │       ├── jev-client v2.0.0-alpha.0 (*)
+      │       ├── reqwest v0.12.28 (*)
+      │       ├── tokio-rustls v0.26.6
+      │       │   ├── hyper-rustls v0.27.10 (*)
+      │       │   └── reqwest v0.12.28 (*)
+      │       ├── tower v0.5.3
+      │       │   ├── reqwest v0.12.28 (*)
+      │       │   └── tower-http v0.6.11
+      │       │       └── reqwest v0.12.28 (*)
+      │       └── wasm-bindgen-futures v0.4.80
+      │           └── reqwest v0.12.28 (*)
+      ├── rustix v1.1.6 (*)
+      ├── schannel v0.1.30
+      │   └── rustls-native-certs v0.8.5
+      │       ├── hyper-rustls v0.27.10 (*)
+      │       └── reqwest v0.12.28 (*)
+      ├── socket2 v0.6.5
+      │   ├── hyper-util v0.1.21 (*)
+      │   └── tokio v1.54.1 (*)
+      ├── tempfile v3.27.0 (*)
+      ├── tokio v1.54.1 (*)
+      └── winapi-util v0.1.11
+          ├── same-file v1.0.6
+          │   └── walkdir v2.5.1
+          │       └── gix-features v0.45.2
+          │           ├── gix-fs v0.18.2
+          │           │   ├── gix-discover v0.45.0 (*)
+          │           │   ├── gix-ref v0.57.0 (*)
+          │           │   └── gix-tempfile v20.0.1 (*)
+          │           ├── gix-hash v0.21.2
+          │           │   ├── gix-discover v0.45.0 (*)
+          │           │   ├── gix-hashtable v0.11.0
+          │           │   │   └── gix-object v0.54.1
+          │           │   │       └── gix-ref v0.57.0 (*)
+          │           │   ├── gix-object v0.54.1 (*)
+          │           │   └── gix-ref v0.57.0 (*)
+          │           ├── gix-object v0.54.1 (*)
+          │           └── gix-ref v0.57.0 (*)
+          └── walkdir v2.5.1 (*)
+
+bans ok, licenses ok, sources ok
+[CMD 7/13 S07_WILDCARD_GIT_GUARD] python3 - <<'PY'
+from __future__ import annotations
+import json, pathlib, subprocess, sys
+
+meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--offline', '--format-version', '1'], text=True))
+ws_root = pathlib.Path(meta['workspace_root']).resolve()
+ws_members = set(meta['workspace_members'])
+bad = []
+for pkg in meta['packages']:
+    src_pkg = pkg.get('source')
+    if src_pkg and src_pkg.startswith('git+'):
+        bad.append((pkg['name'], '<resolved>', '', src_pkg))
+    if pkg['id'] not in ws_members:
+        continue
+    for dep in pkg.get('dependencies', []):
+        req = dep.get('req', '')
+        src = dep.get('source')
+        path = dep.get('path')
+        if dep['name'].startswith('jev-'):
+            if src is not None or path is None or not pathlib.Path(path).resolve().is_relative_to(ws_root):
+                bad.append((pkg['name'], dep['name'], req, str(path or src)))
+        if src is not None and (req == '*' or req == ''):
+            bad.append((pkg['name'], dep['name'], req, src))
+        if path is not None:
+            p = pathlib.Path(path).resolve()
+            if not p.is_relative_to(ws_root):
+                bad.append((pkg['name'], dep['name'], req, str(p)))
+        if src and src.startswith('git+'):
+            bad.append((pkg['name'], dep['name'], req, src))
+if bad:
+    print(f'ERROR: Disallowed external wildcard/git/out-of-tree dependencies: {bad}', file=sys.stderr)
+    sys.exit(1)
+print('EXTERNAL_DEP_WILDCARD_GUARD_CLEAN')
+PY
+EXTERNAL_DEP_WILDCARD_GUARD_CLEAN
+
+--- [8/13] Docs Snapshot, Owner Doc, v1.3.3 6-Script Manifest & Protected-Scope Audit (P2A6-T42) ---
+[CMD 8/13 S08_DOCS_SNAPSHOT] (cd "/Users/os_hanv/JEV_Suite/JEV-Suite/docs" && shasum -a 256 -c docs_snapshot_manifest.sha256)
+adr/ADR-001-native-runtime-and-standalone-first.md: OK
+adr/ADR-002-storage-split-and-ephemeral-state.md: OK
+adr/ADR-003-immutable-graph-generations.md: OK
+adr/ADR-004-symbol-identity-fingerprint-and-migration.md: OK
+adr/ADR-005-optimistic-concurrency-and-budget-state-machine.md: OK
+adr/ADR-006-zero-network-enforcement-and-judgment-split.md: OK
+adr/ADR-007-host-lifecycle-and-session-scopes.md: OK
+adr/ADR-008-language-tiers-invalidation-and-parity.md: OK
+contracts/anchor.md: OK
+contracts/benchmark-protocol.md: OK
+contracts/cli.md: OK
+contracts/graph-format.md: OK
+contracts/hooks/antigravity.md: OK
+contracts/hooks/claude.md: OK
+contracts/hooks/codex.md: OK
+contracts/hooks/devin.md: OK
+contracts/intentional-behavior-changes.md: OK
+contracts/judgment-api.md: OK
+contracts/locate.md: OK
+contracts/memory.md: OK
+contracts/migration.md: OK
+contracts/storage.md: OK
+contracts/symbol-and-fingerprint.md: OK
+contracts/test-coverage-matrix-79.md: OK
+jev-suite-native-rust-runtime-blueprint.md: OK
+phase-0-baseline-report.md: OK
+[CMD 8/13 S08_OWNER_DOC_AND_V133_AND_SCOPE] python3 - <<'PY'
+from __future__ import annotations
+import hashlib, pathlib, subprocess, sys
+
+root = pathlib.Path('.').resolve()
+owner_doc = root / 'docs/JEV_Cognitive_Harness_Architecture_Consensus_2026-11-27.md'
+owner_sha = hashlib.sha256(owner_doc.read_bytes()).hexdigest()
+exp_owner = '69fcf0488125ea303e87b7fea60992df3d7f4a9b11b618dd632f55eb1b307535'
+if owner_sha != exp_owner:
+    print(f'ERROR: Owner doc sha256 mismatch: {owner_sha} != {exp_owner}', file=sys.stderr)
+    sys.exit(1)
+print(f'OWNER_DOC_SHA256_OK: {owner_sha}')
+
+ext_scripts_dir = root.parent / 'jev-suite-installer/scripts'
+if not ext_scripts_dir.is_dir():
+    print(f'ERROR: missing external scripts dir: {ext_scripts_dir}', file=sys.stderr)
+    sys.exit(1)
+
+expected_scripts = {}
+for line in (root / 'tests/baseline_v1_3_3_manifest.sha256').read_text(encoding='utf-8').splitlines():
+    parts = line.strip().split()
+    if len(parts) == 2 and parts[1].startswith('scripts/'):
+        expected_scripts[parts[1].split('/', 1)[1]] = parts[0]
+
+actual_files = sorted(p.name for p in ext_scripts_dir.iterdir() if p.is_file())
+if actual_files != sorted(expected_scripts):
+    print(f'ERROR: v1.3.3 scripts membership mismatch: actual={actual_files} expected={sorted(expected_scripts)}', file=sys.stderr)
+    sys.exit(1)
+for name, exp_h in sorted(expected_scripts.items()):
+    got_h = hashlib.sha256((ext_scripts_dir / name).read_bytes()).hexdigest()
+    if got_h != exp_h:
+        print(f'ERROR: v1.3.3 script {name} sha256 mismatch: {got_h} != {exp_h}', file=sys.stderr)
+        sys.exit(1)
+print(f'V133_6_SCRIPTS_VERIFIED: {actual_files}')
+
+base_2a5_ev = 'd0a7b21894c859fa21e8644f51e4a9e4475e1ec8'
+changed = subprocess.check_output(['git', 'diff', '--name-only', f'{base_2a5_ev}..HEAD'], text=True).splitlines()
+protected_prefixes = (
+    'crates/jev-core/', 'crates/jev-symbol/', 'crates/jev-judgment/',
+    'crates/jev-client/', 'crates/jev-locate/', 'crates/jev-memory/',
+    'crates/jev-anchor/', 'crates/jev-hooks/', 'crates/jev-cli/',
+    'tests/golden_fixtures/sample_repos/',
+    'tests/golden_fixtures/graphify_0_9_112/',
+    'tests/golden_fixtures/mutations/',
+    'tests/golden_fixtures/phase2a5/',
+)
+protected_exact = {
+    'deny.toml',
+    'tests/baseline_v1_3_3_manifest.sha256',
+    'benchmarks/differential/normalize_and_compare.py',
+    'benchmarks/phase2a5_multilang_results.json',
+    'crates/jev-graph/src/scanner.rs',
+    'crates/jev-graph/src/unified.rs',
+    'crates/jev-graph/tests/python_ast_v2.rs',
+    'crates/jev-graph/tests/graph_ir_cross_file.rs',
+    'crates/jev-graph/tests/csr_generation_publication.rs',
+    'crates/jev-storage/src/state_db.rs',
+    'scripts/run_phase1_verification_gate.sh',
+    'scripts/run_phase2a1_gate.sh',
+    'scripts/run_phase2a2_gate.sh',
+    'scripts/run_phase2a3_gate.sh',
+    'scripts/run_phase2a4_gate.sh',
+    'scripts/run_phase2a5_gate.sh',
+}
+for line in (root / 'docs/docs_snapshot_manifest.sha256').read_text(encoding='utf-8').splitlines():
+    parts = line.strip().split()
+    if len(parts) == 2:
+        protected_exact.add(f'docs/{parts[1]}')
+for p in (root / 'tests/verification').glob('phase[12]a*'):
+    protected_exact.add(f'tests/verification/{p.name}')
+protected_exact.update({'tests/verification/phase1_gate_log.txt', 'tests/verification/phase1_verification_report.md'})
+
+violations = [f for f in changed if f.startswith(protected_prefixes) or f in protected_exact]
+if violations:
+    print(f'ERROR: Protected files modified since {base_2a5_ev}: {violations}', file=sys.stderr)
+    sys.exit(1)
+
+cand_sha = 'f4d41bce23c755d03cedcf1a99bb2b803594c19d'
+allowed_ckpt_f = {
+    'scripts/run_phase2a6_gate.sh',
+    'tests/verification/phase2a6_gate_log.txt',
+    'tests/verification/phase2a6_verification_report.md',
+    'tests/verification/phase2a6_parity_report.md',
+    'benchmarks/phase2a6_results.json',
+}
+cand_changed = subprocess.check_output(['git', 'diff', '--name-only', f'{cand_sha}..HEAD'], text=True).splitlines()
+bad_cand = [f for f in cand_changed if f not in allowed_ckpt_f]
+if bad_cand:
+    print(f'ERROR: Unauthorized changes since candidate {cand_sha}: {bad_cand}', file=sys.stderr)
+    sys.exit(1)
+
+allowed_dirty = {
+    'tests/verification/phase2a6_gate_log.txt',
+    'tests/verification/phase2a6_verification_report.md',
+    'tests/verification/phase2a6_parity_report.md',
+    'benchmarks/phase2a6_results.json',
+}
+porcelain = subprocess.check_output(['git', 'status', '--porcelain'], text=True).splitlines()
+bad_dirty = []
+for row in porcelain:
+    path = row[3:].strip()
+    if path not in allowed_dirty:
+        bad_dirty.append(row)
+if bad_dirty:
+    print(f'ERROR: Unexpected dirty/untracked files: {bad_dirty}', file=sys.stderr)
+    sys.exit(1)
+
+print(f'PROTECTED_SCOPE_CLEAN: {len(changed)} files audited vs {base_2a5_ev}; {len(cand_changed)} Checkpoint F files vs {cand_sha}')
+PY
+OWNER_DOC_SHA256_OK: 69fcf0488125ea303e87b7fea60992df3d7f4a9b11b618dd632f55eb1b307535
+V133_6_SCRIPTS_VERIFIED: ['anchor.py', 'check_key.sh', 'jev_client.py', 'locate.py', 'memory.py', 'setup_key.sh']
+PROTECTED_SCOPE_CLEAN: 74 files audited vs d0a7b21894c859fa21e8644f51e4a9e4475e1ec8; 1 Checkpoint F files vs f4d41bce23c755d03cedcf1a99bb2b803594c19d
+
+--- [9/13] Prior Phase 2A.1-2A.5 Regression Suites (P2A6-T42) ---
+[CMD 9/13 S09_PHASE2A1_TO_2A5_REGRESSIONS] cargo test --offline -p jev-graph --features tier1a-langs --test python_ast_v2 --test graph_ir_cross_file --test csr_generation_publication --test phase2a5_multilang
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+     Running tests/csr_generation_publication.rs (target/debug/build/jev-graph/a564d08e0ec8c0c6/out/csr_generation_publication-a564d08e0ec8c0c6)
+
+running 26 tests
+test multi_process_lock_child_entrypoint ... ok
+test crash_child_helper_entrypoint ... ok
+test p2a4_h5_r1_path_kind_capability_consistency_and_empty_postings ... ok
+test p2a4_h5_module_node_and_posting_target_validation ... ok
+test p2a4_t01_byte_for_byte_determinism ... ok
+test p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot ... ok
+test p2a4_t04_t05_t06_checked_limits_utf8_truncation_quantization_and_oid ... ok
+test p2a4_t07_t08_t10_t11_t12_t23_t29_layer_isolated_corruption_and_non_circular_framing ... ok
+test p2a4_h3_scanner_rejects_symlink_parent_root_toctou_and_path_collisions ... ok
+test p2a4_t13_expanded_graph_ir_validator ... ok
+test p2a4_h4_r1_symlinked_cache_ancestor_rejected ... ok
+test p2a4_h4_owned_view_parity_permissions_and_bounded_reads ... ok
+test p2a4_t09_manifest_tampering_and_path_traversal ... ok
+test p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc ... ok
+test p2a4_t20_unreadable_file_and_dir_fail_closed ... ok
+test p2a4_t21_t27_symlink_fifo_and_deterministic_toctou_mutation ... ok
+test p2a4_t22_builder_apply_changes_failure_atomicity ... ok
+test p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen ... ok
+test p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries ... ok
+test p2a4_t19_bounded_pre_post_snapshot_consistency_retries ... ok
+test p2a4_t24_fast_exit_noop_and_corrupt_missing_snapshot_recovery ... ok
+test p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable ... ok
+test p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults ... ok
+test p2a4_t26_concurrent_post_lock_gc_vs_newer_writer_interleaving ... ok
+
+running 1 test
+
+running 1 test
+test multi_process_lock_child_entrypoint ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.03s
+
+test multi_process_lock_child_entrypoint ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.03s
+
+test p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30 ... ok
+test p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.05s
+
+     Running tests/graph_ir_cross_file.rs (target/debug/build/jev-graph/6f2ac7a4eb675650/out/graph_ir_cross_file-6f2ac7a4eb675650)
+
+running 15 tests
+test p2a3_determinism_across_file_ordering ... ok
+test p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed ... ok
+test p2a3_h2_scoped_import_binding_identity_lexical_rules_and_export_isolation ... ok
+test p2a3_imports_relative_aliases_reexports_wildcards_and_cycles ... ok
+test p2a3_h1_module_precedence_invalidation_bidirectional_and_reexports ... ok
+test p2a3_inheritance_mro_super_self_and_overloads ... ok
+test p2a3_h4_module_body_fp_p0_ast_01_r1_normalization_and_conservative_invalidation ... ok
+test p2a3_h3_c3_mro_antishadowing_super_and_hierarchy_invalidation ... ok
+test p2a3_p1_ir_01_conservative_invalidation_and_mutation_tests ... ok
+test p2a3_h5_conditional_reexport_and_wildcard_fail_closed ... ok
+test p2a3_python_auth_golden_ground_truth_and_provenance ... ok
+test p2a3_h6_sentinel_base_c3_constraints_and_cycle_regression ... ok
+test p2a3_incremental_vs_full_rebuild_equivalence_full_lifecycle ... ok
+test p2a3_h7_recursive_unresolved_wildcard_and_direct_wildcard_closure ... ok
+test p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.07s
+
+     Running tests/phase2a5_multilang.rs (target/debug/build/jev-graph/108f9f33b5560c9a/out/phase2a5_multilang-108f9f33b5560c9a)
+
+running 16 tests
+test p2a5_t05_t06_ts_js_ast_v2_comments_pragmas_decorators_exports_directives ... ok
+test p2a5_t09_t10_t11_rust_ast_v2_attrs_impl_raw_strings_and_parse_isolation ... ok
+test p2a5_t07_t08_jsx_literal_fidelity_and_parse_error_isolation ... ok
+test p2a5_t12_t13_t14_canonical_identity_overloads_traits_and_collisions ... ok
+test p2a5_ast_v2_epoch1_golden_lock ... ok
+test p2a5_h3_r1_normalized_alias_occupancy_and_collisions ... ok
+test p2a5_t19_rust_mini_ground_truth_and_macro_argument_call ... ok
+test p2a5_t16_ts_service_ground_truth_and_inferred_dispatch ... ok
+test p2a5_t17_t18_ts_js_profiles_t17_precedence_and_wildcards ... ok
+test p2a5_t20_rust_t20_contexts_cfg_e0761_trait_dispatch_and_macros ... ok
+test p2a5_h2_r1_manifest_projection_and_complete_graph_ir_equality ... ok
+test p2a5_t21_t22_t23_t24_r2_conservative_invalidation_and_full_equivalence ... ok
+test p2a5_t15_r1_same_target_legacy_proof_and_no_silent_downgrade ... ok
+test p2a5_t25_t26_t27_t28_polyglot_publish_owned_mmap_parity_abi_v1_and_dirty_sig_v2 ... ok
+test p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism ... ok
+test p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s
+
+     Running tests/python_ast_v2.rs (target/debug/build/jev-graph/866d09f6cba6a1cf/out/python_ast_v2-866d09f6cba6a1cf)
+
+running 16 tests
+test mutation_py_return_type_swap_changes_ast_v2_and_resolution_fp ... ok
+test mutation_py_indent_shift_changes_ast_v2_fingerprint ... ok
+test extracts_python_auth_golden_fixture_symbols_and_capability ... ok
+test p1_ir_01_conservative_resolution_metadata_marker ... ok
+test epoch_and_family_mismatch_returns_verification_unavailable ... ok
+test p0_ast_01_docstring_strict_allowlist_and_fstring_side_effects ... ok
+test mutation_syntax_error_mid_edit_is_verification_unavailable ... ok
+test ast_v2_invariance_comments_formatting_docstrings_and_sensitivity_pragmas_decorators_framing ... ok
+test p1_sym_02_overload_sig_hash_reorder_stability_and_literal_whitespace ... ok
+test p0_ast_01_r1_whitespace_only_literals_and_formatting_policy ... ok
+test p1_scope_01_lexical_ownership_byte_offsets_global_nonlocal_destructuring_ambiguity ... ok
+test vg_2a1_01_differential_symbol_parity_python_auth_ground_truth_and_graphify ... ok
+test scope_resolution_legb_nested_containers_overloads_and_ambiguity ... ok
+test p0_sym_01_local_bindings_match_post_disambiguation_canonical_keys ... ok
+test vg_2a1_01_differential_symbol_parity_v133_scripts_against_graphify ... ok
+test real_world_v133_python_scripts_parse_cleanly_and_deterministically ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
+
+--- [10/13] Phase 2A.6 Security, Incremental Cache & Leiden Suites ---
+[CMD 10/13 S10_IR_CACHE_SECURITY] cargo test --offline -p jev-storage --test phase2a6_ir_cache_security
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s
+     Running tests/phase2a6_ir_cache_security.rs (target/debug/build/jev-storage/f59af61fde2f9d76/out/phase2a6_ir_cache_security-f59af61fde2f9d76)
+
+running 11 tests
+test p2a6_c1_reset_probe_fails_closed_on_non_corruption_errors ... ok
+test p2a6_c1_wrong_worktree_guard_rejected_across_all_lifecycle_ops ... ok
+test p2a6_t37_worktree_dir_handle_single_walk_security_parity ... ok
+test p2a6_c2_unsafe_reset_bypass_and_safe_corrupt_reset ... ok
+test p2a6_t38b_storage_preallocation_caps_rejected_before_blob_alloc ... ok
+test p2a6_t09b_t14_ir_cache_symlink_hardlink_fifo_and_perm_attacks_fail_closed ... ok
+test p2a6_c2_checked_sqlite_integer_boundaries_reject_overflow_and_negatives ... ok
+test p2a6_c2_posix_fcntl_lock_preservation_across_same_process_open_and_cross_process_probe ... ok
+test p2a6_c1_deterministic_open_close_reset_lifecycle_interleavings ... ok
+test p2a6_t18b_concurrent_wal_contention_bounded_and_no_reset ... ok
+test p2a6_c1_active_wal_reader_same_process_and_cross_process_bypass_reset ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+[CMD 10/13 S10_INCREMENTAL_CACHE_LEIDEN] cargo test --offline -p jev-graph --features tier1a-langs --test phase2a6_incremental_cache_leiden
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.20s
+     Running tests/phase2a6_incremental_cache_leiden.rs (target/debug/build/jev-graph/7cd7dee9b2cac7f9/out/phase2a6_incremental_cache_leiden-7cd7dee9b2cac7f9)
+
+running 59 tests
+test checkpoint_b_w1_tests::p2a6_b1_factory_body_swap_same_exports_ts_and_py ... ok
+test checkpoint_b_w1_tests::p2a6_b2_atomic_rollback_all_four_builders ... ok
+test checkpoint_b_w1_tests::p2a6_b1_mixed_gen_multi_round_deps_ts_py_rust ... ok
+test checkpoint_b_w1_tests::p2a6_b2_truthful_counters_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b2_t05_rust_alias_cfg_impl_visibility_path_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b2_t11_manifest_add_modify_remove_matrix ... ok
+test checkpoint_b_w1_tests::p2a6_b1_deep_chain_and_unproven_closure_fallback ... ok
+test checkpoint_b_w1_tests::p2a6_b2_t06b_ts_wildcard_barrel_and_rust_path_glob ... ok
+test checkpoint_b_w1_tests::p2a6_t01_ts_js_body_only_edit_and_comment_control ... ok
+test checkpoint_b_w1_tests::p2a6_t01b_positional_provenance_negative_waiter_multihop_deps ... ok
+test checkpoint_b_w1_tests::p2a6_t02_rust_body_only_edit_and_p1_ir_01_control ... ok
+test checkpoint_b_w1_tests::p2a6_t03_ts_class_method_rename_and_overload_sig_hash ... ok
+test checkpoint_b_w1_tests::p2a6_t04_ts_reexport_alias_and_import_rename ... ok
+test checkpoint_b_w1_tests::p2a6_t05_rust_path_pub_use_alias_cfg_impl_mutations ... ok
+test checkpoint_b_w1_tests::p2a6_t06_transitive_3hop_factory_chain_and_p1_ir_01_postcondition_rollback ... ok
+test checkpoint_b_w1_tests::p2a6_t06b_ts_js_and_rust_path_glob_use_visibility_and_fallback ... ok
+test checkpoint_b_w1_tests::p2a6_t07_rust_inherent_shadowing_trait_and_p1_ir_01 ... ok
+test checkpoint_b_w1_tests::p2a6_t08_parse_error_mid_edit_and_recovery_all_langs ... ok
+test checkpoint_b_w1_tests::p2a6_t09_ts_js_ambiguity_injection_barrel_and_js_ext_mapping ... ok
+test checkpoint_b_w1_tests::p2a6_t10_rust_e0761_ambiguity_orphan_recovery_and_multihop_use ... ok
+test checkpoint_b_w1_tests::p2a6_t11_manifest_matrix_zero_source_reparses ... ok
+test checkpoint_b_w1_tests::p2a6_t12_cross_language_25_step_fuzz_reversed_order_and_atomic_rollback ... ok
+test checkpoint_c_w2_tests::p2a6_c3_dir_sync_failed_skips_ir_cache_write_and_preserves_publish_outcome ... ok
+test checkpoint_c_w2_tests::p2a6_t13_warm_reopen_1_file_ts_and_rust_edit_zero_unchanged_reparses ... ok
+test checkpoint_c_w2_tests::p2a6_t14_t09b_publish_symlink_and_perm_attacks_fail_closed ... ok
+test checkpoint_c_w2_tests::p2a6_t15_10_field_compatibility_mismatch_matrix ... ok
+test checkpoint_c_w2_tests::p2a6_t16_same_mtime_same_size_content_mutation_clock_skew ... ok
+test checkpoint_c_w2_tests::p2a6_t17_sqlite_file_corruption_matrix ... ok
+test checkpoint_c_w2_tests::p2a6_t18_per_blob_corruption_and_semantic_tampering ... ok
+test checkpoint_c_w2_tests::p2a6_t19_offline_delete_add_manifest_drift_zero_orphans ... ok
+test checkpoint_c_w2_tests::p2a6_t20_interrupted_publish_and_post_commit_cache_faults ... ok
+test checkpoint_c_w2_tests::p2a6_t21_t18b_external_lock_contention_bounded_and_no_reset ... ok
+test checkpoint_c_w2_tests::p2a6_t22_adr002_wipe_cache_invariance ... ok
+test checkpoint_c_w2_tests::p2a6_t37_single_wt_fd_reader_open_security_and_gc_retry ... ok
+test checkpoint_c_w2_tests::p2a6_t38b_prealloc_caps_corrupt_rkyv_blake3_whole_state_recovery ... ok
+test checkpoint_d_w3_tests::p2a6_d1_csr_lowering_rejects_invalid_community_assignments ... ok
+test checkpoint_d_w3_tests::p2a6_t24_pathological_graph_topologies_and_oversized_split ... ok
+test checkpoint_d_w3_tests::p2a6_t25_traag_fig2_bridge_node_refinement_connectivity_counterexample ... ok
+test checkpoint_d_w3_tests::p2a6_e_closure_csr_reference_acceptance_and_rejection_equivalence ... ok
+test checkpoint_d_w3_tests::p2a6_e_closure_workspace_fast_path_atomicity_and_recovery ... ok
+test checkpoint_d_w3_tests::p2a6_e_remed_v3_stale_snapshot_and_cache_invalidation_for_js_heritage ... ok
+test checkpoint_d_w3_tests::p2a6_e_remed_workspace_delta_merge_equivalence_and_rollback ... ok
+test checkpoint_d_w3_tests::p2a6_t14b_tmp_corrupt_and_inode_swap_rejected_before_rename ... ok
+test checkpoint_d_w3_tests::p2a6_t21b_i128_leiden_self_loops_overflow_brute_force_oracle_and_cumulative_hysteresis ... ok
+test checkpoint_d_w3_tests::p2a6_t23_leiden_determinism_and_permutation_invariance ... ok
+test checkpoint_d_w3_tests::p2a6_t26_csr_6stage_validation_and_owned_mmap_community_parity ... ok
+test checkpoint_d_w3_tests::p2a6_t27_phase2a5_v2_to_phase2a6_v3_manifest_upgrade ... ok
+test p2a6_t36_polyglot_equivalence_and_counts ... ok
+test checkpoint_d_w3_tests::p2a6_t28_community_5pct_edge_delta_and_corrupt_community_blob_recovery ... ok
+test p2a6_t36_rust_single_parse_and_macro_reuse ... ok
+test checkpoint_d_w3_tests::p2a6_t29_disconnect_under_5pct_safety_guard ... ok
+test checkpoint_d_w3_tests::p2a6_t38_adr003_5_crash_recovery_scenarios_with_ir_cache_and_leiden ... ok
+test checkpoint_d_w3_tests::p2a6_ws4_d1_v4_incompatible_active_reader_and_writer_recovery ... ok
+test p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache ... ok
+test checkpoint_d_w3_tests::p2a6_ws4_d1_v4_to_v5_constructed_rust_trait_impl_upgrade ... ok
+test p2a6_t36_js_single_parse_equivalence ... ok
+test p2a6_t36_python_single_parse_and_ast_v2_lock ... ok
+test p2a6_t36_ts_single_parse_equivalence ... ok
+test p2a6_ws4_a2_v03_production_equivalence_communities_and_cache ... ok
+
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.76s
+
+
+--- [11/13] Dual-Track Parity & Comparator Integrity (INV-2A6-W6-01, P2A6-T30..T35) ---
+[CMD 11/13 S11_COMPARATOR_SELF_TEST] python3 benchmarks/differential/evaluate_tier1a_parity.py --self-test
+{"verdict":"PASS","mode":"self-test","checks_passed":15,"checks_total":15,"ws1_checks_passed":10,"ws1_checks_total":10,"host_measured_tokens":null,"output_bytes":216,"estimated_tokens_heuristic":54,"truncated":false}
+[CMD 11/13 S11_PHASE2A6_PARITY_SUITE] JEV_PARITY_OUT_DIR="/Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/evidence_checkpoint_f/raw/parity" cargo test --offline -p jev-graph --features tier1a-langs --test phase2a6_parity
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running tests/phase2a6_parity.rs (target/debug/build/jev-graph/926e95ef85af4db8/out/phase2a6_parity-926e95ef85af4db8)
+
+running 8 tests
+test p2a6_e2_near_linear_majority_vote_equivalence_proof ... ok
+test p2a6_t33_mutation_and_adversarial_parity_suite ... ok
+test p2a6_e1_js_jsx_class_heritage_regression ... ok
+test p2a6_e1_py_service_pre_post_oversized_split_diagnosis ... ok
+test p2a6_t35_t28b_comparator_anti_gaming_and_threshold_integrity ... ok
+test p2a6_t30_track2_exhaustive_tier1a_4langs_4relations ... ok
+test p2a6_t32_community_partition_parity_pairwise_f1_and_ari ... ok
+test p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112 ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.50s
+
+[CMD 11/13 S11_VERIFY_PARITY_OUTPUTS] python3 - <<'PY'
+from __future__ import annotations
+import pathlib, sys
+
+out_dir = pathlib.Path('/Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/evidence_checkpoint_f/raw/parity')
+expected = [
+    'track2_py_service.json',
+    'track2_ts_workspace.json',
+    'track2_js_workspace.json',
+    'track2_rust_workspace.json',
+    'track2_polyglot_workspace.json',
+    'track1_python_auth.json',
+    'track1_ts_service.json',
+    'track1_rust_mini.json',
+    'track1_phase2a6_py_service.json',
+    'track1_phase2a6_ts_workspace.json',
+    'track1_phase2a6_js_workspace.json',
+    'track1_phase2a6_rust_workspace.json',
+    'track1_phase2a6_polyglot_workspace.json',
+    'track1_jev_suite_v133_scripts.json',
+]
+missing = [name for name in expected if not (out_dir / name).is_file()]
+if missing:
+    print(f'ERROR: Missing parity JSON outputs: {missing}', file=sys.stderr)
+    sys.exit(1)
+print(f'PARITY_OUTPUTS_VERIFIED: {len(expected)} reports in {out_dir}')
+PY
+PARITY_OUTPUTS_VERIFIED: 14 reports in /Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/evidence_checkpoint_f/raw/parity
+
+--- [12/13] W7 Hard Output-Byte, Pagination, Record-Limit & Token-Provenance Contract (P2A6-T43..T45) ---
+[CMD 12/13 S12_W7_CONTRACT_CHECKS] python3 - <<'PY'
+from __future__ import annotations
+import json, pathlib, subprocess, sys, tempfile
+
+script = pathlib.Path('benchmarks/differential/evaluate_tier1a_parity.py')
+ledger_path = pathlib.Path('/Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/evidence_checkpoint_f/raw/parity/track1_jev_suite_v133_scripts.json')
+
+# 1. Self-test bounded output + null host_measured_tokens
+res_st = subprocess.run(['python3', str(script), '--self-test'], capture_output=True, check=True)
+assert len(res_st.stdout) + len(res_st.stderr) <= 4096, 'self-test exceeded 4096 bytes'
+st_json = json.loads(res_st.stdout.decode('utf-8'))
+assert st_json['verdict'] == 'PASS'
+assert st_json['checks_passed'] == 15
+assert st_json['ws1_checks_passed'] == 10
+assert st_json['host_measured_tokens'] is None
+assert st_json['output_bytes'] == len(res_st.stdout.strip())
+
+# 2. Default page (offset=0, limit=20)
+res_p1 = subprocess.run(
+    ['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', '0', '--limit', '20'],
+    capture_output=True, check=True,
+)
+assert len(res_p1.stdout) + len(res_p1.stderr) <= 4096, 'expand-deviations page 1 exceeded 4096 bytes'
+p1 = json.loads(res_p1.stdout.decode('utf-8'))
+assert p1['offset'] == 0 and p1['limit'] == 20
+assert p1['next_offset'] == len(p1['items'])
+assert p1['remaining_items'] == p1['omitted_count']
+
+# 3. Max clamp (limit=999 -> 50)
+res_max = subprocess.run(
+    ['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', '0', '--limit', '999'],
+    capture_output=True, check=True,
+)
+assert len(res_max.stdout) + len(res_max.stderr) <= 4096, 'expand-deviations max clamp exceeded 4096 bytes'
+pmax = json.loads(res_max.stdout.decode('utf-8'))
+assert pmax['limit'] == 50
+
+# 4. Stable second page
+res_p2 = subprocess.run(
+    ['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', str(p1['next_offset']), '--limit', '20'],
+    capture_output=True, check=True,
+)
+assert len(res_p2.stdout) + len(res_p2.stderr) <= 4096
+p2 = json.loads(res_p2.stdout.decode('utf-8'))
+assert p2['offset'] == p1['next_offset']
+
+# 5. Oversized-record 2500B truncation <= 1024B inside 4096B page
+with tempfile.TemporaryDirectory() as td:
+    syn = pathlib.Path(td) / 'oversized.json'
+    syn.write_text(json.dumps({'deviation_ledger': [{'item': 'Z' * 2500, 'corpus': 'w7_probe', 'status': 'EXTRA'} for _ in range(5)]}), encoding='utf-8')
+    res_ov = subprocess.run(
+        ['python3', str(script), '--expand-deviations', '--ledger', str(syn), '--offset', '0', '--limit', '20'],
+        capture_output=True, check=True,
+    )
+    assert len(res_ov.stdout) + len(res_ov.stderr) <= 4096
+    pov = json.loads(res_ov.stdout.decode('utf-8'))
+    assert len(pov['items']) > 0
+    for it in pov['items']:
+        assert it['record_truncated'] is True
+        assert len(it['item'].encode('utf-8')) <= 1024
+
+print('W7_OUTPUT_AND_PAGINATION_VERIFIED')
+PY
+W7_OUTPUT_AND_PAGINATION_VERIFIED
+
+--- [13/13] Immutable WS5 Evidence, benchmarks/phase2a6_results.json & Owner Dispositions Audit ---
+[CMD 13/13 S13_WS5_AND_DISPOSITIONS_AUDIT] python3 - <<'PY'
+from __future__ import annotations
+import hashlib, json, math, pathlib, sys, zipfile
+
+p = pathlib.Path('benchmarks/phase2a6_results.json')
+if not p.is_file():
+    print('ERROR: missing benchmarks/phase2a6_results.json', file=sys.stderr)
+    sys.exit(1)
+
+doc = json.loads(p.read_text(encoding='utf-8'))
+assert doc['code_sha'] == 'f4d41bce23c755d03cedcf1a99bb2b803594c19d'
+assert doc['code_tree_sha'] == '64a0180a11f9b2741fa3860dccf73386dd4bb3aa'
+assert doc['baseline_code_sha'] == '009bca3c5253bde86a0b62bda35f98b828e3a55c'
+assert doc['baseline_code_tree_sha'] == '84b217cabfc73ae8a7a5cd12c599b6c4cbe236c7'
+
+prov = doc['immutable_ws5_provenance']
+assert prov['ws5_evidence_zip_sha256'] == 'e2f878f1fe6653950943ba0f9912ef14b3b980eebb324ea14898ced2dbfa6f8a'
+assert prov['ws5_rerun_performed'] is False
+assert doc['protocol']['host_measured_tokens'] is None
+
+raw_res = doc['raw_experimental_results']
+assert raw_res['verdict'] == 'VALID_EVIDENCE_GATE_FAIL'
+assert raw_res['top_level_gates_passed'] == 8 and raw_res['top_level_gates_total'] == 11
+assert raw_res['subgates_passed'] == 27 and raw_res['subgates_total'] == 31
+ng = raw_res['numeric_gates']
+assert ng['M02']['passed'] is False
+assert ng['M04']['M04a_ts']['passed'] is False
+assert ng['M11']['per_corpus']['python_auth']['passed'] is False
+assert ng['M11']['per_corpus']['synthetic_150_polyglot']['passed'] is False
+
+def verify_samples(obj: object, ctx: str = 'root') -> int:
+    count = 0
+    if isinstance(obj, dict):
+        if 'stats_ns' in obj and ('raw_per_iter_samples_ns' in obj or 'raw_samples_ns' in obj):
+            arr = obj.get('raw_per_iter_samples_ns') or obj.get('raw_samples_ns')
+            assert isinstance(arr, list) and len(arr) == 20, f'{ctx}: expected 20 samples, got {len(arr)}'
+            s = sorted(arr)
+            n = len(s)
+            st = obj['stats_ns']
+            med = (s[n // 2 - 1] + s[n // 2]) / 2.0
+            p95 = float(s[min(n - 1, max(0, math.ceil(0.95 * n) - 1))])
+            assert st['runs'] == n == 20, f'{ctx} runs mismatch'
+            assert st['min_ns'] == float(s[0]), f'{ctx} min_ns mismatch'
+            assert st['max_ns'] == float(s[-1]), f'{ctx} max_ns mismatch'
+            assert st['median_ns'] == med, f'{ctx} median_ns mismatch'
+            assert st['p95_ns'] == p95, f'{ctx} p95_ns mismatch'
+            count += 1
+        for k, v in obj.items():
+            count += verify_samples(v, f'{ctx}.{k}')
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            count += verify_samples(v, f'{ctx}[{i}]')
+    return count
+
+n_dists = (
+    verify_samples(doc['corpora'], 'corpora')
+    + verify_samples(doc['w1_incremental'], 'w1_incremental')
+    + verify_samples(doc['w2_persistent_cache'], 'w2_persistent_cache')
+    + verify_samples(doc['matched_baseline']['corpora'], 'matched_baseline.corpora')
+)
+assert n_dists == 157, f'Expected 157 raw distributions (cand+base+w1+w2), got {n_dists}'
+
+od = doc['owner_dispositions']
+assert od['performance']['disposition'] == 'PERFORMANCE_ACCEPTED_WITH_EXPLICIT_EXCEPTIONS'
+assert len(od['performance']['approved_exceptions']) == 4
+assert od['mem01']['disposition'] == 'MEM01_RISK_ACCEPTED_DEFERRED_REMEDIATION'
+assert od['mem01']['mem01_evidence_zip_sha256'] == '381dc92fdbf64cbd30705c35f11ad337546b930f6e2d9ba8ac48371e85c398d6'
+assert od['mem01']['arm_b_corrected_iqr']['max_cas_retries_iqr'] == 3.0
+assert od['mem01']['arm_b_corrected_iqr']['total_cas_retries_iqr'] == 22.0
+
+ws5_zip = '/Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/ws5_final_acceptance_evidence.zip'
+if ws5_zip:
+    zp = pathlib.Path(ws5_zip)
+    assert hashlib.sha256(zp.read_bytes()).hexdigest() == 'e2f878f1fe6653950943ba0f9912ef14b3b980eebb324ea14898ced2dbfa6f8a'
+    with zipfile.ZipFile(zp) as z:
+        assert hashlib.sha256(z.read('evidence_ws5_final_acceptance/raw/ws5_results_candidate.json')).hexdigest() == prov['ws5_results_candidate_sha256']
+        assert hashlib.sha256(z.read('evidence_ws5_final_acceptance/raw/ws5_results_baseline.json')).hexdigest() == prov['ws5_results_baseline_sha256']
+
+mem01_zip = '/Users/os_hanv/.gemini/antigravity/brain/dab0caf4-5157-4f38-984f-ed7e5b12f2a5/ws4_mem01_final_diagnostic_evidence.zip'
+if mem01_zip:
+    mp = pathlib.Path(mem01_zip)
+    assert hashlib.sha256(mp.read_bytes()).hexdigest() == '381dc92fdbf64cbd30705c35f11ad337546b930f6e2d9ba8ac48371e85c398d6'
+
+print(f'WS5_RESULTS_AND_DISPOSITIONS_VERIFIED: {n_dists} raw distributions reconciled')
+PY
+WS5_RESULTS_AND_DISPOSITIONS_VERIFIED: 157 raw distributions reconciled
+
+=== ALL 13 PHASE 2A.6 CHECKPOINT F VERIFICATION GATES PASSED ===
