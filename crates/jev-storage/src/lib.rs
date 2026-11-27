@@ -14,8 +14,9 @@ pub use graph_store::{
     WorktreeDirHandle, MAX_MANIFEST_BYTES,
 };
 pub use ir_cache_db::{
-    ir_cache_exists_nofollow, CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError,
-    IrCacheLimits, IrCacheMetaRow, IrCacheResetOutcome, IrCacheSnapshotData,
+    encode_canonical_grammar_epochs, ir_cache_exists_nofollow, parse_canonical_grammar_epochs,
+    CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits, IrCacheMetaRow,
+    IrCacheMetaV2, IrCacheResetOutcome, IrCacheSnapshotData, IrCacheSnapshotV2,
     WorktreeCacheBuildGuard, WorktreeCacheBuildLock, IR_CACHE_BUSY_TIMEOUT_MS,
     IR_CACHE_SCHEMA_VERSION, MAX_BLOB_BYTES, MAX_CACHED_FILES, MAX_CACHED_MANIFESTS,
     MAX_FILE_DEPS, MAX_IR_CACHE_DB_BYTES, MAX_IR_CACHE_SHM_BYTES, MAX_IR_CACHE_WAL_BYTES,

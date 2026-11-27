@@ -4,7 +4,7 @@ use crate::ir::{
     IrInvariantError, IrNode, IrResolutionCompleteness, NodeIdentityKind, ProbeOutcome,
     ProbedTarget, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
-use crate::scanner::{enabled_tier1a_langs_mask, RESOLUTION_PROFILE_ID_V1};
+use crate::scanner::{enabled_implemented_langs_mask, enabled_tier1a_langs_mask, RESOLUTION_PROFILE_ID_V1};
 use crate::{Confidence, FileCapability, RelationKind};
 #[cfg(any(
     feature = "lang-python",
@@ -14,20 +14,15 @@ use crate::{Confidence, FileCapability, RelationKind};
 ))]
 use jev_storage::{
     CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
-    IrCacheResetOutcome, IrCacheSnapshotData, StorageError, WorktreeCacheBuildGuard,
+    IrCacheResetOutcome, IrCacheSnapshotV2, StorageError, WorktreeCacheBuildGuard,
 };
-use jev_storage::{GraphWorktreeLayout, IrCacheMetaRow};
+use jev_storage::{
+    encode_canonical_grammar_epochs, GraphWorktreeLayout, IrCacheMetaRow, IrCacheMetaV2,
+};
 use jev_symbol::{Fingerprint, SymbolKey};
 use rkyv::rancor;
 use rkyv::util::AlignedVec;
-#[cfg(any(
-    feature = "lang-python",
-    feature = "lang-typescript",
-    feature = "lang-javascript",
-    feature = "lang-rust"
-))]
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 pub const IR_CODEC_VERSION: u32 = 1;
@@ -86,6 +81,9 @@ pub struct IrCacheCompatKey {
     pub ts_grammar_epoch: u32,
     pub js_grammar_epoch: u32,
     pub rs_grammar_epoch: u32,
+    pub grammar_epochs: BTreeMap<String, u32>,
+    pub grammar_epochs_json: String,
+    pub grammar_epochs_blake3: String,
     pub enabled_langs_mask: u32,
     pub resolution_profile_id: u32,
 }
@@ -96,6 +94,7 @@ impl IrCacheCompatKey {
         enabled_langs_mask: u32,
         resolution_profile_id: u32,
     ) -> Self {
+        let wt_id = worktree_id.into();
         #[cfg(any(
             feature = "lang-python",
             feature = "lang-typescript",
@@ -117,9 +116,15 @@ impl IrCacheCompatKey {
         )))]
         let (norm, py, ts, js, rs) = (1u16, 1u32, 1u32, 1u32, 1u32);
 
+        let grammar_epochs = crate::lang_registry::implemented_grammar_epochs();
+        let grammar_epochs_json =
+            encode_canonical_grammar_epochs(&grammar_epochs).unwrap_or_else(|_| "{}".to_string());
+        let grammar_epochs_blake3 =
+            compute_grammar_epochs_blake3(&wt_id, &grammar_epochs_json);
+
         let _ = (JEVIDX_FORMAT_VERSION, enabled_tier1a_langs_mask);
         Self {
-            worktree_id: worktree_id.into(),
+            worktree_id: wt_id,
             builder_semantics_ver: CURRENT_BUILDER_SEMANTICS_VER,
             ir_codec_version: IR_CODEC_VERSION,
             normalizer_ver: norm,
@@ -127,6 +132,9 @@ impl IrCacheCompatKey {
             ts_grammar_epoch: ts,
             js_grammar_epoch: js,
             rs_grammar_epoch: rs,
+            grammar_epochs,
+            grammar_epochs_json,
+            grammar_epochs_blake3,
             enabled_langs_mask,
             resolution_profile_id,
         }
@@ -135,7 +143,7 @@ impl IrCacheCompatKey {
     pub fn current_default_for_layout(layout: &GraphWorktreeLayout) -> Self {
         Self::current_for_worktree(
             layout.worktree_id.clone(),
-            enabled_tier1a_langs_mask(),
+            enabled_implemented_langs_mask(),
             RESOLUTION_PROFILE_ID_V1,
         )
     }
@@ -151,6 +159,13 @@ impl IrCacheCompatKey {
             && meta.rs_grammar_epoch == self.rs_grammar_epoch
             && meta.enabled_langs_mask == self.enabled_langs_mask
             && meta.resolution_profile_id == self.resolution_profile_id
+    }
+
+    pub fn matches_meta_v2(&self, meta: &IrCacheMetaV2) -> bool {
+        self.matches_meta(&meta.legacy)
+            && meta.grammar_epochs == self.grammar_epochs
+            && meta.grammar_epochs_json == self.grammar_epochs_json
+            && meta.grammar_epochs_blake3 == self.grammar_epochs_blake3
     }
 }
 
@@ -222,12 +237,19 @@ where
         .map_err(|e| IrCacheError::Codec(format!("rkyv::deserialize failed: {e}")))
 }
 
-#[allow(dead_code)]
 fn frame_part(h: &mut blake3::Hasher, tag: &[u8], data: &[u8]) {
     h.update(&(tag.len() as u32).to_le_bytes());
     h.update(tag);
     h.update(&(data.len() as u64).to_le_bytes());
     h.update(data);
+}
+
+pub(crate) fn compute_grammar_epochs_blake3(worktree_id: &str, canonical_json: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    frame_part(&mut h, b"KIND", b"GRAMMAR_EPOCHS_V2");
+    frame_part(&mut h, b"WT", worktree_id.as_bytes());
+    frame_part(&mut h, b"DATA", canonical_json.as_bytes());
+    hex::encode(h.finalize().as_bytes())
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1083,7 +1105,7 @@ impl IrCache {
         };
 
         let db_dev_ino = db.db_dev_ino();
-        let snap_res = db.load_snapshot();
+        let snap_res = db.load_snapshot_v2();
         // Close IrCacheDb BEFORE any potential reset (so lifecycle active_handles == 0).
         drop(db);
 
@@ -1122,7 +1144,7 @@ impl IrCache {
             return Ok((None, None, CacheLoadOutcome::ColdMiss, 0));
         };
 
-        if !compat_key.matches_meta(&snap.meta) {
+        if !compat_key.matches_meta_v2(&snap.meta) {
             return Self::reset_after_failure(
                 layout,
                 guard,
@@ -1132,9 +1154,9 @@ impl IrCache {
             );
         }
 
-        let comm_wt_id = snap.meta.worktree_id.clone();
-        let comm_b3 = snap.meta.community_state_blake3.clone();
-        let comm_blob = snap.meta.community_state_blob.clone();
+        let comm_wt_id = snap.meta.legacy.worktree_id.clone();
+        let comm_b3 = snap.meta.legacy.community_state_blake3.clone();
+        let comm_blob = snap.meta.legacy.community_state_blob.clone();
 
         match Self::validate_and_hydrate_snapshot(snap, limits) {
             Ok(builder) => {
@@ -1208,7 +1230,7 @@ impl IrCache {
     }
 
     fn validate_and_hydrate_snapshot(
-        snap: IrCacheSnapshotData,
+        snap: IrCacheSnapshotV2,
         limits: IrCacheLimits,
     ) -> Result<crate::workspace_ir::WorkspaceGraphBuilder, IrCacheError> {
         let mut manifests = BTreeMap::new();
@@ -1347,11 +1369,7 @@ impl IrCache {
 
         let mut manifests = Vec::new();
         for (rel_path, raw_bytes) in builder.cached_manifests() {
-            let partition = if crate::workspace_ir::is_rust_manifest(rel_path) {
-                "rust"
-            } else if crate::workspace_ir::is_ts_js_manifest(rel_path) {
-                "ts_js"
-            } else {
+            let Some(partition) = crate::workspace_ir::partition_name_for_manifest(rel_path) else {
                 continue;
             };
             manifests.push(CachedManifestRow {
@@ -1427,23 +1445,28 @@ impl IrCache {
             (String::new(), None)
         };
 
-        let snap = IrCacheSnapshotData {
-            meta: IrCacheMetaRow {
-                worktree_id: compat_key.worktree_id.clone(),
-                builder_semantics_ver: compat_key.builder_semantics_ver,
-                ir_codec_version: compat_key.ir_codec_version,
-                normalizer_ver: compat_key.normalizer_ver,
-                py_grammar_epoch: compat_key.py_grammar_epoch,
-                ts_grammar_epoch: compat_key.ts_grammar_epoch,
-                js_grammar_epoch: compat_key.js_grammar_epoch,
-                rs_grammar_epoch: compat_key.rs_grammar_epoch,
-                enabled_langs_mask: compat_key.enabled_langs_mask,
-                resolution_profile_id: compat_key.resolution_profile_id,
-                last_generation_id: generation_id,
-                last_dirty_sig_hex: dirty_sig_hex.to_string(),
-                community_state_blake3,
-                community_state_blob,
-                updated_at_unix: 0,
+        let snap = IrCacheSnapshotV2 {
+            meta: IrCacheMetaV2 {
+                legacy: IrCacheMetaRow {
+                    worktree_id: compat_key.worktree_id.clone(),
+                    builder_semantics_ver: compat_key.builder_semantics_ver,
+                    ir_codec_version: compat_key.ir_codec_version,
+                    normalizer_ver: compat_key.normalizer_ver,
+                    py_grammar_epoch: compat_key.py_grammar_epoch,
+                    ts_grammar_epoch: compat_key.ts_grammar_epoch,
+                    js_grammar_epoch: compat_key.js_grammar_epoch,
+                    rs_grammar_epoch: compat_key.rs_grammar_epoch,
+                    enabled_langs_mask: compat_key.enabled_langs_mask,
+                    resolution_profile_id: compat_key.resolution_profile_id,
+                    last_generation_id: generation_id,
+                    last_dirty_sig_hex: dirty_sig_hex.to_string(),
+                    community_state_blake3,
+                    community_state_blob,
+                    updated_at_unix: 0,
+                },
+                grammar_epochs: compat_key.grammar_epochs.clone(),
+                grammar_epochs_json: compat_key.grammar_epochs_json.clone(),
+                grammar_epochs_blake3: compat_key.grammar_epochs_blake3.clone(),
             },
             manifests,
             files,
@@ -1486,7 +1509,7 @@ impl IrCache {
             }
         };
 
-        match db.write_snapshot(&snap, guard) {
+        match db.write_snapshot_v2(&snap, guard) {
             Ok(()) => Ok(CacheWriteStatus::Written),
             Err(e) if e.is_unsafe_path() => Err(e.into_storage_error()),
             Err(e) if e.is_busy() => Ok(CacheWriteStatus::BusySkipped),

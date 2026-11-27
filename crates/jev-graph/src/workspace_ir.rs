@@ -58,16 +58,533 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
+pub(crate) const PARTITION_SLOTS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PartitionKind {
+    Python = 0,
+    TsJs = 1,
+    Rust = 2,
+}
+
+impl PartitionKind {
+    pub const ALL: [Self; PARTITION_SLOTS] = [Self::Python, Self::TsJs, Self::Rust];
+
+    pub const fn slot_idx(self) -> usize {
+        self as usize
+    }
+
+    pub const fn cache_name(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::TsJs => "ts_js",
+            Self::Rust => "rust",
+        }
+    }
+
+    pub const fn waiter_ns(self) -> &'static str {
+        match self {
+            Self::Python => "py",
+            Self::TsJs => "tsjs",
+            Self::Rust => "rs",
+        }
+    }
+
+    pub const fn sets_conservative_fallback_on_initial_create(self) -> bool {
+        matches!(self, Self::TsJs | Self::Rust)
+    }
+
+    pub const fn is_compiled(self) -> bool {
+        match self {
+            Self::Python => cfg!(feature = "lang-python"),
+            Self::TsJs => cfg!(any(feature = "lang-typescript", feature = "lang-javascript")),
+            Self::Rust => cfg!(feature = "lang-rust"),
+        }
+    }
+
+    pub fn from_cache_name(name: &str) -> Option<Self> {
+        match name {
+            "python" => Some(Self::Python),
+            "ts_js" => Some(Self::TsJs),
+            "rust" => Some(Self::Rust),
+            _ => None,
+        }
+    }
+
+    pub fn for_manifest(norm_rel: &str) -> Option<Self> {
+        if is_rust_manifest(norm_rel) {
+            Some(Self::Rust)
+        } else if is_ts_js_manifest(norm_rel) {
+            Some(Self::TsJs)
+        } else {
+            None
+        }
+    }
+
+    pub fn for_source(norm_rel: &str) -> Option<Self> {
+        if norm_rel.ends_with(".py") || norm_rel.ends_with(".pyi") {
+            Some(Self::Python)
+        } else if norm_rel.ends_with(".rs") {
+            Some(Self::Rust)
+        } else if norm_rel.ends_with(".ts")
+            || norm_rel.ends_with(".tsx")
+            || norm_rel.ends_with(".mts")
+            || norm_rel.ends_with(".cts")
+            || norm_rel.ends_with(".d.ts")
+            || norm_rel.ends_with(".d.mts")
+            || norm_rel.ends_with(".d.cts")
+            || norm_rel.ends_with(".js")
+            || norm_rel.ends_with(".jsx")
+            || norm_rel.ends_with(".mjs")
+            || norm_rel.ends_with(".cjs")
+        {
+            Some(Self::TsJs)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_enabled_source(self, norm_rel: &str) -> bool {
+        match self {
+            Self::Python => cfg!(feature = "lang-python"),
+            Self::Rust => cfg!(feature = "lang-rust"),
+            Self::TsJs => {
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                {
+                    TsJsDialect::from_rel_path(norm_rel)
+                        .and_then(|d| d.tree_sitter_language())
+                        .is_some()
+                }
+                #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+                {
+                    let _ = norm_rel;
+                    false
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn partition_name_for_manifest(rel_path: &str) -> Option<&'static str> {
+    PartitionKind::for_manifest(rel_path).map(PartitionKind::cache_name)
+}
+
+#[allow(dead_code)]
+pub(crate) trait LanguagePartition {
+    fn graph(&self) -> &GraphIr;
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>;
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>;
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError>;
+}
+
+#[cfg(feature = "lang-python")]
+impl LanguagePartition for PythonGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(self, updated_sources, removed_sources, check_fn)
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(self, updated_sources, removed_sources)
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+impl LanguagePartition for TsJsGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            check_fn,
+        )
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+        )
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
+#[cfg(feature = "lang-rust")]
+impl LanguagePartition for RustGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            check_fn,
+        )
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+        )
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PartitionInstance {
+    #[cfg(feature = "lang-python")]
+    Python(PythonGraphBuilder),
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    TsJs(TsJsGraphBuilder),
+    #[cfg(feature = "lang-rust")]
+    Rust(RustGraphBuilder),
+}
+
+impl LanguagePartition for PartitionInstance {
+    fn graph(&self) -> &GraphIr {
+        match self {
+            #[cfg(feature = "lang-python")]
+            Self::Python(b) => LanguagePartition::graph(b),
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            Self::TsJs(b) => LanguagePartition::graph(b),
+            #[cfg(feature = "lang-rust")]
+            Self::Rust(b) => LanguagePartition::graph(b),
+        }
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        match self {
+            #[cfg(feature = "lang-python")]
+            Self::Python(b) => LanguagePartition::apply_changes_with_staged_check(
+                b,
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            Self::TsJs(b) => LanguagePartition::apply_changes_with_staged_check(
+                b,
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
+            #[cfg(feature = "lang-rust")]
+            Self::Rust(b) => LanguagePartition::apply_changes_with_staged_check(
+                b,
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
+        }
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        match self {
+            #[cfg(feature = "lang-python")]
+            Self::Python(b) => LanguagePartition::apply_changes_partition(
+                b,
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            Self::TsJs(b) => LanguagePartition::apply_changes_partition(
+                b,
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
+            #[cfg(feature = "lang-rust")]
+            Self::Rust(b) => LanguagePartition::apply_changes_partition(
+                b,
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
+        }
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        match self {
+            #[cfg(feature = "lang-python")]
+            Self::Python(b) => LanguagePartition::export_cache_entries(b),
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            Self::TsJs(b) => LanguagePartition::export_cache_entries(b),
+            #[cfg(feature = "lang-rust")]
+            Self::Rust(b) => LanguagePartition::export_cache_entries(b),
+        }
+    }
+}
+
+fn build_partition_from_sources(
+    kind: PartitionKind,
+    sources: &BTreeMap<String, Vec<u8>>,
+    all_manifests: &BTreeMap<String, Vec<u8>>,
+) -> Result<Option<PartitionInstance>, IrInvariantError> {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    match kind {
+        PartitionKind::Python => {
+            #[cfg(feature = "lang-python")]
+            {
+                Ok(Some(PartitionInstance::Python(
+                    PythonGraphBuilder::build_full_from_map(sources)?,
+                )))
+            }
+            #[cfg(not(feature = "lang-python"))]
+            {
+                Ok(None)
+            }
+        }
+        PartitionKind::TsJs => {
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            {
+                let has_enabled = sources.keys().any(|k| kind.is_enabled_source(k));
+                if !has_enabled {
+                    return Ok(None);
+                }
+                let ts_manifests = project_ts_js_manifests(all_manifests);
+                Ok(Some(PartitionInstance::TsJs(
+                    TsJsGraphBuilder::build_full_from_map_with_manifests(sources, &ts_manifests)?,
+                )))
+            }
+            #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+            {
+                let _ = all_manifests;
+                Ok(None)
+            }
+        }
+        PartitionKind::Rust => {
+            #[cfg(feature = "lang-rust")]
+            {
+                let rs_manifests = project_rust_manifests(all_manifests);
+                Ok(Some(PartitionInstance::Rust(
+                    RustGraphBuilder::build_full_from_map_with_manifests(sources, &rs_manifests)?,
+                )))
+            }
+            #[cfg(not(feature = "lang-rust"))]
+            {
+                let _ = all_manifests;
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn hydrate_partition_from_entries(
+    kind: PartitionKind,
+    entries: &[&crate::ir_cache::HydratedPartitionFile],
+    all_manifests: &BTreeMap<String, Vec<u8>>,
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<Option<PartitionInstance>, crate::ir_cache::IrCacheError> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    match kind {
+        PartitionKind::Python => {
+            #[cfg(feature = "lang-python")]
+            {
+                let _ = all_manifests;
+                Ok(Some(PartitionInstance::Python(
+                    PythonGraphBuilder::from_hydrated_entries(
+                        entries,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                )))
+            }
+            #[cfg(not(feature = "lang-python"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached python entries present while lang-python is disabled".to_string(),
+                ))
+            }
+        }
+        PartitionKind::TsJs => {
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            {
+                let ts_manifests = project_ts_js_manifests(all_manifests);
+                Ok(Some(PartitionInstance::TsJs(
+                    TsJsGraphBuilder::from_hydrated_entries(
+                        entries,
+                        ts_manifests,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                )))
+            }
+            #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached ts_js entries present while ts/js features are disabled".to_string(),
+                ))
+            }
+        }
+        PartitionKind::Rust => {
+            #[cfg(feature = "lang-rust")]
+            {
+                let rs_manifests = project_rust_manifests(all_manifests);
+                Ok(Some(PartitionInstance::Rust(
+                    RustGraphBuilder::from_hydrated_entries(
+                        entries,
+                        rs_manifests,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                )))
+            }
+            #[cfg(not(feature = "lang-rust"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached rust entries present while lang-rust is disabled".to_string(),
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceGraphBuilder {
     graph: GraphIr,
     manifests: BTreeMap<String, Vec<u8>>,
-    #[cfg(feature = "lang-python")]
-    py_builder: Option<PythonGraphBuilder>,
-    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    ts_js_builder: Option<TsJsGraphBuilder>,
-    #[cfg(feature = "lang-rust")]
-    rust_builder: Option<RustGraphBuilder>,
+    slots: [Option<PartitionInstance>; PARTITION_SLOTS],
     last_apply_fast_delta_outcome: FastDeltaOutcome,
 }
 
@@ -797,82 +1314,32 @@ impl WorkspaceGraphBuilder {
             norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
         }
 
-        let mut py_sources = BTreeMap::new();
-        let mut ts_js_sources = BTreeMap::new();
-        let mut rust_sources = BTreeMap::new();
-
+        let mut per_part_sources: [BTreeMap<String, Vec<u8>>; PARTITION_SLOTS] = Default::default();
         for (raw_rel, bytes) in sources {
             let rel = normalize_ws_rel_path(raw_rel);
-            if rel.ends_with(".py") || rel.ends_with(".pyi") {
-                py_sources.insert(rel, bytes.clone());
-            } else if rel.ends_with(".rs") {
-                rust_sources.insert(rel, bytes.clone());
-            } else {
-                ts_js_sources.insert(rel, bytes.clone());
+            if let Some(kind) = PartitionKind::for_source(&rel) {
+                per_part_sources[kind.slot_idx()].insert(rel, bytes.clone());
             }
         }
 
-        #[cfg(feature = "lang-python")]
-        let py_builder = if py_sources.is_empty() {
-            None
-        } else {
-            Some(PythonGraphBuilder::build_full_from_map(&py_sources)?)
-        };
-
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        let ts_js_builder = {
-            let has_enabled = ts_js_sources.keys().any(|k| {
-                TsJsDialect::from_rel_path(k)
-                    .and_then(|d| d.tree_sitter_language())
-                    .is_some()
-            });
-            if has_enabled {
-                let ts_manifests = project_ts_js_manifests(&norm_manifests);
-                Some(TsJsGraphBuilder::build_full_from_map_with_manifests(
-                    &ts_js_sources,
-                    &ts_manifests,
-                )?)
-            } else {
-                None
-            }
-        };
-
-        #[cfg(feature = "lang-rust")]
-        let rust_builder = if rust_sources.is_empty() {
-            None
-        } else {
-            let rs_manifests = project_rust_manifests(&norm_manifests);
-            Some(RustGraphBuilder::build_full_from_map_with_manifests(
-                &rust_sources,
-                &rs_manifests,
-            )?)
-        };
+        let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
+        for kind in PartitionKind::ALL {
+            let idx = kind.slot_idx();
+            slots[idx] = build_partition_from_sources(kind, &per_part_sources[idx], &norm_manifests)?;
+        }
 
         let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
-        #[cfg(feature = "lang-python")]
-        if let Some(ref b) = py_builder {
-            parts.push(("py", b.graph()));
-        }
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        if let Some(ref b) = ts_js_builder {
-            parts.push(("tsjs", b.graph()));
-        }
-        #[cfg(feature = "lang-rust")]
-        if let Some(ref b) = rust_builder {
-            parts.push(("rs", b.graph()));
+        for kind in PartitionKind::ALL {
+            if let Some(ref b) = slots[kind.slot_idx()] {
+                parts.push((kind.waiter_ns(), b.graph()));
+            }
         }
 
-        let _ = (&py_sources, &ts_js_sources, &rust_sources);
         let graph = merge_graph_irs(&parts)?;
         Ok(Self {
             graph,
             manifests: norm_manifests,
-            #[cfg(feature = "lang-python")]
-            py_builder,
-            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-            ts_js_builder,
-            #[cfg(feature = "lang-rust")]
-            rust_builder,
+            slots,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -904,24 +1371,9 @@ impl WorkspaceGraphBuilder {
                         .unwrap_or(&p)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    if matches!(
-                        nstr.as_ref(),
-                        "Cargo.toml" | "tsconfig.json" | "jsconfig.json" | "package.json"
-                    ) {
+                    if PartitionKind::for_manifest(&rel).is_some() {
                         manifests.insert(rel, std::fs::read(&p)?);
-                    } else if rel.ends_with(".py")
-                        || rel.ends_with(".pyi")
-                        || rel.ends_with(".ts")
-                        || rel.ends_with(".tsx")
-                        || rel.ends_with(".mts")
-                        || rel.ends_with(".cts")
-                        || rel.ends_with(".d.ts")
-                        || rel.ends_with(".js")
-                        || rel.ends_with(".jsx")
-                        || rel.ends_with(".mjs")
-                        || rel.ends_with(".cjs")
-                        || rel.ends_with(".rs")
-                    {
+                    } else if PartitionKind::for_source(&rel).is_some() {
                         sources.insert(rel, std::fs::read(&p)?);
                     }
                 }
@@ -984,12 +1436,9 @@ impl WorkspaceGraphBuilder {
         self.last_apply_fast_delta_outcome = FastDeltaOutcome::NotAttempted;
         let mut combined = IncrementalUpdateReport::default();
 
-        let mut ts_upd_manifests = BTreeMap::new();
-        let mut ts_rem_manifests = BTreeSet::new();
-        let mut rs_upd_manifests = BTreeMap::new();
-        let mut rs_rem_manifests = BTreeSet::new();
-        let mut ts_manifest_changed = false;
-        let mut rs_manifest_changed = false;
+        let mut upd_manifests: [BTreeMap<String, Vec<u8>>; PARTITION_SLOTS] = Default::default();
+        let mut rem_manifests: [BTreeSet<String>; PARTITION_SLOTS] = Default::default();
+        let mut manifest_changed = [false; PARTITION_SLOTS];
 
         let mut next_manifests = if updated_manifests.is_empty() && removed_manifests.is_empty() {
             None
@@ -998,600 +1447,205 @@ impl WorkspaceGraphBuilder {
             for raw_p in removed_manifests {
                 let p = normalize_ws_rel_path(raw_p);
                 if nm.remove(&p).is_some() {
-                    if is_rust_manifest(&p) {
-                        rs_manifest_changed = true;
-                        rs_rem_manifests.insert(p);
-                    } else if is_ts_js_manifest(&p) {
-                        ts_manifest_changed = true;
-                        ts_rem_manifests.insert(p);
+                    if let Some(kind) = PartitionKind::for_manifest(&p) {
+                        let idx = kind.slot_idx();
+                        manifest_changed[idx] = true;
+                        rem_manifests[idx].insert(p);
                     }
                 }
             }
             for (raw_p, bytes) in updated_manifests {
                 let p = normalize_ws_rel_path(raw_p);
                 let changed = nm.get(&p) != Some(bytes);
-                if is_rust_manifest(&p) {
+                if let Some(kind) = PartitionKind::for_manifest(&p) {
                     nm.insert(p.clone(), bytes.clone());
                     if changed {
-                        rs_manifest_changed = true;
-                        rs_upd_manifests.insert(p, bytes.clone());
-                    }
-                } else if is_ts_js_manifest(&p) {
-                    nm.insert(p.clone(), bytes.clone());
-                    if changed {
-                        ts_manifest_changed = true;
-                        ts_upd_manifests.insert(p, bytes.clone());
+                        let idx = kind.slot_idx();
+                        manifest_changed[idx] = true;
+                        upd_manifests[idx].insert(p, bytes.clone());
                     }
                 }
             }
             Some(nm)
         };
 
-        let mut py_upd = BTreeMap::new();
-        let mut py_rem = BTreeSet::new();
-        let mut ts_upd = BTreeMap::new();
-        let mut ts_rem = BTreeSet::new();
-        let mut rs_upd = BTreeMap::new();
-        let mut rs_rem = BTreeSet::new();
+        let mut upd_sources: [BTreeMap<String, Vec<u8>>; PARTITION_SLOTS] = Default::default();
+        let mut rem_sources: [BTreeSet<String>; PARTITION_SLOTS] = Default::default();
+        let mut has_enabled_upd = [false; PARTITION_SLOTS];
 
         for (raw_k, v) in updated_sources {
             let k = normalize_ws_rel_path(raw_k);
-            if k.ends_with(".py") || k.ends_with(".pyi") {
-                py_upd.insert(k, v.clone());
-            } else if k.ends_with(".rs") {
-                rs_upd.insert(k, v.clone());
-            } else {
-                ts_upd.insert(k, v.clone());
+            if let Some(kind) = PartitionKind::for_source(&k) {
+                let idx = kind.slot_idx();
+                if kind.is_enabled_source(&k) {
+                    has_enabled_upd[idx] = true;
+                }
+                upd_sources[idx].insert(k, v.clone());
             }
         }
         for raw_k in removed_sources {
             let k = normalize_ws_rel_path(raw_k);
-            if k.ends_with(".py") || k.ends_with(".pyi") {
-                py_rem.insert(k);
-            } else if k.ends_with(".rs") {
-                rs_rem.insert(k);
-            } else {
-                ts_rem.insert(k);
+            if let Some(kind) = PartitionKind::for_source(&k) {
+                rem_sources[kind.slot_idx()].insert(k);
             }
         }
 
-        #[cfg(feature = "lang-python")]
-        let py_changed = !py_upd.is_empty() || !py_rem.is_empty();
-        #[cfg(not(feature = "lang-python"))]
-        let py_changed = false;
+        let mut changed = [false; PARTITION_SLOTS];
+        for kind in PartitionKind::ALL {
+            let idx = kind.slot_idx();
+            changed[idx] = kind.is_compiled()
+                && (has_enabled_upd[idx]
+                    || (!rem_sources[idx].is_empty() && self.slots[idx].is_some())
+                    || manifest_changed[idx]);
+        }
 
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        let ts_has_enabled_upd = ts_upd.keys().any(|k| {
-            TsJsDialect::from_rel_path(k)
-                .and_then(|d| d.tree_sitter_language())
-                .is_some()
-        });
-        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
-        let ts_has_enabled_upd = false;
+        let mutated_indices: Vec<usize> = (0..PARTITION_SLOTS).filter(|&i| changed[i]).collect();
+        let any_manifest_changed = manifest_changed.iter().any(|&c| c);
 
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        let ts_changed = ts_has_enabled_upd || !ts_rem.is_empty() || ts_manifest_changed;
-        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
-        let ts_changed = false;
-
-        #[cfg(feature = "lang-rust")]
-        let rs_changed = !rs_upd.is_empty() || !rs_rem.is_empty() || rs_manifest_changed;
-        #[cfg(not(feature = "lang-rust"))]
-        let rs_changed = false;
-
-        let mutated_count =
-            usize::from(py_changed) + usize::from(ts_changed) + usize::from(rs_changed);
-
-        let fast_eligible = mutated_count == 1
-            && !ts_manifest_changed
-            && !rs_manifest_changed
-            && {
-                #[cfg(feature = "lang-python")]
-                let ok_py = !py_changed || self.py_builder.is_some();
-                #[cfg(not(feature = "lang-python"))]
-                let ok_py = true;
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                let ok_ts = !ts_changed || self.ts_js_builder.is_some();
-                #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
-                let ok_ts = true;
-                #[cfg(feature = "lang-rust")]
-                let ok_rs = !rs_changed || self.rust_builder.is_some();
-                #[cfg(not(feature = "lang-rust"))]
-                let ok_rs = true;
-                ok_py && ok_ts && ok_rs
-            };
-
-        if fast_eligible {
-            // Check cross-partition key disjointness before mutating the target builder.
-            if py_changed {
-                for k in py_upd.keys() {
-                    let _ = k;
-                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                    if self
-                        .ts_js_builder
-                        .as_ref()
-                        .is_some_and(|b| b.graph().files.contains_key(k))
-                    {
-                        return Err(IrInvariantError::DanglingEdgeSource {
-                            src: format!("duplicate file in workspace merge: {k}"),
-                        });
-                    }
-                    #[cfg(feature = "lang-rust")]
-                    if self
-                        .rust_builder
-                        .as_ref()
-                        .is_some_and(|b| b.graph().files.contains_key(k))
-                    {
-                        return Err(IrInvariantError::DanglingEdgeSource {
-                            src: format!("duplicate file in workspace merge: {k}"),
-                        });
+        if mutated_indices.len() == 1 && !any_manifest_changed {
+            let target_idx = mutated_indices[0];
+            if self.slots[target_idx].is_some() {
+                for k in upd_sources[target_idx].keys() {
+                    for (other_idx, slot) in self.slots.iter().enumerate() {
+                        if other_idx != target_idx
+                            && slot
+                                .as_ref()
+                                .is_some_and(|b| b.graph().files.contains_key(k))
+                        {
+                            return Err(IrInvariantError::DanglingEdgeSource {
+                                src: format!("duplicate file in workspace merge: {k}"),
+                            });
+                        }
                     }
                 }
-            } else if ts_changed {
-                for k in ts_upd.keys() {
-                    let _ = k;
-                    #[cfg(feature = "lang-python")]
-                    if self
-                        .py_builder
-                        .as_ref()
-                        .is_some_and(|b| b.graph().files.contains_key(k))
-                    {
-                        return Err(IrInvariantError::DanglingEdgeSource {
-                            src: format!("duplicate file in workspace merge: {k}"),
-                        });
-                    }
-                    #[cfg(feature = "lang-rust")]
-                    if self
-                        .rust_builder
-                        .as_ref()
-                        .is_some_and(|b| b.graph().files.contains_key(k))
-                    {
-                        return Err(IrInvariantError::DanglingEdgeSource {
-                            src: format!("duplicate file in workspace merge: {k}"),
-                        });
-                    }
-                }
-            } else if rs_changed {
-                for k in rs_upd.keys() {
-                    let _ = k;
-                    #[cfg(feature = "lang-python")]
-                    if self
-                        .py_builder
-                        .as_ref()
-                        .is_some_and(|b| b.graph().files.contains_key(k))
-                    {
-                        return Err(IrInvariantError::DanglingEdgeSource {
-                            src: format!("duplicate file in workspace merge: {k}"),
-                        });
-                    }
-                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                    if self
-                        .ts_js_builder
-                        .as_ref()
-                        .is_some_and(|b| b.graph().files.contains_key(k))
-                    {
-                        return Err(IrInvariantError::DanglingEdgeSource {
-                            src: format!("duplicate file in workspace merge: {k}"),
-                        });
-                    }
-                }
-            }
 
-            let mut target_empty = false;
-            let mut single_report = IncrementalUpdateReport::default();
-            let ws_graph = &mut self.graph;
-            let outcome_slot = &mut self.last_apply_fast_delta_outcome;
+                let target_kind = PartitionKind::ALL[target_idx];
+                let ws_graph = &mut self.graph;
+                let outcome_slot = &mut self.last_apply_fast_delta_outcome;
+                let (left, mid_and_right) = self.slots.split_at_mut(target_idx);
+                let (target_slot, right) = mid_and_right.split_at_mut(1);
 
-            #[cfg(feature = "lang-python")]
-            if py_changed {
-                #[allow(unused_mut)]
                 let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                if let Some(ref b) = self.ts_js_builder {
-                    let g = b.graph();
-                    let n = g.files.len() as u64;
-                    combined.parse_reused_file_count += n;
-                    combined.fully_reused_file_count += n;
-                    combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                    other_parts.push(("tsjs", g));
+                for (i, slot) in left.iter().enumerate() {
+                    if let Some(ref b) = slot {
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push((PartitionKind::ALL[i].waiter_ns(), g));
+                    }
                 }
-                #[cfg(feature = "lang-rust")]
-                if let Some(ref b) = self.rust_builder {
-                    let g = b.graph();
-                    let n = g.files.len() as u64;
-                    combined.parse_reused_file_count += n;
-                    combined.fully_reused_file_count += n;
-                    combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                    other_parts.push(("rs", g));
+                for (offset, slot) in right.iter().enumerate() {
+                    if let Some(ref b) = slot {
+                        let i = target_idx + 1 + offset;
+                        let g = b.graph();
+                        let n = g.files.len() as u64;
+                        combined.parse_reused_file_count += n;
+                        combined.fully_reused_file_count += n;
+                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
+                        other_parts.push((PartitionKind::ALL[i].waiter_ns(), g));
+                    }
                 }
-                if let Some(ref mut b) = self.py_builder {
-                    let r = b.apply_changes_with_staged_check(&py_upd, &py_rem, |g, rep| {
-                        stage_and_verify_single_partition_delta(
-                            ws_graph,
-                            "py",
-                            g,
-                            rep,
-                            &other_parts,
-                            post_merge_check,
-                            outcome_slot,
-                        )
-                    })?;
+
+                let mut target_empty = false;
+                let mut single_report = IncrementalUpdateReport::default();
+                if let Some(ref mut b) = target_slot[0] {
+                    let r = b.apply_changes_with_staged_check(
+                        &upd_sources[target_idx],
+                        &rem_sources[target_idx],
+                        &upd_manifests[target_idx],
+                        &rem_manifests[target_idx],
+                        |g, rep| {
+                            stage_and_verify_single_partition_delta(
+                                ws_graph,
+                                target_kind.waiter_ns(),
+                                g,
+                                rep,
+                                &other_parts,
+                                post_merge_check,
+                                outcome_slot,
+                            )
+                        },
+                    )?;
                     target_empty = b.graph().files.is_empty();
                     single_report = r;
                 }
-            } else if ts_changed {
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                {
-                    #[allow(unused_mut)]
-                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
-                    if let Some(ref b) = self.py_builder {
-                        let g = b.graph();
-                        let n = g.files.len() as u64;
-                        combined.parse_reused_file_count += n;
-                        combined.fully_reused_file_count += n;
-                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                        other_parts.push(("py", g));
-                    }
-                    #[cfg(feature = "lang-rust")]
-                    if let Some(ref b) = self.rust_builder {
-                        let g = b.graph();
-                        let n = g.files.len() as u64;
-                        combined.parse_reused_file_count += n;
-                        combined.fully_reused_file_count += n;
-                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                        other_parts.push(("rs", g));
-                    }
-                    if let Some(ref mut b) = self.ts_js_builder {
-                        let r = b.apply_changes_with_staged_check(
-                            &ts_upd,
-                            &ts_rem,
-                            &ts_upd_manifests,
-                            &ts_rem_manifests,
-                            |g, rep| {
-                                stage_and_verify_single_partition_delta(
-                                    ws_graph,
-                                    "tsjs",
-                                    g,
-                                    rep,
-                                    &other_parts,
-                                    post_merge_check,
-                                    outcome_slot,
-                                )
-                            },
-                        )?;
-                        target_empty = b.graph().files.is_empty();
-                        single_report = r;
-                    }
-                }
-            } else if rs_changed {
-                #[cfg(feature = "lang-rust")]
-                {
-                    #[allow(unused_mut)]
-                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
-                    if let Some(ref b) = self.py_builder {
-                        let g = b.graph();
-                        let n = g.files.len() as u64;
-                        combined.parse_reused_file_count += n;
-                        combined.fully_reused_file_count += n;
-                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                        other_parts.push(("py", g));
-                    }
-                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                    if let Some(ref b) = self.ts_js_builder {
-                        let g = b.graph();
-                        let n = g.files.len() as u64;
-                        combined.parse_reused_file_count += n;
-                        combined.fully_reused_file_count += n;
-                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                        other_parts.push(("tsjs", g));
-                    }
-                    if let Some(ref mut b) = self.rust_builder {
-                        let r = b.apply_changes_with_staged_check(
-                            &rs_upd,
-                            &rs_rem,
-                            &rs_upd_manifests,
-                            &rs_rem_manifests,
-                            |g, rep| {
-                                stage_and_verify_single_partition_delta(
-                                    ws_graph,
-                                    "rs",
-                                    g,
-                                    rep,
-                                    &other_parts,
-                                    post_merge_check,
-                                    outcome_slot,
-                                )
-                            },
-                        )?;
-                        target_empty = b.graph().files.is_empty();
-                        single_report = r;
-                    }
-                }
-            }
 
-            #[cfg(not(feature = "lang-python"))]
-            if ts_changed {
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                {
-                    #[allow(unused_mut)]
-                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
-                    #[cfg(feature = "lang-rust")]
-                    if let Some(ref b) = self.rust_builder {
-                        let g = b.graph();
-                        let n = g.files.len() as u64;
-                        combined.parse_reused_file_count += n;
-                        combined.fully_reused_file_count += n;
-                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                        other_parts.push(("rs", g));
-                    }
-                    if let Some(ref mut b) = self.ts_js_builder {
-                        let r = b.apply_changes_with_staged_check(
-                            &ts_upd,
-                            &ts_rem,
-                            &ts_upd_manifests,
-                            &ts_rem_manifests,
-                            |g, rep| {
-                                stage_and_verify_single_partition_delta(
-                                    ws_graph,
-                                    "tsjs",
-                                    g,
-                                    rep,
-                                    &other_parts,
-                                    post_merge_check,
-                                    outcome_slot,
-                                )
-                            },
-                        )?;
-                        target_empty = b.graph().files.is_empty();
-                        single_report = r;
-                    }
+                let _ = outcome_slot;
+                combined.merge_from(single_report);
+                if target_empty {
+                    self.slots[target_idx] = None;
                 }
-            } else if rs_changed {
-                #[cfg(feature = "lang-rust")]
-                {
-                    #[allow(unused_mut)]
-                let mut other_parts: Vec<(&str, &GraphIr)> = Vec::new();
-                    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                    if let Some(ref b) = self.ts_js_builder {
-                        let g = b.graph();
-                        let n = g.files.len() as u64;
-                        combined.parse_reused_file_count += n;
-                        combined.fully_reused_file_count += n;
-                        combined.unchanged_reused_files.extend(g.files.keys().cloned());
-                        other_parts.push(("tsjs", g));
-                    }
-                    if let Some(ref mut b) = self.rust_builder {
-                        let r = b.apply_changes_with_staged_check(
-                            &rs_upd,
-                            &rs_rem,
-                            &rs_upd_manifests,
-                            &rs_rem_manifests,
-                            |g, rep| {
-                                stage_and_verify_single_partition_delta(
-                                    ws_graph,
-                                    "rs",
-                                    g,
-                                    rep,
-                                    &other_parts,
-                                    post_merge_check,
-                                    outcome_slot,
-                                )
-                            },
-                        )?;
-                        target_empty = b.graph().files.is_empty();
-                        single_report = r;
-                    }
+                if let Some(nm) = next_manifests.take() {
+                    self.manifests = nm;
                 }
+                return Ok(combined);
             }
-
-            let _ = outcome_slot;
-            combined.merge_from(single_report);
-
-            if target_empty {
-                #[cfg(feature = "lang-python")]
-                if py_changed {
-                    self.py_builder = None;
-                }
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                if ts_changed {
-                    self.ts_js_builder = None;
-                }
-                #[cfg(feature = "lang-rust")]
-                if rs_changed {
-                    self.rust_builder = None;
-                }
-            }
-
-            if let Some(nm) = next_manifests.take() {
-                self.manifests = nm;
-            }
-            return Ok(combined);
         }
 
-        #[cfg(any(
-            feature = "lang-typescript",
-            feature = "lang-javascript",
-            feature = "lang-rust"
-        ))]
         let next_manifests_ref = next_manifests.as_ref().unwrap_or(&self.manifests);
+        let mut next_slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
 
-        #[cfg(feature = "lang-python")]
-        let mut next_py = if py_changed {
-            self.py_builder.clone()
-        } else {
-            None
-        };
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        let mut next_ts_js = if ts_changed {
-            self.ts_js_builder.clone()
-        } else {
-            None
-        };
-        #[cfg(feature = "lang-rust")]
-        let mut next_rust = if rs_changed {
-            self.rust_builder.clone()
-        } else {
-            None
-        };
-
-        #[cfg(feature = "lang-python")]
-        if py_changed {
-            if let Some(ref mut b) = next_py {
-                let r = b.apply_changes(&py_upd, &py_rem)?;
-                combined.merge_from(r);
-                if b.graph().files.is_empty() {
-                    next_py = None;
+        for kind in PartitionKind::ALL {
+            let idx = kind.slot_idx();
+            if changed[idx] {
+                if let Some(mut b) = self.slots[idx].clone() {
+                    let r = b.apply_changes_partition(
+                        &upd_sources[idx],
+                        &rem_sources[idx],
+                        &upd_manifests[idx],
+                        &rem_manifests[idx],
+                    )?;
+                    combined.merge_from(r);
+                    if !b.graph().files.is_empty() {
+                        next_slots[idx] = Some(b);
+                    }
+                } else if has_enabled_upd[idx] {
+                    if let Some(b) =
+                        build_partition_from_sources(kind, &upd_sources[idx], next_manifests_ref)?
+                    {
+                        let n = b.graph().files.len() as u64;
+                        combined.parsed_file_count += n;
+                        combined.resolved_file_count += n;
+                        combined.parse_call_count += n;
+                        if n > 0 {
+                            combined.parser_init_count += 1;
+                        }
+                        if kind.sets_conservative_fallback_on_initial_create() {
+                            combined.conservative_fallback_triggered = true;
+                        }
+                        for f in b.graph().files.keys() {
+                            combined.reparsed_files.insert(f.clone());
+                            combined.reresolved_files.insert(f.clone());
+                            combined.invalidations.push(FileInvalidationRecord {
+                                file: f.clone(),
+                                reasons: [InvalidationReason::FileAdded].into_iter().collect(),
+                            });
+                        }
+                        next_slots[idx] = Some(b);
+                    }
                 }
-            } else if !py_upd.is_empty() {
-                let b = PythonGraphBuilder::build_full_from_map(&py_upd)?;
+            } else if let Some(ref b) = self.slots[idx] {
                 let n = b.graph().files.len() as u64;
-                combined.parsed_file_count += n;
-                combined.resolved_file_count += n;
-                if n > 0 {
-                    combined.parser_init_count += 1;
-                    combined.parse_call_count += n;
-                }
-                for f in b.graph().files.keys() {
-                    combined.reparsed_files.insert(f.clone());
-                    combined.reresolved_files.insert(f.clone());
-                    combined.invalidations.push(FileInvalidationRecord {
-                        file: f.clone(),
-                        reasons: [InvalidationReason::FileAdded].into_iter().collect(),
-                    });
-                }
-                next_py = Some(b);
+                combined.parse_reused_file_count += n;
+                combined.fully_reused_file_count += n;
+                combined
+                    .unchanged_reused_files
+                    .extend(b.graph().files.keys().cloned());
             }
-        } else if let Some(ref b) = self.py_builder {
-            let n = b.graph().files.len() as u64;
-            combined.parse_reused_file_count += n;
-            combined.fully_reused_file_count += n;
-            combined
-                .unchanged_reused_files
-                .extend(b.graph().files.keys().cloned());
-        }
-
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        if ts_changed {
-            if let Some(ref mut b) = next_ts_js {
-                let r = b.apply_changes(
-                    &ts_upd,
-                    &ts_rem,
-                    &ts_upd_manifests,
-                    &ts_rem_manifests,
-                )?;
-                combined.merge_from(r);
-                if b.graph().files.is_empty() {
-                    next_ts_js = None;
-                }
-            } else if ts_has_enabled_upd {
-                let ts_manifests = project_ts_js_manifests(next_manifests_ref);
-                let b = TsJsGraphBuilder::build_full_from_map_with_manifests(
-                    &ts_upd,
-                    &ts_manifests,
-                )?;
-                let n = b.graph().files.len() as u64;
-                combined.parsed_file_count += n;
-                combined.resolved_file_count += n;
-                combined.parse_call_count += n;
-                if n > 0 {
-                    combined.parser_init_count += 1;
-                }
-                combined.conservative_fallback_triggered = true;
-                for f in b.graph().files.keys() {
-                    combined.reparsed_files.insert(f.clone());
-                    combined.reresolved_files.insert(f.clone());
-                    combined.invalidations.push(FileInvalidationRecord {
-                        file: f.clone(),
-                        reasons: [InvalidationReason::FileAdded].into_iter().collect(),
-                    });
-                }
-                next_ts_js = Some(b);
-            }
-        } else if let Some(ref b) = self.ts_js_builder {
-            let n = b.graph().files.len() as u64;
-            combined.parse_reused_file_count += n;
-            combined.fully_reused_file_count += n;
-            combined
-                .unchanged_reused_files
-                .extend(b.graph().files.keys().cloned());
-        }
-
-        #[cfg(feature = "lang-rust")]
-        if rs_changed {
-            if let Some(ref mut b) = next_rust {
-                let r = b.apply_changes(
-                    &rs_upd,
-                    &rs_rem,
-                    &rs_upd_manifests,
-                    &rs_rem_manifests,
-                )?;
-                combined.merge_from(r);
-                if b.graph().files.is_empty() {
-                    next_rust = None;
-                }
-            } else if !rs_upd.is_empty() {
-                let rs_manifests = project_rust_manifests(next_manifests_ref);
-                let b =
-                    RustGraphBuilder::build_full_from_map_with_manifests(&rs_upd, &rs_manifests)?;
-                let n = b.graph().files.len() as u64;
-                combined.parsed_file_count += n;
-                combined.resolved_file_count += n;
-                combined.parse_call_count += n;
-                if n > 0 {
-                    combined.parser_init_count += 1;
-                }
-                combined.conservative_fallback_triggered = true;
-                for f in b.graph().files.keys() {
-                    combined.reparsed_files.insert(f.clone());
-                    combined.reresolved_files.insert(f.clone());
-                    combined.invalidations.push(FileInvalidationRecord {
-                        file: f.clone(),
-                        reasons: [InvalidationReason::FileAdded].into_iter().collect(),
-                    });
-                }
-                next_rust = Some(b);
-            }
-        } else if let Some(ref b) = self.rust_builder {
-            let n = b.graph().files.len() as u64;
-            combined.parse_reused_file_count += n;
-            combined.fully_reused_file_count += n;
-            combined
-                .unchanged_reused_files
-                .extend(b.graph().files.keys().cloned());
         }
 
         let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
-        #[cfg(feature = "lang-python")]
-        {
-            let py_ref = if py_changed {
-                next_py.as_ref()
+        for kind in PartitionKind::ALL {
+            let idx = kind.slot_idx();
+            let b_ref = if changed[idx] {
+                next_slots[idx].as_ref()
             } else {
-                self.py_builder.as_ref()
+                self.slots[idx].as_ref()
             };
-            if let Some(b) = py_ref {
-                parts.push(("py", b.graph()));
-            }
-        }
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        {
-            let ts_ref = if ts_changed {
-                next_ts_js.as_ref()
-            } else {
-                self.ts_js_builder.as_ref()
-            };
-            if let Some(b) = ts_ref {
-                parts.push(("tsjs", b.graph()));
-            }
-        }
-        #[cfg(feature = "lang-rust")]
-        {
-            let rs_ref = if rs_changed {
-                next_rust.as_ref()
-            } else {
-                self.rust_builder.as_ref()
-            };
-            if let Some(b) = rs_ref {
-                parts.push(("rs", b.graph()));
+            if let Some(b) = b_ref {
+                parts.push((kind.waiter_ns(), b.graph()));
             }
         }
 
@@ -1603,33 +1657,11 @@ impl WorkspaceGraphBuilder {
         if let Some(nm) = next_manifests {
             self.manifests = nm;
         }
-        #[cfg(feature = "lang-python")]
-        if py_changed {
-            self.py_builder = next_py;
+        for (idx, next) in next_slots.into_iter().enumerate() {
+            if changed[idx] {
+                self.slots[idx] = next;
+            }
         }
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        if ts_changed {
-            self.ts_js_builder = next_ts_js;
-        }
-        #[cfg(feature = "lang-rust")]
-        if rs_changed {
-            self.rust_builder = next_rust;
-        }
-        let _ = (
-            &py_upd,
-            &py_rem,
-            &ts_upd,
-            &ts_rem,
-            &rs_upd,
-            &rs_rem,
-            &ts_upd_manifests,
-            &ts_rem_manifests,
-            &rs_upd_manifests,
-            &rs_rem_manifests,
-            ts_manifest_changed,
-            rs_manifest_changed,
-            ts_has_enabled_upd,
-        );
         Ok(combined)
     }
 
@@ -1649,17 +1681,10 @@ impl WorkspaceGraphBuilder {
         &self,
     ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
         let mut out = Vec::new();
-        #[cfg(feature = "lang-python")]
-        if let Some(ref b) = self.py_builder {
-            out.extend(b.export_cache_entries()?);
-        }
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        if let Some(ref b) = self.ts_js_builder {
-            out.extend(b.export_cache_entries()?);
-        }
-        #[cfg(feature = "lang-rust")]
-        if let Some(ref b) = self.rust_builder {
-            out.extend(b.export_cache_entries()?);
+        for kind in PartitionKind::ALL {
+            if let Some(ref b) = self.slots[kind.slot_idx()] {
+                out.extend(b.export_cache_entries()?);
+            }
         }
         Ok(out)
     }
@@ -1670,96 +1695,38 @@ impl WorkspaceGraphBuilder {
         max_blob_bytes: usize,
         max_total_bytes: usize,
     ) -> Result<Self, crate::ir_cache::IrCacheError> {
-        let mut py_entries: Vec<&crate::ir_cache::HydratedPartitionFile> = Vec::new();
-        let mut ts_entries: Vec<&crate::ir_cache::HydratedPartitionFile> = Vec::new();
-        let mut rs_entries: Vec<&crate::ir_cache::HydratedPartitionFile> = Vec::new();
+        let mut grouped: [Vec<&crate::ir_cache::HydratedPartitionFile>; PARTITION_SLOTS] =
+            Default::default();
 
         for f in files {
-            match f.partition.as_str() {
-                "python" => py_entries.push(f),
-                "ts_js" => ts_entries.push(f),
-                "rust" => rs_entries.push(f),
-                other => {
-                    return Err(crate::ir_cache::IrCacheError::Integrity(format!(
-                        "unknown cached partition '{other}'"
-                    )));
-                }
-            }
+            let Some(kind) = PartitionKind::from_cache_name(&f.partition) else {
+                return Err(crate::ir_cache::IrCacheError::Integrity(format!(
+                    "unknown cached partition '{}'",
+                    f.partition
+                )));
+            };
+            grouped[kind.slot_idx()].push(f);
         }
 
         let mut decoded_acc = 0usize;
-
-        #[cfg(feature = "lang-python")]
-        let py_builder = if py_entries.is_empty() {
-            None
-        } else {
-            Some(PythonGraphBuilder::from_hydrated_entries(
-                &py_entries,
+        let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
+        for kind in PartitionKind::ALL {
+            let idx = kind.slot_idx();
+            slots[idx] = hydrate_partition_from_entries(
+                kind,
+                &grouped[idx],
+                manifests,
                 max_blob_bytes,
                 max_total_bytes,
                 &mut decoded_acc,
-            )?)
-        };
-        #[cfg(not(feature = "lang-python"))]
-        if !py_entries.is_empty() {
-            return Err(crate::ir_cache::IrCacheError::Integrity(
-                "cached python entries present while lang-python is disabled".to_string(),
-            ));
+            )?;
         }
 
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        let ts_js_builder = if ts_entries.is_empty() {
-            None
-        } else {
-            let ts_manifests = project_ts_js_manifests(manifests);
-            Some(TsJsGraphBuilder::from_hydrated_entries(
-                &ts_entries,
-                ts_manifests,
-                max_blob_bytes,
-                max_total_bytes,
-                &mut decoded_acc,
-            )?)
-        };
-        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
-        if !ts_entries.is_empty() {
-            return Err(crate::ir_cache::IrCacheError::Integrity(
-                "cached ts_js entries present while ts/js features are disabled".to_string(),
-            ));
-        }
-
-        #[cfg(feature = "lang-rust")]
-        let rust_builder = if rs_entries.is_empty() {
-            None
-        } else {
-            let rs_manifests = project_rust_manifests(manifests);
-            Some(RustGraphBuilder::from_hydrated_entries(
-                &rs_entries,
-                rs_manifests,
-                max_blob_bytes,
-                max_total_bytes,
-                &mut decoded_acc,
-            )?)
-        };
-        #[cfg(not(feature = "lang-rust"))]
-        if !rs_entries.is_empty() {
-            return Err(crate::ir_cache::IrCacheError::Integrity(
-                "cached rust entries present while lang-rust is disabled".to_string(),
-            ));
-        }
-
-        let _ = (max_blob_bytes, max_total_bytes, &mut decoded_acc);
         let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
-        #[cfg(feature = "lang-python")]
-        if let Some(ref b) = py_builder {
-            parts.push(("py", b.graph()));
-        }
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        if let Some(ref b) = ts_js_builder {
-            parts.push(("tsjs", b.graph()));
-        }
-        #[cfg(feature = "lang-rust")]
-        if let Some(ref b) = rust_builder {
-            parts.push(("rs", b.graph()));
+        for kind in PartitionKind::ALL {
+            if let Some(ref b) = slots[kind.slot_idx()] {
+                parts.push((kind.waiter_ns(), b.graph()));
+            }
         }
 
         let graph = merge_graph_irs(&parts)?;
@@ -1770,14 +1737,19 @@ impl WorkspaceGraphBuilder {
         Ok(Self {
             graph,
             manifests: norm_manifests,
-            #[cfg(feature = "lang-python")]
-            py_builder,
-            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-            ts_js_builder,
-            #[cfg(feature = "lang-rust")]
-            rust_builder,
+            slots,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
+    }
+
+    #[cfg(all(
+        test,
+        feature = "lang-python",
+        feature = "lang-typescript",
+        feature = "lang-rust"
+    ))]
+    fn partition_graph(&self, kind: PartitionKind) -> Option<&GraphIr> {
+        self.slots[kind.slot_idx()].as_ref().map(LanguagePartition::graph)
     }
 }
 
@@ -1835,7 +1807,7 @@ mod tests {
         // Verify full rollback of graph, retained manifests, and sub-builders
         assert_eq!(ws.graph(), &orig_graph);
         assert_eq!(ws.manifests, orig_manifests);
-        assert!(ws.ts_js_builder.is_none());
+        assert!(ws.partition_graph(PartitionKind::TsJs).is_none());
 
         // Subsequent valid update succeeds and matches a fresh full rebuild
         ws.apply_changes(&upd_srcs, &BTreeSet::new(), &upd_manifests, &BTreeSet::new())
@@ -2093,8 +2065,8 @@ mod tests {
 
         let mut ws_graph = ws.graph().clone();
         let orig_ws_graph = ws_graph.clone();
-        let py_part = ws.py_builder.as_ref().unwrap().graph().clone();
-        let rs_part = ws.rust_builder.as_ref().unwrap().graph().clone();
+        let py_part = ws.partition_graph(PartitionKind::Python).unwrap().clone();
+        let rs_part = ws.partition_graph(PartitionKind::Rust).unwrap().clone();
 
         assert!(orig_ws_graph
             .dependencies
@@ -2312,7 +2284,7 @@ mod tests {
 
         // Snapshot state with `rs/src/b.rs` for direct guard isolation checks below.
         let ws_with_b_graph = ws.graph().clone();
-        let rs_part_with_b = ws.rust_builder.as_ref().unwrap().graph().clone();
+        let rs_part_with_b = ws.partition_graph(PartitionKind::Rust).unwrap().clone();
 
         // 3. Same-cardinality cross-file `RustTraitImpl` line shift on real builder:
         //    comments do not alter `body_fp` or `file_resolution_fp`, so `!conservative_fallback_triggered`.

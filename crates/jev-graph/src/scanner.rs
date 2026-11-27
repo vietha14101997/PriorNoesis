@@ -62,6 +62,12 @@ pub const LANG_MASK_PYTHON: u32 = 1 << 0;
 pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
 pub const LANG_MASK_JAVASCRIPT: u32 = 1 << 2;
 pub const LANG_MASK_RUST: u32 = 1 << 3;
+pub const LANG_MASK_GO: u32 = 1 << 4;
+pub const LANG_MASK_JAVA: u32 = 1 << 5;
+pub const LANG_MASK_CSHARP: u32 = 1 << 6;
+pub const LANG_MASK_C: u32 = 1 << 7;
+pub const LANG_MASK_CPP: u32 = 1 << 8;
+pub const LANG_MASK_BASH: u32 = 1 << 9;
 
 pub fn enabled_tier1a_langs_mask() -> u32 {
     let mut mask = 0u32;
@@ -80,6 +86,43 @@ pub fn enabled_tier1a_langs_mask() -> u32 {
     mask
 }
 
+pub fn compiled_langs_mask() -> u32 {
+    crate::lang_registry::compiled_grammars_mask()
+}
+
+pub fn enabled_implemented_langs_mask() -> u32 {
+    crate::lang_registry::enabled_implemented_langs_mask()
+}
+
+/// Conservative, language-aware directory exclusion helper (D6).
+/// Never globally excludes legitimate source directories like `build`, `out`, `bin`, `obj`, or `vendor`
+/// when their corresponding language/manifest context is absent.
+#[allow(dead_code)]
+pub(crate) fn should_skip_dir_for_context(
+    dir_name: &str,
+    sibling_names: &[&str],
+    enabled_langs_mask: u32,
+) -> bool {
+    if IGNORED_DIRS.contains(&dir_name) {
+        return true;
+    }
+    if (enabled_langs_mask & LANG_MASK_JAVA) != 0 && dir_name == ".gradle" {
+        return true;
+    }
+    if (enabled_langs_mask & LANG_MASK_CSHARP) != 0
+        && matches!(dir_name, "bin" | "obj")
+        && sibling_names.iter().any(|s| s.ends_with(".csproj"))
+    {
+        return true;
+    }
+    if (enabled_langs_mask & (LANG_MASK_C | LANG_MASK_CPP)) != 0
+        && dir_name.starts_with("cmake-build-")
+    {
+        return true;
+    }
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanOptions {
     pub enabled_langs_mask: u32,
@@ -89,7 +132,7 @@ pub struct ScanOptions {
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
-            enabled_langs_mask: enabled_tier1a_langs_mask(),
+            enabled_langs_mask: enabled_implemented_langs_mask(),
             resolution_profile_id: RESOLUTION_PROFILE_ID_V1,
         }
     }

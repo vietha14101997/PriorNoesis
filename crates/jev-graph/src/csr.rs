@@ -2223,4 +2223,58 @@ mod tests {
             Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
         ));
     }
+
+    #[test]
+    fn existing_csr_file_kind_and_capability_codes_remain_locked() {
+        assert_eq!(FileKind::Unknown as u8, 0);
+        assert_eq!(FileKind::Python as u8, 1);
+        assert_eq!(FileKind::PythonStub as u8, 2);
+        assert_eq!(FileKind::TypeScript as u8, 3);
+        assert_eq!(FileKind::TypeScriptTsx as u8, 4);
+        assert_eq!(FileKind::TypeScriptDecl as u8, 5);
+        assert_eq!(FileKind::JavaScript as u8, 6);
+        assert_eq!(FileKind::JavaScriptJsx as u8, 7);
+        assert_eq!(FileKind::Rust as u8, 8);
+
+        for (lang, expected_code) in [
+            ("unknown", 0u8),
+            ("python", 1),
+            ("typescript", 2),
+            ("javascript", 3),
+            ("rust", 4),
+        ] {
+            let cap = CompactFileCapability::from_file_capability(&FileCapability {
+                language: lang.to_string(),
+                analysis_tier: 1,
+                parse_status: "ok".to_string(),
+                symbol_resolution: "ast_v2_local".to_string(),
+                call_graph: "unavailable".to_string(),
+                unresolved_references: 0,
+            })
+            .unwrap();
+            assert_eq!(cap.language, expected_code);
+            assert_eq!(cap.to_file_capability().unwrap().language, lang);
+        }
+
+        for (cg, expected_code) in [
+            ("unavailable", 0u8),
+            ("pending_2a3", 1),
+            ("python_ast_v2_cross_file", 2),
+            ("typescript_ast_v2_cross_file", 3),
+            ("javascript_ast_v2_cross_file", 4),
+            ("rust_ast_v2_cross_file", 5),
+        ] {
+            let cap = CompactFileCapability::from_file_capability(&FileCapability {
+                language: "python".to_string(),
+                analysis_tier: 1,
+                parse_status: "ok".to_string(),
+                symbol_resolution: "ast_v2_local".to_string(),
+                call_graph: cg.to_string(),
+                unresolved_references: 0,
+            })
+            .unwrap();
+            assert_eq!(cap.call_graph, expected_code);
+            assert_eq!(cap.to_file_capability().unwrap().call_graph, cg);
+        }
+    }
 }

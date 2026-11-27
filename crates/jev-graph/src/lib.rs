@@ -8,6 +8,7 @@ pub mod ast_v2;
 pub mod csr;
 pub mod ir;
 pub mod ir_cache;
+pub mod lang_registry;
 pub mod leiden;
 pub mod mmap_view;
 #[cfg(any(
@@ -50,6 +51,11 @@ pub use csr::{
 pub use ir_cache::{
     CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey, IrCacheError,
     PublishCacheStats, IR_CODEC_VERSION,
+};
+pub use lang_registry::{
+    all_registered_languages, compiled_grammars_mask, descriptor_for,
+    enabled_implemented_langs_mask, implemented_grammar_epochs, verify_compiled_grammar_abi,
+    LanguageDescriptor, LanguageId, LanguageSupportStatus, LanguageTier,
 };
 pub use leiden::{
     CommunityAssignment, CommunityCacheState, CommunityDecision, CommunityPolicy, LeidenConfig,
