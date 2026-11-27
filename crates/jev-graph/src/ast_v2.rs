@@ -1067,6 +1067,104 @@ pub fn compute_rust_ast_v2(
 }
 
 #[cfg(feature = "lang-go")]
+#[derive(Debug, Default)]
+pub struct GoAstContext<'a> {
+    pub directives: &'a [String],
+    pub extra_context_nodes: &'a [Node<'a>],
+}
+
+/// Allowlist Go compiler/tool directives attached to declarations (`//go:...` with no space).
+/// Ordinary comments, doc comments, spaced `// go:...`, and file-level `//go:build` / `// +build`
+/// return `None`. Preserves exact trimmed payload bytes without collapsing internal whitespace.
+#[cfg(feature = "lang-go")]
+pub fn is_allowlisted_go_directive(comment_text: &str) -> Option<String> {
+    let trimmed = comment_text.trim();
+    if !trimmed.starts_with("//go:") {
+        return None;
+    }
+    let kw = trimmed.split_whitespace().next()?;
+    if matches!(
+        kw,
+        "//go:embed"
+            | "//go:linkname"
+            | "//go:noinline"
+            | "//go:nosplit"
+            | "//go:noescape"
+            | "//go:norace"
+            | "//go:notinheap"
+            | "//go:uintptrescapes"
+            | "//go:wasmimport"
+            | "//go:wasmexport"
+            | "//go:cgo_export_static"
+            | "//go:cgo_export_dynamic"
+            | "//go:cgo_import_static"
+            | "//go:cgo_import_dynamic"
+            | "//go:cgo_ldflag"
+            | "//go:cgo_unsafe_args"
+            | "//go:generate"
+    ) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "lang-go")]
+fn is_go_enclosing_scope_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration"
+            | "method_declaration"
+            | "block"
+            | "struct_type"
+            | "interface_type"
+    )
+}
+
+#[cfg(feature = "lang-go")]
+pub fn has_go_parse_error_in_subtree_or_scope(
+    target: Node<'_>,
+    extra_context_nodes: &[Node<'_>],
+) -> bool {
+    if target.has_error() || target.is_error() || target.is_missing() {
+        return true;
+    }
+    for ctx in extra_context_nodes {
+        if ctx.has_error() || ctx.is_error() || ctx.is_missing() {
+            return true;
+        }
+    }
+
+    let t_start = target.start_byte();
+    let t_end = target.end_byte();
+
+    let mut cur_opt = target.parent();
+    while let Some(cur) = cur_opt {
+        if cur.is_error() || cur.is_missing() {
+            return true;
+        }
+        let kind = cur.kind();
+        if is_go_enclosing_scope_kind(kind) && cur.has_error() {
+            return true;
+        }
+        if kind == "source_file" {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if (child.is_error() || child.is_missing())
+                    && child.start_byte() < t_end
+                    && child.end_byte() > t_start
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+        cur_opt = cur.parent();
+    }
+    false
+}
+
+#[cfg(feature = "lang-go")]
 fn serialize_go_node_cursor<'a, S: AstFrameSink>(
     root: Node<'a>,
     source: &[u8],
@@ -1078,7 +1176,14 @@ fn serialize_go_node_cursor<'a, S: AstFrameSink>(
     loop {
         let node = cursor.node();
         let kind = node.kind();
-        let descended = if kind != "comment" {
+        let descended = if kind == "comment" {
+            if let Ok(txt) = std::str::from_utf8(&source[node.start_byte()..node.end_byte()]) {
+                if let Some(dir) = is_allowlisted_go_directive(txt) {
+                    sink.write_ast_frame(b"P", dir.as_bytes());
+                }
+            }
+            false
+        } else {
             let fname = if depth == 0 { None } else { cursor.field_name() };
             sink.write_ast_frame(b"N(", kind.as_bytes());
             sink.write_ast_frame(b"F", fname.unwrap_or("").as_bytes());
@@ -1099,8 +1204,6 @@ fn serialize_go_node_cursor<'a, S: AstFrameSink>(
                 sink.write_raw(b")N");
                 false
             }
-        } else {
-            false
         };
         if descended {
             continue;
@@ -1123,10 +1226,11 @@ fn serialize_go_node_cursor<'a, S: AstFrameSink>(
 pub(crate) fn compute_go_ast_v2_reusing<'a>(
     walk_root: Node<'a>,
     source: &[u8],
+    ctx: &GoAstContext<'_>,
     cursor: &mut tree_sitter::TreeCursor<'a>,
     buf: &mut Vec<u8>,
 ) -> Result<Fingerprint, AstV2Error> {
-    if walk_root.has_error() || walk_root.is_error() || walk_root.is_missing() {
+    if has_go_parse_error_in_subtree_or_scope(walk_root, ctx.extra_context_nodes) {
         return Err(AstV2Error::ParseError(format!(
             "syntax error or missing token in '{}' at L{}",
             walk_root.kind(),
@@ -1139,6 +1243,13 @@ pub(crate) fn compute_go_ast_v2_reusing<'a>(
     {
         let mut bhash = BoundedBufHasher::new(&mut hasher, buf);
         bhash.write_ast_frame(b"HDR", hdr.as_bytes());
+        bhash.write_ast_frame(
+            b"CTX_DIRECTIVES",
+            &(ctx.directives.len() as u32).to_le_bytes(),
+        );
+        for d in ctx.directives {
+            bhash.write_ast_frame(b"DIR", d.as_bytes());
+        }
         serialize_go_node_cursor(walk_root, source, &mut bhash, cursor);
         bhash.finish();
     }

@@ -2,7 +2,14 @@
   "repo": "phase2b_go_polyglot_tier1a",
   "language": "polyglot",
   "exhaustive": true,
-  "frozen_before_eval": true,
+  "frozen_before_eval": false,
+  "provenance": {
+    "classification": "non_independent_development_regression_fixture",
+    "post_eval_modified": true,
+    "candidate_informed_communities": false,
+    "original_frozen_ground_truth_sha256": "1707a4fc2252bc4faea1bc022d95044ac5364a4737a71591b09b07fdb28689b6",
+    "note": "Preserved as non-independent development and structural regression fixture; symbols/edges updated once for multi-symbol TS/RS coverage before candidate pass."
+  },
   "annotated_relations": ["calls", "imports_from"],
   "symbols": [
     {"file": "pkg/greeter/greeter.go", "name": "Greet", "language": "go", "community": "go_app"},

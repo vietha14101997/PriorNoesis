@@ -15,7 +15,7 @@ use crate::ir_cache::{
     completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileIrSummaryDto,
     HydratedPartitionFile, IrCacheError, IrNodeDto, ProbedTargetDto, UnresolvedReferenceDto,
 };
-use crate::scanner::scan_workspace_worktree;
+use crate::scanner::{scan_workspace_worktree, GO_SEMANTICS_COMPAT_VER};
 use crate::{FileCapability, RelationKind};
 use jev_symbol::{Fingerprint, SymbolKey};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,7 @@ struct GoReplaceRule {
     target_rel: String,
     raw_target: String,
     unsafe_escape: bool,
+    version_qualified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,11 +182,12 @@ fn parse_replace_line(
         *malformed = true;
         return;
     };
-    let old_mod = lhs
-        .split_whitespace()
-        .next()
-        .map(unquote_mod_token)
+    let lhs_tokens: Vec<&str> = lhs.split_whitespace().collect();
+    let old_mod = lhs_tokens
+        .first()
+        .map(|s| unquote_mod_token(s))
         .unwrap_or_default();
+    let version_qualified = lhs_tokens.len() >= 2;
     let rhs_tok = rhs
         .split_whitespace()
         .next()
@@ -202,14 +204,24 @@ fn parse_replace_line(
                 target_rel,
                 raw_target: rhs_tok,
                 unsafe_escape: false,
+                version_qualified,
             }),
             None => replaces.push(GoReplaceRule {
                 old_module: old_mod,
                 target_rel: String::new(),
                 raw_target: rhs_tok,
                 unsafe_escape: true,
+                version_qualified,
             }),
         }
+    } else if version_qualified {
+        replaces.push(GoReplaceRule {
+            old_module: old_mod,
+            target_rel: String::new(),
+            raw_target: rhs_tok,
+            unsafe_escape: false,
+            version_qualified: true,
+        });
     }
 }
 
@@ -333,52 +345,52 @@ impl GoWorkspaceModel {
         None
     }
 
-    /// Resolve an import path for a file in `caller_dir` to candidate target package directories
-    /// (relative to worktree root), plus any manifest errors/ambiguity flags.
+    /// Resolve an import path for a file in `caller_dir` using conservative 3-tier precedence:
+    /// Tier 1: matching `go.work` local `replace`
+    /// Tier 2: matching `caller_mod` local `replace`
+    /// Tier 3: direct module path match (`caller_mod` + `go.work use`)
+    /// Conflicting same-tier matches remain ambiguous; version-qualified or unsafe rules fail closed.
     fn resolve_import_dirs(
         &self,
         caller_dir: &str,
         import_path: &str,
     ) -> (Vec<String>, Option<String>) {
         let caller_mod = self.nearest_mod_for_dir(caller_dir);
-        let mut candidates: Vec<(usize, String)> = Vec::new(); // (prefix_len, target_dir)
         let mut err_detail: Option<String> = None;
 
-fn apply_replace_rule(
-    r: &GoReplaceRule,
-    import_path: &str,
-    candidates: &mut Vec<(usize, String)>,
-    err_detail: &mut Option<String>,
-) {
-    if import_path == r.old_module || import_path.starts_with(&format!("{}/", r.old_module)) {
-        if r.unsafe_escape {
-            *err_detail = Some(format!(
-                "replace '{}' -> '{}' escapes worktree root",
-                r.old_module, r.raw_target
-            ));
-            return;
+        fn match_replace_rule(r: &GoReplaceRule, import_path: &str) -> Result<Option<(usize, String)>, String> {
+            if import_path == r.old_module || import_path.starts_with(&format!("{}/", r.old_module)) {
+                if r.version_qualified {
+                    return Err(format!(
+                        "version-qualified replace '{}' -> '{}' is unsupported without toolchain",
+                        r.old_module, r.raw_target
+                    ));
+                }
+                if r.unsafe_escape {
+                    return Err(format!(
+                        "replace '{}' -> '{}' escapes worktree root",
+                        r.old_module, r.raw_target
+                    ));
+                }
+                let suffix = import_path
+                    .strip_prefix(&r.old_module)
+                    .unwrap_or("")
+                    .trim_start_matches('/');
+                let dir = if r.target_rel.is_empty() {
+                    suffix.to_string()
+                } else if suffix.is_empty() {
+                    r.target_rel.clone()
+                } else {
+                    format!("{}/{}", r.target_rel, suffix)
+                };
+                return Ok(Some((r.old_module.len(), dir)));
+            }
+            Ok(None)
         }
-        let suffix = import_path
-            .strip_prefix(&r.old_module)
-            .unwrap_or("")
-            .trim_start_matches('/');
-        let dir = if r.target_rel.is_empty() {
-            suffix.to_string()
-        } else if suffix.is_empty() {
-            r.target_rel.clone()
-        } else {
-            format!("{}/{}", r.target_rel, suffix)
-        };
-        candidates.push((r.old_module.len(), dir));
-    }
-}
 
         if let Some(cm) = caller_mod {
             if cm.malformed {
                 err_detail = Some(format!("malformed {}", cm.rel_path));
-            }
-            for r in &cm.replaces {
-                apply_replace_rule(r, import_path, &mut candidates, &mut err_detail);
             }
         }
         for w in &self.works {
@@ -390,12 +402,59 @@ fn apply_replace_rule(
                     err_detail = Some(format!("go.work use '{udir}' escapes worktree root"));
                 }
             }
+        }
+        if err_detail.is_some() {
+            return (Vec::new(), err_detail);
+        }
+
+        let pick_best = |cands: Vec<(usize, String)>| -> Vec<String> {
+            if cands.is_empty() {
+                return Vec::new();
+            }
+            let max_len = cands.iter().map(|(l, _)| *l).max().unwrap_or(0);
+            let mut best: Vec<String> = cands
+                .into_iter()
+                .filter(|(l, _)| *l == max_len)
+                .map(|(_, d)| d)
+                .collect();
+            best.sort();
+            best.dedup();
+            best
+        };
+
+        // Tier 1: go.work local replaces
+        let mut work_cands = Vec::new();
+        for w in &self.works {
             for r in &w.replaces {
-                apply_replace_rule(r, import_path, &mut candidates, &mut err_detail);
+                match match_replace_rule(r, import_path) {
+                    Ok(Some(c)) => work_cands.push(c),
+                    Ok(None) => {}
+                    Err(e) => return (Vec::new(), Some(e)),
+                }
+            }
+        }
+        let work_best = pick_best(work_cands);
+        if !work_best.is_empty() {
+            return (work_best, None);
+        }
+
+        // Tier 2: caller go.mod local replaces
+        if let Some(cm) = caller_mod {
+            let mut mod_cands = Vec::new();
+            for r in &cm.replaces {
+                match match_replace_rule(r, import_path) {
+                    Ok(Some(c)) => mod_cands.push(c),
+                    Ok(None) => {}
+                    Err(e) => return (Vec::new(), Some(e)),
+                }
+            }
+            let mod_best = pick_best(mod_cands);
+            if !mod_best.is_empty() {
+                return (mod_best, None);
             }
         }
 
-        // Direct module match (caller's own module + any go.work `use` modules)
+        // Tier 3: Direct module match (caller's own module + any go.work `use` modules)
         let mut active_mods: Vec<&GoModManifest> = Vec::new();
         if let Some(cm) = caller_mod {
             active_mods.push(cm);
@@ -411,6 +470,7 @@ fn apply_replace_rule(
                 }
             }
         }
+        let mut direct_cands = Vec::new();
         for m in active_mods {
             if !m.module_path.is_empty()
                 && (import_path == m.module_path
@@ -427,22 +487,28 @@ fn apply_replace_rule(
                 } else {
                     format!("{}/{}", m.dir, suffix)
                 };
-                candidates.push((m.module_path.len(), dir));
+                direct_cands.push((m.module_path.len(), dir));
             }
         }
+        (pick_best(direct_cands), None)
+    }
 
-        if candidates.is_empty() {
-            return (Vec::new(), err_detail);
+    fn import_aliases_for_dir(&self, target_dir: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in self.works.iter().flat_map(|w| w.replaces.iter()).chain(
+            self.mods_by_dir.values().flat_map(|m| m.replaces.iter()),
+        ) {
+            if !r.unsafe_escape && !r.version_qualified {
+                if target_dir == r.target_rel {
+                    out.push(r.old_module.clone());
+                } else if r.target_rel.is_empty() {
+                    out.push(format!("{}/{}", r.old_module, target_dir));
+                } else if let Some(suf) = target_dir.strip_prefix(&format!("{}/", r.target_rel)) {
+                    out.push(format!("{}/{}", r.old_module, suf));
+                }
+            }
         }
-        let max_len = candidates.iter().map(|(l, _)| *l).max().unwrap_or(0);
-        let mut best: Vec<String> = candidates
-            .into_iter()
-            .filter(|(l, _)| *l == max_len)
-            .map(|(_, d)| d)
-            .collect();
-        best.sort();
-        best.dedup();
-        (best, err_detail)
+        out
     }
 }
 
@@ -782,6 +848,7 @@ fn resolve_promoted_method(
 enum LocalBindingKind {
     Var { is_func_literal: bool },
     Param,
+    TypeShadow,
 }
 
 #[derive(Debug, Clone)]
@@ -862,7 +929,7 @@ fn resolve_single_go_file(
     let mut forward_file_deps: BTreeSet<String> = BTreeSet::new();
     let mut unresolved_waiters: BTreeSet<String> = BTreeSet::new();
     let mut probed_targets: Vec<ProbedTarget> = Vec::new();
-    let mut approx = ext.parse_status != GoParseStatus::Ok;
+    let mut approx = ext.parse_status != GoParseStatus::Ok || ext.build_meta.has_build_constraint;
 
     // 1. Canonical module node `<rel_path>::<module>#module`
     let mod_key = format!("{rel}::<module>#module");
@@ -915,6 +982,7 @@ fn resolve_single_go_file(
     // 3. Resolve imports
     let mut imports_by_alias: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut external_import_aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut blocked_import_aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut dot_import_dirs: Vec<String> = Vec::new();
     let mut has_wildcard_import = false;
 
@@ -923,9 +991,16 @@ fn resolve_single_go_file(
             has_wildcard_import = true;
             approx = true;
         }
+        let default_alias = imp
+            .alias
+            .clone()
+            .unwrap_or_else(|| imp.path.rsplit('/').next().unwrap_or(&imp.path).to_string());
         let (dirs, err_detail) = ws_model.resolve_import_dirs(&caller_dir, &imp.path);
         if let Some(detail) = err_detail {
             approx = true;
+            if !imp.is_blank && !imp.is_dot {
+                blocked_import_aliases.insert(default_alias, detail.clone());
+            }
             unresolved.push(UnresolvedReference {
                 file: rel.clone(),
                 enclosing_symbol: None,
@@ -934,9 +1009,16 @@ fn resolve_single_go_file(
                 raw_target: imp.path.clone(),
                 reason: UnresolvedRefReason::UnsupportedBuildConfig { detail },
             });
+            continue;
         }
         if dirs.len() > 1 {
             approx = true;
+            if !imp.is_blank && !imp.is_dot {
+                blocked_import_aliases.insert(
+                    default_alias,
+                    format!("ambiguous import dirs: {}", dirs.join(", ")),
+                );
+            }
             unresolved.push(UnresolvedReference {
                 file: rel.clone(),
                 enclosing_symbol: None,
@@ -950,11 +1032,7 @@ fn resolve_single_go_file(
         if dirs.is_empty() {
             unresolved_waiters.insert(format!("go:pkg:{}", imp.path));
             if !imp.is_blank && !imp.is_dot {
-                let alias = imp
-                    .alias
-                    .clone()
-                    .unwrap_or_else(|| imp.path.rsplit('/').next().unwrap_or(&imp.path).to_string());
-                external_import_aliases.insert(alias, imp.path.clone());
+                external_import_aliases.insert(default_alias, imp.path.clone());
             }
             if imp.is_dot {
                 unresolved.push(UnresolvedReference {
@@ -987,12 +1065,45 @@ fn resolve_single_go_file(
         let pkg_files = catalog.imported_package_files(target_dir);
         if pkg_files.is_empty() {
             unresolved_waiters.insert(format!("go:pkg:{}", imp.path));
+            unresolved_waiters.insert(format!("go:pkg_dir:{target_dir}"));
+            if imp.is_dot {
+                dot_import_dirs.push(target_dir.clone());
+                unresolved.push(UnresolvedReference {
+                    file: rel.clone(),
+                    enclosing_symbol: None,
+                    line: imp.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: imp.path.clone(),
+                    reason: UnresolvedRefReason::WildcardSourceUnavailable,
+                });
+            } else {
+                if !imp.is_blank {
+                    external_import_aliases.insert(default_alias, imp.path.clone());
+                }
+                unresolved.push(UnresolvedReference {
+                    file: rel.clone(),
+                    enclosing_symbol: None,
+                    line: imp.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: imp.path.clone(),
+                    reason: UnresolvedRefReason::ExternalOrMissingModule,
+                });
+            }
+            continue;
+        }
+
+        let distinct_pkgs: BTreeSet<&str> = pkg_files.iter().map(|(p, _)| p.as_str()).collect();
+        if distinct_pkgs.len() > 1 {
+            approx = true;
+            let cands: Vec<String> = distinct_pkgs
+                .iter()
+                .map(|p| format!("{target_dir} (package {p})"))
+                .collect();
             if !imp.is_blank && !imp.is_dot {
-                let alias = imp
-                    .alias
-                    .clone()
-                    .unwrap_or_else(|| imp.path.rsplit('/').next().unwrap_or(&imp.path).to_string());
-                external_import_aliases.insert(alias, imp.path.clone());
+                blocked_import_aliases.insert(
+                    default_alias,
+                    format!("multiple packages in '{target_dir}'"),
+                );
             }
             unresolved.push(UnresolvedReference {
                 file: rel.clone(),
@@ -1000,22 +1111,14 @@ fn resolve_single_go_file(
                 line: imp.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: imp.path.clone(),
-                reason: UnresolvedRefReason::ExternalOrMissingModule,
+                reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
             });
             continue;
         }
-
-        let distinct_pkgs: BTreeSet<&str> = pkg_files.iter().map(|(p, _)| p.as_str()).collect();
         let pkg_name = if let Some(ref al) = imp.alias {
             al.clone()
-        } else if distinct_pkgs.len() == 1 {
-            (*distinct_pkgs.iter().next().unwrap()).to_string()
         } else {
-            imp.path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&imp.path)
-                .to_string()
+            (*distinct_pkgs.iter().next().unwrap()).to_string()
         };
 
         if imp.is_dot {
@@ -1073,6 +1176,7 @@ fn resolve_single_go_file(
         rel: &'a str,
         caller_dir: &'a str,
         imports_by_alias: &'a BTreeMap<String, Vec<String>>,
+        blocked_import_aliases: &'a BTreeMap<String, String>,
         dot_import_dirs: &'a [String],
         same_pkg_files: &'a [String],
         ws_model: &'a GoWorkspaceModel,
@@ -1087,13 +1191,33 @@ fn resolve_single_go_file(
         enclosing: Option<&str>,
         line: u32,
         kind: UnresolvedRefKind,
+        type_params: &BTreeSet<String>,
+        local_type_shadows: &BTreeSet<String>,
         approx: &mut bool,
         forward_file_deps: &mut BTreeSet<String>,
         unresolved: &mut Vec<UnresolvedReference>,
         unresolved_waiters: &mut BTreeSet<String>,
     ) -> Option<GoSymbol> {
         let named = extract_named_type_ref(type_expr)?;
+        if !named.contains('.') && (type_params.contains(&named) || local_type_shadows.contains(&named)) {
+            return None;
+        }
+        let mut imp_path_for_waiter: Option<String> = None;
         let res = if let Some((alias, tname)) = named.split_once('.') {
+            if let Some(detail) = ctx.blocked_import_aliases.get(alias) {
+                *approx = true;
+                unresolved.push(UnresolvedReference {
+                    file: ctx.rel.to_string(),
+                    enclosing_symbol: enclosing.map(str::to_string),
+                    line,
+                    kind,
+                    raw_target: named,
+                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                        detail: detail.clone(),
+                    },
+                });
+                return None;
+            }
             let Some(imp_paths) = ctx.imports_by_alias.get(alias) else {
                 unresolved.push(UnresolvedReference {
                     file: ctx.rel.to_string(),
@@ -1120,7 +1244,27 @@ fn resolve_single_go_file(
                 return None;
             }
             let (dirs, _) = ctx.ws_model.resolve_import_dirs(ctx.caller_dir, &imp_paths[0]);
-            if dirs.len() != 1 {
+            if dirs.len() > 1 {
+                *approx = true;
+                unresolved.push(UnresolvedReference {
+                    file: ctx.rel.to_string(),
+                    enclosing_symbol: enclosing.map(str::to_string),
+                    line,
+                    kind,
+                    raw_target: named,
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: dirs },
+                });
+                return None;
+            }
+            if dirs.is_empty() {
+                unresolved.push(UnresolvedReference {
+                    file: ctx.rel.to_string(),
+                    enclosing_symbol: enclosing.map(str::to_string),
+                    line,
+                    kind,
+                    raw_target: named,
+                    reason: UnresolvedRefReason::ExternalOrMissingModule,
+                });
                 return None;
             }
             let files: Vec<String> = ctx
@@ -1130,8 +1274,17 @@ fn resolve_single_go_file(
                 .map(|(_, f)| f)
                 .collect();
             if files.is_empty() {
+                unresolved.push(UnresolvedReference {
+                    file: ctx.rel.to_string(),
+                    enclosing_symbol: enclosing.map(str::to_string),
+                    line,
+                    kind,
+                    raw_target: named,
+                    reason: UnresolvedRefReason::ExternalOrMissingModule,
+                });
                 return None;
             }
+            imp_path_for_waiter = Some(imp_paths[0].clone());
             resolve_named_symbol_in_files(&files, ctx.parsed_files, tname, None, true)
         } else {
             let r1 = resolve_named_symbol_in_files(
@@ -1193,15 +1346,43 @@ fn resolve_single_go_file(
             }
             LookupResult::NotFound => {
                 unresolved_waiters.insert(format!("go:type:{named}"));
+                if let Some((_al, tname)) = named.split_once('.') {
+                    if let Some(ip) = imp_path_for_waiter {
+                        unresolved_waiters.insert(format!("go:sym:{ip}::{tname}"));
+                    }
+                    unresolved.push(UnresolvedReference {
+                        file: ctx.rel.to_string(),
+                        enclosing_symbol: enclosing.map(str::to_string),
+                        line,
+                        kind,
+                        raw_target: named,
+                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                    });
+                } else {
+                    for d in ctx.dot_import_dirs {
+                        unresolved_waiters.insert(format!("go:dir:{d}::{named}"));
+                    }
+                    unresolved.push(UnresolvedReference {
+                        file: ctx.rel.to_string(),
+                        enclosing_symbol: enclosing.map(str::to_string),
+                        line,
+                        kind,
+                        raw_target: named,
+                        reason: UnresolvedRefReason::UnboundName,
+                    });
+                }
                 None
             }
         }
     }
 
+    let empty_tp = BTreeSet::new();
+    let empty_lt = BTreeSet::new();
     let type_ctx = ResolveTypeCtx {
         rel,
         caller_dir: &caller_dir,
         imports_by_alias: &imports_by_alias,
+        blocked_import_aliases: &blocked_import_aliases,
         dot_import_dirs: &dot_import_dirs,
         same_pkg_files: &same_pkg_files,
         ws_model,
@@ -1219,12 +1400,19 @@ fn resolve_single_go_file(
             continue;
         };
         let owner_key = owner_sym.key.to_canonical_string();
+        let owner_tp: BTreeSet<String> = ext
+            .decl_type_params
+            .get(&owner_key)
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default();
         if let Some(tgt) = resolve_type_sym_ctx(
             &type_ctx,
             &emb.embedded_type_expr,
             Some(&owner_key),
             emb.line,
             UnresolvedRefKind::Inheritance,
+            &owner_tp,
+            &empty_lt,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
@@ -1257,6 +1445,8 @@ fn resolve_single_go_file(
             Some(&mod_key),
             asrt.line,
             UnresolvedRefKind::Inheritance,
+            &empty_tp,
+            &empty_lt,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
@@ -1268,6 +1458,8 @@ fn resolve_single_go_file(
             Some(&mod_key),
             asrt.line,
             UnresolvedRefKind::Inheritance,
+            &empty_tp,
+            &empty_lt,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
@@ -1293,12 +1485,19 @@ fn resolve_single_go_file(
         let Some(src_key) = tr.enclosing_symbol.as_deref() else {
             continue;
         };
+        let tr_tp: BTreeSet<String> = ext
+            .decl_type_params
+            .get(src_key)
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default();
         if let Some(tgt) = resolve_type_sym_ctx(
             &type_ctx,
             &tr.type_expr,
             Some(src_key),
             tr.line,
             UnresolvedRefKind::Reference,
+            &tr_tp,
+            &empty_lt,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
@@ -1324,6 +1523,8 @@ fn resolve_single_go_file(
             continue;
         }
         let mut scopes: Vec<BTreeMap<String, LocalBinding>> = vec![BTreeMap::new()];
+        let mut local_type_shadows: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
+        let fbe_type_params: BTreeSet<String> = fbe.type_params.iter().cloned().collect();
         if let (Some(rv), Some(rb)) = (&fbe.receiver_var, &fbe.receiver_base_type) {
             scopes[0].insert(
                 rv.clone(),
@@ -1362,12 +1563,40 @@ fn resolve_single_go_file(
             None
         };
 
+        let active_type_shadows = |lts: &[BTreeSet<String>]| -> BTreeSet<String> {
+            let mut out = BTreeSet::new();
+            for s in lts {
+                out.extend(s.iter().cloned());
+            }
+            out
+        };
+
         for ev in &fbe.events {
             match ev {
-                GoBodyEvent::ScopeEnter => scopes.push(BTreeMap::new()),
+                GoBodyEvent::ScopeEnter => {
+                    scopes.push(BTreeMap::new());
+                    local_type_shadows.push(BTreeSet::new());
+                }
                 GoBodyEvent::ScopeExit => {
                     if scopes.len() > 1 {
                         scopes.pop();
+                    }
+                    if local_type_shadows.len() > 1 {
+                        local_type_shadows.pop();
+                    }
+                }
+                GoBodyEvent::LocalTypeBind { name } => {
+                    if let Some(top_lt) = local_type_shadows.last_mut() {
+                        top_lt.insert(name.clone());
+                    }
+                    if let Some(top) = scopes.last_mut() {
+                        top.insert(
+                            name.clone(),
+                            LocalBinding {
+                                kind: LocalBindingKind::TypeShadow,
+                                resolved_type: None,
+                            },
+                        );
                     }
                 }
                 GoBodyEvent::LocalBind {
@@ -1477,12 +1706,15 @@ fn resolve_single_go_file(
                     }
                 }
                 GoBodyEvent::TypeRef { type_expr, line } => {
+                    let cur_lt = active_type_shadows(&local_type_shadows);
                     if let Some(tgt) = resolve_type_sym_ctx(
                         &type_ctx,
                         type_expr,
                         Some(&fbe.enclosing_key),
                         *line,
                         UnresolvedRefKind::Reference,
+                        &fbe_type_params,
+                        &cur_lt,
                         &mut approx,
                         &mut forward_file_deps,
                         &mut unresolved,
@@ -1501,7 +1733,178 @@ fn resolve_single_go_file(
                         ));
                     }
                 }
-                GoBodyEvent::ValueRef { .. } => {}
+                GoBodyEvent::ValueRef { ident_expr, line } => {
+                    let clean_ident = ident_expr.split('[').next().unwrap_or(ident_expr).trim();
+                    let parts: Vec<&str> = clean_ident.split('.').collect();
+                    if parts.len() == 1 {
+                        let nm = parts[0];
+                        if lookup_local(&scopes, nm).is_some()
+                            || is_go_builtin(nm)
+                            || is_go_predeclared_value(nm)
+                            || imports_by_alias.contains_key(nm)
+                            || external_import_aliases.contains_key(nm)
+                            || blocked_import_aliases.contains_key(nm)
+                            || fbe_type_params.contains(nm)
+                        {
+                            continue;
+                        }
+                        let mut from_dot = false;
+                        let r1 = resolve_named_symbol_in_files(
+                            &same_pkg_files,
+                            parsed_files,
+                            nm,
+                            None,
+                            false,
+                        );
+                        let res = if matches!(r1, LookupResult::NotFound) && !dot_import_dirs.is_empty() {
+                            from_dot = true;
+                            let mut cands = Vec::new();
+                            let mut syms = Vec::new();
+                            for d in &dot_import_dirs {
+                                let files: Vec<String> = catalog
+                                    .imported_package_files(d)
+                                    .into_iter()
+                                    .map(|(_, f)| f)
+                                    .collect();
+                                match resolve_named_symbol_in_files(&files, parsed_files, nm, None, true) {
+                                    LookupResult::Unique(s) => {
+                                        cands.push(s.key.to_canonical_string());
+                                        syms.push(s);
+                                    }
+                                    LookupResult::Ambiguous(cs) => cands.extend(cs),
+                                    LookupResult::NotFound => {}
+                                }
+                            }
+                            if cands.len() > 1 {
+                                LookupResult::Ambiguous(cands)
+                            } else if let Some(s) = syms.into_iter().next() {
+                                LookupResult::Unique(s)
+                            } else {
+                                LookupResult::NotFound
+                            }
+                        } else {
+                            r1
+                        };
+                        match res {
+                            LookupResult::Unique(tgt)
+                                if matches!(tgt.kind.as_str(), "const" | "var" | "function")
+                                    && tgt.identity_stability == IrIdentityStability::DurableCanonical =>
+                            {
+                                if tgt.key.rel_path != *rel {
+                                    forward_file_deps.insert(tgt.key.rel_path.clone());
+                                }
+                                let prov = if from_dot {
+                                    EdgeProvenanceKind::WildcardImportResolution
+                                } else {
+                                    EdgeProvenanceKind::LexicalSymbolReference
+                                };
+                                let mut ev_list = vec![format!("go_val_ref:{clean_ident}")];
+                                record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
+                                edges.push(IrEdge::new(
+                                    fbe.enclosing_key.clone(),
+                                    tgt.key.to_canonical_string(),
+                                    RelationKind::References,
+                                    prov,
+                                    rel.clone(),
+                                    *line,
+                                    ev_list,
+                                ));
+                            }
+                            LookupResult::Ambiguous(cands) => {
+                                approx = true;
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Reference,
+                                    raw_target: clean_ident.to_string(),
+                                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                                });
+                            }
+                            _ => {}
+                        }
+                    } else if parts.len() == 2 {
+                        let root_ident = parts[0];
+                        let member = parts[1];
+                        if lookup_local(&scopes, root_ident).is_some() {
+                            continue;
+                        }
+                        if let Some(imp_paths) = imports_by_alias.get(root_ident) {
+                            if imp_paths.len() > 1 {
+                                approx = true;
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Reference,
+                                    raw_target: clean_ident.to_string(),
+                                    reason: UnresolvedRefReason::AmbiguousTarget {
+                                        candidates: imp_paths.clone(),
+                                    },
+                                });
+                                continue;
+                            }
+                            let imp_path = &imp_paths[0];
+                            let (dirs, _) = ws_model.resolve_import_dirs(&caller_dir, imp_path);
+                            if dirs.len() != 1 {
+                                continue;
+                            }
+                            let files: Vec<String> = catalog
+                                .imported_package_files(&dirs[0])
+                                .into_iter()
+                                .map(|(_, f)| f)
+                                .collect();
+                            if files.is_empty() {
+                                continue;
+                            }
+                            match resolve_named_symbol_in_files(&files, parsed_files, member, None, true) {
+                                LookupResult::Unique(tgt)
+                                    if matches!(tgt.kind.as_str(), "const" | "var" | "function")
+                                        && tgt.identity_stability == IrIdentityStability::DurableCanonical =>
+                                {
+                                    if tgt.key.rel_path != *rel {
+                                        forward_file_deps.insert(tgt.key.rel_path.clone());
+                                    }
+                                    let mut ev_list = vec![format!("go_pkg_val_ref:{clean_ident}")];
+                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
+                                    edges.push(IrEdge::new(
+                                        fbe.enclosing_key.clone(),
+                                        tgt.key.to_canonical_string(),
+                                        RelationKind::References,
+                                        EdgeProvenanceKind::ImportedSymbolReference,
+                                        rel.clone(),
+                                        *line,
+                                        ev_list,
+                                    ));
+                                }
+                                LookupResult::Ambiguous(cands) => {
+                                    approx = true;
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Reference,
+                                        raw_target: clean_ident.to_string(),
+                                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                                    });
+                                }
+                                LookupResult::NotFound => {
+                                    unresolved_waiters.insert(format!("go:sym:{imp_path}::{member}"));
+                                }
+                                _ => {}
+                            }
+                        } else if external_import_aliases.contains_key(root_ident) {
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Reference,
+                                raw_target: clean_ident.to_string(),
+                                reason: UnresolvedRefReason::ExternalOrMissingModule,
+                            });
+                        }
+                    }
+                }
                 GoBodyEvent::CallSite { callee_expr, line } => {
                     let clean_callee = callee_expr.split('[').next().unwrap_or(callee_expr).trim();
                     let parts: Vec<&str> = clean_callee.split('.').collect();
@@ -1523,6 +1926,7 @@ fn resolve_single_go_file(
                             continue;
                         }
                         // Same-package call or dot-import call
+                        let mut from_dot = false;
                         let res = resolve_named_symbol_in_files(
                             &same_pkg_files,
                             parsed_files,
@@ -1531,6 +1935,7 @@ fn resolve_single_go_file(
                             false,
                         );
                         let res = if matches!(res, LookupResult::NotFound) && !dot_import_dirs.is_empty() {
+                            from_dot = true;
                             let mut cands = Vec::new();
                             let mut syms = Vec::new();
                             for d in &dot_import_dirs {
@@ -1560,7 +1965,55 @@ fn resolve_single_go_file(
                         };
                         match res {
                             LookupResult::Unique(tgt) => {
-                                if tgt.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
+                                if matches!(tgt.kind.as_str(), "struct" | "interface" | "type" | "type_alias") {
+                                    if tgt.key.rel_path != *rel {
+                                        forward_file_deps.insert(tgt.key.rel_path.clone());
+                                    }
+                                    let prov = if from_dot {
+                                        EdgeProvenanceKind::WildcardImportResolution
+                                    } else {
+                                        EdgeProvenanceKind::TypeAnnotationReference
+                                    };
+                                    let mut ev_list = vec![format!("go_type_conv:{clean_callee}")];
+                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
+                                    edges.push(IrEdge::new(
+                                        fbe.enclosing_key.clone(),
+                                        tgt.key.to_canonical_string(),
+                                        RelationKind::References,
+                                        prov,
+                                        rel.clone(),
+                                        *line,
+                                        ev_list,
+                                    ));
+                                } else if tgt.kind == "var" {
+                                    if tgt.key.rel_path != *rel {
+                                        forward_file_deps.insert(tgt.key.rel_path.clone());
+                                    }
+                                    let prov = if from_dot {
+                                        EdgeProvenanceKind::WildcardImportResolution
+                                    } else {
+                                        EdgeProvenanceKind::LexicalSymbolReference
+                                    };
+                                    let mut ev_list = vec![format!("go_var_callee:{clean_callee}")];
+                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
+                                    edges.push(IrEdge::new(
+                                        fbe.enclosing_key.clone(),
+                                        tgt.key.to_canonical_string(),
+                                        RelationKind::References,
+                                        prov,
+                                        rel.clone(),
+                                        *line,
+                                        ev_list,
+                                    ));
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::DynamicCallee,
+                                    });
+                                } else if tgt.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
                                     unresolved.push(UnresolvedReference {
                                         file: rel.clone(),
                                         enclosing_symbol: Some(fbe.enclosing_key.clone()),
@@ -1575,13 +2028,18 @@ fn resolve_single_go_file(
                                     if tgt.key.rel_path != *rel {
                                         forward_file_deps.insert(tgt.key.rel_path.clone());
                                     }
+                                    let prov = if from_dot {
+                                        EdgeProvenanceKind::WildcardImportResolution
+                                    } else {
+                                        EdgeProvenanceKind::LexicalDirectCall
+                                    };
                                     let mut ev_list = vec![format!("go_call:{clean_callee}")];
                                     record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
                                     edges.push(IrEdge::new(
                                         fbe.enclosing_key.clone(),
                                         tgt.key.to_canonical_string(),
                                         RelationKind::Calls,
-                                        EdgeProvenanceKind::LexicalDirectCall,
+                                        prov,
                                         rel.clone(),
                                         *line,
                                         ev_list,
@@ -1601,6 +2059,9 @@ fn resolve_single_go_file(
                             }
                             LookupResult::NotFound => {
                                 unresolved_waiters.insert(format!("go:dir:{caller_dir}::{fn_name}"));
+                                for d in &dot_import_dirs {
+                                    unresolved_waiters.insert(format!("go:dir:{d}::{fn_name}"));
+                                }
                                 unresolved.push(UnresolvedReference {
                                     file: rel.clone(),
                                     enclosing_symbol: Some(fbe.enclosing_key.clone()),
@@ -1696,10 +2157,10 @@ fn resolve_single_go_file(
                                         forward_file_deps.insert(tgt.key.rel_path.clone());
                                     }
                                     let is_self = fbe.receiver_var.as_deref() == Some(root_ident) && parts.len() == 2;
-                                    let prov = if is_self {
-                                        EdgeProvenanceKind::SelfDirectMethodCall
-                                    } else if tgt.container.as_deref() != Some(&t_name) {
+                                    let prov = if tgt.container.as_deref() != Some(&t_name) {
                                         EdgeProvenanceKind::InheritedMethodDispatch
+                                    } else if is_self {
+                                        EdgeProvenanceKind::SelfDirectMethodCall
                                     } else {
                                         EdgeProvenanceKind::TypeAnnotationMethodDispatch
                                     };
@@ -1738,7 +2199,21 @@ fn resolve_single_go_file(
                                 }
                             }
                         } else if parts.len() == 2 {
-                            // `pkg.Fn(...)`
+                            // `pkg.Fn(...)` or `pkg.Type(x)`
+                            if let Some(detail) = blocked_import_aliases.get(root_ident) {
+                                approx = true;
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: clean_callee.to_string(),
+                                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                        detail: detail.clone(),
+                                    },
+                                });
+                                continue;
+                            }
                             let Some(imp_paths) = imports_by_alias.get(root_ident) else {
                                 let reason = if external_import_aliases.contains_key(root_ident) {
                                     UnresolvedRefReason::ExternalOrMissingModule
@@ -1800,20 +2275,60 @@ fn resolve_single_go_file(
                             }
                             match resolve_named_symbol_in_files(&files, parsed_files, method_name, None, true) {
                                 LookupResult::Unique(tgt) => {
-                                    if tgt.key.rel_path != *rel {
-                                        forward_file_deps.insert(tgt.key.rel_path.clone());
+                                    if matches!(tgt.kind.as_str(), "struct" | "interface" | "type" | "type_alias") {
+                                        if tgt.key.rel_path != *rel {
+                                            forward_file_deps.insert(tgt.key.rel_path.clone());
+                                        }
+                                        let mut ev_list = vec![format!("go_pkg_type_conv:{clean_callee}")];
+                                        record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
+                                        edges.push(IrEdge::new(
+                                            fbe.enclosing_key.clone(),
+                                            tgt.key.to_canonical_string(),
+                                            RelationKind::References,
+                                            EdgeProvenanceKind::TypeAnnotationReference,
+                                            rel.clone(),
+                                            *line,
+                                            ev_list,
+                                        ));
+                                    } else if tgt.kind == "var" {
+                                        if tgt.key.rel_path != *rel {
+                                            forward_file_deps.insert(tgt.key.rel_path.clone());
+                                        }
+                                        let mut ev_list = vec![format!("go_pkg_var_callee:{clean_callee}")];
+                                        record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
+                                        edges.push(IrEdge::new(
+                                            fbe.enclosing_key.clone(),
+                                            tgt.key.to_canonical_string(),
+                                            RelationKind::References,
+                                            EdgeProvenanceKind::ImportedSymbolReference,
+                                            rel.clone(),
+                                            *line,
+                                            ev_list,
+                                        ));
+                                        unresolved.push(UnresolvedReference {
+                                            file: rel.clone(),
+                                            enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                            line: *line,
+                                            kind: UnresolvedRefKind::Call,
+                                            raw_target: clean_callee.to_string(),
+                                            reason: UnresolvedRefReason::DynamicCallee,
+                                        });
+                                    } else {
+                                        if tgt.key.rel_path != *rel {
+                                            forward_file_deps.insert(tgt.key.rel_path.clone());
+                                        }
+                                        let mut ev_list = vec![format!("go_pkg_call:{clean_callee}")];
+                                        record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
+                                        edges.push(IrEdge::new(
+                                            fbe.enclosing_key.clone(),
+                                            tgt.key.to_canonical_string(),
+                                            RelationKind::Calls,
+                                            EdgeProvenanceKind::ModuleQualifiedCall,
+                                            rel.clone(),
+                                            *line,
+                                            ev_list,
+                                        ));
                                     }
-                                    let mut ev_list = vec![format!("go_pkg_call:{clean_callee}")];
-                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                    edges.push(IrEdge::new(
-                                        fbe.enclosing_key.clone(),
-                                        tgt.key.to_canonical_string(),
-                                        RelationKind::Calls,
-                                        EdgeProvenanceKind::ModuleQualifiedCall,
-                                        rel.clone(),
-                                        *line,
-                                        ev_list,
-                                    ));
                                 }
                                 LookupResult::Ambiguous(cands) => {
                                     approx = true;
@@ -1943,6 +2458,38 @@ fn is_interface_type(
         }
     }
     false
+}
+
+fn is_go_predeclared_value(name: &str) -> bool {
+    matches!(
+        name,
+        "true"
+            | "false"
+            | "nil"
+            | "iota"
+            | "string"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+            | "byte"
+            | "rune"
+            | "float32"
+            | "float64"
+            | "complex64"
+            | "complex128"
+            | "bool"
+            | "error"
+            | "any"
+            | "comparable"
+    )
 }
 
 fn is_go_builtin(name: &str) -> bool {
@@ -2134,7 +2681,9 @@ impl GoGraphBuilder {
             if let Some(old_pf) = next_parsed.remove(&np) {
                 report.removed_files.insert(np.clone());
                 rev_seeds.insert(np.clone());
-                affected_dirs_pkgs.insert((go_dir_of(&np), old_pf.extraction.package_name.clone()));
+                let d = go_dir_of(&np);
+                affected_dirs_pkgs.insert((d.clone(), old_pf.extraction.package_name.clone()));
+                waiter_triggers.insert(format!("go:pkg_dir:{d}"));
                 invalidation_map
                     .entry(np.clone())
                     .or_default()
@@ -2184,47 +2733,60 @@ impl GoGraphBuilder {
             report.parsed_file_count += 1;
             direct_reresolve.insert(np.clone());
 
+            let mut add_triggers_for_dir = |d: &str, pf: &GoParsedFile| {
+                waiter_triggers.insert(format!("go:pkg_dir:{d}"));
+                for s in &pf.extraction.symbols {
+                    waiter_triggers.insert(format!("go:dir:{d}::{}", s.name));
+                    waiter_triggers.insert(format!("go:type:{}", s.name));
+                }
+                let mut imp_paths = BTreeSet::new();
+                if let Some(m) = next_ws_model.nearest_mod_for_dir(d) {
+                    let imp = if d == m.dir {
+                        m.module_path.clone()
+                    } else if m.dir.is_empty() {
+                        format!("{}/{}", m.module_path, d)
+                    } else {
+                        let sub = d.strip_prefix(&m.dir).unwrap_or("").trim_start_matches('/');
+                        format!("{}/{}", m.module_path, sub)
+                    };
+                    imp_paths.insert(imp);
+                }
+                for alias_imp in next_ws_model.import_aliases_for_dir(d) {
+                    imp_paths.insert(alias_imp);
+                }
+                for imp in imp_paths {
+                    waiter_triggers.insert(format!("go:pkg:{imp}"));
+                    for s in &pf.extraction.symbols {
+                        if s.exported {
+                            waiter_triggers.insert(format!("go:sym:{imp}::{}", s.name));
+                        }
+                    }
+                }
+            };
+
             if let Some(old_entry) = self.files.get(&np) {
                 let mut reasons = BTreeSet::new();
                 if old_entry.parsed.body_fp != new_pf.body_fp {
                     reasons.insert(InvalidationReason::FileContentChanged);
+                }
+                if old_entry.parsed.extraction.parse_status != new_pf.extraction.parse_status {
+                    reasons.insert(InvalidationReason::ParseStatusChanged);
                 }
                 let sig_or_pkg_changed =
                     old_entry.parsed.file_resolution_fp != new_pf.file_resolution_fp;
                 if sig_or_pkg_changed {
                     reasons.insert(InvalidationReason::ResolutionSurfaceChanged);
                     rev_seeds.insert(np.clone());
+                    let d = go_dir_of(&np);
                     affected_dirs_pkgs.insert((
-                        go_dir_of(&np),
+                        d.clone(),
                         old_entry.parsed.extraction.package_name.clone(),
                     ));
                     affected_dirs_pkgs.insert((
-                        go_dir_of(&np),
+                        d.clone(),
                         new_pf.extraction.package_name.clone(),
                     ));
-                    let d = go_dir_of(&np);
-                    for s in &new_pf.extraction.symbols {
-                        waiter_triggers.insert(format!("go:dir:{d}::{}", s.name));
-                        waiter_triggers.insert(format!("go:type:{}", s.name));
-                    }
-                    if !new_pf.extraction.package_name.is_empty() {
-                        if let Some(m) = next_ws_model.nearest_mod_for_dir(&d) {
-                            let imp = if d == m.dir {
-                                m.module_path.clone()
-                            } else if m.dir.is_empty() {
-                                format!("{}/{}", m.module_path, d)
-                            } else {
-                                let sub = d.strip_prefix(&m.dir).unwrap_or("").trim_start_matches('/');
-                                format!("{}/{}", m.module_path, sub)
-                            };
-                            waiter_triggers.insert(format!("go:pkg:{imp}"));
-                            for s in &new_pf.extraction.symbols {
-                                if s.exported {
-                                    waiter_triggers.insert(format!("go:sym:{imp}::{}", s.name));
-                                }
-                            }
-                        }
-                    }
+                    add_triggers_for_dir(&d, &new_pf);
                 }
                 let old_approx = old_entry.resolved.summary.resolution_completeness
                     == IrResolutionCompleteness::ConservativeApproximate;
@@ -2239,39 +2801,19 @@ impl GoGraphBuilder {
                 }
                 invalidation_map.entry(np.clone()).or_default().extend(reasons);
             } else {
-                invalidation_map
-                    .entry(np.clone())
-                    .or_default()
-                    .insert(InvalidationReason::FileAdded);
-                affected_dirs_pkgs.insert((go_dir_of(&np), new_pf.extraction.package_name.clone()));
+                let reasons = invalidation_map.entry(np.clone()).or_default();
+                reasons.insert(InvalidationReason::FileAdded);
                 let d = go_dir_of(&np);
-                for s in &new_pf.extraction.symbols {
-                    waiter_triggers.insert(format!("go:dir:{d}::{}", s.name));
-                    waiter_triggers.insert(format!("go:type:{}", s.name));
-                }
-                if !new_pf.extraction.package_name.is_empty() {
-                    if let Some(m) = next_ws_model.nearest_mod_for_dir(&d) {
-                        let imp = if d == m.dir {
-                            m.module_path.clone()
-                        } else if m.dir.is_empty() {
-                            format!("{}/{}", m.module_path, d)
-                        } else {
-                            let sub = d.strip_prefix(&m.dir).unwrap_or("").trim_start_matches('/');
-                            format!("{}/{}", m.module_path, sub)
-                        };
-                        waiter_triggers.insert(format!("go:pkg:{imp}"));
-                        for s in &new_pf.extraction.symbols {
-                            if s.exported {
-                                waiter_triggers.insert(format!("go:sym:{imp}::{}", s.name));
-                            }
-                        }
-                    }
-                }
+                affected_dirs_pkgs.insert((d.clone(), new_pf.extraction.package_name.clone()));
+                add_triggers_for_dir(&d, &new_pf);
                 if new_pf.extraction.parse_status != GoParseStatus::Ok
                     || new_pf.extraction.imports.iter().any(|i| i.is_dot)
+                    || new_pf.extraction.build_meta.has_build_constraint
                 {
+                    reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
                     report.conservative_fallback_triggered = true;
                     approx_changed.insert(np.clone());
+                    rev_seeds.insert(np.clone());
                 }
             }
             next_parsed.insert(np, new_pf);
@@ -2297,27 +2839,60 @@ impl GoGraphBuilder {
 
         // Build provisional new forward deps for affected files so union_dependency_index covers
         // both old and new dependency edges.
+        let affected_dirs: BTreeSet<String> = affected_dirs_pkgs
+            .iter()
+            .map(|(d, _)| d.clone())
+            .collect();
+
+        // Seed rev_seeds with existing files in affected directories so external importers
+        // (dot-import, newly introduced ambiguity, representative shift) are invalidated.
+        for existing_rel in self.files.keys() {
+            if affected_dirs.contains(&go_dir_of(existing_rel)) {
+                rev_seeds.insert(existing_rel.clone());
+            }
+        }
+
         let mut reresolve_set: BTreeSet<String> = direct_reresolve.clone();
+        let mut same_pkg_reresolved: BTreeSet<String> = BTreeSet::new();
         for (rel, pf) in &next_parsed {
             let d = go_dir_of(rel);
             if affected_dirs_pkgs.contains(&(d, pf.extraction.package_name.clone())) {
                 reresolve_set.insert(rel.clone());
+                if !direct_reresolve.contains(rel) {
+                    same_pkg_reresolved.insert(rel.clone());
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::ResolutionSurfaceChanged);
+                }
             }
         }
         for seed in &rev_seeds {
+            let seed_approx = approx_changed.contains(seed);
             for dep in old_deps.transitive_dependents(seed) {
                 if next_parsed.contains_key(&dep) {
-                    reresolve_set.insert(dep);
+                    reresolve_set.insert(dep.clone());
+                    if !direct_reresolve.contains(&dep) && !same_pkg_reresolved.contains(&dep) {
+                        let reasons = invalidation_map.entry(dep).or_default();
+                        reasons.insert(InvalidationReason::TransitiveReverseDependent);
+                        if seed_approx {
+                            reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
+                        }
+                    }
                 }
             }
         }
         for wf in old_deps.waiters_for_modules(&waiter_triggers) {
             if next_parsed.contains_key(&wf) {
                 reresolve_set.insert(wf.clone());
-                invalidation_map
-                    .entry(wf)
-                    .or_default()
-                    .insert(InvalidationReason::MissingModuleAppeared);
+                let reasons = invalidation_map.entry(wf.clone()).or_default();
+                reasons.insert(InvalidationReason::MissingModuleAppeared);
+                if next_parsed
+                    .get(&wf)
+                    .is_some_and(|pf| pf.extraction.imports.iter().any(|i| i.is_dot))
+                {
+                    reasons.insert(InvalidationReason::WildcardImportPresent);
+                }
             }
         }
 
@@ -2346,37 +2921,45 @@ impl GoGraphBuilder {
             }
         }
 
-        // Ensure union(old_deps, new_deps) transitive closure for all approx_changed files
+        // Fixed-point closure across union(old_deps, new_deps) for approx_changed & rev_seeds
         if !approx_changed.is_empty() {
-            let mut new_deps = ReverseDependencyIndex::default();
-            for (rel, e) in &next_entries {
-                new_deps
-                    .forward_deps
-                    .insert(rel.clone(), e.resolved.forward_file_deps.clone());
-            }
-            new_deps.rebuild_from_forward();
-            let union_deps = crate::ir::union_dependency_index(&old_deps, &new_deps);
-            let mut extra_reresolve = BTreeSet::new();
-            for ac in &approx_changed {
-                for dep in union_deps.transitive_dependents(ac) {
-                    if next_parsed.contains_key(&dep) && !reresolve_set.contains(&dep) {
-                        extra_reresolve.insert(dep);
+            loop {
+                let mut new_deps = ReverseDependencyIndex::default();
+                for (rel, e) in &next_entries {
+                    new_deps
+                        .forward_deps
+                        .insert(rel.clone(), e.resolved.forward_file_deps.clone());
+                }
+                new_deps.rebuild_from_forward();
+                let union_deps = crate::ir::union_dependency_index(&old_deps, &new_deps);
+                let mut extra_reresolve = BTreeSet::new();
+                for ac in &approx_changed {
+                    for dep in union_deps.transitive_dependents(ac) {
+                        if next_parsed.contains_key(&dep) && !reresolve_set.contains(&dep) {
+                            extra_reresolve.insert(dep);
+                        }
                     }
                 }
-            }
-            for dep in extra_reresolve {
-                reresolve_set.insert(dep.clone());
-                report.unchanged_reused_files.remove(&dep);
-                report.fully_reused_file_count = report.fully_reused_file_count.saturating_sub(1);
-                let pf = &next_parsed[&dep];
-                let resolved = resolve_single_go_file(pf, &next_parsed, &next_catalog, &next_ws_model);
-                next_entries.insert(
-                    dep,
-                    GoFileCacheEntry {
-                        parsed: pf.clone(),
-                        resolved,
-                    },
-                );
+                if extra_reresolve.is_empty() {
+                    break;
+                }
+                for dep in extra_reresolve {
+                    reresolve_set.insert(dep.clone());
+                    report.unchanged_reused_files.remove(&dep);
+                    report.fully_reused_file_count = report.fully_reused_file_count.saturating_sub(1);
+                    let reasons = invalidation_map.entry(dep.clone()).or_default();
+                    reasons.insert(InvalidationReason::TransitiveReverseDependent);
+                    reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
+                    let pf = &next_parsed[&dep];
+                    let resolved = resolve_single_go_file(pf, &next_parsed, &next_catalog, &next_ws_model);
+                    next_entries.insert(
+                        dep,
+                        GoFileCacheEntry {
+                            parsed: pf.clone(),
+                            resolved,
+                        },
+                    );
+                }
             }
         }
 
@@ -2425,8 +3008,8 @@ impl GoGraphBuilder {
                 parse_status: p.extraction.parse_status.as_str().to_string(),
                 parse_error_count: p.extraction.parse_error_count,
                 has_wildcard_import: has_dot,
-                parsed_payload: encode_rkyv(&parsed_dto)?,
-                resolved_payload: encode_rkyv(&resolved_dto)?,
+                parsed_payload: frame_go_payload(encode_rkyv(&parsed_dto)?),
+                resolved_payload: frame_go_payload(encode_rkyv(&resolved_dto)?),
                 forward_file_deps: r.forward_file_deps.clone(),
                 unresolved_waiter_keys: r.unresolved_waiters.clone(),
             });
@@ -2451,30 +3034,88 @@ impl GoGraphBuilder {
         let ws_model = GoWorkspaceModel::from_manifests(&norm_manifests);
         let mut files = BTreeMap::new();
         for h in entries {
-            let parsed_dto: GoParsedFileDto =
-                decode_rkyv(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
-            let resolved_dto: GoResolvedFileDto =
-                decode_rkyv(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
-            let parsed = parsed_dto.try_into_parsed()?;
-            let resolved: GoResolvedFile = resolved_dto.into();
-            if parsed.extraction.rel_path != h.rel_path
-                || resolved.summary.rel_path != h.rel_path
-                || parsed.content_blake3 != h.content_blake3
-                || parsed.body_fp != h.body_fp
-                || parsed.file_resolution_fp != h.file_resolution_fp
-                || resolved.summary.resolution_fp != h.resolution_fp
-                || resolved.forward_file_deps != h.expected_file_deps
-                || resolved.unresolved_waiters != h.expected_waiter_keys
-            {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Go cache metadata mismatch for '{}'",
+            let p_has_magic = h.parsed_payload.starts_with(GO_IR_BLOB_MAGIC);
+            let r_has_magic = h.resolved_payload.starts_with(GO_IR_BLOB_MAGIC);
+            if p_has_magic || r_has_magic {
+                if !(p_has_magic
+                    && r_has_magic
+                    && h.parsed_payload.len() >= GO_IR_HEADER_LEN
+                    && h.resolved_payload.len() >= GO_IR_HEADER_LEN)
+                {
+                    return Err(IrCacheError::Codec(format!(
+                        "malformed framed Go cache header for '{}'",
+                        h.rel_path
+                    )));
+                }
+                check_framed_budget(h.parsed_payload.len(), max_blob, max_total, decoded_acc)?;
+                check_framed_budget(h.resolved_payload.len(), max_blob, max_total, decoded_acc)?;
+                let p_ver = u32::from_le_bytes(h.parsed_payload[8..12].try_into().unwrap());
+                let r_ver = u32::from_le_bytes(h.resolved_payload[8..12].try_into().unwrap());
+                if p_ver != GO_SEMANTICS_COMPAT_VER || r_ver != GO_SEMANTICS_COMPAT_VER {
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "Go cache payload version ({p_ver}, {r_ver}) != {GO_SEMANTICS_COMPAT_VER} for '{}'",
+                        h.rel_path
+                    )));
+                }
+                let parsed_dto: GoParsedFileDto = decode_rkyv(
+                    &h.parsed_payload[GO_IR_HEADER_LEN..],
+                    max_blob,
+                    max_total,
+                    decoded_acc,
+                )?;
+                let resolved_dto: GoResolvedFileDto = decode_rkyv(
+                    &h.resolved_payload[GO_IR_HEADER_LEN..],
+                    max_blob,
+                    max_total,
+                    decoded_acc,
+                )?;
+                let parsed = parsed_dto.try_into_parsed()?;
+                let resolved: GoResolvedFile = resolved_dto.into();
+                if parsed.extraction.rel_path != h.rel_path
+                    || resolved.summary.rel_path != h.rel_path
+                    || parsed.content_blake3 != h.content_blake3
+                    || parsed.body_fp != h.body_fp
+                    || parsed.file_resolution_fp != h.file_resolution_fp
+                    || resolved.summary.resolution_fp != h.resolution_fp
+                    || resolved.forward_file_deps != h.expected_file_deps
+                    || resolved.unresolved_waiters != h.expected_waiter_keys
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated Go cache metadata mismatch for '{}'",
+                        h.rel_path
+                    )));
+                }
+                files.insert(
+                    h.rel_path.clone(),
+                    GoFileCacheEntry { parsed, resolved },
+                );
+            } else {
+                // Legacy unframed Go v1 payload recognition: only classify as IncompatiblePartition
+                // if BOTH checked rkyv decoding under exact v1 DTOs AND metadata checks succeed.
+                let legacy_parsed: GoParsedFileV1LegacyDto =
+                    decode_rkyv(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
+                let legacy_resolved_dto: GoResolvedFileDto =
+                    decode_rkyv(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
+                let legacy_resolved: GoResolvedFile = legacy_resolved_dto.into();
+                if legacy_parsed.rel_path != h.rel_path
+                    || legacy_resolved.summary.rel_path != h.rel_path
+                    || legacy_parsed.content_blake3 != h.content_blake3
+                    || legacy_parsed.body_fp != h.body_fp
+                    || legacy_parsed.file_resolution_fp != h.file_resolution_fp
+                    || legacy_resolved.summary.resolution_fp != h.resolution_fp
+                    || legacy_resolved.forward_file_deps != h.expected_file_deps
+                    || legacy_resolved.unresolved_waiters != h.expected_waiter_keys
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "legacy Go cache metadata mismatch for '{}'",
+                        h.rel_path
+                    )));
+                }
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "integrity-valid legacy unframed Go v1 cache payload for '{}' requires rebuild under GO_SEMANTICS_COMPAT_VER={GO_SEMANTICS_COMPAT_VER}",
                     h.rel_path
                 )));
             }
-            files.insert(
-                h.rel_path.clone(),
-                GoFileCacheEntry { parsed, resolved },
-            );
         }
         let graph = assemble_go_graph_ir(&files)?;
         Ok(Self {
@@ -2484,6 +3125,38 @@ impl GoGraphBuilder {
             graph,
         })
     }
+}
+
+const GO_IR_BLOB_MAGIC: &[u8; 8] = b"GOIRV\0\0\0";
+const GO_IR_HEADER_LEN: usize = 12;
+
+fn frame_go_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(GO_IR_HEADER_LEN + raw_rkyv.len());
+    out.extend_from_slice(GO_IR_BLOB_MAGIC);
+    out.extend_from_slice(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
+    out.extend_from_slice(&raw_rkyv);
+    out
+}
+
+fn check_framed_budget(
+    payload_len: usize,
+    max_blob: usize,
+    max_total: usize,
+    decoded_acc: &mut usize,
+) -> Result<(), IrCacheError> {
+    if payload_len > max_blob {
+        return Err(IrCacheError::CapExceeded(format!(
+            "blob len {payload_len} exceeds max_blob_bytes {max_blob}"
+        )));
+    }
+    let next_acc = decoded_acc.saturating_add(GO_IR_HEADER_LEN);
+    if next_acc > max_total {
+        return Err(IrCacheError::CapExceeded(format!(
+            "total decoded bytes {next_acc} exceeds max_total_hydrated_bytes {max_total}"
+        )));
+    }
+    *decoded_acc = next_acc;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2849,6 +3522,9 @@ enum GoBodyEventDto {
         inferred_type: Option<String>,
         is_func_literal: bool,
     },
+    LocalTypeBind {
+        name: String,
+    },
     CallSite {
         callee_expr: String,
         line: u32,
@@ -2879,6 +3555,7 @@ impl From<&GoBodyEvent> for GoBodyEventDto {
                 inferred_type: inferred_type.clone(),
                 is_func_literal: *is_func_literal,
             },
+            GoBodyEvent::LocalTypeBind { name } => Self::LocalTypeBind { name: name.clone() },
             GoBodyEvent::CallSite { callee_expr, line } => Self::CallSite {
                 callee_expr: callee_expr.clone(),
                 line: *line,
@@ -2911,6 +3588,7 @@ impl From<GoBodyEventDto> for GoBodyEvent {
                 inferred_type,
                 is_func_literal,
             },
+            GoBodyEventDto::LocalTypeBind { name } => Self::LocalTypeBind { name },
             GoBodyEventDto::CallSite { callee_expr, line } => {
                 Self::CallSite { callee_expr, line }
             }
@@ -2926,6 +3604,7 @@ struct GoFunctionBodyEventsDto {
     receiver_var: Option<String>,
     receiver_base_type: Option<String>,
     params: Vec<(String, String)>,
+    type_params: Vec<String>,
     events: Vec<GoBodyEventDto>,
 }
 
@@ -2936,6 +3615,7 @@ impl From<&GoFunctionBodyEvents> for GoFunctionBodyEventsDto {
             receiver_var: b.receiver_var.clone(),
             receiver_base_type: b.receiver_base_type.clone(),
             params: b.params.clone(),
+            type_params: b.type_params.clone(),
             events: b.events.iter().map(Into::into).collect(),
         }
     }
@@ -2948,6 +3628,7 @@ impl From<GoFunctionBodyEventsDto> for GoFunctionBodyEvents {
             receiver_var: d.receiver_var,
             receiver_base_type: d.receiver_base_type,
             params: d.params,
+            type_params: d.type_params,
             events: d.events.into_iter().map(Into::into).collect(),
         }
     }
@@ -2968,6 +3649,7 @@ struct GoParsedFileDto {
     interface_assertions: Vec<GoExplicitIfaceAssertionDto>,
     type_refs: Vec<GoTypeRefSiteDto>,
     body_events: Vec<GoFunctionBodyEventsDto>,
+    decl_type_params: Vec<(String, Vec<String>)>,
     capability: GoFileCapabilityDto,
     content_blake3: String,
     body_fp: String,
@@ -2996,6 +3678,12 @@ impl From<&GoParsedFile> for GoParsedFileDto {
                 .collect(),
             type_refs: p.extraction.type_refs.iter().map(Into::into).collect(),
             body_events: p.extraction.body_events.iter().map(Into::into).collect(),
+            decl_type_params: p
+                .extraction
+                .decl_type_params
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             capability: (&p.extraction.capability).into(),
             content_blake3: p.content_blake3.clone(),
             body_fp: p.body_fp.clone(),
@@ -3030,6 +3718,7 @@ impl GoParsedFileDto {
                     .collect(),
                 type_refs: self.type_refs.into_iter().map(Into::into).collect(),
                 body_events: self.body_events.into_iter().map(Into::into).collect(),
+                decl_type_params: self.decl_type_params.into_iter().collect(),
                 capability: self.capability.into(),
             },
             content_blake3: self.content_blake3,
@@ -3038,6 +3727,65 @@ impl GoParsedFileDto {
             effective_manifest_fp: self.effective_manifest_fp,
         })
     }
+}
+
+// Exact frozen c65ab2f unframed Go v1 DTOs for strict legacy payload verification
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[allow(dead_code)]
+enum GoBodyEventV1LegacyDto {
+    ScopeEnter,
+    ScopeExit,
+    LocalBind {
+        name: String,
+        explicit_type: Option<String>,
+        inferred_type: Option<String>,
+        is_func_literal: bool,
+    },
+    CallSite {
+        callee_expr: String,
+        line: u32,
+    },
+    ValueRef {
+        ident_expr: String,
+        line: u32,
+    },
+    TypeRef {
+        type_expr: String,
+        line: u32,
+    },
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[allow(dead_code)]
+struct GoFunctionBodyEventsV1LegacyDto {
+    enclosing_key: String,
+    receiver_var: Option<String>,
+    receiver_base_type: Option<String>,
+    params: Vec<(String, String)>,
+    events: Vec<GoBodyEventV1LegacyDto>,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[allow(dead_code)]
+struct GoParsedFileV1LegacyDto {
+    rel_path: String,
+    package_name: String,
+    module_name: String,
+    build_meta: GoFileBuildMetaDto,
+    parse_status: u8,
+    parse_error_count: u32,
+    imports: Vec<GoImportSpecDto>,
+    symbols: Vec<GoSymbolDto>,
+    embeds: Vec<GoEmbedEdgeSpecDto>,
+    struct_fields: Vec<GoStructFieldTypeDto>,
+    interface_assertions: Vec<GoExplicitIfaceAssertionDto>,
+    type_refs: Vec<GoTypeRefSiteDto>,
+    body_events: Vec<GoFunctionBodyEventsV1LegacyDto>,
+    capability: GoFileCapabilityDto,
+    content_blake3: String,
+    body_fp: String,
+    file_resolution_fp: String,
+    effective_manifest_fp: String,
 }
 
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

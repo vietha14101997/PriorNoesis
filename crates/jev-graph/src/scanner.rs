@@ -57,6 +57,7 @@ pub struct WorktreeSourceSnapshot {
 
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const RESOLUTION_PROFILE_ID_V1: u32 = 1;
+pub const GO_SEMANTICS_COMPAT_VER: u32 = 2;
 
 pub const LANG_MASK_PYTHON: u32 = 1 << 0;
 pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
@@ -337,6 +338,14 @@ fn compute_dirty_sig_v2(
         h.update(rel.as_bytes());
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(blake3::hash(bytes).as_bytes());
+    }
+    let has_go_inputs = sources.keys().any(|p| p.ends_with(".go"))
+        || manifests.keys().any(|p| {
+            p == "go.mod" || p.ends_with("/go.mod") || p == "go.work" || p.ends_with("/go.work")
+        });
+    if (enabled_langs_mask & LANG_MASK_GO) != 0 && has_go_inputs {
+        h.update(b"go-sem-compat\0");
+        h.update(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
     let out = h.finalize();
     let mut sig = [0u8; 16];

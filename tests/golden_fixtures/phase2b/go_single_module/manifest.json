@@ -19,7 +19,7 @@
     "pkg/auth/types.go": "6eefa9f244a31f368e7e3f72ee6f27a2e4a4026bd81cb34f369377bc1747206f",
     "pkg/store/repo.go": "ee7097a50d101919a9f865e0b2a0ccf411f7f251d18d2bd203043cdc73898429"
   },
-  "ground_truth_sha256": "7ae860a1b3fe766f01fd192f5601d9a560e43c0900c062404473274aeb27898a",
+  "ground_truth_sha256": "c1ad5e8af96a4fbff4b4eb14894886776553f871f9f97df0b76f8ee087a98f50",
   "graphify_version": "0.9.112",
   "graphify_sha256": "3ef655a0e9163ef9ee4e494a9e667d6426b87a18ac6527e300f91080b7184f67"
 }

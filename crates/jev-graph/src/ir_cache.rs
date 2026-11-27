@@ -179,6 +179,8 @@ pub enum IrCacheError {
     Codec(String),
     #[error("IR cache integrity mismatch: {0}")]
     Integrity(String),
+    #[error("incompatible cached partition payload: {0}")]
+    IncompatiblePartition(String),
     #[error("IR cache cap exceeded: {0}")]
     CapExceeded(String),
     #[error("IR invariant error after hydration: {0}")]
@@ -1188,6 +1190,13 @@ impl IrCache {
             Err(IrCacheError::CapExceeded(_)) => {
                 Ok((None, None, CacheLoadOutcome::CapExceededBypass, 0))
             }
+            Err(IrCacheError::IncompatiblePartition(_)) => Self::reset_after_failure(
+                layout,
+                guard,
+                db_dev_ino,
+                limits,
+                CacheLoadOutcome::IncompatibleReset,
+            ),
             Err(_) => Self::reset_after_failure(
                 layout,
                 guard,

@@ -27,7 +27,7 @@
     "vendor/tools/helper.py": "53c5cecd47eb5df5569da3654033f5417038782ef578ef69c1ea766b4f0779e3",
     "vendor/vendored/v.go": "88030aed44f5c5af49c081f60543b00291e51dd275ede4998afb757eecb3ace9"
   },
-  "ground_truth_sha256": "c357eb18dd16b09a4a05e88035529770794b8e181bb03e364da005fa98bcd439",
+  "ground_truth_sha256": "761449d77bab8cb388b50a463e00365138e105018f3f5e9daacb7e4a24aa9c41",
   "graphify_version": "0.9.112",
   "graphify_sha256": "a9800a50d9251a67346403f9ce169256a288a46aff123484978855249c2570a7"
 }

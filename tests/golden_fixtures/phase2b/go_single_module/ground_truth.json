@@ -2,7 +2,14 @@
   "repo": "phase2b_go_single_module",
   "language": "go",
   "exhaustive": true,
-  "frozen_before_eval": true,
+  "frozen_before_eval": false,
+  "provenance": {
+    "classification": "non_independent_development_regression_fixture",
+    "post_eval_modified": true,
+    "candidate_informed_communities": true,
+    "original_frozen_ground_truth_sha256": "dfe99c1b88b222b3e690d6d0eb3dedabbe1745ebd9196da6a4dacb269dfe15ec",
+    "note": "Preserved as non-independent development and structural regression fixture; community labels are NOT independent acceptance evidence."
+  },
   "annotated_relations": ["calls", "imports_from", "inherits", "references"],
   "symbols": [
     {"file": "pkg/store/repo.go", "name": "Store", "language": "go", "community": "store"},

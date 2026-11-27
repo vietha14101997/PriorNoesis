@@ -2,7 +2,14 @@
   "repo": "phase2b_go_workspace_multi_mod",
   "language": "go",
   "exhaustive": true,
-  "frozen_before_eval": true,
+  "frozen_before_eval": false,
+  "provenance": {
+    "classification": "non_independent_development_regression_fixture",
+    "post_eval_modified": true,
+    "candidate_informed_communities": true,
+    "original_frozen_ground_truth_sha256": "008dbf1a408d3dcb40a911d32f995829a508a83d57a2d388658e07c74aaa863c",
+    "note": "Preserved as non-independent development and structural regression fixture; community labels are NOT independent acceptance evidence."
+  },
   "annotated_relations": ["calls", "imports_from", "inherits", "references"],
   "symbols": [
     {"file": "mod_a/core/core.go", "name": "Compute", "language": "go", "community": "core"},

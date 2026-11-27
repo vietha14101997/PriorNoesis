@@ -1,11 +1,12 @@
 use crate::ast_v2::{
-    assign_sig_hashes, compute_go_ast_v2_reusing, SigCandidate, BOUNDED_HASH_BUF_CAP,
+    assign_sig_hashes, compute_go_ast_v2_reusing, is_allowlisted_go_directive, GoAstContext,
+    SigCandidate, BOUNDED_HASH_BUF_CAP,
 };
 use crate::ir::IrIdentityStability;
 use crate::FileCapability;
 use jev_symbol::{Fingerprint, SymbolKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tree_sitter::{Node, Parser, Tree};
@@ -214,6 +215,9 @@ pub enum GoBodyEvent {
         inferred_type: Option<String>,
         is_func_literal: bool,
     },
+    LocalTypeBind {
+        name: String,
+    },
     CallSite {
         callee_expr: String,
         line: u32,
@@ -234,6 +238,7 @@ pub struct GoFunctionBodyEvents {
     pub receiver_var: Option<String>,
     pub receiver_base_type: Option<String>,
     pub params: Vec<(String, String)>,
+    pub type_params: Vec<String>,
     pub events: Vec<GoBodyEvent>,
 }
 
@@ -252,6 +257,7 @@ pub struct GoFileExtraction {
     pub interface_assertions: Vec<GoExplicitIfaceAssertion>,
     pub type_refs: Vec<GoTypeRefSite>,
     pub body_events: Vec<GoFunctionBodyEvents>,
+    pub decl_type_params: BTreeMap<String, Vec<String>>,
     pub capability: FileCapability,
 }
 
@@ -385,11 +391,145 @@ pub(crate) fn extract_named_type_ref(raw_type: &str) -> Option<String> {
                 | "bool"
                 | "error"
                 | "any"
+                | "comparable"
         )
     {
         return None;
     }
     Some(s.to_string())
+}
+
+fn is_go_builtin_type_name(s: &str) -> bool {
+    matches!(
+        s,
+        "string"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+            | "byte"
+            | "rune"
+            | "float32"
+            | "float64"
+            | "complex64"
+            | "complex128"
+            | "bool"
+            | "error"
+            | "any"
+            | "comparable"
+    )
+}
+
+/// Bounded syntactic extraction of all written named types (`Type` or `pkg.Type`) inside
+/// composite and generic type expressions (`[]*T`, `map[K]V`, `chan T`, `func(A) B`, `Box[Item]`).
+pub(crate) fn extract_all_named_type_refs_from_node(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    fn walk(n: Node<'_>, source: &[u8], out: &mut Vec<String>) {
+        match n.kind() {
+            "qualified_type" => {
+                let q = clean_ws(node_text(n, source));
+                if !q.is_empty() {
+                    out.push(q);
+                }
+            }
+            "type_identifier" => {
+                let name = node_text(n, source).trim();
+                if !name.is_empty() && !is_go_builtin_type_name(name) {
+                    out.push(name.to_string());
+                }
+            }
+            "parameter_declaration" | "variadic_parameter_declaration" => {
+                if let Some(t) = n.child_by_field_name("type") {
+                    walk(t, source, out);
+                }
+            }
+            "array_type" => {
+                if let Some(el) = n.child_by_field_name("element") {
+                    walk(el, source, out);
+                }
+            }
+            "generic_type" => {
+                if let Some(t) = n.child_by_field_name("type") {
+                    walk(t, source, out);
+                }
+                if let Some(ta) = n.child_by_field_name("type_arguments") {
+                    walk(ta, source, out);
+                }
+            }
+            "struct_type" | "interface_type" => {
+                // Inline anonymous composite bodies are not named type references
+            }
+            _ => {
+                let mut c = n.walk();
+                for ch in n.named_children(&mut c) {
+                    walk(ch, source, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(node, source, &mut out);
+    out
+}
+
+fn collect_type_param_names(tpl: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut c = tpl.walk();
+    for ch in tpl.named_children(&mut c) {
+        if matches!(ch.kind(), "type_parameter_declaration" | "parameter_declaration") {
+            let mut nc = ch.walk();
+            for nm in ch.children_by_field_name("name", &mut nc) {
+                let s = node_text(nm, source).trim();
+                if !s.is_empty() && s != "_" {
+                    out.push(s.to_string());
+                }
+            }
+        } else if ch.kind() == "type_identifier" || ch.kind() == "identifier" {
+            let s = node_text(ch, source).trim();
+            if !s.is_empty() && s != "_" {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn collect_attached_go_directives(parent: Node<'_>, target: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut siblings = Vec::new();
+    let mut c = parent.walk();
+    for ch in parent.children(&mut c) {
+        if ch.id() == target.id() {
+            break;
+        }
+        siblings.push(ch);
+    }
+    let mut dirs = Vec::new();
+    let mut next_start_row = target.start_position().row;
+    for ch in siblings.into_iter().rev() {
+        if ch.kind() == "comment" {
+            if ch.end_position().row + 1 < next_start_row {
+                break;
+            }
+            next_start_row = ch.start_position().row;
+            if let Ok(txt) = std::str::from_utf8(&source[ch.start_byte()..ch.end_byte()]) {
+                if let Some(d) = is_allowlisted_go_directive(txt) {
+                    dirs.push(d);
+                }
+            }
+        } else if ch.is_extra() {
+            continue;
+        } else {
+            break;
+        }
+    }
+    dirs.reverse();
+    dirs
 }
 
 fn infer_rhs_expr_type(node: Node<'_>, source: &[u8]) -> (Option<String>, bool) {
@@ -460,16 +600,26 @@ fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
         "func_literal" => {
             events.push(GoBodyEvent::ScopeEnter);
             if let Some(plist) = node.child_by_field_name("parameters") {
-                for (pname, ptype) in collect_params(plist, source) {
+                for tr in extract_all_named_type_refs_from_node(plist, source) {
                     events.push(GoBodyEvent::TypeRef {
-                        type_expr: ptype.clone(),
+                        type_expr: tr,
                         line: (plist.start_position().row + 1) as u32,
                     });
+                }
+                for (pname, ptype) in collect_params(plist, source) {
                     events.push(GoBodyEvent::LocalBind {
                         name: pname,
                         explicit_type: Some(ptype),
                         inferred_type: None,
                         is_func_literal: false,
+                    });
+                }
+            }
+            if let Some(res) = node.child_by_field_name("result") {
+                for tr in extract_all_named_type_refs_from_node(res, source) {
+                    events.push(GoBodyEvent::TypeRef {
+                        type_expr: tr,
+                        line: (res.start_position().row + 1) as u32,
                     });
                 }
             }
@@ -504,10 +654,10 @@ fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
         }
         "composite_literal" => {
             if let Some(tn) = node.child_by_field_name("type") {
-                events.push(GoBodyEvent::TypeRef {
-                    type_expr: extract_type_expr_clean(tn, source),
-                    line: (tn.start_position().row + 1) as u32,
-                });
+                let line = (tn.start_position().row + 1) as u32;
+                for tr in extract_all_named_type_refs_from_node(tn, source) {
+                    events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
+                }
             }
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bc = body.walk();
@@ -547,10 +697,10 @@ fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
         }
         "type_assertion_expression" | "type_conversion_expression" => {
             if let Some(tn) = node.child_by_field_name("type") {
-                events.push(GoBodyEvent::TypeRef {
-                    type_expr: extract_type_expr_clean(tn, source),
-                    line: (tn.start_position().row + 1) as u32,
-                });
+                let line = (tn.start_position().row + 1) as u32;
+                for tr in extract_all_named_type_refs_from_node(tn, source) {
+                    events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
+                }
             }
             let mut tc = node.walk();
             for ch in node.named_children(&mut tc) {
@@ -607,15 +757,15 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
             let mut vc = node.walk();
             for ch in node.named_children(&mut vc) {
                 if ch.kind() == "var_spec" {
+                    if let Some(t_node) = ch.child_by_field_name("type") {
+                        let line = (ch.start_position().row + 1) as u32;
+                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
+                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
+                        }
+                    }
                     let explicit_t = ch
                         .child_by_field_name("type")
                         .map(|t| extract_type_expr_clean(t, source));
-                    if let Some(ref et) = explicit_t {
-                        events.push(GoBodyEvent::TypeRef {
-                            type_expr: et.clone(),
-                            line: (ch.start_position().row + 1) as u32,
-                        });
-                    }
                     let mut rhs_inferred: Vec<(Option<String>, bool)> = Vec::new();
                     if let Some(val) = ch.child_by_field_name("value") {
                         let mut rc = val.walk();
@@ -640,7 +790,183 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
                 }
             }
         }
-        "if_statement" | "for_statement" | "expression_switch_statement" | "type_switch_statement" => {
+        "const_declaration" => {
+            let mut vc = node.walk();
+            for ch in node.named_children(&mut vc) {
+                if ch.kind() == "const_spec" {
+                    if let Some(t_node) = ch.child_by_field_name("type") {
+                        let line = (ch.start_position().row + 1) as u32;
+                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
+                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
+                        }
+                    }
+                    if let Some(val) = ch.child_by_field_name("value") {
+                        let mut rc = val.walk();
+                        for expr in val.named_children(&mut rc) {
+                            walk_go_expr(expr, source, events);
+                        }
+                    }
+                    let mut nc = ch.walk();
+                    for nm in ch.children_by_field_name("name", &mut nc) {
+                        let name = node_text(nm, source).trim();
+                        if !name.is_empty() && name != "_" {
+                            events.push(GoBodyEvent::LocalBind {
+                                name: name.to_string(),
+                                explicit_type: None,
+                                inferred_type: None,
+                                is_func_literal: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "type_declaration" => {
+            let mut tc = node.walk();
+            for spec in node.named_children(&mut tc) {
+                if spec.kind() == "type_spec" {
+                    if let Some(nm) = spec.child_by_field_name("name") {
+                        let name = node_text(nm, source).trim();
+                        if !name.is_empty() && name != "_" {
+                            events.push(GoBodyEvent::LocalTypeBind {
+                                name: name.to_string(),
+                            });
+                        }
+                    }
+                    if let Some(t_node) = spec.child_by_field_name("type") {
+                        let line = (t_node.start_position().row + 1) as u32;
+                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
+                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
+                        }
+                    }
+                } else if spec.kind() == "type_alias" {
+                    if let Some(t_node) = spec.child_by_field_name("type") {
+                        let line = (t_node.start_position().row + 1) as u32;
+                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
+                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
+                        }
+                    }
+                    if let Some(nm) = spec.child_by_field_name("name") {
+                        let name = node_text(nm, source).trim();
+                        if !name.is_empty() && name != "_" {
+                            events.push(GoBodyEvent::LocalTypeBind {
+                                name: name.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "range_clause" => {
+            if let Some(right) = node.child_by_field_name("right") {
+                walk_go_expr(right, source, events);
+            }
+            if let Some(left) = node.child_by_field_name("left") {
+                let mut lc = left.walk();
+                for lhs in left.named_children(&mut lc) {
+                    if lhs.kind() == "identifier" {
+                        let name = node_text(lhs, source).trim();
+                        if !name.is_empty() && name != "_" {
+                            events.push(GoBodyEvent::LocalBind {
+                                name: name.to_string(),
+                                explicit_type: None,
+                                inferred_type: None,
+                                is_func_literal: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "type_switch_statement" => {
+            events.push(GoBodyEvent::ScopeEnter);
+            if let Some(init) = node.child_by_field_name("initializer") {
+                walk_go_stmt(init, source, events);
+            }
+            if let Some(val) = node.child_by_field_name("value") {
+                walk_go_expr(val, source, events);
+            }
+            if let Some(alias) = node.child_by_field_name("alias") {
+                let name = node_text(alias, source).trim();
+                if !name.is_empty() && name != "_" {
+                    events.push(GoBodyEvent::LocalBind {
+                        name: name.to_string(),
+                        explicit_type: None,
+                        inferred_type: None,
+                        is_func_literal: false,
+                    });
+                }
+            }
+            let mut sc = node.walk();
+            for ch in node.named_children(&mut sc) {
+                if matches!(ch.kind(), "type_case" | "default_case") {
+                    events.push(GoBodyEvent::ScopeEnter);
+                    let mut cc = ch.walk();
+                    if cc.goto_first_child() {
+                        loop {
+                            let sub = cc.node();
+                            if sub.is_named() {
+                                if ch.kind() == "type_case"
+                                    && cc.field_name().is_none()
+                                    && !sub.kind().ends_with("statement")
+                                    && !sub.kind().ends_with("declaration")
+                                    && sub.kind() != "expression_statement"
+                                {
+                                    let line = (sub.start_position().row + 1) as u32;
+                                    for tr in extract_all_named_type_refs_from_node(sub, source) {
+                                        events.push(GoBodyEvent::TypeRef {
+                                            type_expr: tr,
+                                            line,
+                                        });
+                                    }
+                                }
+                                walk_go_stmt(sub, source, events);
+                            }
+                            if !cc.goto_next_sibling() {
+                                break;
+                            }
+                        }
+                    }
+                    events.push(GoBodyEvent::ScopeExit);
+                }
+            }
+            events.push(GoBodyEvent::ScopeExit);
+        }
+        "communication_case" => {
+            events.push(GoBodyEvent::ScopeEnter);
+            if let Some(comm) = node.child_by_field_name("communication") {
+                walk_go_stmt(comm, source, events);
+            }
+            let mut cc = node.walk();
+            for ch in node.named_children(&mut cc) {
+                if Some(ch) != node.child_by_field_name("communication") {
+                    walk_go_stmt(ch, source, events);
+                }
+            }
+            events.push(GoBodyEvent::ScopeExit);
+        }
+        "receive_statement" => {
+            if let Some(right) = node.child_by_field_name("right") {
+                walk_go_expr(right, source, events);
+            }
+            if let Some(left) = node.child_by_field_name("left") {
+                let mut lc = left.walk();
+                for lhs in left.named_children(&mut lc) {
+                    if lhs.kind() == "identifier" {
+                        let name = node_text(lhs, source).trim();
+                        if !name.is_empty() && name != "_" {
+                            events.push(GoBodyEvent::LocalBind {
+                                name: name.to_string(),
+                                explicit_type: None,
+                                inferred_type: None,
+                                is_func_literal: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "if_statement" | "for_statement" | "expression_switch_statement" | "select_statement" => {
             events.push(GoBodyEvent::ScopeEnter);
             let mut sc = node.walk();
             for ch in node.named_children(&mut sc) {
@@ -699,7 +1025,10 @@ fn extract_leading_docstring(root: Node<'_>, decl_start_byte: usize, source: &[u
         }
         if ch.kind() == "comment" {
             let txt = node_text(ch, source).trim();
-            if !txt.starts_with("//go:build") && !txt.starts_with("// +build") {
+            if !txt.starts_with("//go:build")
+                && !txt.starts_with("// +build")
+                && is_allowlisted_go_directive(txt).is_none()
+            {
                 lines.push(txt.to_string());
             }
         } else if !ch.is_extra() {
@@ -749,12 +1078,13 @@ pub fn extract_go_file_with_parser(
             interface_assertions: Vec::new(),
             type_refs: Vec::new(),
             body_events: Vec::new(),
+            decl_type_params: BTreeMap::new(),
             capability: FileCapability {
                 language: "go".to_string(),
                 analysis_tier: 1,
                 parse_status: "failed".to_string(),
-                symbol_resolution: "ast_v2_local".to_string(),
-                call_graph: "go_ast_v2_cross_file".to_string(),
+                symbol_resolution: "unavailable".to_string(),
+                call_graph: "unavailable".to_string(),
                 unresolved_references: 0,
             },
         };
@@ -762,11 +1092,6 @@ pub fn extract_go_file_with_parser(
 
     let root = tree.root_node();
     let parse_error_count = count_syntax_errors(root);
-    let parse_status = if parse_error_count == 0 {
-        GoParseStatus::Ok
-    } else {
-        GoParseStatus::PartialError
-    };
 
     let mut package_name = String::new();
     let mut build_constraints = Vec::new();
@@ -779,6 +1104,8 @@ pub fn extract_go_file_with_parser(
     let mut interface_assertions = Vec::new();
     let mut type_refs = Vec::new();
     let mut body_events = Vec::new();
+    let mut body_sym_indices: Vec<usize> = Vec::new();
+    let mut decl_type_params_by_idx: Vec<(usize, Vec<String>)> = Vec::new();
 
     let mut cursor = root.walk();
     let mut ast_cursor = root.walk();
@@ -855,15 +1182,34 @@ pub fn extract_go_file_with_parser(
                     continue;
                 }
                 let has_err = ch.has_error() || ch.is_missing();
-                let fp = compute_go_ast_v2_reusing(ch, source_bytes, &mut ast_cursor, &mut ast_buf)
-                    .ok();
-                let params = ch
+                let dirs = collect_attached_go_directives(root, ch, source_bytes);
+                let go_ctx = GoAstContext {
+                    directives: &dirs,
+                    extra_context_nodes: &[],
+                };
+                let fp = compute_go_ast_v2_reusing(
+                    ch,
+                    source_bytes,
+                    &go_ctx,
+                    &mut ast_cursor,
+                    &mut ast_buf,
+                )
+                .ok();
+                let mut params = ch
                     .child_by_field_name("parameters")
                     .map(|p| collect_params(p, source_bytes))
                     .unwrap_or_default();
-                let ret = ch
-                    .child_by_field_name("result")
-                    .map(|r| extract_type_expr_clean(r, source_bytes));
+                let ret_node = ch.child_by_field_name("result");
+                let ret = ret_node.map(|r| extract_type_expr_clean(r, source_bytes));
+                if let Some(rn) = ret_node {
+                    if rn.kind() == "parameter_list" {
+                        params.extend(collect_params(rn, source_bytes));
+                    }
+                }
+                let type_params = ch
+                    .child_by_field_name("type_parameters")
+                    .map(|tp| collect_type_param_names(tp, source_bytes))
+                    .unwrap_or_default();
                 let full_sig = format!(
                     "func {}({}){}",
                     name,
@@ -897,37 +1243,53 @@ pub fn extract_go_file_with_parser(
                     has_parse_error: has_err,
                     fingerprint: fp,
                     docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes),
-                    exported: is_go_exported(
-                        raw_symbols.get(idx).map_or("", |s| s.name.as_str()),
-                    ),
+                    exported: false,
                     receiver_base_type: None,
                     receiver_is_pointer: false,
                     return_type: ret.clone(),
                     has_build_constraint: !build_constraints.is_empty() || !filename_tags.is_empty(),
                 });
                 raw_symbols[idx].exported = is_go_exported(&raw_symbols[idx].name);
+                if !type_params.is_empty() {
+                    decl_type_params_by_idx.push((idx, type_params.clone()));
+                }
 
                 let mut events = Vec::new();
-                for (_, pt) in &params {
-                    events.push(GoBodyEvent::TypeRef {
-                        type_expr: pt.clone(),
-                        line: (ch.start_position().row + 1) as u32,
-                    });
+                let decl_line = (ch.start_position().row + 1) as u32;
+                if let Some(tp) = ch.child_by_field_name("type_parameters") {
+                    for tr in extract_all_named_type_refs_from_node(tp, source_bytes) {
+                        events.push(GoBodyEvent::TypeRef {
+                            type_expr: tr,
+                            line: decl_line,
+                        });
+                    }
                 }
-                if let Some(ref rt) = ret {
-                    events.push(GoBodyEvent::TypeRef {
-                        type_expr: rt.clone(),
-                        line: (ch.start_position().row + 1) as u32,
-                    });
+                if let Some(pl) = ch.child_by_field_name("parameters") {
+                    for tr in extract_all_named_type_refs_from_node(pl, source_bytes) {
+                        events.push(GoBodyEvent::TypeRef {
+                            type_expr: tr,
+                            line: decl_line,
+                        });
+                    }
+                }
+                if let Some(rn) = ret_node {
+                    for tr in extract_all_named_type_refs_from_node(rn, source_bytes) {
+                        events.push(GoBodyEvent::TypeRef {
+                            type_expr: tr,
+                            line: decl_line,
+                        });
+                    }
                 }
                 if let Some(body) = ch.child_by_field_name("body") {
                     walk_go_block(body, source_bytes, &mut events);
                 }
+                body_sym_indices.push(idx);
                 body_events.push(GoFunctionBodyEvents {
-                    enclosing_key: String::new(), // populated after sig_hashes
+                    enclosing_key: String::new(),
                     receiver_var: None,
                     receiver_base_type: None,
                     params,
+                    type_params,
                     events,
                 });
             }
@@ -944,6 +1306,7 @@ pub fn extract_go_file_with_parser(
                 let mut recv_var = None;
                 let mut recv_base = None;
                 let mut recv_ptr = false;
+                let mut type_params = Vec::new();
                 for rdecl in recv_list.named_children(&mut rc) {
                     if rdecl.kind() == "parameter_declaration" {
                         if let Some(rn) = rdecl.child_by_field_name("name") {
@@ -953,6 +1316,19 @@ pub fn extract_go_file_with_parser(
                             }
                         }
                         if let Some(rt) = rdecl.child_by_field_name("type") {
+                            let mut inner = rt;
+                            while inner.kind() == "pointer_type" || inner.kind() == "parenthesized_type" {
+                                if let Some(ch_n) = inner.named_child(0) {
+                                    inner = ch_n;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if inner.kind() == "generic_type" {
+                                if let Some(ta) = inner.child_by_field_name("type_arguments") {
+                                    type_params.extend(collect_type_param_names(ta, source_bytes));
+                                }
+                            }
                             (recv_base, recv_ptr) = strip_receiver_base_type(rt, source_bytes);
                         }
                     }
@@ -961,15 +1337,30 @@ pub fn extract_go_file_with_parser(
                     continue;
                 };
                 let has_err = ch.has_error() || ch.is_missing();
-                let fp = compute_go_ast_v2_reusing(ch, source_bytes, &mut ast_cursor, &mut ast_buf)
-                    .ok();
-                let params = ch
+                let dirs = collect_attached_go_directives(root, ch, source_bytes);
+                let go_ctx = GoAstContext {
+                    directives: &dirs,
+                    extra_context_nodes: &[],
+                };
+                let fp = compute_go_ast_v2_reusing(
+                    ch,
+                    source_bytes,
+                    &go_ctx,
+                    &mut ast_cursor,
+                    &mut ast_buf,
+                )
+                .ok();
+                let mut params = ch
                     .child_by_field_name("parameters")
                     .map(|p| collect_params(p, source_bytes))
                     .unwrap_or_default();
-                let ret = ch
-                    .child_by_field_name("result")
-                    .map(|r| extract_type_expr_clean(r, source_bytes));
+                let ret_node = ch.child_by_field_name("result");
+                let ret = ret_node.map(|r| extract_type_expr_clean(r, source_bytes));
+                if let Some(rn) = ret_node {
+                    if rn.kind() == "parameter_list" {
+                        params.extend(collect_params(rn, source_bytes));
+                    }
+                }
                 let full_sig = format!(
                     "func ({}{}){name}({}){}",
                     if recv_ptr { "*" } else { "" },
@@ -981,6 +1372,7 @@ pub fn extract_go_file_with_parser(
                         .join(","),
                     ret.as_deref().unwrap_or("")
                 );
+                let idx = raw_symbols.len();
                 sig_candidates.push(SigCandidate {
                     group_key: (Some(container.clone()), name.clone(), "method".to_string()),
                     always_hash: false,
@@ -1009,35 +1401,63 @@ pub fn extract_go_file_with_parser(
                     return_type: ret.clone(),
                     has_build_constraint: !build_constraints.is_empty() || !filename_tags.is_empty(),
                 });
+                if !type_params.is_empty() {
+                    decl_type_params_by_idx.push((idx, type_params.clone()));
+                }
 
                 let mut events = Vec::new();
-                for (_, pt) in &params {
-                    events.push(GoBodyEvent::TypeRef {
-                        type_expr: pt.clone(),
-                        line: (ch.start_position().row + 1) as u32,
-                    });
+                let decl_line = (ch.start_position().row + 1) as u32;
+                if let Some(pl) = ch.child_by_field_name("parameters") {
+                    for tr in extract_all_named_type_refs_from_node(pl, source_bytes) {
+                        events.push(GoBodyEvent::TypeRef {
+                            type_expr: tr,
+                            line: decl_line,
+                        });
+                    }
                 }
-                if let Some(ref rt) = ret {
-                    events.push(GoBodyEvent::TypeRef {
-                        type_expr: rt.clone(),
-                        line: (ch.start_position().row + 1) as u32,
-                    });
+                if let Some(rn) = ret_node {
+                    for tr in extract_all_named_type_refs_from_node(rn, source_bytes) {
+                        events.push(GoBodyEvent::TypeRef {
+                            type_expr: tr,
+                            line: decl_line,
+                        });
+                    }
                 }
                 if let Some(body) = ch.child_by_field_name("body") {
                     walk_go_block(body, source_bytes, &mut events);
                 }
+                body_sym_indices.push(idx);
                 body_events.push(GoFunctionBodyEvents {
                     enclosing_key: String::new(),
                     receiver_var: recv_var,
                     receiver_base_type: recv_base,
                     params,
+                    type_params,
                     events,
                 });
             }
             "type_declaration" => {
                 seen_pkg = true;
+                let outer_dirs = collect_attached_go_directives(root, ch, source_bytes);
+                let mut spec_nodes = Vec::new();
                 let mut tc = ch.walk();
                 for spec in ch.named_children(&mut tc) {
+                    if matches!(spec.kind(), "type_spec" | "type_alias") {
+                        spec_nodes.push(spec);
+                    }
+                }
+                let spec_count = spec_nodes.len();
+                for spec in spec_nodes {
+                    let mut dirs = collect_attached_go_directives(ch, spec, source_bytes);
+                    if spec_count == 1 && !outer_dirs.is_empty() {
+                        let mut combined = outer_dirs.clone();
+                        combined.extend(dirs);
+                        dirs = combined;
+                    }
+                    let go_ctx = GoAstContext {
+                        directives: &dirs,
+                        extra_context_nodes: &[],
+                    };
                     if spec.kind() == "type_spec" {
                         let Some(name_n) = spec.child_by_field_name("name") else {
                             continue;
@@ -1057,12 +1477,14 @@ pub fn extract_go_file_with_parser(
                         let fp = compute_go_ast_v2_reusing(
                             spec,
                             source_bytes,
+                            &go_ctx,
                             &mut ast_cursor,
                             &mut ast_buf,
                         )
                         .ok();
                         let sym_key = make_symbol_key(&norm_rel, None, &name, kind);
                         let sym_key_str = sym_key.to_canonical_string();
+                        let sym_idx = raw_symbols.len();
                         sig_candidates.push(SigCandidate {
                             group_key: (None, name.clone(), kind.to_string()),
                             always_hash: false,
@@ -1092,6 +1514,20 @@ pub fn extract_go_file_with_parser(
                             has_build_constraint: !build_constraints.is_empty()
                                 || !filename_tags.is_empty(),
                         });
+                        if let Some(tp) = spec.child_by_field_name("type_parameters") {
+                            let tps = collect_type_param_names(tp, source_bytes);
+                            if !tps.is_empty() {
+                                decl_type_params_by_idx.push((sym_idx, tps));
+                            }
+                            let line = (spec.start_position().row + 1) as u32;
+                            for tr in extract_all_named_type_refs_from_node(tp, source_bytes) {
+                                type_refs.push(GoTypeRefSite {
+                                    enclosing_symbol: Some(sym_key_str.clone()),
+                                    type_expr: tr,
+                                    line,
+                                });
+                            }
+                        }
 
                         if t_node.kind() == "struct_type" {
                             if let Some(flist) = t_node.named_child(0) {
@@ -1126,11 +1562,13 @@ pub fn extract_go_file_with_parser(
                                                     });
                                                 }
                                             }
-                                            type_refs.push(GoTypeRefSite {
-                                                enclosing_symbol: Some(sym_key_str.clone()),
-                                                type_expr: ft_str,
-                                                line,
-                                            });
+                                            for tr in extract_all_named_type_refs_from_node(ft, source_bytes) {
+                                                type_refs.push(GoTypeRefSite {
+                                                    enclosing_symbol: Some(sym_key_str.clone()),
+                                                    type_expr: tr,
+                                                    line,
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -1154,9 +1592,19 @@ pub fn extract_go_file_with_parser(
                                         if let Some(mn) = ich.child_by_field_name("name") {
                                             let mname = node_text(mn, source_bytes).trim().to_string();
                                             if !mname.is_empty() && mname != "_" {
+                                                let m_dirs = collect_attached_go_directives(
+                                                    t_node,
+                                                    ich,
+                                                    source_bytes,
+                                                );
+                                                let m_ctx = GoAstContext {
+                                                    directives: &m_dirs,
+                                                    extra_context_nodes: &[],
+                                                };
                                                 let m_fp = compute_go_ast_v2_reusing(
                                                     ich,
                                                     source_bytes,
+                                                    &m_ctx,
                                                     &mut ast_cursor,
                                                     &mut ast_buf,
                                                 )
@@ -1164,6 +1612,32 @@ pub fn extract_go_file_with_parser(
                                                 let ret = ich
                                                     .child_by_field_name("result")
                                                     .map(|r| extract_type_expr_clean(r, source_bytes));
+                                                let m_key = make_symbol_key(
+                                                    &norm_rel,
+                                                    Some(&name),
+                                                    &mname,
+                                                    "method",
+                                                );
+                                                let m_key_str = m_key.to_canonical_string();
+                                                let m_line = (ich.start_position().row + 1) as u32;
+                                                if let Some(pl) = ich.child_by_field_name("parameters") {
+                                                    for tr in extract_all_named_type_refs_from_node(pl, source_bytes) {
+                                                        type_refs.push(GoTypeRefSite {
+                                                            enclosing_symbol: Some(m_key_str.clone()),
+                                                            type_expr: tr,
+                                                            line: m_line,
+                                                        });
+                                                    }
+                                                }
+                                                if let Some(rn) = ich.child_by_field_name("result") {
+                                                    for tr in extract_all_named_type_refs_from_node(rn, source_bytes) {
+                                                        type_refs.push(GoTypeRefSite {
+                                                            enclosing_symbol: Some(m_key_str.clone()),
+                                                            type_expr: tr,
+                                                            line: m_line,
+                                                        });
+                                                    }
+                                                }
                                                 sig_candidates.push(SigCandidate {
                                                     group_key: (
                                                         Some(name.clone()),
@@ -1174,17 +1648,12 @@ pub fn extract_go_file_with_parser(
                                                     full_sig: clean_ws(node_text(ich, source_bytes)),
                                                 });
                                                 raw_symbols.push(GoSymbol {
-                                                    key: make_symbol_key(
-                                                        &norm_rel,
-                                                        Some(&name),
-                                                        &mname,
-                                                        "method",
-                                                    ),
+                                                    key: m_key,
                                                     name: mname.clone(),
                                                     container: Some(name.clone()),
                                                     qualified_name: format!("{name}.{mname}"),
                                                     kind: "method".to_string(),
-                                                    start_line: (ich.start_position().row + 1) as u32,
+                                                    start_line: m_line,
                                                     end_line: (ich.end_position().row + 1) as u32,
                                                     header_start_byte: ich.start_byte(),
                                                     decl_start_byte: ich.start_byte(),
@@ -1212,11 +1681,14 @@ pub fn extract_go_file_with_parser(
                                 }
                             }
                         } else {
-                            type_refs.push(GoTypeRefSite {
-                                enclosing_symbol: Some(sym_key_str),
-                                type_expr: extract_type_expr_clean(t_node, source_bytes),
-                                line: (t_node.start_position().row + 1) as u32,
-                            });
+                            let line = (t_node.start_position().row + 1) as u32;
+                            for tr in extract_all_named_type_refs_from_node(t_node, source_bytes) {
+                                type_refs.push(GoTypeRefSite {
+                                    enclosing_symbol: Some(sym_key_str.clone()),
+                                    type_expr: tr,
+                                    line,
+                                });
+                            }
                         }
                     } else if spec.kind() == "type_alias" {
                         let Some(name_n) = spec.child_by_field_name("name") else {
@@ -1229,6 +1701,7 @@ pub fn extract_go_file_with_parser(
                         let fp = compute_go_ast_v2_reusing(
                             spec,
                             source_bytes,
+                            &go_ctx,
                             &mut ast_cursor,
                             &mut ast_buf,
                         )
@@ -1265,11 +1738,14 @@ pub fn extract_go_file_with_parser(
                                 || !filename_tags.is_empty(),
                         });
                         if let Some(t_node) = spec.child_by_field_name("type") {
-                            type_refs.push(GoTypeRefSite {
-                                enclosing_symbol: Some(sym_key_str),
-                                type_expr: extract_type_expr_clean(t_node, source_bytes),
-                                line: (t_node.start_position().row + 1) as u32,
-                            });
+                            let line = (t_node.start_position().row + 1) as u32;
+                            for tr in extract_all_named_type_refs_from_node(t_node, source_bytes) {
+                                type_refs.push(GoTypeRefSite {
+                                    enclosing_symbol: Some(sym_key_str.clone()),
+                                    type_expr: tr,
+                                    line,
+                                });
+                            }
                         }
                     }
                 }
@@ -1286,14 +1762,28 @@ pub fn extract_go_file_with_parser(
                 } else {
                     "var_spec"
                 };
+                let outer_dirs = collect_attached_go_directives(root, ch, source_bytes);
+                let mut specs = Vec::new();
                 let mut dc = ch.walk();
                 for spec in ch.named_children(&mut dc) {
-                    if spec.kind() != spec_kind {
-                        continue;
+                    if spec.kind() == spec_kind {
+                        specs.push(spec);
                     }
-                    let explicit_t = spec
-                        .child_by_field_name("type")
-                        .map(|t| extract_type_expr_clean(t, source_bytes));
+                }
+                let spec_count = specs.len();
+                for spec in specs {
+                    let mut dirs = collect_attached_go_directives(ch, spec, source_bytes);
+                    if spec_count == 1 && !outer_dirs.is_empty() {
+                        let mut combined = outer_dirs.clone();
+                        combined.extend(dirs);
+                        dirs = combined;
+                    }
+                    let go_ctx = GoAstContext {
+                        directives: &dirs,
+                        extra_context_nodes: &[],
+                    };
+                    let t_node_opt = spec.child_by_field_name("type");
+                    let explicit_t = t_node_opt.map(|t| extract_type_expr_clean(t, source_bytes));
                     let mut nc = spec.walk();
                     let names: Vec<Node<'_>> =
                         spec.children_by_field_name("name", &mut nc).collect();
@@ -1328,6 +1818,7 @@ pub fn extract_go_file_with_parser(
                     let fp = compute_go_ast_v2_reusing(
                         spec,
                         source_bytes,
+                        &go_ctx,
                         &mut ast_cursor,
                         &mut ast_buf,
                     )
@@ -1368,12 +1859,15 @@ pub fn extract_go_file_with_parser(
                             has_build_constraint: !build_constraints.is_empty()
                                 || !filename_tags.is_empty(),
                         });
-                        if let Some(ref et) = explicit_t {
-                            type_refs.push(GoTypeRefSite {
-                                enclosing_symbol: Some(sym_key_str),
-                                type_expr: et.clone(),
-                                line: (spec.start_position().row + 1) as u32,
-                            });
+                        if let Some(t_node) = t_node_opt {
+                            let line = (spec.start_position().row + 1) as u32;
+                            for tr in extract_all_named_type_refs_from_node(t_node, source_bytes) {
+                                type_refs.push(GoTypeRefSite {
+                                    enclosing_symbol: Some(sym_key_str.clone()),
+                                    type_expr: tr,
+                                    line,
+                                });
+                            }
                         }
                     }
                 }
@@ -1388,20 +1882,45 @@ pub fn extract_go_file_with_parser(
         if is_ord {
             raw_symbols[idx].identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
         }
-    }
-
-    // Backfill enclosing_key for function/method body events
-    let mut fn_idx = 0usize;
-    for sym in &raw_symbols {
-        if matches!(sym.kind.as_str(), "function" | "method") && sym.container.as_deref().is_none_or(|_| sym.kind == "function" || body_events.get(fn_idx).is_some_and(|b| b.receiver_base_type.is_some())) {
-            if let Some(be) = body_events.get_mut(fn_idx) {
-                if be.receiver_base_type == sym.receiver_base_type {
-                    be.enclosing_key = sym.key.to_canonical_string();
-                    fn_idx += 1;
-                }
+        // Section 4: Every top-level `init` declaration is SnapshotOrdinalOnly, including a lone init().
+        if raw_symbols[idx].container.is_none()
+            && raw_symbols[idx].kind == "function"
+            && raw_symbols[idx].name == "init"
+        {
+            raw_symbols[idx].identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
+            if raw_symbols[idx].key.sig_hash.is_none() {
+                let d = blake3::hash(sig_candidates[idx].full_sig.as_bytes());
+                let p64 = hex::encode(&d.as_bytes()[..8]);
+                raw_symbols[idx].key.sig_hash = Some(format!("{p64}_1"));
             }
         }
     }
+
+    // Backfill enclosing_key for function/method body events and decl_type_params
+    for (b_idx, &sym_idx) in body_sym_indices.iter().enumerate() {
+        if let (Some(sym), Some(be)) = (raw_symbols.get(sym_idx), body_events.get_mut(b_idx)) {
+            be.enclosing_key = sym.key.to_canonical_string();
+        }
+    }
+    let mut decl_type_params = BTreeMap::new();
+    for (sym_idx, tps) in decl_type_params_by_idx {
+        if let Some(sym) = raw_symbols.get(sym_idx) {
+            decl_type_params.insert(sym.key.to_canonical_string(), tps);
+        }
+    }
+
+    let parse_status = if parse_error_count == 0 {
+        GoParseStatus::Ok
+    } else if raw_symbols.is_empty() && imports.is_empty() && package_name.is_empty() {
+        GoParseStatus::Failed
+    } else {
+        GoParseStatus::PartialError
+    };
+    let (sym_res_cap, cg_cap) = if parse_status == GoParseStatus::Failed {
+        ("unavailable".to_string(), "unavailable".to_string())
+    } else {
+        ("ast_v2_local".to_string(), "go_ast_v2_cross_file".to_string())
+    };
 
     let is_external_test_pkg = is_test_file && package_name.ends_with("_test");
     let has_build_constraint = !build_constraints.is_empty() || !filename_tags.is_empty();
@@ -1415,7 +1934,6 @@ pub fn extract_go_file_with_parser(
         package_name.clone()
     };
 
-    let _ = BTreeSet::<String>::new();
     GoFileExtraction {
         rel_path: norm_rel,
         package_name,
@@ -1436,12 +1954,13 @@ pub fn extract_go_file_with_parser(
         interface_assertions,
         type_refs,
         body_events,
+        decl_type_params,
         capability: FileCapability {
             language: "go".to_string(),
             analysis_tier: 1,
             parse_status: parse_status.as_str().to_string(),
-            symbol_resolution: "ast_v2_local".to_string(),
-            call_graph: "go_ast_v2_cross_file".to_string(),
+            symbol_resolution: sym_res_cap,
+            call_graph: cg_cap,
             unresolved_references: 0,
         },
     }
