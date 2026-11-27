@@ -6,18 +6,21 @@
 use jev_graph::csr::{
     validate_framed_snapshot, ArchivedCsrGraphSnapshot, FileKind, OwnedCsrView,
 };
+use jev_graph::go_ir::GoGraphBuilder;
 use jev_graph::go_lang::extract_go_file;
 use jev_graph::ir::{
     GraphIr, IncrementalUpdateReport, NodeIdentityKind, UnresolvedRefReason,
 };
 use jev_graph::leiden::{
-    detect_communities, project_graph_ir, verify_connected_communities, CommunityAssignment,
-    CommunityDecision, CommunityPolicy,
+    decide_or_recompute_communities, detect_communities, project_graph_ir,
+    verify_connected_communities, CommunityAssignment, CommunityDecision, CommunityPolicy,
 };
 use jev_graph::mmap_view::MmapCsrView;
 use jev_graph::publish::{PublishOutcome, PublishResult};
 use jev_graph::scanner::{scan_workspace_worktree_with_options, ScanHooks, ScanOptions};
+use jev_graph::unified::UnifiedSymbolResolver;
 use jev_graph::{GraphIndexView, LeidenConfig, RelationKind, WorkspaceGraphBuilder};
+use jev_symbol::{AnchorResolver, AnchorVerifyInput};
 use jev_storage::{GraphManifest, GraphWorktreeLayout};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -446,6 +449,7 @@ pub fn build_semantic_sidecar(ir: &GraphIr) -> Value {
                 "kind": serde_json::to_value(u.kind).unwrap(),
                 "raw_target": u.raw_target,
                 "reason_family": unresolved_reason_family(&u.reason),
+                "reason_raw": serde_json::to_value(&u.reason).unwrap(),
                 "candidates": candidates,
                 "detail": detail,
             })
@@ -505,8 +509,11 @@ fn build_go_extractions_json(sources: &BTreeMap<String, Vec<u8>>, origin_label: 
                     "kind": s.kind,
                     "start_line": s.start_line,
                     "end_line": s.end_line,
+                    "header_start_byte": s.header_start_byte,
                     "decl_start_byte": s.decl_start_byte,
                     "decl_end_byte": s.decl_end_byte,
+                    "name_start_byte": s.name_start_byte,
+                    "name_end_byte": s.name_end_byte,
                     "identity_stability": s.identity_stability,
                     "has_parse_error": s.has_parse_error,
                     "fingerprint": s.fingerprint.as_ref().map(|f| f.as_storage_string()),
@@ -681,9 +688,39 @@ pub fn export_static_full_build(
     )
 }
 
-/// Mode 2: Actual in-memory incremental observation (exports the exact mutated builder, report, and CommunityDecision).
+pub struct IncrementalPredecessorCapture {
+    pub pre_graph_ir: GraphIr,
+    pub pre_source_inventory_digest_blake3: String,
+    pub pre_community_decision: CommunityDecision,
+}
+
+pub fn capture_incremental_predecessor(
+    builder: &WorkspaceGraphBuilder,
+    pre_sources: &BTreeMap<String, Vec<u8>>,
+    pre_manifests: &BTreeMap<String, Vec<u8>>,
+    comm_policy: CommunityPolicy,
+) -> IncrementalPredecessorCapture {
+    let pre_graph_ir = builder.graph().clone();
+    let pre_source_inventory_digest_blake3 =
+        compute_source_inventory_digest(pre_sources, pre_manifests);
+    let pre_community_decision = decide_or_recompute_communities(
+        &pre_graph_ir,
+        None,
+        comm_policy,
+        &LeidenConfig::default(),
+    )
+    .expect("predecessor decide_or_recompute_communities");
+    IncrementalPredecessorCapture {
+        pre_graph_ir,
+        pre_source_inventory_digest_blake3,
+        pre_community_decision,
+    }
+}
+
+/// Mode 2: Actual in-memory incremental observation (exports the exact predecessor + mutated builder, report, and CommunityDecision).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn export_incremental_observation(
+    predecessor: &IncrementalPredecessorCapture,
     builder: &WorkspaceGraphBuilder,
     inc_report: &IncrementalUpdateReport,
     comm_decision: &CommunityDecision,
@@ -701,10 +738,10 @@ pub fn export_incremental_observation(
     let inv_digest = current_sources_and_manifests
         .map(|(srcs, mans)| compute_source_inventory_digest(srcs, mans));
     let policy_str = format!("{declared_comm_policy:?}");
-    let exec_id = build_execution_identity(
+    let mut exec_id = build_execution_identity(
         "incremental_in_memory",
         "workspace_apply_changes",
-        inv_digest,
+        inv_digest.clone(),
         None,
         enabled_langs_mask,
         "not_applicable",
@@ -713,12 +750,28 @@ pub fn export_incremental_observation(
         None,
         run_tag,
     );
+    // Bind predecessor inventory into execution_id as well
+    let mut h = blake3::Hasher::new();
+    h.update(exec_id.execution_id.as_bytes());
+    h.update(b"\0");
+    h.update(predecessor.pre_source_inventory_digest_blake3.as_bytes());
+    exec_id.execution_id = hex::encode(&h.finalize().as_bytes()[..16]);
+
     let telemetry_json = json!({
         "schema_version": 2,
         "availability": "incremental_in_memory_only",
         "present": true,
+        "predecessor_lineage": "same_in_process_builder_before_apply_changes",
+        "pre_source_inventory_digest_blake3": predecessor.pre_source_inventory_digest_blake3,
+        "post_source_inventory_digest_blake3": inv_digest,
         "incremental_report": inc_report,
         "cache_stats": Value::Null,
+        "pre_community_decision": {
+            "recomputed": predecessor.pre_community_decision.recomputed,
+            "edge_delta": predecessor.pre_community_decision.edge_delta,
+            "baseline_edges": predecessor.pre_community_decision.baseline_edges,
+            "community_count": predecessor.pre_community_decision.assignment.community_count,
+        },
         "community_decision": {
             "recomputed": comm_decision.recomputed,
             "edge_delta": comm_decision.edge_delta,
@@ -726,9 +779,9 @@ pub fn export_incremental_observation(
             "community_count": comm_decision.assignment.community_count,
         },
     });
-    export_from_in_memory_ir(
+    let mut summary = export_from_in_memory_ir(
         out_dir,
-        exec_id,
+        exec_id.clone(),
         ir,
         &comm_decision.assignment,
         connected,
@@ -738,7 +791,218 @@ pub fn export_incremental_observation(
         current_sources_and_manifests
             .map(|(s, _)| (s, "separately_derived_from_post_mutation_source_bytes")),
         telemetry_json,
+    );
+
+    let id_val = serde_json::to_value(&exec_id).unwrap();
+    let pre_ir_json = json!({
+        "schema_version": 2,
+        "availability": "available",
+        "execution_identity": id_val,
+        "predecessor_lineage": "same_in_process_builder_before_apply_changes",
+        "graph_origin": "same_builder_before_apply_changes",
+        "pre_source_inventory_digest_blake3": predecessor.pre_source_inventory_digest_blake3,
+        "graph_ir": predecessor.pre_graph_ir,
+    });
+    fs::write(
+        out_dir.join("pre_update_graph_ir.json"),
+        serde_json::to_vec_pretty(&pre_ir_json).unwrap(),
     )
+    .unwrap();
+    summary.files_written.push("pre_update_graph_ir.json".to_string());
+
+    let deps_json = json!({
+        "schema_version": 2,
+        "availability": "available",
+        "execution_identity": id_val,
+        "predecessor_lineage": "same_in_process_builder_before_apply_changes",
+        "before": predecessor.pre_graph_ir.dependencies,
+        "after": ir.dependencies,
+        "invalidations": inc_report.invalidations,
+    });
+    fs::write(
+        out_dir.join("file_dependencies_before_after.json"),
+        serde_json::to_vec_pretty(&deps_json).unwrap(),
+    )
+    .unwrap();
+    summary
+        .files_written
+        .push("file_dependencies_before_after.json".to_string());
+
+    summary
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FingerprintVerifyCase {
+    pub case_id: String,
+    pub rel_path: String,
+    pub symbol_hint: String,
+    pub before_bytes: Vec<u8>,
+    pub after_bytes: Vec<u8>,
+    #[serde(default)]
+    pub extra_before_files: BTreeMap<String, Vec<u8>>,
+    #[serde(default)]
+    pub extra_after_files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Mode 6: Actual Fingerprint & Anchor Verification Observation using `UnifiedSymbolResolver`.
+pub fn export_fingerprint_and_anchor_verification(
+    cases: &[FingerprintVerifyCase],
+    out_dir: &Path,
+    run_tag: Option<&str>,
+) -> NeutralExportSummary {
+    fs::create_dir_all(out_dir).expect("create verify out_dir");
+    let resolver = UnifiedSymbolResolver::new();
+    let mut results = Vec::new();
+    let mut inv_h = blake3::Hasher::new();
+    inv_h.update(b"jev-fp-verify-v1\0");
+
+    for c in cases {
+        let mut before_srcs = c.extra_before_files.clone();
+        before_srcs.insert(c.rel_path.clone(), c.before_bytes.clone());
+        let mut after_srcs = c.extra_after_files.clone();
+        after_srcs.insert(c.rel_path.clone(), c.after_bytes.clone());
+
+        let before_b3 = hex::encode(blake3::hash(&c.before_bytes).as_bytes());
+        let after_b3 = hex::encode(blake3::hash(&c.after_bytes).as_bytes());
+        inv_h.update(c.case_id.as_bytes());
+        inv_h.update(before_b3.as_bytes());
+        inv_h.update(after_b3.as_bytes());
+
+        let b_before = GoGraphBuilder::build_full_from_map(&before_srcs).expect("build before GoGraphBuilder");
+        let b_after = GoGraphBuilder::build_full_from_map(&after_srcs).expect("build after GoGraphBuilder");
+
+        let ext_before = extract_go_file(&c.rel_path, &c.before_bytes);
+        let ext_after = extract_go_file(&c.rel_path, &c.after_bytes);
+
+        let before_file_sum = b_before.graph().files.get(&c.rel_path);
+        let after_file_sum = b_after.graph().files.get(&c.rel_path);
+
+        fn find_node<'a>(ir: &'a GraphIr, rel_path: &str, hint: &str) -> Option<&'a jev_graph::IrNode> {
+            ir.nodes.values().find(|n| {
+                n.file_path == rel_path
+                    && (n.canonical_key == hint || n.qualified_name == hint || n.name == hint)
+            })
+        }
+        let node_before = find_node(b_before.graph(), &c.rel_path, &c.symbol_hint);
+        let node_after = find_node(b_after.graph(), &c.rel_path, &c.symbol_hint);
+
+        let built_anchor = resolver.build_anchor_from_bytes(&c.rel_path, &c.before_bytes, Some(&c.symbol_hint));
+        let (anchor_build_outcome, verify_outcome) = match &built_anchor {
+            Ok(spec) => {
+                let ver = resolver.verify_anchor_bytes(
+                    &AnchorVerifyInput {
+                        rel_path: &c.rel_path,
+                        symbol_name: spec.symbol_name.as_deref(),
+                        canonical_key: spec.canonical_key.as_deref(),
+                        signature_hash: spec.signature_hash.as_deref(),
+                        fp_v1_legacy: spec.fp_v1_legacy.as_deref(),
+                        fp_v2_ast: spec.fp_v2_ast.as_deref(),
+                    },
+                    &c.after_bytes,
+                );
+                (
+                    json!({
+                        "status": "ok",
+                        "symbol_name": spec.symbol_name,
+                        "canonical_key": spec.canonical_key,
+                        "signature_hash": spec.signature_hash,
+                        "fp_v2_ast": spec.fp_v2_ast,
+                    }),
+                    json!({
+                        "invoked_with_saved_identity": spec.canonical_key,
+                        "invoked_with_saved_fp_v2_ast": spec.fp_v2_ast,
+                        "anchor_state": serde_json::to_value(ver.state).unwrap(),
+                    }),
+                )
+            }
+            Err(e) => {
+                // Also test verify_anchor_bytes using the extracted node identity & fp if present
+                let direct_ver = node_before.map(|nb| {
+                    let sig_h = nb.canonical_key.split('#').nth(2);
+                    let ver = resolver.verify_anchor_bytes(
+                        &AnchorVerifyInput {
+                            rel_path: &c.rel_path,
+                            symbol_name: Some(&nb.qualified_name),
+                            canonical_key: Some(&nb.canonical_key),
+                            signature_hash: sig_h,
+                            fp_v1_legacy: None,
+                            fp_v2_ast: nb.ast_v2_fp.as_deref(),
+                        },
+                        &c.after_bytes,
+                    );
+                    json!({
+                        "invoked_with_saved_identity": nb.canonical_key,
+                        "invoked_with_saved_fp_v2_ast": nb.ast_v2_fp,
+                        "anchor_state": serde_json::to_value(ver.state).unwrap(),
+                    })
+                });
+                (
+                    json!({
+                        "status": "error",
+                        "error": e.to_string(),
+                    }),
+                    direct_ver.unwrap_or_else(|| json!({"availability": "unavailable_no_node_before"})),
+                )
+            }
+        };
+
+        results.push(json!({
+            "case_id": c.case_id,
+            "rel_path": c.rel_path,
+            "symbol_hint": c.symbol_hint,
+            "before_source_blake3": before_b3,
+            "after_source_blake3": after_b3,
+            "before_native_state": {
+                "body_fp": before_file_sum.map(|s| &s.body_fp),
+                "file_resolution_fp": node_before.map(|n| &n.resolution_fp),
+                "resolved_file_resolution_fp": before_file_sum.map(|s| &s.resolution_fp),
+                "ast_v2_fp": node_before.and_then(|n| n.ast_v2_fp.as_ref()),
+                "identity_stability": node_before.map(|n| serde_json::to_value(n.identity_stability).unwrap()),
+                "has_parse_error": node_before.map(|n| n.has_parse_error),
+                "fresh_extract_build_meta": ext_before.build_meta,
+            },
+            "after_native_state": {
+                "body_fp": after_file_sum.map(|s| &s.body_fp),
+                "file_resolution_fp": node_after.map(|n| &n.resolution_fp),
+                "resolved_file_resolution_fp": after_file_sum.map(|s| &s.resolution_fp),
+                "ast_v2_fp": node_after.and_then(|n| n.ast_v2_fp.as_ref()),
+                "identity_stability": node_after.map(|n| serde_json::to_value(n.identity_stability).unwrap()),
+                "has_parse_error": node_after.map(|n| n.has_parse_error),
+                "fresh_extract_build_meta": ext_after.build_meta,
+            },
+            "anchor_build_from_before": anchor_build_outcome,
+            "anchor_verify_against_after": verify_outcome,
+        }));
+    }
+
+    let inv_digest = hex::encode(inv_h.finalize().as_bytes());
+    let exec_id = build_execution_identity(
+        "fingerprint_anchor_verification",
+        "unified_symbol_resolver_live",
+        Some(inv_digest),
+        None,
+        jev_graph::scanner::LANG_MASK_GO,
+        "not_applicable",
+        "not_applicable",
+        cases.iter().map(|c| c.case_id.clone()).collect(),
+        None,
+        run_tag,
+    );
+    let out_doc = json!({
+        "schema_version": 1,
+        "availability": "available",
+        "execution_identity": exec_id,
+        "cases": results,
+    });
+    fs::write(
+        out_dir.join("fingerprint_and_anchor_verification.json"),
+        serde_json::to_vec_pretty(&out_doc).unwrap(),
+    )
+    .unwrap();
+    NeutralExportSummary {
+        execution_id: exec_id.execution_id,
+        files_written: vec!["fingerprint_and_anchor_verification.json".to_string()],
+    }
 }
 
 /// Mode 3 (external integration-test boundary): Explicitly reports crate-private API limitation without fabricating data.

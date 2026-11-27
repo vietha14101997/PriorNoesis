@@ -3826,3 +3826,288 @@ impl From<GoResolvedFileDto> for GoResolvedFile {
         }
     }
 }
+
+#[cfg(test)]
+mod go_native_config_observation_tests {
+    use super::*;
+    use crate::scanner::{scan_workspace_worktree_with_options, ScanHooks, ScanOptions, LANG_MASK_GO};
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn source_inv_digest(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+    ) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"jev-source-inventory-v1\0");
+        for (rel, bytes) in sources {
+            h.update(b"S\0");
+            h.update(normalize_go_rel_path(rel).as_bytes());
+            h.update(b"\0");
+            h.update(blake3::hash(bytes).as_bytes());
+        }
+        for (rel, bytes) in manifests {
+            h.update(b"M\0");
+            h.update(normalize_go_rel_path(rel).as_bytes());
+            h.update(b"\0");
+            h.update(blake3::hash(bytes).as_bytes());
+        }
+        hex::encode(h.finalize().as_bytes())
+    }
+
+    fn export_go_builder_native_config_json(
+        builder: &GoGraphBuilder,
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        dirty_sig_hex: Option<&str>,
+    ) -> Value {
+        let inv_digest = source_inv_digest(sources, manifests);
+        let mut h = blake3::Hasher::new();
+        h.update(b"jev-native-go-config-v1\0");
+        h.update(inv_digest.as_bytes());
+        h.update(b"\0");
+        h.update(dirty_sig_hex.unwrap_or("").as_bytes());
+        let exec_id = hex::encode(&h.finalize().as_bytes()[..16]);
+
+        let go_mods: Vec<Value> = builder
+            .ws_model
+            .mods_by_dir
+            .values()
+            .map(|m| {
+                json!({
+                    "rel_path": m.rel_path,
+                    "dir": m.dir,
+                    "module_path": m.module_path,
+                    "malformed": m.malformed,
+                    "replaces": m.replaces.iter().map(|r| json!({
+                        "old_module": r.old_module,
+                        "raw_target": r.raw_target,
+                        "target_rel": r.target_rel,
+                        "unsafe_escape": r.unsafe_escape,
+                        "version_qualified": r.version_qualified,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let go_works: Vec<Value> = builder
+            .ws_model
+            .works
+            .iter()
+            .map(|w| {
+                json!({
+                    "rel_path": w.rel_path,
+                    "dir": w.dir,
+                    "malformed": w.malformed,
+                    "uses": w.uses.iter().map(|(d, esc)| json!({
+                        "normalized_dir": d,
+                        "unsafe_escape": esc,
+                    })).collect::<Vec<_>>(),
+                    "replaces": w.replaces.iter().map(|r| json!({
+                        "old_module": r.old_module,
+                        "raw_target": r.raw_target,
+                        "target_rel": r.target_rel,
+                        "unsafe_escape": r.unsafe_escape,
+                        "version_qualified": r.version_qualified,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let mut per_file_build_meta = serde_json::Map::new();
+        let mut per_file_probed_targets = serde_json::Map::new();
+        let mut per_file_config_unresolved = serde_json::Map::new();
+        for (rel, entry) in &builder.files {
+            per_file_build_meta.insert(
+                rel.clone(),
+                json!({
+                    "build_meta": entry.parsed.extraction.build_meta,
+                    "file_resolution_fp": entry.parsed.file_resolution_fp,
+                    "effective_manifest_fp": entry.parsed.effective_manifest_fp,
+                    "resolution_completeness": entry.resolved.summary.resolution_completeness,
+                }),
+            );
+            per_file_probed_targets.insert(
+                rel.clone(),
+                serde_json::to_value(&entry.resolved.probed_targets).unwrap(),
+            );
+            let cfg_unres: Vec<&UnresolvedReference> = entry
+                .resolved
+                .unresolved
+                .iter()
+                .filter(|u| {
+                    u.kind == UnresolvedRefKind::Import
+                        || matches!(
+                            u.reason,
+                            UnresolvedRefReason::UnsupportedBuildConfig { .. }
+                                | UnresolvedRefReason::AmbiguousTarget { .. }
+                        )
+                })
+                .collect();
+            per_file_config_unresolved.insert(rel.clone(), serde_json::to_value(cfg_unres).unwrap());
+        }
+
+        let imports_from_edges: Vec<Value> = builder
+            .graph
+            .edges
+            .iter()
+            .filter(|e| e.relation == RelationKind::ImportsFrom)
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect();
+
+        json!({
+            "schema_version": 1,
+            "availability": "available",
+            "execution_identity": {
+                "execution_id": exec_id,
+                "observation_mode": "native_go_config",
+                "graph_origin": "go_graph_builder",
+                "source_inventory_digest_blake3": inv_digest,
+                "dirty_sig_hex": dirty_sig_hex,
+                "enabled_langs_mask": LANG_MASK_GO,
+            },
+            "parsed_declarations": {
+                "global_manifest_fp": builder.ws_model.global_manifest_fp,
+                "go_mod_manifests": go_mods,
+                "go_work_manifests": go_works,
+            },
+            "effective_resolution_outcomes": {
+                "per_file_build_meta": per_file_build_meta,
+                "per_file_probed_targets": per_file_probed_targets,
+                "per_file_config_unresolved": per_file_config_unresolved,
+                "effective_imports_from_edges": imports_from_edges,
+            },
+            "not_represented_by_implementation": [
+                {
+                    "construct": "manifest_line_and_byte_spans",
+                    "reason": "GoModManifest/GoWorkManifest/GoReplaceRule do not retain line numbers or byte offsets",
+                },
+                {
+                    "construct": "non_local_non_version_qualified_replace",
+                    "reason": "parse_replace_line skips remote non-version-qualified replace targets without recording a rule",
+                },
+                {
+                    "construct": "missing_non_escaping_go_work_use_directory",
+                    "reason": "GoWorkspaceModel records (normalized_dir, unsafe_escape=false) without checking filesystem existence when no go.mod is present",
+                },
+                {
+                    "construct": "ignored_go_mod_directives",
+                    "reason": "toolchain, godebug, require, exclude, retract blocks are skipped during parse_go_mod",
+                },
+                {
+                    "construct": "active_goos_goarch_tag_evaluation",
+                    "reason": "unfiltered build-variant indexing indexes all .go files regardless of tag evaluation",
+                },
+                {
+                    "construct": "unimported_malformed_or_unsupported_manifest_rows",
+                    "reason": "malformed/unsafe_escape/version_qualified flags are recorded in parsed_declarations but only emit UnresolvedReference rows when matched by an import",
+                }
+            ]
+        })
+    }
+
+    #[test]
+    #[ignore]
+    fn ckpt2b1a_go_native_config_observation_cli() {
+        let ws_dir = std::env::var_os("JEV_GO_CONFIG_OBS_WORKSPACE_DIR")
+            .map(PathBuf::from)
+            .expect("JEV_GO_CONFIG_OBS_WORKSPACE_DIR must be set");
+        let out_dir = std::env::var_os("JEV_GO_CONFIG_OBS_OUT_DIR")
+            .map(PathBuf::from)
+            .expect("JEV_GO_CONFIG_OBS_OUT_DIR must be set");
+        fs::create_dir_all(&out_dir).expect("create out_dir");
+
+        let snap = scan_workspace_worktree_with_options(
+            &ws_dir,
+            &ScanHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_GO,
+                ..ScanOptions::default()
+            },
+        )
+        .expect("scan workspace");
+        let builder = GoGraphBuilder::build_full_from_map_with_manifests(&snap.sources, &snap.manifests)
+            .expect("build GoGraphBuilder");
+        let dirty_hex = hex::encode(snap.digest.dirty_sig);
+        let cfg_json =
+            export_go_builder_native_config_json(&builder, &snap.sources, &snap.manifests, Some(&dirty_hex));
+        fs::write(
+            out_dir.join("go_native_config_observation.json"),
+            serde_json::to_vec_pretty(&cfg_json).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            out_dir.join("go_native_config_graph_ir.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "availability": "available",
+                "execution_identity": cfg_json["execution_identity"],
+                "graph_ir": builder.graph(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ckpt2b1a_go_native_config_observation_controls() {
+        // 1. Valid go.work + go.mod local replace
+        let mut mans_ok = BTreeMap::new();
+        mans_ok.insert("go.work".to_string(), b"go 1.22\nuse ./app\nreplace example.com/ext => ./lib\n".to_vec());
+        mans_ok.insert("app/go.mod".to_string(), b"module example.com/app\n\ngo 1.22\n".to_vec());
+        let mut srcs_ok = BTreeMap::new();
+        srcs_ok.insert("lib/l.go".to_string(), b"package lib\nfunc L() {}\n".to_vec());
+        srcs_ok.insert("app/main.go".to_string(), b"package main\nimport \"example.com/ext\"\nfunc main() { ext.L() }\n".to_vec());
+        let b_ok = GoGraphBuilder::build_full_from_map_with_manifests(&srcs_ok, &mans_ok).unwrap();
+        let j_ok = export_go_builder_native_config_json(&b_ok, &srcs_ok, &mans_ok, None);
+        assert_eq!(j_ok["parsed_declarations"]["go_mod_manifests"][0]["malformed"], json!(false));
+        assert_eq!(j_ok["parsed_declarations"]["go_work_manifests"][0]["malformed"], json!(false));
+        assert_eq!(
+            j_ok["effective_resolution_outcomes"]["per_file_probed_targets"]["app/main.go"][0]["outcome"],
+            json!("positive")
+        );
+        assert_eq!(
+            j_ok["effective_resolution_outcomes"]["effective_imports_from_edges"].as_array().unwrap().len(),
+            1
+        );
+
+        // 2. Malformed go.mod WITHOUT matching import -> malformed=true in parsed_declarations, 0 UnresolvedReference rows
+        let mut mans_unimp = BTreeMap::new();
+        mans_unimp.insert("go.mod".to_string(), b"go 1.22\n".to_vec()); // missing module directive -> malformed=true
+        let mut srcs_unimp = BTreeMap::new();
+        srcs_unimp.insert("main.go".to_string(), b"package main\nfunc main() {}\n".to_vec());
+        let b_unimp = GoGraphBuilder::build_full_from_map_with_manifests(&srcs_unimp, &mans_unimp).unwrap();
+        let j_unimp = export_go_builder_native_config_json(&b_unimp, &srcs_unimp, &mans_unimp, None);
+        assert_eq!(j_unimp["parsed_declarations"]["go_mod_manifests"][0]["malformed"], json!(true));
+        assert!(b_unimp.graph().unresolved_references.is_empty());
+
+        // 3. Escaping go.work use + version-qualified replace + non-local non-version-qualified replace
+        let mut mans_bad = BTreeMap::new();
+        mans_bad.insert(
+            "go.work".to_string(),
+            b"go 1.22\nuse ../escape\nreplace example.com/vq v1.0.0 => ./lib\nreplace example.com/remote => example.com/other\n".to_vec(),
+        );
+        mans_bad.insert("go.mod".to_string(), b"module example.com/root\n\ngo 1.22\n".to_vec());
+        let mut srcs_bad = BTreeMap::new();
+        srcs_bad.insert("main.go".to_string(), b"package main\nimport \"example.com/vq\"\nfunc main() {}\n".to_vec());
+        let b_bad = GoGraphBuilder::build_full_from_map_with_manifests(&srcs_bad, &mans_bad).unwrap();
+        let j_bad = export_go_builder_native_config_json(&b_bad, &srcs_bad, &mans_bad, None);
+        assert_eq!(j_bad["parsed_declarations"]["go_work_manifests"][0]["uses"][0]["unsafe_escape"], json!(true));
+        let reps = j_bad["parsed_declarations"]["go_work_manifests"][0]["replaces"].as_array().unwrap();
+        assert_eq!(reps.len(), 1, "non-local non-version-qualified replace is not represented");
+        assert_eq!(reps[0]["version_qualified"], json!(true));
+        assert!(b_bad.graph().unresolved_references.iter().any(|u| matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
+
+        // 4. Conflicting same-tier replace -> AmbiguousTarget
+        let mut mans_amb = BTreeMap::new();
+        mans_amb.insert(
+            "go.mod".to_string(),
+            b"module example.com/amb\nreplace example.com/x => ./a\nreplace example.com/x => ./b\n".to_vec(),
+        );
+        let mut srcs_amb = BTreeMap::new();
+        srcs_amb.insert("main.go".to_string(), b"package main\nimport \"example.com/x\"\nfunc main() {}\n".to_vec());
+        let b_amb = GoGraphBuilder::build_full_from_map_with_manifests(&srcs_amb, &mans_amb).unwrap();
+        assert!(b_amb.graph().unresolved_references.iter().any(|u| matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })));
+    }
+}

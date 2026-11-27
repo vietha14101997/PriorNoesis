@@ -2021,6 +2021,40 @@ mod go_hydrated_observation_tests {
         })
     }
 
+    fn ensure_private_wt_dir(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn compute_source_inv_digest(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+    ) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"jev-source-inventory-v1\0");
+        for (rel, bytes) in sources {
+            let norm = rel.trim().replace('\\', "/");
+            let norm = norm.strip_prefix("./").unwrap_or(&norm);
+            h.update(b"S\0");
+            h.update(norm.as_bytes());
+            h.update(b"\0");
+            h.update(blake3::hash(bytes).as_bytes());
+        }
+        for (rel, bytes) in manifests {
+            let norm = rel.trim().replace('\\', "/");
+            let norm = norm.strip_prefix("./").unwrap_or(&norm);
+            h.update(b"M\0");
+            h.update(norm.as_bytes());
+            h.update(b"\0");
+            h.update(blake3::hash(bytes).as_bytes());
+        }
+        hex::encode(h.finalize().as_bytes())
+    }
+
     fn wal_aware_file_stat(path: &Path) -> Value {
         match fs::metadata(path) {
             Ok(m) => {
@@ -2193,40 +2227,173 @@ mod go_hydrated_observation_tests {
         };
 
         if action == "seed_persist" {
-            let pub_res = GraphPublisher::publish_worktree_with_full_options(
-                &ws_dir,
-                &graphs_dir,
-                &PublishOptions::default(),
-                &mut PublishHooks::default(),
-                scan_opts,
-                CachePolicy::Enabled,
-                IrCacheLimits::default(),
-                comm_policy,
+            let seed_via = std::env::var("JEV_HYDRATED_OBS_SEED_VIA")
+                .unwrap_or_else(|_| "direct_ir_cache_persist".to_string());
+            if seed_via == "graph_publisher" {
+                let pub_res = GraphPublisher::publish_worktree_with_full_options(
+                    &ws_dir,
+                    &graphs_dir,
+                    &PublishOptions::default(),
+                    &mut PublishHooks::default(),
+                    scan_opts,
+                    CachePolicy::Enabled,
+                    IrCacheLimits::default(),
+                    comm_policy,
+                )
+                .expect("seed_persist publish");
+                let layout = GraphPublisher::layout_for_worktree(&ws_dir, &graphs_dir).unwrap();
+                let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+                let guard = lock.acquire().unwrap();
+                let snap_info = inspect_logical_cache_snapshot(&layout, &guard);
+                let (logical_b3, physical_stats) = match snap_info {
+                    Some((b3, phys)) => (json!(b3), phys),
+                    None => (Value::Null, json!([])),
+                };
+                let manifest_json = json!({
+                    "schema_version": 2,
+                    "path_kind": "public_graph_publisher_seed",
+                    "action": action,
+                    "seed_mechanism": seed_via,
+                    "enabled_langs_mask": lang_mask,
+                    "community_policy": format!("{comm_policy:?}"),
+                    "producer_logical_snapshot_blake3": logical_b3,
+                    "physical_cache_artifacts_wal_aware": physical_stats,
+                    "load_outcome": format!("{:?}", pub_res.cache_stats.load_outcome),
+                    "write_status": format!("{:?}", pub_res.cache_stats.write_status),
+                    "reset_count": pub_res.cache_stats.reset_count,
+                });
+                fs::write(
+                    out_dir.join("hydrated_observation_manifest.json"),
+                    serde_json::to_vec_pretty(&manifest_json).unwrap(),
+                )
+                .unwrap();
+                return;
+            }
+
+            let snap = scan_workspace_worktree_with_options(&ws_dir, &ScanHooks::default(), scan_opts)
+                .expect("scan producer workspace");
+            let inv_digest = compute_source_inv_digest(&snap.sources, &snap.manifests);
+            let dirty_hex = hex::encode(snap.digest.dirty_sig);
+            let builder = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                &snap.sources,
+                &snap.manifests,
             )
-            .expect("seed_persist publish");
+            .expect("build producer WorkspaceGraphBuilder");
+            let comm_dec = decide_or_recompute_communities(
+                builder.graph(),
+                None,
+                comm_policy,
+                &LeidenConfig::default(),
+            )
+            .expect("producer decide_or_recompute_communities");
+            let deps_json = extract_builder_file_deps(&builder);
+
             let layout = GraphPublisher::layout_for_worktree(&ws_dir, &graphs_dir).unwrap();
+            ensure_private_wt_dir(&layout.worktree_dir);
+            let compat_key = IrCacheCompatKey::current_for_worktree(
+                &layout.worktree_id,
+                lang_mask,
+                RESOLUTION_PROFILE_ID_V1,
+            );
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
+            let write_status = IrCache::persist_snapshot(
+                &layout,
+                &guard,
+                &compat_key,
+                &builder,
+                1,
+                &dirty_hex,
+                Some(&comm_dec.cache_state),
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+                false,
+            )
+            .expect("direct IrCache::persist_snapshot");
+            assert_eq!(write_status, CacheWriteStatus::Written);
+
             let snap_info = inspect_logical_cache_snapshot(&layout, &guard);
             let (logical_b3, physical_stats) = match snap_info {
                 Some((b3, phys)) => (json!(b3), phys),
                 None => (Value::Null, json!([])),
             };
-            let manifest_json = json!({
-                "schema_version": 2,
-                "path_kind": "crate_internal_ir_cache_seed",
-                "action": action,
-                "enabled_langs_mask": lang_mask,
-                "community_policy": format!("{comm_policy:?}"),
-                "producer_logical_snapshot_blake3": logical_b3,
-                "physical_cache_artifacts_wal_aware": physical_stats,
-                "load_outcome": format!("{:?}", pub_res.cache_stats.load_outcome),
-                "write_status": format!("{:?}", pub_res.cache_stats.write_status),
-                "reset_count": pub_res.cache_stats.reset_count,
-            });
+            let prod_exec_id = hex::encode(
+                &blake3::hash(
+                    format!("producer:{}:{}:{:?}:{inv_digest}", layout.worktree_id, lang_mask, comm_policy)
+                        .as_bytes(),
+                )
+                .as_bytes()[..16],
+            );
+
             fs::write(
                 out_dir.join("hydrated_observation_manifest.json"),
-                serde_json::to_vec_pretty(&manifest_json).unwrap(),
+                serde_json::to_vec_pretty(&json!({
+                    "schema_version": 2,
+                    "execution_identity": {
+                        "execution_id": prod_exec_id,
+                        "observation_mode": "cache_producer_direct",
+                        "graph_origin": "workspace_full_build_direct_persist",
+                        "source_inventory_digest_blake3": inv_digest,
+                        "dirty_sig_hex": dirty_hex,
+                        "enabled_langs_mask": lang_mask,
+                        "cache_policy": "Enabled",
+                        "community_policy": format!("{comm_policy:?}"),
+                    },
+                    "path_kind": "crate_internal_ir_cache_direct_producer",
+                    "action": action,
+                    "seed_mechanism": "direct_ir_cache_persist",
+                    "producer_source_inventory_digest_blake3": inv_digest,
+                    "producer_dirty_sig_hex": dirty_hex,
+                    "producer_logical_snapshot_blake3": logical_b3,
+                    "physical_cache_artifacts_wal_aware": physical_stats,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                out_dir.join("producer_graph_ir.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "schema_version": 2,
+                    "availability": "available",
+                    "graph_ir": builder.graph(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                out_dir.join("producer_community_state.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "schema_version": 2,
+                    "availability": "available",
+                    "recomputed": comm_dec.recomputed,
+                    "edge_delta": comm_dec.edge_delta,
+                    "baseline_edges": comm_dec.baseline_edges,
+                    "assignment": comm_assignment_to_json(&comm_dec.assignment),
+                    "cache_state": comm_state_to_json(&comm_dec.cache_state),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                out_dir.join("producer_file_deps.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "schema_version": 2,
+                    "availability": "available",
+                    "deps": deps_json,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                out_dir.join("producer_telemetry.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "schema_version": 2,
+                    "availability": "available",
+                    "write_status": format!("{write_status:?}"),
+                    "files_indexed": builder.graph().files.len(),
+                    "producer_logical_snapshot_blake3": logical_b3,
+                }))
+                .unwrap(),
             )
             .unwrap();
             return;
@@ -2386,6 +2553,11 @@ mod go_hydrated_observation_tests {
             None => (Value::Null, json!([])),
         };
 
+        let post_scan = scan_workspace_worktree_with_options(&ws_dir, &ScanHooks::default(), scan_opts).ok();
+        let consumer_inv = post_scan
+            .as_ref()
+            .map(|s| compute_source_inv_digest(&s.sources, &s.manifests));
+
         fs::write(
             out_dir.join("hydrated_observation_manifest.json"),
             serde_json::to_vec_pretty(&json!({
@@ -2394,13 +2566,15 @@ mod go_hydrated_observation_tests {
                     "execution_id": exec_id_str,
                     "observation_mode": "hydrated_in_memory",
                     "graph_origin": "ir_cache_hydrate",
+                    "source_inventory_digest_blake3": consumer_inv,
                     "enabled_langs_mask": lang_mask,
                     "cache_policy": "Enabled",
                     "community_policy": format!("{comm_policy:?}"),
                     "mutation_sequence": mut_seq,
                 },
-                "path_kind": "crate_internal_ir_cache_hydration",
+                "path_kind": "crate_internal_ir_cache_consumer",
                 "action": action,
+                "consumer_source_inventory_digest_blake3": consumer_inv,
                 "consumer_pre_logical_snapshot_blake3": pre_b3,
                 "consumer_post_logical_snapshot_blake3": post_b3,
                 "pre_physical_cache_artifacts_wal_aware": pre_phys,
@@ -2644,6 +2818,83 @@ mod go_hydrated_observation_tests {
         let fresh_s4 = detect_communities(ref_s4.graph(), &LeidenConfig::default()).unwrap();
         assert_eq!(hyd_s4_dec.assignment, fresh_s4);
         let _ = &mut ref_s1;
+    }
+
+    #[test]
+    fn ckpt2b1a_go_direct_producer_to_hydrate_only_and_hydrate_update_controls() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        fs::create_dir_all(ws.join("pkg")).unwrap();
+        fs::write(ws.join("go.mod"), b"module example.com/prod\n\ngo 1.22\n").unwrap();
+        fs::write(ws.join("pkg/a.go"), b"package pkg\nfunc Alpha() int { return 1 }\n").unwrap();
+        fs::write(ws.join("main.go"), b"package main\nimport \"example.com/prod/pkg\"\nfunc main() { _ = pkg.Alpha() }\n").unwrap();
+
+        let scan_opts = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..ScanOptions::default() };
+        let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), scan_opts).unwrap();
+        let prod_builder = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&snap.sources, &snap.manifests).unwrap();
+        let prod_dec = decide_or_recompute_communities(prod_builder.graph(), None, CommunityPolicy::default(), &LeidenConfig::default()).unwrap();
+
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        ensure_private_wt_dir(&layout.worktree_dir);
+        let compat = IrCacheCompatKey::current_for_worktree(&layout.worktree_id, LANG_MASK_GO, RESOLUTION_PROFILE_ID_V1);
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let ws_res = IrCache::persist_snapshot(
+            &layout,
+            &guard,
+            &compat,
+            &prod_builder,
+            1,
+            &hex::encode(snap.digest.dirty_sig),
+            Some(&prod_dec.cache_state),
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+            false,
+        ).unwrap();
+        assert_eq!(ws_res, CacheWriteStatus::Written);
+        let (prod_b3, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
+
+        // A: Producer -> hydrate_only
+        let (con_b3_a, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
+        assert_eq!(prod_b3, con_b3_a);
+        let (hyd_a_opt, hyd_a_comm, out_a, rst_a) = IrCache::load_and_hydrate(&layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled).unwrap();
+        assert_eq!(out_a, CacheLoadOutcome::Hit);
+        assert_eq!(rst_a, 0);
+        let hyd_a = hyd_a_opt.unwrap();
+        assert_eq!(hyd_a.graph(), prod_builder.graph());
+        assert_eq!(hyd_a_comm.as_ref(), Some(&prod_dec.cache_state));
+
+        // B: Producer -> hydrate_and_update
+        let (hyd_b_opt, hyd_b_comm, out_b, rst_b) = IrCache::load_and_hydrate(&layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled).unwrap();
+        assert_eq!(out_b, CacheLoadOutcome::Hit);
+        assert_eq!(rst_b, 0);
+        let mut hyd_b = hyd_b_opt.unwrap();
+        assert_eq!(hyd_b.graph(), prod_builder.graph());
+        let new_a = b"package pkg\nfunc Alpha() int { return 77 }\n".to_vec();
+        fs::write(ws.join("pkg/a.go"), &new_a).unwrap();
+        let rep = hyd_b.apply_changes(&BTreeMap::from([("pkg/a.go".to_string(), new_a)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(rep.parsed_file_count, 1);
+        let ref_after = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd_b.graph(), ref_after.graph());
+        let dec_after = decide_or_recompute_communities(hyd_b.graph(), hyd_b_comm.as_ref(), CommunityPolicy::default(), &LeidenConfig::default()).unwrap();
+        assert!(!dec_after.recomputed);
+        let scan_after = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), scan_opts).unwrap();
+        let ws_after = IrCache::persist_snapshot(
+            &layout,
+            &guard,
+            &compat,
+            &hyd_b,
+            2,
+            &hex::encode(scan_after.digest.dirty_sig),
+            Some(&dec_after.cache_state),
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+            false,
+        ).unwrap();
+        assert_eq!(ws_after, CacheWriteStatus::Written);
+        let (post_b3, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
+        assert_ne!(post_b3, prod_b3);
     }
 }
 

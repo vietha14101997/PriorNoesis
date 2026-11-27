@@ -1895,6 +1895,12 @@ func init() {}
         &LeidenConfig::default(),
     )
     .unwrap();
+    let pred_m2 = go_eval_harness::capture_incremental_predecessor(
+        &ws_b,
+        &inc_srcs,
+        &inc_mans,
+        CommunityPolicy::default(),
+    );
     let added = b"package pkg\nfunc Extra() int { return Target() }\n".to_vec();
     inc_srcs.insert("pkg/extra.go".to_string(), added.clone());
     let inc_rep = ws_b
@@ -1914,6 +1920,7 @@ func init() {}
     .unwrap();
     let out_m2 = TempDir::new().unwrap();
     let sum_m2 = go_eval_harness::export_incremental_observation(
+        &pred_m2,
         &ws_b,
         &inc_rep,
         &d1,
@@ -1924,7 +1931,19 @@ func init() {}
         out_m2.path(),
         Some("test_m2"),
     );
-    assert_eq!(sum_m2.files_written.len(), 6);
+    assert_eq!(sum_m2.files_written.len(), 8);
+    let pre_ir_m2: Value =
+        serde_json::from_slice(&fs::read(out_m2.path().join("pre_update_graph_ir.json")).unwrap())
+            .unwrap();
+    assert_eq!(pre_ir_m2["graph_ir"], serde_json::to_value(&pred_m2.pre_graph_ir).unwrap());
+    let tel_m2: Value = serde_json::from_slice(
+        &fs::read(out_m2.path().join("incremental_and_cache_telemetry.json")).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        tel_m2["pre_source_inventory_digest_blake3"],
+        tel_m2["post_source_inventory_digest_blake3"]
+    );
 
     // Mode 3 (external boundary): hydrated_external_unavailable
     let out_m3 = TempDir::new().unwrap();
@@ -2162,13 +2181,12 @@ fn ckpt2b1a_neutral_go_eval_export_cli() {
                 &snap.manifests,
             )
             .expect("build initial");
-            let d0 = jev_graph::leiden::decide_or_recompute_communities(
-                builder.graph(),
-                None,
+            let pred = go_eval_harness::capture_incremental_predecessor(
+                &builder,
+                &snap.sources,
+                &snap.manifests,
                 CommunityPolicy::default(),
-                &LeidenConfig::default(),
-            )
-            .unwrap();
+            );
             let mut upd = BTreeMap::new();
             let mut rem = BTreeSet::new();
             let mut mut_seq = Vec::new();
@@ -2195,12 +2213,13 @@ fn ckpt2b1a_neutral_go_eval_export_cli() {
                 .unwrap();
             let d1 = jev_graph::leiden::decide_or_recompute_communities(
                 builder.graph(),
-                Some(&d0.cache_state),
+                Some(&pred.pre_community_decision.cache_state),
                 CommunityPolicy::default(),
                 &LeidenConfig::default(),
             )
             .unwrap();
             go_eval_harness::export_incremental_observation(
+                &pred,
                 &builder,
                 &rep,
                 &d1,
@@ -2258,7 +2277,161 @@ fn ckpt2b1a_neutral_go_eval_export_cli() {
                 None,
             )
         }
+        "fingerprint_verify" => {
+            let spec_path = std::env::var_os("JEV_GO_VERIFY_SPEC_JSON")
+                .map(PathBuf::from)
+                .expect("JEV_GO_VERIFY_SPEC_JSON must be set for fingerprint_verify mode");
+            let raw: Value = serde_json::from_slice(&fs::read(spec_path).unwrap()).unwrap();
+            let cases: Vec<go_eval_harness::FingerprintVerifyCase> = raw
+                .as_array()
+                .expect("verify spec must be JSON array")
+                .iter()
+                .map(|item| go_eval_harness::FingerprintVerifyCase {
+                    case_id: item["case_id"].as_str().unwrap().to_string(),
+                    rel_path: item["rel_path"].as_str().unwrap().to_string(),
+                    symbol_hint: item["symbol_hint"].as_str().unwrap().to_string(),
+                    before_bytes: item["before_source"].as_str().unwrap().as_bytes().to_vec(),
+                    after_bytes: item["after_source"].as_str().unwrap().as_bytes().to_vec(),
+                    extra_before_files: BTreeMap::new(),
+                    extra_after_files: BTreeMap::new(),
+                })
+                .collect();
+            let sum = go_eval_harness::export_fingerprint_and_anchor_verification(
+                &cases,
+                &out_dir,
+                None,
+            );
+            assert_eq!(sum.files_written.len(), 1);
+            return;
+        }
         other => panic!("unsupported JEV_GO_EVAL_MODE: {other}"),
     };
-    assert_eq!(summary.files_written.len(), 6);
+    let expected_count = if mode == "incremental" { 8 } else { 6 };
+    assert_eq!(summary.files_written.len(), expected_count);
+}
+
+#[test]
+fn ckpt2b1a_go_fingerprint_and_anchor_verification_controls() {
+    let cases = vec![
+        go_eval_harness::FingerprintVerifyCase {
+            case_id: "comment_and_formatting".to_string(),
+            rel_path: "pkg/a.go".to_string(),
+            symbol_hint: "Compute".to_string(),
+            before_bytes: b"package pkg\nfunc Compute(x int) int {\n\treturn x + 1\n}\n".to_vec(),
+            after_bytes: b"package pkg\n// irrelevant comment\nfunc Compute(  x int ) int {\n\treturn x + 1 // trailing\n}\n".to_vec(),
+            extra_before_files: BTreeMap::new(),
+            extra_after_files: BTreeMap::new(),
+        },
+        go_eval_harness::FingerprintVerifyCase {
+            case_id: "meaningful_ast_change".to_string(),
+            rel_path: "pkg/a.go".to_string(),
+            symbol_hint: "Compute".to_string(),
+            before_bytes: b"package pkg\nfunc Compute(x int) int { return x + 1 }\n".to_vec(),
+            after_bytes: b"package pkg\nfunc Compute(x int) int { return x + 2 }\n".to_vec(),
+            extra_before_files: BTreeMap::new(),
+            extra_after_files: BTreeMap::new(),
+        },
+        go_eval_harness::FingerprintVerifyCase {
+            case_id: "symbol_directive_change".to_string(),
+            rel_path: "pkg/d.go".to_string(),
+            symbol_hint: "Hot".to_string(),
+            before_bytes: b"package pkg\n//go:noinline\nfunc Hot() int { return 1 }\n".to_vec(),
+            after_bytes: b"package pkg\n//go:nosplit\nfunc Hot() int { return 1 }\n".to_vec(),
+            extra_before_files: BTreeMap::new(),
+            extra_after_files: BTreeMap::new(),
+        },
+        go_eval_harness::FingerprintVerifyCase {
+            case_id: "file_build_constraint_change".to_string(),
+            rel_path: "pkg/b.go".to_string(),
+            symbol_hint: "Plat".to_string(),
+            before_bytes: b"//go:build linux\npackage pkg\nfunc Plat() int { return 1 }\n".to_vec(),
+            after_bytes: b"//go:build darwin\npackage pkg\nfunc Plat() int { return 1 }\n".to_vec(),
+            extra_before_files: BTreeMap::new(),
+            extra_after_files: BTreeMap::new(),
+        },
+        go_eval_harness::FingerprintVerifyCase {
+            case_id: "parse_error_intact_sibling".to_string(),
+            rel_path: "pkg/p.go".to_string(),
+            symbol_hint: "Ok".to_string(),
+            before_bytes: b"package pkg\nfunc Ok() int { return 1 }\n".to_vec(),
+            after_bytes: b"package pkg\nfunc Ok() int { return 1 }\nfunc Broken( {\n".to_vec(),
+            extra_before_files: BTreeMap::new(),
+            extra_after_files: BTreeMap::new(),
+        },
+        go_eval_harness::FingerprintVerifyCase {
+            case_id: "parse_error_in_target".to_string(),
+            rel_path: "pkg/p2.go".to_string(),
+            symbol_hint: "Ok".to_string(),
+            before_bytes: b"package pkg\nfunc Ok() int { return 1 }\n".to_vec(),
+            after_bytes: b"package pkg\nfunc Ok() int { return \n".to_vec(),
+            extra_before_files: BTreeMap::new(),
+            extra_after_files: BTreeMap::new(),
+        },
+        go_eval_harness::FingerprintVerifyCase {
+            case_id: "snapshot_ordinal_only_init".to_string(),
+            rel_path: "pkg/i.go".to_string(),
+            symbol_hint: "init".to_string(),
+            before_bytes: b"package pkg\nfunc init() {}\n".to_vec(),
+            after_bytes: b"package pkg\nfunc init() {}\n".to_vec(),
+            extra_before_files: BTreeMap::new(),
+            extra_after_files: BTreeMap::new(),
+        },
+    ];
+    let out = TempDir::new().unwrap();
+    let sum = go_eval_harness::export_fingerprint_and_anchor_verification(
+        &cases,
+        out.path(),
+        Some("verify_ctrl"),
+    );
+    assert_eq!(sum.files_written, vec!["fingerprint_and_anchor_verification.json"]);
+    let doc: Value = serde_json::from_slice(
+        &fs::read(out.path().join("fingerprint_and_anchor_verification.json")).unwrap(),
+    )
+    .unwrap();
+    let arr = doc["cases"].as_array().unwrap();
+    assert_eq!(arr[0]["anchor_verify_against_after"]["anchor_state"], json!("ANCHOR_UNCHANGED"));
+    assert_ne!(arr[0]["before_native_state"]["body_fp"], arr[0]["after_native_state"]["body_fp"]);
+    assert_eq!(arr[1]["anchor_verify_against_after"]["anchor_state"], json!("CODE_MODIFIED_SINCE_SAVED"));
+    assert_eq!(arr[2]["anchor_verify_against_after"]["anchor_state"], json!("CODE_MODIFIED_SINCE_SAVED"));
+    assert_eq!(arr[3]["anchor_verify_against_after"]["anchor_state"], json!("ANCHOR_UNCHANGED"));
+    assert_ne!(
+        arr[3]["before_native_state"]["file_resolution_fp"],
+        arr[3]["after_native_state"]["file_resolution_fp"]
+    );
+    assert_eq!(arr[4]["anchor_verify_against_after"]["anchor_state"], json!("ANCHOR_UNCHANGED"));
+    assert_eq!(arr[5]["anchor_verify_against_after"]["anchor_state"], json!("VERIFICATION_UNAVAILABLE"));
+    assert_eq!(arr[6]["anchor_build_from_before"]["status"], json!("error"));
+    assert_eq!(arr[6]["anchor_verify_against_after"]["anchor_state"], json!("AMBIGUOUS_TARGET"));
+    assert!(arr[6]["before_native_state"]["ast_v2_fp"].is_string());
+}
+
+#[test]
+fn ckpt2b1a_structured_unresolved_multiplicity_and_mode_schemas() {
+    let mut ir = GraphIr::default();
+    ir.unresolved_references.insert(jev_graph::UnresolvedReference {
+        file: "pkg/a.go".to_string(),
+        enclosing_symbol: Some("pkg/a.go::F#function".to_string()),
+        line: 10,
+        kind: UnresolvedRefKind::Call,
+        raw_target: "X".to_string(),
+        reason: UnresolvedRefReason::AmbiguousTarget {
+            candidates: vec!["a::X".to_string(), "b::X".to_string()],
+        },
+    });
+    ir.unresolved_references.insert(jev_graph::UnresolvedReference {
+        file: "pkg/a.go".to_string(),
+        enclosing_symbol: Some("pkg/a.go::F#function".to_string()),
+        line: 10,
+        kind: UnresolvedRefKind::Call,
+        raw_target: "X".to_string(),
+        reason: UnresolvedRefReason::AmbiguousTarget {
+            candidates: vec!["c::X".to_string(), "d::X".to_string()],
+        },
+    });
+    assert_eq!(ir.unresolved_references.len(), 2);
+    let sidecar = go_eval_harness::build_semantic_sidecar(&ir);
+    let unres = sidecar["unresolved"].as_array().unwrap();
+    assert_eq!(unres.len(), 2);
+    assert_ne!(unres[0]["reason_raw"], unres[1]["reason_raw"]);
+    assert_ne!(unres[0]["candidates"], unres[1]["candidates"]);
 }
