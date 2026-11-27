@@ -3683,7 +3683,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 4);
+                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 5);
             }
             other => panic!("expected Published upgrade from v2->v3, got {other:?}"),
         }
@@ -4128,15 +4128,15 @@ mod checkpoint_d_w3_tests {
             "planted v3 snapshot must omit JS/JSX Inherits edge before rebuild"
         );
 
-        // 5. Publish with UNCHANGED source bytes -> must NOT reuse v3 snapshot, must reset v3 cache, must publish v4
+        // 5. Publish with UNCHANGED source bytes -> must NOT reuse v3 snapshot, must reset v3 cache, must publish v5
         let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
         match res.outcome {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(manifest.builder_semantics_ver, 4);
+                assert_eq!(manifest.builder_semantics_ver, 5);
             }
-            other => panic!("expected Published upgrade from stale v3->v4, got {other:?}"),
+            other => panic!("expected Published upgrade from stale v3->v5, got {other:?}"),
         }
         assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::IncompatibleReset);
         assert_eq!(res.cache_stats.reset_count, 1);
@@ -4149,12 +4149,420 @@ mod checkpoint_d_w3_tests {
             view.outgoing_edges(sub_node.id)
                 .iter()
                 .any(|e| e.dst == base_node.id && e.relation == jev_graph::RelationKind::Inherits),
-            "rebuilt v4 snapshot must include JS/JSX Inherits edge"
+            "rebuilt snapshot must include JS/JSX Inherits edge"
         );
 
         // Subsequent publish with unchanged bytes reuses gen-2
         let res2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
         assert!(matches!(res2.outcome, PublishOutcome::ReusedExisting { generation_id: 2, .. }));
+    }
+
+    fn query_sqlite_i64(db_path: &std::path::Path, sql: &str) -> i64 {
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); print(c.execute(sys.argv[2]).fetchone()[0]); c.close()")
+            .arg(db_path)
+            .arg(sql)
+            .output()
+            .expect("spawn python3 sqlite3");
+        assert!(
+            out.status.success(),
+            "sqlite3 query failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    fn seed_rust_trait_impl_v4_workspace(ws: &std::path::Path) {
+        write_file(
+            ws,
+            "rs/Cargo.toml",
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(ws, "rs/src/lib.rs", b"pub mod a;\npub mod b;\npub mod c;\n");
+        write_file(
+            ws,
+            "rs/src/a.rs",
+            b"pub struct Foo;\npub fn helper() -> i32 { 1 }\n",
+        );
+        write_file(
+            ws,
+            "rs/src/b.rs",
+            b"use crate::a::Foo;\npub trait LocalTrait {}\n// shift impl line\n\nimpl LocalTrait for Foo {}\n",
+        );
+        write_file(
+            ws,
+            "rs/src/c.rs",
+            b"use crate::a::helper;\npub fn run() -> i32 { helper() }\n",
+        );
+    }
+
+    /// Plants a CONSTRUCTED modern valid semantics-4 snapshot & deliberately downgraded
+    /// `ir_cache.sqlite` (`builder_semantics_ver = 4`, keeping modern schema/blobs), distinct
+    /// from genuine historical `3e6818e` cache contents.
+    fn plant_constructed_v4_rust_trait_impl_state(
+        ws: &std::path::Path,
+        graphs: &std::path::Path,
+    ) -> jev_storage::GraphWorktreeLayout {
+        let layout = GraphPublisher::layout_for_worktree(ws, graphs).unwrap();
+        let r0 = GraphPublisher::publish_worktree(ws, graphs, &PublishOptions::default()).unwrap();
+        let live_manifest = match r0.outcome {
+            PublishOutcome::Published { manifest, .. } => manifest,
+            other => panic!("expected initial Published, got {other:?}"),
+        };
+        let live_dirty_bytes = hex::decode(&live_manifest.dirty_sig_hex).unwrap();
+        let mut live_dirty_sig = [0u8; 16];
+        live_dirty_sig.copy_from_slice(&live_dirty_bytes);
+        let mut live_git_oid = [0u8; 32];
+        if !live_manifest.git_head_oid_hex.is_empty() {
+            let oid_bytes = hex::decode(&live_manifest.git_head_oid_hex).unwrap();
+            live_git_oid[..oid_bytes.len()].copy_from_slice(&oid_bytes);
+        }
+
+        let mut stale_ir = WorkspaceGraphBuilder::build_full_from_dir(ws).unwrap().into_graph();
+        let target_edge = stale_ir
+            .edges
+            .iter()
+            .find(|e| {
+                e.src == "rs/src/a.rs::Foo#struct"
+                    && e.dst == "rs/src/b.rs::LocalTrait#trait"
+                    && e.relation == jev_graph::RelationKind::Inherits
+                    && e.provenance.site_file == "rs/src/b.rs"
+            })
+            .expect("live RustTraitImpl Inherits edge")
+            .clone();
+        assert_eq!(target_edge.provenance.site_line, 5);
+        assert!(stale_ir.edges.remove(&target_edge));
+        let mut stale_edge = target_edge;
+        stale_edge.provenance.site_line = 3;
+        assert!(stale_ir.edges.insert(stale_edge));
+        stale_ir.validate_invariants().unwrap();
+
+        let meta_v4 = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: live_manifest.git_oid_len,
+            git_head_oid: live_git_oid,
+            dirty_sig: live_dirty_sig,
+            built_at_unix: live_manifest.built_at_unix,
+        };
+        let snap_v4 = jev_graph::compile_graph_ir_to_csr(&stale_ir, meta_v4).unwrap();
+        let (bytes_v4, hdr_v4) = jev_graph::serialize_framed_snapshot(&snap_v4).unwrap();
+        let snap_path1 = layout.snapshot_path(1);
+        fs::set_permissions(&snap_path1, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&snap_path1, &bytes_v4).unwrap();
+        fs::set_permissions(&snap_path1, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let m_v4 = GraphManifest {
+            schema_version: 1,
+            generation_id: 1,
+            snapshot_file: "snapshots/gen-000001.jev".to_string(),
+            format_version: JEVIDX_FORMAT_VERSION,
+            abi_flags: CURRENT_ABI_FLAGS,
+            builder_semantics_ver: 4,
+            payload_blake3: hex::encode(hdr_v4.payload_blake3),
+            git_oid_len: live_manifest.git_oid_len,
+            git_head_oid_hex: live_manifest.git_head_oid_hex,
+            dirty_sig_hex: live_manifest.dirty_sig_hex,
+            built_at_unix: hdr_v4.built_at_unix,
+            file_count: snap_v4.files.len() as u32,
+            node_count: snap_v4.nodes.len() as u32,
+            edge_count: snap_v4.out_edges.len() as u32,
+            ast_coverage_bps: hdr_v4.ast_coverage_bps,
+        };
+        fs::write(&layout.manifest_file, m_v4.to_bounded_json_bytes().unwrap()).unwrap();
+        fs::set_permissions(&layout.manifest_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        exec_sqlite_batch(
+            &layout.ir_cache_file,
+            "UPDATE cache_meta SET builder_semantics_ver = 4 WHERE id = 1;",
+        );
+        layout
+    }
+
+    #[test]
+    fn p2a6_ws4_d1_v4_to_v5_constructed_rust_trait_impl_upgrade() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_rust_trait_impl_v4_workspace(&ws);
+
+        // Constructed representative semantics-4 fixture (metadata deliberately downgraded
+        // on a modern valid ir_cache.sqlite; distinct from genuine historical 3e6818e cache).
+        let layout = plant_constructed_v4_rust_trait_impl_state(&ws, &graphs);
+
+        // Pre-upgrade v4 snapshot is structurally readable and exhibits stale source_line == 3
+        let view_v4 = OwnedCsrView::open_latest(&layout).unwrap();
+        let foo_v4 = view_v4.lookup_symbol("rs/src/a.rs::Foo#struct").expect("Foo v4");
+        let trait_v4 = view_v4.lookup_symbol("rs/src/b.rs::LocalTrait#trait").expect("LocalTrait v4");
+        assert!(
+            view_v4.outgoing_compact_edges(foo_v4.id).iter().any(|e| {
+                e.target_node == trait_v4.id.0
+                    && e.relation == jev_graph::RelationKind::Inherits
+                    && e.source_line == 3
+            }),
+            "planted v4 snapshot must carry stale source_line == 3 before upgrade"
+        );
+
+        // Unchanged-source publish must reject v4 reuse, reset v4 cache, and upgrade gen-1 -> gen-2 (v5)
+        let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        match res.outcome {
+            PublishOutcome::Published { generation_id, manifest } => {
+                assert_eq!(generation_id, 2);
+                assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
+                assert_eq!(manifest.builder_semantics_ver, 5);
+                assert_eq!(manifest.format_version, JEVIDX_FORMAT_VERSION);
+                assert_eq!(manifest.abi_flags, CURRENT_ABI_FLAGS);
+            }
+            other => panic!("expected Published upgrade from v4->v5, got {other:?}"),
+        }
+        assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(res.cache_stats.reset_count, 1);
+        assert_eq!(res.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
+        assert_eq!(res.durability, DurabilityStatus::Confirmed);
+        assert!(layout.snapshot_path(1).exists(), "gen-1 preserved per keep_recent=2");
+        assert_eq!(
+            query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
+            5
+        );
+        assert_eq!(
+            query_sqlite_i64(&layout.ir_cache_file, "SELECT last_generation_id FROM cache_meta WHERE id = 1"),
+            2
+        );
+
+        let view_v5 = OwnedCsrView::open_latest(&layout).unwrap();
+        let foo_v5 = view_v5.lookup_symbol("rs/src/a.rs::Foo#struct").expect("Foo v5");
+        let trait_v5 = view_v5.lookup_symbol("rs/src/b.rs::LocalTrait#trait").expect("LocalTrait v5");
+        assert!(
+            view_v5.outgoing_compact_edges(foo_v5.id).iter().any(|e| {
+                e.target_node == trait_v5.id.0
+                    && e.relation == jev_graph::RelationKind::Inherits
+                    && e.source_line == 5
+            }),
+            "upgraded v5 snapshot must restore source_line == 5"
+        );
+        assert!(
+            !view_v5.outgoing_compact_edges(foo_v5.id).iter().any(|e| {
+                e.target_node == trait_v5.id.0
+                    && e.relation == jev_graph::RelationKind::Inherits
+                    && e.source_line == 3
+            }),
+            "stale source_line == 3 must not survive v5 rebuild"
+        );
+
+        let res2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        assert!(matches!(res2.outcome, PublishOutcome::ReusedExisting { generation_id: 2, .. }));
+    }
+
+    #[test]
+    fn p2a6_ws4_d1_v4_incompatible_active_reader_and_writer_recovery() {
+        let _guard = super::PARSE_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Child, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let py_script = r#"
+import select, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+c.execute(sys.argv[2])
+ver = c.execute("SELECT builder_semantics_ver FROM cache_meta WHERE id = 1").fetchone()[0]
+print(f"READY:{ver}", flush=True)
+while True:
+    r, _, _ = select.select([sys.stdin], [], [], 10.0)
+    if not r:
+        sys.stderr.write("timeout waiting for command\n")
+        c.execute("ROLLBACK")
+        c.close()
+        sys.exit(2)
+    line = sys.stdin.readline().strip()
+    if line == "CHECK":
+        v2 = c.execute("SELECT builder_semantics_ver FROM cache_meta WHERE id = 1").fetchone()[0]
+        print(f"STILL:{v2}", flush=True)
+    elif line == "RELEASE" or line == "":
+        c.execute("ROLLBACK")
+        c.close()
+        print("DONE", flush=True)
+        break
+"#;
+
+        // C1: Genuine active external WAL read transaction
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws_c1");
+            let graphs = tmp.path().join("graphs_c1");
+            seed_rust_trait_impl_v4_workspace(&ws);
+            let layout = plant_constructed_v4_rust_trait_impl_state(&ws, &graphs);
+            let meta_before = fs::metadata(&layout.ir_cache_file).unwrap();
+            let dev_ino_before = (meta_before.dev(), meta_before.ino());
+
+            let child = Command::new("python3")
+                .arg("-c")
+                .arg(py_script)
+                .arg(&layout.ir_cache_file)
+                .arg("BEGIN")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut guard = ChildGuard(Some(child));
+            let c_ref = guard.0.as_mut().unwrap();
+            let mut reader = BufReader::new(c_ref.stdout.take().unwrap());
+            let mut stdin = c_ref.stdin.take().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "READY:4");
+
+            let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert!(matches!(
+                res.outcome,
+                PublishOutcome::Published { generation_id: 2, ref manifest }
+                    if manifest.builder_semantics_ver == 5
+            ));
+            assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::UnsafeResetBypass);
+            assert_eq!(res.cache_stats.reset_count, 0);
+            assert_eq!(res.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
+            assert_eq!(res.durability, DurabilityStatus::Confirmed);
+
+            let meta_after = fs::metadata(&layout.ir_cache_file).unwrap();
+            assert_eq!((meta_after.dev(), meta_after.ino()), dev_ino_before);
+
+            let view_v5 = OwnedCsrView::open_latest(&layout).unwrap();
+            let foo = view_v5.lookup_symbol("rs/src/a.rs::Foo#struct").unwrap();
+            let tr = view_v5.lookup_symbol("rs/src/b.rs::LocalTrait#trait").unwrap();
+            assert!(view_v5.outgoing_compact_edges(foo.id).iter().any(|e| {
+                e.target_node == tr.id.0 && e.relation == jev_graph::RelationKind::Inherits && e.source_line == 5
+            }));
+
+            writeln!(stdin, "CHECK").unwrap();
+            stdin.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "STILL:4", "open WAL read tx must retain v4 snapshot");
+
+            writeln!(stdin, "RELEASE").unwrap();
+            stdin.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "DONE");
+            let status = guard.0.take().unwrap().wait().unwrap();
+            assert!(status.success());
+
+            // Post-release non-reuse publish (source edit) proves compatible Hit on preserved DB
+            write_file(
+                &ws,
+                "rs/src/c.rs",
+                b"use crate::a::helper;\npub fn run() -> i32 { helper() + 1 }\n",
+            );
+            let res_post = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert!(matches!(res_post.outcome, PublishOutcome::Published { generation_id: 3, .. }));
+            assert_eq!(res_post.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(res_post.cache_stats.reset_count, 0);
+            assert_eq!(res_post.cache_stats.files_reparsed, 1);
+            assert_eq!(res_post.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
+            let meta_post = fs::metadata(&layout.ir_cache_file).unwrap();
+            assert_eq!((meta_post.dev(), meta_post.ino()), dev_ino_before);
+            assert_eq!(
+                query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
+                5
+            );
+        }
+
+        // C2: Genuine active external BEGIN IMMEDIATE write transaction
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws_c2");
+            let graphs = tmp.path().join("graphs_c2");
+            seed_rust_trait_impl_v4_workspace(&ws);
+            let layout = plant_constructed_v4_rust_trait_impl_state(&ws, &graphs);
+            let meta_before = fs::metadata(&layout.ir_cache_file).unwrap();
+            let dev_ino_before = (meta_before.dev(), meta_before.ino());
+
+            let child = Command::new("python3")
+                .arg("-c")
+                .arg(py_script)
+                .arg(&layout.ir_cache_file)
+                .arg("BEGIN IMMEDIATE")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut guard = ChildGuard(Some(child));
+            let c_ref = guard.0.as_mut().unwrap();
+            let mut reader = BufReader::new(c_ref.stdout.take().unwrap());
+            let mut stdin = c_ref.stdin.take().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "READY:4");
+
+            let res = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert!(matches!(
+                res.outcome,
+                PublishOutcome::Published { generation_id: 2, ref manifest }
+                    if manifest.builder_semantics_ver == 5
+            ));
+            assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::UnsafeResetBypass);
+            assert_eq!(res.cache_stats.reset_count, 0);
+            assert_eq!(res.cache_stats.write_status, jev_graph::CacheWriteStatus::BusySkipped);
+            assert_eq!(res.durability, DurabilityStatus::Confirmed);
+
+            let meta_after = fs::metadata(&layout.ir_cache_file).unwrap();
+            assert_eq!((meta_after.dev(), meta_after.ino()), dev_ino_before);
+
+            writeln!(stdin, "RELEASE").unwrap();
+            stdin.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "DONE");
+            let status = guard.0.take().unwrap().wait().unwrap();
+            assert!(status.success());
+
+            assert_eq!(
+                query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
+                4,
+                "BusySkipped must leave on-disk v4 metadata intact until next publish"
+            );
+
+            // Post-release non-reuse publish #1: IncompatibleReset + Written (v5)
+            write_file(
+                &ws,
+                "rs/src/c.rs",
+                b"use crate::a::helper;\npub fn run() -> i32 { helper() + 2 }\n",
+            );
+            let res_rec = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert!(matches!(res_rec.outcome, PublishOutcome::Published { generation_id: 3, .. }));
+            assert_eq!(res_rec.cache_stats.load_outcome, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(res_rec.cache_stats.reset_count, 1);
+            assert_eq!(res_rec.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
+            assert_eq!(
+                query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
+                5
+            );
+
+            // Post-release non-reuse publish #2: compatible Hit
+            write_file(
+                &ws,
+                "rs/src/c.rs",
+                b"use crate::a::helper;\npub fn run() -> i32 { helper() + 3 }\n",
+            );
+            let res_hit = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+            assert!(matches!(res_hit.outcome, PublishOutcome::Published { generation_id: 4, .. }));
+            assert_eq!(res_hit.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(res_hit.cache_stats.reset_count, 0);
+            assert_eq!(res_hit.cache_stats.files_reparsed, 1);
+            assert_eq!(res_hit.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
+        }
     }
 
     #[test]
