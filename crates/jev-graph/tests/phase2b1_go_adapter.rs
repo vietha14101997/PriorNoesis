@@ -5,7 +5,7 @@ mod go_eval_harness;
 
 use jev_graph::ast_v2::{AST_V2_NORMALIZER_VER, GO_GRAMMAR_EPOCH};
 use jev_graph::csr::{
-    compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot, validate_framed_snapshot,
+    compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot,
     CsrHeaderMetadata, FileKind, OwnedCsrView, SnapshotValidationError,
 };
 use jev_graph::go_ir::GoGraphBuilder;
@@ -53,7 +53,12 @@ fn export_graph_ir(
     ca: Option<&CommunityAssignment>,
     include_modules: bool,
 ) -> Value {
-    go_eval_harness::project_track2_candidate(ir, ca, include_modules)
+    go_eval_harness::project_track2_candidate(
+        ir,
+        ca,
+        include_modules,
+        &go_eval_harness::InitOrderEvidence::VerifiedLexicalSigHashOrdinals,
+    )
 }
 
 fn run_evaluator(
@@ -707,125 +712,57 @@ fn ckpt2b1_go_schema_v2_cache_csr_compat_and_contextual_vendor() {
     assert_eq!(cap.call_graph, "go_ast_v2_cross_file");
     assert_eq!(mmap.file_capability("pkg/a.go").unwrap(), cap);
 
-    // GO-V02: Full normalized CSR semantic equivalence (OwnedCsrView + MmapCsrView)
-    // across matched IncrementalHysteresis (vs independent CachePolicy::Bypass reference)
-    // and matched ForceRecompute (warm vs cold).
-    let read_latest = |lay: &jev_storage::GraphWorktreeLayout| -> Vec<u8> {
-        let m_raw = fs::read_to_string(&lay.manifest_file).unwrap();
-        let man: jev_storage::GraphManifest = serde_json::from_str(&m_raw).unwrap();
-        fs::read(lay.worktree_dir.join(&man.snapshot_file)).unwrap()
-    };
-    let assert_full_csr_equiv = |lay_a: &jev_storage::GraphWorktreeLayout,
-                                 lay_b: &jev_storage::GraphWorktreeLayout,
-                                 files: &[&str]| {
-        let ba = read_latest(lay_a);
-        let bb = read_latest(lay_b);
-        let (ha, _) = validate_framed_snapshot(&ba, None).unwrap();
-        let (hb, _) = validate_framed_snapshot(&bb, None).unwrap();
-        assert_eq!(ha.format_version, hb.format_version);
-        assert_eq!(ha.abi_flags, hb.abi_flags);
-        assert_eq!(ha.dirty_sig, hb.dirty_sig);
-        assert_eq!(ha.ast_coverage_bps, hb.ast_coverage_bps);
+    // GO-V02: Complete normalized CSR semantic equivalence (ArchivedCsrGraphSnapshot + symmetric OwnedCsrView/MmapCsrView)
+    // across genuinely matched histories:
+    // 1) Matched IncrementalHysteresis S1->S2->S3 (below-threshold edit, community_recomputed == false)
+    //    vs independent hysteresis-retaining reference (no SQLite cache).
+    // 2) Matched IncrementalHysteresis S3->S4 (above-threshold edit, community_recomputed == true)
+    //    vs both independent hysteresis-retaining reference AND CachePolicy::Bypass.
+    // 3) Matched ForceRecompute S4->S5 warm vs independent ColdMiss AND CachePolicy::Bypass.
+    let search_tokens = ["Alpha", "Extra", "main"];
 
-        let oa = OwnedCsrView::from_bytes(&ba).unwrap();
-        let ob = OwnedCsrView::from_bytes(&bb).unwrap();
-        let ma = unsafe { MmapCsrView::open_latest(lay_a) }.unwrap();
-        let mb = unsafe { MmapCsrView::open_latest(lay_b) }.unwrap();
-
-        assert_eq!(oa.node_count(), ob.node_count());
-        assert_eq!(oa.edge_count(), ob.edge_count());
-        assert_eq!(oa.community_names(), ob.community_names());
-        assert_eq!(ma.node_count(), mb.node_count());
-        assert_eq!(ma.edge_count(), mb.edge_count());
-        assert_eq!(ma.community_names(), mb.community_names());
-
-        let mut id_a = BTreeMap::new();
-        let mut id_b = BTreeMap::new();
-        for f in files {
-            assert_eq!(oa.file_capability(f), ob.file_capability(f));
-            assert_eq!(ma.file_capability(f), mb.file_capability(f));
-            assert_eq!(oa.file_community_id(f), ob.file_community_id(f));
-            assert_eq!(ma.file_community_id(f), mb.file_community_id(f));
-            let sa = oa.symbols_in_file(f);
-            let sb = ob.symbols_in_file(f);
-            assert_eq!(sa.len(), sb.len());
-            for (na, nb) in sa.iter().zip(sb.iter()) {
-                assert_eq!(na.canonical_key, nb.canonical_key);
-                assert_eq!(na.name, nb.name);
-                assert_eq!(na.kind, nb.kind);
-                assert_eq!(na.start_line, nb.start_line);
-                assert_eq!(na.end_line, nb.end_line);
-                assert_eq!(oa.node_community_id(na.id), ob.node_community_id(nb.id));
-                assert_eq!(ma.node_community_id(na.id), mb.node_community_id(nb.id));
-                id_a.insert(na.id.0, na.canonical_key.clone());
-                id_b.insert(nb.id.0, nb.canonical_key.clone());
-            }
-        }
-        for f in files {
-            for (na, nb) in oa.symbols_in_file(f).iter().zip(ob.symbols_in_file(f).iter()) {
-                let mut out_a: Vec<_> = oa
-                    .outgoing_compact_edges(na.id)
-                    .into_iter()
-                    .map(|e| (id_a[&e.target_node].clone(), e.relation as u8, e.confidence as u8, e.source_line))
-                    .collect();
-                let mut out_b: Vec<_> = ob
-                    .outgoing_compact_edges(nb.id)
-                    .into_iter()
-                    .map(|e| (id_b[&e.target_node].clone(), e.relation as u8, e.confidence as u8, e.source_line))
-                    .collect();
-                out_a.sort();
-                out_b.sort();
-                assert_eq!(out_a, out_b);
-
-                let mut in_a: Vec<_> = oa
-                    .incoming_compact_edges(na.id)
-                    .into_iter()
-                    .map(|e| (id_a[&e.target_node].clone(), e.relation as u8, e.confidence as u8, e.source_line))
-                    .collect();
-                let mut in_b: Vec<_> = ob
-                    .incoming_compact_edges(nb.id)
-                    .into_iter()
-                    .map(|e| (id_b[&e.target_node].clone(), e.relation as u8, e.confidence as u8, e.source_line))
-                    .collect();
-                in_a.sort();
-                in_b.sort();
-                assert_eq!(in_a, in_b);
-            }
-        }
-    };
-
-    // Matched IncrementalHysteresis: warm S2->S3 edit vs independent CachePolicy::Bypass S1->S2->S3 history
-    let graphs_bypass = TempDir::new().unwrap();
-    // Bring graphs_bypass through S1 -> S2 (current ws) with CachePolicy::Bypass
-    let mut ws_s1_src = BTreeMap::new();
-    ws_s1_src.insert(
+    // Build independent S1->S2 hysteresis-retaining reference matching `ws` S1 (return 1) -> S2 (return 2)
+    let mut ref_s1_srcs = BTreeMap::new();
+    ref_s1_srcs.insert(
         "pkg/a.go".to_string(),
         b"package pkg\nfunc Alpha() int { return 1 }\n".to_vec(),
     );
-    let _ = ws_s1_src;
-    let p_bypass_s2 = GraphPublisher::publish_worktree_with_full_options(
-        ws.path(),
-        graphs_bypass.path(),
-        &PublishOptions::default(),
-        &mut PublishHooks::default(),
-        ScanOptions {
-            enabled_langs_mask: LANG_MASK_GO,
-            ..ScanOptions::default()
-        },
-        CachePolicy::Bypass,
-        Default::default(),
+    ref_s1_srcs.insert(
+        "main.go".to_string(),
+        b"package main\nimport \"example.com/cached/pkg\"\nfunc main() { _ = pkg.Alpha() }\n".to_vec(),
+    );
+    let mut ref_mans = BTreeMap::new();
+    ref_mans.insert(
+        "go.mod".to_string(),
+        b"module example.com/cached\n\ngo 1.22\n".to_vec(),
+    );
+    let ref_s1 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ref_s1_srcs, &ref_mans).unwrap();
+    let ref_s1_dec = jev_graph::leiden::decide_or_recompute_communities(
+        ref_s1.graph(),
+        None,
         CommunityPolicy::default(),
+        &LeidenConfig::default(),
     )
     .unwrap();
-    assert_eq!(p_bypass_s2.cache_stats.load_outcome, CacheLoadOutcome::Bypassed);
 
-    // Edit pkg/a.go (S2 -> S3) and publish warm IncrementalHysteresis vs Bypass
-    fs::write(
-        ws.path().join("pkg/a.go"),
-        b"package pkg\nfunc Alpha() int { return 10 }\nfunc Extra() int { return Alpha() }\n",
+    let mut ref_s2_srcs = ref_s1_srcs.clone();
+    ref_s2_srcs.insert(
+        "pkg/a.go".to_string(),
+        b"package pkg\nfunc Alpha() int { return 2 }\n".to_vec(),
+    );
+    let ref_s2 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ref_s2_srcs, &ref_mans).unwrap();
+    let ref_s2_dec = jev_graph::leiden::decide_or_recompute_communities(
+        ref_s2.graph(),
+        Some(&ref_s1_dec.cache_state),
+        CommunityPolicy::default(),
+        &LeidenConfig::default(),
     )
     .unwrap();
-    let p_warm_inc = GraphPublisher::publish_worktree_with_full_options(
+
+    // S2 -> S3: below-threshold body edit (zero semantic edge change)
+    let s3_pkg = b"package pkg\nfunc Alpha() int { return 10 }\n".to_vec();
+    fs::write(ws.path().join("pkg/a.go"), &s3_pkg).unwrap();
+    let p_warm_inc_s3 = GraphPublisher::publish_worktree_with_full_options(
         ws.path(),
         graphs.path(),
         &PublishOptions::default(),
@@ -839,14 +776,87 @@ fn ckpt2b1_go_schema_v2_cache_csr_compat_and_contextual_vendor() {
         CommunityPolicy::default(),
     )
     .unwrap();
-    assert!(matches!(p_warm_inc.outcome, PublishOutcome::Published { .. }));
-    assert_eq!(p_warm_inc.cache_stats.load_outcome, CacheLoadOutcome::Hit);
-    assert_eq!(p_warm_inc.cache_stats.reset_count, 0);
-    assert_eq!(p_warm_inc.cache_stats.files_reparsed, 1);
-    assert!(p_warm_inc.cache_stats.cache_hits >= 1);
-    assert_eq!(p_warm_inc.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(matches!(p_warm_inc_s3.outcome, PublishOutcome::Published { generation_id: 3, .. }));
+    assert_eq!(p_warm_inc_s3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p_warm_inc_s3.cache_stats.reset_count, 0);
+    assert_eq!(p_warm_inc_s3.cache_stats.cache_hits, 1);
+    assert_eq!(p_warm_inc_s3.cache_stats.cache_misses, 1);
+    assert_eq!(p_warm_inc_s3.cache_stats.files_reparsed, 1);
+    assert_eq!(p_warm_inc_s3.cache_stats.files_reresolved, 1);
+    assert_eq!(p_warm_inc_s3.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(!p_warm_inc_s3.cache_stats.community_recomputed);
+    assert_eq!(p_warm_inc_s3.cache_stats.community_edge_delta, 0);
 
-    let p_bypass_s3 = GraphPublisher::publish_worktree_with_full_options(
+    let mut ref_s3_srcs = ref_s2_srcs.clone();
+    ref_s3_srcs.insert("pkg/a.go".to_string(), s3_pkg);
+    let ref_s3 = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ref_s3_srcs, &ref_mans).unwrap();
+    let ref_s3_dec = jev_graph::leiden::decide_or_recompute_communities(
+        ref_s3.graph(),
+        Some(&ref_s2_dec.cache_state),
+        CommunityPolicy::default(),
+        &LeidenConfig::default(),
+    )
+    .unwrap();
+    assert!(!ref_s3_dec.recomputed);
+    let d_s3 = scan_workspace_worktree_digest_only(
+        ws.path(),
+        &ScanHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_GO,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let ref_s3_snap = compile_graph_ir_to_csr_with_communities(
+        ref_s3.graph(),
+        CsrHeaderMetadata {
+            generation_id: 99,
+            git_oid_len: d_s3.git_oid_len,
+            git_head_oid: d_s3.git_head_oid,
+            dirty_sig: d_s3.dirty_sig,
+            built_at_unix: 1,
+        },
+        Some(&ref_s3_dec.assignment),
+    )
+    .unwrap();
+    let (ref_s3_bytes, _) = serialize_framed_snapshot(&ref_s3_snap).unwrap();
+    let man_s3: jev_storage::GraphManifest =
+        serde_json::from_str(&fs::read_to_string(&layout.manifest_file).unwrap()).unwrap();
+    let warm_s3_bytes = fs::read(layout.worktree_dir.join(&man_s3.snapshot_file)).unwrap();
+    go_eval_harness::assert_complete_normalized_csr_equivalent(
+        &warm_s3_bytes,
+        Some((&layout, &man_s3)),
+        &ref_s3_bytes,
+        None,
+        &search_tokens,
+    );
+
+    // S3 -> S4: above-threshold edit adding semantic call edge -> community_recomputed == true
+    let s4_pkg = b"package pkg\nfunc Alpha() int { return 10 }\nfunc Extra() int { return Alpha() }\n".to_vec();
+    fs::write(ws.path().join("pkg/a.go"), &s4_pkg).unwrap();
+    let p_warm_inc_s4 = GraphPublisher::publish_worktree_with_full_options(
+        ws.path(),
+        graphs.path(),
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_GO,
+            ..ScanOptions::default()
+        },
+        CachePolicy::Enabled,
+        Default::default(),
+        CommunityPolicy::default(),
+    )
+    .unwrap();
+    assert!(matches!(p_warm_inc_s4.outcome, PublishOutcome::Published { generation_id: 4, .. }));
+    assert_eq!(p_warm_inc_s4.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p_warm_inc_s4.cache_stats.reset_count, 0);
+    assert_eq!(p_warm_inc_s4.cache_stats.files_reparsed, 1);
+    assert_eq!(p_warm_inc_s4.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(p_warm_inc_s4.cache_stats.community_recomputed);
+
+    let graphs_bypass = TempDir::new().unwrap();
+    let p_bypass_s4 = GraphPublisher::publish_worktree_with_full_options(
         ws.path(),
         graphs_bypass.path(),
         &PublishOptions::default(),
@@ -860,12 +870,16 @@ fn ckpt2b1_go_schema_v2_cache_csr_compat_and_contextual_vendor() {
         CommunityPolicy::default(),
     )
     .unwrap();
-    assert_eq!(p_bypass_s3.cache_stats.load_outcome, CacheLoadOutcome::Bypassed);
-    let layout_bypass = GraphPublisher::layout_for_worktree(ws.path(), graphs_bypass.path()).unwrap();
-    let tracked_files = ["pkg/a.go", "main.go"];
-    assert_full_csr_equiv(&layout, &layout_bypass, &tracked_files);
+    assert_eq!(p_bypass_s4.cache_stats.load_outcome, CacheLoadOutcome::Bypassed);
+    let layout_bypass =
+        GraphPublisher::layout_for_worktree(ws.path(), graphs_bypass.path()).unwrap();
+    go_eval_harness::assert_complete_normalized_csr_layouts_equivalent(
+        &layout,
+        &layout_bypass,
+        &search_tokens,
+    );
 
-    // Matched ForceRecompute (S3 -> S4 edit): warm hydration vs fresh cold build
+    // S4 -> S5: Matched ForceRecompute warm vs fresh cold build AND Bypass build
     fs::write(
         ws.path().join("pkg/a.go"),
         b"package pkg\nfunc Alpha() int { return 20 }\nfunc Extra() int { return Alpha() }\n",
@@ -885,12 +899,14 @@ fn ckpt2b1_go_schema_v2_cache_csr_compat_and_contextual_vendor() {
         CommunityPolicy::ForceRecompute,
     )
     .unwrap();
-    assert!(matches!(p_warm_fc.outcome, PublishOutcome::Published { .. }));
+    assert!(matches!(p_warm_fc.outcome, PublishOutcome::Published { generation_id: 5, .. }));
     assert_eq!(p_warm_fc.cache_stats.load_outcome, CacheLoadOutcome::Hit);
     assert_eq!(p_warm_fc.cache_stats.reset_count, 0);
+    assert_eq!(p_warm_fc.cache_stats.cache_hits, 1);
+    assert_eq!(p_warm_fc.cache_stats.cache_misses, 1);
     assert_eq!(p_warm_fc.cache_stats.files_reparsed, 1);
-    assert!(p_warm_fc.cache_stats.cache_hits >= 1);
     assert_eq!(p_warm_fc.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(p_warm_fc.cache_stats.community_recomputed);
 
     let graphs_cold = TempDir::new().unwrap();
     let p_cold = GraphPublisher::publish_worktree_with_full_options(
@@ -910,7 +926,32 @@ fn ckpt2b1_go_schema_v2_cache_csr_compat_and_contextual_vendor() {
     assert_eq!(p_cold.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
     let layout_cold =
         GraphPublisher::layout_for_worktree(ws.path(), graphs_cold.path()).unwrap();
-    assert_full_csr_equiv(&layout, &layout_cold, &tracked_files);
+    go_eval_harness::assert_complete_normalized_csr_layouts_equivalent(
+        &layout,
+        &layout_cold,
+        &search_tokens,
+    );
+
+    let p_bypass_s5 = GraphPublisher::publish_worktree_with_full_options(
+        ws.path(),
+        graphs_bypass.path(),
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_GO,
+            ..ScanOptions::default()
+        },
+        CachePolicy::Bypass,
+        Default::default(),
+        CommunityPolicy::ForceRecompute,
+    )
+    .unwrap();
+    assert_eq!(p_bypass_s5.cache_stats.load_outcome, CacheLoadOutcome::Bypassed);
+    go_eval_harness::assert_complete_normalized_csr_layouts_equivalent(
+        &layout,
+        &layout_bypass,
+        &search_tokens,
+    );
 
     // GO-R02: enabled_langs_mask change flips dirty_sig_hex and triggers IncompatibleReset (no false ReusedExisting)
     let d_go = scan_workspace_worktree_digest_only(
@@ -1118,15 +1159,15 @@ fn ckpt2b1_go_r05_frozen_track2_fixtures_and_controls() {
                     }
                 }
                 let n_gold = gold_cross_pairs.len();
+                assert!(n_gold > 0, "{name} {rel}: n_gold must be positive");
+                let base_rec = report["edges_cross_by_relation"][*rel]["recall"]
+                    .as_f64()
+                    .unwrap();
+                assert!(base_rec >= 0.95, "{name} {rel}: baseline must pass >= 0.95");
                 let base_tp = report["edges_cross_by_relation"][*rel]["tp"]
                     .as_u64()
                     .unwrap() as usize;
-                let max_allowed_tp = ((0.95 * n_gold as f64).floor() as usize).min(n_gold.saturating_sub(1));
-                let k_min = if base_tp > max_allowed_tp {
-                    base_tp - max_allowed_tp
-                } else {
-                    (n_gold as f64 * 0.05).floor() as usize + 1
-                };
+                let k_min = strict_breach_k_min(n_gold, base_tp);
                 assert!(k_min >= 1, "{name} {rel}: k_min must be >= 1");
 
                 // Map node id -> `<source_file>::<label>` to match distinct ground-truth edges
@@ -1751,29 +1792,198 @@ func init() {}
     let resolver = UnifiedSymbolResolver::new();
     assert!(resolver.resolve(ws.path(), &lone_init.key).is_err());
 
-    // 3. Neutral exporter validation: verify all 6 JSON artifacts + `init@1` projection (`sig_hash: null`)
-    let out_dir = TempDir::new().unwrap();
-    let summary = go_eval_harness::export_neutral_go_eval_bundle(
-        ws.path(),
-        out_dir.path(),
+    // 3. Same-line + 11-initializer init@N regression & 5-mode neutral exporter validation
+    let ws_init = TempDir::new().unwrap();
+    fs::create_dir_all(ws_init.path().join("pkg")).unwrap();
+    fs::write(ws_init.path().join("go.mod"), b"module example.com/init11\n\ngo 1.22\n").unwrap();
+    let src_11_init = concat!(
+        "package pkg\n",
+        "func init() { _ = 1 }; func init() { _ = 2 }\n",
+        "func init() { _ = 3 }\n",
+        "func init() { _ = 4 }\n",
+        "func init() { _ = 5 }\n",
+        "func init() { _ = 6 }\n",
+        "func init() { _ = 7 }\n",
+        "func init() { _ = 8 }\n",
+        "func init() { _ = 9 }\n",
+        "func init() { _ = 10 }\n",
+        "func init() { _ = 11 }\n",
+        "func Target() int { return 42 }\n",
+    );
+    fs::write(ws_init.path().join("pkg/init11.go"), src_11_init.as_bytes()).unwrap();
+
+    // Verify InitOrderEvidence::Unavailable refuses to guess
+    let b_init = GoGraphBuilder::build_full_from_map(&BTreeMap::from([(
+        "pkg/init11.go".to_string(),
+        src_11_init.as_bytes().to_vec(),
+    )]))
+    .unwrap();
+    let t2_unavail = go_eval_harness::project_track2_candidate(
+        b_init.graph(),
+        None,
+        true,
+        &go_eval_harness::InitOrderEvidence::Unavailable,
+    );
+    assert_eq!(
+        t2_unavail["init_projection_availability"].as_str(),
+        Some("partial_or_unavailable_missing_lexical_order")
+    );
+
+    // Mode 1: static_full_build -> verifies init@1..init@11 in true lexical order (incl. same-line & >=10)
+    let out_m1 = TempDir::new().unwrap();
+    let sum_m1 = go_eval_harness::export_static_full_build(
+        ws_init.path(),
+        out_m1.path(),
         ScanOptions {
             enabled_langs_mask: LANG_MASK_GO,
             ..ScanOptions::default()
         },
-        None,
+        Some("test_m1"),
     );
-    assert_eq!(summary.files_written.len(), 6);
-    let t2: Value =
-        serde_json::from_slice(&fs::read(out_dir.path().join("track2_candidate.json")).unwrap())
+    assert_eq!(sum_m1.files_written.len(), 6);
+    let t2_m1: Value =
+        serde_json::from_slice(&fs::read(out_m1.path().join("track2_candidate.json")).unwrap())
             .unwrap();
-    let init_node = t2["nodes"]
+    assert_eq!(t2_m1["init_projection_availability"].as_str(), Some("available"));
+    let mut init_pairs: Vec<(String, u64, String)> = t2_m1["nodes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|n| n["label"].as_str() == Some("init@1"))
-        .expect("neutral Track 2 projection must emit init@1");
-    assert_eq!(init_node["sig_hash"], Value::Null);
-    assert_eq!(init_node["language"].as_str(), Some("go"));
+        .filter(|n| n["label"].as_str().is_some_and(|l| l.starts_with("init@")))
+        .map(|n| {
+            assert_eq!(n["sig_hash"], Value::Null);
+            assert_eq!(n["language"].as_str(), Some("go"));
+            (
+                n["label"].as_str().unwrap().to_string(),
+                n["start_line"].as_u64().unwrap(),
+                n["canonical_key"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(init_pairs.len(), 11);
+    init_pairs.sort_by_key(|(lbl, _, _)| lbl.strip_prefix("init@").unwrap().parse::<u64>().unwrap());
+    assert_eq!(init_pairs[0].0, "init@1");
+    assert_eq!(init_pairs[0].1, 2);
+    assert_eq!(init_pairs[1].0, "init@2");
+    assert_eq!(init_pairs[1].1, 2);
+    assert_eq!(init_pairs[9].0, "init@10");
+    assert_eq!(init_pairs[10].0, "init@11");
+    let tel_m1: Value = serde_json::from_slice(
+        &fs::read(out_m1.path().join("incremental_and_cache_telemetry.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tel_m1["availability"].as_str(),
+        Some("not_applicable_static_full_build")
+    );
+    assert_eq!(tel_m1["present"], json!(false));
+
+    // Mode 2: incremental_in_memory
+    let mut inc_srcs = BTreeMap::from([(
+        "pkg/init11.go".to_string(),
+        src_11_init.as_bytes().to_vec(),
+    )]);
+    let inc_mans = BTreeMap::from([(
+        "go.mod".to_string(),
+        b"module example.com/init11\n\ngo 1.22\n".to_vec(),
+    )]);
+    let mut ws_b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&inc_srcs, &inc_mans).unwrap();
+    let d0 = jev_graph::leiden::decide_or_recompute_communities(
+        ws_b.graph(),
+        None,
+        CommunityPolicy::default(),
+        &LeidenConfig::default(),
+    )
+    .unwrap();
+    let added = b"package pkg\nfunc Extra() int { return Target() }\n".to_vec();
+    inc_srcs.insert("pkg/extra.go".to_string(), added.clone());
+    let inc_rep = ws_b
+        .apply_changes(
+            &BTreeMap::from([("pkg/extra.go".to_string(), added)]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    let d1 = jev_graph::leiden::decide_or_recompute_communities(
+        ws_b.graph(),
+        Some(&d0.cache_state),
+        CommunityPolicy::default(),
+        &LeidenConfig::default(),
+    )
+    .unwrap();
+    let out_m2 = TempDir::new().unwrap();
+    let sum_m2 = go_eval_harness::export_incremental_observation(
+        &ws_b,
+        &inc_rep,
+        &d1,
+        CommunityPolicy::default(),
+        Some((&inc_srcs, &inc_mans)),
+        LANG_MASK_GO,
+        vec!["add_pkg_extra".to_string()],
+        out_m2.path(),
+        Some("test_m2"),
+    );
+    assert_eq!(sum_m2.files_written.len(), 6);
+
+    // Mode 3 (external boundary): hydrated_external_unavailable
+    let out_m3 = TempDir::new().unwrap();
+    go_eval_harness::export_hydrated_observation_external_unavailable(
+        out_m3.path(),
+        LANG_MASK_GO,
+        Some("test_m3"),
+    );
+    let raw_m3: Value =
+        serde_json::from_slice(&fs::read(out_m3.path().join("raw_graph_ir.json")).unwrap()).unwrap();
+    assert_eq!(raw_m3["availability"].as_str(), Some("unavailable_pub_crate_api"));
+
+    // Mode 4: published_csr + Mode 5: independent_reference
+    let graphs_m4 = TempDir::new().unwrap();
+    let pub_res = GraphPublisher::publish_worktree_with_full_options(
+        ws_init.path(),
+        graphs_m4.path(),
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_GO,
+            ..ScanOptions::default()
+        },
+        CachePolicy::Enabled,
+        Default::default(),
+        CommunityPolicy::default(),
+    )
+    .unwrap();
+    let lay_m4 = GraphPublisher::layout_for_worktree(ws_init.path(), graphs_m4.path()).unwrap();
+    let out_m4 = TempDir::new().unwrap();
+    let sum_m4 = go_eval_harness::export_published_csr_observation(
+        ws_init.path(),
+        &lay_m4,
+        &pub_res,
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_GO,
+            ..ScanOptions::default()
+        },
+        "Enabled",
+        CommunityPolicy::default(),
+        vec!["cold_publish".to_string()],
+        out_m4.path(),
+        Some("test_m4"),
+    );
+    let raw_m4: Value =
+        serde_json::from_slice(&fs::read(out_m4.path().join("raw_graph_ir.json")).unwrap()).unwrap();
+    assert_eq!(raw_m4["availability"].as_str(), Some("not_exposed_by_publish_api"));
+
+    let out_m5 = TempDir::new().unwrap();
+    go_eval_harness::export_independent_reference_static(
+        ws_init.path(),
+        out_m5.path(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_GO,
+            ..ScanOptions::default()
+        },
+        &sum_m4.execution_id,
+        Some("test_m5"),
+    );
     let _ = GO_SEMANTICS_COMPAT_VER;
 }
 
@@ -1889,6 +2099,31 @@ c.close()
     assert_eq!(r_cap.cache_stats.reset_count, 0);
 }
 
+fn strict_breach_k_min(n_gold: usize, base_tp: usize) -> usize {
+    assert!(n_gold > 0, "n_gold must be positive");
+    let max_failing_tp = (19u128.checked_mul(n_gold as u128).unwrap() - 1) / 20;
+    let k_min = (base_tp as u128).saturating_sub(max_failing_tp).max(1) as usize;
+    assert!(
+        base_tp >= k_min && 20u128 * ((base_tp - k_min) as u128) < 19u128 * (n_gold as u128),
+        "k_min={k_min} failed to breach 0.95 for n_gold={n_gold}, base_tp={base_tp}"
+    );
+    k_min
+}
+
+#[test]
+fn ckpt2b1a_mutation_arithmetic_boundary_controls() {
+    for (n_gold, base_tp, expected_k) in [
+        (1usize, 1usize, 1usize),
+        (19, 19, 1),
+        (20, 20, 2),
+        (21, 21, 2),
+        (40, 40, 3),
+        (100, 100, 6),
+    ] {
+        assert_eq!(strict_breach_k_min(n_gold, base_tp), expected_k);
+    }
+}
+
 #[test]
 #[ignore]
 fn ckpt2b1a_neutral_go_eval_export_cli() {
@@ -1898,11 +2133,132 @@ fn ckpt2b1a_neutral_go_eval_export_cli() {
     let out_dir = std::env::var_os("JEV_GO_EVAL_OUT_DIR")
         .map(PathBuf::from)
         .expect("JEV_GO_EVAL_OUT_DIR must be set");
-    let summary = go_eval_harness::export_neutral_go_eval_bundle(
-        &corpus,
-        &out_dir,
-        ScanOptions::default(),
-        None,
-    );
+    let mode = std::env::var("JEV_GO_EVAL_MODE").unwrap_or_else(|_| "static".to_string());
+    let lang_mask: u32 = match std::env::var("JEV_GO_EVAL_LANG_MASK")
+        .unwrap_or_else(|_| "default".to_string())
+        .as_str()
+    {
+        "default" => ScanOptions::default().enabled_langs_mask,
+        "go" => LANG_MASK_GO,
+        "tier1a+go" => enabled_tier1a_langs_mask() | LANG_MASK_GO,
+        other => other.parse().expect("valid u32 JEV_GO_EVAL_LANG_MASK"),
+    };
+    let scan_opts = ScanOptions {
+        enabled_langs_mask: lang_mask,
+        ..ScanOptions::default()
+    };
+
+    let summary = match mode.as_str() {
+        "static" => go_eval_harness::export_static_full_build(&corpus, &out_dir, scan_opts, None),
+        "incremental" => {
+            let mut snap = jev_graph::scanner::scan_workspace_worktree_with_options(
+                &corpus,
+                &ScanHooks::default(),
+                scan_opts,
+            )
+            .expect("scan corpus");
+            let mut builder = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                &snap.sources,
+                &snap.manifests,
+            )
+            .expect("build initial");
+            let d0 = jev_graph::leiden::decide_or_recompute_communities(
+                builder.graph(),
+                None,
+                CommunityPolicy::default(),
+                &LeidenConfig::default(),
+            )
+            .unwrap();
+            let mut upd = BTreeMap::new();
+            let mut rem = BTreeSet::new();
+            let mut mut_seq = Vec::new();
+            if let Some(mpath) = std::env::var_os("JEV_GO_EVAL_MUTATION_JSON") {
+                let raw: Value = serde_json::from_slice(&fs::read(mpath).unwrap()).unwrap();
+                if let Some(obj) = raw["updated_files"].as_object() {
+                    for (k, v) in obj {
+                        let bytes = v.as_str().unwrap().as_bytes().to_vec();
+                        snap.sources.insert(k.clone(), bytes.clone());
+                        upd.insert(k.clone(), bytes);
+                    }
+                }
+                if let Some(arr) = raw["removed_files"].as_array() {
+                    for v in arr {
+                        let k = v.as_str().unwrap().to_string();
+                        snap.sources.remove(&k);
+                        rem.insert(k);
+                    }
+                }
+                mut_seq.push("explicit_mutation_json".to_string());
+            }
+            let rep = builder
+                .apply_changes(&upd, &rem, &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let d1 = jev_graph::leiden::decide_or_recompute_communities(
+                builder.graph(),
+                Some(&d0.cache_state),
+                CommunityPolicy::default(),
+                &LeidenConfig::default(),
+            )
+            .unwrap();
+            go_eval_harness::export_incremental_observation(
+                &builder,
+                &rep,
+                &d1,
+                CommunityPolicy::default(),
+                Some((&snap.sources, &snap.manifests)),
+                lang_mask,
+                mut_seq,
+                &out_dir,
+                None,
+            )
+        }
+        "hydrated_external_unavailable" => {
+            go_eval_harness::export_hydrated_observation_external_unavailable(
+                &out_dir,
+                lang_mask,
+                None,
+            )
+        }
+        "published_csr" => {
+            let graphs_dir = std::env::var_os("JEV_GO_EVAL_GRAPHS_DIR")
+                .map(PathBuf::from)
+                .expect("JEV_GO_EVAL_GRAPHS_DIR must be set for published_csr mode");
+            let pub_res = GraphPublisher::publish_worktree_with_full_options(
+                &corpus,
+                &graphs_dir,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                scan_opts,
+                CachePolicy::Enabled,
+                Default::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            let layout = GraphPublisher::layout_for_worktree(&corpus, &graphs_dir).unwrap();
+            go_eval_harness::export_published_csr_observation(
+                &corpus,
+                &layout,
+                &pub_res,
+                scan_opts,
+                "Enabled",
+                CommunityPolicy::default(),
+                vec!["publish".to_string()],
+                &out_dir,
+                None,
+            )
+        }
+        "independent_reference" => {
+            let ref_for = std::env::var("JEV_GO_EVAL_REF_FOR")
+                .expect("JEV_GO_EVAL_REF_FOR must be set for independent_reference mode");
+            go_eval_harness::export_independent_reference_static(
+                &corpus,
+                &out_dir,
+                scan_opts,
+                &ref_for,
+                None,
+            )
+        }
+        other => panic!("unsupported JEV_GO_EVAL_MODE: {other}"),
+    };
     assert_eq!(summary.files_written.len(), 6);
 }

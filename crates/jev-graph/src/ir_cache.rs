@@ -1982,3 +1982,668 @@ mod schema_v2_hydration_tests {
         assert!(hydrated.graph().validate_invariants().is_ok());
     }
 }
+
+#[cfg(all(test, feature = "lang-go"))]
+mod go_hydrated_observation_tests {
+    use super::*;
+    use crate::leiden::{
+        decide_or_recompute_communities, detect_communities, CommunityAssignment,
+        CommunityCacheState, CommunityPolicy, LeidenConfig,
+    };
+    use crate::publish::{GraphPublisher, PublishHooks, PublishOptions};
+    use crate::scanner::{
+        enabled_tier1a_langs_mask, scan_workspace_worktree_with_options, ScanHooks, ScanOptions,
+        LANG_MASK_GO, RESOLUTION_PROFILE_ID_V1,
+    };
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+    use jev_storage::WorktreeCacheBuildLock;
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    fn comm_state_to_json(st: &CommunityCacheState) -> Value {
+        json!({
+            "baseline_node_keys": st.baseline_node_keys,
+            "baseline_semantic_edges": st.baseline_semantic_edges,
+            "baseline_node_communities": st.baseline_node_communities,
+        })
+    }
+
+    fn comm_assignment_to_json(a: &CommunityAssignment) -> Value {
+        json!({
+            "community_count": a.community_count,
+            "community_names": a.community_names,
+            "node_communities": a.node_communities,
+            "file_communities": a.file_communities,
+        })
+    }
+
+    fn wal_aware_file_stat(path: &Path) -> Value {
+        match fs::metadata(path) {
+            Ok(m) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    json!({
+                        "path": path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        "exists": true,
+                        "dev": m.dev(),
+                        "ino": m.ino(),
+                        "size_bytes": m.len(),
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    json!({
+                        "path": path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        "exists": true,
+                        "size_bytes": m.len(),
+                    })
+                }
+            }
+            Err(_) => json!({
+                "path": path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                "exists": false,
+            }),
+        }
+    }
+
+    fn inspect_logical_cache_snapshot(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+    ) -> Option<(String, Value)> {
+        let wal_path = layout.ir_cache_file.with_file_name("ir_cache.sqlite-wal");
+        let shm_path = layout.ir_cache_file.with_file_name("ir_cache.sqlite-shm");
+        let physical = json!([
+            wal_aware_file_stat(&layout.ir_cache_file),
+            wal_aware_file_stat(&wal_path),
+            wal_aware_file_stat(&shm_path),
+        ]);
+        let db = IrCacheDb::open_existing(layout, IrCacheLimits::default(), guard)
+            .ok()
+            .flatten()?;
+        let snap = db.load_snapshot_v2().ok().flatten()?;
+        drop(db);
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"jev-logical-cache-snap-v1\0");
+        h.update(snap.meta.legacy.worktree_id.as_bytes());
+        h.update(&snap.meta.legacy.builder_semantics_ver.to_le_bytes());
+        h.update(&snap.meta.legacy.ir_codec_version.to_le_bytes());
+        h.update(&snap.meta.legacy.normalizer_ver.to_le_bytes());
+        h.update(snap.meta.grammar_epochs_blake3.as_bytes());
+        h.update(&snap.meta.legacy.enabled_langs_mask.to_le_bytes());
+        h.update(&snap.meta.legacy.last_generation_id.to_le_bytes());
+        h.update(snap.meta.legacy.last_dirty_sig_hex.as_bytes());
+        h.update(snap.meta.legacy.community_state_blake3.as_bytes());
+
+        let mut manifests = snap.manifests;
+        manifests.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        for m in &manifests {
+            h.update(b"M\0");
+            h.update(m.rel_path.as_bytes());
+            h.update(m.content_blake3.as_bytes());
+        }
+        let mut files = snap.files;
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        for f in &files {
+            h.update(b"F\0");
+            h.update(f.rel_path.as_bytes());
+            h.update(f.partition.as_bytes());
+            h.update(f.content_blake3.as_bytes());
+            h.update(f.body_fp.as_bytes());
+            h.update(f.file_resolution_fp.as_bytes());
+            h.update(f.resolution_fp.as_bytes());
+            h.update(f.parsed_payload_blake3.as_bytes());
+            h.update(f.resolved_payload_blake3.as_bytes());
+        }
+        let mut deps = snap.file_deps;
+        deps.sort();
+        for (s, d) in &deps {
+            h.update(b"D\0");
+            h.update(s.as_bytes());
+            h.update(b"->");
+            h.update(d.as_bytes());
+        }
+        let mut waiters = snap.unresolved_waiters;
+        waiters.sort();
+        for (wk, wf) in &waiters {
+            h.update(b"W\0");
+            h.update(wk.as_bytes());
+            h.update(b"->");
+            h.update(wf.as_bytes());
+        }
+
+        Some((hex::encode(h.finalize().as_bytes()), physical))
+    }
+
+    fn extract_builder_file_deps(builder: &WorkspaceGraphBuilder) -> Value {
+        let entries = builder.export_cache_snapshot().expect("export_cache_snapshot");
+        let mut forward_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut waiters: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for ef in entries {
+            forward_deps.insert(
+                ef.rel_path.clone(),
+                ef.forward_file_deps.iter().cloned().collect(),
+            );
+            waiters.insert(
+                ef.rel_path,
+                ef.unresolved_waiter_keys.iter().cloned().collect(),
+            );
+        }
+        json!({
+            "forward_file_deps": forward_deps,
+            "unresolved_waiter_keys": waiters,
+        })
+    }
+
+    #[derive(Debug, Deserialize, Default)]
+    struct HydratedObsMutationSpec {
+        #[serde(default)]
+        updated_files: BTreeMap<String, String>,
+        #[serde(default)]
+        removed_files: BTreeSet<String>,
+        #[serde(default)]
+        updated_manifests: BTreeMap<String, String>,
+        #[serde(default)]
+        removed_manifests: BTreeSet<String>,
+    }
+
+    /// Generic, oracle-independent crate-internal hydrated observation entrypoint.
+    #[test]
+    #[ignore]
+    fn ckpt2b1a_hydrated_go_observation_cli() {
+        let ws_dir = std::env::var_os("JEV_HYDRATED_OBS_WORKSPACE_DIR")
+            .map(PathBuf::from)
+            .expect("JEV_HYDRATED_OBS_WORKSPACE_DIR must be set");
+        let graphs_dir = std::env::var_os("JEV_HYDRATED_OBS_GRAPHS_DIR")
+            .map(PathBuf::from)
+            .expect("JEV_HYDRATED_OBS_GRAPHS_DIR must be set");
+        let out_dir = std::env::var_os("JEV_HYDRATED_OBS_OUT_DIR")
+            .map(PathBuf::from)
+            .expect("JEV_HYDRATED_OBS_OUT_DIR must be set");
+        fs::create_dir_all(&out_dir).expect("create out_dir");
+
+        let action = std::env::var("JEV_HYDRATED_OBS_ACTION")
+            .unwrap_or_else(|_| "hydrate_and_update".to_string());
+        let lang_mask: u32 = match std::env::var("JEV_HYDRATED_OBS_LANG_MASK")
+            .unwrap_or_else(|_| "go".to_string())
+            .as_str()
+        {
+            "go" => LANG_MASK_GO,
+            "tier1a+go" => enabled_tier1a_langs_mask() | LANG_MASK_GO,
+            other => other.parse().expect("valid u32 lang mask"),
+        };
+        let comm_policy = match std::env::var("JEV_HYDRATED_OBS_COMMUNITY_POLICY")
+            .unwrap_or_else(|_| "incremental_hysteresis".to_string())
+            .as_str()
+        {
+            "incremental_hysteresis" => CommunityPolicy::default(),
+            "force_recompute" => CommunityPolicy::ForceRecompute,
+            other => panic!("unsupported JEV_HYDRATED_OBS_COMMUNITY_POLICY: {other}"),
+        };
+        let persist = std::env::var("JEV_HYDRATED_OBS_PERSIST").unwrap_or_else(|_| "0".to_string()) == "1";
+
+        let scan_opts = ScanOptions {
+            enabled_langs_mask: lang_mask,
+            ..ScanOptions::default()
+        };
+
+        if action == "seed_persist" {
+            let pub_res = GraphPublisher::publish_worktree_with_full_options(
+                &ws_dir,
+                &graphs_dir,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                scan_opts,
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                comm_policy,
+            )
+            .expect("seed_persist publish");
+            let layout = GraphPublisher::layout_for_worktree(&ws_dir, &graphs_dir).unwrap();
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let snap_info = inspect_logical_cache_snapshot(&layout, &guard);
+            let (logical_b3, physical_stats) = match snap_info {
+                Some((b3, phys)) => (json!(b3), phys),
+                None => (Value::Null, json!([])),
+            };
+            let manifest_json = json!({
+                "schema_version": 2,
+                "path_kind": "crate_internal_ir_cache_seed",
+                "action": action,
+                "enabled_langs_mask": lang_mask,
+                "community_policy": format!("{comm_policy:?}"),
+                "producer_logical_snapshot_blake3": logical_b3,
+                "physical_cache_artifacts_wal_aware": physical_stats,
+                "load_outcome": format!("{:?}", pub_res.cache_stats.load_outcome),
+                "write_status": format!("{:?}", pub_res.cache_stats.write_status),
+                "reset_count": pub_res.cache_stats.reset_count,
+            });
+            fs::write(
+                out_dir.join("hydrated_observation_manifest.json"),
+                serde_json::to_vec_pretty(&manifest_json).unwrap(),
+            )
+            .unwrap();
+            return;
+        }
+
+        let layout = GraphPublisher::layout_for_worktree(&ws_dir, &graphs_dir).unwrap();
+        let compat_key = IrCacheCompatKey::current_for_worktree(
+            &layout.worktree_id,
+            lang_mask,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let pre_snap_info = inspect_logical_cache_snapshot(&layout, &guard);
+
+        let (builder_opt, comm_state_opt, load_outcome, reset_count) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat_key,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .expect("load_and_hydrate");
+
+        let mut hydrated = builder_opt.expect("expected hydrated WorkspaceGraphBuilder on cache hit");
+        let ir_before = hydrated.graph().clone();
+        let deps_before = extract_builder_file_deps(&hydrated);
+
+        let (upd_src, rem_src, upd_man, rem_man, hits, misses, mut_seq) =
+            if let Some(mut_path) = std::env::var_os("JEV_HYDRATED_OBS_MUTATION_JSON") {
+                let raw = fs::read_to_string(mut_path).expect("read JEV_HYDRATED_OBS_MUTATION_JSON");
+                let spec: HydratedObsMutationSpec = serde_json::from_str(&raw).expect("parse mutation json");
+                let mut us = BTreeMap::new();
+                for (k, v) in spec.updated_files {
+                    us.insert(k, v.into_bytes());
+                }
+                let mut um = BTreeMap::new();
+                for (k, v) in spec.updated_manifests {
+                    um.insert(k, v.into_bytes());
+                }
+                let cached_digests = hydrated.cached_file_digests();
+                let mut h = 0u64;
+                for rel in cached_digests.keys() {
+                    if !us.contains_key(rel) && !spec.removed_files.contains(rel) {
+                        h += 1;
+                    }
+                }
+                let m = (us.len() + spec.removed_files.len()) as u64;
+                (us, spec.removed_files, um, spec.removed_manifests, h, m, vec!["explicit_mutation_json".to_string()])
+            } else if action == "hydrate_only" {
+                let h = hydrated.cached_file_digests().len() as u64;
+                (BTreeMap::new(), BTreeSet::new(), BTreeMap::new(), BTreeSet::new(), h, 0, vec!["hydrate_only".to_string()])
+            } else {
+                let scan = scan_workspace_worktree_with_options(&ws_dir, &ScanHooks::default(), scan_opts)
+                    .expect("scan workspace for diff");
+                let cached_digests = hydrated.cached_file_digests();
+                let mut us = BTreeMap::new();
+                let mut rs = BTreeSet::new();
+                let mut h = 0u64;
+                let mut m = 0u64;
+                for (rel, bytes) in &scan.sources {
+                    let cur_b3 = hex::encode(blake3::hash(bytes).as_bytes());
+                    if cached_digests.get(rel) == Some(&cur_b3) {
+                        h += 1;
+                    } else {
+                        m += 1;
+                        us.insert(rel.clone(), bytes.clone());
+                    }
+                }
+                for crel in cached_digests.keys() {
+                    if !scan.sources.contains_key(crel) {
+                        rs.insert(crel.clone());
+                    }
+                }
+                let cached_man = hydrated.cached_manifests().clone();
+                let mut um = BTreeMap::new();
+                let mut rm = BTreeSet::new();
+                for (mp, mb) in &scan.manifests {
+                    if cached_man.get(mp) != Some(mb) {
+                        um.insert(mp.clone(), mb.clone());
+                    }
+                }
+                for cmp in cached_man.keys() {
+                    if !scan.manifests.contains_key(cmp) {
+                        rm.insert(cmp.clone());
+                    }
+                }
+                (us, rs, um, rm, h, m, vec!["worktree_diff_update".to_string()])
+            };
+
+        let (inc_report_json, ir_after_json, deps_after_json, comm_decision_opt) =
+            if action == "hydrate_only" {
+                let dec = decide_or_recompute_communities(
+                    hydrated.graph(),
+                    comm_state_opt.as_ref(),
+                    comm_policy,
+                    &LeidenConfig::default(),
+                )
+                .unwrap();
+                (
+                    json!({"availability": "not_applicable_hydrate_only"}),
+                    json!({"availability": "not_applicable_hydrate_only"}),
+                    json!({"availability": "not_applicable_hydrate_only"}),
+                    Some(dec),
+                )
+            } else {
+                let rep = hydrated
+                    .apply_changes(&upd_src, &rem_src, &upd_man, &rem_man)
+                    .expect("hydrated apply_changes");
+                let dec = decide_or_recompute_communities(
+                    hydrated.graph(),
+                    comm_state_opt.as_ref(),
+                    comm_policy,
+                    &LeidenConfig::default(),
+                )
+                .unwrap();
+                let da = extract_builder_file_deps(&hydrated);
+                (
+                    json!({"availability": "available", "report": rep}),
+                    json!({"availability": "available", "graph_ir": hydrated.graph()}),
+                    json!({"availability": "available", "deps": da}),
+                    Some(dec),
+                )
+            };
+
+        let write_status_val = if persist {
+            let scan_post = scan_workspace_worktree_with_options(&ws_dir, &ScanHooks::default(), scan_opts)
+                .expect("scan post");
+            let ws = IrCache::persist_snapshot(
+                &layout,
+                &guard,
+                &compat_key,
+                &hydrated,
+                1,
+                &hex::encode(scan_post.digest.dirty_sig),
+                comm_decision_opt.as_ref().map(|d| &d.cache_state),
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+                reset_count > 0,
+            )
+            .expect("persist_snapshot");
+            json!(format!("{ws:?}"))
+        } else {
+            json!("not_requested")
+        };
+
+        let post_snap_info = inspect_logical_cache_snapshot(&layout, &guard);
+        let exec_id_str = hex::encode(
+            &blake3::hash(format!("hydrated:{}:{}:{:?}:{action}", layout.worktree_id, lang_mask, comm_policy).as_bytes()).as_bytes()[..16],
+        );
+        let (pre_b3, pre_phys) = match pre_snap_info {
+            Some((b, p)) => (json!(b), p),
+            None => (Value::Null, json!([])),
+        };
+        let (post_b3, post_phys) = match post_snap_info {
+            Some((b, p)) => (json!(b), p),
+            None => (Value::Null, json!([])),
+        };
+
+        fs::write(
+            out_dir.join("hydrated_observation_manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "execution_identity": {
+                    "execution_id": exec_id_str,
+                    "observation_mode": "hydrated_in_memory",
+                    "graph_origin": "ir_cache_hydrate",
+                    "enabled_langs_mask": lang_mask,
+                    "cache_policy": "Enabled",
+                    "community_policy": format!("{comm_policy:?}"),
+                    "mutation_sequence": mut_seq,
+                },
+                "path_kind": "crate_internal_ir_cache_hydration",
+                "action": action,
+                "consumer_pre_logical_snapshot_blake3": pre_b3,
+                "consumer_post_logical_snapshot_blake3": post_b3,
+                "pre_physical_cache_artifacts_wal_aware": pre_phys,
+                "post_physical_cache_artifacts_wal_aware": post_phys,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            out_dir.join("hydrated_graph_ir_before.json"),
+            serde_json::to_vec_pretty(&json!({"schema_version": 2, "availability": "available", "graph_ir": ir_before})).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            out_dir.join("hydrated_graph_ir_after.json"),
+            serde_json::to_vec_pretty(&ir_after_json).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            out_dir.join("hydrated_community_state.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "hydrated_community_cache_state_before": comm_state_opt.as_ref().map(comm_state_to_json),
+                "community_decision_after": comm_decision_opt.as_ref().map(|d| json!({
+                    "recomputed": d.recomputed,
+                    "edge_delta": d.edge_delta,
+                    "baseline_edges": d.baseline_edges,
+                    "assignment": comm_assignment_to_json(&d.assignment),
+                    "cache_state": comm_state_to_json(&d.cache_state),
+                })),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            out_dir.join("hydrated_file_deps_before_after.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "before": deps_before,
+                "after": deps_after_json,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            out_dir.join("hydrated_incremental_and_cache_telemetry.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": 2,
+                "load_outcome": format!("{load_outcome:?}"),
+                "reset_count": reset_count,
+                "cache_hits": hits,
+                "cache_misses": misses,
+                "write_status": write_status_val,
+                "incremental_report": inc_report_json,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ckpt2b1a_go_v02_hydrated_graph_ir_and_community_state_equivalence() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        fs::create_dir_all(ws.join("pkg")).unwrap();
+        fs::create_dir_all(ws.join("cmd")).unwrap();
+        fs::write(ws.join("go.mod"), b"module example.com/hyd\n\ngo 1.22\n").unwrap();
+
+        let s1_pkg = b"package pkg\nfunc Alpha() int { return 1 }\n".to_vec();
+        let s1_main = b"package main\nimport \"example.com/hyd/pkg\"\nfunc main() { _ = pkg.Alpha() }\n".to_vec();
+        fs::write(ws.join("pkg/a.go"), &s1_pkg).unwrap();
+        fs::write(ws.join("cmd/main.go"), &s1_main).unwrap();
+
+        let scan_opts = ScanOptions {
+            enabled_langs_mask: LANG_MASK_GO,
+            ..ScanOptions::default()
+        };
+
+        // Independent hysteresis-retaining reference S1
+        let mut ref_s1 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let ref_s1_dec = decide_or_recompute_communities(
+            ref_s1.graph(),
+            None,
+            CommunityPolicy::default(),
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+
+        // Publish S1 (ColdMiss)
+        let p1 = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            scan_opts,
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+        assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+
+        // S2: add pkg/b.go
+        let s2_b = b"package pkg\nfunc Beta() int { return Alpha() }\n".to_vec();
+        fs::write(ws.join("pkg/b.go"), &s2_b).unwrap();
+        let p2 = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            scan_opts,
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(p2.cache_stats.reset_count, 0);
+        assert_eq!(p2.cache_stats.write_status, CacheWriteStatus::Written);
+
+        let ref_s2 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let ref_s2_dec = decide_or_recompute_communities(
+            ref_s2.graph(),
+            Some(&ref_s1_dec.cache_state),
+            CommunityPolicy::default(),
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            &layout.worktree_id,
+            LANG_MASK_GO,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let (producer_s2_b3, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
+
+        // Hydrate at S2 -> immediate pre-mutation GraphIr & CommunityCacheState equality
+        let (hyd_opt, hyd_comm_opt, outcome, reset_cnt) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert_eq!(outcome, CacheLoadOutcome::Hit);
+        assert_eq!(reset_cnt, 0);
+        let (consumer_s2_b3, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
+        assert_eq!(producer_s2_b3, consumer_s2_b3);
+
+        let mut hydrated = hyd_opt.expect("hydrated builder at S2");
+        assert_eq!(hydrated.graph(), ref_s2.graph());
+        let hyd_comm = hyd_comm_opt.expect("hydrated CommunityCacheState at S2");
+        assert_eq!(hyd_comm, ref_s2_dec.cache_state);
+
+        // S2 -> S3: below-threshold body edit (zero semantic edge changes)
+        let s3_pkg = b"package pkg\nfunc Alpha() int { return 99 }\n".to_vec();
+        fs::write(ws.join("pkg/a.go"), &s3_pkg).unwrap();
+        let mut upd_s3 = BTreeMap::new();
+        upd_s3.insert("pkg/a.go".to_string(), s3_pkg);
+        let rep_s3 = hydrated
+            .apply_changes(&upd_s3, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(rep_s3.parsed_file_count, 1);
+
+        let ref_s3 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hydrated.graph(), ref_s3.graph());
+        let hyd_s3_dec = decide_or_recompute_communities(
+            hydrated.graph(),
+            Some(&hyd_comm),
+            CommunityPolicy::default(),
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+        let ref_s3_dec = decide_or_recompute_communities(
+            ref_s3.graph(),
+            Some(&ref_s2_dec.cache_state),
+            CommunityPolicy::default(),
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+        assert!(!hyd_s3_dec.recomputed);
+        assert_eq!(hyd_s3_dec.edge_delta, 0);
+        assert_eq!(hyd_s3_dec.assignment, ref_s3_dec.assignment);
+
+        // Persist S3 -> re-hydrate -> verify producer==consumer logical digest -> S3->S4 above-threshold edit
+        let scan_s3 = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), scan_opts).unwrap();
+        let ws_s3 = IrCache::persist_snapshot(
+            &layout,
+            &guard,
+            &compat,
+            &hydrated,
+            3,
+            &hex::encode(scan_s3.digest.dirty_sig),
+            Some(&hyd_s3_dec.cache_state),
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ws_s3, CacheWriteStatus::Written);
+        let (producer_s3_b3, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
+
+        let (hyd_s3_opt, hyd_s3_comm_opt, outcome_s3, reset_s3) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert_eq!(outcome_s3, CacheLoadOutcome::Hit);
+        assert_eq!(reset_s3, 0);
+        let (consumer_s3_b3, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
+        assert_eq!(producer_s3_b3, consumer_s3_b3);
+
+        let mut hydrated_s4 = hyd_s3_opt.unwrap();
+        let s4_main = b"package main\nimport \"example.com/hyd/pkg\"\nfunc extra1() { _ = pkg.Beta() }\nfunc extra2() { _ = pkg.Beta() }\nfunc main() { _ = pkg.Alpha(); extra1(); extra2() }\n".to_vec();
+        fs::write(ws.join("cmd/main.go"), &s4_main).unwrap();
+        let mut upd_s4 = BTreeMap::new();
+        upd_s4.insert("cmd/main.go".to_string(), s4_main);
+        hydrated_s4
+            .apply_changes(&upd_s4, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+
+        let ref_s4 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hydrated_s4.graph(), ref_s4.graph());
+        let hyd_s4_dec = decide_or_recompute_communities(
+            hydrated_s4.graph(),
+            hyd_s3_comm_opt.as_ref(),
+            CommunityPolicy::default(),
+            &LeidenConfig::default(),
+        )
+        .unwrap();
+        assert!(hyd_s4_dec.recomputed);
+        let fresh_s4 = detect_communities(ref_s4.graph(), &LeidenConfig::default()).unwrap();
+        assert_eq!(hyd_s4_dec.assignment, fresh_s4);
+        let _ = &mut ref_s1;
+    }
+}
+
