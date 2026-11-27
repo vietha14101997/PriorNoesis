@@ -749,6 +749,66 @@ pub fn compute_ts_js_ast_v2(
 }
 
 #[cfg(feature = "lang-rust")]
+pub(crate) const BOUNDED_HASH_BUF_CAP: usize = 16 * 1024;
+
+#[cfg(feature = "lang-rust")]
+pub(crate) struct BoundedBufHasher<'a> {
+    hasher: &'a mut Hasher,
+    buf: &'a mut Vec<u8>,
+}
+
+#[cfg(feature = "lang-rust")]
+impl<'a> BoundedBufHasher<'a> {
+    pub(crate) fn new(hasher: &'a mut Hasher, buf: &'a mut Vec<u8>) -> Self {
+        buf.clear();
+        if buf.capacity() < BOUNDED_HASH_BUF_CAP {
+            buf.reserve_exact(BOUNDED_HASH_BUF_CAP - buf.len());
+        }
+        Self { hasher, buf }
+    }
+
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, data: &[u8]) {
+        if self.buf.len() + data.len() <= BOUNDED_HASH_BUF_CAP {
+            self.buf.extend_from_slice(data);
+        } else {
+            if !self.buf.is_empty() {
+                self.hasher.update(self.buf);
+                self.buf.clear();
+            }
+            if data.len() <= BOUNDED_HASH_BUF_CAP {
+                self.buf.extend_from_slice(data);
+            } else {
+                self.hasher.update(data);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
+        self.write_bytes(tag);
+        self.write_bytes(&(payload.len() as u32).to_le_bytes());
+        self.write_bytes(payload);
+    }
+
+    #[inline]
+    pub(crate) fn write_body_frame(&mut self, tag: &[u8], data: &[u8]) {
+        self.write_bytes(&(tag.len() as u32).to_le_bytes());
+        self.write_bytes(tag);
+        self.write_bytes(&(data.len() as u32).to_le_bytes());
+        self.write_bytes(data);
+    }
+
+    #[inline]
+    pub(crate) fn finish(&mut self) {
+        if !self.buf.is_empty() {
+            self.hasher.update(self.buf);
+            self.buf.clear();
+        }
+    }
+}
+
+#[cfg(feature = "lang-rust")]
 #[derive(Debug, Default)]
 pub struct RustAstContext<'a> {
     pub attrs: &'a [Node<'a>],
@@ -822,66 +882,122 @@ pub fn has_rust_parse_error_in_subtree_or_scope(
 }
 
 #[cfg(feature = "lang-rust")]
-fn serialize_rust_node(
-    node: Node<'_>,
-    field_name: Option<&str>,
+trait AstFrameSink {
+    fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]);
+    fn write_raw(&mut self, bytes: &[u8]);
+}
+
+#[cfg(feature = "lang-rust")]
+impl AstFrameSink for Hasher {
+    #[inline]
+    fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
+        write_frame(self, tag, payload);
+    }
+
+    #[inline]
+    fn write_raw(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+#[cfg(feature = "lang-rust")]
+impl<'a> AstFrameSink for BoundedBufHasher<'a> {
+    #[inline]
+    fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
+        BoundedBufHasher::write_ast_frame(self, tag, payload);
+    }
+
+    #[inline]
+    fn write_raw(&mut self, bytes: &[u8]) {
+        BoundedBufHasher::write_bytes(self, bytes);
+    }
+}
+
+#[cfg(feature = "lang-rust")]
+fn serialize_rust_node_cursor<'a, S: AstFrameSink>(
+    root: Node<'a>,
+    root_field_name: Option<&str>,
     source: &[u8],
-    hasher: &mut Hasher,
+    sink: &mut S,
     skip_declaration_list: bool,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
 ) {
-    if matches!(node.kind(), "line_comment" | "block_comment") {
-        return;
-    }
-    if skip_declaration_list && node.kind() == "declaration_list" {
-        return;
-    }
-
-    write_frame(hasher, b"N(", node.kind().as_bytes());
-    write_frame(hasher, b"F", field_name.unwrap_or("").as_bytes());
-
-    if node.child_count() == 0
-        || matches!(
-            node.kind(),
-            "raw_string_literal" | "string_literal" | "byte_string_literal" | "raw_byte_string_literal"
-        )
-    {
-        let tok = &source[node.start_byte()..node.end_byte()];
-        write_frame(hasher, b"L", tok);
-        hasher.update(b")N");
-        return;
-    }
-
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
+    cursor.reset(root);
+    let mut depth: usize = 0;
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let skip = matches!(kind, "line_comment" | "block_comment")
+            || (skip_declaration_list && kind == "declaration_list");
+        let descended = if !skip {
+            let fname = if depth == 0 {
+                root_field_name
+            } else {
+                cursor.field_name()
+            };
+            sink.write_ast_frame(b"N(", kind.as_bytes());
+            sink.write_ast_frame(b"F", fname.unwrap_or("").as_bytes());
+            if node.child_count() == 0
+                || matches!(
+                    kind,
+                    "raw_string_literal"
+                        | "string_literal"
+                        | "byte_string_literal"
+                        | "raw_byte_string_literal"
+                )
+            {
+                let tok = &source[node.start_byte()..node.end_byte()];
+                sink.write_ast_frame(b"L", tok);
+                sink.write_raw(b")N");
+                false
+            } else if cursor.goto_first_child() {
+                depth += 1;
+                true
+            } else {
+                sink.write_raw(b")N");
+                false
+            }
+        } else {
+            false
+        };
+        if descended {
+            continue;
+        }
         loop {
-            let fname = cursor.field_name();
-            let child = cursor.node();
-            serialize_rust_node(child, fname, source, hasher, skip_declaration_list);
-            if !cursor.goto_next_sibling() {
+            if depth == 0 {
+                return;
+            }
+            if cursor.goto_next_sibling() {
                 break;
             }
+            cursor.goto_parent();
+            depth -= 1;
+            sink.write_raw(b")N");
         }
     }
-
-    hasher.update(b")N");
 }
 
 #[cfg(feature = "lang-rust")]
 pub(crate) fn hash_canonical_rust_tokens(node: Node<'_>, source: &[u8], hasher: &mut Hasher) {
-    serialize_rust_node(node, None, source, hasher, false);
+    let mut cursor = node.walk();
+    serialize_rust_node_cursor(node, None, source, hasher, false, &mut cursor);
 }
 
 #[cfg(feature = "lang-rust")]
-pub fn compute_rust_ast_v2(
-    walk_root: Node<'_>,
+pub(crate) fn compute_rust_ast_v2_reusing<'a>(
+    walk_root: Node<'a>,
     source: &[u8],
-    ctx: &RustAstContext<'_>,
+    attrs: &[Node<'a>],
+    impl_item: Option<Node<'a>>,
+    trait_item: Option<Node<'a>>,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+    buf: &mut Vec<u8>,
 ) -> Result<Fingerprint, AstV2Error> {
-    let mut extra = ctx.attrs.to_vec();
-    if let Some(im) = ctx.impl_item {
+    let mut extra = attrs.to_vec();
+    if let Some(im) = impl_item {
         extra.push(im);
     }
-    if let Some(tr) = ctx.trait_item {
+    if let Some(tr) = trait_item {
         extra.push(tr);
     }
     if has_rust_parse_error_in_subtree_or_scope(walk_root, &extra) {
@@ -894,26 +1010,28 @@ pub fn compute_rust_ast_v2(
 
     let mut hasher = Hasher::new();
     let hdr = format!("rust:v{AST_V2_NORMALIZER_VER}:e{RUST_GRAMMAR_EPOCH}");
-    write_frame(&mut hasher, b"HDR", hdr.as_bytes());
-
-    write_frame(&mut hasher, b"CTX_ATTRS", &(ctx.attrs.len() as u32).to_le_bytes());
-    for attr in ctx.attrs {
-        serialize_rust_node(*attr, Some("attribute"), source, &mut hasher, false);
+    {
+        let mut bhash = BoundedBufHasher::new(&mut hasher, buf);
+        bhash.write_ast_frame(b"HDR", hdr.as_bytes());
+        bhash.write_ast_frame(b"CTX_ATTRS", &(attrs.len() as u32).to_le_bytes());
+        for attr in attrs {
+            serialize_rust_node_cursor(*attr, Some("attribute"), source, &mut bhash, false, cursor);
+        }
+        if let Some(im) = impl_item {
+            bhash.write_ast_frame(b"CTX_IMPL", b"1");
+            serialize_rust_node_cursor(im, Some("impl_header"), source, &mut bhash, true, cursor);
+        } else {
+            bhash.write_ast_frame(b"CTX_IMPL", b"0");
+        }
+        if let Some(tr) = trait_item {
+            bhash.write_ast_frame(b"CTX_TRAIT", b"1");
+            serialize_rust_node_cursor(tr, Some("trait_header"), source, &mut bhash, true, cursor);
+        } else {
+            bhash.write_ast_frame(b"CTX_TRAIT", b"0");
+        }
+        serialize_rust_node_cursor(walk_root, None, source, &mut bhash, false, cursor);
+        bhash.finish();
     }
-    if let Some(im) = ctx.impl_item {
-        write_frame(&mut hasher, b"CTX_IMPL", b"1");
-        serialize_rust_node(im, Some("impl_header"), source, &mut hasher, true);
-    } else {
-        write_frame(&mut hasher, b"CTX_IMPL", b"0");
-    }
-    if let Some(tr) = ctx.trait_item {
-        write_frame(&mut hasher, b"CTX_TRAIT", b"1");
-        serialize_rust_node(tr, Some("trait_header"), source, &mut hasher, true);
-    } else {
-        write_frame(&mut hasher, b"CTX_TRAIT", b"0");
-    }
-
-    serialize_rust_node(walk_root, None, source, &mut hasher, false);
 
     let digest = hasher.finalize();
     let mut blake3_128 = [0u8; 16];
@@ -925,6 +1043,25 @@ pub fn compute_rust_ast_v2(
         grammar_epoch: RUST_GRAMMAR_EPOCH,
         blake3_128,
     })
+}
+
+#[cfg(feature = "lang-rust")]
+pub fn compute_rust_ast_v2(
+    walk_root: Node<'_>,
+    source: &[u8],
+    ctx: &RustAstContext<'_>,
+) -> Result<Fingerprint, AstV2Error> {
+    let mut cursor = walk_root.walk();
+    let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+    compute_rust_ast_v2_reusing(
+        walk_root,
+        source,
+        ctx.attrs,
+        ctx.impl_item,
+        ctx.trait_item,
+        &mut cursor,
+        &mut buf,
+    )
 }
 
 #[cfg(test)]
@@ -965,5 +1102,159 @@ mod tests {
         assert_eq!(res[1], (Some("1111222233334444bbbbbbbbbbbbbbbb".to_string()), false));
         assert_eq!(res[2], (Some("9999888877776666_1".to_string()), true));
         assert_eq!(res[3], (Some("9999888877776666_2".to_string()), true));
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn ws4_a1_rust_ast_v2_d_matches_recursive_oracle_and_bounds_buffer() {
+        fn ref_serialize(
+            node: Node<'_>,
+            field_name: Option<&str>,
+            source: &[u8],
+            hasher: &mut Hasher,
+            skip_declaration_list: bool,
+        ) {
+            if matches!(node.kind(), "line_comment" | "block_comment") {
+                return;
+            }
+            if skip_declaration_list && node.kind() == "declaration_list" {
+                return;
+            }
+            write_frame(hasher, b"N(", node.kind().as_bytes());
+            write_frame(hasher, b"F", field_name.unwrap_or("").as_bytes());
+            if node.child_count() == 0
+                || matches!(
+                    node.kind(),
+                    "raw_string_literal"
+                        | "string_literal"
+                        | "byte_string_literal"
+                        | "raw_byte_string_literal"
+                )
+            {
+                write_frame(hasher, b"L", &source[node.start_byte()..node.end_byte()]);
+                hasher.update(b")N");
+                return;
+            }
+            let mut cursor = node.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    ref_serialize(
+                        cursor.node(),
+                        cursor.field_name(),
+                        source,
+                        hasher,
+                        skip_declaration_list,
+                    );
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            hasher.update(b")N");
+        }
+
+        fn ref_compute(
+            walk_root: Node<'_>,
+            source: &[u8],
+            ctx: &RustAstContext<'_>,
+        ) -> Result<Fingerprint, AstV2Error> {
+            let mut extra = ctx.attrs.to_vec();
+            if let Some(im) = ctx.impl_item {
+                extra.push(im);
+            }
+            if let Some(tr) = ctx.trait_item {
+                extra.push(tr);
+            }
+            if has_rust_parse_error_in_subtree_or_scope(walk_root, &extra) {
+                return Err(AstV2Error::ParseError("err".into()));
+            }
+            let mut hasher = Hasher::new();
+            let hdr = format!("rust:v{AST_V2_NORMALIZER_VER}:e{RUST_GRAMMAR_EPOCH}");
+            write_frame(&mut hasher, b"HDR", hdr.as_bytes());
+            write_frame(&mut hasher, b"CTX_ATTRS", &(ctx.attrs.len() as u32).to_le_bytes());
+            for attr in ctx.attrs {
+                ref_serialize(*attr, Some("attribute"), source, &mut hasher, false);
+            }
+            if let Some(im) = ctx.impl_item {
+                write_frame(&mut hasher, b"CTX_IMPL", b"1");
+                ref_serialize(im, Some("impl_header"), source, &mut hasher, true);
+            } else {
+                write_frame(&mut hasher, b"CTX_IMPL", b"0");
+            }
+            if let Some(tr) = ctx.trait_item {
+                write_frame(&mut hasher, b"CTX_TRAIT", b"1");
+                ref_serialize(tr, Some("trait_header"), source, &mut hasher, true);
+            } else {
+                write_frame(&mut hasher, b"CTX_TRAIT", b"0");
+            }
+            ref_serialize(walk_root, None, source, &mut hasher, false);
+            let mut blake3_128 = [0u8; 16];
+            blake3_128.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+            Ok(Fingerprint::AstV2 {
+                lang: "rust".to_string(),
+                normalizer_ver: AST_V2_NORMALIZER_VER,
+                grammar_epoch: RUST_GRAMMAR_EPOCH,
+                blake3_128,
+            })
+        }
+
+        assert_eq!(AST_V2_NORMALIZER_VER, 1);
+        assert_eq!(RUST_GRAMMAR_EPOCH, 1);
+
+        let mut parser = tree_sitter::Parser::new();
+        let lang_obj = tree_sitter_rust::LANGUAGE.into();
+        parser.set_language(&lang_obj).unwrap();
+
+        let big_16383 = "x".repeat(16_383);
+        let big_16384 = "y".repeat(16_384);
+        let big_24576 = "z".repeat(24_576);
+        let src = format!(
+            "/// doc comment\n\
+             #[inline]\n\
+             pub fn alpha(a: i32) -> i32 {{\n\
+                 /* nested /* block */ comment */\n\
+                 let s = \"// kept\";\n\
+                 let _ = \"{big_16383}\";\n\
+                 let _ = r#\"{big_16384}\"#;\n\
+                 let _ = br#\"{big_24576}\"#;\n\
+                 a + s.len() as i32\n\
+             }}\n\
+             pub trait Tr {{ fn req(&self); }}\n\
+             pub struct St;\n\
+             #[allow(dead_code)]\n\
+             impl Tr for St {{\n\
+                 #[inline]\n\
+                 fn req(&self) {{}}\n\
+             }}\n\
+             pub fn malformed() {{ let x = ; }}\n\
+             pub fn missing_semi() {{ let a = 1 let b = 2; }}\n"
+        );
+        let bytes = src.as_bytes();
+        let tree = parser.parse(bytes, None).unwrap();
+        let root = tree.root_node();
+        let mut cur = root.walk();
+        let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+
+        let mut rc = root.walk();
+        for ch in root.children(&mut rc) {
+            if matches!(ch.kind(), "function_item" | "trait_item" | "impl_item") {
+                let ctx = RustAstContext::default();
+                let expected = ref_compute(ch, bytes, &ctx);
+                let actual = compute_rust_ast_v2_reusing(
+                    ch, bytes, &[], None, None, &mut cur, &mut buf,
+                );
+                assert_eq!(actual.is_ok(), expected.is_ok());
+                if let (Ok(e), Ok(a)) = (&expected, &actual) {
+                    assert_eq!(a, e);
+                }
+                assert!(buf.capacity() <= BOUNDED_HASH_BUF_CAP);
+
+                let mut h_ref = Hasher::new();
+                ref_serialize(ch, None, bytes, &mut h_ref, false);
+                let mut h_opt = Hasher::new();
+                hash_canonical_rust_tokens(ch, bytes, &mut h_opt);
+                assert_eq!(h_opt.finalize().as_bytes(), h_ref.finalize().as_bytes());
+            }
+        }
     }
 }

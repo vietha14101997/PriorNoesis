@@ -1,3 +1,4 @@
+use crate::ast_v2::{BoundedBufHasher, BOUNDED_HASH_BUF_CAP};
 use crate::ir::{
     framed_blake3_128_pair, hash_frame, union_dependency_index, verify_p1_ir_01_postcondition,
     EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
@@ -341,7 +342,7 @@ struct ImplDecl {
     line: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RustCallSite {
     enclosing_key: String,
     expr_kind: RustCallKind,
@@ -351,7 +352,7 @@ struct RustCallSite {
     local_types: BTreeMap<String, (String, bool)>, // var -> (TypeName, is_dyn_or_bound)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RustCallKind {
     Path(String),
     Method { receiver: String, method: String },
@@ -514,8 +515,8 @@ fn strip_ty_base(raw: &str) -> Option<(String, bool)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_rust_calls_in_body(
-    node: Node<'_>,
+fn collect_rust_calls_in_body_cursor(
+    cursor: &mut tree_sitter::TreeCursor<'_>,
     src: &[u8],
     enclosing_key: &str,
     cfg: &CfgStatus,
@@ -526,6 +527,7 @@ fn collect_rust_calls_in_body(
     macro_parser: &mut Parser,
     macro_parse_counter: &mut u64,
 ) {
+    let node = cursor.node();
     let line = node.start_position().row as u32 + 1;
     match node.kind() {
         "let_declaration" => {
@@ -607,11 +609,10 @@ fn collect_rust_calls_in_body(
                     | "format"
                     | "vec"
             ) {
-                if let Some(tt) = {
-                let mut tc = node.walk();
-                let found = node.children(&mut tc).find(|c| c.kind() == "token_tree");
-                found
-            } {
+                let tt_opt = (0..node.child_count())
+                    .filter_map(|i| node.child(i))
+                    .find(|c| c.kind() == "token_tree");
+                if let Some(tt) = tt_opt {
                     // Inspect token_tree text for simple `ident(...)` calls
                     let raw = node_str(tt, src);
                     crate::rust_lang::record_rust_macro_parse();
@@ -619,8 +620,8 @@ fn collect_rust_calls_in_body(
                     let wrapped = format!("fn __w() {{ {raw} }}");
                     if let Some(wt) = macro_parser.parse(wrapped.as_bytes(), None) {
                         #[allow(clippy::too_many_arguments)]
-                        fn scan_macro_calls(
-                            n: Node<'_>,
+                        fn scan_macro_calls_cursor(
+                            mcur: &mut tree_sitter::TreeCursor<'_>,
                             wsrc: &[u8],
                             enc: &str,
                             cfg: &CfgStatus,
@@ -629,26 +630,41 @@ fn collect_rust_calls_in_body(
                             line: u32,
                             out: &mut Vec<RustCallSite>,
                         ) {
-                            if n.kind() == "call_expression" {
-                                if let Some(f) = n.child_by_field_name("function") {
-                                    let ft = node_str(f, wsrc).trim().to_string();
-                                    out.push(RustCallSite {
-                                        enclosing_key: enc.to_string(),
-                                        expr_kind: RustCallKind::MacroArgPath(ft),
-                                        cfg: cfg.clone(),
-                                        in_test_ctx: in_test,
-                                        line,
-                                        local_types: ltypes.clone(),
-                                    });
+                            let mut depth = 0usize;
+                            loop {
+                                let n = mcur.node();
+                                if n.kind() == "call_expression" {
+                                    if let Some(f) = n.child_by_field_name("function") {
+                                        let ft = node_str(f, wsrc).trim().to_string();
+                                        out.push(RustCallSite {
+                                            enclosing_key: enc.to_string(),
+                                            expr_kind: RustCallKind::MacroArgPath(ft),
+                                            cfg: cfg.clone(),
+                                            in_test_ctx: in_test,
+                                            line,
+                                            local_types: ltypes.clone(),
+                                        });
+                                    }
+                                }
+                                if n.child_count() > 0 && mcur.goto_first_child() {
+                                    depth += 1;
+                                    continue;
+                                }
+                                loop {
+                                    if depth == 0 {
+                                        return;
+                                    }
+                                    if mcur.goto_next_sibling() {
+                                        break;
+                                    }
+                                    mcur.goto_parent();
+                                    depth -= 1;
                                 }
                             }
-                            let mut c = n.walk();
-                            for ch in n.children(&mut c) {
-                                scan_macro_calls(ch, wsrc, enc, cfg, in_test, ltypes, line, out);
-                            }
                         }
-                        scan_macro_calls(
-                            wt.root_node(),
+                        let mut mcur = wt.root_node().walk();
+                        scan_macro_calls_cursor(
+                            &mut mcur,
                             wrapped.as_bytes(),
                             enclosing_key,
                             cfg,
@@ -675,48 +691,80 @@ fn collect_rust_calls_in_body(
         _ => {}
     }
 
-    let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        if !matches!(ch.kind(), "function_item" | "impl_item" | "mod_item") {
-            collect_rust_calls_in_body(
-                ch,
-                src,
-                enclosing_key,
-                cfg,
-                in_test_ctx,
-                local_types,
-                calls,
-                has_macro_or_cfg_unknown,
-                macro_parser,
-                macro_parse_counter,
-            );
+    if node.child_count() > 0 && cursor.goto_first_child() {
+        loop {
+            if !matches!(
+                cursor.node().kind(),
+                "function_item" | "impl_item" | "mod_item"
+            ) {
+                collect_rust_calls_in_body_cursor(
+                    cursor,
+                    src,
+                    enclosing_key,
+                    cfg,
+                    in_test_ctx,
+                    local_types,
+                    calls,
+                    has_macro_or_cfg_unknown,
+                    macro_parser,
+                    macro_parse_counter,
+                );
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
         }
+        cursor.goto_parent();
     }
 }
 
-fn compute_rust_body_fp(tree: Option<&Tree>, bytes: &[u8]) -> String {
+fn compute_rust_body_fp(tree: Option<&Tree>, bytes: &[u8], buf: &mut Vec<u8>) -> String {
     let mut h = Hasher::new();
-    let Some(t) = tree else {
-        hash_frame(&mut h, b"RAW", bytes);
-        return hex::encode(&h.finalize().as_bytes()[..16]);
-    };
-    fn walk(n: Node<'_>, src: &[u8], h: &mut Hasher) {
-        if matches!(n.kind(), "line_comment" | "block_comment") {
-            return;
-        }
-        hash_frame(h, b"N", n.kind().as_bytes());
-        if n.child_count() == 0 {
-            hash_frame(h, b"T", &src[n.start_byte()..n.end_byte()]);
-        } else {
-            let mut c = n.walk();
-            for ch in n.children(&mut c) {
-                walk(ch, src, h);
+    {
+        let mut bhash = BoundedBufHasher::new(&mut h, buf);
+        let Some(t) = tree else {
+            bhash.write_body_frame(b"RAW", bytes);
+            bhash.finish();
+            return hex::encode(&h.finalize().as_bytes()[..16]);
+        };
+        let root = t.root_node();
+        let mut cursor = root.walk();
+        let mut depth = 0usize;
+        loop {
+            let n = cursor.node();
+            let descended = if matches!(n.kind(), "line_comment" | "block_comment") {
+                false
+            } else {
+                bhash.write_body_frame(b"N", n.kind().as_bytes());
+                if n.child_count() == 0 {
+                    bhash.write_body_frame(b"T", &bytes[n.start_byte()..n.end_byte()]);
+                    bhash.write_body_frame(b"E", b"");
+                    false
+                } else if cursor.goto_first_child() {
+                    depth += 1;
+                    true
+                } else {
+                    bhash.write_body_frame(b"E", b"");
+                    false
+                }
+            };
+            if descended {
+                continue;
+            }
+            loop {
+                if depth == 0 {
+                    bhash.finish();
+                    return hex::encode(&h.finalize().as_bytes()[..16]);
+                }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                cursor.goto_parent();
+                depth -= 1;
+                bhash.write_body_frame(b"E", b"");
             }
         }
-        hash_frame(h, b"E", b"");
     }
-    walk(t.root_node(), bytes, &mut h);
-    hex::encode(&h.finalize().as_bytes()[..16])
 }
 
 fn parse_rust_file(
@@ -725,6 +773,7 @@ fn parse_rust_file(
     parser: &mut Option<Parser>,
     local_parser_inits: &mut u64,
     local_parse_calls: &mut u64,
+    body_hash_buf: &mut Vec<u8>,
 ) -> ParsedRustFile {
     let parser_ref = match parser {
         Some(p) => Some(p),
@@ -897,8 +946,9 @@ fn parse_rust_file(
                                                         }
                                                     }
                                                     if let Some(fbody) = mch.child_by_field_name("body") {
-                                                        collect_rust_calls_in_body(
-                                                            fbody,
+                                                        let mut bcur = fbody.walk();
+                                                        collect_rust_calls_in_body_cursor(
+                                                            &mut bcur,
                                                             bytes,
                                                             &msym.key.to_canonical_string(),
                                                             &item_cfg,
@@ -969,8 +1019,9 @@ fn parse_rust_file(
                                         }
                                     }
                                     if let Some(fbody) = ch.child_by_field_name("body") {
-                                        collect_rust_calls_in_body(
-                                            fbody,
+                                        let mut bcur = fbody.walk();
+                                        collect_rust_calls_in_body_cursor(
+                                            &mut bcur,
                                             bytes,
                                             &fsym.key.to_canonical_string(),
                                             &item_cfg,
@@ -1023,7 +1074,7 @@ fn parse_rust_file(
             );
     }
 
-    let body_fp = compute_rust_body_fp(tree.as_ref(), bytes);
+    let body_fp = compute_rust_body_fp(tree.as_ref(), bytes, body_hash_buf);
 
     let mut res_h = Hasher::new();
     hash_frame(&mut res_h, b"PATH", extraction.rel_path.as_bytes());
@@ -1202,10 +1253,18 @@ impl RustGraphBuilder {
         let mut rs_parser: Option<Parser> = None;
         let mut _inits = 0u64;
         let mut _calls = 0u64;
+        let mut body_hash_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
         for (rel, bytes) in &norm_sources {
             parsed_by_file.insert(
                 rel.clone(),
-                parse_rust_file(rel, bytes, &mut rs_parser, &mut _inits, &mut _calls),
+                parse_rust_file(
+                    rel,
+                    bytes,
+                    &mut rs_parser,
+                    &mut _inits,
+                    &mut _calls,
+                    &mut body_hash_buf,
+                ),
             );
         }
 
@@ -1341,6 +1400,7 @@ impl RustGraphBuilder {
         let mut local_parser_inits: u64 = 0;
         let mut local_parse_calls: u64 = 0;
 
+        let mut body_hash_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
         for (p, b) in updated_sources {
             let np = normalize_rust_rel_path(p);
             if !np.ends_with(".rs") {
@@ -1362,6 +1422,7 @@ impl RustGraphBuilder {
                 &mut rs_parser,
                 &mut local_parser_inits,
                 &mut local_parse_calls,
+                &mut body_hash_buf,
             );
             report.reparsed_files.insert(np.clone());
             dirty_resolve.insert(np.clone());
@@ -3318,5 +3379,306 @@ mod cache_codec {
                 graph,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csr::{CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION};
+    use crate::IR_CODEC_VERSION;
+
+    fn ref_compute_rust_body_fp(tree: Option<&Tree>, bytes: &[u8]) -> String {
+        let mut h = Hasher::new();
+        let Some(t) = tree else {
+            hash_frame(&mut h, b"RAW", bytes);
+            return hex::encode(&h.finalize().as_bytes()[..16]);
+        };
+        fn walk(n: Node<'_>, src: &[u8], h: &mut Hasher) {
+            if matches!(n.kind(), "line_comment" | "block_comment") {
+                return;
+            }
+            hash_frame(h, b"N", n.kind().as_bytes());
+            if n.child_count() == 0 {
+                hash_frame(h, b"T", &src[n.start_byte()..n.end_byte()]);
+            } else {
+                let mut c = n.walk();
+                for ch in n.children(&mut c) {
+                    walk(ch, src, h);
+                }
+            }
+            hash_frame(h, b"E", b"");
+        }
+        walk(t.root_node(), bytes, &mut h);
+        hex::encode(&h.finalize().as_bytes()[..16])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_collect_rust_calls_in_body(
+        node: Node<'_>,
+        src: &[u8],
+        enclosing_key: &str,
+        cfg: &CfgStatus,
+        in_test_ctx: bool,
+        local_types: &mut BTreeMap<String, (String, bool)>,
+        calls: &mut Vec<RustCallSite>,
+        has_macro_or_cfg_unknown: &mut bool,
+        macro_parser: &mut Parser,
+        macro_parse_counter: &mut u64,
+    ) {
+        let line = node.start_position().row as u32 + 1;
+        match node.kind() {
+            "let_declaration" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    let var = node_str(pat, src).trim().to_string();
+                    if let Some(ty) = node.child_by_field_name("type") {
+                        if let Some((tname, is_dyn)) = strip_ty_base(node_str(ty, src)) {
+                            local_types.insert(var.clone(), (tname, is_dyn));
+                        }
+                    } else if let Some(val) = node.child_by_field_name("value") {
+                        if val.kind() == "identifier" {
+                            local_types.insert(var, (node_str(val, src).trim().to_string(), false));
+                        } else if val.kind() == "struct_expression" {
+                            if let Some(sn) = val.child_by_field_name("name") {
+                                if let Some((tname, _)) = strip_ty_base(node_str(sn, src)) {
+                                    local_types.insert(var, (tname, false));
+                                }
+                            }
+                        } else if val.kind() == "call_expression" {
+                            if let Some(func) = val.child_by_field_name("function") {
+                                let ft = node_str(func, src).trim();
+                                if let Some((ty_part, _)) = ft.rsplit_once("::") {
+                                    if let Some((tname, _)) = strip_ty_base(ty_part) {
+                                        local_types.insert(var, (tname, false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    if func.kind() == "field_expression" {
+                        if let (Some(val), Some(fld)) = (
+                            func.child_by_field_name("value"),
+                            func.child_by_field_name("field"),
+                        ) {
+                            calls.push(RustCallSite {
+                                enclosing_key: enclosing_key.to_string(),
+                                expr_kind: RustCallKind::Method {
+                                    receiver: node_str(val, src).trim().to_string(),
+                                    method: node_str(fld, src).trim().to_string(),
+                                },
+                                cfg: cfg.clone(),
+                                in_test_ctx,
+                                line,
+                                local_types: local_types.clone(),
+                            });
+                        }
+                    } else {
+                        calls.push(RustCallSite {
+                            enclosing_key: enclosing_key.to_string(),
+                            expr_kind: RustCallKind::Path(node_str(func, src).trim().to_string()),
+                            cfg: cfg.clone(),
+                            in_test_ctx,
+                            line,
+                            local_types: local_types.clone(),
+                        });
+                    }
+                }
+            }
+            "macro_invocation" => {
+                let macro_name = node
+                    .child_by_field_name("macro")
+                    .map(|m| node_str(m, src).trim().to_string())
+                    .unwrap_or_default();
+                if matches!(
+                    macro_name.as_str(),
+                    "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "dbg"
+                        | "println"
+                        | "eprintln"
+                        | "format"
+                        | "vec"
+                ) {
+                    let mut tc = node.walk();
+                    let found = node.children(&mut tc).find(|c| c.kind() == "token_tree");
+                    if let Some(tt) = found {
+                        let raw = node_str(tt, src);
+                        *macro_parse_counter += 1;
+                        let wrapped = format!("fn __w() {{ {raw} }}");
+                        if let Some(wt) = macro_parser.parse(wrapped.as_bytes(), None) {
+                            #[allow(clippy::too_many_arguments)]
+                            fn scan_macro_calls(
+                                n: Node<'_>,
+                                wsrc: &[u8],
+                                enc: &str,
+                                cfg: &CfgStatus,
+                                in_test: bool,
+                                ltypes: &BTreeMap<String, (String, bool)>,
+                                line: u32,
+                                out: &mut Vec<RustCallSite>,
+                            ) {
+                                if n.kind() == "call_expression" {
+                                    if let Some(f) = n.child_by_field_name("function") {
+                                        let ft = node_str(f, wsrc).trim().to_string();
+                                        out.push(RustCallSite {
+                                            enclosing_key: enc.to_string(),
+                                            expr_kind: RustCallKind::MacroArgPath(ft),
+                                            cfg: cfg.clone(),
+                                            in_test_ctx: in_test,
+                                            line,
+                                            local_types: ltypes.clone(),
+                                        });
+                                    }
+                                }
+                                let mut c = n.walk();
+                                for ch in n.children(&mut c) {
+                                    scan_macro_calls(ch, wsrc, enc, cfg, in_test, ltypes, line, out);
+                                }
+                            }
+                            scan_macro_calls(
+                                wt.root_node(),
+                                wrapped.as_bytes(),
+                                enclosing_key,
+                                cfg,
+                                in_test_ctx,
+                                local_types,
+                                line,
+                                calls,
+                            );
+                        }
+                    }
+                } else {
+                    *has_macro_or_cfg_unknown = true;
+                    calls.push(RustCallSite {
+                        enclosing_key: enclosing_key.to_string(),
+                        expr_kind: RustCallKind::UnsupportedMacro(format!("{macro_name}!")),
+                        cfg: cfg.clone(),
+                        in_test_ctx,
+                        line,
+                        local_types: local_types.clone(),
+                    });
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            if !matches!(ch.kind(), "function_item" | "impl_item" | "mod_item") {
+                ref_collect_rust_calls_in_body(
+                    ch,
+                    src,
+                    enclosing_key,
+                    cfg,
+                    in_test_ctx,
+                    local_types,
+                    calls,
+                    has_macro_or_cfg_unknown,
+                    macro_parser,
+                    macro_parse_counter,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles() {
+        assert_eq!(IR_CODEC_VERSION, 1);
+        assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 4);
+        assert_eq!(JEVIDX_FORMAT_VERSION, 2);
+
+        let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+        let raw_small = b"fn raw_small() {}";
+        let raw_large = vec![b'r'; 24_576];
+        for raw in [raw_small.as_slice(), raw_large.as_slice()] {
+            assert_eq!(
+                compute_rust_body_fp(None, raw, &mut buf),
+                ref_compute_rust_body_fp(None, raw)
+            );
+            assert!(buf.capacity() <= BOUNDED_HASH_BUF_CAP);
+        }
+
+        let mut parser = crate::rust_lang::new_rust_parser().unwrap();
+        let big = "k".repeat(24_576);
+        let src = format!(
+            "// top comment\n\
+             pub fn outer(v: StrictVerifier) -> i32 {{\n\
+                 /* nested /* comment */ */\n\
+                 let s = \"// literal\";\n\
+                 let big = r#\"{big}\"#;\n\
+                 let _ = v.verify();\n\
+                 fn inner() {{ helper(); }}\n\
+                 struct S;\n\
+                 impl S {{ fn m(&self) {{ nested_m(); }} }}\n\
+                 println!(\"x {{}} {{}}\", foo(1), bar(2));\n\
+                 custom_macro!(baz());\n\
+                 helper_top(s.len(), big.len())\n\
+             }}\n\
+             pub fn broken() {{ let x = ; }}\n"
+        );
+        let bytes = src.as_bytes();
+        let tree = parser.parse(bytes, None).unwrap();
+        assert_eq!(
+            compute_rust_body_fp(Some(&tree), bytes, &mut buf),
+            ref_compute_rust_body_fp(Some(&tree), bytes)
+        );
+        assert!(buf.capacity() <= BOUNDED_HASH_BUF_CAP);
+
+        let root = tree.root_node();
+        let mut rc = root.walk();
+        let fn_node = root
+            .children(&mut rc)
+            .find(|c| c.kind() == "function_item")
+            .unwrap();
+        let body = fn_node.child_by_field_name("body").unwrap();
+
+        let mut mp_ref = crate::rust_lang::new_rust_parser().unwrap();
+        let mut lt_ref = BTreeMap::new();
+        let mut calls_ref = Vec::new();
+        let mut mac_ref = false;
+        let mut cnt_ref = 0u64;
+        ref_collect_rust_calls_in_body(
+            body,
+            bytes,
+            "src/lib.rs::outer#function",
+            &CfgStatus::Unconditional,
+            false,
+            &mut lt_ref,
+            &mut calls_ref,
+            &mut mac_ref,
+            &mut mp_ref,
+            &mut cnt_ref,
+        );
+
+        let mut mp_opt = crate::rust_lang::new_rust_parser().unwrap();
+        let mut lt_opt = BTreeMap::new();
+        let mut calls_opt = Vec::new();
+        let mut mac_opt = false;
+        let mut cnt_opt = 0u64;
+        let mut bcur = body.walk();
+        collect_rust_calls_in_body_cursor(
+            &mut bcur,
+            bytes,
+            "src/lib.rs::outer#function",
+            &CfgStatus::Unconditional,
+            false,
+            &mut lt_opt,
+            &mut calls_opt,
+            &mut mac_opt,
+            &mut mp_opt,
+            &mut cnt_opt,
+        );
+
+        assert_eq!(calls_opt, calls_ref);
+        assert_eq!(mac_opt, mac_ref);
+        assert_eq!(cnt_opt, cnt_ref);
+        assert!(calls_opt.len() >= 5);
     }
 }

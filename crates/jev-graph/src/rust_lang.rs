@@ -1,6 +1,6 @@
 use crate::ast_v2::{
-    assign_sig_hashes, compute_rust_ast_v2, hash_canonical_rust_tokens, AstV2Error, RustAstContext,
-    SigCandidate,
+    assign_sig_hashes, compute_rust_ast_v2_reusing, hash_canonical_rust_tokens, AstV2Error,
+    SigCandidate, BOUNDED_HASH_BUF_CAP,
 };
 use crate::ir::IrIdentityStability;
 use crate::FileCapability;
@@ -316,7 +316,7 @@ struct PendingRustDecl {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_rust_decl<'a, 'b>(
+fn push_rust_decl<'a>(
     out: &mut Vec<PendingRustDecl>,
     source: &[u8],
     container: Option<&str>,
@@ -325,10 +325,14 @@ fn push_rust_decl<'a, 'b>(
     walk_root: Node<'a>,
     name_node: Node<'a>,
     header_start_byte: usize,
-    ctx: &RustAstContext<'b>,
+    attrs: &[Node<'a>],
+    impl_item: Option<Node<'a>>,
+    trait_item: Option<Node<'a>>,
     docstring: Option<String>,
     cfg_status: CfgStatus,
     impl_trait: Option<String>,
+    ast_cursor: &mut tree_sitter::TreeCursor<'a>,
+    hash_buf: &mut Vec<u8>,
 ) {
     let qualified_name = match container {
         Some(c) if !c.is_empty() => format!("{c}.{name}"),
@@ -343,11 +347,13 @@ fn push_rust_decl<'a, 'b>(
         return;
     }
 
-    let (fingerprint, has_parse_error) = match compute_rust_ast_v2(walk_root, source, ctx) {
+    let (fingerprint, has_parse_error) = match compute_rust_ast_v2_reusing(
+        walk_root, source, attrs, impl_item, trait_item, ast_cursor, hash_buf,
+    ) {
         Ok(fp) => (Some(fp), false),
         Err(AstV2Error::ParseError(_)) | Err(AstV2Error::UnsupportedLanguage(_)) => (None, true),
     };
-    let full_sig = full_sig_for_rust(kind, walk_root, source, &cfg_status, ctx.impl_item);
+    let full_sig = full_sig_for_rust(kind, walk_root, source, &cfg_status, impl_item);
 
     out.push(PendingRustDecl {
         name,
@@ -376,6 +382,8 @@ fn collect_rust_items<'a>(
     container: Option<&str>,
     parent_cfg: &CfgStatus,
     out: &mut Vec<PendingRustDecl>,
+    ast_cursor: &mut tree_sitter::TreeCursor<'a>,
+    hash_buf: &mut Vec<u8>,
 ) {
     let mut cursor = parent_node.walk();
     let mut pending_comments: Vec<Node<'a>> = Vec::new();
@@ -412,11 +420,6 @@ fn collect_rust_items<'a>(
                 };
                 if let Some(nn) = ch.child_by_field_name("name") {
                     let name = node_text(nn, source).trim().to_string();
-                    let ctx = RustAstContext {
-                        attrs: &pending_attrs,
-                        impl_item: None,
-                        trait_item: None,
-                    };
                     push_rust_decl(
                         out,
                         source,
@@ -426,21 +429,20 @@ fn collect_rust_items<'a>(
                         ch,
                         nn,
                         header_start,
-                        &ctx,
+                        &pending_attrs,
+                        None,
+                        None,
                         docstring,
                         item_cfg,
                         None,
+                        ast_cursor,
+                        hash_buf,
                     );
                 }
             }
             "trait_item" => {
                 if let Some(nn) = ch.child_by_field_name("name") {
                     let name = node_text(nn, source).trim().to_string();
-                    let ctx = RustAstContext {
-                        attrs: &pending_attrs,
-                        impl_item: None,
-                        trait_item: None,
-                    };
                     push_rust_decl(
                         out,
                         source,
@@ -450,10 +452,14 @@ fn collect_rust_items<'a>(
                         ch,
                         nn,
                         header_start,
-                        &ctx,
+                        &pending_attrs,
+                        None,
+                        None,
                         docstring,
                         item_cfg.clone(),
                         None,
+                        ast_cursor,
+                        hash_buf,
                     );
                     let next_c = match container {
                         Some(c) => format!("{c}.{name}"),
@@ -481,11 +487,6 @@ fn collect_rust_items<'a>(
                                     let m_hdr = m_attrs
                                         .first()
                                         .map_or(mch.start_byte(), |a| a.start_byte());
-                                    let m_ctx = RustAstContext {
-                                        attrs: &m_attrs,
-                                        impl_item: None,
-                                        trait_item: Some(ch),
-                                    };
                                     push_rust_decl(
                                         out,
                                         source,
@@ -495,10 +496,14 @@ fn collect_rust_items<'a>(
                                         mch,
                                         mn,
                                         m_hdr,
-                                        &m_ctx,
+                                        &m_attrs,
+                                        None,
+                                        Some(ch),
                                         m_doc,
                                         m_cfg,
                                         None,
+                                        ast_cursor,
+                                        hash_buf,
                                     );
                                 }
                             }
@@ -542,11 +547,6 @@ fn collect_rust_items<'a>(
                                     .map_or(mch.start_byte(), |a| a.start_byte());
                                 let mut combined_attrs = pending_attrs.clone();
                                 combined_attrs.extend(m_attrs.iter().copied());
-                                let m_ctx = RustAstContext {
-                                    attrs: &combined_attrs,
-                                    impl_item: Some(ch),
-                                    trait_item: None,
-                                };
                                 push_rust_decl(
                                     out,
                                     source,
@@ -556,10 +556,14 @@ fn collect_rust_items<'a>(
                                     mch,
                                     mn,
                                     m_hdr,
-                                    &m_ctx,
+                                    &combined_attrs,
+                                    Some(ch),
+                                    None,
                                     m_doc,
                                     m_cfg,
                                     impl_trait.clone(),
+                                    ast_cursor,
+                                    hash_buf,
                                 );
                             }
                         }
@@ -574,11 +578,6 @@ fn collect_rust_items<'a>(
                     ch.child_by_field_name("body"),
                 ) {
                     let name = node_text(nn, source).trim().to_string();
-                    let ctx = RustAstContext {
-                        attrs: &pending_attrs,
-                        impl_item: None,
-                        trait_item: None,
-                    };
                     push_rust_decl(
                         out,
                         source,
@@ -588,16 +587,28 @@ fn collect_rust_items<'a>(
                         ch,
                         nn,
                         header_start,
-                        &ctx,
+                        &pending_attrs,
+                        None,
+                        None,
                         docstring,
                         item_cfg.clone(),
                         None,
+                        ast_cursor,
+                        hash_buf,
                     );
                     let next_c = match container {
                         Some(c) => format!("{c}.{name}"),
                         None => name,
                     };
-                    collect_rust_items(body, source, Some(&next_c), &item_cfg, out);
+                    collect_rust_items(
+                        body,
+                        source,
+                        Some(&next_c),
+                        &item_cfg,
+                        out,
+                        ast_cursor,
+                        hash_buf,
+                    );
                 }
             }
             _ => {}
@@ -640,7 +651,17 @@ pub fn extract_rust_file_from_tree(
     let root = tree.root_node();
     let parse_error_count = count_tree_errors(root);
     let mut pending = Vec::new();
-    collect_rust_items(root, source_bytes, None, &CfgStatus::Unconditional, &mut pending);
+    let mut ast_cursor = root.walk();
+    let mut hash_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+    collect_rust_items(
+        root,
+        source_bytes,
+        None,
+        &CfgStatus::Unconditional,
+        &mut pending,
+        &mut ast_cursor,
+        &mut hash_buf,
+    );
 
     let parse_status = if parse_error_count == 0 {
         RustParseStatus::Ok
@@ -738,4 +759,50 @@ pub fn extract_rust_file_with_tree(
 
 pub fn extract_rust_file(rel_path: &str, source_bytes: &[u8]) -> RustFileExtraction {
     extract_rust_file_with_tree(rel_path, source_bytes).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws4_a1_rust_lang_extraction_preserves_malformed_nested_and_oversized() {
+        let big = "a".repeat(24_576);
+        let src = format!(
+            "pub mod outer {{\n\
+                 pub trait Tr {{ fn tm(&self); }}\n\
+                 pub struct S;\n\
+                 impl Tr for S {{\n\
+                     #[inline]\n\
+                     fn tm(&self) {{ let _ = r#\"{big}\"#; }}\n\
+                 }}\n\
+                 pub fn ok_fn() -> i32 {{ 1 }}\n\
+             }}\n\
+             pub fn bad_fn() {{ let x = ; }}\n\
+             pub fn top_ok() -> i32 {{ 2 }}\n"
+        );
+        let ext = extract_rust_file("src/lib.rs", src.as_bytes());
+        assert_eq!(ext.parse_status, RustParseStatus::PartialError);
+        assert!(ext.parse_error_count >= 1);
+
+        let top_ok = ext.symbols.iter().find(|s| s.name == "top_ok").unwrap();
+        assert!(!top_ok.has_parse_error);
+        assert!(top_ok.fingerprint.is_some());
+
+        let ok_fn = ext.symbols.iter().find(|s| s.name == "ok_fn").unwrap();
+        assert!(!ok_fn.has_parse_error);
+        assert!(ok_fn.fingerprint.is_some());
+
+        let bad_fn = ext.symbols.iter().find(|s| s.name == "bad_fn").unwrap();
+        assert!(bad_fn.has_parse_error);
+        assert!(bad_fn.fingerprint.is_none());
+
+        let tm = ext
+            .symbols
+            .iter()
+            .find(|s| s.name == "tm" && s.kind == "method")
+            .unwrap();
+        assert!(!tm.has_parse_error);
+        assert!(tm.fingerprint.is_some());
+    }
 }
