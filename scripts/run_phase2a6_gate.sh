@@ -75,25 +75,35 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if ! mkdir -p "$(dirname "$FULL_LOG")" 2>/dev/null || ! : > "$FULL_LOG" 2>/dev/null; then
-    emit_cli_error "cannot open full log path: $FULL_LOG"
-fi
 if [ -n "$CMD_MANIFEST" ]; then
-    mkdir -p "$(dirname "$CMD_MANIFEST")"
-    : > "$CMD_MANIFEST"
+    if ! mkdir -p "$(dirname "$CMD_MANIFEST" 2>/dev/null)" 2>/dev/null || ! : > "$CMD_MANIFEST" 2>/dev/null; then
+        emit_cli_error "cannot open cmd manifest path: $CMD_MANIFEST"
+    fi
 fi
 
 CLEANUP_PARITY_DIR=0
 if [ -z "$PARITY_OUT_DIR" ]; then
-    PARITY_OUT_DIR="$(mktemp -d)"
+    if ! PARITY_OUT_DIR="$(mktemp -d 2>/dev/null)"; then
+        emit_cli_error "cannot create temporary parity output directory"
+    fi
     CLEANUP_PARITY_DIR=1
 else
-    mkdir -p "$PARITY_OUT_DIR"
+    if ! mkdir -p "$PARITY_OUT_DIR" 2>/dev/null; then
+        emit_cli_error "cannot create parity output directory: $PARITY_OUT_DIR"
+    fi
 fi
 
-STATE_DIR="$(mktemp -d)"
+if ! mkdir -p "$(dirname "$FULL_LOG" 2>/dev/null)" 2>/dev/null || ! : > "$FULL_LOG" 2>/dev/null; then
+    emit_cli_error "cannot open full log path: $FULL_LOG"
+fi
+
+if ! STATE_DIR="$(mktemp -d 2>/dev/null)"; then
+    emit_cli_error "cannot create temporary state directory"
+fi
 SECTIONS_FILE="$STATE_DIR/sections.jsonl"
-: > "$SECTIONS_FILE"
+if ! : > "$SECTIONS_FILE" 2>/dev/null; then
+    emit_cli_error "cannot initialize state file: $SECTIONS_FILE"
+fi
 
 CURRENT_SECTION="0/13"
 CURRENT_CMD_ID="INIT"
@@ -724,6 +734,8 @@ with tempfile.TemporaryDirectory() as td:
     empty_lp.write_text(json.dumps({'deviation_ledger': []}), encoding='utf-8')
     pe = check_page(subprocess.run(['python3', str(script), '--expand-deviations', '--ledger', str(empty_lp)], capture_output=True), 'empty')
     assert pe['items'] == [] and pe['next_offset'] == 0 and pe['remaining_items'] == 0
+    pt = check_page(subprocess.run(['python3', str(script), '--expand-deviations', '--ledger', str(ledger_path), '--offset', '999', '--limit', '20'], capture_output=True), 'terminal_past_end')
+    assert pt['items'] == [] and pt['next_offset'] == 999 and pt['remaining_items'] == 0
 
     bad_lp = td_p / 'malformed.json'
     bad_lp.write_text('{not valid json', encoding='utf-8')
@@ -731,9 +743,12 @@ with tempfile.TemporaryDirectory() as td:
         ('missing_ledger', ['python3', str(script), '--expand-deviations', '--ledger', str(td_p / 'missing.json')]),
         ('malformed_json', ['python3', str(script), '--expand-deviations', '--ledger', str(bad_lp)]),
         ('invalid_cli_flag', ['python3', str(script), '--nonexistent-w7-flag']),
+        ('oversized_2100d_offset', ['python3', str(script), '--expand-deviations', '--ledger', str(empty_lp), '--offset', '1' + '0' * 2099]),
+        ('negative_offset', ['python3', str(script), '--expand-deviations', '--ledger', str(empty_lp), '--offset', '-1']),
     ]:
         er = subprocess.run(cmd, capture_output=True)
         assert er.returncode != 0, f'{err_label} unexpectedly exited 0'
+        assert len(er.stderr) == 0, f'{err_label} emitted stderr'
         assert len(er.stdout) + len(er.stderr) <= 4096, f'{err_label} exceeded 4096B'
         ej = json.loads(er.stdout.decode('utf-8'))
         assert ej['verdict'] == 'ERROR' and ej['host_measured_tokens'] is None

@@ -14,6 +14,7 @@ from typing import Any
 HARD_STDOUT_CAP = 4096
 MAX_PAGE_LIMIT = 50
 MAX_RECORD_BYTES = 1024
+MAX_PAGINATION_OFFSET = 2_147_483_647
 
 SYMBOL_THRESHOLD = 0.98
 EDGE_THRESHOLD = 0.95
@@ -1578,8 +1579,10 @@ def expand_deviations(
     limit: int,
     max_page_bytes: int = HARD_STDOUT_CAP,
 ) -> dict[str, Any]:
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > MAX_PAGINATION_OFFSET:
+        raise ValueError(f"offset must be an integer in [0, {MAX_PAGINATION_OFFSET}]")
     eff_limit = max(1, min(limit, MAX_PAGE_LIMIT))
-    eff_offset = max(0, offset)
+    eff_offset = offset
     slice_items = ledger_items[eff_offset : eff_offset + eff_limit]
     page_items: list[dict[str, Any]] = []
     page_truncated = False
@@ -1753,6 +1756,16 @@ def run_self_tests() -> int:
     # Empty ledger and past-end terminal page
     empty_page = expand_deviations([], offset=0, limit=20)
     assert empty_page["items"] == [] and empty_page["next_offset"] == 0 and empty_page["remaining_items"] == 0
+    term_page = expand_deviations(big_items, offset=99, limit=20)
+    assert term_page["items"] == [] and term_page["next_offset"] == 99 and term_page["remaining_items"] == 0
+    # Reject oversized/negative offsets (W7-V01)
+    for bad_off in (-1, 10**2100):
+        raised = False
+        try:
+            expand_deviations([], offset=bad_off, limit=20)
+        except ValueError:
+            raised = True
+        assert raised, f"expected ValueError for offset={bad_off}"
     # Multi-page forward progress across all 10 items
     seen_count = 0
     off = 0
@@ -2360,6 +2373,16 @@ class BoundedArgumentParser(argparse.ArgumentParser):
         raise _CLIError(message)
 
 
+def _parse_offset(raw: str) -> int:
+    s = raw.strip()
+    if not s or len(s) > 12 or not s.isdigit():
+        raise _CLIError(f"--offset must be an integer in [0, {MAX_PAGINATION_OFFSET}]")
+    val = int(s)
+    if val < 0 or val > MAX_PAGINATION_OFFSET:
+        raise _CLIError(f"--offset must be an integer in [0, {MAX_PAGINATION_OFFSET}]")
+    return val
+
+
 def _run_main() -> int:
     ap = BoundedArgumentParser()
     ap.add_argument("--candidate")
@@ -2372,7 +2395,7 @@ def _run_main() -> int:
     ap.add_argument("--normalize-script", default=str(Path(__file__).with_name("normalize_and_compare.py")))
     ap.add_argument("--expand-deviations", action="store_true")
     ap.add_argument("--ledger")
-    ap.add_argument("--offset", type=int, default=0)
+    ap.add_argument("--offset", type=_parse_offset, default=0)
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
