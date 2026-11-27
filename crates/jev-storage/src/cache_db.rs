@@ -451,11 +451,12 @@ impl CacheDb {
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         let b_rows = b_stmt
             .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                    r.get::<_, String>(2)?,
-                ))
+                let ts_start = r.get::<_, i64>(0)?;
+                let raw_total = r.get::<_, i64>(1)?;
+                let total = u64::try_from(raw_total)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, raw_total))?;
+                let by_repo_json = r.get::<_, String>(2)?;
+                Ok((ts_start, total, by_repo_json))
             })
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         for b_res in b_rows {
@@ -528,4 +529,72 @@ fn format_utc_hour_key(unix_secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{year:04}-{m:02}-{d:02}T{hour:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn ws2_silent_hook_bucket_total_checked_conversion_boundaries() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let db = CacheDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+
+        // 1. Zero total
+        db.conn()
+            .execute(
+                "INSERT INTO silent_hook_hourly_buckets (hour_key, ts_start, total, by_platform_json, by_repo_json)
+                 VALUES ('2026-11-27T00', 1795737600, 0, '{}', '{}')",
+                [],
+            )
+            .unwrap();
+        let sum_zero = db.query_telemetry(0.0, &[], None).unwrap();
+        assert_eq!(sum_zero.silent_hook_calls, 0);
+
+        // 2. Positive totals (42 + 1_000_000)
+        db.conn()
+            .execute(
+                "INSERT INTO silent_hook_hourly_buckets (hour_key, ts_start, total, by_platform_json, by_repo_json)
+                 VALUES ('2026-11-27T01', 1795741200, 42, '{}', '{}'),
+                        ('2026-11-27T02', 1795744800, 1000000, '{}', '{}')",
+                [],
+            )
+            .unwrap();
+        let sum_pos = db.query_telemetry(0.0, &[], None).unwrap();
+        assert_eq!(sum_pos.silent_hook_calls, 1_000_042);
+
+        // 3. Negative total (-1) must fail closed with IntegralValueOutOfRange(1, -1)
+        db.conn()
+            .execute(
+                "UPDATE silent_hook_hourly_buckets SET total = -1 WHERE hour_key = '2026-11-27T00'",
+                [],
+            )
+            .unwrap();
+        let err_neg = db.query_telemetry(0.0, &[], None).unwrap_err();
+        assert!(
+            matches!(
+                err_neg,
+                StorageError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(1, -1))
+            ),
+            "expected IntegralValueOutOfRange(1, -1), got {err_neg:?}"
+        );
+
+        // 4. Minimum i64 total (i64::MIN) must fail closed with IntegralValueOutOfRange(1, i64::MIN)
+        db.conn()
+            .execute(
+                "UPDATE silent_hook_hourly_buckets SET total = ?1 WHERE hour_key = '2026-11-27T00'",
+                params![i64::MIN],
+            )
+            .unwrap();
+        let err_min = db.query_telemetry(0.0, &[], None).unwrap_err();
+        assert!(
+            matches!(
+                err_min,
+                StorageError::Sqlite(rusqlite::Error::IntegralValueOutOfRange(1, v)) if v == i64::MIN
+            ),
+            "expected IntegralValueOutOfRange(1, i64::MIN), got {err_min:?}"
+        );
+    }
 }
