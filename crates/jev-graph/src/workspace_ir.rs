@@ -625,6 +625,60 @@ fn fast_delta_preconditions_met(
         _ => {}
     }
 
+    // Producer-grounded Rust foreign-source edge guard (`RustTraitImpl` in `rust_ir.rs:L2469-2518`).
+    // Proof:
+    // - `python_ir.rs` (all 17 `IrEdge::new` sites) and `ts_js_ir.rs` (all 10 `IrEdge::new` sites)
+    //   always emit `e.src` prefixed by `{e.provenance.site_file}::`.
+    // - `rust_ir.rs` satisfies this at 7/8 sites, while `L2509` (`RustTraitImpl`) can resolve `ty_ck`
+    //   via `imported_types` (`rust_ir.rs:L2433`, sole insertion site), whose defining `target_file`
+    //   is always inserted into `fdeps` (`rust_ir.rs:L2358, L2369`). Thus any foreign-`src` edge
+    //   with `site_file == f` (`f` in `touched`) in `ws_graph` or `next_part` has `e.src` prefixed
+    //   by `{dep}::` for some `dep` in `old_fwd[f] ∪ new_fwd[f]`.
+    // Complexity:
+    // - `0` for `py` and `tsjs`.
+    // - For `rs`, let `D = touched ∪ ⋃_{f ∈ touched} (old_fwd[f] ∪ new_fwd[f])`. Scanning the
+    //   `{dep}::` edge ranges in `ws_graph` and `next_part` costs
+    //   `O(|D| * log |E| + Σ_{dep ∈ D} (deg_out_ws(dep) + deg_out_part(dep)))`.
+    if ns == "rs" {
+        let mut dep_prefixes: BTreeSet<&str> = BTreeSet::new();
+        for f in touched {
+            dep_prefixes.insert(f.as_str());
+            if let Some(old_fwd) = ws_graph.dependencies.forward_deps.get(f) {
+                for dep in old_fwd {
+                    dep_prefixes.insert(dep.as_str());
+                }
+            }
+            if let Some(new_fwd) = next_part.dependencies.forward_deps.get(f) {
+                for dep in new_fwd {
+                    dep_prefixes.insert(dep.as_str());
+                }
+            }
+        }
+        for dep in dep_prefixes {
+            if dep.contains("::") {
+                return false;
+            }
+            let prefix = format!("{dep}::");
+            let low = edge_range_lower(&prefix);
+            for e in ws_graph.edges.range(low.clone()..) {
+                if !e.src.starts_with(&prefix) {
+                    break;
+                }
+                if e.provenance.site_file != dep {
+                    return false;
+                }
+            }
+            for e in next_part.edges.range(low..) {
+                if !e.src.starts_with(&prefix) {
+                    break;
+                }
+                if e.provenance.site_file != dep {
+                    return false;
+                }
+            }
+        }
+    }
+
     true
 }
 
@@ -2016,8 +2070,15 @@ mod tests {
     #[test]
     fn ws1_validation_rollback_fallback_restores_exact_state() {
         let mut srcs = BTreeMap::new();
-        srcs.insert("py/a.py".to_string(), b"def p():\n    return 1\n".to_vec());
-        srcs.insert("py/b.py".to_string(), b"def q():\n    return 2\n".to_vec());
+        srcs.insert(
+            "py/a.py".to_string(),
+            b"import missing_shared_mod\nfrom py import b\n\ndef p():\n    return b.q()\n"
+                .to_vec(),
+        );
+        srcs.insert(
+            "py/b.py".to_string(),
+            b"import missing_shared_mod\n\ndef q():\n    return 2\n".to_vec(),
+        );
         srcs.insert(
             "rs/src/lib.rs".to_string(),
             b"pub fn top() -> i32 { 1 }\n".to_vec(),
@@ -2026,11 +2087,91 @@ mod tests {
             .expect("initial build");
 
         let mut ws_graph = ws.graph().clone();
+        let orig_ws_graph = ws_graph.clone();
         let py_part = ws.py_builder.as_ref().unwrap().graph().clone();
         let rs_part = ws.rust_builder.as_ref().unwrap().graph().clone();
 
-        // Synthetic anomalous next_part: edge `src` is in `py/a.py` while `provenance.site_file` claims `py/b.py`.
+        assert!(orig_ws_graph
+            .dependencies
+            .forward_deps
+            .get("py/a.py")
+            .is_some_and(|d| d.contains("py/b.py")));
+        assert!(orig_ws_graph
+            .dependencies
+            .reverse_deps
+            .get("py/b.py")
+            .is_some_and(|r| r.contains("py/a.py")));
+        assert!(orig_ws_graph
+            .unresolved_references
+            .iter()
+            .any(|u| u.file == "py/a.py"));
+        assert!(orig_ws_graph
+            .dependencies
+            .unresolved_module_waiters
+            .get("py:missing_shared_mod")
+            .is_some_and(|w| w.contains("py/a.py") && w.contains("py/b.py")));
+
+        // Mutate all six state families for `py/a.py` AND inject an anomalous `site_file` mismatch
+        // so `stage_partition_delta_with_undo` mutates every collection before `ownership_ok == false`
+        // triggers `undo.rollback(ws_graph)`.
         let mut bad_next = py_part.clone();
+        if let Some(sum) = bad_next.files.get_mut("py/a.py") {
+            sum.content_blake3 = "mutated_hash".to_string();
+            sum.body_fp = "mutated_body".to_string();
+            sum.capability.unresolved_references = 2;
+        }
+        bad_next.nodes.insert(
+            "py/a.py::extra_fn#function".to_string(),
+            IrNode {
+                canonical_key: "py/a.py::extra_fn#function".to_string(),
+                file_path: "py/a.py".to_string(),
+                module_name: "py.a".to_string(),
+                container: None,
+                name: "extra_fn".to_string(),
+                qualified_name: "extra_fn".to_string(),
+                kind: "function".to_string(),
+                start_line: 10,
+                end_line: 11,
+                identity_kind: crate::ir::NodeIdentityKind::Symbol,
+                identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
+                has_parse_error: false,
+                ast_v2_fp: None,
+                resolution_fp: "extra".to_string(),
+                docstring: None,
+            },
+        );
+        bad_next.edges.insert(IrEdge::new(
+            "py/a.py::p#function",
+            "py/a.py::extra_fn#function",
+            crate::RelationKind::Calls,
+            crate::ir::EdgeProvenanceKind::LexicalDirectCall,
+            "py/a.py",
+            5,
+            vec!["extra_fn()".to_string()],
+        ));
+        bad_next.dependencies.forward_deps.remove("py/a.py");
+        bad_next
+            .unresolved_references
+            .insert(crate::ir::UnresolvedReference {
+                file: "py/a.py".to_string(),
+                enclosing_symbol: Some("py/a.py::p#function".to_string()),
+                line: 5,
+                kind: crate::ir::UnresolvedRefKind::Call,
+                raw_target: "ghost_call".to_string(),
+                reason: crate::ir::UnresolvedRefReason::ExternalOrMissingModule,
+            });
+        if let Some(waiters) = bad_next
+            .dependencies
+            .unresolved_module_waiters
+            .get_mut("missing_shared_mod")
+        {
+            waiters.remove("py/a.py");
+        }
+        bad_next
+            .dependencies
+            .unresolved_module_waiters
+            .insert("new_waiter_mod".to_string(), ["py/a.py".to_string()].into_iter().collect());
+        // Anomalous `site_file` mismatch triggers `ValidationRollbackFallback`.
         bad_next.edges.insert(IrEdge::new(
             "py/a.py::p#function",
             "py/b.py::q#function",
@@ -2045,7 +2186,29 @@ mod tests {
         rep.reresolved_files.insert("py/a.py".to_string());
         rep.unchanged_reused_files.insert("py/b.py".to_string());
 
+        // 1. Reject the fallback post-check so `*ws_graph = merged` does NOT run;
+        //    this directly verifies `undo.rollback(ws_graph)` restored exact original state.
         let mut outcome = FastDeltaOutcome::NotAttempted;
+        let err = stage_and_verify_single_partition_delta(
+            &mut ws_graph,
+            "py",
+            &bad_next,
+            &rep,
+            &[("rs", &rs_part)],
+            |_| {
+                Err(IrInvariantError::DanglingEdgeSource {
+                    src: "reject_fallback".to_string(),
+                })
+            },
+            &mut outcome,
+        )
+        .unwrap_err();
+        assert!(matches!(err, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(outcome, FastDeltaOutcome::ValidationRollbackFallback);
+        assert_eq!(ws_graph, orig_ws_graph);
+
+        // 2. Subsequent valid fallback commits `merged` cleanly.
+        let mut outcome2 = FastDeltaOutcome::NotAttempted;
         stage_and_verify_single_partition_delta(
             &mut ws_graph,
             "py",
@@ -2053,12 +2216,296 @@ mod tests {
             &rep,
             &[("rs", &rs_part)],
             |_| Ok(()),
-            &mut outcome,
+            &mut outcome2,
         )
         .expect("validated fallback succeeds");
-        assert_eq!(outcome, FastDeltaOutcome::ValidationRollbackFallback);
+        assert_eq!(outcome2, FastDeltaOutcome::ValidationRollbackFallback);
         let expected = merge_graph_irs(&[("py", &bad_next), ("rs", &rs_part)]).unwrap();
         assert_eq!(ws_graph, expected);
+    }
+
+    #[test]
+    fn ws1_rust_foreign_src_trait_impl_guard_and_regression() {
+        let mut manifests = BTreeMap::new();
+        manifests.insert(
+            "rs/Cargo.toml".to_string(),
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_vec(),
+        );
+        let mut srcs = BTreeMap::new();
+        srcs.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub mod a;\npub mod c;\n".to_vec(),
+        );
+        srcs.insert(
+            "rs/src/a.rs".to_string(),
+            b"pub struct Foo;\npub fn helper() -> i32 { 1 }\n".to_vec(),
+        );
+        srcs.insert(
+            "rs/src/c.rs".to_string(),
+            b"use crate::a::helper;\npub fn run() -> i32 { helper() }\n".to_vec(),
+        );
+
+        let mut ws =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+                .expect("initial rust build");
+
+        // 1. Control edit: body-only change in `rs/src/c.rs` exercises the Rust fast-delta path.
+        let mut upd_ctrl = BTreeMap::new();
+        upd_ctrl.insert(
+            "rs/src/c.rs".to_string(),
+            b"use crate::a::helper;\npub fn run() -> i32 { helper() + 1 }\n".to_vec(),
+        );
+        srcs.extend(upd_ctrl.clone());
+        let rep_ctrl = ws
+            .apply_changes(&upd_ctrl, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .expect("control edit");
+        assert!(!rep_ctrl.conservative_fallback_triggered);
+        assert_eq!(ws.last_apply_fast_delta_outcome(), FastDeltaOutcome::Committed);
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+                .unwrap()
+                .graph()
+        );
+
+        // 2. New-only foreign-source contribution: `rs/src/b.rs` implements a local trait for `a::Foo`.
+        let mut upd_add = BTreeMap::new();
+        upd_add.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub mod a;\npub mod b;\npub mod c;\n".to_vec(),
+        );
+        upd_add.insert(
+            "rs/src/b.rs".to_string(),
+            b"use crate::a::Foo;\npub trait LocalTrait {}\nimpl LocalTrait for Foo {}\n".to_vec(),
+        );
+        srcs.extend(upd_add.clone());
+        let _rep_add = ws
+            .apply_changes(&upd_add, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .expect("add foreign-src trait impl");
+        assert_eq!(
+            ws.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::NotAttempted
+        );
+        let trait_edge_v1 = ws
+            .graph()
+            .edges
+            .iter()
+            .find(|e| {
+                e.src == "rs/src/a.rs::Foo#struct"
+                    && e.provenance.site_file == "rs/src/b.rs"
+                    && e.provenance.kind == crate::ir::EdgeProvenanceKind::RustTraitImpl
+            })
+            .expect("foreign-src RustTraitImpl edge present")
+            .clone();
+        assert_eq!(trait_edge_v1.provenance.site_line, 3);
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+                .unwrap()
+                .graph()
+        );
+
+        // Snapshot state with `rs/src/b.rs` for direct guard isolation checks below.
+        let ws_with_b_graph = ws.graph().clone();
+        let rs_part_with_b = ws.rust_builder.as_ref().unwrap().graph().clone();
+
+        // 3. Same-cardinality cross-file `RustTraitImpl` line shift on real builder:
+        //    comments do not alter `body_fp` or `file_resolution_fp`, so `!conservative_fallback_triggered`.
+        let mut upd_shift = BTreeMap::new();
+        upd_shift.insert(
+            "rs/src/b.rs".to_string(),
+            b"use crate::a::Foo;\npub trait LocalTrait {}\n// shift impl line\n\nimpl LocalTrait for Foo {}\n"
+                .to_vec(),
+        );
+        srcs.extend(upd_shift.clone());
+        let rep_shift = ws
+            .apply_changes(&upd_shift, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .expect("same-cardinality line shift");
+        assert!(!rep_shift.conservative_fallback_triggered);
+        assert!(rep_shift.reresolved_files.contains("rs/src/b.rs"));
+        assert!(rep_shift.unchanged_reused_files.contains("rs/src/a.rs"));
+        assert_eq!(
+            ws.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::NotAttempted
+        );
+        let trait_edge_v2 = ws
+            .graph()
+            .edges
+            .iter()
+            .find(|e| {
+                e.src == "rs/src/a.rs::Foo#struct"
+                    && e.provenance.site_file == "rs/src/b.rs"
+                    && e.provenance.kind == crate::ir::EdgeProvenanceKind::RustTraitImpl
+            })
+            .expect("shifted foreign-src RustTraitImpl edge present");
+        assert_eq!(trait_edge_v2.provenance.site_line, 5);
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+                .unwrap()
+                .graph()
+        );
+
+        // 4. Removal of `rs/src/b.rs` on real builder.
+        let mut upd_rem = BTreeMap::new();
+        upd_rem.insert(
+            "rs/src/lib.rs".to_string(),
+            b"pub mod a;\npub mod c;\n".to_vec(),
+        );
+        let mut rem_b = BTreeSet::new();
+        rem_b.insert("rs/src/b.rs".to_string());
+        srcs.extend(upd_rem.clone());
+        srcs.remove("rs/src/b.rs");
+        let _rep_rem = ws
+            .apply_changes(&upd_rem, &rem_b, &BTreeMap::new(), &BTreeSet::new())
+            .expect("remove foreign-src file");
+        assert_eq!(
+            ws.last_apply_fast_delta_outcome(),
+            FastDeltaOutcome::NotAttempted
+        );
+        assert!(!ws
+            .graph()
+            .edges
+            .iter()
+            .any(|e| e.provenance.site_file == "rs/src/b.rs"));
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+                .unwrap()
+                .graph()
+        );
+
+        // 5. Direct `stage_and_verify_single_partition_delta` isolation checks with
+        //    `conservative_fallback_triggered = false` (old-only, same-cardinality trait swap, removal).
+        // 5a. Old-only foreign-source contribution (edge & forward_dep removed from `next_part`).
+        let mut next_old_only = rs_part_with_b.clone();
+        next_old_only.edges.remove(&trait_edge_v1);
+        next_old_only.dependencies.forward_deps.remove("rs/src/b.rs");
+        next_old_only.dependencies.rebuild_from_forward();
+        let mut rep_iso = IncrementalUpdateReport::default();
+        rep_iso.reparsed_files.insert("rs/src/b.rs".to_string());
+        rep_iso.reresolved_files.insert("rs/src/b.rs".to_string());
+        rep_iso.unchanged_reused_files.insert("rs/src/a.rs".to_string());
+        rep_iso.unchanged_reused_files.insert("rs/src/c.rs".to_string());
+        rep_iso.unchanged_reused_files.insert("rs/src/lib.rs".to_string());
+        let mut ws_iso = ws_with_b_graph.clone();
+        let mut out_iso = FastDeltaOutcome::Committed;
+        stage_and_verify_single_partition_delta(
+            &mut ws_iso,
+            "rs",
+            &next_old_only,
+            &rep_iso,
+            &[],
+            |_| Ok(()),
+            &mut out_iso,
+        )
+        .expect("old-only fallback succeeds");
+        assert_eq!(out_iso, FastDeltaOutcome::NotAttempted);
+        assert_eq!(ws_iso, merge_graph_irs(&[("rs", &next_old_only)]).unwrap());
+
+        // 5b. Same-cardinality trait swap (`LocalTrait` -> `OtherTrait`, identical edge count).
+        let mut next_swap = rs_part_with_b.clone();
+        next_swap.nodes.insert(
+            "rs/src/b.rs::OtherTrait#trait".to_string(),
+            IrNode {
+                canonical_key: "rs/src/b.rs::OtherTrait#trait".to_string(),
+                file_path: "rs/src/b.rs".to_string(),
+                module_name: "b".to_string(),
+                container: None,
+                name: "OtherTrait".to_string(),
+                qualified_name: "OtherTrait".to_string(),
+                kind: "trait".to_string(),
+                start_line: 2,
+                end_line: 2,
+                identity_kind: crate::ir::NodeIdentityKind::Symbol,
+                identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
+                has_parse_error: false,
+                ast_v2_fp: None,
+                resolution_fp: "other_trait".to_string(),
+                docstring: None,
+            },
+        );
+        next_swap.edges.remove(&trait_edge_v1);
+        next_swap.edges.insert(IrEdge::new(
+            "rs/src/a.rs::Foo#struct",
+            "rs/src/b.rs::OtherTrait#trait",
+            crate::RelationKind::Inherits,
+            crate::ir::EdgeProvenanceKind::RustTraitImpl,
+            "rs/src/b.rs",
+            3,
+            vec!["OtherTrait".to_string()],
+        ));
+        let mut ws_swap = ws_with_b_graph.clone();
+        let mut out_swap = FastDeltaOutcome::Committed;
+        stage_and_verify_single_partition_delta(
+            &mut ws_swap,
+            "rs",
+            &next_swap,
+            &rep_iso,
+            &[],
+            |_| Ok(()),
+            &mut out_swap,
+        )
+        .expect("same-cardinality trait swap fallback succeeds");
+        assert_eq!(out_swap, FastDeltaOutcome::NotAttempted);
+        assert_eq!(ws_swap, merge_graph_irs(&[("rs", &next_swap)]).unwrap());
+
+        // 5c. Removal (`rs/src/b.rs` in `removed_files`) with `conservative_fallback_triggered = false`.
+        let mut next_removed = rs_part_with_b;
+        next_removed.files.remove("rs/src/b.rs");
+        for k in [
+            "rs/src/b.rs::<module>#module",
+            "rs/src/b.rs::LocalTrait#trait",
+        ] {
+            next_removed.nodes.remove(k);
+        }
+        next_removed.edges.retain(|e| {
+            e.provenance.site_file != "rs/src/b.rs" && !e.dst.starts_with("rs/src/b.rs::")
+        });
+        next_removed.dependencies.forward_deps.remove("rs/src/b.rs");
+        for deps in next_removed.dependencies.forward_deps.values_mut() {
+            deps.remove("rs/src/b.rs");
+        }
+        next_removed.dependencies.rebuild_from_forward();
+        let mut rep_rem_iso = IncrementalUpdateReport::default();
+        rep_rem_iso.removed_files.insert("rs/src/b.rs".to_string());
+        rep_rem_iso.unchanged_reused_files.insert("rs/src/a.rs".to_string());
+        rep_rem_iso.unchanged_reused_files.insert("rs/src/c.rs".to_string());
+        rep_rem_iso.unchanged_reused_files.insert("rs/src/lib.rs".to_string());
+        let mut ws_rem_err = ws_with_b_graph.clone();
+        let mut out_rem_err = FastDeltaOutcome::Committed;
+        let err_rem = stage_and_verify_single_partition_delta(
+            &mut ws_rem_err,
+            "rs",
+            &next_removed,
+            &rep_rem_iso,
+            &[],
+            |_| {
+                Err(IrInvariantError::DanglingEdgeSource {
+                    src: "reject_rem".to_string(),
+                })
+            },
+            &mut out_rem_err,
+        )
+        .unwrap_err();
+        assert!(matches!(err_rem, IrInvariantError::DanglingEdgeSource { .. }));
+        assert_eq!(out_rem_err, FastDeltaOutcome::NotAttempted);
+        assert_eq!(ws_rem_err, ws_with_b_graph);
+
+        let mut ws_rem_ok = ws_with_b_graph;
+        let mut out_rem_ok = FastDeltaOutcome::Committed;
+        stage_and_verify_single_partition_delta(
+            &mut ws_rem_ok,
+            "rs",
+            &next_removed,
+            &rep_rem_iso,
+            &[],
+            |_| Ok(()),
+            &mut out_rem_ok,
+        )
+        .expect("removal fallback succeeds");
+        assert_eq!(out_rem_ok, FastDeltaOutcome::NotAttempted);
+        assert_eq!(ws_rem_ok, merge_graph_irs(&[("rs", &next_removed)]).unwrap());
     }
 
     #[test]

@@ -655,6 +655,10 @@ def _reconcile_base_with_gt(
     valid_cand_hits += take_u
 
     ambig_extra = 0
+    ambig_total = 0
+    ambig_variants: Counter[Any] = Counter()
+    confirmed_unmatched_signed: Counter[Any] = Counter()
+    ambig_excess_unbacked = 0
     unmatched_signed_total = sum(unmatched_signed.values())
     if unmatched_signed_total > 0 and rem_unsigned > 0:
         has_mixed_gt = bool(gt_signed_variants)
@@ -667,8 +671,25 @@ def _reconcile_base_with_gt(
         rem_unsigned -= take_s_vs_u
         if is_ambiguous:
             ambig_extra = take_s_vs_u
+            ambig_total = take_s_vs_u
+            if len(unmatched_signed) == 1:
+                only_sk, only_cnt = next(iter(unmatched_signed.items()))
+                ambig_variants = Counter({only_sk: take_s_vs_u})
+                if only_cnt > take_s_vs_u:
+                    confirmed_unmatched_signed = Counter({only_sk: only_cnt - take_s_vs_u})
+            else:
+                ambig_variants = Counter(unmatched_signed)
+                ambig_excess_unbacked = unmatched_signed_total - take_s_vs_u
         else:
             valid_cand_hits += take_s_vs_u
+    else:
+        confirmed_unmatched_signed = Counter(unmatched_signed)
+
+    unmatched_unsigned = cand_unsigned - take_u
+    rem_signed_total = sum(rem_signed.values())
+    missing_sig_evidence_n = min(unmatched_unsigned, rem_signed_total)
+    unmatched_unsigned_excess = unmatched_unsigned - missing_sig_evidence_n
+    unconsumed_signed_omission_n = rem_signed_total - missing_sig_evidence_n
 
     extra_n = max(0, cand_stripped_count - ref_stripped_count)
     gt_extra = min(extra_n, max(0, valid_cand_hits - ref_stripped_count))
@@ -676,7 +697,7 @@ def _reconcile_base_with_gt(
     cand_extra_not_gt = extra_n - gt_extra - ambig_out
 
     missing_n = max(0, ref_stripped_count - cand_stripped_count)
-    gt_unmatched = sum(rem_signed.values()) + rem_unsigned
+    gt_unmatched = rem_signed_total + rem_unsigned
     cand_omissions = min(missing_n, gt_unmatched)
     ref_extra_over_gt = missing_n - cand_omissions
 
@@ -686,7 +707,166 @@ def _reconcile_base_with_gt(
         "cand_extra_not_gt": cand_extra_not_gt,
         "cand_omissions": cand_omissions,
         "ref_extra_over_gt": ref_extra_over_gt,
+        "identity_residuals": {
+            "confirmed_unmatched_signed": confirmed_unmatched_signed,
+            "has_gt_signed": bool(gt_signed_variants),
+            "ambig_total": ambig_total,
+            "ambig_variants": ambig_variants,
+            "ambig_excess_unbacked": ambig_excess_unbacked,
+            "missing_sig_evidence_n": missing_sig_evidence_n,
+            "unmatched_unsigned_excess": unmatched_unsigned_excess,
+            "rem_signed": rem_signed,
+            "unconsumed_signed_omission_n": unconsumed_signed_omission_n,
+            "rem_unsigned": rem_unsigned,
+            "cand_stripped_count": cand_stripped_count,
+            "ref_stripped_count": ref_stripped_count,
+            "gt_total_count": sum(gt_signed_variants.values()) + gt_unsigned_count,
+        },
     }
+
+
+def _collect_gt_identity_diagnostics(
+    corpus: str,
+    kind: str,
+    relation: str,
+    base_key: Any,
+    rec: dict[str, Any],
+    fmt_key_fn: Any,
+    fmt_base_fn: Any,
+    evidence_str: str,
+    evidence_origin: str,
+) -> list[dict[str, Any]]:
+    """Build independent GT identity diagnostics without altering stripped Track 1A/1B metrics."""
+    res = rec["identity_residuals"]
+    base_str = fmt_base_fn(base_key)
+    expected_gt_map = {fmt_key_fn(gk): gc for gk, gc in sorted(res["rem_signed"].items())}
+    out: list[dict[str, Any]] = []
+
+    def _base_row(status: str, basis: str, tier: str, item_str: str, count: int, masked: bool) -> dict[str, Any]:
+        return {
+            "corpus": corpus,
+            "track": "track1b",
+            "kind": kind,
+            "relation": relation,
+            "item": item_str,
+            "base_item": base_str,
+            "status": status,
+            "adjudication_basis": basis,
+            "verification_tier": tier,
+            "count": count,
+            "stripped_cand_count": res["cand_stripped_count"],
+            "stripped_ref_count": res["ref_stripped_count"],
+            "gt_total_count": res["gt_total_count"],
+            "masked_by_stripped_match": masked,
+            "evidence_origin": evidence_origin,
+            "evidence": evidence_str,
+        }
+
+    for sk, cnt in sorted(res["confirmed_unmatched_signed"].items()):
+        if res["rem_signed"]:
+            row = _base_row(
+                "GT_CONFIRMED_SIGNATURE_MISMATCH_CANDIDATE",
+                "CONFIRMED_SIGNATURE_MISMATCH_VS_GROUND_TRUTH",
+                "GT_CORROBORATED_ONLY",
+                fmt_key_fn(sk),
+                cnt,
+                res["cand_stripped_count"] <= res["ref_stripped_count"],
+            )
+            row["expected_gt_identities"] = expected_gt_map
+        else:
+            row = _base_row(
+                "GT_CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH",
+                "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH",
+                "GT_CORROBORATED_ONLY",
+                fmt_key_fn(sk),
+                cnt,
+                res["cand_stripped_count"] <= res["ref_stripped_count"],
+            )
+        out.append(row)
+
+    if res["ambig_total"] > 0:
+        row = _base_row(
+            "GT_OVERLOAD_AMBIGUITY_VS_GROUND_TRUTH",
+            "AMBIGUOUS_OVERLOAD_UNADJUDICATED",
+            "AMBIGUOUS_UNADJUDICATED",
+            base_str,
+            res["ambig_total"],
+            rec["ambig_extra"] < res["ambig_total"],
+        )
+        row["candidate_identities"] = {
+            fmt_key_fn(sk): sc for sk, sc in sorted(res["ambig_variants"].items())
+        }
+        row["excess_unbacked_count"] = res["ambig_excess_unbacked"]
+        out.append(row)
+
+    if res["missing_sig_evidence_n"] > 0:
+        row = _base_row(
+            "GT_MISSING_SIGNATURE_EVIDENCE_CANDIDATE",
+            "MISSING_SIGNATURE_EVIDENCE_VS_SIGNED_GT",
+            "MISSING_SIGNATURE_EVIDENCE",
+            base_str,
+            res["missing_sig_evidence_n"],
+            res["cand_stripped_count"] == res["ref_stripped_count"],
+        )
+        row["expected_gt_identities"] = expected_gt_map
+        out.append(row)
+
+    if res["unmatched_unsigned_excess"] > 0:
+        out.append(
+            _base_row(
+                "GT_CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH",
+                "CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH",
+                "GT_CORROBORATED_ONLY",
+                base_str,
+                res["unmatched_unsigned_excess"],
+                res["cand_stripped_count"] <= res["ref_stripped_count"],
+            )
+        )
+
+    if res["unconsumed_signed_omission_n"] > 0:
+        masked_om = rec["cand_omissions"] < res["unconsumed_signed_omission_n"]
+        if res["missing_sig_evidence_n"] == 0:
+            for gk, gc in sorted(res["rem_signed"].items()):
+                out.append(
+                    _base_row(
+                        "GT_SIGNATURE_OMISSION_VS_CANDIDATE",
+                        "CANDIDATE_SIGNATURE_OMISSION_VS_GROUND_TRUTH",
+                        "GT_CORROBORATED_ONLY",
+                        fmt_key_fn(gk),
+                        gc,
+                        masked_om,
+                    )
+                )
+        else:
+            item_s = (
+                fmt_key_fn(next(iter(res["rem_signed"].keys())))
+                if len(res["rem_signed"]) == 1
+                else base_str
+            )
+            row = _base_row(
+                "GT_SIGNATURE_OMISSION_VS_CANDIDATE",
+                "CANDIDATE_SIGNATURE_OMISSION_VS_GROUND_TRUTH",
+                "GT_CORROBORATED_ONLY",
+                item_s,
+                res["unconsumed_signed_omission_n"],
+                masked_om,
+            )
+            row["expected_gt_identities"] = expected_gt_map
+            out.append(row)
+
+    if res["rem_unsigned"] > 0:
+        out.append(
+            _base_row(
+                "GT_UNSIGNED_OMISSION_VS_CANDIDATE",
+                "CANDIDATE_OMISSION_VS_GROUND_TRUTH",
+                "GT_CORROBORATED_ONLY",
+                base_str,
+                res["rem_unsigned"],
+                rec["cand_omissions"] < (res["unconsumed_signed_omission_n"] + res["rem_unsigned"]),
+            )
+        )
+
+    return out
 
 
 def _classify_edge_policy_disagreement(
@@ -890,17 +1070,41 @@ def evaluate_track1(
     def _is_edge_signed(p: tuple[str, str]) -> bool:
         return "#" in p[0] or "#" in p[1]
 
-    sym_bases = sorted(set((ref["symbols"] - cand["symbols"]).keys()) | set((cand["symbols"] - ref["symbols"]).keys()))
-    sym_reconciled: dict[tuple[str, str], dict[str, int]] = {}
+    sym_bases = sorted(
+        set(cand["symbols"])
+        | set(ref["symbols"])
+        | set(gt_syms_by_base_signed)
+        | set(gt_syms_by_base_unsigned)
+    )
+    sym_reconciled: dict[tuple[str, str], dict[str, Any]] = {}
+    gt_identity_diagnostics: list[dict[str, Any]] = []
     if has_gt:
         for bk in sym_bases:
-            sym_reconciled[bk] = _reconcile_base_with_gt(
+            rec = _reconcile_base_with_gt(
                 cand["symbols"][bk],
                 ref["symbols"][bk],
                 cand_syms_by_base_signed.get(bk, Counter()),
                 gt_syms_by_base_signed.get(bk, Counter()),
                 gt_syms_by_base_unsigned.get(bk, 0),
                 _is_sym_signed,
+            )
+            sym_reconciled[bk] = rec
+            cand_ln = cand["sym_lines"].get(bk)
+            ref_ln = ref["sym_lines"].get(bk)
+            ln = cand_ln or ref_ln
+            ev_orig = "candidate_line" if cand_ln else ("graphify_line" if ref_ln else "path_only")
+            gt_identity_diagnostics.extend(
+                _collect_gt_identity_diagnostics(
+                    corpus,
+                    "symbol",
+                    "symbol",
+                    bk,
+                    rec,
+                    lambda k: f"{k[0]}::{k[1]}",
+                    lambda k: f"{k[0]}::{k[1]}",
+                    _fmt_line_evidence(bk[0], ln),
+                    ev_orig,
+                )
             )
 
     sym_missing_queues: dict[tuple[str, str], list[str]] = {}
@@ -996,24 +1200,46 @@ def evaluate_track1(
             ):
                 paired_import_type_swaps.add(pair)
 
-    for rel in all_rels:
+    all_rels_for_gt = sorted(set(all_rels) | set(gt_edges_stripped)) if has_gt else all_rels
+    for rel in all_rels_for_gt:
         gset = ref["edges_all"].get(rel, Counter())
         pset = cand["edges_all"].get(rel, Counter())
         gt_rel_signed = gt_edges_by_base_signed.get(rel, {})
         gt_rel_unsigned = gt_edges_by_base_unsigned.get(rel, Counter())
         pset_by_base = cand_edges_by_base_signed.get(rel, {})
 
-        edge_bases = sorted(set((gset - pset).keys()) | set((pset - gset).keys()))
-        edge_reconciled: dict[tuple[str, str], dict[str, int]] = {}
+        edge_bases = sorted(
+            set(gset) | set(pset) | set(gt_rel_signed) | set(gt_rel_unsigned)
+        )
+        edge_reconciled: dict[tuple[str, str], dict[str, Any]] = {}
         if has_gt:
             for bp in edge_bases:
-                edge_reconciled[bp] = _reconcile_base_with_gt(
+                rec = _reconcile_base_with_gt(
                     pset[bp],
                     gset[bp],
                     pset_by_base.get(bp, Counter()),
                     gt_rel_signed.get(bp, Counter()),
                     gt_rel_unsigned.get(bp, 0),
                     _is_edge_signed,
+                )
+                edge_reconciled[bp] = rec
+                sf = bp[0].split("::", 1)[0]
+                cand_ln = cand["edge_lines"].get((rel, bp))
+                ref_ln = ref["edge_lines"].get((rel, bp))
+                ln = cand_ln or ref_ln
+                ev_orig = "candidate_line" if cand_ln else ("graphify_line" if ref_ln else "path_only")
+                gt_identity_diagnostics.extend(
+                    _collect_gt_identity_diagnostics(
+                        corpus,
+                        "edge",
+                        rel,
+                        bp,
+                        rec,
+                        lambda p: f"{p[0]} -> {p[1]}",
+                        lambda p: f"{p[0]} -> {p[1]}",
+                        _fmt_line_evidence(sf, ln),
+                        ev_orig,
+                    )
                 )
 
         edge_missing_queues: dict[tuple[str, str], list[str]] = {}
@@ -1132,6 +1358,18 @@ def evaluate_track1(
                 "evidence": s.split("::", 1)[0],
             })
 
+    gt_identity_diagnostics.sort(
+        key=lambda d: (d["kind"], d["relation"], d["status"], d["item"], d["base_item"])
+    )
+    gt_diag_counts = dict(sorted(Counter(d["status"] for d in gt_identity_diagnostics).items()))
+    gt_diag_occ_counts: dict[str, int] = defaultdict(int)
+    gt_basis_occ_counts: dict[str, int] = defaultdict(int)
+    gt_tier_occ_counts: dict[str, int] = defaultdict(int)
+    for d in gt_identity_diagnostics:
+        gt_diag_occ_counts[d["status"]] += int(d["count"])
+        gt_basis_occ_counts[d["adjudication_basis"]] += int(d["count"])
+        gt_tier_occ_counts[d["verification_tier"]] += int(d["count"])
+
     adjudication_counts = dict(sorted(Counter(item["adjudication"] for item in ledger).items()))
     adjudication_basis_counts = dict(sorted(Counter(item["adjudication_basis"] for item in ledger).items()))
     verification_tier_counts = dict(sorted(Counter(item["verification_tier"] for item in ledger).items()))
@@ -1159,6 +1397,11 @@ def evaluate_track1(
             "deviation_adjudication_counts": adjudication_counts,
             "adjudication_basis_counts": adjudication_basis_counts,
             "verification_tier_counts": verification_tier_counts,
+            "gt_identity_diagnostics": gt_identity_diagnostics,
+            "gt_identity_diagnostic_counts": gt_diag_counts,
+            "gt_identity_diagnostic_occurrence_counts": dict(sorted(gt_diag_occ_counts.items())),
+            "gt_identity_basis_occurrence_counts": dict(sorted(gt_basis_occ_counts.items())),
+            "gt_identity_tier_occurrence_counts": dict(sorted(gt_tier_occ_counts.items())),
             "independently_source_verified_defect_count": 0,
             "legacy_adjudication_compat_note": (
                 "VERIFIED_GRAPHIFY_OMISSION in deviation_adjudication_counts reflects "
@@ -1516,12 +1759,16 @@ def run_self_tests() -> int:
         assert adj_mix.get("VERIFIED_GRAPHIFY_OMISSION") == 1
         assert adj_mix.get("AMBIGUOUS_OVERLOAD_UNADJUDICATED") == 1
 
-        # WS1 Check 3: Symmetric signature-aware omission when JEV emits wrong #sig_hash and Graphify has unsigned match
+        # WS1 Check 3: Equal-cardinality wrong-signature symbol (stripped cand == ref == 1)
+        # preserves frozen Track 1B stripped metrics/ledger while surfacing exact GT identity diagnostics.
         cand_sym_om = Path(td2) / "cand_sym_om.json"
         ref_sym_om = Path(td2) / "ref_sym_om.json"
         gt_sym_om = Path(td2) / "gt_sym_om.json"
         cand_sym_om.write_text(json.dumps({
-            "nodes": [{"id": "k1", "source_file": "svc.ts", "start_line": 1, "label": "Svc.run", "sig_hash": "wrongSig", "language": "typescript"}],
+            "nodes": [
+                {"id": "k0", "source_file": "svc.ts", "start_line": 1, "label": "Svc", "language": "typescript"},
+                {"id": "k1", "source_file": "svc.ts", "start_line": 2, "label": "Svc.run", "sig_hash": "wrongSig", "language": "typescript"},
+            ],
             "links": [],
         }))
         ref_sym_om.write_text(json.dumps({
@@ -1540,11 +1787,58 @@ def run_self_tests() -> int:
             "edges": [],
         }))
         t1_sym_om = evaluate_track1(cand_sym_om, ref_sym_om, "ws1_sym_om", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_sym_om)
-        adj_so = t1_sym_om["track1b_audited"]["deviation_adjudication_counts"]
-        # Graphify's `Svc.run` has MISSING_IN_JEV (0? wait: stripped cand has Svc.run, ref has Svc.run -> 0 diff on Svc.run, Svc is missing in JEV)
-        assert adj_so.get("CANDIDATE_OMISSION_VS_GROUND_TRUTH", 0) >= 1
+        assert t1_sym_om["track1b_audited"]["symbols"]["f1"] == 1.0
+        assert t1_sym_om["deviation_ledger"] == []
+        sym_diags = t1_sym_om["track1b_audited"]["gt_identity_diagnostics"]
+        assert [(d["status"], d["item"], d["count"], d["masked_by_stripped_match"]) for d in sym_diags] == [
+            ("GT_CONFIRMED_SIGNATURE_MISMATCH_CANDIDATE", "svc.ts::Svc.run#wrongSig", 1, True),
+            ("GT_SIGNATURE_OMISSION_VS_CANDIDATE", "svc.ts::Svc.run#sigA", 1, True),
+        ]
+        assert sym_diags[0]["adjudication_basis"] == "CONFIRMED_SIGNATURE_MISMATCH_VS_GROUND_TRUTH"
+        assert sym_diags[0]["verification_tier"] == "GT_CORROBORATED_ONLY"
+        assert sym_diags[0]["expected_gt_identities"] == {"svc.ts::Svc.run#sigA": 1}
 
-        # WS1 Check 4: Wrong-signature JEV edge vs Graphify edge -> symmetric CANDIDATE_OMISSION_VS_GROUND_TRUTH
+        # WS1 Check 4: Equal-cardinality AND unequal-cardinality wrong-signature edges
+        cand_eq_e = Path(td2) / "cand_eq_e.json"
+        ref_eq_e = Path(td2) / "ref_eq_e.json"
+        gt_eq_e = Path(td2) / "gt_eq_e.json"
+        cand_eq_e.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.ts", "label": "go", "language": "typescript"},
+                {"id": "b", "source_file": "b.ts", "label": "Svc.run", "sig_hash": "wrong", "language": "typescript"},
+            ],
+            "links": [
+                {"source": "a", "target": "b", "relation": "calls", "cross_file": True, "language": "typescript"},
+            ],
+        }))
+        ref_eq_e.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "source_file": "a.ts", "label": "go"},
+                {"id": "c", "source_file": "b.ts", "label": "Svc"},
+                {"id": "m1", "source_file": "b.ts", "label": ".run()"},
+            ],
+            "links": [
+                {"source": "c", "target": "m1", "relation": "method"},
+                {"source": "a", "target": "m1", "relation": "calls"},
+            ],
+        }))
+        gt_eq_e.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [
+                {"file": "a.ts", "name": "go"},
+                {"file": "b.ts", "name": "Svc.run#sig1"},
+            ],
+            "edges": [
+                {"source": "a.ts::go", "target": "b.ts::Svc.run#sig1", "relation": "calls", "cross_file": True},
+            ],
+        }))
+        t1_eq_e = evaluate_track1(cand_eq_e, ref_eq_e, "ws1_eq_e", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_eq_e)
+        eq_e_diags = [d for d in t1_eq_e["track1b_audited"]["gt_identity_diagnostics"] if d["kind"] == "edge"]
+        assert [(d["status"], d["item"], d["count"], d["masked_by_stripped_match"]) for d in eq_e_diags] == [
+            ("GT_CONFIRMED_SIGNATURE_MISMATCH_CANDIDATE", "a.ts::go -> b.ts::Svc.run#wrong", 1, True),
+            ("GT_SIGNATURE_OMISSION_VS_CANDIDATE", "a.ts::go -> b.ts::Svc.run#sig1", 1, True),
+        ]
+
         cand_eo = Path(td2) / "cand_eo.json"
         ref_eo = Path(td2) / "ref_eo.json"
         gt_eo = Path(td2) / "gt_eo.json"
@@ -1584,7 +1878,18 @@ def run_self_tests() -> int:
             ],
         }))
         t1_eo = evaluate_track1(cand_eo, ref_eo, "ws1_eo", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_eo)
-        assert t1_eo["track1b_audited"]["deviation_adjudication_counts"].get("CANDIDATE_OMISSION_VS_GROUND_TRUTH", 0) >= 1
+        assert any(
+            d["kind"] == "edge"
+            and d["item"] == "a.ts::go -> b.ts::Svc.run"
+            and d["adjudication"] == "CANDIDATE_OMISSION_VS_GROUND_TRUTH"
+            for d in t1_eo["deviation_ledger"]
+        )
+        eo_diags = [d for d in t1_eo["track1b_audited"]["gt_identity_diagnostics"] if d["kind"] == "edge"]
+        assert [(d["status"], d["item"], d["count"]) for d in eo_diags] == [
+            ("GT_CONFIRMED_SIGNATURE_MISMATCH_CANDIDATE", "a.ts::go -> b.ts::Svc.run#wrong", 1),
+            ("GT_SIGNATURE_OMISSION_VS_CANDIDATE", "a.ts::go -> b.ts::Svc.run#sig1", 1),
+            ("GT_SIGNATURE_OMISSION_VS_CANDIDATE", "a.ts::go -> b.ts::Svc.run#sig2", 1),
+        ]
 
         # WS1 Check 5: Duplicate edge occurrences + single consumption (1 GT edge backs only 1 extra, 2nd is CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH)
         cand_dup = Path(td2) / "cand_dup.json"
@@ -1677,13 +1982,154 @@ def run_self_tests() -> int:
         assert "STRUCTURAL_POLICY_DIFF" in t1_pol["track1b_audited"]["verification_tier_counts"]
         assert t1_spur["track1b_audited"]["verification_tier_counts"] == {"UNREVIEWED": 1}
 
+        # WS1 Check 8: Equal-cardinality mixed signed/unsigned GT & overload ambiguity
+        cand_eq_mix = Path(td2) / "cand_eq_mix.json"
+        ref_eq_mix = Path(td2) / "ref_eq_mix.json"
+        gt_eq_mix = Path(td2) / "gt_eq_mix.json"
+        cand_eq_mix.write_text(json.dumps({
+            "nodes": [
+                {"id": "k1", "source_file": "svc.ts", "label": "Svc.run", "sig_hash": "sigA", "language": "typescript"},
+                {"id": "k2", "source_file": "svc.ts", "label": "Svc.run", "sig_hash": "sigX", "language": "typescript"},
+            ],
+            "links": [],
+        }))
+        ref_eq_mix.write_text(json.dumps({
+            "nodes": [
+                {"id": "r1", "source_file": "svc.ts", "label": "Svc.run"},
+                {"id": "r2", "source_file": "svc.ts", "label": "Svc.run"},
+            ],
+            "links": [],
+        }))
+        gt_eq_mix.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [
+                {"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript"},
+                {"file": "svc.ts", "name": "Svc.run", "language": "typescript"},
+            ],
+            "edges": [],
+        }))
+        t1_eq_mix = evaluate_track1(cand_eq_mix, ref_eq_mix, "ws1_eq_mix", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_eq_mix)
+        assert t1_eq_mix["deviation_ledger"] == []
+        mix_diags = t1_eq_mix["track1b_audited"]["gt_identity_diagnostics"]
+        assert len(mix_diags) == 1
+        assert mix_diags[0]["status"] == "GT_OVERLOAD_AMBIGUITY_VS_GROUND_TRUTH"
+        assert mix_diags[0]["count"] == 1
+        assert mix_diags[0]["candidate_identities"] == {"svc.ts::Svc.run#sigX": 1}
+        assert mix_diags[0]["masked_by_stripped_match"] is True
+        assert mix_diags[0]["verification_tier"] == "AMBIGUOUS_UNADJUDICATED"
+
+        # Multi-variant overload ambiguity vs single unsigned GT slot
+        cand_ov2 = Path(td2) / "cand_ov2.json"
+        ref_ov2 = Path(td2) / "ref_ov2.json"
+        gt_ov2 = Path(td2) / "gt_ov2.json"
+        cand_ov2.write_text(json.dumps({
+            "nodes": [
+                {"id": "k1", "source_file": "svc.ts", "label": "f", "sig_hash": "sigA", "language": "typescript"},
+                {"id": "k2", "source_file": "svc.ts", "label": "f", "sig_hash": "sigB", "language": "typescript"},
+            ],
+            "links": [],
+        }))
+        ref_ov2.write_text(json.dumps({
+            "nodes": [
+                {"id": "r1", "source_file": "svc.ts", "label": "f"},
+                {"id": "r2", "source_file": "svc.ts", "label": "f"},
+            ],
+            "links": [],
+        }))
+        gt_ov2.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [{"file": "svc.ts", "name": "f", "language": "typescript"}],
+            "edges": [],
+        }))
+        t1_ov2 = evaluate_track1(cand_ov2, ref_ov2, "ws1_ov2", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_ov2)
+        ov2_diags = t1_ov2["track1b_audited"]["gt_identity_diagnostics"]
+        assert len(ov2_diags) == 1
+        assert ov2_diags[0]["status"] == "GT_OVERLOAD_AMBIGUITY_VS_GROUND_TRUTH"
+        assert ov2_diags[0]["count"] == 1
+        assert ov2_diags[0]["excess_unbacked_count"] == 1
+        assert ov2_diags[0]["candidate_identities"] == {"svc.ts::f#sigA": 1, "svc.ts::f#sigB": 1}
+
+        # WS1 Check 9: Duplicate signed occurrences & single consumption
+        cand_dups = Path(td2) / "cand_dups.json"
+        ref_dups = Path(td2) / "ref_dups.json"
+        gt_dups = Path(td2) / "gt_dups.json"
+        cand_dups.write_text(json.dumps({
+            "nodes": [
+                {"id": "k1", "source_file": "svc.ts", "label": "Svc.run", "sig_hash": "sigA", "language": "typescript"},
+                {"id": "k2", "source_file": "svc.ts", "label": "Svc.run", "sig_hash": "sigA", "language": "typescript"},
+            ],
+            "links": [],
+        }))
+        ref_dups.write_text(json.dumps({
+            "nodes": [
+                {"id": "r1", "source_file": "svc.ts", "label": "Svc.run"},
+                {"id": "r2", "source_file": "svc.ts", "label": "Svc.run"},
+            ],
+            "links": [],
+        }))
+        gt_dups.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [
+                {"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript"},
+                {"file": "svc.ts", "name": "Svc.run#sigB", "language": "typescript"},
+            ],
+            "edges": [],
+        }))
+        t1_dups = evaluate_track1(cand_dups, ref_dups, "ws1_dups", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_dups)
+        dups_diags = t1_dups["track1b_audited"]["gt_identity_diagnostics"]
+        assert [(d["status"], d["item"], d["count"]) for d in dups_diags] == [
+            ("GT_CONFIRMED_SIGNATURE_MISMATCH_CANDIDATE", "svc.ts::Svc.run#sigA", 1),
+            ("GT_SIGNATURE_OMISSION_VS_CANDIDATE", "svc.ts::Svc.run#sigB", 1),
+        ]
+
+        gt_dups_only_a = Path(td2) / "gt_dups_only_a.json"
+        gt_dups_only_a.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [{"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript"}],
+            "edges": [],
+        }))
+        t1_dups_a = evaluate_track1(cand_dups, ref_dups, "ws1_dups_a", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_dups_only_a)
+        assert [(d["status"], d["item"], d["count"]) for d in t1_dups_a["track1b_audited"]["gt_identity_diagnostics"]] == [
+            ("GT_CANDIDATE_EXTRA_NOT_IN_GROUND_TRUTH", "svc.ts::Svc.run#sigA", 1),
+        ]
+
+        # WS1 Check 10: Unsigned candidate vs signed GT -> missing signature evidence (NOT confirmed mismatch)
+        cand_uns = Path(td2) / "cand_uns.json"
+        ref_uns = Path(td2) / "ref_uns.json"
+        gt_uns = Path(td2) / "gt_uns.json"
+        cand_uns.write_text(json.dumps({
+            "nodes": [{"id": "k1", "source_file": "svc.ts", "label": "Svc.run", "language": "typescript"}],
+            "links": [],
+        }))
+        ref_uns.write_text(json.dumps({
+            "nodes": [{"id": "r1", "source_file": "svc.ts", "label": "Svc.run"}],
+            "links": [],
+        }))
+        gt_uns.write_text(json.dumps({
+            "language": "typescript",
+            "symbols": [{"file": "svc.ts", "name": "Svc.run#sigA", "language": "typescript"}],
+            "edges": [],
+        }))
+        t1_uns = evaluate_track1(cand_uns, ref_uns, "ws1_uns", Path(__file__).with_name("normalize_and_compare.py"), ground_truth_path=gt_uns)
+        uns_diags = t1_uns["track1b_audited"]["gt_identity_diagnostics"]
+        assert [(d["status"], d["item"], d["count"], d["adjudication_basis"], d["verification_tier"]) for d in uns_diags] == [
+            (
+                "GT_MISSING_SIGNATURE_EVIDENCE_CANDIDATE",
+                "svc.ts::Svc.run",
+                1,
+                "MISSING_SIGNATURE_EVIDENCE_VS_SIGNED_GT",
+                "MISSING_SIGNATURE_EVIDENCE",
+            ),
+        ]
+        assert uns_diags[0]["expected_gt_identities"] == {"svc.ts::Svc.run#sigA": 1}
+
     emit_bounded({
         "verdict": "PASS",
         "mode": "self-test",
         "checks_passed": 15,
         "checks_total": 15,
-        "ws1_checks_passed": 7,
-        "ws1_checks_total": 7,
+        "ws1_checks_passed": 10,
+        "ws1_checks_total": 10,
     })
     return 0
 
