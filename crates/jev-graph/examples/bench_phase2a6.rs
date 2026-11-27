@@ -1,3 +1,11 @@
+//! HISTORICAL / SUPERSEDED PRE-WS5 DIAGNOSTIC (`schema_version: 1`)
+//!
+//! This example is NOT the authoritative Phase 2A.6 WS5 acceptance harness.
+//! It is preserved intact solely for historical pre-WS5 diagnostic reproducibility.
+//! Accepted Phase 2A.6 WS5 measurements are recorded in `benchmarks/phase2a6_results.json`
+//! and the archived external WS5 evidence bundle (produced by the WS5 scratch harness and
+//! Option B `verify_ws5_results.py` verifier against `f4d41bce23c755d03cedcf1a99bb2b803594c19d`).
+
 use jev_graph::{
     compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities,
     leiden::{

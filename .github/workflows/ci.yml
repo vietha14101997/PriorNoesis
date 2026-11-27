@@ -1,3 +1,9 @@
+# Routine CI correctness, active Tier 1A, isolated-feature, and policy checks.
+# Note: CI uses `--locked` during dependency acquisition/build setup while enforcing the
+# zero-network offline runtime contract on `jev-offline`. It intentionally does NOT
+# invoke `scripts/run_phase2a6_gate.sh` (which requires external sibling fixtures,
+# immutable evidence archives, and frozen Checkpoint F revision bindings), performance
+# benchmarks, or paid network calls.
 name: CI
 
 on:
@@ -24,28 +30,101 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Workspace Tests
-        run: cargo test --workspace --tests
+        run: cargo test --locked --workspace --tests
 
-      - name: Clippy Strict Gate
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tier 1A Graph & Storage Tests
+        run: |
+          cargo test --locked -p jev-graph --features tier1a-langs --tests
+          cargo test --locked -p jev-storage
+
+      - name: Isolated Feature Library Tests (jev-graph)
+        run: |
+          cargo test --locked -p jev-graph --lib --no-default-features
+          cargo test --locked -p jev-graph --lib --no-default-features --features lang-python
+          cargo test --locked -p jev-graph --lib --no-default-features --features lang-typescript
+          cargo test --locked -p jev-graph --lib --no-default-features --features lang-javascript
+          cargo test --locked -p jev-graph --lib --no-default-features --features lang-rust
+
+      - name: Clippy Strict Gate (Workspace, Tier 1A & Isolated Features)
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p jev-graph --all-targets --features tier1a-langs -- -D warnings
+          cargo clippy --locked -p jev-graph --lib --no-default-features -- -D warnings
+          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-python -- -D warnings
+          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-typescript -- -D warnings
+          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-javascript -- -D warnings
+          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-rust -- -D warnings
+          cargo clippy --locked -p jev-graph --lib --tests --no-default-features --features lang-python -- -D warnings
 
       - name: Offline Build (jev-offline)
-        run: cargo build --release -p jev-cli --no-default-features --features tier1a-langs,tier1b-langs
+        run: cargo build --locked --release -p jev-cli --no-default-features --features tier1a-langs,tier1b-langs
 
-      - name: Zero-Network Dependency Audit (jev-offline)
+      - name: Zero-Network & Tier 1A Grammar Audit (jev-offline)
         run: |
-          if cargo tree -p jev-cli --no-default-features --features tier1a-langs,tier1b-langs | grep -E 'jev-client|reqwest|hyper|rustls|tokio|curl|gix-transport|gix-protocol'; then
-            echo "ERROR: Forbidden network dependency detected in jev-offline!"
-            exit 1
-          fi
-          echo "OFFLINE_TREE_CLEAN"
+          python3 - <<'PY'
+          import re, subprocess, sys
+          tree = subprocess.check_output(
+              ["cargo", "tree", "--locked", "-p", "jev-cli", "--no-default-features", "--features", "tier1a-langs,tier1b-langs"],
+              text=True,
+          )
+          forbidden = re.findall(r"jev-client|reqwest|hyper|rustls|tokio|curl|gix-transport|gix-protocol", tree)
+          if forbidden:
+              print(f"ERROR: Forbidden network dependency detected in jev-offline: {sorted(set(forbidden))}", file=sys.stderr)
+              sys.exit(1)
+          for g in ("tree-sitter-python", "tree-sitter-typescript", "tree-sitter-javascript", "tree-sitter-rust"):
+              if g not in tree:
+                  print(f"ERROR: Missing Tier 1A grammar {g} in jev-offline", file=sys.stderr)
+                  sys.exit(1)
+          print("OFFLINE_TREE_CLEAN")
+          PY
 
-      - name: License & Advisory Audit (cargo-deny)
+      - name: ADR-004 Dependency Boundary Audit
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys
+          for crate in ("jev-symbol", "jev-memory", "jev-anchor", "jev-hooks"):
+              tree = subprocess.check_output(["cargo", "tree", "--locked", "-p", crate], text=True)
+              if re.search(r"tree-sitter|rkyv", tree):
+                  print(f"ERROR: {crate} must not depend on tree-sitter or rkyv", file=sys.stderr)
+                  sys.exit(1)
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], text=True))
+          resolve_nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          pkg_by_id = {p["id"]: p for p in meta["packages"]}
+          memmap2_ids = {p["id"] for p in meta["packages"] if p["name"] == "memmap2"}
+          rusqlite_ids = {p["id"] for p in meta["packages"] if p["name"] == "rusqlite"}
+          actual_memmap2 = set()
+          for nid, node in resolve_nodes.items():
+              pname = pkg_by_id[nid]["name"]
+              for dep in node.get("deps", []):
+                  if dep["pkg"] in memmap2_ids:
+                      actual_memmap2.add(pname)
+                  if pname == "jev-graph" and dep["pkg"] in rusqlite_ids:
+                      print("ERROR: jev-graph must not depend directly on rusqlite", file=sys.stderr)
+                      sys.exit(1)
+          unexpected = actual_memmap2 - {"jev-graph", "gix-ref"}
+          if unexpected:
+              print(f"ERROR: Unexpected direct dependents of memmap2: {sorted(unexpected)}", file=sys.stderr)
+              sys.exit(1)
+          ts_versions = sorted({p["version"] for p in meta["packages"] if p["name"] == "tree-sitter"})
+          if len(ts_versions) != 1:
+              print(f"ERROR: Expected single tree-sitter version, found {ts_versions}", file=sys.stderr)
+              sys.exit(1)
+          print(f"ADR004_BOUNDARIES_CLEAN: memmap2={sorted(actual_memmap2)} tree-sitter={ts_versions}")
+          PY
+
+      - name: License, Ban & Source Audit (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses
+          command: check licenses bans sources
+
+      - name: Parity Comparator Self-Test (Offline, Bounded W7)
+        run: python3 benchmarks/differential/evaluate_tier1a_parity.py --self-test
 
       - name: Verify Docs Snapshot Checksums
         run: |
           cd docs
-          shasum -a 256 -c docs_snapshot_manifest.sha256 || sha256sum -c docs_snapshot_manifest.sha256
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c docs_snapshot_manifest.sha256
+          else
+            shasum -a 256 -c docs_snapshot_manifest.sha256
+          fi

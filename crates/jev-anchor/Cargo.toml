@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-blake3.workspace = true
 directories.workspace = true
 hex.workspace = true
 jev-core.workspace = true
@@ -17,7 +16,6 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

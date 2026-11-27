@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Phase 1 Rust Release Benchmark comparing against frozen Python v1.3.3 baseline."""
+"""Historical Phase 1 Rust Release Benchmark comparing against frozen Python v1.3.3 baseline.
+
+Historical diagnostic preserved for reproducibility alongside `benchmarks/phase1_rust_results.json`.
+Superseded for Phase 2A.* milestones (authoritative Phase 2A.6 results live in `benchmarks/phase2a6_results.json`).
+"""
 
 from __future__ import annotations
 

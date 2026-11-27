@@ -4881,26 +4881,6 @@ fn assemble_graph_ir(files: &BTreeMap<String, FileIrCacheEntry>) -> GraphIr {
     ir
 }
 
-#[allow(dead_code)]
-fn verify_p1_ir_01_postcondition(
-    old_deps: &ReverseDependencyIndex,
-    approx_body_changed_files: &BTreeSet<String>,
-    current_files: &BTreeMap<String, FileIrCacheEntry>,
-    report: &IncrementalUpdateReport,
-) -> Result<(), IrInvariantError> {
-    for changed in approx_body_changed_files {
-        for dep in old_deps.transitive_dependents(changed) {
-            if current_files.contains_key(&dep) && !report.reresolved_files.contains(&dep) {
-                return Err(IrInvariantError::ConservativeInvalidationViolated {
-                    changed_file: changed.clone(),
-                    missed_dependent: dep,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct PythonGraphBuilder {
     files: BTreeMap<String, FileIrCacheEntry>,

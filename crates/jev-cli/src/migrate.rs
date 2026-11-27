@@ -3,7 +3,7 @@ use directories::BaseDirs;
 use jev_core::git::{discover_child_git_repos, resolve_store_context, GitSnapshot, StoreContext};
 use jev_core::{now_unix_secs, ExitCode, Platform};
 use jev_memory::store::bump_revision;
-use jev_memory::{MemoryAnchor, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier};
+use jev_memory::{MemoryAnchor, ShardKind, ShardScope, ShardStatus, TrustTier};
 use jev_storage::{LockWaitBudget, StateDb, StorageManager};
 use jev_graph::UnifiedSymbolResolver;
 use jev_symbol::{AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput, SymbolKey};
@@ -1268,6 +1268,3 @@ fn copy_dir_if_exists(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-#[allow(dead_code)]
-fn _unused_placeholder(_: MemoryShard) {}
