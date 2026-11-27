@@ -327,7 +327,8 @@ impl GraphPublisher {
 
                     if let Some(mut hydrated) = hydrated_opt {
                         let cached_digests = hydrated.cached_file_digests();
-                        let enabled_sources = filter_enabled_sources(&pre_snap.sources);
+                        let enabled_sources =
+                            filter_enabled_sources(&pre_snap.sources, scan_opts.enabled_langs_mask);
                         let mut upd_src = BTreeMap::new();
                         let mut rem_src = BTreeSet::new();
                         let mut hits = 0u64;
@@ -673,7 +674,10 @@ impl GraphPublisher {
     }
 }
 
-fn filter_enabled_sources(sources: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+fn filter_enabled_sources(
+    sources: &BTreeMap<String, Vec<u8>>,
+    enabled_langs_mask: u32,
+) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     for (rel, bytes) in sources {
         let is_ts_js = {
@@ -688,9 +692,19 @@ fn filter_enabled_sources(sources: &BTreeMap<String, Vec<u8>>) -> BTreeMap<Strin
                 false
             }
         };
-        let keep = (cfg!(feature = "lang-python") && (rel.ends_with(".py") || rel.ends_with(".pyi")))
-            || (cfg!(feature = "lang-rust") && rel.ends_with(".rs"))
-            || is_ts_js;
+        let keep = (cfg!(feature = "lang-python")
+            && (enabled_langs_mask & crate::scanner::LANG_MASK_PYTHON) != 0
+            && (rel.ends_with(".py") || rel.ends_with(".pyi")))
+            || (cfg!(feature = "lang-rust")
+                && (enabled_langs_mask & crate::scanner::LANG_MASK_RUST) != 0
+                && rel.ends_with(".rs"))
+            || (cfg!(feature = "lang-go")
+                && (enabled_langs_mask & crate::scanner::LANG_MASK_GO) != 0
+                && rel.ends_with(".go"))
+            || (is_ts_js
+                && ((enabled_langs_mask
+                    & (crate::scanner::LANG_MASK_TYPESCRIPT | crate::scanner::LANG_MASK_JAVASCRIPT))
+                    != 0));
         if keep {
             out.insert(rel.clone(), bytes.clone());
         }

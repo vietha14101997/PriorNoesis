@@ -8,6 +8,7 @@ pub const PYTHON_GRAMMAR_EPOCH: u32 = 1;
 pub const TYPESCRIPT_GRAMMAR_EPOCH: u32 = 1;
 pub const JAVASCRIPT_GRAMMAR_EPOCH: u32 = 1;
 pub const RUST_GRAMMAR_EPOCH: u32 = 1;
+pub const GO_GRAMMAR_EPOCH: u32 = 1;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AstV2Error {
@@ -748,16 +749,16 @@ pub fn compute_ts_js_ast_v2(
     })
 }
 
-#[cfg(feature = "lang-rust")]
+#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
 pub(crate) const BOUNDED_HASH_BUF_CAP: usize = 16 * 1024;
 
-#[cfg(feature = "lang-rust")]
+#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
 pub(crate) struct BoundedBufHasher<'a> {
     hasher: &'a mut Hasher,
     buf: &'a mut Vec<u8>,
 }
 
-#[cfg(feature = "lang-rust")]
+#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
 impl<'a> BoundedBufHasher<'a> {
     pub(crate) fn new(hasher: &'a mut Hasher, buf: &'a mut Vec<u8>) -> Self {
         buf.clear();
@@ -791,6 +792,7 @@ impl<'a> BoundedBufHasher<'a> {
         self.write_bytes(payload);
     }
 
+    #[cfg(feature = "lang-rust")]
     #[inline]
     pub(crate) fn write_body_frame(&mut self, tag: &[u8], data: &[u8]) {
         self.write_bytes(&(tag.len() as u32).to_le_bytes());
@@ -881,13 +883,13 @@ pub fn has_rust_parse_error_in_subtree_or_scope(
     false
 }
 
-#[cfg(feature = "lang-rust")]
+#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
 trait AstFrameSink {
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]);
     fn write_raw(&mut self, bytes: &[u8]);
 }
 
-#[cfg(feature = "lang-rust")]
+#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
 impl AstFrameSink for Hasher {
     #[inline]
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
@@ -900,7 +902,7 @@ impl AstFrameSink for Hasher {
     }
 }
 
-#[cfg(feature = "lang-rust")]
+#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
 impl<'a> AstFrameSink for BoundedBufHasher<'a> {
     #[inline]
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
@@ -1062,6 +1064,95 @@ pub fn compute_rust_ast_v2(
         &mut cursor,
         &mut buf,
     )
+}
+
+#[cfg(feature = "lang-go")]
+fn serialize_go_node_cursor<'a, S: AstFrameSink>(
+    root: Node<'a>,
+    source: &[u8],
+    sink: &mut S,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+) {
+    cursor.reset(root);
+    let mut depth: usize = 0;
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let descended = if kind != "comment" {
+            let fname = if depth == 0 { None } else { cursor.field_name() };
+            sink.write_ast_frame(b"N(", kind.as_bytes());
+            sink.write_ast_frame(b"F", fname.unwrap_or("").as_bytes());
+            if node.child_count() == 0
+                || matches!(
+                    kind,
+                    "interpreted_string_literal" | "raw_string_literal" | "rune_literal"
+                )
+            {
+                let tok = &source[node.start_byte()..node.end_byte()];
+                sink.write_ast_frame(b"L", tok);
+                sink.write_raw(b")N");
+                false
+            } else if cursor.goto_first_child() {
+                depth += 1;
+                true
+            } else {
+                sink.write_raw(b")N");
+                false
+            }
+        } else {
+            false
+        };
+        if descended {
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+            sink.write_raw(b")N");
+        }
+    }
+}
+
+#[cfg(feature = "lang-go")]
+pub(crate) fn compute_go_ast_v2_reusing<'a>(
+    walk_root: Node<'a>,
+    source: &[u8],
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+    buf: &mut Vec<u8>,
+) -> Result<Fingerprint, AstV2Error> {
+    if walk_root.has_error() || walk_root.is_error() || walk_root.is_missing() {
+        return Err(AstV2Error::ParseError(format!(
+            "syntax error or missing token in '{}' at L{}",
+            walk_root.kind(),
+            walk_root.start_position().row + 1
+        )));
+    }
+
+    let mut hasher = Hasher::new();
+    let hdr = format!("go:v{AST_V2_NORMALIZER_VER}:e{GO_GRAMMAR_EPOCH}");
+    {
+        let mut bhash = BoundedBufHasher::new(&mut hasher, buf);
+        bhash.write_ast_frame(b"HDR", hdr.as_bytes());
+        serialize_go_node_cursor(walk_root, source, &mut bhash, cursor);
+        bhash.finish();
+    }
+
+    let digest = hasher.finalize();
+    let mut blake3_128 = [0u8; 16];
+    blake3_128.copy_from_slice(&digest.as_bytes()[..16]);
+
+    Ok(Fingerprint::AstV2 {
+        lang: "go".to_string(),
+        normalizer_ver: AST_V2_NORMALIZER_VER,
+        grammar_epoch: GO_GRAMMAR_EPOCH,
+        blake3_128,
+    })
 }
 
 #[cfg(test)]

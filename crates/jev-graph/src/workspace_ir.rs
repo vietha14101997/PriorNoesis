@@ -1,3 +1,5 @@
+#[cfg(feature = "lang-go")]
+use crate::go_ir::{is_go_manifest as is_go_manifest_file, GoGraphBuilder};
 use crate::ir::{
     FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
     IrEdge, IrInvariantError, IrNode, UnresolvedReference,
@@ -40,6 +42,22 @@ fn project_ts_js_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<St
         .collect()
 }
 
+#[allow(dead_code)]
+pub(crate) fn is_go_manifest(rel: &str) -> bool {
+    let p = normalize_ws_rel_path(rel);
+    let fname = p.rsplit('/').next().unwrap_or(p.as_str());
+    matches!(fname, "go.mod" | "go.work")
+}
+
+#[cfg(feature = "lang-go")]
+fn project_go_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    manifests
+        .iter()
+        .filter(|(k, _)| is_go_manifest_file(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 #[cfg(feature = "lang-rust")]
 fn project_rust_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     manifests
@@ -58,17 +76,18 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
-pub(crate) const PARTITION_SLOTS: usize = 3;
+pub(crate) const PARTITION_SLOTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PartitionKind {
     Python = 0,
     TsJs = 1,
     Rust = 2,
+    Go = 3,
 }
 
 impl PartitionKind {
-    pub const ALL: [Self; PARTITION_SLOTS] = [Self::Python, Self::TsJs, Self::Rust];
+    pub const ALL: [Self; PARTITION_SLOTS] = [Self::Python, Self::TsJs, Self::Rust, Self::Go];
 
     pub const fn slot_idx(self) -> usize {
         self as usize
@@ -79,6 +98,7 @@ impl PartitionKind {
             Self::Python => "python",
             Self::TsJs => "ts_js",
             Self::Rust => "rust",
+            Self::Go => "go",
         }
     }
 
@@ -87,11 +107,12 @@ impl PartitionKind {
             Self::Python => "py",
             Self::TsJs => "tsjs",
             Self::Rust => "rs",
+            Self::Go => "go",
         }
     }
 
     pub const fn sets_conservative_fallback_on_initial_create(self) -> bool {
-        matches!(self, Self::TsJs | Self::Rust)
+        matches!(self, Self::TsJs | Self::Rust | Self::Go)
     }
 
     pub const fn is_compiled(self) -> bool {
@@ -99,6 +120,7 @@ impl PartitionKind {
             Self::Python => cfg!(feature = "lang-python"),
             Self::TsJs => cfg!(any(feature = "lang-typescript", feature = "lang-javascript")),
             Self::Rust => cfg!(feature = "lang-rust"),
+            Self::Go => cfg!(feature = "lang-go"),
         }
     }
 
@@ -107,6 +129,7 @@ impl PartitionKind {
             "python" => Some(Self::Python),
             "ts_js" => Some(Self::TsJs),
             "rust" => Some(Self::Rust),
+            "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -116,6 +139,8 @@ impl PartitionKind {
             Some(Self::Rust)
         } else if is_ts_js_manifest(norm_rel) {
             Some(Self::TsJs)
+        } else if is_go_manifest(norm_rel) {
+            Some(Self::Go)
         } else {
             None
         }
@@ -126,6 +151,8 @@ impl PartitionKind {
             Some(Self::Python)
         } else if norm_rel.ends_with(".rs") {
             Some(Self::Rust)
+        } else if norm_rel.ends_with(".go") {
+            Some(Self::Go)
         } else if norm_rel.ends_with(".ts")
             || norm_rel.ends_with(".tsx")
             || norm_rel.ends_with(".mts")
@@ -148,6 +175,7 @@ impl PartitionKind {
         match self {
             Self::Python => cfg!(feature = "lang-python"),
             Self::Rust => cfg!(feature = "lang-rust"),
+            Self::Go => cfg!(feature = "lang-go"),
             Self::TsJs => {
                 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
                 {
@@ -331,6 +359,56 @@ impl LanguagePartition for RustGraphBuilder {
     }
 }
 
+#[cfg(feature = "lang-go")]
+impl LanguagePartition for GoGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            check_fn,
+        )
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+        )
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PartitionInstance {
     #[cfg(feature = "lang-python")]
@@ -339,6 +417,8 @@ enum PartitionInstance {
     TsJs(TsJsGraphBuilder),
     #[cfg(feature = "lang-rust")]
     Rust(RustGraphBuilder),
+    #[cfg(feature = "lang-go")]
+    Go(Box<GoGraphBuilder>),
 }
 
 impl LanguagePartition for PartitionInstance {
@@ -350,6 +430,8 @@ impl LanguagePartition for PartitionInstance {
             Self::TsJs(b) => LanguagePartition::graph(b),
             #[cfg(feature = "lang-rust")]
             Self::Rust(b) => LanguagePartition::graph(b),
+            #[cfg(feature = "lang-go")]
+            Self::Go(b) => LanguagePartition::graph(b.as_ref()),
         }
     }
 
@@ -392,6 +474,15 @@ impl LanguagePartition for PartitionInstance {
                 removed_manifests,
                 check_fn,
             ),
+            #[cfg(feature = "lang-go")]
+            Self::Go(b) => LanguagePartition::apply_changes_with_staged_check(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
         }
     }
 
@@ -427,6 +518,14 @@ impl LanguagePartition for PartitionInstance {
                 updated_manifests,
                 removed_manifests,
             ),
+            #[cfg(feature = "lang-go")]
+            Self::Go(b) => LanguagePartition::apply_changes_partition(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
         }
     }
 
@@ -440,6 +539,8 @@ impl LanguagePartition for PartitionInstance {
             Self::TsJs(b) => LanguagePartition::export_cache_entries(b),
             #[cfg(feature = "lang-rust")]
             Self::Rust(b) => LanguagePartition::export_cache_entries(b),
+            #[cfg(feature = "lang-go")]
+            Self::Go(b) => LanguagePartition::export_cache_entries(b.as_ref()),
         }
     }
 }
@@ -492,6 +593,20 @@ fn build_partition_from_sources(
                 )))
             }
             #[cfg(not(feature = "lang-rust"))]
+            {
+                let _ = all_manifests;
+                Ok(None)
+            }
+        }
+        PartitionKind::Go => {
+            #[cfg(feature = "lang-go")]
+            {
+                let go_manifests = project_go_manifests(all_manifests);
+                Ok(Some(PartitionInstance::Go(Box::new(
+                    GoGraphBuilder::build_full_from_map_with_manifests(sources, &go_manifests)?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-go"))]
             {
                 let _ = all_manifests;
                 Ok(None)
@@ -574,6 +689,28 @@ fn hydrate_partition_from_entries(
                 let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
                 Err(crate::ir_cache::IrCacheError::Integrity(
                     "cached rust entries present while lang-rust is disabled".to_string(),
+                ))
+            }
+        }
+        PartitionKind::Go => {
+            #[cfg(feature = "lang-go")]
+            {
+                let go_manifests = project_go_manifests(all_manifests);
+                Ok(Some(PartitionInstance::Go(Box::new(
+                    GoGraphBuilder::from_hydrated_entries(
+                        entries,
+                        go_manifests,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-go"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached go entries present while lang-go is disabled".to_string(),
                 ))
             }
         }
@@ -1350,9 +1487,11 @@ impl WorkspaceGraphBuilder {
         fn walk(
             base: &Path,
             dir: &Path,
+            suppress_go: bool,
             sources: &mut BTreeMap<String, Vec<u8>>,
             manifests: &mut BTreeMap<String, Vec<u8>>,
         ) -> Result<(), std::io::Error> {
+            let dir_has_go_mod = cfg!(feature = "lang-go") && dir.join("go.mod").is_file();
             for ent in std::fs::read_dir(dir)? {
                 let ent = ent?;
                 let p = ent.path();
@@ -1363,7 +1502,11 @@ impl WorkspaceGraphBuilder {
                         nstr.as_ref(),
                         ".git" | "target" | "node_modules" | "__pycache__" | ".venv" | "venv"
                     ) {
-                        walk(base, &p, sources, manifests)?;
+                        let child_suppress_go = suppress_go
+                            || (dir_has_go_mod
+                                && nstr.as_ref() == "vendor"
+                                && p.join("modules.txt").is_file());
+                        walk(base, &p, child_suppress_go, sources, manifests)?;
                     }
                 } else if p.is_file() {
                     let rel = p
@@ -1373,14 +1516,19 @@ impl WorkspaceGraphBuilder {
                         .replace('\\', "/");
                     if PartitionKind::for_manifest(&rel).is_some() {
                         manifests.insert(rel, std::fs::read(&p)?);
-                    } else if PartitionKind::for_source(&rel).is_some() {
+                    } else if let Some(pk) = PartitionKind::for_source(&rel) {
+                        #[cfg(feature = "lang-go")]
+                        if suppress_go && pk == PartitionKind::Go {
+                            continue;
+                        }
+                        let _ = pk;
                         sources.insert(rel, std::fs::read(&p)?);
                     }
                 }
             }
             Ok(())
         }
-        walk(root, root, &mut sources, &mut manifests)?;
+        walk(root, root, false, &mut sources, &mut manifests)?;
         Self::build_full_from_map_with_manifests(&sources, &manifests)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }

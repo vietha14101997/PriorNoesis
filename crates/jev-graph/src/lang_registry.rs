@@ -84,6 +84,11 @@ const RS_EPOCH: Option<u32> = Some(crate::ast_v2::RUST_GRAMMAR_EPOCH);
 #[cfg(not(feature = "lang-rust"))]
 const RS_EPOCH: Option<u32> = None;
 
+#[cfg(feature = "lang-go")]
+const GO_EPOCH: Option<u32> = Some(crate::ast_v2::GO_GRAMMAR_EPOCH);
+#[cfg(not(feature = "lang-go"))]
+const GO_EPOCH: Option<u32> = None;
+
 pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 10] = [
     LanguageDescriptor {
         id: LanguageId::Python,
@@ -126,9 +131,9 @@ pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 10] = [
         canonical_name: "go",
         tier: LanguageTier::Tier1B,
         mask_bit: crate::scanner::LANG_MASK_GO,
-        support_status: LanguageSupportStatus::GrammarRegisteredAdapterPending,
+        support_status: LanguageSupportStatus::Implemented,
         grammar_compiled: cfg!(feature = "lang-go"),
-        grammar_epoch: None,
+        grammar_epoch: GO_EPOCH,
     },
     LanguageDescriptor {
         id: LanguageId::Java,
@@ -405,17 +410,25 @@ mod tests {
             let abi_ok = verify_compiled_grammar_abi(desc.id).expect("grammar ABI smoke check");
             assert_eq!(abi_ok, desc.grammar_compiled);
             if desc.tier == LanguageTier::Tier1B {
-                assert_eq!(
-                    desc.support_status,
-                    LanguageSupportStatus::GrammarRegisteredAdapterPending
-                );
-                assert!(!desc.is_active_implemented());
-                assert_eq!(desc.grammar_epoch, None);
+                if desc.id == LanguageId::Go {
+                    assert_eq!(desc.support_status, LanguageSupportStatus::Implemented);
+                    assert_eq!(desc.is_active_implemented(), desc.grammar_compiled);
+                } else {
+                    assert_eq!(
+                        desc.support_status,
+                        LanguageSupportStatus::GrammarRegisteredAdapterPending
+                    );
+                    assert!(!desc.is_active_implemented());
+                    assert_eq!(desc.grammar_epoch, None);
+                }
             }
         }
-        assert_eq!(
-            enabled_implemented_langs_mask(),
-            crate::scanner::enabled_tier1a_langs_mask()
-        );
+        let expected_mask = crate::scanner::enabled_tier1a_langs_mask()
+            | if cfg!(feature = "lang-go") {
+                crate::scanner::LANG_MASK_GO
+            } else {
+                0
+            };
+        assert_eq!(enabled_implemented_langs_mask(), expected_mask);
     }
 }

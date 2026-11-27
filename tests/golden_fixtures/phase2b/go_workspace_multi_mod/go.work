@@ -1,0 +1,9 @@
+go 1.22
+
+use (
+	./mod_a
+	./mod_b
+)
+
+replace example.com/aliascore => ./mod_a
+replace example.com/escape => ../../../etc

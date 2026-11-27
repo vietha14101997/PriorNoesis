@@ -406,10 +406,12 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
             .unwrap()
             .unwrap();
         let snap_v2 = db.load_snapshot_v2().unwrap().unwrap();
-        assert_eq!(
-            snap_v2.meta.grammar_epochs_json,
+        let expected_epochs = if cfg!(feature = "lang-go") {
+            r#"{"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+        } else {
             r#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#
-        );
+        };
+        assert_eq!(snap_v2.meta.grammar_epochs_json, expected_epochs);
         assert_eq!(
             snap_v2.meta.grammar_epochs_blake3,
             compute_grammar_epochs_blake3(&layout.worktree_id, &snap_v2.meta.grammar_epochs_json)
@@ -726,8 +728,8 @@ while True:
 #[test]
 fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapters() {
     use jev_graph::scanner::{
-        enabled_implemented_langs_mask, enabled_tier1a_langs_mask, scan_workspace_worktree,
-        ScanOptions,
+        enabled_implemented_langs_mask, enabled_tier1a_langs_mask,
+        scan_workspace_worktree_with_options, ScanOptions,
     };
     use jev_graph::{
         all_registered_languages, compiled_grammars_mask, implemented_grammar_epochs,
@@ -756,27 +758,36 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     assert_eq!(tier1b_descs.len(), 6);
     for d in tier1b_descs {
         assert!(d.grammar_compiled);
-        assert_eq!(d.support_status, LanguageSupportStatus::GrammarRegisteredAdapterPending);
-        assert!(!d.is_active_implemented());
-        assert_eq!(d.grammar_epoch, None);
+        if d.id == LanguageId::Go {
+            // Checkpoint 2B.1 promoted Go to Implemented while keeping remaining 5 Tier 1B pending.
+            assert_eq!(d.support_status, LanguageSupportStatus::Implemented);
+            assert!(d.is_active_implemented());
+            assert_eq!(d.grammar_epoch, Some(1));
+        } else {
+            assert_eq!(
+                d.support_status,
+                LanguageSupportStatus::GrammarRegisteredAdapterPending
+            );
+            assert!(!d.is_active_implemented());
+            assert_eq!(d.grammar_epoch, None);
+        }
     }
 
     assert_ne!(compiled_grammars_mask(), enabled_implemented_langs_mask());
-    assert_eq!(enabled_implemented_langs_mask(), enabled_tier1a_langs_mask());
+    let expected_impl_mask = enabled_tier1a_langs_mask() | jev_graph::scanner::LANG_MASK_GO;
+    assert_eq!(enabled_implemented_langs_mask(), expected_impl_mask);
     assert_eq!(
         implemented_grammar_epochs().keys().cloned().collect::<Vec<_>>(),
-        vec!["javascript", "python", "rust", "typescript"]
+        vec!["go", "javascript", "python", "rust", "typescript"]
     );
 
-    // Mixed workspace with Tier 1B sources & manifests must produce identical Tier 1A snapshot, GraphIr & CSR
+    // Mixed workspace with pending Tier 1B sources & manifests must produce identical Tier 1A snapshot, GraphIr & CSR
     let tmp = TempDir::new().unwrap();
     let ws_a = tmp.path().join("ws_a");
     let ws_b = tmp.path().join("ws_b");
     seed_tier1a_worktree(&ws_a);
     seed_tier1a_worktree(&ws_b);
 
-    fs::write(ws_b.join("go.mod"), "module example.com/app\ngo 1.22\n").unwrap();
-    fs::write(ws_b.join("main.go"), "package main\nfunc main() {}\n").unwrap();
     fs::write(ws_b.join("App.java"), "public class App {}\n").unwrap();
     fs::write(ws_b.join("App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n").unwrap();
     fs::write(ws_b.join("Program.cs"), "class Program {}\n").unwrap();
@@ -784,8 +795,12 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     fs::write(ws_b.join("lib.hpp"), "int cpp_fn();\n").unwrap();
     fs::write(ws_b.join("run.sh"), "#!/usr/bin/env bash\necho ok\n").unwrap();
 
-    let snap_a = scan_workspace_worktree(&ws_a).unwrap();
-    let snap_b = scan_workspace_worktree(&ws_b).unwrap();
+    let tier1a_only_opts = ScanOptions {
+        enabled_langs_mask: enabled_tier1a_langs_mask(),
+        ..ScanOptions::default()
+    };
+    let snap_a = scan_workspace_worktree_with_options(&ws_a, &Default::default(), tier1a_only_opts).unwrap();
+    let snap_b = scan_workspace_worktree_with_options(&ws_b, &Default::default(), tier1a_only_opts).unwrap();
     assert_eq!(snap_a.sources, snap_b.sources);
     assert_eq!(snap_a.manifests, snap_b.manifests);
     assert_eq!(snap_a.digest.dirty_sig, snap_b.digest.dirty_sig);
@@ -794,8 +809,8 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     let g_b = WorkspaceGraphBuilder::build_full_from_dir(&ws_b).unwrap().into_graph();
     assert_eq!(g_a, g_b);
 
-    assert_eq!(ScanOptions::default().enabled_langs_mask, enabled_tier1a_langs_mask());
-    for p in ["main.go", "App.java", "Program.cs", "lib.c", "lib.hpp", "run.sh"] {
+    assert_eq!(ScanOptions::default().enabled_langs_mask, expected_impl_mask);
+    for p in ["App.java", "Program.cs", "lib.c", "lib.hpp", "run.sh"] {
         assert_eq!(UnifiedSymbolResolver::expected_ast_v2_lang_for_path(p), None);
     }
 }

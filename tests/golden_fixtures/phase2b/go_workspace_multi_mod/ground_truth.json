@@ -1,0 +1,43 @@
+{
+  "repo": "phase2b_go_workspace_multi_mod",
+  "language": "go",
+  "exhaustive": true,
+  "frozen_before_eval": true,
+  "annotated_relations": ["calls", "imports_from", "inherits", "references"],
+  "symbols": [
+    {"file": "mod_a/core/core.go", "name": "Compute", "language": "go", "community": "core"},
+    {"file": "mod_a/core/core.go", "name": "DiamondA", "language": "go", "community": "core"},
+    {"file": "mod_a/core/core.go", "name": "DiamondA.Tag", "language": "go", "community": "core"},
+    {"file": "mod_a/core/core.go", "name": "DiamondB", "language": "go", "community": "core"},
+    {"file": "mod_a/core/core.go", "name": "DiamondC", "language": "go", "community": "core"},
+    {"file": "mod_a/core/core.go", "name": "DiamondD", "language": "go", "community": "core"},
+    {"file": "mod_a/core/core.go", "name": "UseDiamond", "language": "go", "community": "core"},
+    {"file": "mod_a/util/util.go", "name": "Helper", "language": "go", "community": "app"},
+    {"file": "mod_a/plat/plat_linux.go", "name": "OpenDevice", "language": "go", "community": "plat_linux"},
+    {"file": "mod_a/plat/plat_darwin.go", "name": "OpenDevice", "language": "go", "community": "plat_darwin"},
+    {"file": "mod_a/plat/use_plat.go", "name": "RunPlatform", "language": "go", "community": "plat_use"},
+    {"file": "mod_b/app/app.go", "name": "RunApp", "language": "go", "community": "app"},
+    {"file": "mod_b/dota/a.go", "name": "Collide", "language": "go", "community": "dot"},
+    {"file": "mod_b/dotb/b.go", "name": "Collide", "language": "go", "community": "dot"},
+    {"file": "mod_b/dotuse/use_dot.go", "name": "UseDot", "language": "go", "community": "dot"}
+  ],
+  "edges": [
+    {"source": "mod_a/core/core.go::DiamondB", "target": "mod_a/core/core.go::DiamondA", "relation": "inherits", "cross_file": false, "language": "go"},
+    {"source": "mod_a/core/core.go::DiamondC", "target": "mod_a/core/core.go::DiamondA", "relation": "inherits", "cross_file": false, "language": "go"},
+    {"source": "mod_a/core/core.go::DiamondD", "target": "mod_a/core/core.go::DiamondB", "relation": "inherits", "cross_file": false, "language": "go"},
+    {"source": "mod_a/core/core.go::DiamondD", "target": "mod_a/core/core.go::DiamondC", "relation": "inherits", "cross_file": false, "language": "go"},
+    {"source": "mod_a/core/core.go::UseDiamond", "target": "mod_a/core/core.go::DiamondD", "relation": "references", "cross_file": false, "language": "go"},
+    {"source": "mod_a/core/core.go::UseDiamond", "target": "mod_a/core/core.go::Compute", "relation": "calls", "cross_file": false, "language": "go"},
+    {"source": "mod_b/app/app.go::<module>", "target": "mod_a/core/core.go::<module>", "relation": "imports_from", "cross_file": true, "language": "go"},
+    {"source": "mod_b/app/app.go::<module>", "target": "mod_a/util/util.go::<module>", "relation": "imports_from", "cross_file": true, "language": "go"},
+    {"source": "mod_b/app/app.go::RunApp", "target": "mod_a/core/core.go::Compute", "relation": "calls", "cross_file": true, "language": "go"},
+    {"source": "mod_b/app/app.go::RunApp", "target": "mod_a/util/util.go::Helper", "relation": "calls", "cross_file": true, "language": "go"},
+    {"source": "mod_b/dotuse/use_dot.go::<module>", "target": "mod_b/dota/a.go::<module>", "relation": "imports_from", "cross_file": true, "language": "go"},
+    {"source": "mod_b/dotuse/use_dot.go::<module>", "target": "mod_b/dotb/b.go::<module>", "relation": "imports_from", "cross_file": true, "language": "go"}
+  ],
+  "expected_unresolved": [
+    {"file": "mod_a/core/core.go", "kind": "call", "raw_target": "d.Tag", "reason": "ambiguous_target"},
+    {"file": "mod_a/plat/use_plat.go", "kind": "call", "raw_target": "OpenDevice", "reason": "ambiguous_target"},
+    {"file": "mod_b/dotuse/use_dot.go", "kind": "call", "raw_target": "Collide", "reason": "ambiguous_target"}
+  ]
+}

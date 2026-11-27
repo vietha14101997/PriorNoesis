@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_go_workspace_multi_mod",
+  "languages": [
+    "go"
+  ],
+  "subsystems": [
+    "mod_a",
+    "mod_b"
+  ],
+  "source_files": {
+    "go.work": "94f37c0a9f14203309f37bbfb6ad76ec8477c5a7c4a4d440b1ae353c5714c545",
+    "mod_a/core/core.go": "13c6f910bac2715f539c04c796f63f53109f81a77b3a853a3d70629a89e66ad2",
+    "mod_a/go.mod": "8b48954682580d9a1da84661f90cf557c6426b1c4e11525de2008e5ce2d3267c",
+    "mod_a/plat/plat_darwin.go": "9dbde68b41621e5b8c828b7b5992acf6ca902a9ef99292e67a7a287f10043b15",
+    "mod_a/plat/plat_linux.go": "977b0901fcfee99ecd38887489ddeb7ac04b041668cfc07bfe401e1c59d32593",
+    "mod_a/plat/use_plat.go": "92d3bf957f6af8707b64a1b514ee5b4611d8112e86b3c28f406369dbfa31d68b",
+    "mod_a/util/util.go": "f451a40a25cce93550ec0c04bd19930e31926892ff1b9959d7acca36ad68019a",
+    "mod_a/vendor/ext/ext.go": "180c7e8265f22411c545416b68a57ed27494d6db011540e2d028c2b54a2034f6",
+    "mod_a/vendor/modules.txt": "dd096b4d3a19d16a60a9a5d6674773d098418fe07926d8a4576cc630c256c816",
+    "mod_b/app/app.go": "c6a4b1f88ef7c7493ad0a15aa7065975fbefd87a870d35dcd8c99a224a16699c",
+    "mod_b/dota/a.go": "f78df19d0f7ebf094daaed23a97ba6e5ae693bef9c32d45fe15f64f3cc0d4d31",
+    "mod_b/dotb/b.go": "d1e952b9bf14b15bcf65efe17f95b228144e08bc422b22b533f390f448fffb01",
+    "mod_b/dotuse/use_dot.go": "79158789dd32aa7b3256134f310334b5119bb200666a983c45240ef4a3729d39",
+    "mod_b/go.mod": "b807d4462051b7bb2ec3762d5f74aa9bdc384be87f79a51b20b311ea81d936e5"
+  },
+  "ground_truth_sha256": "2e09a8bd34fa39e4730b906968e16bfad6b94f33fd5cb6d456267197b2907ed4",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "554ed8b596466c11a0455fc870ea131b93633a07d807418f731fd4913b636350"
+}

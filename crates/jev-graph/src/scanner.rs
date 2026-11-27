@@ -268,11 +268,14 @@ pub fn scan_workspace_worktree_digest_only(
     Ok(snap.digest)
 }
 
-fn is_manifest_file_name(name: &str) -> bool {
-    matches!(
+fn is_manifest_file_name(name: &str, enabled_langs_mask: u32) -> bool {
+    if matches!(
         name,
         "Cargo.toml" | "tsconfig.json" | "jsconfig.json" | "package.json"
-    )
+    ) {
+        return true;
+    }
+    (enabled_langs_mask & LANG_MASK_GO) != 0 && matches!(name, "go.mod" | "go.work")
 }
 
 fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
@@ -299,6 +302,9 @@ fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
         return true;
     }
     if (mask & LANG_MASK_RUST) != 0 && rel_path.ends_with(".rs") {
+        return true;
+    }
+    if (mask & LANG_MASK_GO) != 0 && rel_path.ends_with(".go") {
         return true;
     }
     false
@@ -814,6 +820,21 @@ fn scan_platform_workspace(
         skipped_special_files: &mut Vec<String>,
     ) -> Result<(), SnapshotScanError> {
         let entries = read_sorted_entries_ws(dir_fd, rel_prefix)?;
+        let dir_has_regular_go_mod = entries.iter().any(|(en, c_en)| {
+            if en != "go.mod" {
+                return false;
+            }
+            let mut gm_st: libc::stat = unsafe { std::mem::zeroed() };
+            let gm_rc = unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    c_en.as_ptr(),
+                    &mut gm_st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            gm_rc == 0 && (gm_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        });
         for (name, c_name) in entries {
             let rel_path = if rel_prefix.is_empty() {
                 name.clone()
@@ -872,18 +893,40 @@ fn scan_platform_workspace(
                     });
                 }
                 let child_owned = unsafe { OwnedFd::from_raw_fd(child_fd) };
+                let mut child_mask = enabled_langs_mask;
+                if (enabled_langs_mask & LANG_MASK_GO) != 0
+                    && name == "vendor"
+                    && dir_has_regular_go_mod
+                {
+                    let mod_txt_c = CString::new("modules.txt").expect("static modules.txt");
+                    let mut mt_st: libc::stat = unsafe { std::mem::zeroed() };
+                    let mt_rc = unsafe {
+                        libc::fstatat(
+                            child_owned.as_raw_fd(),
+                            mod_txt_c.as_ptr(),
+                            &mut mt_st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    };
+                    if mt_rc == 0 && (mt_st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+                        child_mask &= !LANG_MASK_GO;
+                        if child_mask == 0 {
+                            continue;
+                        }
+                    }
+                }
                 walk_ws_fd(
                     child_owned.as_raw_fd(),
                     &rel_path,
                     hooks,
-                    enabled_langs_mask,
+                    child_mask,
                     sources,
                     manifests,
                     skipped_symlinks,
                     skipped_special_files,
                 )?;
             } else if file_type == libc::S_IFREG {
-                let is_manifest = is_manifest_file_name(&name);
+                let is_manifest = is_manifest_file_name(&name, enabled_langs_mask);
                 let is_source = is_enabled_source_rel_path(&rel_path, enabled_langs_mask);
                 if !is_manifest && !is_source {
                     continue;

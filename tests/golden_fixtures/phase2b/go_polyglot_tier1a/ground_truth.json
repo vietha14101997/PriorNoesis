@@ -1,0 +1,31 @@
+{
+  "repo": "phase2b_go_polyglot_tier1a",
+  "language": "polyglot",
+  "exhaustive": true,
+  "frozen_before_eval": true,
+  "annotated_relations": ["calls", "imports_from"],
+  "symbols": [
+    {"file": "pkg/greeter/greeter.go", "name": "Greet", "language": "go", "community": "go_app"},
+    {"file": "cmd/app/main.go", "name": "main", "language": "go", "community": "go_app"},
+    {"file": "vendor/tools/helper.py", "name": "vendor_py_helper", "language": "python", "community": "py_app"},
+    {"file": "py/core.py", "name": "py_base", "language": "python", "community": "py_app"},
+    {"file": "py/app.py", "name": "py_run", "language": "python", "community": "py_app"},
+    {"file": "ts/app.ts", "name": "tsHelper", "language": "typescript", "community": "ts_app"},
+    {"file": "ts/app.ts", "name": "tsRun", "language": "typescript", "community": "ts_app"},
+    {"file": "rs/src/lib.rs", "name": "rs_helper", "language": "rust", "community": "rs_app"},
+    {"file": "rs/src/lib.rs", "name": "rs_run", "language": "rust", "community": "rs_app"}
+  ],
+  "edges": [
+    {"source": "cmd/app/main.go::<module>", "target": "pkg/greeter/greeter.go::<module>", "relation": "imports_from", "cross_file": true, "language": "go"},
+    {"source": "cmd/app/main.go::main", "target": "pkg/greeter/greeter.go::Greet", "relation": "calls", "cross_file": true, "language": "go"},
+    {"source": "py/app.py::<module>", "target": "py/core.py::<module>", "relation": "imports_from", "cross_file": true, "language": "python"},
+    {"source": "py/app.py::<module>", "target": "py/core.py::py_base", "relation": "imports_from", "cross_file": true, "language": "python"},
+    {"source": "py/app.py::<module>", "target": "vendor/tools/helper.py::<module>", "relation": "imports_from", "cross_file": true, "language": "python"},
+    {"source": "py/app.py::<module>", "target": "vendor/tools/helper.py::vendor_py_helper", "relation": "imports_from", "cross_file": true, "language": "python"},
+    {"source": "py/app.py::py_run", "target": "py/core.py::py_base", "relation": "calls", "cross_file": true, "language": "python"},
+    {"source": "py/app.py::py_run", "target": "vendor/tools/helper.py::vendor_py_helper", "relation": "calls", "cross_file": true, "language": "python"},
+    {"source": "ts/app.ts::tsRun", "target": "ts/app.ts::tsHelper", "relation": "calls", "cross_file": false, "language": "typescript"},
+    {"source": "rs/src/lib.rs::rs_run", "target": "rs/src/lib.rs::rs_helper", "relation": "calls", "cross_file": false, "language": "rust"}
+  ],
+  "expected_unresolved": []
+}

@@ -12,7 +12,8 @@ use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHi
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 use jev_storage::graph_store::AnchoredWorktreeLayout;
 use jev_storage::{
@@ -345,7 +346,8 @@ impl OwnedCsrView {
         feature = "lang-python",
         feature = "lang-typescript",
         feature = "lang-javascript",
-        feature = "lang-rust"
+        feature = "lang-rust",
+        feature = "lang-go"
     ))]
     pub(crate) fn open_for_manifest_anchored(
         anchored: &AnchoredWorktreeLayout,
@@ -360,7 +362,8 @@ impl OwnedCsrView {
         feature = "lang-python",
         feature = "lang-typescript",
         feature = "lang-javascript",
-        feature = "lang-rust"
+        feature = "lang-rust",
+        feature = "lang-go"
     ))]
     pub(crate) fn open_for_manifest_anchored_with_max_bytes(
         anchored: &AnchoredWorktreeLayout,

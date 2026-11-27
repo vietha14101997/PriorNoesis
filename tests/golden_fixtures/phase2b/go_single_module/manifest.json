@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_go_single_module",
+  "languages": [
+    "go"
+  ],
+  "subsystems": [
+    "store",
+    "auth_core",
+    "auth_entry",
+    "server"
+  ],
+  "source_files": {
+    "cmd/server/main.go": "57f5ba9fe22747f43c249cbc525b5af6ff038db81b888d7b7b425d75720526cf",
+    "go.mod": "14379843a838860500367e3e8c63754ef92565bc84fcfe9f98765791bce3a789",
+    "pkg/auth/service.go": "9381e5768e77338f67b0db525c1c0b13a6b48223ffa2185879d2c4787b73f9b2",
+    "pkg/auth/service_ext_test.go": "ffaf9d499150887585360a7af237887c7a93c84a0d4cc75b40ab0a1a3a58841b",
+    "pkg/auth/service_test.go": "e0d3aa818de2f4f011f6b774aa1f690b65e9908aadc4b680792a95a984db18ee",
+    "pkg/auth/types.go": "6eefa9f244a31f368e7e3f72ee6f27a2e4a4026bd81cb34f369377bc1747206f",
+    "pkg/store/repo.go": "ee7097a50d101919a9f865e0b2a0ccf411f7f251d18d2bd203043cdc73898429"
+  },
+  "ground_truth_sha256": "7ae860a1b3fe766f01fd192f5601d9a560e43c0900c062404473274aeb27898a",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "3ef655a0e9163ef9ee4e494a9e667d6426b87a18ac6527e300f91080b7184f67"
+}

@@ -2,10 +2,15 @@
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 pub mod ast_v2;
 pub mod csr;
+#[cfg(feature = "lang-go")]
+pub mod go_ir;
+#[cfg(feature = "lang-go")]
+pub mod go_lang;
 pub mod ir;
 pub mod ir_cache;
 pub mod lang_registry;
@@ -15,7 +20,8 @@ pub mod mmap_view;
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 pub mod publish;
 #[cfg(feature = "lang-python")]
@@ -36,7 +42,8 @@ pub mod unified;
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 pub mod workspace_ir;
 
@@ -66,10 +73,13 @@ pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
+#[cfg(feature = "lang-go")]
+pub use go_ir::GoGraphBuilder;
 pub use ir::{
     EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr,
     IncrementalUpdateReport, InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError,
@@ -87,7 +97,8 @@ pub use unified::UnifiedSymbolResolver;
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 pub use workspace_ir::WorkspaceGraphBuilder;
 

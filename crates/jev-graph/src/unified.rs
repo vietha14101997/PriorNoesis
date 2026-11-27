@@ -10,9 +10,12 @@ use std::path::Path;
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 use crate::ast_v2::{ast_v2_metadata_compatible, AST_V2_NORMALIZER_VER};
+#[cfg(feature = "lang-go")]
+use crate::ast_v2::GO_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-javascript")]
 use crate::ast_v2::JAVASCRIPT_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-python")]
@@ -24,9 +27,12 @@ use crate::ast_v2::TYPESCRIPT_GRAMMAR_EPOCH;
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 use crate::ir::IrIdentityStability;
+#[cfg(feature = "lang-go")]
+use crate::go_lang::{GoFileExtraction, GoParseStatus};
 #[cfg(feature = "lang-python")]
 use crate::python::{
     extract_python_file, IdentityStability, ParseStatus, PythonFileExtraction, PythonSymbol,
@@ -39,14 +45,16 @@ use crate::ts_js::{extract_ts_js_file, TsJsFileExtraction, TsJsParseStatus};
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 use std::collections::HashMap;
 #[cfg(any(
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 use std::sync::{Arc, RwLock};
 
@@ -56,6 +64,8 @@ type ExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<PythonFileExtracti
 type TsJsExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<TsJsFileExtraction>>>;
 #[cfg(feature = "lang-rust")]
 type RustExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<RustFileExtraction>>>;
+#[cfg(feature = "lang-go")]
+type GoExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<GoFileExtraction>>>;
 
 /// Unified Symbol & Anchor Resolver (Phase 2A.2 + Phase 2A.5):
 /// - Routes Python `.py`/`.pyi`, TS/TSX `.ts`/`.tsx`/`.mts`/`.cts`/`.d.ts`, JS/JSX `.js`/`.jsx`/`.mjs`/`.cjs`,
@@ -73,6 +83,8 @@ pub struct UnifiedSymbolResolver {
     ts_js_cache: TsJsExtractionCache,
     #[cfg(feature = "lang-rust")]
     rust_cache: RustExtractionCache,
+    #[cfg(feature = "lang-go")]
+    go_cache: GoExtractionCache,
 }
 
 impl Default for UnifiedSymbolResolver {
@@ -91,6 +103,8 @@ impl UnifiedSymbolResolver {
             ts_js_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-rust")]
             rust_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-go")]
+            go_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -103,6 +117,8 @@ impl UnifiedSymbolResolver {
             ts_js_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-rust")]
             rust_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-go")]
+            go_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -134,6 +150,10 @@ impl UnifiedSymbolResolver {
         rel_path.trim().to_ascii_lowercase().ends_with(".rs")
     }
 
+    pub fn is_go_path(rel_path: &str) -> bool {
+        rel_path.trim().to_ascii_lowercase().ends_with(".go")
+    }
+
     pub fn expected_ast_v2_lang_for_path(rel_path: &str) -> Option<&'static str> {
         if Self::is_python_path(rel_path) {
             Some("python")
@@ -143,6 +163,8 @@ impl UnifiedSymbolResolver {
             Some("javascript")
         } else if Self::is_rust_path(rel_path) {
             Some("rust")
+        } else if Self::is_go_path(rel_path) {
+            Some("go")
         } else {
             None
         }
@@ -204,6 +226,25 @@ impl UnifiedSymbolResolver {
         }
         ext
     }
+
+    #[cfg(feature = "lang-go")]
+    fn extract_go_cached(&self, rel_path: &str, source_bytes: &[u8]) -> Arc<GoFileExtraction> {
+        let digest: [u8; 32] = *blake3::hash(source_bytes).as_bytes();
+        let key = (rel_path.to_string(), digest);
+        if let Ok(guard) = self.go_cache.read() {
+            if let Some(hit) = guard.get(&key) {
+                return Arc::clone(hit);
+            }
+        }
+        let ext = Arc::new(crate::go_lang::extract_go_file(rel_path, source_bytes));
+        if let Ok(mut guard) = self.go_cache.write() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&ext));
+        }
+        ext
+    }
 }
 
 #[cfg(feature = "lang-python")]
@@ -220,7 +261,8 @@ enum PythonMatch<'a> {
     feature = "lang-python",
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn normalize_rel_path(p: &str) -> String {
     p.trim()
@@ -232,7 +274,8 @@ fn normalize_rel_path(p: &str) -> String {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 #[derive(Clone, Copy)]
 struct NonPySymbolRef<'a> {
@@ -256,7 +299,8 @@ struct NonPySymbolRef<'a> {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 enum NonPyMatch<'a> {
     UniqueDurable(NonPySymbolRef<'a>),
@@ -270,7 +314,8 @@ enum NonPyMatch<'a> {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn finalize_nonpy_matches<'a>(
     parse_ok: bool,
@@ -303,7 +348,8 @@ fn finalize_nonpy_matches<'a>(
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn match_nonpy_by_canonical_key<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -358,7 +404,8 @@ fn match_nonpy_by_canonical_key<'a>(
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn match_nonpy_by_hint<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -398,7 +445,8 @@ fn match_nonpy_by_hint<'a>(
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn is_brace_legacy_ext(rel_path: &str) -> bool {
     let ext = Path::new(rel_path)
@@ -428,7 +476,8 @@ fn is_brace_legacy_ext(rel_path: &str) -> bool {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn strip_c_style_comments_with_orig_map(source: &str) -> (String, Vec<Option<usize>>) {
     let bytes = source.as_bytes();
@@ -490,7 +539,8 @@ fn strip_c_style_comments_with_orig_map(source: &str) -> (String, Vec<Option<usi
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn is_ascii_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -499,7 +549,8 @@ fn is_ascii_word(b: u8) -> bool {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn is_regex_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
@@ -508,7 +559,8 @@ fn is_regex_ascii_ws(b: u8) -> bool {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn skip_regex_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && is_regex_ascii_ws(bytes[i]) {
@@ -520,7 +572,8 @@ fn skip_regex_ws(bytes: &[u8], mut i: usize) -> usize {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn match_kw_ws(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
     if bytes.get(i..i + kw.len()) == Some(kw) {
@@ -535,7 +588,8 @@ fn match_kw_ws(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn find_pat1(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
@@ -584,7 +638,8 @@ fn find_pat1(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn find_pat2(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
@@ -625,7 +680,8 @@ fn find_pat2(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn find_pat3(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
@@ -703,7 +759,8 @@ fn find_pat3(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize)> {
     let leaf = symbol.rsplit('.').next().unwrap_or("");
@@ -767,7 +824,8 @@ fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize
 #[cfg(any(
     feature = "lang-typescript",
     feature = "lang-javascript",
-    feature = "lang-rust"
+    feature = "lang-rust",
+    feature = "lang-go"
 ))]
 fn prove_brace_legacy_same_target(
     source_bytes: &[u8],
@@ -989,7 +1047,8 @@ impl UnifiedSymbolResolver {
     #[cfg(any(
         feature = "lang-typescript",
         feature = "lang-javascript",
-        feature = "lang-rust"
+        feature = "lang-rust",
+        feature = "lang-go"
     ))]
     fn with_nonpy_symbols<R>(
         &self,
@@ -1075,6 +1134,32 @@ impl UnifiedSymbolResolver {
                 .collect();
             return Some(f(ext.parse_status == RustParseStatus::Ok, &refs));
         }
+        #[cfg(feature = "lang-go")]
+        if Self::is_go_path(rel_path) {
+            let ext = self.extract_go_cached(rel_path, source_bytes);
+            let refs: Vec<NonPySymbolRef<'_>> = ext
+                .symbols
+                .iter()
+                .map(|s| NonPySymbolRef {
+                    key: &s.key,
+                    name: &s.name,
+                    container: s.container.as_deref(),
+                    qualified_name: &s.qualified_name,
+                    kind: &s.kind,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    header_start_byte: s.header_start_byte,
+                    decl_end_byte: s.decl_end_byte,
+                    stmt_end_byte: s.decl_end_byte,
+                    name_start_byte: s.name_start_byte,
+                    name_end_byte: s.name_end_byte,
+                    identity_stability: s.identity_stability,
+                    has_parse_error: s.has_parse_error,
+                    fingerprint: s.fingerprint.as_ref(),
+                })
+                .collect();
+            return Some(f(ext.parse_status == GoParseStatus::Ok, &refs));
+        }
         let _ = (rel_path, source_bytes, f);
         None
     }
@@ -1126,11 +1211,13 @@ impl SymbolResolver for UnifiedSymbolResolver {
         #[cfg(any(
             feature = "lang-typescript",
             feature = "lang-javascript",
-            feature = "lang-rust"
+            feature = "lang-rust",
+            feature = "lang-go"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
             || Self::is_rust_path(&key.rel_path)
+            || Self::is_go_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1215,11 +1302,13 @@ impl SymbolResolver for UnifiedSymbolResolver {
         #[cfg(any(
             feature = "lang-typescript",
             feature = "lang-javascript",
-            feature = "lang-rust"
+            feature = "lang-rust",
+            feature = "lang-go"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
             || Self::is_rust_path(&key.rel_path)
+            || Self::is_go_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1337,7 +1426,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
         #[cfg(any(
             feature = "lang-typescript",
             feature = "lang-javascript",
-            feature = "lang-rust"
+            feature = "lang-rust",
+            feature = "lang-go"
         ))]
         if let Some(res) = self.with_nonpy_symbols(rel_path, source_bytes, |parse_ok, syms| {
             let matched = if cleaned.contains("::")
@@ -1488,7 +1578,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             #[cfg(any(
                 feature = "lang-typescript",
                 feature = "lang-javascript",
-                feature = "lang-rust"
+                feature = "lang-rust",
+                feature = "lang-go"
             ))]
             if let Some(res) =
                 self.with_nonpy_symbols(input.rel_path, source_bytes, |parse_ok, syms| {
@@ -1643,11 +1734,13 @@ impl AnchorResolver for UnifiedSymbolResolver {
         #[cfg(any(
             feature = "lang-typescript",
             feature = "lang-javascript",
-            feature = "lang-rust"
+            feature = "lang-rust",
+            feature = "lang-go"
         ))]
         if (Self::is_typescript_path(input.rel_path)
             || Self::is_javascript_path(input.rel_path)
-            || Self::is_rust_path(input.rel_path))
+            || Self::is_rust_path(input.rel_path)
+            || Self::is_go_path(input.rel_path))
             && (input.canonical_key.is_some()
                 || input
                     .symbol_name
@@ -1785,7 +1878,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-python",
             feature = "lang-typescript",
             feature = "lang-javascript",
-            feature = "lang-rust"
+            feature = "lang-rust",
+            feature = "lang-go"
         ))]
         {
             #[cfg(feature = "lang-python")]
@@ -1824,6 +1918,15 @@ impl AnchorResolver for UnifiedSymbolResolver {
             ) {
                 return true;
             }
+            #[cfg(feature = "lang-go")]
+            if ast_v2_metadata_compatible(
+                raw_fp_v2,
+                "go",
+                AST_V2_NORMALIZER_VER,
+                GO_GRAMMAR_EPOCH,
+            ) {
+                return true;
+            }
             let _ = raw_fp_v2;
             false
         }
@@ -1831,7 +1934,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-python",
             feature = "lang-typescript",
             feature = "lang-javascript",
-            feature = "lang-rust"
+            feature = "lang-rust",
+            feature = "lang-go"
         )))]
         {
             let _ = raw_fp_v2;
@@ -1917,7 +2021,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
         #[cfg(any(
             feature = "lang-typescript",
             feature = "lang-javascript",
-            feature = "lang-rust"
+            feature = "lang-rust",
+            feature = "lang-go"
         ))]
         if !Self::is_python_path(candidate_rel_path) {
             if let Some(saved_v2) = input.fp_v2_ast.map(str::trim).filter(|s| !s.is_empty()) {

@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_go_polyglot_tier1a",
+  "languages": [
+    "go",
+    "python",
+    "typescript",
+    "rust"
+  ],
+  "subsystems": [
+    "go",
+    "python",
+    "typescript",
+    "rust"
+  ],
+  "source_files": {
+    "cmd/app/main.go": "7b3e366215eb4692b28d96e18250be670f4c71f6f5a601bc42608d03bcec440c",
+    "go.mod": "4aaff04c58d3ec018765eb238f954a3b649e942f0620ec7cdb2271d9338003ab",
+    "pkg/greeter/greeter.go": "3938fc13a49352a6bdbc73b75cbd4a2169d7ee7c7354de6f70d3c47ede6ecc26",
+    "py/app.py": "184021018c37810e0d610e5cf1e17b13c946467853ffa284f2a10add0fb3388c",
+    "py/core.py": "029e0271954842862a26e1d594844b5eed5e0a6b299a1644cfca7e49bcc3ec66",
+    "rs/Cargo.toml": "c009ae25454d7b31b7883c0855c417dc3f0aeb08075992dadd135c982870ad0a",
+    "rs/src/lib.rs": "3b1ff427ed877ae42b9f38e6b52a0cd8cd75ade7fc2bd0060a0a8ded3bfc95e6",
+    "ts/app.ts": "41b6899cfb47c624ca646d2f2e73c482c345e82e07a4b319fbfece749c29ac1f",
+    "tsconfig.json": "fbdb0715d8e390671a91d466ec4f1d74576da571227af4237b9d12b4ecf278da",
+    "vendor/modules.txt": "c7b2b094b83540e3153c96045544800cd62a52428d02eb909f7e2535891f8e6f",
+    "vendor/tools/helper.py": "53c5cecd47eb5df5569da3654033f5417038782ef578ef69c1ea766b4f0779e3",
+    "vendor/vendored/v.go": "88030aed44f5c5af49c081f60543b00291e51dd275ede4998afb757eecb3ace9"
+  },
+  "ground_truth_sha256": "c357eb18dd16b09a4a05e88035529770794b8e181bb03e364da005fa98bcd439",
+  "graphify_version": "0.9.112",
+  "graphify_sha256": "a9800a50d9251a67346403f9ce169256a288a46aff123484978855249c2570a7"
+}
