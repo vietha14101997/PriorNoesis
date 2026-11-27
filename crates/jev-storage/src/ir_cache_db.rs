@@ -269,6 +269,38 @@ fn validate_legacy_vs_grammar_epochs(
     Ok(())
 }
 
+/// Authoritative Schema v2 grammar-epoch metadata consistency digest (lowercase 64-char BLAKE3-256 hex).
+///
+/// Note: BLAKE3 provides deterministic metadata consistency checking against drift or
+/// corruption, not cryptographic authentication against coordinated malicious modification.
+pub fn compute_grammar_epochs_blake3(worktree_id: &str, canonical_json: &str) -> String {
+    jev_core::framed_blake3_hex(&[
+        (b"KIND", b"GRAMMAR_EPOCHS_V2"),
+        (b"WT", worktree_id.as_bytes()),
+        (b"DATA", canonical_json.as_bytes()),
+    ])
+}
+
+fn validate_grammar_epochs_digest(
+    worktree_id: &str,
+    canonical_json: &str,
+    digest: &str,
+    field: &str,
+) -> Result<(), IrCacheDbError> {
+    if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(IrCacheDbError::InvalidMetadata(format!(
+            "{field} must be canonical 64-char lowercase hex"
+        )));
+    }
+    let expected = compute_grammar_epochs_blake3(worktree_id, canonical_json);
+    if digest != expected {
+        return Err(IrCacheDbError::InvalidMetadata(format!(
+            "{field} mismatch vs canonical (worktree_id, grammar_epochs_json)"
+        )));
+    }
+    Ok(())
+}
+
 fn default_legacy_grammar_epochs_map(meta: &IrCacheMetaRow) -> BTreeMap<String, u32> {
     let mut m = BTreeMap::new();
     m.insert("javascript".to_string(), meta.js_grammar_epoch);
@@ -1107,6 +1139,8 @@ impl<'g> IrCacheDb<'g> {
         Ok(())
     }
 
+    /// Legacy compatibility projection returning `IrCacheSnapshotData` for existing callers/tests.
+    /// Not the authoritative representation for multi-language partitions; use `load_snapshot_v2`.
     pub fn load_snapshot(&self) -> Result<Option<IrCacheSnapshotData>, IrCacheDbError> {
         Ok(self.load_snapshot_v2()?.map(|v2| IrCacheSnapshotData {
             meta: v2.meta.legacy,
@@ -1166,6 +1200,49 @@ impl<'g> IrCacheDb<'g> {
             return Ok(None);
         };
 
+        let worktree_id: String = row
+            .get(0)
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        let py_grammar_epoch = checked_u32(
+            row.get::<_, i64>(4)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            "cache_meta.py_grammar_epoch",
+            true,
+        )?;
+        let ts_grammar_epoch = checked_u32(
+            row.get::<_, i64>(5)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            "cache_meta.ts_grammar_epoch",
+            true,
+        )?;
+        let js_grammar_epoch = checked_u32(
+            row.get::<_, i64>(6)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            "cache_meta.js_grammar_epoch",
+            true,
+        )?;
+        let rs_grammar_epoch = checked_u32(
+            row.get::<_, i64>(7)
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            "cache_meta.rs_grammar_epoch",
+            true,
+        )?;
+        let grammar_epochs_json: String = row
+            .get(16)
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        let grammar_epochs_blake3: String = row
+            .get(17)
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+        // Validate canonical grammar-epoch metadata & digest BEFORE reading any BLOBs into memory.
+        let grammar_epochs = parse_canonical_grammar_epochs(&grammar_epochs_json)?;
+        validate_grammar_epochs_digest(
+            &worktree_id,
+            &grammar_epochs_json,
+            &grammar_epochs_blake3,
+            "cache_meta.grammar_epochs_blake3",
+        )?;
+
         let comm_len: Option<i64> = row
             .get(13)
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
@@ -1187,7 +1264,7 @@ impl<'g> IrCacheDb<'g> {
         };
 
         let meta = IrCacheMetaRow {
-            worktree_id: row.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+            worktree_id,
             builder_semantics_ver: checked_u32(
                 row.get::<_, i64>(1)
                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -1206,30 +1283,10 @@ impl<'g> IrCacheDb<'g> {
                 "cache_meta.normalizer_ver",
                 true,
             )?,
-            py_grammar_epoch: checked_u32(
-                row.get::<_, i64>(4)
-                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                "cache_meta.py_grammar_epoch",
-                true,
-            )?,
-            ts_grammar_epoch: checked_u32(
-                row.get::<_, i64>(5)
-                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                "cache_meta.ts_grammar_epoch",
-                true,
-            )?,
-            js_grammar_epoch: checked_u32(
-                row.get::<_, i64>(6)
-                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                "cache_meta.js_grammar_epoch",
-                true,
-            )?,
-            rs_grammar_epoch: checked_u32(
-                row.get::<_, i64>(7)
-                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                "cache_meta.rs_grammar_epoch",
-                true,
-            )?,
+            py_grammar_epoch,
+            ts_grammar_epoch,
+            js_grammar_epoch,
+            rs_grammar_epoch,
             enabled_langs_mask: checked_u32(
                 row.get::<_, i64>(8)
                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -1264,24 +1321,10 @@ impl<'g> IrCacheDb<'g> {
                 false,
             )?,
         };
-        let grammar_epochs_json: String = row
-            .get(16)
-            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-        let grammar_epochs_blake3: String = row
-            .get(17)
-            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
         drop(meta_rows);
         drop(meta_stmt);
 
-        let grammar_epochs = parse_canonical_grammar_epochs(&grammar_epochs_json)?;
         validate_legacy_vs_grammar_epochs(&meta, &grammar_epochs)?;
-        if grammar_epochs_blake3.len() != 64
-            || !grammar_epochs_blake3.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(IrCacheDbError::InvalidMetadata(
-                "cache_meta.grammar_epochs_blake3 must be 64-char hex".to_string(),
-            ));
-        }
         let meta_v2 = IrCacheMetaV2 {
             legacy: meta,
             grammar_epochs,
@@ -1531,6 +1574,8 @@ impl<'g> IrCacheDb<'g> {
         }))
     }
 
+    /// Legacy compatibility projection accepting `IrCacheSnapshotData` for existing callers/tests.
+    /// Not the authoritative representation for future language partitions; use `write_snapshot_v2`.
     pub fn write_snapshot(
         &mut self,
         snap: &IrCacheSnapshotData,
@@ -1538,12 +1583,13 @@ impl<'g> IrCacheDb<'g> {
     ) -> Result<(), IrCacheDbError> {
         let epochs = default_legacy_grammar_epochs_map(&snap.meta);
         let epochs_json = encode_canonical_grammar_epochs(&epochs)?;
+        let digest = compute_grammar_epochs_blake3(&snap.meta.worktree_id, &epochs_json);
         let v2 = IrCacheSnapshotV2 {
             meta: IrCacheMetaV2 {
                 legacy: snap.meta.clone(),
                 grammar_epochs: epochs,
                 grammar_epochs_json: epochs_json,
-                grammar_epochs_blake3: "0".repeat(64),
+                grammar_epochs_blake3: digest,
             },
             manifests: snap.manifests.clone(),
             files: snap.files.clone(),
@@ -1574,17 +1620,12 @@ impl<'g> IrCacheDb<'g> {
                 ));
             }
             validate_legacy_vs_grammar_epochs(&snap.meta.legacy, &snap.meta.grammar_epochs)?;
-            if snap.meta.grammar_epochs_blake3.len() != 64
-                || !snap
-                    .meta
-                    .grammar_epochs_blake3
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(IrCacheDbError::InvalidMetadata(
-                    "IrCacheMetaV2.grammar_epochs_blake3 must be 64-char hex".to_string(),
-                ));
-            }
+            validate_grammar_epochs_digest(
+                &snap.meta.legacy.worktree_id,
+                &canonical_json,
+                &snap.meta.grammar_epochs_blake3,
+                "IrCacheMetaV2.grammar_epochs_blake3",
+            )?;
 
             verify_guard_worktree(guard, self.wt.dev_ino())?;
             let wt_fd = self.wt.as_raw_fd();
@@ -2158,5 +2199,205 @@ mod reset_probe_classification_tests {
                 expected: 2
             }
         ));
+    }
+
+    #[cfg(unix)]
+    fn make_valid_v2_snapshot(wt_id: &str, gen_id: u64) -> super::IrCacheSnapshotV2 {
+        use super::*;
+        let mut epochs = BTreeMap::new();
+        epochs.insert("javascript".to_string(), 1);
+        epochs.insert("python".to_string(), 1);
+        epochs.insert("rust".to_string(), 1);
+        epochs.insert("typescript".to_string(), 1);
+        let json = encode_canonical_grammar_epochs(&epochs).unwrap();
+        let digest = compute_grammar_epochs_blake3(wt_id, &json);
+        IrCacheSnapshotV2 {
+            meta: IrCacheMetaV2 {
+                legacy: IrCacheMetaRow {
+                    worktree_id: wt_id.to_string(),
+                    builder_semantics_ver: 5,
+                    ir_codec_version: 1,
+                    normalizer_ver: 1,
+                    py_grammar_epoch: 1,
+                    ts_grammar_epoch: 1,
+                    js_grammar_epoch: 1,
+                    rs_grammar_epoch: 1,
+                    enabled_langs_mask: 15,
+                    resolution_profile_id: 1,
+                    last_generation_id: gen_id,
+                    last_dirty_sig_hex: "00".repeat(16),
+                    community_state_blake3: String::new(),
+                    community_state_blob: None,
+                    updated_at_unix: 1_700_000_000,
+                },
+                grammar_epochs: epochs,
+                grammar_epochs_json: json,
+                grammar_epochs_blake3: digest,
+            },
+            manifests: vec![CachedManifestRow {
+                rel_path: "Cargo.toml".to_string(),
+                partition: "rust".to_string(),
+                content_blake3: "11".repeat(32),
+                raw_bytes: b"[package]\nname=\"demo\"\n".to_vec(),
+            }],
+            files: Vec::new(),
+            file_deps: Vec::new(),
+            unresolved_waiters: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_v2_grammar_epochs_digest_fixed_vector_and_legacy_wrapper() {
+        use super::*;
+
+        let expected_vec = "9efb7195c62c22616bee96b40f0d50564570b7ab4957acf66ce4397023ff2e74";
+        let got_vec = compute_grammar_epochs_blake3(
+            "wt_vec_01",
+            r#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#,
+        );
+        assert_eq!(got_vec, expected_vec);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_vec_01").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+
+        let legacy_snap = IrCacheSnapshotData {
+            meta: IrCacheMetaRow {
+                worktree_id: "wt_vec_01".to_string(),
+                builder_semantics_ver: 5,
+                ir_codec_version: 1,
+                normalizer_ver: 1,
+                py_grammar_epoch: 1,
+                ts_grammar_epoch: 1,
+                js_grammar_epoch: 1,
+                rs_grammar_epoch: 1,
+                enabled_langs_mask: 15,
+                resolution_profile_id: 1,
+                last_generation_id: 1,
+                last_dirty_sig_hex: String::new(),
+                community_state_blake3: String::new(),
+                community_state_blob: None,
+                updated_at_unix: 1_700_000_000,
+            },
+            manifests: Vec::new(),
+            files: Vec::new(),
+            file_deps: Vec::new(),
+            unresolved_waiters: Vec::new(),
+        };
+        db.write_snapshot(&legacy_snap, &guard).unwrap();
+
+        let v2 = db.load_snapshot_v2().unwrap().unwrap();
+        assert_eq!(v2.meta.grammar_epochs_blake3, expected_vec);
+        assert_ne!(v2.meta.grammar_epochs_blake3, "0".repeat(64));
+        assert_eq!(db.load_snapshot().unwrap().unwrap(), legacy_snap);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_v2_metadata_integrity_rejects_invalid_writes_without_mutating_existing_snapshot() {
+        use super::*;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_write_guard").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+
+        let snap_good = make_valid_v2_snapshot("wt_write_guard", 7);
+        db.write_snapshot_v2(&snap_good, &guard).unwrap();
+
+        let mut bad_zero = snap_good.clone();
+        bad_zero.meta.grammar_epochs_blake3 = "0".repeat(64);
+        bad_zero.meta.legacy.last_generation_id = 99;
+
+        let mut bad_wrong = snap_good.clone();
+        bad_wrong.meta.grammar_epochs_blake3 = "a".repeat(64);
+
+        let mut bad_upper = snap_good.clone();
+        bad_upper.meta.grammar_epochs_blake3 = snap_good.meta.grammar_epochs_blake3.to_ascii_uppercase();
+
+        let mut bad_json = snap_good.clone();
+        bad_json.meta.grammar_epochs_json =
+            r#"{"javascript":1, "python":1,"rust":1,"typescript":1}"#.to_string();
+
+        let mut bad_wt = snap_good.clone();
+        bad_wt.meta.grammar_epochs_blake3 =
+            compute_grammar_epochs_blake3("wt_other", &snap_good.meta.grammar_epochs_json);
+
+        let mut bad_legacy_col = snap_good.clone();
+        bad_legacy_col.meta.legacy.py_grammar_epoch = 2;
+
+        for bad in [
+            bad_zero,
+            bad_wrong,
+            bad_upper,
+            bad_json,
+            bad_wt,
+            bad_legacy_col,
+        ] {
+            let err = db.write_snapshot_v2(&bad, &guard).unwrap_err();
+            assert!(
+                matches!(err, IrCacheDbError::InvalidMetadata(_)),
+                "expected InvalidMetadata, got {err:?}"
+            );
+            assert_eq!(
+                db.load_snapshot_v2().unwrap().unwrap(),
+                snap_good,
+                "rejected write must not mutate existing valid snapshot"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_v2_metadata_integrity_rejects_tampered_reads_on_v2_and_legacy() {
+        use super::*;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_read_guard").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+
+        let snap_good = make_valid_v2_snapshot("wt_read_guard", 3);
+        let upper_digest = snap_good.meta.grammar_epochs_blake3.to_ascii_uppercase();
+        let wt_other_digest = compute_grammar_epochs_blake3("wt_other", &snap_good.meta.grammar_epochs_json);
+        let new_json = r#"{"javascript":1,"python":2,"rust":1,"typescript":1}"#;
+
+        let tamper_sqls = [
+            format!("UPDATE cache_meta SET grammar_epochs_blake3 = '{}' WHERE id = 1;", "0".repeat(64)),
+            format!("UPDATE cache_meta SET grammar_epochs_blake3 = '{}' WHERE id = 1;", "a".repeat(64)),
+            format!("UPDATE cache_meta SET grammar_epochs_blake3 = '{upper_digest}' WHERE id = 1;"),
+            "UPDATE cache_meta SET grammar_epochs_json = '{\"rust\":1,\"python\":1}' WHERE id = 1;".to_string(),
+            format!("UPDATE cache_meta SET grammar_epochs_blake3 = '{wt_other_digest}' WHERE id = 1;"),
+            format!("UPDATE cache_meta SET grammar_epochs_json = '{new_json}' WHERE id = 1;"),
+            "UPDATE cache_meta SET py_grammar_epoch = 2 WHERE id = 1;".to_string(),
+        ];
+
+        for sql in tamper_sqls {
+            db.write_snapshot_v2(&snap_good, &guard).unwrap();
+            drop(db);
+            {
+                let raw = Connection::open(&layout.ir_cache_file).unwrap();
+                raw.execute_batch(&sql).unwrap();
+            }
+            db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(db.load_snapshot_v2(), Err(IrCacheDbError::InvalidMetadata(_))),
+                "load_snapshot_v2 must reject '{sql}'"
+            );
+            assert!(
+                matches!(db.load_snapshot(), Err(IrCacheDbError::InvalidMetadata(_))),
+                "load_snapshot must reject '{sql}'"
+            );
+        }
     }
 }

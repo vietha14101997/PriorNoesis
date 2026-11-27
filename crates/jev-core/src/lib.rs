@@ -179,6 +179,19 @@ pub fn short_sha256_16(input: &str) -> String {
     hex::encode(&digest[..8])
 }
 
+/// Compute lowercase 64-char BLAKE3-256 hex digest over length-prefixed `(tag, data)` parts:
+/// `u32_le(tag.len()) || tag || u64_le(data.len()) || data` for each part.
+pub fn framed_blake3_hex(parts: &[(&[u8], &[u8])]) -> String {
+    let mut h = blake3::Hasher::new();
+    for &(tag, data) in parts {
+        h.update(&(tag.len() as u32).to_le_bytes());
+        h.update(tag);
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(data);
+    }
+    hex::encode(h.finalize().as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +212,35 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("hi"), 1);
         assert_eq!(estimate_tokens("a".repeat(38).as_str()), 10);
+    }
+
+    #[test]
+    fn framed_blake3_hex_fixed_vector_and_domain_separation() -> Result<(), &'static str> {
+        let v = framed_blake3_hex(&[
+            (b"KIND", b"GRAMMAR_EPOCHS_V2"),
+            (b"WT", b"wt_vec_01"),
+            (
+                b"DATA",
+                br#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#,
+            ),
+        ]);
+        if v != "9efb7195c62c22616bee96b40f0d50564570b7ab4957acf66ce4397023ff2e74" {
+            return Err("fixed vector mismatch");
+        }
+        if v.len() != 64 {
+            return Err("digest len != 64");
+        }
+        for b in v.bytes() {
+            if !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err("digest not lowercase hex");
+            }
+        }
+        if framed_blake3_hex(&[(b"AB", b"C")]) == framed_blake3_hex(&[(b"A", b"BC")]) {
+            return Err("length-prefix boundary collision");
+        }
+        if framed_blake3_hex(&[(b"K", b"V1")]) == framed_blake3_hex(&[(b"K", b"V2")]) {
+            return Err("value domain collision");
+        }
+        Ok(())
     }
 }

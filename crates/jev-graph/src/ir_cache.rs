@@ -17,7 +17,8 @@ use jev_storage::{
     IrCacheResetOutcome, IrCacheSnapshotV2, StorageError, WorktreeCacheBuildGuard,
 };
 use jev_storage::{
-    encode_canonical_grammar_epochs, GraphWorktreeLayout, IrCacheMetaRow, IrCacheMetaV2,
+    compute_grammar_epochs_blake3, encode_canonical_grammar_epochs, GraphWorktreeLayout,
+    IrCacheMetaRow, IrCacheMetaV2,
 };
 use jev_symbol::{Fingerprint, SymbolKey};
 use rkyv::rancor;
@@ -242,14 +243,6 @@ fn frame_part(h: &mut blake3::Hasher, tag: &[u8], data: &[u8]) {
     h.update(tag);
     h.update(&(data.len() as u64).to_le_bytes());
     h.update(data);
-}
-
-pub(crate) fn compute_grammar_epochs_blake3(worktree_id: &str, canonical_json: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    frame_part(&mut h, b"KIND", b"GRAMMAR_EPOCHS_V2");
-    frame_part(&mut h, b"WT", worktree_id.as_bytes());
-    frame_part(&mut h, b"DATA", canonical_json.as_bytes());
-    hex::encode(h.finalize().as_bytes())
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1820,5 +1813,159 @@ mod w2_bench_tests {
             .unwrap();
         }
         println!("{}", serde_json::to_string(&payload).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod grammar_digest_tests {
+    use super::*;
+
+    #[test]
+    fn grammar_epochs_digest_matches_legacy_framing_and_fixed_vector() {
+        let wt_id = "wt_vec_01";
+        let canonical_json = r#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#;
+
+        let mut h = blake3::Hasher::new();
+        frame_part(&mut h, b"KIND", b"GRAMMAR_EPOCHS_V2");
+        frame_part(&mut h, b"WT", wt_id.as_bytes());
+        frame_part(&mut h, b"DATA", canonical_json.as_bytes());
+        let legacy_framed = hex::encode(h.finalize().as_bytes());
+
+        let shared = compute_grammar_epochs_blake3(wt_id, canonical_json);
+        assert_eq!(shared, legacy_framed);
+        assert_eq!(
+            shared,
+            "9efb7195c62c22616bee96b40f0d50564570b7ab4957acf66ce4397023ff2e74"
+        );
+    }
+}
+
+#[cfg(all(
+    test,
+    unix,
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust"
+))]
+mod schema_v2_hydration_tests {
+    use super::*;
+    use crate::publish::{GraphPublisher, PublishOptions};
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+    use jev_storage::WorktreeCacheBuildLock;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn seed_small_polyglot(ws: &std::path::Path) {
+        fs::create_dir_all(ws.join("py")).unwrap();
+        fs::create_dir_all(ws.join("ts")).unwrap();
+        fs::create_dir_all(ws.join("rs/src")).unwrap();
+        fs::write(ws.join("py/core.py"), "def py_base(x):\n    return x + 1\n").unwrap();
+        fs::write(
+            ws.join("py/app.py"),
+            "from py.core import py_base\n\ndef run():\n    return py_base(1)\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("tsconfig.json"),
+            br#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("ts/app.ts"),
+            "export function ts_run(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("rs/Cargo.toml"),
+            "[package]\nname = \"v2_hyd\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("rs/src/lib.rs"), "pub fn rs_run() -> i32 { 1 }\n").unwrap();
+    }
+
+    #[test]
+    fn valid_storage_metadata_with_outdated_runtime_epoch_fails_graph_compat_not_corruption() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_small_polyglot(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        {
+            let mut db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            snap.meta.legacy.py_grammar_epoch = 99;
+            snap.meta.grammar_epochs.insert("python".to_string(), 99);
+            snap.meta.grammar_epochs_json =
+                encode_canonical_grammar_epochs(&snap.meta.grammar_epochs).unwrap();
+            snap.meta.grammar_epochs_blake3 = compute_grammar_epochs_blake3(
+                &layout.worktree_id,
+                &snap.meta.grammar_epochs_json,
+            );
+            db.write_snapshot_v2(&snap, &guard).unwrap();
+
+            // Must pass storage integrity validation cleanly.
+            let reloaded = db.load_snapshot_v2().unwrap().unwrap();
+            let compat = IrCacheCompatKey::current_default_for_layout(&layout);
+            assert!(!compat.matches_meta_v2(&reloaded.meta));
+        }
+
+        let compat = IrCacheCompatKey::current_default_for_layout(&layout);
+        let (builder_opt, _comm_opt, outcome, reset_count) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert!(builder_opt.is_none());
+        assert_eq!(outcome, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(reset_count, 1);
+    }
+
+    #[test]
+    fn hydrated_schema_v2_builder_incremental_graph_ir_equals_cold_build() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        seed_small_polyglot(&ws);
+
+        GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&layout);
+
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let (builder_opt, _comm_opt, outcome, reset_count) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert_eq!(outcome, CacheLoadOutcome::Hit);
+        assert_eq!(reset_count, 0);
+        let mut hydrated = builder_opt.expect("hydrated WorkspaceGraphBuilder");
+
+        let new_core = b"def py_base(x):\n    return x + 42\n".to_vec();
+        fs::write(ws.join("py/core.py"), &new_core).unwrap();
+        let mut upd = BTreeMap::new();
+        upd.insert("py/core.py".to_string(), new_core);
+        hydrated
+            .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+
+        let cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hydrated.graph(), cold.graph());
+        assert!(hydrated.graph().validate_invariants().is_ok());
     }
 }
