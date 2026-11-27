@@ -503,6 +503,7 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
     let root = repo_root();
     let wt_tmp = tempfile::tempdir().unwrap();
     let graphs_warm = tempfile::tempdir().unwrap();
+    let graphs_warm_2 = tempfile::tempdir().unwrap();
     let graphs_cold = tempfile::tempdir().unwrap();
 
     // Build an above-threshold mixed-language workspace (python_auth + ts_service + crates/jev-core)
@@ -541,34 +542,112 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
         assert_eq!(serde_json::to_vec(&next_ir).unwrap(), first_json);
     }
 
-    // 2) Parallel cold publish -> unchanged reuse -> sequential hydration after body & resolution edits
+    let norm_csr = |graphs_dir: &std::path::Path, res: &jev_graph::publish::PublishResult| {
+        let layout = GraphPublisher::layout_for_worktree(wt_tmp.path(), graphs_dir).unwrap();
+        let m = match &res.outcome {
+            PublishOutcome::Published { manifest, .. } | PublishOutcome::ReusedExisting { manifest, .. } => manifest,
+        };
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut layout.open_snapshot_nofollow(&m.snapshot_file).unwrap(), &mut raw).unwrap();
+        OwnedCsrView::from_bytes(&raw).unwrap();
+        let mut aligned = rkyv::util::AlignedVec::<16>::new();
+        aligned.extend_from_slice(&raw[PREAMBLE_SIZE..]);
+        let mut snap = rkyv::from_bytes::<CsrGraphSnapshot, rkyv::rancor::Error>(&aligned).unwrap();
+        snap.header.generation_id = 1;
+        snap.header.built_at_unix = 1_764_096_000;
+        let (bytes, _) = serialize_framed_snapshot(&snap).unwrap();
+        bytes
+    };
+
+    // 2) Parallel cold publish -> unchanged reuse -> sequential hydration after true body-only edit (ConservativeApproximate) & declaration/resolution edit
     let p1 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    let p1_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
     assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
     assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
     assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(p1.cache_stats.community_count > 0);
+    assert_eq!(norm_csr(graphs_warm.path(), &p1), norm_csr(graphs_warm_2.path(), &p1_b));
 
     let p2 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
     assert!(matches!(p2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
 
+    // Direct WorkspaceGraphBuilder fingerprint & invalidation verification on the exact body-only + decl/res edits
+    let mut ws_b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+    let before_sess = ws_b.graph().files["rs/src/session.rs"].clone();
+    let before_paths = ws_b.graph().files["rs/src/paths.rs"].clone();
+
+    // True existing-function body-only edit inside clean_scope_token (session.rs is ConservativeApproximate)
     let sess_path = wt_tmp.path().join("rs/src/session.rs");
-    let mut sess = std::fs::read(&sess_path).unwrap();
-    sess.extend_from_slice(b"\npub fn ws4_a2_v03_body_edit() -> i32 { 42 }\n");
-    std::fs::write(&sess_path, sess).unwrap();
+    let sess_str = std::fs::read_to_string(&sess_path).unwrap();
+    let sess_edited = sess_str.replacen(
+        "let s = val?.trim();",
+        "let s = val?.trim();\n    let _ws4_a2_body_probe = 1usize + 2usize;",
+        1,
+    );
+    assert_ne!(sess_edited, sess_str, "clean_scope_token target line must match");
+    std::fs::write(&sess_path, &sess_edited).unwrap();
+    let mut upd_body_map = BTreeMap::new();
+    upd_body_map.insert("rs/src/session.rs".to_string(), sess_edited.as_bytes().to_vec());
+    let rep_body = ws_b
+        .apply_changes(&upd_body_map, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let after_sess = &ws_b.graph().files["rs/src/session.rs"];
+    assert_ne!(after_sess.content_blake3, before_sess.content_blake3);
+    assert_ne!(after_sess.body_fp, before_sess.body_fp);
+    assert_eq!(after_sess.resolution_fp, before_sess.resolution_fp);
+    assert_eq!(
+        after_sess.resolution_completeness,
+        jev_graph::ir::IrResolutionCompleteness::ConservativeApproximate
+    );
+    assert_eq!(rep_body.reparsed_files.len(), 1);
+    assert_eq!(rep_body.reresolved_files.len(), 6);
+    assert!(rep_body.conservative_fallback_triggered);
+    assert!(
+        !rep_body
+            .invalidations
+            .iter()
+            .any(|r| r.reasons.contains(&jev_graph::ir::InvalidationReason::ResolutionSurfaceChanged)),
+        "body-only edit must not trigger ResolutionSurfaceChanged"
+    );
+
     let p3 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    let p3_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
     assert!(matches!(p3.outcome, PublishOutcome::Published { generation_id: 2, .. }));
     assert_eq!(p3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
     assert_eq!(p3.cache_stats.reset_count, 0);
     assert_eq!(p3.cache_stats.files_reparsed, 1);
+    assert_eq!(p3.cache_stats.files_reresolved, 6);
+    assert!(p3.cache_stats.community_count > 0);
+    assert_eq!(norm_csr(graphs_warm.path(), &p3), norm_csr(graphs_warm_2.path(), &p3_b));
 
+    // Declaration / resolution-surface mutation (appended pub fn)
     let paths_path = wt_tmp.path().join("rs/src/paths.rs");
     let mut paths = std::fs::read(&paths_path).unwrap();
-    paths.extend_from_slice(b"\npub fn ws4_a2_v03_res_edit() -> usize { 99 }\n");
-    std::fs::write(&paths_path, paths).unwrap();
+    paths.extend_from_slice(b"\npub fn ws4_a2_v03_decl_res_edit() -> usize { 99 }\n");
+    std::fs::write(&paths_path, &paths).unwrap();
+    let mut upd_decl_map = BTreeMap::new();
+    upd_decl_map.insert("rs/src/paths.rs".to_string(), paths);
+    let rep_decl = ws_b
+        .apply_changes(&upd_decl_map, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let after_paths = &ws_b.graph().files["rs/src/paths.rs"];
+    assert_ne!(after_paths.resolution_fp, before_paths.resolution_fp);
+    assert!(
+        rep_decl
+            .invalidations
+            .iter()
+            .any(|r| r.reasons.contains(&jev_graph::ir::InvalidationReason::ResolutionSurfaceChanged)),
+        "declaration edit must trigger ResolutionSurfaceChanged"
+    );
+
     let p4 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    let p4_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
     assert!(matches!(p4.outcome, PublishOutcome::Published { generation_id: 3, .. }));
     assert_eq!(p4.cache_stats.load_outcome, CacheLoadOutcome::Hit);
     assert_eq!(p4.cache_stats.reset_count, 0);
     assert_eq!(p4.cache_stats.files_reparsed, 1);
+    assert!(p4.cache_stats.community_count > 0);
+    assert_eq!(norm_csr(graphs_warm.path(), &p4), norm_csr(graphs_warm_2.path(), &p4_b));
 
     // 3) ForceRecompute warm vs cold normalized CSR equality (preserving real community assignments)
     let mut sess2 = std::fs::read(&sess_path).unwrap();
@@ -598,6 +677,57 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
     )
     .unwrap();
 
+    assert_eq!(norm_csr(graphs_warm.path(), &p_warm_f), norm_csr(graphs_cold.path(), &p_cold_f));
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn p2a6_ws4_a2_v03_exact_file_body_only_invalidation_and_cache() {
+    use jev_graph::csr::{serialize_framed_snapshot, CsrGraphSnapshot, OwnedCsrView, PREAMBLE_SIZE};
+    use jev_graph::ir::{InvalidationReason, IrResolutionCompleteness};
+    use jev_graph::ir_cache::{CacheLoadOutcome, CachePolicy, CacheWriteStatus};
+    use jev_graph::leiden::CommunityPolicy;
+    use jev_graph::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
+    use jev_graph::scanner::ScanOptions;
+    use jev_graph::workspace_ir::WorkspaceGraphBuilder;
+    use jev_storage::IrCacheLimits;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
+
+    let wt_tmp = tempfile::tempdir().unwrap();
+    let graphs_warm = tempfile::tempdir().unwrap();
+    let graphs_warm_2 = tempfile::tempdir().unwrap();
+    let graphs_cold = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(wt_tmp.path().join("src")).unwrap();
+    std::fs::write(
+        wt_tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"exact_ws4_a2_v03\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    // 6 clean Exact Rust files totaling >= 36 KiB to trigger parallel cold extraction.
+    let mut lib_src = String::from(
+        "pub mod f1;\npub mod f2;\npub mod f3;\npub mod f4;\npub mod f5;\n\
+         pub fn root_entry(x: i32) -> i32 {\n    let base = x + 1;\n    base + f1::helper_1(x)\n}\n",
+    );
+    for i in 0..140 {
+        let _ = writeln!(lib_src, "pub fn pad_lib_{i}(x: i32) -> i32 {{ x + {i} }}");
+    }
+    std::fs::write(wt_tmp.path().join("src/lib.rs"), &lib_src).unwrap();
+
+    let mut total_bytes = lib_src.len();
+    for m in 1..=5 {
+        let mut mod_src = format!(
+            "pub fn helper_{m}(x: i32) -> i32 {{\n    let v = x + {m};\n    v * 2\n}}\n"
+        );
+        for i in 0..140 {
+            let _ = writeln!(mod_src, "pub fn pad_m{m}_{i}(x: i32) -> i32 {{ x + {i} }}");
+        }
+        total_bytes += mod_src.len();
+        std::fs::write(wt_tmp.path().join(format!("src/f{m}.rs")), mod_src).unwrap();
+    }
+    assert!(total_bytes >= 36 * 1024, "expected >= 36 KiB, got {total_bytes}");
+
     let norm_csr = |graphs_dir: &std::path::Path, res: &jev_graph::publish::PublishResult| {
         let layout = GraphPublisher::layout_for_worktree(wt_tmp.path(), graphs_dir).unwrap();
         let m = match &res.outcome {
@@ -614,6 +744,129 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
         let (bytes, _) = serialize_framed_snapshot(&snap).unwrap();
         bytes
     };
+
+    // Build in-memory source map for direct WorkspaceGraphBuilder fingerprint/invalidation checks
+    let mut srcs = BTreeMap::new();
+    srcs.insert("src/lib.rs".to_string(), lib_src.as_bytes().to_vec());
+    for m in 1..=5 {
+        let p = wt_tmp.path().join(format!("src/f{m}.rs"));
+        srcs.insert(format!("src/f{m}.rs"), std::fs::read(&p).unwrap());
+    }
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "Cargo.toml".to_string(),
+        std::fs::read(wt_tmp.path().join("Cargo.toml")).unwrap(),
+    );
+    let mut ws_b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+    let before_lib = ws_b.graph().files["src/lib.rs"].clone();
+    let before_f2 = ws_b.graph().files["src/f2.rs"].clone();
+
+    // 1) Parallel cold publish -> Written (two independent warm histories)
+    let p1 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    let p1_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+    assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+    assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+    assert!(p1.cache_stats.community_count > 0);
+    assert_eq!(norm_csr(graphs_warm.path(), &p1), norm_csr(graphs_warm_2.path(), &p1_b));
+
+    // 2) Unchanged reuse
+    let p2 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
+
+    // 3) True body-only edit inside root_entry -> strict files_reparsed == 1, files_reresolved == 1, no conservative fallback
+    let lib_path = wt_tmp.path().join("src/lib.rs");
+    let lib_edited = lib_src.replacen(
+        "let base = x + 1;",
+        "let base = x + 1 + 2;",
+        1,
+    );
+    assert_ne!(lib_edited, lib_src);
+    std::fs::write(&lib_path, &lib_edited).unwrap();
+    let mut upd_lib = BTreeMap::new();
+    upd_lib.insert("src/lib.rs".to_string(), lib_edited.as_bytes().to_vec());
+    let rep_body = ws_b
+        .apply_changes(&upd_lib, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let after_lib = &ws_b.graph().files["src/lib.rs"];
+    assert_ne!(after_lib.content_blake3, before_lib.content_blake3);
+    assert_ne!(after_lib.body_fp, before_lib.body_fp);
+    assert_eq!(after_lib.resolution_fp, before_lib.resolution_fp);
+    assert_eq!(after_lib.resolution_completeness, IrResolutionCompleteness::Complete);
+    assert_eq!(rep_body.reparsed_files.len(), 1);
+    assert_eq!(rep_body.reresolved_files.len(), 1);
+    assert!(!rep_body.conservative_fallback_triggered);
+    assert!(
+        !rep_body
+            .invalidations
+            .iter()
+            .any(|r| r.reasons.contains(&InvalidationReason::ResolutionSurfaceChanged)),
+        "body-only edit must not trigger ResolutionSurfaceChanged"
+    );
+
+    let p3 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    let p3_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p3.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+    assert_eq!(p3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p3.cache_stats.reset_count, 0);
+    assert_eq!(p3.cache_stats.files_reparsed, 1);
+    assert_eq!(p3.cache_stats.files_reresolved, 1);
+    assert!(p3.cache_stats.community_count > 0);
+    assert_eq!(norm_csr(graphs_warm.path(), &p3), norm_csr(graphs_warm_2.path(), &p3_b));
+
+    // 4) Declaration / resolution-surface mutation on f2.rs
+    let f2_path = wt_tmp.path().join("src/f2.rs");
+    let mut f2_bytes = std::fs::read(&f2_path).unwrap();
+    f2_bytes.extend_from_slice(b"\npub fn exact_decl_res_edit(x: i32) -> i32 { x + 77 }\n");
+    std::fs::write(&f2_path, &f2_bytes).unwrap();
+    let mut upd_f2 = BTreeMap::new();
+    upd_f2.insert("src/f2.rs".to_string(), f2_bytes);
+    let rep_decl = ws_b
+        .apply_changes(&upd_f2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let after_f2 = &ws_b.graph().files["src/f2.rs"];
+    assert_ne!(after_f2.resolution_fp, before_f2.resolution_fp);
+    assert!(
+        rep_decl
+            .invalidations
+            .iter()
+            .any(|r| r.reasons.contains(&InvalidationReason::ResolutionSurfaceChanged)),
+        "declaration edit must trigger ResolutionSurfaceChanged"
+    );
+
+    let p4 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    let p4_b = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm_2.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p4.outcome, PublishOutcome::Published { generation_id: 3, .. }));
+    assert_eq!(p4.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p4.cache_stats.reset_count, 0);
+    assert_eq!(p4.cache_stats.files_reparsed, 1);
+    assert!(p4.cache_stats.community_count > 0);
+    assert_eq!(norm_csr(graphs_warm.path(), &p4), norm_csr(graphs_warm_2.path(), &p4_b));
+
+    // 5) ForceRecompute warm vs cold normalized CSR equality
+    let p_warm_f = GraphPublisher::publish_worktree_with_full_options(
+        wt_tmp.path(),
+        graphs_warm.path(),
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions::default(),
+        CachePolicy::Enabled,
+        IrCacheLimits::default(),
+        CommunityPolicy::ForceRecompute,
+    )
+    .unwrap();
+    let p_cold_f = GraphPublisher::publish_worktree_with_full_options(
+        wt_tmp.path(),
+        graphs_cold.path(),
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions::default(),
+        CachePolicy::Enabled,
+        IrCacheLimits::default(),
+        CommunityPolicy::ForceRecompute,
+    )
+    .unwrap();
+
     assert_eq!(norm_csr(graphs_warm.path(), &p_warm_f), norm_csr(graphs_cold.path(), &p_cold_f));
 }
 

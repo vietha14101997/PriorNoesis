@@ -779,10 +779,11 @@ mod tests {
     fn ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock() {
         use std::sync::atomic::Ordering;
 
-        if let (Ok(wt_arg), Ok(g_arg), Ok(exp_gen_s)) = (
+        if let (Ok(wt_arg), Ok(g_arg), Ok(exp_gen_s), Ok(exp_load_s)) = (
             std::env::var("JEV_V04_CHILD_WT"),
             std::env::var("JEV_V04_CHILD_GRAPHS"),
             std::env::var("JEV_V04_CHILD_EXPECT_GEN"),
+            std::env::var("JEV_V04_CHILD_EXPECT_LOAD"),
         ) {
             let exp_gen: u64 = exp_gen_s.parse().unwrap();
             let res = GraphPublisher::publish_worktree(
@@ -796,10 +797,21 @@ mod tests {
                 "expected Published(gen={exp_gen}), got {:?}",
                 res.outcome
             );
+            let exp_load = match exp_load_s.as_str() {
+                "Hit" => crate::CacheLoadOutcome::Hit,
+                "ColdMiss" => crate::CacheLoadOutcome::ColdMiss,
+                other => panic!("unexpected JEV_V04_CHILD_EXPECT_LOAD: {other}"),
+            };
+            assert_eq!(res.cache_stats.load_outcome, exp_load);
+            assert_eq!(res.cache_stats.reset_count, 0);
+            assert_eq!(
+                res.cache_stats.write_status,
+                crate::CacheWriteStatus::Written
+            );
             return;
         }
 
-        let run_child_publish = |wt: &Path, graphs: &Path, exp_gen: u64| {
+        let run_child_publish = |wt: &Path, graphs: &Path, exp_gen: u64, exp_load: &str| {
             let exe = std::env::current_exe().unwrap();
             let out = std::process::Command::new(exe)
                 .args([
@@ -810,6 +822,7 @@ mod tests {
                 .env("JEV_V04_CHILD_WT", wt)
                 .env("JEV_V04_CHILD_GRAPHS", graphs)
                 .env("JEV_V04_CHILD_EXPECT_GEN", exp_gen.to_string())
+                .env("JEV_V04_CHILD_EXPECT_LOAD", exp_load)
                 .output()
                 .unwrap();
             assert!(
@@ -881,8 +894,28 @@ mod tests {
         assert!(!layout.snapshot_path(2).exists());
         assert_eq!(OwnedCsrView::open_latest(&layout).unwrap().generation_id(), "gen-000001");
 
-        // OS build.lock was released on unwind; unarmed child publish succeeds to gen-2
-        run_child_publish(wt_tmp.path(), graphs_tmp.path(), 2);
+        // Same-process subsequent publish must fail closed due to poisoned worktree mutex
+        // and preserve gen-1 artifacts without creating gen-2.
+        let same_proc_a = GraphPublisher::publish_worktree(
+            wt_tmp.path(),
+            graphs_tmp.path(),
+            &PublishOptions::default(),
+        );
+        assert!(
+            matches!(
+                same_proc_a,
+                Err(PublishError::Storage(jev_storage::StorageError::InvalidInput(ref msg)))
+                    if msg.contains("worktree mutex poisoned")
+            ),
+            "expected same-process fail-closed worktree mutex poisoned, got {same_proc_a:?}"
+        );
+        assert_eq!(fs::read(&layout.manifest_file).unwrap(), gen1_manifest_bytes);
+        assert_eq!(fs::read(layout.snapshot_path(1)).unwrap(), gen1_snap_bytes);
+        assert_eq!(fs::read(&layout.ir_cache_file).unwrap(), gen1_cache_bytes);
+        assert!(!layout.snapshot_path(2).exists());
+
+        // OS build.lock was released on unwind; unarmed child publish succeeds to gen-2 with Hit
+        run_child_publish(wt_tmp.path(), graphs_tmp.path(), 2, "Hit");
 
         // 3) Sub-case B: Corrupt pre-existing ir_cache.sqlite recovery before parallel extraction panic
         // Use a fresh TempDir so Sub-case A's in-process Mutex poison on wt_tmp does not short-circuit Step 1.
@@ -922,16 +955,44 @@ mod tests {
         }));
         assert!(panic_b.is_err());
         assert!(guard_b.entered_parallel.load(Ordering::SeqCst));
+        assert_eq!(guard_b.spawned_workers.load(Ordering::SeqCst), 3);
         assert_eq!(guard_b.completed_sibling_workers.load(Ordering::SeqCst), 2);
         drop(guard_b);
 
-        // Prior valid gen-1 manifest and snapshot preserved; no gen-2 created
+        // Prior valid gen-1 manifest and snapshot preserved; no gen-2 created.
+        // Corrupt ir_cache.sqlite (and WAL/SHM) were unlinked during authorized pre-extraction reset
+        // and no partial post-panic cache was persisted.
         assert_eq!(fs::read(&layout_b.manifest_file).unwrap(), gen1b_manifest_bytes);
         assert_eq!(fs::read(layout_b.snapshot_path(1)).unwrap(), gen1b_snap_bytes);
         assert!(!layout_b.snapshot_path(2).exists());
+        assert!(!layout_b.ir_cache_file.exists());
+        assert!(!layout_b.worktree_dir.join("ir_cache.sqlite-wal").exists());
+        assert!(!layout_b.worktree_dir.join("ir_cache.sqlite-shm").exists());
         assert_eq!(OwnedCsrView::open_latest(&layout_b).unwrap().generation_id(), "gen-000001");
 
-        // Subsequent unarmed child publish recovers cleanly to gen-2
-        run_child_publish(wt_b.path(), graphs_b.path(), 2);
+        // Same-process subsequent publish on wt_b also fails closed on poisoned mutex
+        let same_proc_b = GraphPublisher::publish_worktree(
+            wt_b.path(),
+            graphs_b.path(),
+            &PublishOptions::default(),
+        );
+        assert!(
+            matches!(
+                same_proc_b,
+                Err(PublishError::Storage(jev_storage::StorageError::InvalidInput(ref msg)))
+                    if msg.contains("worktree mutex poisoned")
+            ),
+            "expected same-process fail-closed worktree mutex poisoned, got {same_proc_b:?}"
+        );
+
+        // Subsequent unarmed child publish recovers cleanly to gen-2 via ColdMiss and writes a fresh cache
+        run_child_publish(wt_b.path(), graphs_b.path(), 2, "ColdMiss");
+        assert!(layout_b.ir_cache_file.exists());
+
+        // Mutate wt_b and verify a 2nd child hydrates cleanly from the recovered cache (Hit -> gen-3)
+        let mut paths_b = fs::read(wt_b.path().join("src/paths.rs")).unwrap();
+        paths_b.extend_from_slice(b"\npub fn ws4_a2_v05_post_recovery_hit() -> i32 { 3 }\n");
+        fs::write(wt_b.path().join("src/paths.rs"), &paths_b).unwrap();
+        run_child_publish(wt_b.path(), graphs_b.path(), 3, "Hit");
     }
 }

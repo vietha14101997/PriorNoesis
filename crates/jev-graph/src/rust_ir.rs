@@ -21,12 +21,14 @@ const MAX_RUST_EXTRACTION_WORKERS: usize = 4;
 const MIN_PARALLEL_RUST_FILES: usize = 4;
 const MIN_PARALLEL_RUST_BYTES: usize = 32_768;
 
-fn select_rust_extraction_workers(
+fn select_rust_extraction_workers_with_avail(
     file_count: usize,
     total_bytes: usize,
     avail_parallelism: usize,
 ) -> usize {
-    if file_count < MIN_PARALLEL_RUST_FILES || total_bytes < MIN_PARALLEL_RUST_BYTES || avail_parallelism <= 1
+    if file_count < MIN_PARALLEL_RUST_FILES
+        || total_bytes < MIN_PARALLEL_RUST_BYTES
+        || avail_parallelism <= 1
     {
         return 1;
     }
@@ -35,132 +37,25 @@ fn select_rust_extraction_workers(
         .clamp(1, MAX_RUST_EXTRACTION_WORKERS)
 }
 
-#[cfg(not(test))]
-fn extract_rust_files(
-    norm_sources: &BTreeMap<String, Vec<u8>>,
-    w_eff: usize,
-) -> BTreeMap<String, ParsedRustFile> {
-    let mut parsed_by_file = BTreeMap::new();
-    if w_eff <= 1 {
-        let mut rs_parser: Option<Parser> = None;
-        let mut _init_attempts = 0u64;
-        let mut _init_successes = 0u64;
-        let mut _parse_calls = 0u64;
-        let mut _macro_calls = 0u64;
-        let mut body_hash_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
-        for (rel, bytes) in norm_sources {
-            parsed_by_file.insert(
-                rel.clone(),
-                parse_rust_file_with_ops(
-                    rel,
-                    bytes,
-                    &mut rs_parser,
-                    &mut _init_attempts,
-                    &mut _init_successes,
-                    &mut _parse_calls,
-                    &mut _macro_calls,
-                    &mut body_hash_buf,
-                    &mut |_| crate::rust_lang::new_rust_parser(),
-                ),
-            );
-        }
-        return parsed_by_file;
+fn select_rust_extraction_workers(file_count: usize, total_bytes: usize) -> usize {
+    if file_count < MIN_PARALLEL_RUST_FILES || total_bytes < MIN_PARALLEL_RUST_BYTES {
+        return 1;
     }
-
-    let entries: Vec<(&String, &Vec<u8>)> = norm_sources.iter().collect();
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by(|&a, &b| {
-        entries[b]
-            .1
-            .len()
-            .cmp(&entries[a].1.len())
-            .then_with(|| a.cmp(&b))
-    });
-    // Shared atomic task index over descending-byte-size order (not work-stealing).
-    let next_idx = AtomicUsize::new(0);
-    let entries_ref = &entries;
-    let order_ref = &order;
-    let next_ref = &next_idx;
-
-    let worker_outputs = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(w_eff);
-        for _ in 0..w_eff {
-            handles.push(s.spawn(move || {
-                let mut rs_parser: Option<Parser> = None;
-                let mut _init_attempts = 0u64;
-                let mut _init_successes = 0u64;
-                let mut _parse_calls = 0u64;
-                let mut _macro_calls = 0u64;
-                let mut body_hash_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
-                let mut local = Vec::new();
-                loop {
-                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if pos >= order_ref.len() {
-                        break;
-                    }
-                    let orig_idx = order_ref[pos];
-                    let (rel, bytes) = entries_ref[orig_idx];
-                    local.push((
-                        orig_idx,
-                        parse_rust_file_with_ops(
-                            rel,
-                            bytes,
-                            &mut rs_parser,
-                            &mut _init_attempts,
-                            &mut _init_successes,
-                            &mut _parse_calls,
-                            &mut _macro_calls,
-                            &mut body_hash_buf,
-                            &mut |_| crate::rust_lang::new_rust_parser(),
-                        ),
-                    ));
-                }
-                local
-            }));
-        }
-        // Explicitly join every spawned worker handle before propagating any panic.
-        let mut results = Vec::with_capacity(w_eff);
-        let mut first_panic = None;
-        for h in handles {
-            match h.join() {
-                Ok(local) => results.push(local),
-                Err(payload) => {
-                    if first_panic.is_none() {
-                        first_panic = Some(payload);
-                    }
-                }
-            }
-        }
-        if let Some(payload) = first_panic {
-            std::panic::resume_unwind(payload);
-        }
-        results
-    });
-
-    let mut merged: Vec<Option<ParsedRustFile>> = vec![None; entries.len()];
-    for bucket in worker_outputs {
-        for (orig_idx, pf) in bucket {
-            merged[orig_idx] = Some(pf);
-        }
-    }
-    for (idx, opt_pf) in merged.into_iter().enumerate() {
-        parsed_by_file.insert(
-            entries[idx].0.clone(),
-            opt_pf.expect("every file must be extracted"),
-        );
-    }
-    parsed_by_file
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    select_rust_extraction_workers_with_avail(file_count, total_bytes, avail)
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TestTaskSchedule {
+enum TaskSchedule {
     DescBytes,
+    #[cfg(test)]
     AscBytes,
+    #[cfg(test)]
     Interleaved,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RustExtractionObservation {
     selected_workers: usize,
@@ -172,6 +67,9 @@ struct RustExtractionObservation {
     macro_parse_calls: u64,
     idle_worker_parser_inits: u64,
 }
+
+#[cfg(test)]
+type TestTaskSchedule = TaskSchedule;
 
 #[cfg(test)]
 #[derive(Clone)]
@@ -232,12 +130,11 @@ pub(crate) fn arm_scoped_parallel_panic(
     }
 }
 
-#[cfg(test)]
-fn extract_rust_files_with_obs<F>(
+fn extract_rust_files_core<F>(
     norm_sources: &BTreeMap<String, Vec<u8>>,
     w_eff: usize,
-    schedule: TestTaskSchedule,
-    panic_spec: Option<ScopedParallelPanicSpec>,
+    schedule: TaskSchedule,
+    #[cfg(test)] panic_spec: Option<ScopedParallelPanicSpec>,
     parser_factory: &F,
 ) -> (BTreeMap<String, ParsedRustFile>, RustExtractionObservation)
 where
@@ -283,7 +180,7 @@ where
     let entries: Vec<(&String, &Vec<u8>)> = norm_sources.iter().collect();
     let mut order: Vec<usize> = (0..entries.len()).collect();
     match schedule {
-        TestTaskSchedule::DescBytes => {
+        TaskSchedule::DescBytes => {
             order.sort_by(|&a, &b| {
                 entries[b]
                     .1
@@ -292,7 +189,8 @@ where
                     .then_with(|| a.cmp(&b))
             });
         }
-        TestTaskSchedule::AscBytes => {
+        #[cfg(test)]
+        TaskSchedule::AscBytes => {
             order.sort_by(|&a, &b| {
                 entries[a]
                     .1
@@ -301,7 +199,8 @@ where
                     .then_with(|| a.cmp(&b))
             });
         }
-        TestTaskSchedule::Interleaved => {
+        #[cfg(test)]
+        TaskSchedule::Interleaved => {
             let mut asc = order.clone();
             asc.sort_by(|&a, &b| {
                 entries[a]
@@ -324,21 +223,25 @@ where
         }
     }
 
+    #[cfg(test)]
     if let Some(ref spec) = panic_spec {
         spec.entered_parallel.store(true, Ordering::SeqCst);
         spec.spawned_workers.store(w_eff, Ordering::SeqCst);
     }
 
+    // Shared atomic task index over descending-byte-size order (not work-stealing).
     let next_idx = AtomicUsize::new(0);
     let entries_ref = &entries;
     let order_ref = &order;
     let next_ref = &next_idx;
+    #[cfg(test)]
     let panic_ref = &panic_spec;
 
     let worker_outputs = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(w_eff);
         for wid in 0..w_eff {
             handles.push(s.spawn(move || {
+                #[cfg(test)]
                 if let Some(ref spec) = panic_ref {
                     if wid == spec.panic_worker_id {
                         panic!("ws4_a2_v04 simulated worker {wid} panic");
@@ -373,12 +276,14 @@ where
                         ),
                     ));
                 }
+                #[cfg(test)]
                 if let Some(ref spec) = panic_ref {
                     spec.completed_sibling_workers.fetch_add(1, Ordering::SeqCst);
                 }
                 (local, init_attempts, init_successes, file_parse_calls, macro_parse_calls)
             }));
         }
+        // Explicitly join every spawned worker handle before propagating any panic.
         let mut results = Vec::with_capacity(w_eff);
         let mut first_panic = None;
         for h in handles {
@@ -424,6 +329,20 @@ where
         );
     }
     (parsed_by_file, obs)
+}
+
+#[cfg(test)]
+fn extract_rust_files_with_obs<F>(
+    norm_sources: &BTreeMap<String, Vec<u8>>,
+    w_eff: usize,
+    schedule: TestTaskSchedule,
+    panic_spec: Option<ScopedParallelPanicSpec>,
+    parser_factory: &F,
+) -> (BTreeMap<String, ParsedRustFile>, RustExtractionObservation)
+where
+    F: Fn(usize, &str) -> Option<Parser> + Sync,
+{
+    extract_rust_files_core(norm_sources, w_eff, schedule, panic_spec, parser_factory)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1184,19 +1103,21 @@ fn parse_rust_file(
     local_parse_calls: &mut u64,
     body_hash_buf: &mut Vec<u8>,
 ) -> ParsedRustFile {
-    let mut _init_successes = 0u64;
-    let mut _macro_parse_calls = 0u64;
-    parse_rust_file_with_ops(
+    let mut _init_attempts = 0u64;
+    let mut macro_parse_calls = 0u64;
+    let parsed = parse_rust_file_with_ops(
         rel_path,
         bytes,
         parser,
+        &mut _init_attempts,
         local_parser_inits,
-        &mut _init_successes,
         local_parse_calls,
-        &mut _macro_parse_calls,
+        &mut macro_parse_calls,
         body_hash_buf,
         &mut |_| crate::rust_lang::new_rust_parser(),
-    )
+    );
+    *local_parse_calls += macro_parse_calls;
+    parsed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1690,13 +1611,15 @@ impl RustGraphBuilder {
 
         let source_set: BTreeSet<String> = norm_sources.keys().cloned().collect();
         let total_bytes: usize = norm_sources.values().map(|v| v.len()).sum();
-        let avail = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let w_eff = select_rust_extraction_workers(norm_sources.len(), total_bytes, avail);
+        let w_eff = select_rust_extraction_workers(norm_sources.len(), total_bytes);
 
         #[cfg(not(test))]
-        let parsed_by_file = extract_rust_files(&norm_sources, w_eff);
+        let (parsed_by_file, _obs) = extract_rust_files_core(
+            &norm_sources,
+            w_eff,
+            TaskSchedule::DescBytes,
+            &|_, _| crate::rust_lang::new_rust_parser(),
+        );
 
         #[cfg(test)]
         let parsed_by_file = {
@@ -1705,10 +1628,10 @@ impl RustGraphBuilder {
                 .as_ref()
                 .and_then(|s| s.worker_override)
                 .unwrap_or(w_eff);
-            let (map, _obs) = extract_rust_files_with_obs(
+            let (map, _obs) = extract_rust_files_core(
                 &norm_sources,
                 w_test,
-                TestTaskSchedule::DescBytes,
+                TaskSchedule::DescBytes,
                 panic_spec,
                 &|_, _| crate::rust_lang::new_rust_parser(),
             );
@@ -4158,8 +4081,9 @@ mod tests {
         let mut small = BTreeMap::new();
         small.insert("src/a.rs".to_string(), b"pub fn a() -> i32 { 1 }\n".to_vec());
         small.insert("src/b.rs".to_string(), b"pub fn b() -> i32 { 2 }\n".to_vec());
-        let w_small = select_rust_extraction_workers(small.len(), 48, 8);
+        let w_small = select_rust_extraction_workers_with_avail(small.len(), 48, 8);
         assert_eq!(w_small, 1);
+        assert_eq!(select_rust_extraction_workers(small.len(), 48), 1);
         let (_, obs_small) = extract_rust_files_with_obs(
             &small,
             w_small,
@@ -4230,7 +4154,7 @@ mod tests {
             .unwrap();
         assert_eq!(rep.reparsed_files.len(), 2);
         assert_eq!(rep.parser_init_count, 1);
-        assert_eq!(rep.parse_call_count, 2);
+        assert_eq!(rep.parse_call_count, 6);
 
         let rep_noop = rb
             .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
@@ -4311,10 +4235,204 @@ mod tests {
         }
     }
 
+    struct BoundedRendezvous {
+        state: std::sync::Mutex<(usize, bool)>,
+        cv: std::sync::Condvar,
+        target: usize,
+        timeout: std::time::Duration,
+    }
+
+    struct RendezvousAbortGuard<'a>(&'a BoundedRendezvous);
+
+    impl Drop for RendezvousAbortGuard<'_> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    impl BoundedRendezvous {
+        fn new(target: usize, timeout: std::time::Duration) -> Self {
+            Self {
+                state: std::sync::Mutex::new((0, false)),
+                cv: std::sync::Condvar::new(),
+                target,
+                timeout,
+            }
+        }
+
+        fn abort(&self) {
+            if let Ok(mut g) = self.state.lock() {
+                g.1 = true;
+                self.cv.notify_all();
+            }
+        }
+
+        fn arrive_and_wait(&self) -> bool {
+            let mut g = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            g.0 += 1;
+            if g.0 >= self.target {
+                self.cv.notify_all();
+                return !g.1;
+            }
+            let deadline = std::time::Instant::now() + self.timeout;
+            while g.0 < self.target && !g.1 {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    g.1 = true;
+                    self.cv.notify_all();
+                    return false;
+                }
+                let rem = deadline - now;
+                let (ng, res) = match self.cv.wait_timeout(g, rem) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                g = ng;
+                if res.timed_out() && g.0 < self.target {
+                    g.1 = true;
+                    self.cv.notify_all();
+                    return false;
+                }
+            }
+            !g.1
+        }
+    }
+
+    #[test]
+    fn ws4_a2_c01_incremental_report_compatibility() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut srcs = BTreeMap::new();
+        srcs.insert(
+            "src/session.rs".to_string(),
+            std::fs::read(root.join("crates/jev-core/src/session.rs")).unwrap(),
+        );
+        srcs.insert(
+            "src/paths.rs".to_string(),
+            std::fs::read(root.join("crates/jev-core/src/paths.rs")).unwrap(),
+        );
+
+        let mut rb = RustGraphBuilder::build_full_from_map(&srcs).unwrap();
+
+        // 1) Macro-bearing single-file incremental edit (paths.rs): parse_call_count includes file parse + macro parses.
+        let mut p1_bytes = srcs["src/paths.rs"].clone();
+        p1_bytes.extend_from_slice(b"\npub fn ws4_a2_c01_single() -> i32 { 1 }\n");
+        let mut upd_macro = BTreeMap::new();
+        upd_macro.insert("src/paths.rs".to_string(), p1_bytes);
+        let rep_macro = rb
+            .apply_changes(&upd_macro, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(
+            rep_macro.reparsed_files,
+            BTreeSet::from(["src/paths.rs".to_string()])
+        );
+        assert_eq!(rep_macro.parser_init_count, 1);
+        assert_eq!(rep_macro.parse_call_count, 5, "1 file parse + 4 macro parses");
+
+        // 2) Multi-file incremental edit: single parser init reused across both files.
+        let mut s2_bytes = srcs["src/session.rs"].clone();
+        s2_bytes.extend_from_slice(b"\npub fn ws4_a2_c01_multi1() -> i32 { 2 }\n");
+        let mut p_bytes = srcs["src/paths.rs"].clone();
+        p_bytes.extend_from_slice(b"\npub fn ws4_a2_c01_multi2() -> i32 { 3 }\n");
+        let mut upd_multi = BTreeMap::new();
+        upd_multi.insert("src/session.rs".to_string(), s2_bytes);
+        upd_multi.insert("src/paths.rs".to_string(), p_bytes);
+        let rep_multi = rb
+            .apply_changes(&upd_multi, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(rep_multi.reparsed_files.len(), 2);
+        assert_eq!(rep_multi.parser_init_count, 1);
+        assert_eq!(rep_multi.parse_call_count, 6, "2 file parses + 4 macro parses");
+
+        // 3) No-op incremental edit: 0 inits, 0 parse calls.
+        let rep_noop = rb
+            .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert!(rep_noop.reparsed_files.is_empty());
+        assert_eq!(rep_noop.parser_init_count, 0);
+        assert_eq!(rep_noop.parse_call_count, 0);
+
+        // 4) Legacy adapter + init-failure/retry semantics: init count increments only on success.
+        let mut p: Option<Parser> = None;
+        let mut inits = 0u64;
+        let mut calls = 0u64;
+        let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+        let pf = parse_rust_file(
+            "src/paths.rs",
+            &upd_macro["src/paths.rs"],
+            &mut p,
+            &mut inits,
+            &mut calls,
+            &mut buf,
+        );
+        assert_eq!(pf.extraction.parse_status, RustParseStatus::Ok);
+        assert_eq!(inits, 1);
+        assert_eq!(calls, rep_macro.parse_call_count);
+
+        let mut p_retry: Option<Parser> = None;
+        let mut ia = 0u64;
+        let mut is = 0u64;
+        let mut fc = 0u64;
+        let mut mc = 0u64;
+        let mut attempt = 0usize;
+        let fail_first = parse_rust_file_with_ops(
+            "src/paths.rs",
+            &upd_multi["src/paths.rs"],
+            &mut p_retry,
+            &mut ia,
+            &mut is,
+            &mut fc,
+            &mut mc,
+            &mut buf,
+            &mut |_| {
+                attempt += 1;
+                if attempt == 1 {
+                    None
+                } else {
+                    crate::rust_lang::new_rust_parser()
+                }
+            },
+        );
+        assert_eq!(fail_first.extraction.parse_status, RustParseStatus::Failed);
+        assert_eq!(ia, 1);
+        assert_eq!(is, 0);
+        assert_eq!(fc + mc, 0);
+
+        let ok_retry = parse_rust_file_with_ops(
+            "src/paths.rs",
+            &upd_multi["src/paths.rs"],
+            &mut p_retry,
+            &mut ia,
+            &mut is,
+            &mut fc,
+            &mut mc,
+            &mut buf,
+            &mut |_| {
+                attempt += 1;
+                if attempt == 1 {
+                    None
+                } else {
+                    crate::rust_lang::new_rust_parser()
+                }
+            },
+        );
+        assert_eq!(ok_retry.extraction.parse_status, RustParseStatus::Ok);
+        assert_eq!(ia, 2);
+        assert_eq!(is, 1);
+        assert!(fc == 1 && (fc + mc) >= 1);
+    }
+
     #[test]
     fn ws4_a2_v04_mixed_failure_retry_parity_and_panic_join() {
         use std::sync::atomic::AtomicBool;
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
         let mut srcs = BTreeMap::new();
         for i in 0..12 {
@@ -4324,7 +4442,7 @@ mod tests {
             );
         }
 
-        // 1) Mixed worker success/failure with explicit file inventory verification (worker 1 fails init)
+        // 1) Mixed worker success/failure with deterministic BoundedRendezvous scheduling
         let (parsed_seq, _) = extract_rust_files_with_obs(
             &srcs,
             1,
@@ -4332,12 +4450,20 @@ mod tests {
             None,
             &|_, _| crate::rust_lang::new_rust_parser(),
         );
+        let mix_gate = Arc::new(BoundedRendezvous::new(3, std::time::Duration::from_secs(5)));
+        let _mix_abort = RendezvousAbortGuard(&mix_gate);
+        let mix_owners = Mutex::new(Vec::<(usize, String)>::new());
         let (parsed_mix, obs_mix) = extract_rust_files_with_obs(
             &srcs,
             3,
             TestTaskSchedule::DescBytes,
             None,
-            &|wid, _| {
+            &|wid, rel| {
+                mix_owners.lock().unwrap().push((wid, rel.to_string()));
+                assert!(
+                    mix_gate.arrive_and_wait(),
+                    "BoundedRendezvous timed out waiting for 3 workers"
+                );
                 if wid == 1 {
                     None
                 } else {
@@ -4349,14 +4475,31 @@ mod tests {
         let keys: BTreeSet<String> = parsed_mix.keys().cloned().collect();
         let expected_keys: BTreeSet<String> = (0..12).map(|i| format!("src/f{i:02}.rs")).collect();
         assert_eq!(keys, expected_keys);
+        let mix_owner_log = mix_owners.into_inner().unwrap();
+        let w1_files: BTreeSet<String> = mix_owner_log
+            .iter()
+            .filter(|(w, _)| *w == 1)
+            .map(|(_, r)| r.clone())
+            .collect();
+        let ok_workers: BTreeSet<usize> = mix_owner_log
+            .iter()
+            .filter(|(w, _)| *w != 1)
+            .map(|(w, _)| *w)
+            .collect();
+        assert!(!w1_files.is_empty(), "worker 1 must claim at least 1 task");
+        assert_eq!(ok_workers.len(), 2, "workers 0 and 2 must both succeed");
         let failed_files: usize = parsed_mix
             .values()
             .filter(|pf| pf.extraction.parse_status == RustParseStatus::Failed)
             .count();
-        assert!(failed_files >= 1 && obs_mix.file_parse_calls >= 1);
+        assert_eq!(failed_files, w1_files.len());
         assert_eq!(obs_mix.file_parse_calls + failed_files as u64, 12);
+        assert_eq!(obs_mix.parser_init_attempts, 2 + w1_files.len() as u64);
+        assert_eq!(obs_mix.parser_init_successes, 2);
+        assert_eq!(obs_mix.macro_parse_calls, 0);
         for (rel, pf) in &parsed_mix {
-            if pf.extraction.parse_status == RustParseStatus::Failed {
+            if w1_files.contains(rel) {
+                assert_eq!(pf.extraction.parse_status, RustParseStatus::Failed);
                 assert_eq!(pf.extraction.parse_error_count, 1);
                 assert!(pf.extraction.symbols.is_empty());
             } else {
@@ -4367,29 +4510,93 @@ mod tests {
             }
         }
 
-        // 2) Parser-init retry parity: first attempt on worker 0 fails (None), 2nd attempt succeeds & reuses
+        // 2) Parser-init retry parity with two-stage deterministic BoundedRendezvous scheduling
+        let retry_gate1 = Arc::new(BoundedRendezvous::new(2, std::time::Duration::from_secs(5)));
+        let retry_gate2 = Arc::new(BoundedRendezvous::new(2, std::time::Duration::from_secs(5)));
+        let _retry_abort1 = RendezvousAbortGuard(&retry_gate1);
+        let _retry_abort2 = RendezvousAbortGuard(&retry_gate2);
         let w0_attempts = AtomicUsize::new(0);
+        let w1_first = AtomicBool::new(true);
+        let retry_owners = Mutex::new(Vec::<(usize, String, bool)>::new());
         let (parsed_retry, obs_retry) = extract_rust_files_with_obs(
             &srcs,
             2,
             TestTaskSchedule::DescBytes,
             None,
-            &|wid, _| {
-                if wid == 0 && w0_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    None
+            &|wid, rel| {
+                let ok = if wid == 0 {
+                    let att = w0_attempts.fetch_add(1, Ordering::SeqCst);
+                    if att == 0 {
+                        assert!(
+                            retry_gate1.arrive_and_wait(),
+                            "BoundedRendezvous gate1 timed out for worker 0"
+                        );
+                        false
+                    } else if att == 1 {
+                        assert!(
+                            retry_gate2.arrive_and_wait(),
+                            "BoundedRendezvous gate2 timed out for worker 0"
+                        );
+                        true
+                    } else {
+                        true
+                    }
                 } else {
+                    if w1_first.swap(false, Ordering::SeqCst) {
+                        assert!(
+                            retry_gate1.arrive_and_wait(),
+                            "BoundedRendezvous gate1 timed out for worker 1"
+                        );
+                        assert!(
+                            retry_gate2.arrive_and_wait(),
+                            "BoundedRendezvous gate2 timed out for worker 1"
+                        );
+                    }
+                    true
+                };
+                retry_owners
+                    .lock()
+                    .unwrap()
+                    .push((wid, rel.to_string(), ok));
+                if ok {
                     crate::rust_lang::new_rust_parser()
+                } else {
+                    None
                 }
             },
         );
         assert_eq!(parsed_retry.len(), 12);
+        let retry_owner_log = retry_owners.into_inner().unwrap();
+        assert!(retry_owner_log.iter().any(|(w, _, ok)| *w == 0 && !ok));
+        assert!(retry_owner_log.iter().any(|(w, _, ok)| *w == 0 && *ok));
+        assert!(retry_owner_log.iter().any(|(w, _, ok)| *w == 1 && *ok));
+        let failed_rel: Vec<String> = retry_owner_log
+            .iter()
+            .filter(|(_, _, ok)| !ok)
+            .map(|(_, r, _)| r.clone())
+            .collect();
+        assert_eq!(failed_rel.len(), 1, "exactly first file on worker 0 should fail");
         let failed_cnt = parsed_retry
             .values()
             .filter(|pf| pf.extraction.parse_status == RustParseStatus::Failed)
             .count();
-        assert_eq!(failed_cnt, 1, "exactly first file on worker 0 should fail");
-        assert_eq!(obs_retry.parser_init_attempts, obs_retry.parser_init_successes + 1);
+        assert_eq!(failed_cnt, 1);
+        assert_eq!(
+            parsed_retry[&failed_rel[0]].extraction.parse_status,
+            RustParseStatus::Failed
+        );
+        for (rel, pf) in &parsed_retry {
+            if rel != &failed_rel[0] {
+                let seq_pf = &parsed_seq[rel];
+                assert_eq!(pf.extraction, seq_pf.extraction);
+                assert_eq!(pf.body_fp, seq_pf.body_fp);
+                assert_eq!(pf.file_resolution_fp, seq_pf.file_resolution_fp);
+            }
+        }
+        assert_eq!(obs_retry.parser_init_attempts, 3);
+        assert_eq!(obs_retry.parser_init_successes, 2);
         assert_eq!(obs_retry.file_parse_calls, 11);
+        assert_eq!(obs_retry.macro_parse_calls, 0);
 
         // 3) Infrastructure panic inside scoped worker joins all sibling workers & yields zero partial graph
         let entered = Arc::new(AtomicBool::new(false));
