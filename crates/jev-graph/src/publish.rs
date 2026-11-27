@@ -18,12 +18,12 @@ use crate::scanner::{
 use crate::workspace_ir::WorkspaceGraphBuilder;
 use jev_core::git::derive_worktree_id;
 use jev_core::now_unix_secs;
+use jev_storage::graph_store::AnchoredWorktreeLayout;
 use jev_storage::{
     cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
     finalize_readonly_file, gc_old_generations, max_on_disk_generation_including_tmp,
     open_nofollow_regular_readonly, prepare_manifest_tmp, sync_dir, DurabilityStatus, GcReport,
     GraphManifest, GraphWorktreeLayout, IrCacheLimits, StorageError, WorktreeCacheBuildLock,
-    WorktreeDirHandle,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -234,21 +234,20 @@ impl GraphPublisher {
         community_policy: CommunityPolicy,
     ) -> Result<PublishResult, PublishError> {
         let layout = Self::layout_for_worktree(worktree_root, graphs_dir)?;
-        layout.ensure_dirs()?;
+        let anchored: AnchoredWorktreeLayout = layout.ensure_dirs_anchored()?;
         let compat_key = IrCacheCompatKey::current_for_worktree(
             layout.worktree_id.clone(),
             scan_opts.enabled_langs_mask,
             scan_opts.resolution_profile_id,
         );
 
-        // Step 1: Acquire per-worktree Single-Builder `build.lock` (bound to worktree dev/ino)
-        let mut lock_handle = WorktreeCacheBuildLock::open(&layout)?;
+        // Step 1: Acquire per-worktree Single-Builder `build.lock` (bound to anchored worktree dev/ino)
+        let mut lock_handle = WorktreeCacheBuildLock::open_anchored(&anchored)?;
         let (outcome, durability, published_gen_for_gc, cache_stats) = {
             let _guard = lock_handle.acquire()?;
-            let wt_handle = WorktreeDirHandle::open(&layout.worktree_dir)?;
 
             // Step 2: Re-read manifest.json (corrupt JSON/schema triggers rebuild; UnsafePath/Io fails closed)
-            let existing_manifest = match wt_handle.read_manifest() {
+            let existing_manifest = match anchored.read_manifest() {
                 Ok(opt) => opt,
                 Err(StorageError::Json(_)) | Err(StorageError::InvalidInput(_)) => None,
                 Err(e) => return Err(PublishError::Storage(e)),
@@ -281,7 +280,7 @@ impl GraphPublisher {
                 if attempts == 1 && community_policy != CommunityPolicy::ForceRecompute {
                     if let Some(ref em) = existing_manifest {
                         if manifest_matches_for_reuse(em, &pre_snap.digest)
-                            && OwnedCsrView::open_for_manifest(&layout, em).is_ok()
+                            && OwnedCsrView::open_for_manifest_anchored(&anchored, em).is_ok()
                         {
                             return Ok(PublishResult {
                                 outcome: PublishOutcome::ReusedExisting {
@@ -648,6 +647,7 @@ impl GraphPublisher {
             };
             final_tuple
         }; // <-- Step 7a: Release `build.lock` BEFORE running Safe GC!
+        drop(anchored);
 
         // Step 7b: Post-lock Safe GC (P1-GC-2A4-01 + P0-PUB-2A4-02-R1)
         // Run GC ONLY after confirmed publication durability.
@@ -712,4 +712,64 @@ fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest
         && m.git_oid_len == digest.git_oid_len
         && m.git_head_oid_hex == expected_oid_hex
         && m.dirty_sig_hex == hex::encode(digest.dirty_sig)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn anchored_publish_cold_warm_reuse_and_symlink_rejection() {
+        let wt = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(wt.path().join("src")).unwrap();
+        std::fs::write(
+            wt.path().join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let r1 = GraphPublisher::publish_worktree(
+            wt.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(r1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+
+        let r2 = GraphPublisher::publish_worktree(
+            wt.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
+
+        // Symlinked snapshot triggers UnsafePath during reuse/publish
+        let layout = GraphPublisher::layout_for_worktree(wt.path(), graphs.path()).unwrap();
+        let snap1 = layout.snapshot_path(1);
+        let outside = graphs.path().join("outside.jev");
+        std::fs::write(&outside, b"bad").unwrap();
+        std::fs::remove_file(&snap1).unwrap();
+        symlink(&outside, &snap1).unwrap();
+        let r3 = GraphPublisher::publish_worktree(
+            wt.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(r3.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+
+        let outside_m = graphs.path().join("outside_manifest.json");
+        std::fs::write(&outside_m, b"{}").unwrap();
+        std::fs::remove_file(&layout.manifest_file).unwrap();
+        symlink(&outside_m, &layout.manifest_file).unwrap();
+        let r4 = GraphPublisher::publish_worktree(
+            wt.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+        );
+        assert!(matches!(r4, Err(PublishError::Storage(StorageError::UnsafePath(_)))));
+    }
 }

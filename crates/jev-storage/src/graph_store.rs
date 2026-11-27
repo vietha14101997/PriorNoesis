@@ -89,19 +89,25 @@ pub struct GraphWorktreeLayout {
     pub ir_cache_file: PathBuf,
 }
 
+fn validate_worktree_id(wt_id: &str) -> Result<(), StorageError> {
+    if wt_id.is_empty()
+        || wt_id == "."
+        || wt_id.contains('/')
+        || wt_id.contains('\\')
+        || wt_id.contains("..")
+        || wt_id.contains('\0')
+    {
+        return Err(StorageError::UnsafePath(format!(
+            "invalid worktree_id '{wt_id}'"
+        )));
+    }
+    Ok(())
+}
+
 impl GraphWorktreeLayout {
     pub fn new(graphs_dir: &Path, worktree_id: impl Into<String>) -> Result<Self, StorageError> {
         let wt_id = worktree_id.into();
-        if wt_id.is_empty()
-            || wt_id.contains('/')
-            || wt_id.contains('\\')
-            || wt_id.contains("..")
-            || wt_id.contains('\0')
-        {
-            return Err(StorageError::UnsafePath(format!(
-                "invalid worktree_id '{wt_id}'"
-            )));
-        }
+        validate_worktree_id(&wt_id)?;
         let worktree_dir = graphs_dir.join(&wt_id);
         let lock_file = worktree_dir.join("build.lock");
         let manifest_file = worktree_dir.join("manifest.json");
@@ -117,13 +123,71 @@ impl GraphWorktreeLayout {
         })
     }
 
-    pub fn ensure_dirs(&self) -> Result<(), StorageError> {
-        if let Some(graphs_dir) = self.worktree_dir.parent() {
-            ensure_strict_private_dir(graphs_dir)?;
+    pub fn validate_derived_paths(&self) -> Result<(), StorageError> {
+        validate_worktree_id(&self.worktree_id)?;
+        if self.worktree_dir.parent().is_none()
+            || self.worktree_dir.file_name() != Some(std::ffi::OsStr::new(&self.worktree_id))
+        {
+            return Err(StorageError::UnsafePath(format!(
+                "worktree_dir {} does not end with worktree_id '{}'",
+                self.worktree_dir.display(),
+                self.worktree_id
+            )));
         }
-        ensure_strict_private_dir(&self.worktree_dir)?;
-        ensure_strict_private_dir(&self.snapshots_dir)?;
+        if self.lock_file != self.worktree_dir.join("build.lock")
+            || self.manifest_file != self.worktree_dir.join("manifest.json")
+            || self.snapshots_dir != self.worktree_dir.join("snapshots")
+            || self.ir_cache_file != self.worktree_dir.join("ir_cache.sqlite")
+        {
+            return Err(StorageError::UnsafePath(format!(
+                "mutated GraphWorktreeLayout derived paths for '{}'",
+                self.worktree_id
+            )));
+        }
         Ok(())
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), StorageError> {
+        self.ensure_dirs_anchored().map(|_| ())
+    }
+
+    pub fn ensure_dirs_anchored(&self) -> Result<AnchoredWorktreeLayout, StorageError> {
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            Err(StorageError::UnsupportedPlatform(
+                "fail-closed private graph cache directory creation requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            self.validate_derived_paths()?;
+            let graphs_dir = self.worktree_dir.parent().ok_or_else(|| {
+                StorageError::UnsafePath("worktree_dir has no parent graphs_dir".to_string())
+            })?;
+            let (graphs_fd, _, _) = ensure_strict_private_dir_fd(graphs_dir)?;
+            let (wt_fd, wt_dev, wt_ino) = ensure_child_strict_private_dir(
+                graphs_fd.as_raw_fd(),
+                &self.worktree_id,
+                &self.worktree_dir,
+            )?;
+            let (_snaps_fd, _, _) = ensure_child_strict_private_dir(
+                wt_fd.as_raw_fd(),
+                "snapshots",
+                &self.snapshots_dir,
+            )?;
+            let wt = WorktreeDirHandle {
+                wt_fd,
+                dev: wt_dev,
+                ino: wt_ino,
+                worktree_dir: self.worktree_dir.clone(),
+            };
+            Ok(AnchoredWorktreeLayout {
+                layout: self.clone(),
+                wt,
+            })
+        }
     }
 
     pub fn snapshot_path(&self, generation_id: u64) -> PathBuf {
@@ -275,6 +339,57 @@ pub struct WorktreeDirHandle {
 
 #[cfg(not(unix))]
 pub struct WorktreeDirHandle;
+
+/// Opaque capability binding a validated `GraphWorktreeLayout` to its descriptor-anchored
+/// `WorktreeDirHandle` (private immutable fields prevent mixing with mutated layouts).
+pub struct AnchoredWorktreeLayout {
+    layout: GraphWorktreeLayout,
+    #[cfg(unix)]
+    wt: WorktreeDirHandle,
+}
+
+impl AnchoredWorktreeLayout {
+    pub fn layout(&self) -> &GraphWorktreeLayout {
+        &self.layout
+    }
+
+    pub fn read_manifest(&self) -> Result<Option<GraphManifest>, StorageError> {
+        #[cfg(not(unix))]
+        {
+            Err(StorageError::UnsupportedPlatform(
+                "descriptor-anchored manifest read requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            self.wt.read_manifest()
+        }
+    }
+
+    pub fn open_snapshot_nofollow(&self, snapshot_rel: &str) -> Result<File, StorageError> {
+        let _ = self.layout.resolve_snapshot_path(snapshot_rel)?;
+        #[cfg(not(unix))]
+        {
+            Err(StorageError::UnsupportedPlatform(
+                "descriptor-anchored snapshot open requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            self.wt.open_snapshot_nofollow(snapshot_rel)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn worktree_handle(&self) -> &WorktreeDirHandle {
+        &self.wt
+    }
+
+    #[cfg(unix)]
+    pub fn dev_ino(&self) -> (u64, u64) {
+        self.wt.dev_ino()
+    }
+}
 
 impl WorktreeDirHandle {
     /// Walk `worktree_dir` componentwise with `O_NOFOLLOW` once and verify `0700` + owner UID.
@@ -543,187 +658,255 @@ pub fn ensure_strict_private_dir(path: &Path) -> Result<(), StorageError> {
     #[cfg(not(unix))]
     {
         let _ = path;
-        return Err(StorageError::UnsupportedPlatform(
+        Err(StorageError::UnsupportedPlatform(
             "fail-closed private graph cache directory creation requires Unix".to_string(),
-        ));
+        ))
     }
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::MetadataExt;
-        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+        ensure_strict_private_dir_fd(path).map(|_| ())
+    }
+}
 
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
+#[cfg(unix)]
+fn verify_strict_private_dir_fd(
+    fd: std::os::unix::io::RawFd,
+    display: &Path,
+) -> Result<(u64, u64), StorageError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
 
-        let slash = CString::new("/").expect("static slash");
-        let root_raw = unsafe {
-            libc::open(
-                slash.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if root_raw < 0 {
+    let dir_file = unsafe { File::from_raw_fd(fd) };
+    let meta_res = dir_file.metadata();
+    std::mem::forget(dir_file);
+    let meta = meta_res?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(StorageError::UnsafePath(format!(
+            "target directory {} is not a real directory",
+            display.display()
+        )));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        return Err(StorageError::UnsafePath(format!(
+            "directory {} is not owned by current user",
+            display.display()
+        )));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        let rc = unsafe { libc::fchmod(fd, 0o700) };
+        if rc != 0 {
             return Err(StorageError::Io(std::io::Error::last_os_error()));
         }
-        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
-        let mut depth = 0usize;
+        let dir_file2 = unsafe { File::from_raw_fd(fd) };
+        let after_res = dir_file2.metadata();
+        std::mem::forget(dir_file2);
+        let after = after_res?;
+        if (after.mode() & 0o077) != 0 {
+            return Err(StorageError::UnsafePath(format!(
+                "failed to enforce 0700 permissions on {}",
+                display.display()
+            )));
+        }
+        return Ok((after.dev(), after.ino()));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
 
-        for comp in abs.components() {
-            match comp {
-                std::path::Component::RootDir | std::path::Component::CurDir => {}
-                std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+#[cfg(unix)]
+fn ensure_child_strict_private_dir(
+    parent_fd: std::os::unix::io::RawFd,
+    name: &str,
+    display: &Path,
+) -> Result<(std::os::unix::io::OwnedFd, u64, u64), StorageError> {
+    use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(StorageError::UnsafePath(format!(
+            "invalid directory component '{name}' under {}",
+            display.display()
+        )));
+    }
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| StorageError::UnsafePath(display.display().to_string()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags) };
+    let fd = if raw >= 0 {
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            let mk_rc = unsafe { libc::mkdirat(parent_fd, name_c.as_ptr(), 0o700) };
+            if mk_rc != 0 {
+                let mk_err = std::io::Error::last_os_error();
+                if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(StorageError::Io(mk_err));
+                }
+            }
+            let reopen_raw = unsafe { libc::openat(parent_fd, name_c.as_ptr(), flags) };
+            if reopen_raw < 0 {
+                let rerr = std::io::Error::last_os_error();
+                if rerr.raw_os_error() == Some(libc::ELOOP)
+                    || rerr.raw_os_error() == Some(libc::ENOTDIR)
+                {
                     return Err(StorageError::UnsafePath(format!(
-                        "cache path {} contains unsupported path component",
-                        path.display()
+                        "cache path {} component '{}' is a symlink or non-directory",
+                        display.display(),
+                        name
                     )));
                 }
-                std::path::Component::Normal(seg) => {
-                    let seg_c = CString::new(seg.as_bytes())
-                        .map_err(|_| StorageError::UnsafePath(path.display().to_string()))?;
-                    let next_raw = unsafe {
-                        libc::openat(
-                            cur_fd.as_raw_fd(),
-                            seg_c.as_ptr(),
-                            libc::O_RDONLY
-                                | libc::O_DIRECTORY
-                                | libc::O_NOFOLLOW
-                                | libc::O_CLOEXEC,
-                        )
-                    };
-                    if next_raw >= 0 {
-                        cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
-                        depth += 1;
-                        continue;
-                    }
-                    let err = std::io::Error::last_os_error();
-                    let is_macos_os_alias = cfg!(target_os = "macos")
-                        && depth == 0
-                        && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
-                        && matches!(seg.to_str(), Some("var" | "tmp" | "etc"));
-                    if is_macos_os_alias {
-                        let priv_c = CString::new("private").expect("static private");
-                        let priv_raw = unsafe {
-                            libc::openat(
-                                cur_fd.as_raw_fd(),
-                                priv_c.as_ptr(),
-                                libc::O_RDONLY
-                                    | libc::O_DIRECTORY
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
-                            )
-                        };
-                        if priv_raw < 0 {
-                            return Err(StorageError::Io(std::io::Error::last_os_error()));
-                        }
-                        let priv_fd = unsafe { OwnedFd::from_raw_fd(priv_raw) };
-                        let target_raw = unsafe {
-                            libc::openat(
-                                priv_fd.as_raw_fd(),
-                                seg_c.as_ptr(),
-                                libc::O_RDONLY
-                                    | libc::O_DIRECTORY
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
-                            )
-                        };
-                        if target_raw < 0 {
-                            return Err(StorageError::Io(std::io::Error::last_os_error()));
-                        }
-                        cur_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
-                        depth += 2;
-                        continue;
-                    }
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        let mk_rc =
-                            unsafe { libc::mkdirat(cur_fd.as_raw_fd(), seg_c.as_ptr(), 0o700) };
-                        if mk_rc != 0 {
-                            let mk_err = std::io::Error::last_os_error();
-                            if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
-                                return Err(StorageError::Io(mk_err));
-                            }
-                        }
-                        let reopen_raw = unsafe {
-                            libc::openat(
-                                cur_fd.as_raw_fd(),
-                                seg_c.as_ptr(),
-                                libc::O_RDONLY
-                                    | libc::O_DIRECTORY
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
-                            )
-                        };
-                        if reopen_raw < 0 {
-                            let rerr = std::io::Error::last_os_error();
-                            if rerr.raw_os_error() == Some(libc::ELOOP)
-                                || rerr.raw_os_error() == Some(libc::ENOTDIR)
-                            {
-                                return Err(StorageError::UnsafePath(format!(
-                                    "cache path {} component '{}' is a symlink or non-directory",
-                                    path.display(),
-                                    seg.to_string_lossy()
-                                )));
-                            }
-                            return Err(StorageError::Io(rerr));
-                        }
-                        cur_fd = unsafe { OwnedFd::from_raw_fd(reopen_raw) };
-                        depth += 1;
-                        continue;
-                    }
-                    if err.raw_os_error() == Some(libc::ELOOP)
-                        || err.raw_os_error() == Some(libc::ENOTDIR)
-                    {
-                        return Err(StorageError::UnsafePath(format!(
-                            "cache path {} traverses symlink or non-directory at '{}'",
-                            path.display(),
-                            seg.to_string_lossy()
-                        )));
-                    }
-                    return Err(StorageError::Io(err));
-                }
+                return Err(StorageError::Io(rerr));
             }
+            unsafe { OwnedFd::from_raw_fd(reopen_raw) }
+        } else if err.raw_os_error() == Some(libc::ELOOP)
+            || err.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            return Err(StorageError::UnsafePath(format!(
+                "cache path {} traverses symlink or non-directory at '{}'",
+                display.display(),
+                name
+            )));
+        } else {
+            return Err(StorageError::Io(err));
         }
+    };
+    let (dev, ino) = verify_strict_private_dir_fd(fd.as_raw_fd(), display)?;
+    Ok((fd, dev, ino))
+}
 
-        let dir_file = unsafe { File::from_raw_fd(cur_fd.as_raw_fd()) };
-        let meta_res = dir_file.metadata();
-        std::mem::forget(dir_file);
-        let meta = meta_res?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(StorageError::UnsafePath(format!(
-                "target directory {} is not a real directory",
-                path.display()
-            )));
-        }
-        let uid = unsafe { libc::geteuid() };
-        if meta.uid() != uid {
-            return Err(StorageError::UnsafePath(format!(
-                "directory {} is not owned by current user",
-                path.display()
-            )));
-        }
-        if (meta.mode() & 0o077) != 0 {
-            let rc = unsafe { libc::fchmod(cur_fd.as_raw_fd(), 0o700) };
-            if rc != 0 {
-                return Err(StorageError::Io(std::io::Error::last_os_error()));
-            }
-            let dir_file2 = unsafe { File::from_raw_fd(cur_fd.as_raw_fd()) };
-            let after_res = dir_file2.metadata();
-            std::mem::forget(dir_file2);
-            let after = after_res?;
-            if (after.mode() & 0o077) != 0 {
+#[cfg(unix)]
+pub(crate) fn ensure_strict_private_dir_fd(
+    path: &Path,
+) -> Result<(std::os::unix::io::OwnedFd, u64, u64), StorageError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let slash = CString::new("/").expect("static slash");
+    let root_raw = unsafe {
+        libc::open(
+            slash.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(StorageError::Io(std::io::Error::last_os_error()));
+    }
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let mut depth = 0usize;
+
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
                 return Err(StorageError::UnsafePath(format!(
-                    "failed to enforce 0700 permissions on {}",
+                    "cache path {} contains unsupported path component",
                     path.display()
                 )));
             }
+            std::path::Component::Normal(seg) => {
+                let seg_c = CString::new(seg.as_bytes())
+                    .map_err(|_| StorageError::UnsafePath(path.display().to_string()))?;
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        seg_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw >= 0 {
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                    depth += 1;
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                let is_macos_os_alias = cfg!(target_os = "macos")
+                    && depth == 0
+                    && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+                    && matches!(seg.to_str(), Some("var" | "tmp" | "etc"));
+                if is_macos_os_alias {
+                    let priv_c = CString::new("private").expect("static private");
+                    let priv_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            priv_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if priv_raw < 0 {
+                        return Err(StorageError::Io(std::io::Error::last_os_error()));
+                    }
+                    let priv_fd = unsafe { OwnedFd::from_raw_fd(priv_raw) };
+                    let target_raw = unsafe {
+                        libc::openat(
+                            priv_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if target_raw < 0 {
+                        return Err(StorageError::Io(std::io::Error::last_os_error()));
+                    }
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
+                    depth += 2;
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    let mk_rc =
+                        unsafe { libc::mkdirat(cur_fd.as_raw_fd(), seg_c.as_ptr(), 0o700) };
+                    if mk_rc != 0 {
+                        let mk_err = std::io::Error::last_os_error();
+                        if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(StorageError::Io(mk_err));
+                        }
+                    }
+                    let reopen_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if reopen_raw < 0 {
+                        let rerr = std::io::Error::last_os_error();
+                        if rerr.raw_os_error() == Some(libc::ELOOP)
+                            || rerr.raw_os_error() == Some(libc::ENOTDIR)
+                        {
+                            return Err(StorageError::UnsafePath(format!(
+                                "cache path {} component '{}' is a symlink or non-directory",
+                                path.display(),
+                                seg.to_string_lossy()
+                            )));
+                        }
+                        return Err(StorageError::Io(rerr));
+                    }
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(reopen_raw) };
+                    depth += 1;
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || err.raw_os_error() == Some(libc::ENOTDIR)
+                {
+                    return Err(StorageError::UnsafePath(format!(
+                        "cache path {} traverses symlink or non-directory at '{}'",
+                        path.display(),
+                        seg.to_string_lossy()
+                    )));
+                }
+                return Err(StorageError::Io(err));
+            }
         }
-
-        Ok(())
     }
+
+    let (dev, ino) = verify_strict_private_dir_fd(cur_fd.as_raw_fd(), path)?;
+    Ok((cur_fd, dev, ino))
 }
 
 /// Open a regular file read-only without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
@@ -1100,5 +1283,52 @@ mod tests {
         assert_eq!(r1.deleted, vec![2]);
         assert_eq!(r1.skipped_in_use, vec![1]);
         assert_eq!(r1.retained, vec![3, 4]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anchored_layout_validates_paths_aliases_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_anchored").unwrap();
+        let anchored = layout.ensure_dirs_anchored().unwrap();
+        assert_eq!(anchored.layout().worktree_id, "wt_anchored");
+        assert!(anchored.read_manifest().unwrap().is_none());
+
+        // macOS /var vs /private/var alias produces identical (dev, ino)
+        if let Ok(canon_graphs) = std::fs::canonicalize(tmp.path()) {
+            let layout_canon = GraphWorktreeLayout::new(&canon_graphs, "wt_anchored").unwrap();
+            let anchored_canon = layout_canon.ensure_dirs_anchored().unwrap();
+            assert_eq!(anchored.dev_ino(), anchored_canon.dev_ino());
+        }
+
+        // Mutated layout rejection
+        let mut bad = layout.clone();
+        bad.lock_file = tmp.path().join("other.lock");
+        assert!(matches!(bad.ensure_dirs_anchored(), Err(StorageError::UnsafePath(_))));
+
+        let mut bad_wt = layout.clone();
+        bad_wt.worktree_id = "../escape".to_string();
+        assert!(matches!(bad_wt.ensure_dirs_anchored(), Err(StorageError::UnsafePath(_))));
+
+        // Symlink rejection on worktree_dir
+        let tmp_sym = tempfile::tempdir().unwrap();
+        let real_dir = tmp_sym.path().join("real_wt");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_wt = GraphWorktreeLayout::new(tmp_sym.path(), "sym_wt").unwrap();
+        symlink(&real_dir, &sym_wt.worktree_dir).unwrap();
+        assert!(matches!(sym_wt.ensure_dirs_anchored(), Err(StorageError::UnsafePath(_))));
+
+        // Symlink rejection on manifest.json and snapshots/gen-000001.jev
+        let target = tmp.path().join("outside.bin");
+        std::fs::write(&target, b"{}").unwrap();
+        symlink(&target, &layout.manifest_file).unwrap();
+        assert!(matches!(anchored.read_manifest(), Err(StorageError::UnsafePath(_))));
+        symlink(&target, layout.snapshot_path(1)).unwrap();
+        assert!(matches!(
+            anchored.open_snapshot_nofollow("snapshots/gen-000001.jev"),
+            Err(StorageError::UnsafePath(_))
+        ));
     }
 }

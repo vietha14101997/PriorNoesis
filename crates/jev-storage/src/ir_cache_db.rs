@@ -461,6 +461,46 @@ pub struct WorktreeCacheBuildGuard<'a> {
 }
 
 impl WorktreeCacheBuildLock {
+    #[cfg(unix)]
+    fn open_with_wt_handle(wt: &crate::graph_store::WorktreeDirHandle) -> Result<Self, StorageError> {
+        let wt_fd = wt.as_raw_fd();
+        let wt_dev_ino = wt.dev_ino();
+        let _ = validate_entry_fstatat(wt_fd, LOCK_FILE_NAME, MAX_BUILD_LOCK_BYTES)
+            .map_err(IrCacheDbError::into_storage_error)?;
+        let (inner, opened_dev_ino) = WorktreeBuildLock::open_in_dir(
+            wt_fd,
+            wt_dev_ino,
+            std::ffi::OsStr::new(LOCK_FILE_NAME),
+            true,
+            Some(MAX_BUILD_LOCK_BYTES),
+        )?;
+        let post_st = validate_entry_fstatat(wt_fd, LOCK_FILE_NAME, MAX_BUILD_LOCK_BYTES)
+            .map_err(IrCacheDbError::into_storage_error)?
+            .ok_or_else(|| StorageError::UnsafePath("build.lock missing after open".to_string()))?;
+        if (post_st.dev, post_st.ino) != opened_dev_ino {
+            return Err(StorageError::UnsafePath(
+                "build.lock changed identity during open".to_string(),
+            ));
+        }
+        Ok(Self { inner, wt_dev_ino })
+    }
+
+    pub fn open_anchored(
+        anchored: &crate::graph_store::AnchoredWorktreeLayout,
+    ) -> Result<Self, StorageError> {
+        #[cfg(not(unix))]
+        {
+            let _ = anchored;
+            Err(StorageError::UnsupportedPlatform(
+                "IR cache requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            Self::open_with_wt_handle(anchored.worktree_handle())
+        }
+    }
+
     pub fn open(layout: &GraphWorktreeLayout) -> Result<Self, StorageError> {
         #[cfg(not(unix))]
         {
@@ -478,14 +518,19 @@ impl WorktreeCacheBuildLock {
                 )));
             }
             let wt = WorktreeDirHandle::open(&layout.worktree_dir)?;
-            let wt_dev_ino = wt.dev_ino();
-            let canon_dir = wt.canonical_path()?;
-            let _ = validate_entry_fstatat(wt.as_raw_fd(), LOCK_FILE_NAME, MAX_BUILD_LOCK_BYTES)
-                .map_err(IrCacheDbError::into_storage_error)?;
-            let inner = WorktreeBuildLock::open(&canon_dir.join(LOCK_FILE_NAME))?;
-            let _ = validate_entry_fstatat(wt.as_raw_fd(), LOCK_FILE_NAME, MAX_BUILD_LOCK_BYTES)
-                .map_err(IrCacheDbError::into_storage_error)?;
-            Ok(Self { inner, wt_dev_ino })
+            Self::open_with_wt_handle(&wt)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_mutex_ptr(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.inner.process_mutex_ptr()
+        }
+        #[cfg(not(unix))]
+        {
+            0
         }
     }
 
@@ -1782,5 +1827,107 @@ mod reset_probe_classification_tests {
             "col".to_string(),
             rusqlite::types::Type::Null
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anchored_cache_lock_identity_security_and_guard_binding() {
+        use super::*;
+        use crate::locks::WorktreeBuildLock;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_ir_anchored").unwrap();
+        let anchored = layout.ensure_dirs_anchored().unwrap();
+
+        let l_raw = WorktreeBuildLock::open(&layout.lock_file).unwrap();
+        let l_legacy = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let l_anchored = WorktreeCacheBuildLock::open_anchored(&anchored).unwrap();
+        assert_eq!(l_raw.process_mutex_ptr(), l_legacy.process_mutex_ptr());
+        assert_eq!(l_legacy.process_mutex_ptr(), l_anchored.process_mutex_ptr());
+
+        // Mixed-entry same-process serialization
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut m_raw = WorktreeBuildLock::open(&layout.lock_file).unwrap();
+        let mut m_anch = WorktreeCacheBuildLock::open_anchored(&anchored).unwrap();
+        std::thread::scope(|s| {
+            let a1 = active.clone();
+            let x1 = max_active.clone();
+            s.spawn(move || {
+                for _ in 0..3 {
+                    let _g = m_raw.acquire().unwrap();
+                    let cur = a1.fetch_add(1, Ordering::SeqCst) + 1;
+                    x1.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    a1.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+            let a2 = active.clone();
+            let x2 = max_active.clone();
+            s.spawn(move || {
+                for _ in 0..3 {
+                    let _g = m_anch.acquire().unwrap();
+                    let cur = a2.fetch_add(1, Ordering::SeqCst) + 1;
+                    x2.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    a2.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+        });
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        // Wrong-worktree guard rejected by IrCacheDb
+        let other_layout = GraphWorktreeLayout::new(tmp.path(), "wt_ir_other").unwrap();
+        let other_anchored = other_layout.ensure_dirs_anchored().unwrap();
+        let mut other_lock = WorktreeCacheBuildLock::open_anchored(&other_anchored).unwrap();
+        let other_guard = other_lock.acquire().unwrap();
+        let err = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &other_guard).err().unwrap();
+        assert!(matches!(err, IrCacheDbError::UnsafePath(_)));
+        drop(other_guard);
+
+        // Unsafe mode 0644 rejected
+        let mut perms = std::fs::metadata(&layout.lock_file).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&layout.lock_file, perms).unwrap();
+        assert!(matches!(
+            WorktreeCacheBuildLock::open_anchored(&anchored),
+            Err(StorageError::UnsafePath(_))
+        ));
+
+        // Hardlink nlink=2 rejected
+        std::fs::remove_file(&layout.lock_file).unwrap();
+        let hl_src = tmp.path().join("hl_src");
+        std::fs::write(&hl_src, b"").unwrap();
+        let mut p600 = std::fs::metadata(&hl_src).unwrap().permissions();
+        p600.set_mode(0o600);
+        std::fs::set_permissions(&hl_src, p600).unwrap();
+        std::fs::hard_link(&hl_src, &layout.lock_file).unwrap();
+        assert!(matches!(
+            WorktreeCacheBuildLock::open_anchored(&anchored),
+            Err(StorageError::UnsafePath(_))
+        ));
+
+        // Oversized > 1 MiB rejected
+        std::fs::remove_file(&layout.lock_file).unwrap();
+        std::fs::write(&layout.lock_file, vec![0u8; MAX_BUILD_LOCK_BYTES as usize + 1]).unwrap();
+        let mut p600b = std::fs::metadata(&layout.lock_file).unwrap().permissions();
+        p600b.set_mode(0o600);
+        std::fs::set_permissions(&layout.lock_file, p600b).unwrap();
+        assert!(matches!(
+            WorktreeCacheBuildLock::open_anchored(&anchored),
+            Err(StorageError::InvalidInput(_))
+        ));
+
+        // Symlink rejected
+        std::fs::remove_file(&layout.lock_file).unwrap();
+        symlink(&hl_src, &layout.lock_file).unwrap();
+        assert!(matches!(
+            WorktreeCacheBuildLock::open_anchored(&anchored),
+            Err(StorageError::UnsafePath(_))
+        ));
     }
 }

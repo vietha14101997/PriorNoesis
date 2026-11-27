@@ -7,6 +7,7 @@ use crate::csr::{
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
 use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHit};
+use jev_storage::graph_store::AnchoredWorktreeLayout;
 use jev_storage::{
     open_nofollow_regular_readonly, GraphManifest, GraphWorktreeLayout, StorageError,
     WorktreeDirHandle,
@@ -331,6 +332,26 @@ impl OwnedCsrView {
         Self::from_reader_bounded(file, Some(file_len), max_bytes, Some(&expectation))
     }
 
+    /// Descriptor-anchored bounded read & validation reusing an already-verified `AnchoredWorktreeLayout`.
+    pub(crate) fn open_for_manifest_anchored(
+        anchored: &AnchoredWorktreeLayout,
+        manifest: &GraphManifest,
+    ) -> Result<Self, GraphOpenError> {
+        Self::open_for_manifest_anchored_with_max_bytes(anchored, manifest, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// Descriptor-anchored bounded read & validation with an explicit maximum byte budget.
+    pub(crate) fn open_for_manifest_anchored_with_max_bytes(
+        anchored: &AnchoredWorktreeLayout,
+        manifest: &GraphManifest,
+        max_bytes: u64,
+    ) -> Result<Self, GraphOpenError> {
+        let expectation = manifest_to_expectation(manifest)?;
+        let file = anchored.open_snapshot_nofollow(&manifest.snapshot_file)?;
+        let file_len = file.metadata()?.len();
+        Self::from_reader_bounded(file, Some(file_len), max_bytes, Some(&expectation))
+    }
+
     /// Safe, non-`mmap`, bounded streaming read into a single `AlignedVec<16>` buffer.
     pub fn from_reader_bounded<R: Read>(
         reader: R,
@@ -548,5 +569,31 @@ mod tests {
         assert_eq!(owned.generation_id(), "gen-000001");
         assert_eq!(owned.node_count(), 1);
         assert_eq!(owned.file_capability("m.py"), Some(cap));
+
+        let anchored = layout.ensure_dirs_anchored().unwrap();
+        let manifest = anchored.read_manifest().unwrap().unwrap();
+        let owned_anch = OwnedCsrView::open_for_manifest_anchored(&anchored, &manifest).unwrap();
+        assert_eq!(owned_anch.generation_id(), "gen-000001");
+        assert_eq!(owned_anch.node_count(), 1);
+
+        let too_small = OwnedCsrView::open_for_manifest_anchored_with_max_bytes(&anchored, &manifest, 16);
+        assert!(too_small.is_err());
+
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.node_count = 999;
+        assert!(OwnedCsrView::open_for_manifest_anchored(&anchored, &bad_manifest).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = layout.worktree_dir.parent().unwrap().join("outside.jev");
+            std::fs::write(&target, b"dummy").unwrap();
+            let snap_path = layout.snapshot_path(1);
+            std::fs::remove_file(&snap_path).unwrap();
+            std::os::unix::fs::symlink(&target, &snap_path).unwrap();
+            assert!(matches!(
+                OwnedCsrView::open_for_manifest_anchored(&anchored, &manifest),
+                Err(GraphOpenError::Storage(StorageError::UnsafePath(_)))
+            ));
+        }
     }
 }
