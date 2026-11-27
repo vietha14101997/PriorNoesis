@@ -717,6 +717,7 @@ fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::GraphIndexView;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -771,5 +772,166 @@ mod tests {
             &PublishOptions::default(),
         );
         assert!(matches!(r4, Err(PublishError::Storage(StorageError::UnsafePath(_)))));
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock() {
+        use std::sync::atomic::Ordering;
+
+        if let (Ok(wt_arg), Ok(g_arg), Ok(exp_gen_s)) = (
+            std::env::var("JEV_V04_CHILD_WT"),
+            std::env::var("JEV_V04_CHILD_GRAPHS"),
+            std::env::var("JEV_V04_CHILD_EXPECT_GEN"),
+        ) {
+            let exp_gen: u64 = exp_gen_s.parse().unwrap();
+            let res = GraphPublisher::publish_worktree(
+                Path::new(&wt_arg),
+                Path::new(&g_arg),
+                &PublishOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                matches!(res.outcome, PublishOutcome::Published { generation_id, .. } if generation_id == exp_gen),
+                "expected Published(gen={exp_gen}), got {:?}",
+                res.outcome
+            );
+            return;
+        }
+
+        let run_child_publish = |wt: &Path, graphs: &Path, exp_gen: u64| {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "publish::tests::ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock",
+                    "--nocapture",
+                ])
+                .env("JEV_V04_CHILD_WT", wt)
+                .env("JEV_V04_CHILD_GRAPHS", graphs)
+                .env("JEV_V04_CHILD_EXPECT_GEN", exp_gen.to_string())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child publish failed: stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let core_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("crates/jev-core");
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let graphs_tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(wt_tmp.path().join("src")).unwrap();
+        fs::copy(core_src.join("Cargo.toml"), wt_tmp.path().join("Cargo.toml")).unwrap();
+        for ent in fs::read_dir(core_src.join("src")).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().is_some_and(|e| e == "rs") {
+                fs::copy(&p, wt_tmp.path().join("src").join(p.file_name().unwrap())).unwrap();
+            }
+        }
+
+        // 1) Cold gen-1 publish (Enabled cache)
+        let r1 = GraphPublisher::publish_worktree(
+            wt_tmp.path(),
+            graphs_tmp.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(r1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+
+        let layout = GraphPublisher::layout_for_worktree(wt_tmp.path(), graphs_tmp.path()).unwrap();
+        let gen1_manifest_bytes = fs::read(&layout.manifest_file).unwrap();
+        let gen1_snap_bytes = fs::read(layout.snapshot_path(1)).unwrap();
+        let gen1_cache_bytes = fs::read(&layout.ir_cache_file).unwrap();
+
+        // 2) Sub-case A: Changed source + CachePolicy::Bypass -> enters parallel full extraction & panics
+        let mut sess = fs::read(wt_tmp.path().join("src/session.rs")).unwrap();
+        sess.extend_from_slice(b"\npub fn ws4_a2_v04_bypass_edit() -> i32 { 1 }\n");
+        fs::write(wt_tmp.path().join("src/session.rs"), &sess).unwrap();
+
+        let guard_a = crate::rust_ir::arm_scoped_parallel_panic(0, Some(3));
+        let panic_a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            GraphPublisher::publish_worktree_with_cache_options(
+                wt_tmp.path(),
+                graphs_tmp.path(),
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions::default(),
+                CachePolicy::Bypass,
+                IrCacheLimits::default(),
+            )
+        }));
+        assert!(panic_a.is_err());
+        assert!(guard_a.entered_parallel.load(Ordering::SeqCst));
+        assert_eq!(guard_a.spawned_workers.load(Ordering::SeqCst), 3);
+        assert_eq!(guard_a.completed_sibling_workers.load(Ordering::SeqCst), 2);
+        drop(guard_a);
+
+        // Prior valid gen-1 manifest, snapshot, and healthy cache bytes preserved; no gen-2 created
+        assert_eq!(fs::read(&layout.manifest_file).unwrap(), gen1_manifest_bytes);
+        assert_eq!(fs::read(layout.snapshot_path(1)).unwrap(), gen1_snap_bytes);
+        assert_eq!(fs::read(&layout.ir_cache_file).unwrap(), gen1_cache_bytes);
+        assert!(!layout.snapshot_path(2).exists());
+        assert_eq!(OwnedCsrView::open_latest(&layout).unwrap().generation_id(), "gen-000001");
+
+        // OS build.lock was released on unwind; unarmed child publish succeeds to gen-2
+        run_child_publish(wt_tmp.path(), graphs_tmp.path(), 2);
+
+        // 3) Sub-case B: Corrupt pre-existing ir_cache.sqlite recovery before parallel extraction panic
+        // Use a fresh TempDir so Sub-case A's in-process Mutex poison on wt_tmp does not short-circuit Step 1.
+        let wt_b = tempfile::tempdir().unwrap();
+        let graphs_b = tempfile::tempdir().unwrap();
+        fs::create_dir_all(wt_b.path().join("src")).unwrap();
+        fs::copy(core_src.join("Cargo.toml"), wt_b.path().join("Cargo.toml")).unwrap();
+        for ent in fs::read_dir(core_src.join("src")).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().is_some_and(|e| e == "rs") {
+                fs::copy(&p, wt_b.path().join("src").join(p.file_name().unwrap())).unwrap();
+            }
+        }
+        let rb1 = GraphPublisher::publish_worktree(
+            wt_b.path(),
+            graphs_b.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(rb1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+        let layout_b = GraphPublisher::layout_for_worktree(wt_b.path(), graphs_b.path()).unwrap();
+        let gen1b_manifest_bytes = fs::read(&layout_b.manifest_file).unwrap();
+        let gen1b_snap_bytes = fs::read(layout_b.snapshot_path(1)).unwrap();
+
+        fs::write(&layout_b.ir_cache_file, b"corrupt-sqlite-header-bytes").unwrap();
+        let mut sess_b = fs::read(wt_b.path().join("src/session.rs")).unwrap();
+        sess_b.extend_from_slice(b"\npub fn ws4_a2_v04_corrupt_edit() -> i32 { 2 }\n");
+        fs::write(wt_b.path().join("src/session.rs"), &sess_b).unwrap();
+
+        let guard_b = crate::rust_ir::arm_scoped_parallel_panic(0, Some(3));
+        let panic_b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            GraphPublisher::publish_worktree(
+                wt_b.path(),
+                graphs_b.path(),
+                &PublishOptions::default(),
+            )
+        }));
+        assert!(panic_b.is_err());
+        assert!(guard_b.entered_parallel.load(Ordering::SeqCst));
+        assert_eq!(guard_b.completed_sibling_workers.load(Ordering::SeqCst), 2);
+        drop(guard_b);
+
+        // Prior valid gen-1 manifest and snapshot preserved; no gen-2 created
+        assert_eq!(fs::read(&layout_b.manifest_file).unwrap(), gen1b_manifest_bytes);
+        assert_eq!(fs::read(layout_b.snapshot_path(1)).unwrap(), gen1b_snap_bytes);
+        assert!(!layout_b.snapshot_path(2).exists());
+        assert_eq!(OwnedCsrView::open_latest(&layout_b).unwrap().generation_id(), "gen-000001");
+
+        // Subsequent unarmed child publish recovers cleanly to gen-2
+        run_child_publish(wt_b.path(), graphs_b.path(), 2);
     }
 }

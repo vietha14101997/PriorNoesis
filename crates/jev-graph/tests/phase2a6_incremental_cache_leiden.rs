@@ -231,19 +231,75 @@ fn p2a6_t36_js_single_parse_equivalence() {
     ws.graph().validate_invariants().expect("valid GraphIr");
 }
 
+#[cfg(any(feature = "lang-rust", feature = "tier1a-langs"))]
+fn run_in_isolated_t36_subprocess(test_name: &str, expected_marker: &str) -> bool {
+    if std::env::var("JEV_T36_ISOLATED_CHILD").as_deref() == Ok(test_name) {
+        return true;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env("JEV_T36_ISOLATED_CHILD", test_name)
+        .output()
+        .expect("spawn isolated T36 child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "isolated T36 child '{test_name}' failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status.code()
+    );
+    assert!(
+        stdout.contains(expected_marker),
+        "isolated T36 child '{test_name}' missing marker '{expected_marker}'\nstdout:\n{stdout}"
+    );
+    false
+}
+
 #[cfg(feature = "lang-rust")]
 #[test]
 fn p2a6_t36_rust_single_parse_and_macro_reuse() {
+    if !run_in_isolated_t36_subprocess(
+        "p2a6_t36_rust_single_parse_and_macro_reuse",
+        "T36_RUST_CHILD_OK",
+    ) {
+        return;
+    }
+
     use jev_graph::rust_lang::{
         extract_rust_file, extract_rust_file_from_tree, extract_rust_file_with_tree,
         reset_rust_parse_stats, rust_parse_stats,
     };
     use jev_graph::workspace_ir::WorkspaceGraphBuilder;
     use jev_graph::{compile_graph_ir_to_csr, serialize_framed_snapshot, CsrHeaderMetadata, OwnedCsrView};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let _guard = PARSE_COUNTER_LOCK.lock().expect("lock");
     let root = repo_root();
+
+    // 1) Below-threshold sequential full build (tests/golden_fixtures/sample_repos/rust_mini)
+    let mut small_srcs = BTreeMap::new();
+    let small_manifests = BTreeMap::new();
+    collect_dir_files(
+        &root.join("tests/golden_fixtures/sample_repos/rust_mini"),
+        "",
+        &[".rs"],
+        &mut small_srcs,
+    );
+    assert!(!small_srcs.is_empty() && small_srcs.len() < 4);
+    reset_rust_parse_stats();
+    let ws_small = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &small_srcs,
+        &small_manifests,
+    )
+    .expect("build rust_mini");
+    let small_stats = rust_parse_stats();
+    assert_eq!(small_stats.parser_inits, 1, "below-threshold full build must init 1 parser");
+    assert_eq!(small_stats.file_parse_calls, small_srcs.len() as u64);
+    assert_eq!(small_stats.macro_parser_inits, 0);
+    ws_small.graph().validate_invariants().expect("valid rust_mini GraphIr");
+
+    // 2) Core full build (6 files, 71,841 B)
     let mut srcs = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     collect_dir_files(&root.join("crates/jev-core/src"), "src", &[".rs"], &mut srcs);
@@ -261,23 +317,40 @@ fn p2a6_t36_rust_single_parse_and_macro_reuse() {
         assert_eq!(from_tree, expected, "from_tree mismatch on {rel}");
     }
 
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let expected_workers = if avail <= 1 { 1 } else { srcs.len().min(avail).min(4) };
+    let exec_mode = if expected_workers > 1 {
+        "parallel_host"
+    } else {
+        "single_cpu_fallback"
+    };
+
     reset_rust_parse_stats();
-    let ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
+    let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests)
         .expect("build jev-core rust workspace");
     let stats = rust_parse_stats();
     println!(
-        "RUST_T36_STATS parser_inits={} file_parse_calls={} macro_parser_inits={} macro_parse_calls={}",
+        "RUST_T36_STATS exec_mode={exec_mode} avail={avail} expected_workers={expected_workers} parser_inits={} file_parse_calls={} macro_parser_inits={} macro_parse_calls={}",
         stats.parser_inits, stats.file_parse_calls, stats.macro_parser_inits, stats.macro_parse_calls
     );
-    assert_eq!(stats.parser_inits, 1, "expected 1 Rust parser init");
+    assert!(
+        stats.parser_inits >= 1 && stats.parser_inits <= expected_workers as u64,
+        "expected 1..={expected_workers} Rust parser inits, got {}",
+        stats.parser_inits
+    );
+    if avail <= 1 {
+        assert_eq!(stats.parser_inits, 1);
+    }
     assert_eq!(stats.file_parse_calls, 6, "expected 1 parse call per .rs file");
     assert_eq!(
         stats.macro_parser_inits, 0,
         "expected 0 per-macro parser re-initializations"
     );
-    assert!(
-        stats.macro_parse_calls >= 90,
-        "expected >=90 macro body parses on crates/jev-core, got {}",
+    assert_eq!(
+        stats.macro_parse_calls, 94,
+        "expected exact baseline Core macro parse count of 94, got {}",
         stats.macro_parse_calls
     );
 
@@ -292,11 +365,50 @@ fn p2a6_t36_rust_single_parse_and_macro_reuse() {
     let snap = compile_graph_ir_to_csr(ws.graph(), meta).expect("csr");
     let (framed, _) = serialize_framed_snapshot(&snap).expect("serialize");
     OwnedCsrView::from_bytes(&framed).expect("6-stage CSR validation");
+
+    // 3) Sequential multi-file apply_changes (2 edited files)
+    let mut upd = BTreeMap::new();
+    let mut s_bytes = srcs["src/session.rs"].clone();
+    s_bytes.extend_from_slice(b"\npub fn t36_inc_session() -> i32 { 1 }\n");
+    let mut p_bytes = srcs["src/paths.rs"].clone();
+    p_bytes.extend_from_slice(b"\npub fn t36_inc_paths() -> i32 { 2 }\n");
+    upd.insert("src/session.rs".to_string(), s_bytes);
+    upd.insert("src/paths.rs".to_string(), p_bytes);
+    reset_rust_parse_stats();
+    let rep_inc = ws
+        .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .expect("multi-file apply_changes");
+    assert_eq!(rep_inc.reparsed_files.len(), 2);
+    let inc_stats = rust_parse_stats();
+    assert_eq!(inc_stats.parser_inits, 1, "sequential apply_changes must init 1 parser");
+    assert_eq!(inc_stats.file_parse_calls, 2, "must parse only the 2 changed files");
+    assert_eq!(inc_stats.macro_parser_inits, 0);
+
+    // 4) No-op apply_changes
+    reset_rust_parse_stats();
+    let rep_noop = ws
+        .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .expect("noop apply_changes");
+    assert!(rep_noop.reparsed_files.is_empty());
+    let noop_stats = rust_parse_stats();
+    assert_eq!(noop_stats.parser_inits, 0);
+    assert_eq!(noop_stats.file_parse_calls, 0);
+    assert_eq!(noop_stats.macro_parser_inits, 0);
+    assert_eq!(noop_stats.macro_parse_calls, 0);
+
+    println!("T36_RUST_CHILD_OK");
 }
 
 #[cfg(feature = "tier1a-langs")]
 #[test]
 fn p2a6_t36_polyglot_equivalence_and_counts() {
+    if !run_in_isolated_t36_subprocess(
+        "p2a6_t36_polyglot_equivalence_and_counts",
+        "T36_POLYGLOT_CHILD_OK",
+    ) {
+        return;
+    }
+
     use jev_graph::python::{python_parse_stats, reset_python_parse_stats};
     use jev_graph::rust_lang::{reset_rust_parse_stats, rust_parse_stats};
     use jev_graph::ts_js::{reset_ts_js_parse_stats, ts_js_parse_stats};
@@ -335,6 +447,14 @@ fn p2a6_t36_polyglot_equivalence_and_counts() {
     let py_cnt = srcs.keys().filter(|k| k.ends_with(".py")).count() as u64;
     let ts_cnt = srcs.keys().filter(|k| k.ends_with(".ts") || k.ends_with(".tsx")).count() as u64;
     let rs_cnt = srcs.keys().filter(|k| k.ends_with(".rs")).count() as u64;
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let expected_rs_workers = if avail <= 1 {
+        1
+    } else {
+        (rs_cnt as usize).min(avail).min(4)
+    };
 
     reset_python_parse_stats();
     reset_ts_js_parse_stats();
@@ -349,9 +469,10 @@ fn p2a6_t36_polyglot_equivalence_and_counts() {
     assert_eq!(py_s.parse_calls, py_cnt);
     assert!(ts_s.parser_inits <= 2);
     assert_eq!(ts_s.parse_calls, ts_cnt);
-    assert_eq!(rs_s.parser_inits, 1);
+    assert!(rs_s.parser_inits >= 1 && rs_s.parser_inits <= expected_rs_workers as u64);
     assert_eq!(rs_s.file_parse_calls, rs_cnt);
     assert_eq!(rs_s.macro_parser_inits, 0);
+    assert_eq!(rs_s.macro_parse_calls, 94);
 
     ws.graph().validate_invariants().expect("valid GraphIr");
     let meta = CsrHeaderMetadata {
@@ -364,6 +485,136 @@ fn p2a6_t36_polyglot_equivalence_and_counts() {
     let snap = compile_graph_ir_to_csr(ws.graph(), meta).expect("csr");
     let (framed, _) = serialize_framed_snapshot(&snap).expect("serialize");
     OwnedCsrView::from_bytes(&framed).expect("6-stage CSR validation");
+    println!("T36_POLYGLOT_CHILD_OK");
+}
+
+#[cfg(feature = "tier1a-langs")]
+#[test]
+fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
+    use jev_graph::csr::{serialize_framed_snapshot, CsrGraphSnapshot, OwnedCsrView, PREAMBLE_SIZE};
+    use jev_graph::ir_cache::{CacheLoadOutcome, CachePolicy, CacheWriteStatus};
+    use jev_graph::leiden::CommunityPolicy;
+    use jev_graph::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
+    use jev_graph::scanner::ScanOptions;
+    use jev_graph::workspace_ir::WorkspaceGraphBuilder;
+    use jev_storage::IrCacheLimits;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let root = repo_root();
+    let wt_tmp = tempfile::tempdir().unwrap();
+    let graphs_warm = tempfile::tempdir().unwrap();
+    let graphs_cold = tempfile::tempdir().unwrap();
+
+    // Build an above-threshold mixed-language workspace (python_auth + ts_service + crates/jev-core)
+    let mut srcs = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+    collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/python_auth"), "py", &[".py"], &mut srcs);
+    collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/ts_service"), "ts", &[".ts", ".tsx"], &mut srcs);
+    collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/ts_service"), "ts", &["tsconfig.json", "package.json"], &mut manifests);
+    collect_dir_files(&root.join("crates/jev-core/src"), "rs/src", &[".rs"], &mut srcs);
+    manifests.insert("rs/Cargo.toml".to_string(), std::fs::read(root.join("crates/jev-core/Cargo.toml")).unwrap());
+
+    for (rel, bytes) in srcs.iter().chain(manifests.iter()) {
+        let p = wt_tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+    }
+
+    // 1) Repeated parallel builds yield identical WorkspaceGraphIr, expected inventory & ast-v2 fps
+    let expected_files: BTreeSet<String> = srcs.keys().cloned().collect();
+    let first_ir = WorkspaceGraphBuilder::build_full_from_dir(wt_tmp.path()).unwrap().into_graph();
+    first_ir.validate_invariants().unwrap();
+    assert_eq!(first_ir.files.keys().cloned().collect::<BTreeSet<_>>(), expected_files);
+    let mut saw_rust_ast_v2 = false;
+    for node in first_ir.nodes.values() {
+        if node.file_path.ends_with(".rs") && node.identity_kind != jev_graph::ir::NodeIdentityKind::Module {
+            if let Some(ref fp) = node.ast_v2_fp {
+                assert!(fp.starts_with("ast-v2:rust:1:1:"));
+                saw_rust_ast_v2 = true;
+            }
+        }
+    }
+    assert!(saw_rust_ast_v2);
+    let first_json = serde_json::to_vec(&first_ir).unwrap();
+    for _ in 0..4 {
+        let next_ir = WorkspaceGraphBuilder::build_full_from_dir(wt_tmp.path()).unwrap().into_graph();
+        assert_eq!(serde_json::to_vec(&next_ir).unwrap(), first_json);
+    }
+
+    // 2) Parallel cold publish -> unchanged reuse -> sequential hydration after body & resolution edits
+    let p1 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+    assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+    assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+
+    let p2 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
+
+    let sess_path = wt_tmp.path().join("rs/src/session.rs");
+    let mut sess = std::fs::read(&sess_path).unwrap();
+    sess.extend_from_slice(b"\npub fn ws4_a2_v03_body_edit() -> i32 { 42 }\n");
+    std::fs::write(&sess_path, sess).unwrap();
+    let p3 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p3.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+    assert_eq!(p3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p3.cache_stats.reset_count, 0);
+    assert_eq!(p3.cache_stats.files_reparsed, 1);
+
+    let paths_path = wt_tmp.path().join("rs/src/paths.rs");
+    let mut paths = std::fs::read(&paths_path).unwrap();
+    paths.extend_from_slice(b"\npub fn ws4_a2_v03_res_edit() -> usize { 99 }\n");
+    std::fs::write(&paths_path, paths).unwrap();
+    let p4 = GraphPublisher::publish_worktree(wt_tmp.path(), graphs_warm.path(), &PublishOptions::default()).unwrap();
+    assert!(matches!(p4.outcome, PublishOutcome::Published { generation_id: 3, .. }));
+    assert_eq!(p4.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(p4.cache_stats.reset_count, 0);
+    assert_eq!(p4.cache_stats.files_reparsed, 1);
+
+    // 3) ForceRecompute warm vs cold normalized CSR equality (preserving real community assignments)
+    let mut sess2 = std::fs::read(&sess_path).unwrap();
+    sess2.extend_from_slice(b"\npub fn ws4_a2_v03_force_edit() -> i32 { 7 }\n");
+    std::fs::write(&sess_path, sess2).unwrap();
+
+    let p_warm_f = GraphPublisher::publish_worktree_with_full_options(
+        wt_tmp.path(),
+        graphs_warm.path(),
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions::default(),
+        CachePolicy::Enabled,
+        IrCacheLimits::default(),
+        CommunityPolicy::ForceRecompute,
+    )
+    .unwrap();
+    let p_cold_f = GraphPublisher::publish_worktree_with_full_options(
+        wt_tmp.path(),
+        graphs_cold.path(),
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions::default(),
+        CachePolicy::Enabled,
+        IrCacheLimits::default(),
+        CommunityPolicy::ForceRecompute,
+    )
+    .unwrap();
+
+    let norm_csr = |graphs_dir: &std::path::Path, res: &jev_graph::publish::PublishResult| {
+        let layout = GraphPublisher::layout_for_worktree(wt_tmp.path(), graphs_dir).unwrap();
+        let m = match &res.outcome {
+            PublishOutcome::Published { manifest, .. } | PublishOutcome::ReusedExisting { manifest, .. } => manifest,
+        };
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut layout.open_snapshot_nofollow(&m.snapshot_file).unwrap(), &mut raw).unwrap();
+        OwnedCsrView::from_bytes(&raw).unwrap();
+        let mut aligned = rkyv::util::AlignedVec::<16>::new();
+        aligned.extend_from_slice(&raw[PREAMBLE_SIZE..]);
+        let mut snap = rkyv::from_bytes::<CsrGraphSnapshot, rkyv::rancor::Error>(&aligned).unwrap();
+        snap.header.generation_id = 1;
+        snap.header.built_at_unix = 1_764_096_000;
+        let (bytes, _) = serialize_framed_snapshot(&snap).unwrap();
+        bytes
+    };
+    assert_eq!(norm_csr(graphs_warm.path(), &p_warm_f), norm_csr(graphs_cold.path(), &p_cold_f));
 }
 
 #[cfg(feature = "tier1a-langs")]
