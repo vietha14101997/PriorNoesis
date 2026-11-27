@@ -248,15 +248,18 @@ pub fn parse_canonical_grammar_epochs(raw: &str) -> Result<BTreeMap<String, u32>
     Ok(map)
 }
 
-fn validate_legacy_vs_grammar_epochs(
-    legacy: &IrCacheMetaRow,
+fn validate_legacy_grammar_columns(
+    py_grammar_epoch: u32,
+    ts_grammar_epoch: u32,
+    js_grammar_epoch: u32,
+    rs_grammar_epoch: u32,
     epochs: &BTreeMap<String, u32>,
 ) -> Result<(), IrCacheDbError> {
     for (lang, legacy_val) in [
-        ("python", legacy.py_grammar_epoch),
-        ("typescript", legacy.ts_grammar_epoch),
-        ("javascript", legacy.js_grammar_epoch),
-        ("rust", legacy.rs_grammar_epoch),
+        ("python", py_grammar_epoch),
+        ("typescript", ts_grammar_epoch),
+        ("javascript", js_grammar_epoch),
+        ("rust", rs_grammar_epoch),
     ] {
         if let Some(&mapped) = epochs.get(lang) {
             if mapped != legacy_val {
@@ -267,6 +270,19 @@ fn validate_legacy_vs_grammar_epochs(
         }
     }
     Ok(())
+}
+
+fn validate_legacy_vs_grammar_epochs(
+    legacy: &IrCacheMetaRow,
+    epochs: &BTreeMap<String, u32>,
+) -> Result<(), IrCacheDbError> {
+    validate_legacy_grammar_columns(
+        legacy.py_grammar_epoch,
+        legacy.ts_grammar_epoch,
+        legacy.js_grammar_epoch,
+        legacy.rs_grammar_epoch,
+        epochs,
+    )
 }
 
 /// Authoritative Schema v2 grammar-epoch metadata consistency digest (lowercase 64-char BLAKE3-256 hex).
@@ -1234,13 +1250,21 @@ impl<'g> IrCacheDb<'g> {
             .get(17)
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
-        // Validate canonical grammar-epoch metadata & digest BEFORE reading any BLOBs into memory.
+        // Validate canonical grammar-epoch metadata, digest, and legacy column consistency
+        // strictly BEFORE community_state_blob cap checks or BLOB materialization.
         let grammar_epochs = parse_canonical_grammar_epochs(&grammar_epochs_json)?;
         validate_grammar_epochs_digest(
             &worktree_id,
             &grammar_epochs_json,
             &grammar_epochs_blake3,
             "cache_meta.grammar_epochs_blake3",
+        )?;
+        validate_legacy_grammar_columns(
+            py_grammar_epoch,
+            ts_grammar_epoch,
+            js_grammar_epoch,
+            rs_grammar_epoch,
+            &grammar_epochs,
         )?;
 
         let comm_len: Option<i64> = row
@@ -1324,7 +1348,6 @@ impl<'g> IrCacheDb<'g> {
         drop(meta_rows);
         drop(meta_stmt);
 
-        validate_legacy_vs_grammar_epochs(&meta, &grammar_epochs)?;
         let meta_v2 = IrCacheMetaV2 {
             legacy: meta,
             grammar_epochs,
@@ -2398,6 +2421,80 @@ mod reset_probe_classification_tests {
                 matches!(db.load_snapshot(), Err(IrCacheDbError::InvalidMetadata(_))),
                 "load_snapshot must reject '{sql}'"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_v2_legacy_grammar_column_validated_before_community_blob_materialization() {
+        use super::*;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_blob_order").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+
+        let mut snap = make_valid_v2_snapshot("wt_blob_order", 4);
+        snap.meta.legacy.community_state_blake3 = "22".repeat(32);
+        snap.meta.legacy.community_state_blob = Some(vec![0x5Au8; 128]);
+
+        {
+            let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db.write_snapshot_v2(&snap, &guard).unwrap();
+        }
+
+        // 1. Valid metadata still enforces max_blob_bytes cap on community_state_blob.
+        let tight = IrCacheLimits {
+            max_blob_bytes: 32,
+            ..IrCacheLimits::default()
+        };
+        {
+            let db_tight = IrCacheDb::open_existing(&layout, tight, &guard).unwrap().unwrap();
+            assert!(matches!(
+                db_tight.load_snapshot_v2(),
+                Err(IrCacheDbError::CapExceeded(_))
+            ));
+        }
+
+        // 2. Legacy grammar column drift (with valid canonical JSON + digest) must return
+        // InvalidMetadata BEFORE the community_state_blob length cap check is reached.
+        {
+            let raw = Connection::open(&layout.ir_cache_file).unwrap();
+            raw.execute_batch("UPDATE cache_meta SET py_grammar_epoch = 2 WHERE id = 1;")
+                .unwrap();
+        }
+        {
+            let db_tight = IrCacheDb::open_existing(&layout, tight, &guard).unwrap().unwrap();
+            assert!(matches!(
+                db_tight.load_snapshot_v2(),
+                Err(IrCacheDbError::InvalidMetadata(_))
+            ));
+            assert!(matches!(
+                db_tight.load_snapshot(),
+                Err(IrCacheDbError::InvalidMetadata(_))
+            ));
+        }
+
+        // 3. Even if community_state_blob has an invalid SQLite type (INTEGER), legacy column
+        // validation runs before row.get(14) materialization so InvalidMetadata is returned.
+        {
+            let raw = Connection::open(&layout.ir_cache_file).unwrap();
+            raw.execute_batch("UPDATE cache_meta SET community_state_blob = 12345 WHERE id = 1;")
+                .unwrap();
+        }
+        {
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                db.load_snapshot_v2(),
+                Err(IrCacheDbError::InvalidMetadata(_))
+            ));
+            assert!(matches!(
+                db.load_snapshot(),
+                Err(IrCacheDbError::InvalidMetadata(_))
+            ));
         }
     }
 }
