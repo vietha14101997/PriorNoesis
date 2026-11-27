@@ -4,11 +4,13 @@
 
 | Revision Role | Git Commit SHA / Identifier | Tree / Artifact Binding |
 | :--- | :--- | :--- |
-| **Source Production Candidate Revision** | `f4d41bce23c755d03cedcf1a99bb2b803594c19d` | `tree: 64a0180a11f9b2741fa3860dccf73386dd4bb3aa` |
-| **Gate Implementation Revision (Commit 1)** | `890b8c680f03c93fea723b8ba1bc14ea6026a30d` | `scripts/run_phase2a6_gate.sh` (`sha256: ebfe3c62fcd09f8f4d02879943c64c3b4772b6a6a5c220cae0e698e5a2910b6f`) |
-| **Final Evidence Revision (Commit 2)** | Direct child of Gate Implementation Revision containing the 4 Stage G files | Recorded in external `evidence_manifest.json` post-commit |
+| **Source Production Candidate Revision (WS5-Benchmarked)** | `f4d41bce23c755d03cedcf1a99bb2b803594c19d` | `tree: 64a0180a11f9b2741fa3860dccf73386dd4bb3aa` |
+| **Original Checkpoint F Gate Revision** | `890b8c680f03c93fea723b8ba1bc14ea6026a30d` | `scripts/run_phase2a6_gate.sh` (`sha256: ebfe3c62fcd09f8f4d02879943c64c3b4772b6a6a5c220cae0e698e5a2910b6f`) |
+| **Original Checkpoint F Evidence Revision** | `d9612f90412d85f7d326ef0889c085d43b31a3f5` | `checkpoint_f_final_evidence.zip` (`sha256: 9c31527ed2f00d1a91faac2318f18bc20e1a23cb92a5a0b02ac3593cc591a0ef`) |
+| **Option A W7 Closure Revision (Comparator + Gate)** | `cdbfd79cebf9a72f9897dbd128d87f1663f689c4` | `evaluate_tier1a_parity.py` (`eb319f36...`), `run_phase2a6_gate.sh` (`55eeb539...`) — post-WS5 presentation/error closure only; NOT the benchmarked production revision |
+| **Final Corrected Evidence Revision** | Direct child of `cdbfd79cebf9a72f9897dbd128d87f1663f689c4` | Errata + targeted W7 closure records; recorded in `checkpoint_f_w7_closure_and_errata_evidence.zip` |
 | **Frozen Historical Baseline (`v2.0-phase2a5-accepted`)** | `009bca3c5253bde86a0b62bda35f98b828e3a55c` | `tree: 84b217cabfc73ae8a7a5cd12c599b6c4cbe236c7`; evidence `d0a7b21894c859fa21e8644f51e4a9e4475e1ec8` |
-| **`v2.0-phase2a6-accepted` Tag Status** | **NOT CREATED** | Deferred pending independent review & final Owner acceptance |
+| **`v2.0-phase2a6-accepted` Proposed Tag Target** | `f4d41bce23c755d03cedcf1a99bb2b803594c19d` (**NOT CREATED**) | Deferred pending independent review & final Owner acceptance; cites gate `890b8c6`, original evidence `d9612f9`, W7 closure `cdbfd79`, and final evidence revision |
 
 ## 2. Historical Annotated Tag Reconciliation (Read-Only)
 
@@ -17,12 +19,12 @@
 | `v2.0-phase2a1-accepted` | `401474af8b8bfb7840fa60da52ecc0f6dab62517` | `9c06a2ff3e6e8c3a7bd21243793dabc32bb1471f` | `63940c15474b02f06a39d06de0e6ad28d260da34` |
 | `v2.0-phase2a2-accepted` | `a67dd64192e0c761edf09ac321a9a62364956380` | `611048678f966fdbcd0aeffba066e88b0a6091db` | `919fae9b1fad2e395eec29b2e11e62ac68e2acfb` |
 | `v2.0-phase2a3-accepted` | `b38eee8eab5f32e6f7662eab56f014d36401a3b1` | `92c0855731a88977079642dd24bea952c62c09a5` | `5454f0da933513a4a074a323eded50ce951283fc` |
-| `v2.0-phase2a4-accepted` | `020f2bf4f51459b732acfc45d5f98b828e3d73e9` | `84d40823c0f371eb79ea1dd521e2165904ff86c0` | `02e479258809435dcf5836e3c01ff9229f4d0cdf` |
+| `v2.0-phase2a4-accepted` | `020f2bf4f51459b732acfc45d5f028671b3d73e9` | `84d40823c0f371eb79ea1dd521e2165904ff86c0` | `02e479258809435dcf5836e3c01ff9229f4d0cdf` |
 | `v2.0-phase2a5-accepted` | `b10ee4a1b6e45cb15f197aea5f7de944fc818dd9` | `009bca3c5253bde86a0b62bda35f98b828e3a55c` | `d0a7b21894c859fa21e8644f51e4a9e4475e1ec8` |
 
 ## 3. Checkpoint F 13-Section Gate Execution Summary (`13/13 PASS`, Exit `0`)
 
-- **Gate Run:** Single complete offline execution (`JEV_REQUIRE_EXTERNAL_FIXTURES=1`) on `890b8c680f03c93fea723b8ba1bc14ea6026a30d`.
+- **Gate Run & Execution History (F-V05):** An early gate attempt on `46133a8801ee5d46c4e24997abafca656af949d4` stopped in `[1/13] S01_TAGS_AND_LINEAGE` (`exit 1`) due to a typo in the expected `v2.0-phase2a4-accepted` tag object SHA (`020f2bf4f51459b732acfc45d5f98b828e3d73e9` vs actual `020f2bf4f51459b732acfc45d5f028671b3d73e9`). The original full `tests/verification/phase2a6_gate_log.txt` from that failed `46133a8` attempt was overwritten by the subsequent `890b8c6` run and is unavailable (not reconstructed); surviving step 3060 (`1,074 B` terminal FAIL JSON, `stderr=0 B`) and step 3062 (`tail -n 30`) captures are archived in `checkpoint_f_w7_closure_and_errata_evidence.zip`. After amending Commit 1 to `890b8c680f03c93fea723b8ba1bc14ea6026a30d`, the gate completed one full `13/13 PASS` offline execution (`JEV_REQUIRE_EXTERNAL_FIXTURES=1`).
 - **Executed Commands:** 39 commands logged in `gate_command_manifest.jsonl`, all exited `0`.
 - **W7 Terminal Output:** `stdout = 438 B`, `stderr = 0 B`, `combined = 438 B` (`<= 4,096 B`), `host_measured_tokens = null`.
 - **D2 Mandatory vs Diagnostic Boundary:** Mandatory gates `C01`–`C16`, `C18`, `C24`–`C27` all `PASS`; accepted unsupported-target diagnostics `C17`, `C19`–`C23` remain documented non-mandatory boundary diagnostics from WS4-D2.
@@ -127,19 +129,28 @@ test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.50s
 ```
 
-## 4. `W7` Hard Output-Byte & Pagination Measurements (`P2A6-T43`–`T45`)
+## 4. `W7` Hard Output-Byte, Pagination & Option A Closure (`P2A6-T43`–`T45`)
+
+- **W7 Status:** **CLOSED** (`cdbfd79cebf9a72f9897dbd128d87f1663f689c4`, Option A).
+- **Pre-Fix Defect & Remediation:** Original `expand_deviations()` truncated only `rec["item"]` (`<= 1,024 B`) rather than the complete serialized JSON record (emitting `1,083 B`–`5,085 B` records and `5,174 B` pages on oversized `evidence` fields), `emit_bounded()` could emit invalid JSON when raw-clipping oversized strings, and missing/malformed CLI inputs emitted raw tracebacks to `stderr`. Option A replaced raw clipping with JSON-escaped byte budgeting (`bound_deviation_record` `<= 1,024 B` full serialized record, `expand_deviations` `<= 4,096 B` exact page incl. `\n` across all records including first, `BoundedArgumentParser` + `main()` JSON errors, and strengthened self-test #7 + gate Section 12).
+- **Boundary Clarification:** Observed compliance covers all controlled gate, comparator, and CLI paths; no universal guarantee is claimed over failures outside program control (e.g., shell startup or OS signal termination).
+- **14 Authoritative Parity Reports:** Recomputed via `cargo test --offline -p jev-graph --features tier1a-langs --test phase2a6_parity`; **14/14 byte-identical** to `checkpoint_f_final_evidence.zip` (`evidence_checkpoint_f/raw/parity/*.json`).
 
 | Probe / Target | Exit | `stdout` (B) | `stderr` (B) | Combined (B) | `<= 4,096 B` | `host_measured_tokens` |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
-| Final Gate (`PASS`) | 0 | 438 | 0 | 438 | PASS | `null` |
-| Failure Probe A (missing `--ws5-zip`) | 1 | 1137 | 0 | 1137 | PASS | `null` |
-| Failure Probe B (invalid CLI flag) | 2 | 276 | 0 | 276 | PASS | `null` |
-| `evaluate_tier1a_parity.py --self-test` | 0 | 217 | 0 | 217 | PASS | `null` |
-| `--expand-deviations --limit 20` | 0 | 3912 | 0 | 3912 | PASS | — |
-| `--expand-deviations --limit 999` (clamped `50`) | 0 | 3912 | 0 | 3912 | PASS | — |
+| Final Gate (`PASS`, `890b8c6`) | 0 | 438 | 0 | 438 | PASS | `null` |
+| Gate Failure Probe A (missing `--ws5-zip`) | 1 | 1137 | 0 | 1137 | PASS | `null` |
+| Gate Failure Probe B (invalid CLI flag) | 2 | 276 | 0 | 276 | PASS | `null` |
+| `evaluate_tier1a_parity.py --self-test` (Option A) | 0 | 217 | 0 | 217 | PASS | `null` |
+| `--expand-deviations --limit 20` (live ledger) | 0 | 3928 | 0 | 3928 | PASS | — |
+| `--expand-deviations --limit 999` (clamped `50`) | 0 | 3928 | 0 | 3928 | PASS | — |
+| Oversized `5,000 B` `evidence` first record (Option A) | 0 | 1094 | 0 | 1094 | PASS (`rec<=1024B`) | — |
+| Missing `--ledger` / Malformed JSON / Invalid Flag | 1/1/2 | <=260 | 0 | <=260 | PASS (valid JSON) | `null` |
 
 ## 5. Immutable WS5 Performance Evidence & Separate Owner Disposition
 
+- **Authoritative Acceptance Path:** Accepted WS5 disposable scratch harness (`d3_closure_baseline_009bca3c.patch` + `d3_closure_candidate_f4d41bc.patch`) + Option B verifier (`verify_ws5_results.py`). Legacy `bench_phase2a6.rs` accounting is NOT used.
+- **Archived WS5 Terminal Outputs (No Rerun):** `ws5_baseline_attempt1.log` (`39 B`, `BENCH_WS5_BASELINE_OK warmup=3 runs=20`), `ws5_candidate_attempt1.log` (`40 B`, `BENCH_WS5_CANDIDATE_OK warmup=3 runs=20`), `verify_ws5_option_b_attempt1.log` (`69 B`, `VALID_EVIDENCE_GATE_FAIL`), `verify_ws5_attempt1.log` (`62 B`, preserved `INVALID_EVIDENCE`), `verifier_option_b_regression_attempt2.log` (`49 B`, `61/61 PASS`), `audit_safeguards_attempt1.log` (`434 B`).
 - **Immutable WS5 Evidence ZIP:** `ws5_final_acceptance_evidence.zip` (`sha256: e2f878f1fe6653950943ba0f9912ef14b3b980eebb324ea14898ced2dbfa6f8a`), **NO WS5 rerun performed**.
 - **Raw Experimental Verdict (Preserved Unmodified):** `VALID_EVIDENCE_GATE_FAIL` (`8/11` top-level gates PASS; `27/31` subgates PASS; `157` raw 20-sample distributions reconciled).
 - **Separate Owner Performance Disposition:** `PERFORMANCE_ACCEPTED_WITH_EXPLICIT_EXCEPTIONS` covering the 4 documented exceptions:
@@ -152,10 +163,12 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 - **Immutable MEM-01 Diagnostic ZIP:** `ws4_mem01_final_diagnostic_evidence.zip` (`sha256: 381dc92fdbf64cbd30705c35f11ad337546b930f6e2d9ba8ac48371e85c398d6`), 30 runs / 2,400 operations / 8,542 attempt records; `30/30` DB integrity & committed-operation shard inventory OK.
 - **Classification:** `PRE_WS2_FAILURE_CLASS_REPRODUCED — EXACT_CAUSAL_ATTRIBUTION_UNRESOLVED`.
-- **Observed CAS Exhaustion:** Arm A (`009bca3c`) `2/10`; Arm B (`f4d41bc`) `0/10` (corrected narrative IQR matching archived vectors: max retries IQR `3.0`, total retries IQR `22.0`); Arm C (`jitter salt`) `5/10` (**REJECTED** for production).
+- **Observed CAS Exhaustion (F-V04 Corrected Revision Labels):** Arm A (`98565ac841cdd9f43f5ba71ba6b97d2597221311`) `2/10`; Arm B (`6aaa7da62c7ee43e866d31f07a6ab9b387c99059`) `0/10` (corrected narrative IQR matching archived vectors: max retries IQR `3.0`, total retries IQR `22.0`); Arm C (`6aaa7da62c7ee43e866d31f07a6ab9b387c99059` + rejected disposable jitter intervention) `5/10` (**REJECTED** for production).
 - **Separate Owner Reliability Disposition:** `MEM01_RISK_ACCEPTED_DEFERRED_REMEDIATION` — explicit CAS exhaustion under concurrent same-store writes accepted with failed operations reported as errors; Memory write-fairness remediation deferred to a separate workstream. This is NOT a claim that MEM-01 is fixed.
 
-## 7. Unresolved Finding Inventory & Carry-Forward Deferrals
+## 7. Unresolved Finding Inventory, Final Dispositions & Carry-Forward Deferrals
+
+- **Final Dispositions Preserved:** `CHECKPOINT_F_VERIFICATION_PASS`, `PERFORMANCE_ACCEPTED_WITH_EXPLICIT_EXCEPTIONS`, `MEM01_RISK_ACCEPTED_DEFERRED_REMEDIATION`, immutable raw WS5 `VALID_EVIDENCE_GATE_FAIL`, `W7: CLOSED` (Option A).
 
 - **MEM-01 (`UNRESOLVED_ATTRIBUTION` / `MEM01_RISK_ACCEPTED_DEFERRED_REMEDIATION`):** Remains open as an underlying reliability issue with scoped Owner risk acceptance; deferred to separate workstream.
 - **Performance Exceptions (`PERFORMANCE_ACCEPTED_WITH_EXPLICIT_EXCEPTIONS`):** 4 raw FAILs (`M02`, `M04a`, `M11 python_auth`, `M11 synthetic_150_polyglot`) preserved in `benchmarks/phase2a6_results.json`.

@@ -54548,11 +54548,13 @@
         "integrity_ok_runs": 30,
         "shard_count_match_runs": 30,
         "cas_exhaustion_by_arm": {
-          "Arm_A_009bca3c": {
+          "Arm_A_98565ac841cdd9f43f5ba71ba6b97d2597221311": {
+            "commit_sha": "98565ac841cdd9f43f5ba71ba6b97d2597221311",
             "failed_runs": 2,
             "runs": 10
           },
-          "Arm_B_f4d41bc": {
+          "Arm_B_6aaa7da62c7ee43e866d31f07a6ab9b387c99059": {
+            "commit_sha": "6aaa7da62c7ee43e866d31f07a6ab9b387c99059",
             "failed_runs": 0,
             "runs": 10,
             "max_cas_retries_median": 13.0,
@@ -54560,7 +54562,9 @@
             "total_cas_retries_median": 199.0,
             "total_cas_retries_iqr_corrected": 22.0
           },
-          "Arm_C_jitter_salt_rejected": {
+          "Arm_C_6aaa7da62c7ee43e866d31f07a6ab9b387c99059_jitter_salt_rejected": {
+            "base_commit_sha": "6aaa7da62c7ee43e866d31f07a6ab9b387c99059",
+            "intervention": "Arm B plus rejected disposable jitter intervention",
             "failed_runs": 5,
             "runs": 10
           }
