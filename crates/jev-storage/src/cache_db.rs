@@ -453,7 +453,7 @@ impl CacheDb {
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
-                    r.get::<_, u64>(1)?,
+                    r.get::<_, i64>(1)?.max(0) as u64,
                     r.get::<_, String>(2)?,
                 ))
             })
