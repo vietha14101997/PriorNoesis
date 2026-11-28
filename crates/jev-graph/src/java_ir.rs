@@ -1381,9 +1381,14 @@ fn collect_static_class_hierarchy_bfs(
             continue;
         };
         if let Some(specs) = model.heritage_by_owner.get(&cur) {
+            let mut extends_count = 0usize;
             for h in specs {
                 if h.kind != JavaHeritageKind::ExtendsClass {
                     continue;
+                }
+                extends_count += 1;
+                if extends_count > 1 {
+                    discovery_complete = false;
                 }
                 let raw_t = h.target_type.split('<').next().unwrap_or(&h.target_type).trim();
                 let enc = enclosing_qname_prefixes(&h.owner_qualified_name);
@@ -1393,6 +1398,7 @@ fn collect_static_class_hierarchy_bfs(
                             discovery_complete = false;
                         }
                         let next_id = te.id();
+                        deps.insert(next_id.file_path.clone());
                         if visited.insert(next_id.clone()) {
                             order.push(next_id.clone());
                             queue.push_back(next_id);
@@ -1409,6 +1415,7 @@ fn collect_static_class_hierarchy_bfs(
     (order, discovery_complete)
 }
 
+#[derive(Clone, Copy)]
 enum MemberAccessContext<'a> {
     SelfOrSuper { self_id: &'a TypeIdentity },
     StaticMember,
@@ -1667,6 +1674,75 @@ fn prune_proven_static_hiding<'a>(
         }
     }
     out
+}
+
+fn is_static_member_inherited_along_chain(
+    model: &JavaWorkspaceModel,
+    chain: &[TypeIdentity],
+    owner_idx: usize,
+    member: &CallableEntry,
+) -> bool {
+    if owner_idx == 0 {
+        return true;
+    }
+    match member.sym.modifiers.visibility {
+        JavaVisibility::Private => false,
+        JavaVisibility::Public | JavaVisibility::Protected => true,
+        JavaVisibility::PackagePrivate => chain[..owner_idx].iter().all(|sub_id| {
+            model.files_by_path.get(&sub_id.file_path).is_some_and(|f| {
+                f.ext.package_name == member.package_name
+                    && f.root.module_root == member.root.module_root
+            })
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_eligible_inherited_static_methods<'a>(
+    model: &'a JavaWorkspaceModel,
+    chain: &[TypeIdentity],
+    method_name: &str,
+    parsed: &JavaParsedFile,
+    owner_top: &str,
+    enclosing_supers: &[(TypeIdentity, BTreeSet<TypeIdentity>)],
+    access_ctx: MemberAccessContext<'_>,
+    deps: &mut BTreeSet<String>,
+    waiters: &mut BTreeSet<String>,
+) -> Vec<&'a CallableEntry> {
+    let mut raw = Vec::new();
+    for (idx, st) in chain.iter().enumerate() {
+        if let Some(list) = model
+            .callables_by_owner
+            .get(&(st.clone(), method_name.to_string()))
+        {
+            for c in list {
+                if c.sym.kind == "method"
+                    && c.sym.modifiers.is_static
+                    && is_static_member_inherited_along_chain(model, chain, idx, c)
+                {
+                    deps.insert(c.file_path.clone());
+                    raw.push(c);
+                }
+            }
+        }
+    }
+    prune_proven_static_hiding(model, chain, raw, deps, waiters)
+        .into_iter()
+        .filter(|c| {
+            check_member_accessibility(
+                parsed,
+                owner_top,
+                enclosing_supers,
+                access_ctx,
+                c.sym.modifiers.visibility,
+                c.sym.modifiers.is_static,
+                &c.top_level_owner,
+                &c.owner_id(),
+                c.package_name.as_deref(),
+                &c.root,
+            )
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2595,38 +2671,31 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                 if !disc_ok || !static_disc_ok {
                                     discovery_complete = false;
                                 }
-                                let static_chain_set: BTreeSet<&TypeIdentity> =
-                                    static_chain.iter().collect();
                                 let mut raw_inst_cands = Vec::new();
-                                let mut raw_stat_cands = Vec::new();
-                                for st in &supers {
-                                    if let Some(list) =
-                                        model.callables_by_owner.get(&(st.clone(), method_name.clone()))
-                                    {
-                                        for c in list {
-                                            if c.sym.kind == "method"
-                                                && check_member_accessibility(
-                                                    parsed,
-                                                    owner_top,
-                                                    &enclosing_supers,
-                                                    MemberAccessContext::SelfOrSuper {
-                                                        self_id: &enc_id,
-                                                    },
-                                                    c.sym.modifiers.visibility,
-                                                    c.sym.modifiers.is_static,
-                                                    &c.top_level_owner,
-                                                    &c.owner_id(),
-                                                    c.package_name.as_deref(),
-                                                    &c.root,
-                                                )
-                                                && (!be.is_static || c.sym.modifiers.is_static)
-                                            {
-                                                if c.sym.modifiers.is_static {
-                                                    if static_chain_set.contains(&c.owner_id()) {
-                                                        deps.insert(c.file_path.clone());
-                                                        raw_stat_cands.push(c);
-                                                    }
-                                                } else {
+                                if !be.is_static {
+                                    for st in &supers {
+                                        if let Some(list) = model
+                                            .callables_by_owner
+                                            .get(&(st.clone(), method_name.clone()))
+                                        {
+                                            for c in list {
+                                                if c.sym.kind == "method"
+                                                    && !c.sym.modifiers.is_static
+                                                    && check_member_accessibility(
+                                                        parsed,
+                                                        owner_top,
+                                                        &enclosing_supers,
+                                                        MemberAccessContext::SelfOrSuper {
+                                                            self_id: &enc_id,
+                                                        },
+                                                        c.sym.modifiers.visibility,
+                                                        c.sym.modifiers.is_static,
+                                                        &c.top_level_owner,
+                                                        &c.owner_id(),
+                                                        c.package_name.as_deref(),
+                                                        &c.root,
+                                                    )
+                                                {
                                                     deps.insert(c.file_path.clone());
                                                     raw_inst_cands.push(c);
                                                 }
@@ -2640,10 +2709,14 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     &mut deps,
                                     &mut waiters,
                                 );
-                                let stat_cands = prune_proven_static_hiding(
+                                let stat_cands = collect_eligible_inherited_static_methods(
                                     model,
                                     &static_chain,
-                                    raw_stat_cands,
+                                    method_name,
+                                    parsed,
+                                    owner_top,
+                                    &enclosing_supers,
+                                    MemberAccessContext::SelfOrSuper { self_id: &enc_id },
                                     &mut deps,
                                     &mut waiters,
                                 );
@@ -2692,40 +2765,15 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                     if !disc_ok {
                                                         discovery_complete = false;
                                                     } else {
-                                                        let mut raw = Vec::new();
-                                                        for st in &chain {
-                                                            if let Some(list) =
-                                                                model.callables_by_owner.get(&(
-                                                                    st.clone(),
-                                                                    mname.to_string(),
-                                                                ))
-                                                            {
-                                                                for c in list {
-                                                                    if c.sym.modifiers.is_static
-                                                                        && check_member_accessibility(
-                                                                            parsed,
-                                                                            owner_top,
-                                                                            &enclosing_supers,
-                                                                            MemberAccessContext::StaticMember,
-                                                                            c.sym.modifiers.visibility,
-                                                                            c.sym.modifiers.is_static,
-                                                                            &c.top_level_owner,
-                                                                            &c.owner_id(),
-                                                                            c.package_name.as_deref(),
-                                                                            &c.root,
-                                                                        )
-                                                                    {
-                                                                        deps.insert(c.file_path.clone());
-                                                                        raw.push(c);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
                                                         single_static_cands.extend(
-                                                            prune_proven_static_hiding(
+                                                            collect_eligible_inherited_static_methods(
                                                                 model,
                                                                 &chain,
-                                                                raw,
+                                                                mname,
+                                                                parsed,
+                                                                owner_top,
+                                                                &enclosing_supers,
+                                                                MemberAccessContext::StaticMember,
                                                                 &mut deps,
                                                                 &mut waiters,
                                                             ),
@@ -2786,36 +2834,14 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                             if !disc_ok {
                                                 discovery_complete = false;
                                             } else {
-                                                let mut raw = Vec::new();
-                                                for st in &chain {
-                                                    if let Some(list) = model.callables_by_owner.get(
-                                                        &(st.clone(), method_name.clone()),
-                                                    ) {
-                                                        for c in list {
-                                                            if c.sym.modifiers.is_static
-                                                                && check_member_accessibility(
-                                                                    parsed,
-                                                                    owner_top,
-                                                                    &enclosing_supers,
-                                                                    MemberAccessContext::StaticMember,
-                                                                    c.sym.modifiers.visibility,
-                                                                    c.sym.modifiers.is_static,
-                                                                    &c.top_level_owner,
-                                                                    &c.owner_id(),
-                                                                    c.package_name.as_deref(),
-                                                                    &c.root,
-                                                                )
-                                                            {
-                                                                deps.insert(c.file_path.clone());
-                                                                raw.push(c);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                for c in prune_proven_static_hiding(
+                                                for c in collect_eligible_inherited_static_methods(
                                                     model,
                                                     &chain,
-                                                    raw,
+                                                    method_name,
+                                                    parsed,
+                                                    owner_top,
+                                                    &enclosing_supers,
+                                                    MemberAccessContext::StaticMember,
                                                     &mut deps,
                                                     &mut waiters,
                                                 ) {
@@ -2915,16 +2941,14 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     &mut waiters,
                                 );
                             discovery_complete = disc_ok && static_disc_ok;
-                            let static_chain_set: BTreeSet<&TypeIdentity> =
-                                static_chain.iter().collect();
                             let mut raw_inst_cands = Vec::new();
-                            let mut raw_stat_cands = Vec::new();
                             for st in &supers {
                                 if let Some(list) =
                                     model.callables_by_owner.get(&(st.clone(), method_name.clone()))
                                 {
                                     for c in list {
                                         if c.sym.kind == "method"
+                                            && !c.sym.modifiers.is_static
                                             && check_member_accessibility(
                                                 parsed,
                                                 owner_top,
@@ -2940,15 +2964,8 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                 &c.root,
                                             )
                                         {
-                                            if c.sym.modifiers.is_static {
-                                                if static_chain_set.contains(&c.owner_id()) {
-                                                    deps.insert(c.file_path.clone());
-                                                    raw_stat_cands.push(c);
-                                                }
-                                            } else {
-                                                deps.insert(c.file_path.clone());
-                                                raw_inst_cands.push(c);
-                                            }
+                                            deps.insert(c.file_path.clone());
+                                            raw_inst_cands.push(c);
                                         }
                                     }
                                 }
@@ -2959,10 +2976,14 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                 &mut deps,
                                 &mut waiters,
                             );
-                            cands.extend(prune_proven_static_hiding(
+                            cands.extend(collect_eligible_inherited_static_methods(
                                 model,
                                 &static_chain,
-                                raw_stat_cands,
+                                method_name,
+                                parsed,
+                                owner_top,
+                                &enclosing_supers,
+                                MemberAccessContext::SelfOrSuper { self_id: &enc_id },
                                 &mut deps,
                                 &mut waiters,
                             ));
@@ -3107,37 +3128,14 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                             &mut waiters,
                                         );
                                         discovery_complete = disc_ok;
-                                        let mut raw = Vec::new();
-                                        for st in &chain {
-                                            if let Some(list) = model
-                                                .callables_by_owner
-                                                .get(&(st.clone(), method_name.clone()))
-                                            {
-                                                for c in list {
-                                                    if c.sym.modifiers.is_static
-                                                        && check_member_accessibility(
-                                                            parsed,
-                                                            owner_top,
-                                                            &enclosing_supers,
-                                                            MemberAccessContext::StaticMember,
-                                                            c.sym.modifiers.visibility,
-                                                            c.sym.modifiers.is_static,
-                                                            &c.top_level_owner,
-                                                            &c.owner_id(),
-                                                            c.package_name.as_deref(),
-                                                            &c.root,
-                                                        )
-                                                    {
-                                                        deps.insert(c.file_path.clone());
-                                                        raw.push(c);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        cands = prune_proven_static_hiding(
+                                        cands = collect_eligible_inherited_static_methods(
                                             model,
                                             &chain,
-                                            raw,
+                                            method_name,
+                                            parsed,
+                                            owner_top,
+                                            &enclosing_supers,
+                                            MemberAccessContext::StaticMember,
                                             &mut deps,
                                             &mut waiters,
                                         );

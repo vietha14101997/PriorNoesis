@@ -31,8 +31,30 @@ pub fn java_parse_stats() -> JavaParseStats {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static JAVA_THREAD_PARSER_INITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static JAVA_THREAD_FILE_PARSE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_java_thread_parse_stats() {
+    JAVA_THREAD_PARSER_INITS.with(|c| c.set(0));
+    JAVA_THREAD_FILE_PARSE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn java_thread_parse_stats() -> JavaParseStats {
+    JavaParseStats {
+        parser_inits: JAVA_THREAD_PARSER_INITS.with(|c| c.get()),
+        file_parse_calls: JAVA_THREAD_FILE_PARSE_CALLS.with(|c| c.get()),
+    }
+}
+
 pub fn new_java_parser() -> Option<Parser> {
     JAVA_PARSER_INITS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    JAVA_THREAD_PARSER_INITS.with(|c| c.set(c.get() + 1));
     let mut parser = Parser::new();
     let lang_obj = tree_sitter_java::LANGUAGE.into();
     parser.set_language(&lang_obj).ok()?;
@@ -2133,6 +2155,8 @@ pub fn extract_java_file_with_parser(
 
     let tree: Option<Tree> = parser_opt.and_then(|p| {
         JAVA_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        JAVA_THREAD_FILE_PARSE_CALLS.with(|c| c.set(c.get() + 1));
         p.parse(source_bytes, None)
     });
 
@@ -2521,14 +2545,10 @@ pub fn extract_java_file_with_parser(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static JAVA_PARSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn p2b2_ja_parser_reuse_and_varargs_array_equivalence() {
-        let _guard = JAVA_PARSE_TEST_LOCK.lock().unwrap();
-        reset_java_parse_stats();
+        reset_java_thread_parse_stats();
         let mut parser = new_java_parser().unwrap();
         let s1 = b"package p; class A { void f(String... xs) {} }\n";
         let s2 = b"package p; class A { void f(String[] xs) {} }\n";
@@ -2537,7 +2557,7 @@ mod tests {
         let e1 = extract_java_file_with_parser(Some(&mut parser), "A.java", s1);
         let e2 = extract_java_file_with_parser(Some(&mut parser), "A.java", s2);
         let e3 = extract_java_file_with_parser(Some(&mut parser), "A.java", s3);
-        let st = java_parse_stats();
+        let st = java_thread_parse_stats();
         assert_eq!(st.parser_inits, 1);
         assert_eq!(st.file_parse_calls, 3);
 
@@ -2556,7 +2576,6 @@ mod tests {
 
     #[test]
     fn p2b2_ja_receiver_param_and_no_synthetic_ctor() {
-        let _guard = JAVA_PARSE_TEST_LOCK.lock().unwrap();
         let src = b"package p; class Plain { void m(Plain this, int x) {} }\n";
         let ext = extract_java_file("Plain.java", src);
         assert!(ext.symbols.iter().all(|s| s.kind != "constructor"));
@@ -2566,7 +2585,6 @@ mod tests {
 
     #[test]
     fn p2b2_ja_module_info_and_package_info() {
-        let _guard = JAVA_PARSE_TEST_LOCK.lock().unwrap();
         let mod_src = b"open module com.acme.demo {\n  requires transitive com.acme.base;\n  exports com.acme.api to com.acme.client;\n}\n";
         let mod_ext = extract_java_file("src/main/java/module-info.java", mod_src);
         assert!(mod_ext.is_module_info);
@@ -2587,7 +2605,6 @@ mod tests {
 
     #[test]
     fn p2b2_ja_r01_dimensions_ignore_comment_and_annotation_brackets() {
-        let _guard = JAVA_PARSE_TEST_LOCK.lock().unwrap();
         let comment_1 = b"package p; class D { void f(String /* [ ] [ */ [] xs) {} }\n";
         let comment_2 = b"package p; class D { void f(String [] /* [ ] */ [] xs) {} }\n";
         let annot_1 = b"package p; class D { void f(String @Tag(\"[0][1]\") [] xs) {} }\n";
@@ -2631,5 +2648,42 @@ mod tests {
         let s_pwc = get_f(plain_with_comment);
         assert_eq!(s_pwc.key, s_pl.key);
         assert_eq!(s_pwc.fingerprint, s_pl.fingerprint);
+    }
+
+    #[test]
+    fn p2b2_ja_thread_local_parse_stats_isolated_under_concurrency() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_parses = Arc::new(AtomicU64::new(0));
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let stop_c = Arc::clone(&stop);
+            let wp_c = Arc::clone(&worker_parses);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar_c.wait();
+                while !stop_c.load(Ordering::Relaxed) {
+                    let _ = extract_java_file("Worker.java", b"package w; class W { void k() {} }\n");
+                    wp_c.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        barrier.wait();
+        reset_java_thread_parse_stats();
+        let mut parser = new_java_parser().unwrap();
+        let _ = extract_java_file_with_parser(Some(&mut parser), "T.java", b"package t; class T { void a() {} }\n");
+        let _ = extract_java_file_with_parser(Some(&mut parser), "T.java", b"package t; class T { void b() {} }\n");
+        let _ = extract_java_file_with_parser(Some(&mut parser), "T.java", b"package t; class T { void c() {} }\n");
+        let st = java_thread_parse_stats();
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(worker_parses.load(Ordering::Relaxed) > 0);
+        assert_eq!(st.parser_inits, 1);
+        assert_eq!(st.file_parse_calls, 3);
     }
 }

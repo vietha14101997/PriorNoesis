@@ -1681,3 +1681,226 @@ fn p2b2_jb_r08_inherited_static_candidate_completeness_controls() {
         "R08: static import on ChildExt with incomplete superclass must fail closed"
     );
 }
+
+#[test]
+fn p2b2_jb_r08_static_inheritance_eligibility_controls() {
+    // R08-E1: Exact frozen control — package-private p.Parent.pick(int) is accessible to p.Use
+    // but NOT inherited by q.Child; Child.pick(1) must resolve to q.Child.pick(long), NEVER Parent.pick(int).
+    let mut e1_srcs = BTreeMap::new();
+    e1_srcs.insert(
+        "p/Parent.java".to_string(),
+        b"package p;\npublic class Parent {\n    static void pick(int x) {}\n}\n".to_vec(),
+    );
+    e1_srcs.insert(
+        "q/Child.java".to_string(),
+        b"package q;\npublic class Child extends p.Parent {\n    public static void pick(long x) {}\n}\n".to_vec(),
+    );
+    e1_srcs.insert(
+        "p/Use.java".to_string(),
+        b"package p;\nimport q.Child;\npublic class Use {\n    void run() {\n        Child.pick(1);\n    }\n}\n".to_vec(),
+    );
+    e1_srcs.insert(
+        "p/UseDirect.java".to_string(),
+        b"package p;\npublic class UseDirect {\n    void run() {\n        Parent.pick(1);\n    }\n}\n".to_vec(),
+    );
+    let g_e1 = JavaGraphBuilder::build_full_from_map(&e1_srcs).unwrap().into_graph();
+    assert!(
+        g_e1.edges.iter().any(|e| {
+            e.src.contains("p/Use.java::Use.run#method")
+                && e.dst.starts_with("q/Child.java::Child.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E1: Child.pick(1) must resolve to q/Child.java::Child.pick(long)"
+    );
+    assert!(
+        !g_e1.edges.iter().any(|e| {
+            e.src.contains("p/Use.java::Use.run#method")
+                && e.dst.contains("Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E1: p.Use Child.pick(1) must NEVER emit Calls to non-inherited p.Parent.pick(int)"
+    );
+    assert!(
+        g_e1.edges.iter().any(|e| {
+            e.src.contains("p/UseDirect.java::UseDirect.run#method")
+                && e.dst.starts_with("p/Parent.java::Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E1 positive: direct Parent.pick(1) from p.UseDirect still resolves to p.Parent.pick(int)"
+    );
+
+    // R08-E2: Transitive broken package-private chain: p.GrandChild extends q.Child extends p.Parent
+    // Implicit lexical, this.pick(1), and GrandChild.pick(1) must all resolve to q.Child.pick(long).
+    let mut e2_srcs = BTreeMap::new();
+    e2_srcs.insert(
+        "p/Parent.java".to_string(),
+        b"package p;\npublic class Parent {\n    static void pick(int x) {}\n}\n".to_vec(),
+    );
+    e2_srcs.insert(
+        "q/Child.java".to_string(),
+        b"package q;\npublic class Child extends p.Parent {\n    public static void pick(long x) {}\n}\n".to_vec(),
+    );
+    e2_srcs.insert(
+        "p/GrandChild.java".to_string(),
+        b"package p;\nimport q.Child;\npublic class GrandChild extends Child {\n    void run() {\n        pick(1);\n        this.pick(1);\n        GrandChild.pick(1);\n    }\n}\n".to_vec(),
+    );
+    let g_e2 = JavaGraphBuilder::build_full_from_map(&e2_srcs).unwrap().into_graph();
+    let e2_child_calls = g_e2
+        .edges
+        .iter()
+        .filter(|e| {
+            e.src.contains("p/GrandChild.java::GrandChild.run#method")
+                && e.dst.starts_with("q/Child.java::Child.pick#method")
+                && e.relation == RelationKind::Calls
+        })
+        .count();
+    assert_eq!(
+        e2_child_calls, 3,
+        "R08-E2: all 3 calls in GrandChild.run() must resolve to q/Child.java::Child.pick(long)"
+    );
+    assert!(
+        !g_e2.edges.iter().any(|e| {
+            e.src.contains("p/GrandChild.java::GrandChild.run#method")
+                && e.dst.contains("Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E2: broken package-private chain must NEVER inherit p.Parent.pick(int)"
+    );
+
+    // R08-E3: Single-static and wildcard-static imports of q.Child from package p
+    let mut e3_srcs = BTreeMap::new();
+    e3_srcs.insert(
+        "p/Parent.java".to_string(),
+        b"package p;\npublic class Parent {\n    static void pick(int x) {}\n}\n".to_vec(),
+    );
+    e3_srcs.insert(
+        "q/Child.java".to_string(),
+        b"package q;\npublic class Child extends p.Parent {\n    public static void pick(long x) {}\n}\n".to_vec(),
+    );
+    e3_srcs.insert(
+        "p/UseSingle.java".to_string(),
+        b"package p;\nimport static q.Child.pick;\npublic class UseSingle {\n    void run() {\n        pick(1);\n    }\n}\n".to_vec(),
+    );
+    e3_srcs.insert(
+        "p/UseWild.java".to_string(),
+        b"package p;\nimport static q.Child.*;\npublic class UseWild {\n    void run() {\n        pick(1);\n    }\n}\n".to_vec(),
+    );
+    let g_e3 = JavaGraphBuilder::build_full_from_map(&e3_srcs).unwrap().into_graph();
+    for caller in ["p/UseSingle.java::UseSingle.run#method", "p/UseWild.java::UseWild.run#method"] {
+        assert!(
+            g_e3.edges.iter().any(|e| {
+                e.src.contains(caller)
+                    && e.dst.starts_with("q/Child.java::Child.pick#method")
+                    && e.relation == RelationKind::Calls
+            }),
+            "R08-E3: {caller} must resolve to q/Child.java::Child.pick(long)"
+        );
+        assert!(
+            !g_e3.edges.iter().any(|e| {
+                e.src.contains(caller)
+                    && e.dst.contains("Parent.pick#method")
+                    && e.relation == RelationKind::Calls
+            }),
+            "R08-E3: {caller} must NEVER resolve to non-inherited p.Parent.pick(int)"
+        );
+    }
+
+    // R08-E4: Private static non-inheritance in sibling nested class within same top-level Outer
+    let mut e4_srcs = BTreeMap::new();
+    e4_srcs.insert(
+        "Outer.java".to_string(),
+        b"public class Outer {\n    static class Parent {\n        private static void pick(int x) {}\n    }\n    static class Child extends Parent {\n        static void pick(long x) {}\n        void run() {\n            pick(1);\n            this.pick(1);\n            Child.pick(1);\n        }\n    }\n}\n".to_vec(),
+    );
+    let g_e4 = JavaGraphBuilder::build_full_from_map(&e4_srcs).unwrap().into_graph();
+    assert!(
+        g_e4.edges.iter().any(|e| {
+            e.src.contains("Outer.Child.run#method")
+                && e.dst.contains("Outer.Child.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E4: Outer.Child.run() must resolve to Outer.Child.pick(long)"
+    );
+    assert!(
+        !g_e4.edges.iter().any(|e| {
+            e.src.contains("Outer.Child.run#method")
+                && e.dst.contains("Outer.Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E4: Outer.Child must NEVER inherit private Outer.Parent.pick(int)"
+    );
+
+    // R08-E5: Protected static inherited cross-package: accessible in package p, inaccessible in package r
+    let mut e5_srcs = BTreeMap::new();
+    e5_srcs.insert(
+        "p/Parent.java".to_string(),
+        b"package p;\npublic class Parent {\n    protected static void pick(int x) {}\n}\n".to_vec(),
+    );
+    e5_srcs.insert(
+        "q/Child.java".to_string(),
+        b"package q;\npublic class Child extends p.Parent {\n    public static void pick(long x) {}\n}\n".to_vec(),
+    );
+    e5_srcs.insert(
+        "p/Use.java".to_string(),
+        b"package p;\nimport q.Child;\npublic class Use {\n    void run() {\n        Child.pick(1);\n    }\n}\n".to_vec(),
+    );
+    e5_srcs.insert(
+        "r/Other.java".to_string(),
+        b"package r;\nimport q.Child;\npublic class Other {\n    void run() {\n        Child.pick(1);\n    }\n}\n".to_vec(),
+    );
+    let g_e5 = JavaGraphBuilder::build_full_from_map(&e5_srcs).unwrap().into_graph();
+    assert!(
+        g_e5.edges.iter().any(|e| {
+            e.src.contains("p/Use.java::Use.run#method")
+                && e.dst.starts_with("p/Parent.java::Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E5: protected Parent.pick(int) is inherited by q.Child and accessible to p.Use"
+    );
+    assert!(
+        g_e5.edges.iter().any(|e| {
+            e.src.contains("r/Other.java::Other.run#method")
+                && e.dst.starts_with("q/Child.java::Child.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E5: r.Other cannot access protected p.Parent.pick(int), so it resolves to q.Child.pick(long)"
+    );
+
+    // R08-E6: Incremental visibility transition (p/Parent.java package-private -> public)
+    let mut e6_v1 = BTreeMap::new();
+    e6_v1.insert(
+        "p/Parent.java".to_string(),
+        b"package p;\npublic class Parent {\n    static void pick(int x) {}\n}\n".to_vec(),
+    );
+    e6_v1.insert(
+        "q/Child.java".to_string(),
+        b"package q;\npublic class Child extends p.Parent {\n    public static void pick(long x) {}\n}\n".to_vec(),
+    );
+    e6_v1.insert(
+        "p/Use.java".to_string(),
+        b"package p;\nimport q.Child;\npublic class Use {\n    void run() {\n        Child.pick(1);\n    }\n}\n".to_vec(),
+    );
+    let mut inc = JavaGraphBuilder::build_full_from_map(&e6_v1).unwrap();
+    let public_parent =
+        b"package p;\npublic class Parent {\n    public static void pick(int x) {}\n}\n".to_vec();
+    let mut upd = BTreeMap::new();
+    upd.insert("p/Parent.java".to_string(), public_parent.clone());
+    let rep = inc
+        .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(
+        rep.reresolved_files.contains("p/Use.java"),
+        "R08-E6: p/Use.java must depend on p/Parent.java and re-resolve on visibility change"
+    );
+    let mut e6_v2 = e6_v1;
+    e6_v2.insert("p/Parent.java".to_string(), public_parent);
+    let cold = JavaGraphBuilder::build_full_from_map(&e6_v2).unwrap();
+    assert_eq!(inc.graph(), cold.graph());
+    assert!(
+        inc.graph().edges.iter().any(|e| {
+            e.src.contains("p/Use.java::Use.run#method")
+                && e.dst.starts_with("p/Parent.java::Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08-E6: public Parent.pick(int) becomes inherited by q.Child and wins Child.pick(1)"
+    );
+}
