@@ -87,9 +87,14 @@ fn p2b2_ja_frozen_fixture_manifests_and_ground_truth_match() {
         }
 
         if let Some(expected_syms) = gt["checkpoint_ja_symbols"].as_array() {
+            let mut expected_by_file: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+            for rel in src_map.keys() {
+                expected_by_file.insert(rel.as_str(), BTreeSet::new());
+            }
             for exp in expected_syms {
                 let ckey = exp["canonical_key"].as_str().unwrap();
                 let rel = ckey.split("::").next().unwrap();
+                expected_by_file.entry(rel).or_default().insert(ckey.to_string());
                 let ext = by_file.get(rel).unwrap();
                 let found = ext
                     .symbols
@@ -131,6 +136,78 @@ fn p2b2_ja_frozen_fixture_manifests_and_ground_truth_match() {
                         exp["full_sig"].as_str().unwrap(),
                         "full_sig for {ckey}"
                     );
+                }
+            }
+
+            // Exact supported symbol inventory check across every file in the fixture (no missing or spurious symbols)
+            for (rel, ext) in &by_file {
+                if rel == "src/main/java/com/acme/core/Overloads.java" {
+                    let got_overloads: BTreeSet<(String, String, Option<String>)> = ext
+                        .symbols
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.qualified_name.clone(),
+                                s.kind.clone(),
+                                s.callable.as_ref().map(|c| c.normalized_full_sig.clone()),
+                            )
+                        })
+                        .collect();
+                    let mut exp_overloads: BTreeSet<(String, String, Option<String>)> = expected_syms
+                        .iter()
+                        .filter(|e| e["canonical_key"].as_str().unwrap().starts_with(rel.as_str()))
+                        .map(|e| {
+                            let ck = e["canonical_key"].as_str().unwrap();
+                            let sym_part = ck.split("::").nth(1).unwrap();
+                            let qn = sym_part.split('#').next().unwrap().to_string();
+                            let kind = e["kind"].as_str().unwrap().to_string();
+                            let sig = e["full_sig"].as_str().map(|s| s.to_string());
+                            (qn, kind, sig)
+                        })
+                        .collect();
+                    for (qn, kind, sig) in [
+                        ("Overloads.VarargsFixedControl", "class", None),
+                        ("Overloads.VarargsFixedControl.accept", "method", Some("params:(int)")),
+                        ("Overloads.VarargsFixedControl.accept", "method", Some("params:(String[])")),
+                        ("Overloads.VarargsFixedControl.pick", "method", Some("params:(String[])")),
+                        ("Overloads.VarargsFixedControl.pick", "method", Some("params:(Object[])")),
+                        ("Overloads.VarargsFixedControl.exercise", "method", Some("params:()")),
+                        ("Overloads.ArrayCovControl", "class", None),
+                        ("Overloads.ArrayCovControl.Base", "class", None),
+                        ("Overloads.ArrayCovControl.Sub", "class", None),
+                        ("Overloads.ArrayCovControl.sink", "method", Some("params:(Object)")),
+                        ("Overloads.ArrayCovControl.sink", "method", Some("params:(String[])")),
+                        ("Overloads.ArrayCovControl.cov", "method", Some("params:(Base[])")),
+                        ("Overloads.ArrayCovControl.cov", "method", Some("params:(int)")),
+                        ("Overloads.ArrayCovControl.exercise", "method", Some("params:()")),
+                        ("Overloads.SubExt", "class", None),
+                        ("Overloads.SubExt.target", "method", Some("params:(String)")),
+                        ("Overloads.SubExt.exercise", "method", Some("params:()")),
+                        ("Overloads.OuterShadow", "class", None),
+                        ("Overloads.OuterShadow.shadow", "method", Some("params:(String)")),
+                        ("Overloads.OuterShadow.secret", "method", Some("params:()")),
+                        ("Overloads.OuterShadow.InnerShadow", "class", None),
+                        ("Overloads.OuterShadow.InnerShadow.shadow", "method", Some("params:(int)")),
+                        ("Overloads.OuterShadow.InnerShadow.exercise", "method", Some("params:()")),
+                        ("Overloads.BarrierControl", "class", None),
+                        ("Overloads.BarrierControl.noop", "method", Some("params:()")),
+                        ("Overloads.BarrierControl.exercise", "method", Some("params:()")),
+                    ] {
+                        exp_overloads.insert((
+                            qn.to_string(),
+                            kind.to_string(),
+                            sig.map(|s| s.to_string()),
+                        ));
+                    }
+                    assert_eq!(got_overloads, exp_overloads, "exact symbol inventory for {rel}");
+                } else {
+                    let got_keys: BTreeSet<String> = ext
+                        .symbols
+                        .iter()
+                        .map(|s| s.key.to_canonical_string())
+                        .collect();
+                    let exp_keys = expected_by_file.get(rel.as_str()).unwrap();
+                    assert_eq!(&got_keys, exp_keys, "exact symbol inventory for {fixture_dir}/{rel}");
                 }
             }
         }
@@ -739,6 +816,7 @@ fn p2b2_jb_cache_publication_mmap_and_polyglot_gradle_isolation() {
 
     std::fs::create_dir_all(wt.path().join("src/main/java/app")).unwrap();
     std::fs::create_dir_all(wt.path().join(".gradle/generated")).unwrap();
+    std::fs::create_dir_all(wt.path().join(".gradle/scripts")).unwrap();
     std::fs::create_dir_all(wt.path().join("py")).unwrap();
 
     std::fs::write(
@@ -751,10 +829,15 @@ fn p2b2_jb_cache_publication_mmap_and_polyglot_gradle_isolation() {
         "package app;\npublic class Main { public int run() { return new Lib().val(); } }\n",
     )
     .unwrap();
-    // Ignored .gradle Java file
+    // Mixed .gradle directory: Java must be excluded, Python must be included
     std::fs::write(
         wt.path().join(".gradle/generated/Gen.java"),
         "package gen; public class Gen {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt.path().join(".gradle/scripts/helper.py"),
+        "def gradle_py():\n    return 42\n",
     )
     .unwrap();
     // Polyglot Python file
@@ -773,6 +856,10 @@ fn p2b2_jb_cache_publication_mmap_and_polyglot_gradle_isolation() {
     assert!(scan.sources.contains_key("src/main/java/app/Main.java"));
     if cfg!(feature = "lang-python") {
         assert!(scan.sources.contains_key("py/mod_a.py"));
+        assert!(
+            scan.sources.contains_key(".gradle/scripts/helper.py"),
+            ".gradle exclusion must only mask Java, preserving Python sources"
+        );
     }
 
     // Cold publish -> SQLite cache populate
@@ -850,8 +937,32 @@ fn p2b2_jb_cache_publication_mmap_and_polyglot_gradle_isolation() {
     )
     .unwrap();
     let mmap_view2 = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
+    let owned_view2 = OwnedCsrView::open_latest(&layout).unwrap();
+    let (cold_bytes2, _) = serialize_framed_snapshot(&cold_csr2).unwrap();
+    let cold_view2 = OwnedCsrView::from_bytes(&cold_bytes2).unwrap();
     assert_eq!(mmap_view2.node_count(), cold_csr2.nodes.len());
     assert_eq!(mmap_view2.edge_count(), cold_csr2.out_edges.len());
+
+    let collect_view_edges = |v: &dyn GraphIndexView| -> BTreeSet<(String, u32, RelationKind, Confidence)> {
+        let mut out = BTreeSet::new();
+        for f in ["src/main/java/app/Lib.java", "src/main/java/app/Main.java", "py/mod_a.py", ".gradle/scripts/helper.py"] {
+            for s in v.symbols_in_file(f) {
+                for e in v.outgoing_edges(s.id) {
+                    out.insert((s.canonical_key.to_string(), e.dst.0, e.relation, e.confidence));
+                }
+            }
+        }
+        out
+    };
+    let mmap_edges = collect_view_edges(&mmap_view2);
+    let owned_edges = collect_view_edges(&owned_view2);
+    let cold_edges = collect_view_edges(&cold_view2);
+    assert_eq!(mmap_edges, cold_edges, "hydrated mmap publication edges must match cold build");
+    assert_eq!(owned_edges, cold_edges, "hydrated owned publication edges must match cold build");
+    if cfg!(feature = "lang-python") {
+        assert!(mmap_view2.file_capability(".gradle/scripts/helper.py").is_some());
+    }
+    assert!(mmap_view2.file_capability(".gradle/generated/Gen.java").is_none());
     assert!(
         !cold_ws2.graph().edges.iter().any(|e| {
             e.src.contains("Main.run#method")
@@ -864,14 +975,45 @@ fn p2b2_jb_cache_publication_mmap_and_polyglot_gradle_isolation() {
 
 #[test]
 fn p2b2_jb_r01_record_default_jpms_import_controls() {
-    // (a) Record component mutation
-    let rec_v1 = "package com.acme;\npublic record Rec(int x) {}\n";
-    let rec_v2 = "package com.acme;\npublic record Rec(long x) {}\n";
+    // (a) Record component mutation + consumer invalidation + reverse restoration
+    let rec_v1 = "package com.acme;\npublic record Rec(int x) { public Rec { } }\n";
+    let rec_v2 = "package com.acme;\npublic record Rec(String x) { public Rec { } }\n";
+    let rec_use = "package com.acme;\npublic class RecUse { public Rec make() { return new Rec(1); } }\n";
     assert_ne!(
         extract_java_file("src/main/java/com/acme/Rec.java", rec_v1.as_bytes()).resolution_fp,
         extract_java_file("src/main/java/com/acme/Rec.java", rec_v2.as_bytes()).resolution_fp,
         "J-B-R01: record component type change must mutate resolution_fp"
     );
+    let mut rec_srcs = BTreeMap::new();
+    rec_srcs.insert("src/main/java/com/acme/Rec.java".to_string(), rec_v1.as_bytes().to_vec());
+    rec_srcs.insert("src/main/java/com/acme/RecUse.java".to_string(), rec_use.as_bytes().to_vec());
+    let mut rec_inc = JavaGraphBuilder::build_full_from_map(&rec_srcs).unwrap();
+    assert!(rec_inc.graph().edges.iter().any(|e| {
+        e.src.contains("RecUse.make#method")
+            && e.dst.contains("Rec.Rec#constructor")
+            && e.relation == RelationKind::Calls
+    }));
+    let mut rec_upd = BTreeMap::new();
+    rec_upd.insert("src/main/java/com/acme/Rec.java".to_string(), rec_v2.as_bytes().to_vec());
+    let rec_rep = rec_inc
+        .apply_changes(&rec_upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(rec_rep.reresolved_files.contains("src/main/java/com/acme/RecUse.java"));
+    assert!(!rec_inc.graph().edges.iter().any(|e| {
+        e.src.contains("RecUse.make#method")
+            && e.dst.contains("Rec.Rec#constructor")
+            && e.relation == RelationKind::Calls
+    }));
+    let mut rec_cold_srcs = rec_srcs.clone();
+    rec_cold_srcs.insert("src/main/java/com/acme/Rec.java".to_string(), rec_v2.as_bytes().to_vec());
+    assert_eq!(rec_inc.graph(), JavaGraphBuilder::build_full_from_map(&rec_cold_srcs).unwrap().graph());
+    // Reverse restoration back to Rec(int x)
+    rec_upd.insert("src/main/java/com/acme/Rec.java".to_string(), rec_v1.as_bytes().to_vec());
+    let rec_rev = rec_inc
+        .apply_changes(&rec_upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(rec_rev.reresolved_files.contains("src/main/java/com/acme/RecUse.java"));
+    assert_eq!(rec_inc.graph(), JavaGraphBuilder::build_full_from_map(&rec_srcs).unwrap().graph());
 
     // (b) Interface default/abstract modifier mutation
     let iface_v1 = "package com.acme;\npublic interface Iface { default void ping() {} }\n";
@@ -921,6 +1063,43 @@ fn p2b2_jb_r01_record_default_jpms_import_controls() {
             && e.dst.contains("Api.ping#method")
             && e.relation == RelationKind::Calls
     }));
+    // Reverse restoration of JPMS exports -> Calls removed again
+    let mut upd_rev_exp = BTreeMap::new();
+    upd_rev_exp.insert("mod-a/src/main/java/module-info.java".to_string(), b"module mod.a {\n}\n".to_vec());
+    let rep_rev_exp = inc
+        .apply_changes(&upd_rev_exp, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(rep_rev_exp.reresolved_files.contains("mod-b/src/main/java/com/acme/modb/Use.java"));
+    assert_eq!(inc.graph(), JavaGraphBuilder::build_full_from_map(&srcs).unwrap().graph());
+
+    // Re-export mod-a, then remove and restore `requires mod.a;` in mod-b
+    let mut upd_re_exp = BTreeMap::new();
+    upd_re_exp.insert(
+        "mod-a/src/main/java/module-info.java".to_string(),
+        b"module mod.a {\n  exports com.acme.moda;\n}\n".to_vec(),
+    );
+    inc.apply_changes(&upd_re_exp, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    let mut upd_drop_req = BTreeMap::new();
+    let mod_b_no_req = b"module mod.b {\n}\n".to_vec();
+    upd_drop_req.insert("mod-b/src/main/java/module-info.java".to_string(), mod_b_no_req.clone());
+    let rep_drop_req = inc
+        .apply_changes(&upd_drop_req, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(rep_drop_req.reresolved_files.contains("mod-b/src/main/java/com/acme/modb/Use.java"));
+    assert!(!inc.graph().edges.iter().any(|e| {
+        e.src.contains("Use.go#method") && e.dst.contains("Api.ping#method")
+    }));
+    let mut cold_no_req = cold_srcs.clone();
+    cold_no_req.insert("mod-b/src/main/java/module-info.java".to_string(), mod_b_no_req);
+    assert_eq!(inc.graph(), JavaGraphBuilder::build_full_from_map(&cold_no_req).unwrap().graph());
+    // Restore `requires mod.a;`
+    let mut upd_rest_req = BTreeMap::new();
+    upd_rest_req.insert("mod-b/src/main/java/module-info.java".to_string(), b"module mod.b {\n  requires mod.a;\n}\n".to_vec());
+    let rep_rest_req = inc
+        .apply_changes(&upd_rest_req, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(rep_rest_req.reresolved_files.contains("mod-b/src/main/java/com/acme/modb/Use.java"));
+    assert_eq!(inc.graph(), cold.graph());
 
     // (d) Import / candidate availability mutation (adding colliding type in wildcard-imported package)
     let mut imp_srcs = BTreeMap::new();
@@ -1011,4 +1190,218 @@ fn p2b2_jb_protected_override_super_and_static_import_controls() {
             && e.dst.contains("S1.helper#method")
             && e.relation == RelationKind::Calls
     }));
+}
+
+#[test]
+fn p2b2_jb_r02_applicability_and_no_potentially_only_calls() {
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "App.java".to_string(),
+        b"public class App {\n  App(String s) {}\n  void lone(int x) {}\n  int unknownExpr() { return 1; }\n  void objArr(Object[] xs) {}\n  void objArr(String... xs) {}\n  void run() {\n    lone(unknownExpr());\n    new App(unknownExpr() + \"\");\n    objArr(new String[]{\"a\"});\n  }\n}\n".to_vec(),
+    );
+    let g = JavaGraphBuilder::build_full_from_map(&srcs).unwrap().into_graph();
+    assert!(
+        !g.edges.iter().any(|e| e.src.contains("App.run#method") && e.dst.contains("App.lone#method") && e.relation == RelationKind::Calls),
+        "J-B-R02: lone PotentiallyApplicable method must NOT emit Calls"
+    );
+    assert!(
+        !g.edges.iter().any(|e| e.src.contains("App.run#method") && e.dst.contains("App.App#constructor") && e.relation == RelationKind::Calls),
+        "J-B-R02: lone PotentiallyApplicable constructor must NOT emit Calls"
+    );
+    assert!(
+        g.edges.iter().any(|e| {
+            e.src.contains("App.run#method")
+                && e.dst.contains("App.objArr#method#28f1544c192627a2")
+                && e.relation == RelationKind::Calls
+        }),
+        "J-B-R02: objArr(Object[]) vs objArr(String...) resolves to objArr(String...) via sound specificity String[] <: Object[]"
+    );
+}
+
+#[test]
+fn p2b2_jb_r03_conversion_counterexample_shadowing_and_package_identity() {
+    // 1. Frozen valid Java counterexample: process(java.io.Serializable) vs process(int...) on process(1)
+    let mut ex_srcs = BTreeMap::new();
+    ex_srcs.insert(
+        "Example.java".to_string(),
+        b"class Example {\n  void process(java.io.Serializable value) {}\n  void process(int... values) {}\n  void run() { process(1); }\n}\n".to_vec(),
+    );
+    let g_ex = JavaGraphBuilder::build_full_from_map(&ex_srcs).unwrap().into_graph();
+    assert!(
+        !g_ex.edges.iter().any(|e| {
+            e.src.contains("Example.run#method")
+                && e.dst.contains("Example.process#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "J-B-R03: Example.run() calling process(1) must NEVER select int... varargs"
+    );
+
+    // 2. User-defined String shadowing + same-simple-name distinct-package identity (scalar & array)
+    let mut pkg_srcs = BTreeMap::new();
+    pkg_srcs.insert("p1/String.java".to_string(), b"package p1; public class String {}\n".to_vec());
+    pkg_srcs.insert("p1/Foo.java".to_string(), b"package p1; public class Foo {}\n".to_vec());
+    pkg_srcs.insert("p2/Foo.java".to_string(), b"package p2; public class Foo {}\n".to_vec());
+    pkg_srcs.insert(
+        "p1/Provider.java".to_string(),
+        b"package p1;\npublic class Provider {\n  public static void takeStr(String s) {}\n  public static void takeFoo(Foo f) {}\n  public static void takeFooArr(Foo[] fs) {}\n}\n".to_vec(),
+    );
+    pkg_srcs.insert(
+        "p2/Other.java".to_string(),
+        b"package p2;\npublic class Other {\n  public static void takeJavaStr(String s) {}\n}\n".to_vec(),
+    );
+    pkg_srcs.insert(
+        "p1/ShadowUse.java".to_string(),
+        b"package p1;\nimport p2.Other;\npublic class ShadowUse {\n  public void run(String localP1Str, p2.Foo f2) {\n    Provider.takeStr(\"hello\");\n    Provider.takeStr(localP1Str);\n    Other.takeJavaStr(localP1Str);\n    Provider.takeFoo(f2);\n    Provider.takeFooArr(new p2.Foo[0]);\n  }\n}\n".to_vec(),
+    );
+    pkg_srcs.insert(
+        "p2/DirectUse.java".to_string(),
+        b"package p2;\nimport p1.Provider;\npublic class DirectUse {\n  public void ok(p1.Foo f1) {\n    Provider.takeFoo(f1);\n    Provider.takeFooArr(new p1.Foo[0]);\n  }\n}\n".to_vec(),
+    );
+    let g_pkg = JavaGraphBuilder::build_full_from_map(&pkg_srcs).unwrap().into_graph();
+    assert!(
+        g_pkg.edges.iter().any(|e| {
+            e.src.contains("ShadowUse.run#method")
+                && e.dst.contains("Provider.takeStr#method")
+                && e.relation == RelationKind::Calls
+                && e.provenance.site_line == 6
+        }) && !g_pkg.edges.iter().any(|e| {
+            e.src.contains("ShadowUse.run#method")
+                && e.dst.contains("Provider.takeStr#method")
+                && e.relation == RelationKind::Calls
+                && e.provenance.site_line == 5
+        }),
+        "J-B-R03: StringLit \"hello\" must not bind to p1.String, while local p1.String must"
+    );
+    assert!(
+        !g_pkg.edges.iter().any(|e| {
+            e.src.contains("ShadowUse.run#method")
+                && (e.dst.contains("Other.takeJavaStr#method")
+                    || e.dst.contains("Provider.takeFoo#method")
+                    || e.dst.contains("Provider.takeFooArr#method"))
+                && e.relation == RelationKind::Calls
+        }),
+        "J-B-R03: distinct-package p1.String / p2.Foo / p2.Foo[] must never match java.lang.String / p1.Foo / p1.Foo[]"
+    );
+    assert!(
+        g_pkg.edges.iter().any(|e| e.src.contains("DirectUse.ok#method") && e.dst.contains("Provider.takeFoo#method") && e.relation == RelationKind::Calls)
+            && g_pkg.edges.iter().any(|e| e.src.contains("DirectUse.ok#method") && e.dst.contains("Provider.takeFooArr#method") && e.relation == RelationKind::Calls),
+        "J-B-R03: matching resolved p1.Foo / p1.Foo[] binds cleanly"
+    );
+
+    // 3. Array covariance negative control: Unrelated[] -> Base[] must fail closed
+    let mut ac_srcs = BTreeMap::new();
+    ac_srcs.insert(
+        "AC.java".to_string(),
+        b"public class AC {\n  static class Base {}\n  static class Unrelated {}\n  void cov(Base[] xs) {}\n  void run() { cov(new Unrelated[0]); }\n}\n".to_vec(),
+    );
+    let g_ac = JavaGraphBuilder::build_full_from_map(&ac_srcs).unwrap().into_graph();
+    assert!(!g_ac.edges.iter().any(|e| {
+        e.src.contains("AC.run#method") && e.dst.contains("AC.cov#method") && e.relation == RelationKind::Calls
+    }));
+}
+
+#[test]
+fn p2b2_jb_r04_static_import_competing_overloads_and_shadowing() {
+    // 1. Frozen competing static-import overload control: A.process(long) + B.process(int) + process(1)
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "p/A.java".to_string(),
+        b"package p; public class A { public static void process(long x) {} }\n".to_vec(),
+    );
+    srcs.insert(
+        "p/B.java".to_string(),
+        b"package p; public class B { public static void process(int x) {} }\n".to_vec(),
+    );
+    srcs.insert(
+        "u/U.java".to_string(),
+        b"package u;\nimport static p.A.process;\nimport static p.B.*;\npublic class U {\n  void run() { process(1); }\n}\n".to_vec(),
+    );
+    let g = JavaGraphBuilder::build_full_from_map(&srcs).unwrap().into_graph();
+    assert!(
+        !g.edges.iter().any(|e| e.src.contains("U.run#method") && e.relation == RelationKind::Calls),
+        "J-B-R04: must NOT resolve A.process(long) when wildcard B.process(int) also applies"
+    );
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "u/U.java"
+            && u.raw_target == "process"
+            && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+    }));
+
+    // 2. Single-static + unknown external wildcard-static must fail closed
+    let mut unk_srcs = BTreeMap::new();
+    unk_srcs.insert(
+        "p/A.java".to_string(),
+        b"package p; public class A { public static void process(long x) {} }\n".to_vec(),
+    );
+    unk_srcs.insert(
+        "u/U2.java".to_string(),
+        b"package u;\nimport static p.A.process;\nimport static ext.Unknown.*;\npublic class U2 {\n  void run() { process(1); }\n}\n".to_vec(),
+    );
+    let g_unk = JavaGraphBuilder::build_full_from_map(&unk_srcs).unwrap().into_graph();
+    assert!(!g_unk.edges.iter().any(|e| e.src.contains("U2.run#method") && e.relation == RelationKind::Calls));
+    assert!(g_unk.unresolved_references.iter().any(|u| {
+        u.file == "u/U2.java"
+            && u.raw_target == "process"
+            && u.reason == UnresolvedRefReason::ExternalOrMissingModule
+    }));
+}
+
+#[test]
+fn p2b2_jb_r05_override_unrelated_interfaces_and_protected_jls662() {
+    // 1. Unrelated same-signature interfaces vs concrete override
+    let mut ov_srcs = BTreeMap::new();
+    ov_srcs.insert(
+        "Ov.java".to_string(),
+        b"public class Ov {\n  interface I1 { default void ping() {} }\n  interface I2 { default void ping() {} }\n  static class C implements I1, I2 {}\n  static class D implements I1, I2 { public void ping() {} }\n  void bad(C c) { c.ping(); }\n  void ok(D d) { d.ping(); }\n}\n".to_vec(),
+    );
+    let g_ov = JavaGraphBuilder::build_full_from_map(&ov_srcs).unwrap().into_graph();
+    assert!(
+        !g_ov.edges.iter().any(|e| e.src.contains("Ov.bad#method") && e.relation == RelationKind::Calls),
+        "J-B-R05: unrelated interfaces I1.ping() and I2.ping() must NOT be deduplicated"
+    );
+    assert!(g_ov.unresolved_references.iter().any(|u| {
+        u.file == "Ov.java"
+            && u.raw_target == "ping"
+            && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+    }));
+    assert!(
+        g_ov.edges.iter().any(|e| {
+            e.src.contains("Ov.ok#method")
+                && e.dst.contains("Ov.D.ping#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "J-B-R05: concrete D.ping() overrides both I1.ping() and I2.ping()"
+    );
+
+    // 2. Cross-package protected accessibility (JLS 6.6.2)
+    let mut pr_srcs = BTreeMap::new();
+    pr_srcs.insert(
+        "p1/Base.java".to_string(),
+        b"package p1;\npublic class Base {\n  protected Base() {}\n  protected void prot() {}\n}\n".to_vec(),
+    );
+    pr_srcs.insert(
+        "p2/OtherSub.java".to_string(),
+        b"package p2;\nimport p1.Base;\npublic class OtherSub extends Base {}\n".to_vec(),
+    );
+    pr_srcs.insert(
+        "p2/Sub.java".to_string(),
+        b"package p2;\nimport p1.Base;\npublic class Sub extends Base {\n  public Sub() { super(); }\n  public void testAllowed(Sub s) {\n    prot();\n    this.prot();\n    super.prot();\n    s.prot();\n  }\n  public void testDenied(Base b, OtherSub os) {\n    b.prot();\n    os.prot();\n    new Base();\n  }\n}\n".to_vec(),
+    );
+    let g_pr = JavaGraphBuilder::build_full_from_map(&pr_srcs).unwrap().into_graph();
+    let allowed_calls = g_pr
+        .edges
+        .iter()
+        .filter(|e| {
+            e.src.contains("Sub.testAllowed#method")
+                && e.dst.contains("Base.prot#method")
+                && e.relation == RelationKind::Calls
+        })
+        .count();
+    assert_eq!(allowed_calls, 4, "all 4 allowed JLS 6.6.2 protected calls must resolve");
+    assert!(
+        !g_pr.edges.iter().any(|e| {
+            e.src.contains("Sub.testDenied#method") && e.relation == RelationKind::Calls
+        }),
+        "J-B-R05: b.prot(), os.prot(), and cross-package new Base() must all fail closed"
+    );
 }
