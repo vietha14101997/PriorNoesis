@@ -3875,6 +3875,23 @@ enum CsPartialBaseCompat {
     Conflicting,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CsSameFileResolution {
+    /// Resolved directly via `global::` or enclosing container/namespace chain (no `using` indirection).
+    Direct(String, CsTypeKind),
+    /// Resolved uniquely via a `using` directive in the physical declaration's own lexical scope.
+    ViaUsing(String, CsTypeKind),
+    /// Not uniquely resolved in this file.
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CsBaseTypeCompat {
+    ProvenEqual,
+    ProvenDistinct,
+    Unresolved,
+}
+
 fn extract_type_fqn_chain(shape: &CsTypeCollisionShape) -> Option<(Option<&str>, Vec<String>)> {
     match shape {
         CsTypeCollisionShape::Named {
@@ -3909,25 +3926,31 @@ fn extract_type_fqn_chain(shape: &CsTypeCollisionShape) -> Option<(Option<&str>,
     }
 }
 
-fn resolve_same_file_base_kind(
+fn resolve_same_file_base_resolution(
     shape: &CsTypeCollisionShape,
     part_container: Option<&str>,
     part_scope_ctx: &CsScopeCollisionCtx,
     same_file_kinds: &BTreeMap<String, BTreeSet<CsTypeKind>>,
-) -> Option<(String, CsTypeKind)> {
-    let (alias, segs) = extract_type_fqn_chain(shape)?;
+) -> CsSameFileResolution {
+    let Some((alias, segs)) = extract_type_fqn_chain(shape) else {
+        return CsSameFileResolution::Unresolved;
+    };
     if let Some(al) = alias {
         if al != "global" {
-            return None;
+            return CsSameFileResolution::Unresolved;
         }
     }
     let rel_path = segs.join(".");
     if alias == Some("global") {
-        let kinds = same_file_kinds.get(&rel_path)?;
+        let Some(kinds) = same_file_kinds.get(&rel_path) else {
+            return CsSameFileResolution::Unresolved;
+        };
         if kinds.len() == 1 {
-            return Some((rel_path, *kinds.iter().next()?));
+            if let Some(&k) = kinds.iter().next() {
+                return CsSameFileResolution::Direct(rel_path, k);
+            }
         }
-        return None;
+        return CsSameFileResolution::Unresolved;
     }
 
     if let Some(cont) = part_container {
@@ -3937,17 +3960,21 @@ fn resolve_same_file_base_kind(
             let cand = format!("{prefix}.{rel_path}");
             if let Some(kinds) = same_file_kinds.get(&cand) {
                 if kinds.len() == 1 {
-                    return Some((cand, *kinds.iter().next()?));
+                    if let Some(&k) = kinds.iter().next() {
+                        return CsSameFileResolution::Direct(cand, k);
+                    }
                 }
-                return None;
+                return CsSameFileResolution::Unresolved;
             }
         }
     }
     if let Some(kinds) = same_file_kinds.get(&rel_path) {
         if kinds.len() == 1 {
-            return Some((rel_path, *kinds.iter().next()?));
+            if let Some(&k) = kinds.iter().next() {
+                return CsSameFileResolution::Direct(rel_path, k);
+            }
         }
-        return None;
+        return CsSameFileResolution::Unresolved;
     }
 
     let mut ns_matches: Vec<(String, CsTypeKind)> = Vec::new();
@@ -3955,7 +3982,7 @@ fn resolve_same_file_base_kind(
         let cand = format!("{ns}.{rel_path}");
         if let Some(kinds) = same_file_kinds.get(&cand) {
             if kinds.len() != 1 {
-                return None;
+                return CsSameFileResolution::Unresolved;
             }
             if let Some(&k) = kinds.iter().next() {
                 if !ns_matches.iter().any(|(f, _)| f == &cand) {
@@ -3965,9 +3992,10 @@ fn resolve_same_file_base_kind(
         }
     }
     if ns_matches.len() == 1 {
-        ns_matches.into_iter().next()
+        let (cand, k) = ns_matches.into_iter().next().unwrap();
+        CsSameFileResolution::ViaUsing(cand, k)
     } else {
-        None
+        CsSameFileResolution::Unresolved
     }
 }
 
@@ -3992,7 +4020,7 @@ fn shape_contains_unresolved_alias(shape: &CsTypeCollisionShape) -> bool {
     }
 }
 
-fn shape_args_are_grounded(
+fn is_grounded_base_shape(
     shape: &CsTypeCollisionShape,
     part_container: Option<&str>,
     part_scope_ctx: &CsScopeCollisionCtx,
@@ -4002,23 +4030,231 @@ fn shape_args_are_grounded(
     match shape {
         S::Predef(_) | S::NullablePredef(_) | S::Binder(_) => true,
         S::Array { elem, .. } | S::Ref { elem, .. } => {
-            shape_args_are_grounded(elem, part_container, part_scope_ctx, same_file_kinds)
+            is_grounded_base_shape(elem, part_container, part_scope_ctx, same_file_kinds)
         }
         S::Tuple(elems) => elems
             .iter()
-            .all(|e| shape_args_are_grounded(e, part_container, part_scope_ctx, same_file_kinds)),
-        S::Named { .. } => {
-            resolve_same_file_base_kind(shape, part_container, part_scope_ctx, same_file_kinds)
-                .is_some()
-        }
+            .all(|e| is_grounded_base_shape(e, part_container, part_scope_ctx, same_file_kinds)),
+        S::Named { .. } => matches!(
+            resolve_same_file_base_resolution(shape, part_container, part_scope_ctx, same_file_kinds),
+            CsSameFileResolution::Direct(_, _)
+        ),
         S::Generic { args, .. } => {
-            resolve_same_file_base_kind(shape, part_container, part_scope_ctx, same_file_kinds)
-                .is_some()
-                && args.iter().all(|a| {
-                    shape_args_are_grounded(a, part_container, part_scope_ctx, same_file_kinds)
-                })
+            matches!(
+                resolve_same_file_base_resolution(
+                    shape,
+                    part_container,
+                    part_scope_ctx,
+                    same_file_kinds
+                ),
+                CsSameFileResolution::Direct(_, _)
+            ) && args.iter().all(|a| {
+                is_grounded_base_shape(a, part_container, part_scope_ctx, same_file_kinds)
+            })
         }
         S::UnresolvedAlias(_) | S::Raw(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_base_type_shapes(
+    sa: &CsTypeCollisionShape,
+    cont_a: Option<&str>,
+    scope_a: &CsScopeCollisionCtx,
+    sb: &CsTypeCollisionShape,
+    cont_b: Option<&str>,
+    scope_b: &CsScopeCollisionCtx,
+    same_file_kinds: &BTreeMap<String, BTreeSet<CsTypeKind>>,
+    depth: u8,
+) -> CsBaseTypeCompat {
+    use CsTypeCollisionShape as S;
+    if depth > MAX_COLLISION_DEPTH {
+        return CsBaseTypeCompat::Unresolved;
+    }
+    if matches!(sa, S::UnresolvedAlias(_) | S::Raw(_))
+        || matches!(sb, S::UnresolvedAlias(_) | S::Raw(_))
+    {
+        return CsBaseTypeCompat::Unresolved;
+    }
+    match (sa, sb) {
+        (S::Predef(ka), S::Predef(kb)) | (S::NullablePredef(ka), S::NullablePredef(kb)) => {
+            if ka == kb {
+                CsBaseTypeCompat::ProvenEqual
+            } else {
+                CsBaseTypeCompat::ProvenDistinct
+            }
+        }
+        (S::Predef(_), S::NullablePredef(_)) | (S::NullablePredef(_), S::Predef(_)) => {
+            CsBaseTypeCompat::ProvenDistinct
+        }
+        (S::Binder(ba), S::Binder(bb)) => {
+            if ba == bb {
+                CsBaseTypeCompat::ProvenEqual
+            } else {
+                CsBaseTypeCompat::ProvenDistinct
+            }
+        }
+        (S::Binder(_), _) | (_, S::Binder(_)) => CsBaseTypeCompat::ProvenDistinct,
+        (S::Array { elem: ea, ranks: ra }, S::Array { elem: eb, ranks: rb }) => {
+            if ra != rb {
+                CsBaseTypeCompat::ProvenDistinct
+            } else {
+                compare_base_type_shapes(
+                    ea,
+                    cont_a,
+                    scope_a,
+                    eb,
+                    cont_b,
+                    scope_b,
+                    same_file_kinds,
+                    depth + 1,
+                )
+            }
+        }
+        (S::Tuple(ta), S::Tuple(tb)) => {
+            if ta.len() != tb.len() {
+                return CsBaseTypeCompat::ProvenDistinct;
+            }
+            let mut all_equal = true;
+            for (xa, xb) in ta.iter().zip(tb.iter()) {
+                match compare_base_type_shapes(
+                    xa,
+                    cont_a,
+                    scope_a,
+                    xb,
+                    cont_b,
+                    scope_b,
+                    same_file_kinds,
+                    depth + 1,
+                ) {
+                    CsBaseTypeCompat::ProvenDistinct => return CsBaseTypeCompat::ProvenDistinct,
+                    CsBaseTypeCompat::Unresolved => all_equal = false,
+                    CsBaseTypeCompat::ProvenEqual => {}
+                }
+            }
+            if all_equal {
+                CsBaseTypeCompat::ProvenEqual
+            } else {
+                CsBaseTypeCompat::Unresolved
+            }
+        }
+        (S::Ref { readonly: ra, elem: ea }, S::Ref { readonly: rb, elem: eb }) => {
+            if ra != rb {
+                CsBaseTypeCompat::ProvenDistinct
+            } else {
+                compare_base_type_shapes(
+                    ea,
+                    cont_a,
+                    scope_a,
+                    eb,
+                    cont_b,
+                    scope_b,
+                    same_file_kinds,
+                    depth + 1,
+                )
+            }
+        }
+        (S::Named { .. } | S::Generic { .. }, S::Named { .. } | S::Generic { .. }) => {
+            let args_a: &[CsTypeCollisionShape] = match sa {
+                S::Generic { args, .. } => args,
+                _ => &[],
+            };
+            let args_b: &[CsTypeCollisionShape] = match sb {
+                S::Generic { args, .. } => args,
+                _ => &[],
+            };
+            let res_a =
+                resolve_same_file_base_resolution(sa, cont_a, scope_a, same_file_kinds);
+            let res_b =
+                resolve_same_file_base_resolution(sb, cont_b, scope_b, same_file_kinds);
+
+            let cmp_args = |allow_distinct: bool| -> CsBaseTypeCompat {
+                if args_a.len() != args_b.len() {
+                    return if allow_distinct {
+                        CsBaseTypeCompat::ProvenDistinct
+                    } else {
+                        CsBaseTypeCompat::Unresolved
+                    };
+                }
+                let mut all_equal = true;
+                for (xa, xb) in args_a.iter().zip(args_b.iter()) {
+                    match compare_base_type_shapes(
+                        xa,
+                        cont_a,
+                        scope_a,
+                        xb,
+                        cont_b,
+                        scope_b,
+                        same_file_kinds,
+                        depth + 1,
+                    ) {
+                        CsBaseTypeCompat::ProvenDistinct => {
+                            return if allow_distinct {
+                                CsBaseTypeCompat::ProvenDistinct
+                            } else {
+                                CsBaseTypeCompat::Unresolved
+                            };
+                        }
+                        CsBaseTypeCompat::Unresolved => all_equal = false,
+                        CsBaseTypeCompat::ProvenEqual => {}
+                    }
+                }
+                if all_equal {
+                    CsBaseTypeCompat::ProvenEqual
+                } else {
+                    CsBaseTypeCompat::Unresolved
+                }
+            };
+
+            match (res_a, res_b) {
+                (CsSameFileResolution::Direct(fa, _), CsSameFileResolution::Direct(fb, _)) => {
+                    if fa != fb {
+                        CsBaseTypeCompat::ProvenDistinct
+                    } else {
+                        cmp_args(true)
+                    }
+                }
+                (
+                    CsSameFileResolution::ViaUsing(fa, _),
+                    CsSameFileResolution::ViaUsing(fb, _),
+                ) => {
+                    if fa == fb
+                        && cont_a == cont_b
+                        && scope_a.ns_prefixes == scope_b.ns_prefixes
+                        && sa == sb
+                        && !shape_contains_unresolved_alias(sa)
+                    {
+                        match cmp_args(false) {
+                            CsBaseTypeCompat::ProvenEqual => CsBaseTypeCompat::ProvenEqual,
+                            _ => CsBaseTypeCompat::Unresolved,
+                        }
+                    } else {
+                        CsBaseTypeCompat::Unresolved
+                    }
+                }
+                (CsSameFileResolution::Unresolved, CsSameFileResolution::Unresolved) => {
+                    if cont_a == cont_b
+                        && scope_a.ns_prefixes == scope_b.ns_prefixes
+                        && sa == sb
+                        && !shape_contains_unresolved_alias(sa)
+                    {
+                        CsBaseTypeCompat::ProvenEqual
+                    } else {
+                        CsBaseTypeCompat::Unresolved
+                    }
+                }
+                _ => CsBaseTypeCompat::Unresolved,
+            }
+        }
+        _ => {
+            if is_grounded_base_shape(sa, cont_a, scope_a, same_file_kinds)
+                && is_grounded_base_shape(sb, cont_b, scope_b, same_file_kinds)
+            {
+                CsBaseTypeCompat::ProvenDistinct
+            } else {
+                CsBaseTypeCompat::Unresolved
+            }
+        }
     }
 }
 
@@ -4033,8 +4269,8 @@ fn classify_partial_base_compat(
         return CsPartialBaseCompat::Compatible;
     }
 
-    let mut known_bases: Vec<(Option<String>, usize, &CsTypeCollisionShape)> = Vec::new();
-    let mut unresolved: Vec<(usize, &CsTypeCollisionShape)> = Vec::new();
+    let mut known_bases: Vec<(usize, &CsTypeSpec)> = Vec::new();
+    let mut unresolved: Vec<(usize, &CsTypeSpec)> = Vec::new();
 
     for &part_idx in indices {
         let Some(h_indices) = heritage_by_owner.get(&part_idx) else {
@@ -4052,39 +4288,38 @@ fn classify_partial_base_compat(
         let part_scope = &ctx.symbol_scope_ctxs[part_idx];
 
         if h.is_primary_ctor_base {
-            let fqn = resolve_same_file_base_kind(
-                &spec.collision_shape,
-                part_container,
-                part_scope,
-                same_file_kinds,
-            )
-            .map(|(f, _)| f);
-            known_bases.push((fqn, part_idx, &spec.collision_shape));
+            known_bases.push((part_idx, spec));
             continue;
         }
 
         match &spec.collision_shape {
-            CsTypeCollisionShape::Predef(kw) => {
-                known_bases.push((Some(format!("predef:{kw}")), part_idx, &spec.collision_shape));
+            CsTypeCollisionShape::Predef(_) => {
+                known_bases.push((part_idx, spec));
             }
             CsTypeCollisionShape::Named { .. } | CsTypeCollisionShape::Generic { .. } => {
-                match resolve_same_file_base_kind(
+                match resolve_same_file_base_resolution(
                     &spec.collision_shape,
                     part_container,
                     part_scope,
                     same_file_kinds,
                 ) {
-                    Some((_, CsTypeKind::Interface)) => {}
-                    Some((fqn, _)) => {
-                        known_bases.push((Some(fqn), part_idx, &spec.collision_shape));
+                    CsSameFileResolution::Direct(_, CsTypeKind::Interface) => {}
+                    CsSameFileResolution::Direct(_, _) => {
+                        known_bases.push((part_idx, spec));
                     }
-                    None => {
-                        unresolved.push((part_idx, &spec.collision_shape));
+                    CsSameFileResolution::ViaUsing(_, CsTypeKind::Interface) => {
+                        unresolved.push((part_idx, spec));
+                    }
+                    CsSameFileResolution::ViaUsing(_, _) => {
+                        known_bases.push((part_idx, spec));
+                    }
+                    CsSameFileResolution::Unresolved => {
+                        unresolved.push((part_idx, spec));
                     }
                 }
             }
             _ => {
-                unresolved.push((part_idx, &spec.collision_shape));
+                unresolved.push((part_idx, spec));
             }
         }
     }
@@ -4099,44 +4334,24 @@ fn classify_partial_base_compat(
     let mut any_unresolved = !unresolved.is_empty();
     for i in 0..known_bases.len() {
         for j in (i + 1)..known_bases.len() {
-            let (fa, ia, sa) = &known_bases[i];
-            let (fb, ib, sb) = &known_bases[j];
-            match (fa, fb) {
-                (Some(qa), Some(qb)) => {
-                    if qa != qb {
-                        return CsPartialBaseCompat::Conflicting;
+            let (ia, spec_a) = known_bases[i];
+            let (ib, spec_b) = known_bases[j];
+            match compare_base_type_shapes(
+                &spec_a.collision_shape,
+                ctx.raw_symbols[ia].container.as_deref(),
+                &ctx.symbol_scope_ctxs[ia],
+                &spec_b.collision_shape,
+                ctx.raw_symbols[ib].container.as_deref(),
+                &ctx.symbol_scope_ctxs[ib],
+                same_file_kinds,
+                0,
+            ) {
+                CsBaseTypeCompat::ProvenDistinct => return CsPartialBaseCompat::Conflicting,
+                CsBaseTypeCompat::Unresolved => any_unresolved = true,
+                CsBaseTypeCompat::ProvenEqual => {
+                    if spec_a.contains_dynamic != spec_b.contains_dynamic {
+                        any_unresolved = true;
                     }
-                    let merged_ctx = merge_collision_ctxs(
-                        &ctx.symbol_scope_ctxs[*ia],
-                        &ctx.symbol_scope_ctxs[*ib],
-                    );
-                    match shapes_may_collide_cmp(sa, sb, &merged_ctx) {
-                        CsCollisionCmp::ProvenDistinct => {
-                            let ga = shape_args_are_grounded(
-                                sa,
-                                ctx.raw_symbols[*ia].container.as_deref(),
-                                &ctx.symbol_scope_ctxs[*ia],
-                                same_file_kinds,
-                            );
-                            let gb = shape_args_are_grounded(
-                                sb,
-                                ctx.raw_symbols[*ib].container.as_deref(),
-                                &ctx.symbol_scope_ctxs[*ib],
-                                same_file_kinds,
-                            );
-                            if ga && gb {
-                                return CsPartialBaseCompat::Conflicting;
-                            }
-                            any_unresolved = true;
-                        }
-                        CsCollisionCmp::IndeterminateBudgetExhausted => {
-                            any_unresolved = true;
-                        }
-                        CsCollisionCmp::MayCollide => {}
-                    }
-                }
-                _ => {
-                    any_unresolved = true;
                 }
             }
         }
@@ -4151,12 +4366,14 @@ fn classify_partial_base_compat(
     }
 
     let all_same_unresolved = (0..unresolved.len()).all(|i| {
-        let (ia, sa) = unresolved[i];
-        !shape_contains_unresolved_alias(sa)
+        let (ia, spec_a) = unresolved[i];
+        !shape_contains_unresolved_alias(&spec_a.collision_shape)
             && ((i + 1)..unresolved.len()).all(|j| {
-                let (ib, sb) = unresolved[j];
-                ctx.symbol_scope_ctxs[ia].ns_prefixes == ctx.symbol_scope_ctxs[ib].ns_prefixes
-                    && sa == sb
+                let (ib, spec_b) = unresolved[j];
+                ctx.raw_symbols[ia].container == ctx.raw_symbols[ib].container
+                    && ctx.symbol_scope_ctxs[ia].ns_prefixes == ctx.symbol_scope_ctxs[ib].ns_prefixes
+                    && spec_a.collision_shape == spec_b.collision_shape
+                    && spec_a.contains_dynamic == spec_b.contains_dynamic
             })
     });
     if all_same_unresolved {

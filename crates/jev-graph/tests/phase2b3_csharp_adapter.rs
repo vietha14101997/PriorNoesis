@@ -1928,3 +1928,153 @@ partial class Widget : BaseB { public void B() {} }
         }
     }
 }
+
+#[test]
+fn p2b3_csa_r08_residual_constructed_base_lexical_binding_compatibility() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    // 1. Exact Owner Counterexample + C2a/C2b/C3/C4 -> UnresolvedPartialCompatibility (or IncompatibleDeclarationConflict for C2a) + member downgrade
+    for (fname, code, expected_conflict) in [
+        (
+            "R08Res_C1_OwnerCounterexample.cs",
+            b"namespace A { public class Item {} }\nnamespace B { public class Item {} }\npublic class Base<T> {}\nnamespace P { using A; partial class Widget : Base<Item> { public void RunA() {} } }\nnamespace P { using B; partial class Widget : Base<Item> { public void RunB() {} } }\n".as_slice(),
+            CsTypeDeclConflict::UnresolvedPartialCompatibility,
+        ),
+        (
+            "R08Res_C2a_NonGenericUsing.cs",
+            b"namespace A { public class Base {} }\nnamespace B { public class Base {} }\nnamespace P { using A; partial class Widget : Base { public void RunA() {} } }\nnamespace P { using B; partial class Widget : Base { public void RunB() {} } }\n".as_slice(),
+            CsTypeDeclConflict::UnresolvedPartialCompatibility,
+        ),
+        (
+            "R08Res_C2b_MixedUsingAndQual.cs",
+            b"namespace A { public class Item {} }\npublic class Base<T> {}\nnamespace P { using A; partial class Widget : Base<Item> { public void RunA() {} } }\nnamespace P { partial class Widget : Base<A.Item> { public void RunB() {} } }\n".as_slice(),
+            CsTypeDeclConflict::UnresolvedPartialCompatibility,
+        ),
+        (
+            "R08Res_C3_ObjectVsDynamic.cs",
+            b"public class Base<T> {}\npartial class Widget : Base<object> { public void RunA() {} }\npartial class Widget : Base<dynamic> { public void RunB() {} }\n".as_slice(),
+            CsTypeDeclConflict::UnresolvedPartialCompatibility,
+        ),
+        (
+            "R08Res_C4_UnresolvedUsing.cs",
+            b"public class Base<T> {}\nnamespace P { using A; partial class Widget : Base<ExtT> { public void RunA() {} } }\nnamespace P { using B; partial class Widget : Base<ExtT> { public void RunB() {} } }\n".as_slice(),
+            CsTypeDeclConflict::UnresolvedPartialCompatibility,
+        ),
+        (
+            "R08Res_K1_DistinctQual.cs",
+            b"namespace A { public class Item {} }\nnamespace B { public class Item {} }\npublic class Base<T> {}\nnamespace P { partial class Widget : Base<A.Item> { public void RunA() {} } partial class Widget : Base<B.Item> { public void RunB() {} } }\n".as_slice(),
+            CsTypeDeclConflict::IncompatibleDeclarationConflict,
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        let widgets: Vec<_> = ext
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.name == "Widget")
+            .collect();
+        assert_eq!(widgets.len(), 2, "expected 2 Widget parts in {fname}");
+        assert_eq!(ext.heritage.len(), 2, "expected 2 heritage records in {fname}");
+
+        for (i, (w_idx, w)) in widgets.iter().enumerate() {
+            assert_eq!(
+                w.type_meta.as_ref().unwrap().decl_conflict,
+                expected_conflict,
+                "unexpected decl_conflict in {fname}"
+            );
+            assert_eq!(w.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(w.semantic_collision_detected);
+            assert!(w.key.has_ordinal_discriminator());
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&w.key.to_canonical_string()))
+                .is_err());
+            assert_eq!(ext.heritage[i].owner_symbol_idx, *w_idx);
+            assert_eq!(ext.heritage[i].owner_canonical_key, w.key.to_canonical_string());
+            assert_eq!(ext.heritage[i].base_list_index, 0);
+        }
+
+        let run_a = ext.symbols.iter().find(|s| s.name == "RunA").unwrap();
+        let run_b = ext.symbols.iter().find(|s| s.name == "RunB").unwrap();
+        assert_eq!(run_a.owner_type_symbol_idx, Some(widgets[0].0));
+        assert_eq!(run_b.owner_type_symbol_idx, Some(widgets[1].0));
+        for m in [run_a, run_b] {
+            assert_eq!(
+                m.identity_stability,
+                IrIdentityStability::SnapshotOrdinalOnly,
+                "{fname}::{} must downgrade",
+                m.name
+            );
+            assert!(m.semantic_collision_detected);
+            assert!(m.key.has_ordinal_discriminator());
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&m.key.to_canonical_string()))
+                .is_err());
+        }
+        println!(
+            "FINAL_NEG {fname} conflict={:?} run_a={:?} run_b={:?}",
+            widgets[0].1.type_meta.as_ref().unwrap().decl_conflict,
+            run_a.identity_stability,
+            run_b.identity_stability
+        );
+    }
+
+    // 2. Demonstrably compatible companion controls -> SameFileCompatiblePartial + DurableCanonical members
+    for (fname, code) in [
+        (
+            "R08Res_P1_SameUsing.cs",
+            b"namespace A { public class Item {} }\npublic class Base<T> {}\nnamespace P { using A; partial class Widget : Base<Item> { public void RunA() {} } }\nnamespace P { using A; partial class Widget : Base<Item> { public void RunB() {} } }\n".as_slice(),
+        ),
+        (
+            "R08Res_P2_DiffUsingExplicitQual.cs",
+            b"namespace A { public class Item {} }\nnamespace B { public class Item {} }\npublic class Base<T> {}\nnamespace P { using A; partial class Widget : Base<A.Item> { public void RunA() {} } }\nnamespace P { using B; partial class Widget : Base<A.Item> { public void RunB() {} } }\n".as_slice(),
+        ),
+        (
+            "R08Res_P3_QualAndUnqualSameNs.cs",
+            b"namespace P { public class Item {} public class Base<T> {} partial class Widget : Base<Item> { public void RunA() {} } partial class Widget : P.Base<P.Item> { public void RunB() {} } }\n".as_slice(),
+        ),
+        (
+            "R08Res_P4_TypeBinderDiffUsing.cs",
+            b"public class Base<T> {}\nnamespace P { using A; partial class Widget<T> : Base<T> { public void RunA() {} } }\nnamespace P { using B; partial class Widget<T> : Base<T> { public void RunB() {} } }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        let widgets: Vec<_> = ext
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.name == "Widget" || s.name == "Widget`1")
+            .collect();
+        assert_eq!(widgets.len(), 2, "expected 2 Widget parts in {fname}");
+        for (_, w) in &widgets {
+            assert_eq!(
+                w.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::SameFileCompatiblePartial,
+                "expected SameFileCompatiblePartial in {fname}"
+            );
+            assert_eq!(w.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(!w.semantic_collision_detected);
+        }
+        let run_a = ext.symbols.iter().find(|s| s.name == "RunA").unwrap();
+        let run_b = ext.symbols.iter().find(|s| s.name == "RunB").unwrap();
+        assert_eq!(run_a.owner_type_symbol_idx, Some(widgets[0].0));
+        assert_eq!(run_b.owner_type_symbol_idx, Some(widgets[1].0));
+        for m in [run_a, run_b] {
+            assert_eq!(
+                m.identity_stability,
+                IrIdentityStability::DurableCanonical,
+                "{fname}::{} must stay DurableCanonical",
+                m.name
+            );
+            assert!(!m.semantic_collision_detected);
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&m.key.to_canonical_string()))
+                .is_ok());
+        }
+        println!(
+            "FINAL_POS {fname} conflict={:?} run_a={:?} run_b={:?}",
+            widgets[0].1.type_meta.as_ref().unwrap().decl_conflict,
+            run_a.identity_stability,
+            run_b.identity_stability
+        );
+    }
+}
