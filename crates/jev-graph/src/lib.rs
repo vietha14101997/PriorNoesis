@@ -15,6 +15,8 @@ pub mod go_lang;
 pub mod ir;
 pub mod ir_cache;
 #[cfg(feature = "lang-java")]
+pub mod java_ir;
+#[cfg(feature = "lang-java")]
 pub mod java_lang;
 pub mod lang_registry;
 pub mod leiden;
@@ -24,7 +26,8 @@ pub mod mmap_view;
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 pub mod publish;
 #[cfg(feature = "lang-python")]
@@ -46,7 +49,8 @@ pub mod unified;
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 pub mod workspace_ir;
 
@@ -77,12 +81,15 @@ pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
 #[cfg(feature = "lang-go")]
 pub use go_ir::GoGraphBuilder;
+#[cfg(feature = "lang-java")]
+pub use java_ir::JavaGraphBuilder;
 pub use ir::{
     EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr,
     IncrementalUpdateReport, InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError,
@@ -101,7 +108,8 @@ pub use unified::UnifiedSymbolResolver;
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 pub use workspace_ir::WorkspaceGraphBuilder;
 

@@ -701,6 +701,9 @@ fn filter_enabled_sources(
             || (cfg!(feature = "lang-go")
                 && (enabled_langs_mask & crate::scanner::LANG_MASK_GO) != 0
                 && rel.ends_with(".go"))
+            || (cfg!(feature = "lang-java")
+                && (enabled_langs_mask & crate::scanner::LANG_MASK_JAVA) != 0
+                && rel.ends_with(".java"))
             || (is_ts_js
                 && ((enabled_langs_mask
                     & (crate::scanner::LANG_MASK_TYPESCRIPT | crate::scanner::LANG_MASK_JAVASCRIPT))

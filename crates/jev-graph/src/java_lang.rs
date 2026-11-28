@@ -179,6 +179,88 @@ pub struct JavaHeritageSpec {
     pub line: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JavaTypeRefSite {
+    pub enclosing_symbol: Option<String>,
+    pub type_expr: String,
+    pub is_annotation: bool,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JavaCallReceiver {
+    Implicit,
+    This,
+    Super,
+    ExprName(String),
+    FieldAccess { base: String, field: String },
+    ConstructorOf(String),
+    Dynamic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JavaArgExpr {
+    IntLit,
+    LongLit,
+    FloatLit,
+    DoubleLit,
+    BoolLit,
+    CharLit,
+    StringLit,
+    NullLit,
+    ArrayCreation { elem_type: String, dims: u8 },
+    Ident(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JavaBodyEvent {
+    ScopeEnter,
+    ScopeExit,
+    LocalBind {
+        name: String,
+        type_expr: String,
+    },
+    MethodCall {
+        receiver: JavaCallReceiver,
+        method_name: String,
+        args: Vec<JavaArgExpr>,
+        line: u32,
+    },
+    ConstructorCall {
+        target_type: String,
+        is_anonymous: bool,
+        args: Vec<JavaArgExpr>,
+        line: u32,
+    },
+    MethodRef {
+        target: String,
+        method_name: String,
+        line: u32,
+    },
+    FieldRef {
+        receiver: JavaCallReceiver,
+        field_name: String,
+        line: u32,
+    },
+    TypeRef {
+        type_expr: String,
+        line: u32,
+    },
+    UnsupportedScopeBarrier {
+        kind: String,
+        line: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaCallableBodyEvents {
+    pub enclosing_key: String,
+    pub owner_type_qname: String,
+    pub is_static: bool,
+    pub events: Vec<JavaBodyEvent>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaSymbol {
     pub key: SymbolKey,
@@ -216,6 +298,8 @@ pub struct JavaFileExtraction {
     pub imports: Vec<JavaImportSpec>,
     pub symbols: Vec<JavaSymbol>,
     pub heritage: Vec<JavaHeritageSpec>,
+    pub type_refs: Vec<JavaTypeRefSite>,
+    pub body_events: Vec<JavaCallableBodyEvents>,
     pub parse_status: JavaParseStatus,
     pub parse_error_count: u32,
     pub has_wildcard_import: bool,
@@ -276,9 +360,15 @@ fn extract_leading_javadoc(parent: Node<'_>, target_start_byte: usize, source: &
     Some(txt.to_string())
 }
 
-fn count_dimensions_node(dim_node: Node<'_>, source: &[u8]) -> u8 {
-    let txt = node_text(dim_node, source);
-    txt.bytes().filter(|&b| b == b'[').count().min(u8::MAX as usize) as u8
+fn count_dimensions_node(dim_node: Node<'_>) -> u8 {
+    let mut count = 0usize;
+    let mut cur = dim_node.walk();
+    for ch in dim_node.children(&mut cur) {
+        if !ch.is_named() && ch.kind() == "[" {
+            count += 1;
+        }
+    }
+    count.min(u8::MAX as usize) as u8
 }
 
 fn normalize_type_inner(node: Node<'_>, source: &[u8]) -> (String, String, bool, u8) {
@@ -306,7 +396,7 @@ fn normalize_type_inner(node: Node<'_>, source: &[u8]) -> (String, String, bool,
         "array_type" => {
             let dims = node
                 .child_by_field_name("dimensions")
-                .map(|d| count_dimensions_node(d, source))
+                .map(count_dimensions_node)
                 .unwrap_or(1);
             if let Some(elem) = node.child_by_field_name("element") {
                 let (ns, raw, prim, edims) = normalize_type_inner(elem, source);
@@ -503,7 +593,7 @@ fn extract_formal_parameters(params_node: Node<'_>, source: &[u8]) -> (Vec<JavaP
             "formal_parameter" => {
                 let extra_dims = ch
                     .child_by_field_name("dimensions")
-                    .map(|d| count_dimensions_node(d, source))
+                    .map(count_dimensions_node)
                     .unwrap_or(0);
                 let ty = ch
                     .child_by_field_name("type")
@@ -540,7 +630,7 @@ fn extract_formal_parameters(params_node: Node<'_>, source: &[u8]) -> (Vec<JavaP
                 }
                 let decl_dims = decl_node
                     .and_then(|d| d.child_by_field_name("dimensions"))
-                    .map(|d| count_dimensions_node(d, source))
+                    .map(count_dimensions_node)
                     .unwrap_or(0);
                 let ty = type_node
                     .map(|t| normalize_java_type_node(t, source, decl_dims.saturating_add(1)))
@@ -890,6 +980,446 @@ struct ExtractCtx<'a> {
     sig_candidates: Vec<SigCandidate>,
     in_scope_tparams_per_sym: Vec<BTreeMap<String, Vec<String>>>,
     heritage: Vec<JavaHeritageSpec>,
+    raw_type_refs: Vec<(Option<usize>, JavaTypeRefSite)>,
+    raw_body_events: Vec<(usize, JavaCallableBodyEvents)>,
+}
+
+fn collect_named_type_refs_from_node(
+    node: Node<'_>,
+    source: &[u8],
+    sym_idx: Option<usize>,
+    is_annotation: bool,
+    out: &mut Vec<(Option<usize>, JavaTypeRefSite)>,
+) {
+    let mut cur = node.walk();
+    loop {
+        let n = cur.node();
+        let descend = match n.kind() {
+            "type_identifier" => {
+                let txt = node_text(n, source).trim();
+                if !txt.is_empty() {
+                    out.push((
+                        sym_idx,
+                        JavaTypeRefSite {
+                            enclosing_symbol: None,
+                            type_expr: txt.to_string(),
+                            is_annotation,
+                            line: (n.start_position().row + 1) as u32,
+                        },
+                    ));
+                }
+                false
+            }
+            "scoped_type_identifier" => {
+                let sp = normalize_java_type_node(n, source, 0);
+                if !sp.base_raw_type.is_empty() {
+                    out.push((
+                        sym_idx,
+                        JavaTypeRefSite {
+                            enclosing_symbol: None,
+                            type_expr: sp.base_raw_type,
+                            is_annotation,
+                            line: (n.start_position().row + 1) as u32,
+                        },
+                    ));
+                }
+                // Still descend into any generic type arguments inside scoped_type_identifier
+                true
+            }
+            "generic_type" => {
+                let mut gcur = n.walk();
+                for ch in n.named_children(&mut gcur) {
+                    if ch.kind() == "type_arguments" {
+                        collect_named_type_refs_from_node(ch, source, sym_idx, false, out);
+                    } else if !matches!(ch.kind(), "line_comment" | "block_comment") {
+                        let sp = normalize_java_type_node(ch, source, 0);
+                        if !sp.base_raw_type.is_empty() {
+                            out.push((
+                                sym_idx,
+                                JavaTypeRefSite {
+                                    enclosing_symbol: None,
+                                    type_expr: sp.base_raw_type,
+                                    is_annotation,
+                                    line: (ch.start_position().row + 1) as u32,
+                                },
+                            ));
+                        }
+                    }
+                }
+                false
+            }
+            "annotation" | "marker_annotation" => {
+                if let Some(name_n) = n.child_by_field_name("name") {
+                    let txt = node_text(name_n, source).trim();
+                    if !txt.is_empty() {
+                        out.push((
+                            sym_idx,
+                            JavaTypeRefSite {
+                                enclosing_symbol: None,
+                                type_expr: txt.to_string(),
+                                is_annotation: true,
+                                line: (name_n.start_position().row + 1) as u32,
+                            },
+                        ));
+                    }
+                }
+                false
+            }
+            _ => true,
+        };
+        if descend && cur.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cur.node().id() == node.id() {
+                return;
+            }
+            if cur.goto_next_sibling() {
+                break;
+            }
+            if !cur.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
+fn classify_receiver_node(obj_opt: Option<Node<'_>>, source: &[u8]) -> JavaCallReceiver {
+    let Some(obj) = obj_opt else {
+        return JavaCallReceiver::Implicit;
+    };
+    match obj.kind() {
+        "this" => JavaCallReceiver::This,
+        "super" => JavaCallReceiver::Super,
+        "identifier" => JavaCallReceiver::ExprName(node_text(obj, source).trim().to_string()),
+        "field_access" => {
+            let base = obj
+                .child_by_field_name("object")
+                .map(|o| node_text(o, source).trim().to_string())
+                .unwrap_or_default();
+            let field = obj
+                .child_by_field_name("field")
+                .map(|f| node_text(f, source).trim().to_string())
+                .unwrap_or_default();
+            if base.is_empty() || field.is_empty() {
+                JavaCallReceiver::Dynamic
+            } else {
+                JavaCallReceiver::FieldAccess { base, field }
+            }
+        }
+        "object_creation_expression" => {
+            if let Some(ty) = obj.child_by_field_name("type") {
+                let sp = normalize_java_type_node(ty, source, 0);
+                if !sp.base_raw_type.is_empty() {
+                    return JavaCallReceiver::ConstructorOf(sp.base_raw_type);
+                }
+            }
+            JavaCallReceiver::Dynamic
+        }
+        _ => JavaCallReceiver::Dynamic,
+    }
+}
+
+fn classify_arg_expr(arg: Node<'_>, source: &[u8]) -> JavaArgExpr {
+    match arg.kind() {
+        "decimal_integer_literal"
+        | "hex_integer_literal"
+        | "octal_integer_literal"
+        | "binary_integer_literal" => {
+            let txt = node_text(arg, source).trim();
+            if txt.ends_with('l') || txt.ends_with('L') {
+                JavaArgExpr::LongLit
+            } else {
+                JavaArgExpr::IntLit
+            }
+        }
+        "decimal_floating_point_literal" | "hex_floating_point_literal" => {
+            let txt = node_text(arg, source).trim();
+            if txt.ends_with('f') || txt.ends_with('F') {
+                JavaArgExpr::FloatLit
+            } else {
+                JavaArgExpr::DoubleLit
+            }
+        }
+        "true" | "false" => JavaArgExpr::BoolLit,
+        "character_literal" => JavaArgExpr::CharLit,
+        "string_literal" => JavaArgExpr::StringLit,
+        "null_literal" => JavaArgExpr::NullLit,
+        "identifier" => JavaArgExpr::Ident(node_text(arg, source).trim().to_string()),
+        "array_creation_expression" => {
+            let elem_type = arg
+                .child_by_field_name("type")
+                .map(|t| normalize_java_type_node(t, source, 0).base_raw_type)
+                .unwrap_or_default();
+            let mut dims = 0u8;
+            let mut cur = arg.walk();
+            for ch in arg.named_children(&mut cur) {
+                match ch.kind() {
+                    "dimensions" => dims = dims.saturating_add(count_dimensions_node(ch)),
+                    "dimensions_expr" => dims = dims.saturating_add(1),
+                    _ => {}
+                }
+            }
+            if elem_type.is_empty() || dims == 0 {
+                JavaArgExpr::Unknown
+            } else {
+                JavaArgExpr::ArrayCreation { elem_type, dims }
+            }
+        }
+        _ => JavaArgExpr::Unknown,
+    }
+}
+
+fn extract_arg_list(args_node_opt: Option<Node<'_>>, source: &[u8]) -> Vec<JavaArgExpr> {
+    let Some(args_node) = args_node_opt else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur = args_node.walk();
+    for ch in args_node.named_children(&mut cur) {
+        if !matches!(ch.kind(), "line_comment" | "block_comment") {
+            out.push(classify_arg_expr(ch, source));
+        }
+    }
+    out
+}
+
+fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>) {
+    let line = (node.start_position().row + 1) as u32;
+    match node.kind() {
+        "line_comment" | "block_comment" => {}
+        // Scope barriers: never attribute lambda or local type bodies to outer enclosing callable.
+        "lambda_expression"
+        | "class_declaration"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "record_declaration"
+        | "annotation_type_declaration" => {
+            events.push(JavaBodyEvent::UnsupportedScopeBarrier {
+                kind: node.kind().to_string(),
+                line,
+            });
+        }
+        "block" => {
+            events.push(JavaBodyEvent::ScopeEnter);
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                walk_body_node(ch, source, events);
+            }
+            events.push(JavaBodyEvent::ScopeExit);
+        }
+        "local_variable_declaration" => {
+            let mut type_expr = String::new();
+            if let Some(ty) = node.child_by_field_name("type") {
+                let sp = normalize_java_type_node(ty, source, 0);
+                type_expr = sp.normalized_source.clone();
+                if !sp.base_raw_type.is_empty() && sp.base_raw_type != "var" && !sp.is_primitive {
+                    events.push(JavaBodyEvent::TypeRef {
+                        type_expr: sp.base_raw_type,
+                        line,
+                    });
+                }
+            }
+            let mut dcur = node.walk();
+            for decl in node.children_by_field_name("declarator", &mut dcur) {
+                if let Some(val) = decl.child_by_field_name("value") {
+                    walk_body_node(val, source, events);
+                }
+                if let Some(name_n) = decl.child_by_field_name("name") {
+                    let name = node_text(name_n, source).trim().to_string();
+                    if !name.is_empty() && !type_expr.is_empty() {
+                        events.push(JavaBodyEvent::LocalBind {
+                            name,
+                            type_expr: type_expr.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        "enhanced_for_statement" => {
+            events.push(JavaBodyEvent::ScopeEnter);
+            if let Some(val) = node.child_by_field_name("value") {
+                walk_body_node(val, source, events);
+            }
+            if let (Some(ty), Some(name_n)) = (
+                node.child_by_field_name("type"),
+                node.child_by_field_name("name"),
+            ) {
+                let sp = normalize_java_type_node(ty, source, 0);
+                if !sp.base_raw_type.is_empty() && !sp.is_primitive {
+                    events.push(JavaBodyEvent::TypeRef {
+                        type_expr: sp.base_raw_type,
+                        line,
+                    });
+                }
+                let name = node_text(name_n, source).trim().to_string();
+                if !name.is_empty() && !sp.normalized_source.is_empty() {
+                    events.push(JavaBodyEvent::LocalBind {
+                        name,
+                        type_expr: sp.normalized_source,
+                    });
+                }
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                walk_body_node(body, source, events);
+            }
+            events.push(JavaBodyEvent::ScopeExit);
+        }
+        "method_invocation" => {
+            let obj = node.child_by_field_name("object");
+            if let Some(o) = obj {
+                walk_body_node(o, source, events);
+            }
+            let args_n = node.child_by_field_name("arguments");
+            if let Some(an) = args_n {
+                let mut acur = an.walk();
+                for a in an.named_children(&mut acur) {
+                    walk_body_node(a, source, events);
+                }
+            }
+            let receiver = classify_receiver_node(obj, source);
+            let method_name = node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, source).trim().to_string())
+                .unwrap_or_default();
+            if !method_name.is_empty() {
+                events.push(JavaBodyEvent::MethodCall {
+                    receiver,
+                    method_name,
+                    args: extract_arg_list(args_n, source),
+                    line,
+                });
+            }
+        }
+        "object_creation_expression" => {
+            let args_n = node.child_by_field_name("arguments");
+            if let Some(an) = args_n {
+                let mut acur = an.walk();
+                for a in an.named_children(&mut acur) {
+                    walk_body_node(a, source, events);
+                }
+            }
+            let mut has_anon_body = false;
+            let mut ccur = node.walk();
+            for ch in node.named_children(&mut ccur) {
+                if ch.kind() == "class_body" {
+                    has_anon_body = true;
+                }
+            }
+            if let Some(ty) = node.child_by_field_name("type") {
+                let sp = normalize_java_type_node(ty, source, 0);
+                if !sp.base_raw_type.is_empty() {
+                    events.push(JavaBodyEvent::TypeRef {
+                        type_expr: sp.base_raw_type.clone(),
+                        line,
+                    });
+                    events.push(JavaBodyEvent::ConstructorCall {
+                        target_type: sp.base_raw_type,
+                        is_anonymous: has_anon_body,
+                        args: extract_arg_list(args_n, source),
+                        line,
+                    });
+                }
+            }
+            if has_anon_body {
+                events.push(JavaBodyEvent::UnsupportedScopeBarrier {
+                    kind: "anonymous_class_body".to_string(),
+                    line,
+                });
+            }
+        }
+        "method_reference" => {
+            // Never emit MethodCall from method_reference.
+            let mut target = String::new();
+            let mut method_name = String::new();
+            let mut cur = node.walk();
+            let children: Vec<Node<'_>> = node
+                .children(&mut cur)
+                .filter(|c| !matches!(c.kind(), "line_comment" | "block_comment"))
+                .collect();
+            if let Some(sep_pos) = children.iter().position(|c| c.kind() == "::") {
+                if sep_pos > 0 {
+                    target = node_text(children[sep_pos - 1], source).trim().to_string();
+                }
+                if let Some(last) = children.last() {
+                    if last.kind() == "identifier" || last.kind() == "new" {
+                        method_name = node_text(*last, source).trim().to_string();
+                    }
+                }
+            }
+            if !target.is_empty() && !method_name.is_empty() {
+                events.push(JavaBodyEvent::MethodRef {
+                    target,
+                    method_name,
+                    line,
+                });
+            }
+        }
+        "field_access" => {
+            if let Some(o) = node.child_by_field_name("object") {
+                walk_body_node(o, source, events);
+            }
+            let receiver = classify_receiver_node(node.child_by_field_name("object"), source);
+            if let Some(f) = node.child_by_field_name("field") {
+                let fname = node_text(f, source).trim().to_string();
+                if !fname.is_empty() && fname != "this" {
+                    events.push(JavaBodyEvent::FieldRef {
+                        receiver,
+                        field_name: fname,
+                        line,
+                    });
+                }
+            }
+        }
+        "class_literal" => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if !matches!(ch.kind(), "line_comment" | "block_comment") {
+                    let sp = normalize_java_type_node(ch, source, 0);
+                    if !sp.base_raw_type.is_empty() && !sp.is_primitive {
+                        events.push(JavaBodyEvent::TypeRef {
+                            type_expr: sp.base_raw_type,
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+        "cast_expression" => {
+            if let Some(ty) = node.child_by_field_name("type") {
+                let sp = normalize_java_type_node(ty, source, 0);
+                if !sp.base_raw_type.is_empty() && !sp.is_primitive {
+                    events.push(JavaBodyEvent::TypeRef {
+                        type_expr: sp.base_raw_type,
+                        line,
+                    });
+                }
+            }
+            if let Some(val) = node.child_by_field_name("value") {
+                walk_body_node(val, source, events);
+            }
+        }
+        "instanceof_expression" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                walk_body_node(left, source, events);
+            }
+            if let Some(right) = node.child_by_field_name("right") {
+                let sp = normalize_java_type_node(right, source, 0);
+                if !sp.base_raw_type.is_empty() && !sp.is_primitive {
+                    events.push(JavaBodyEvent::TypeRef {
+                        type_expr: sp.base_raw_type,
+                        line,
+                    });
+                }
+            }
+        }
+        _ => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                walk_body_node(ch, source, events);
+            }
+        }
+    }
 }
 
 fn walk_type_decl<'a>(
@@ -1006,6 +1536,21 @@ fn walk_type_decl<'a>(
         full_sig: format!("{kind_str}:{qualified_name}"),
     });
     ctx.in_scope_tparams_per_sym.push(own_tparams.clone());
+
+    if let Some(tps) = decl_node.child_by_field_name("type_parameters") {
+        collect_named_type_refs_from_node(tps, ctx.source, Some(sym_idx), false, &mut ctx.raw_type_refs);
+    }
+    if let Some(rparams) = decl_node.child_by_field_name("parameters") {
+        collect_named_type_refs_from_node(rparams, ctx.source, Some(sym_idx), false, &mut ctx.raw_type_refs);
+    }
+    for ann_node_kind in ["modifiers"] {
+        let mut acur = decl_node.walk();
+        for ch in decl_node.children(&mut acur) {
+            if ch.kind() == ann_node_kind {
+                collect_named_type_refs_from_node(ch, ctx.source, Some(sym_idx), true, &mut ctx.raw_type_refs);
+            }
+        }
+    }
 
     let Some(body_node) = decl_node.child_by_field_name("body") else {
         return;
@@ -1168,7 +1713,7 @@ fn walk_type_body<'a>(
                     }
                     let extra_dims = decl
                         .child_by_field_name("dimensions")
-                        .map(|d| count_dimensions_node(d, ctx.source))
+                        .map(count_dimensions_node)
                         .unwrap_or(0);
                     let ftype = ftype_node.map(|ft| normalize_java_type_node(ft, ctx.source, extra_dims));
                     let ast_ctx = JavaAstContext {
@@ -1193,6 +1738,7 @@ fn walk_type_body<'a>(
                         .ok()
                     };
                     let qname = format!("{container_str}.{name}");
+                    let fsym_idx = ctx.raw_symbols.len();
                     ctx.raw_symbols.push(JavaSymbol {
                         key: SymbolKey {
                             rel_path: ctx.rel_path.to_string(),
@@ -1230,6 +1776,39 @@ fn walk_type_body<'a>(
                         full_sig: format!("field:{qname}"),
                     });
                     ctx.in_scope_tparams_per_sym.push(BTreeMap::new());
+                    if let Some(ftn) = ftype_node {
+                        collect_named_type_refs_from_node(
+                            ftn,
+                            ctx.source,
+                            Some(fsym_idx),
+                            false,
+                            &mut ctx.raw_type_refs,
+                        );
+                    }
+                    if let Some(mn) = mods_node {
+                        collect_named_type_refs_from_node(
+                            mn,
+                            ctx.source,
+                            Some(fsym_idx),
+                            true,
+                            &mut ctx.raw_type_refs,
+                        );
+                    }
+                    if let Some(val_n) = decl.child_by_field_name("value") {
+                        let mut fevents = Vec::new();
+                        walk_body_node(val_n, ctx.source, &mut fevents);
+                        if !fevents.is_empty() {
+                            ctx.raw_body_events.push((
+                                fsym_idx,
+                                JavaCallableBodyEvents {
+                                    enclosing_key: String::new(),
+                                    owner_type_qname: container_str.clone(),
+                                    is_static: modifiers.is_static,
+                                    events: fevents,
+                                },
+                            ));
+                        }
+                    }
                 }
             }
             "method_declaration" | "annotation_type_element_declaration" => {
@@ -1260,7 +1839,7 @@ fn walk_type_body<'a>(
                     .unwrap_or_default();
                 let ret_dims = member
                     .child_by_field_name("dimensions")
-                    .map(|d| count_dimensions_node(d, ctx.source))
+                    .map(count_dimensions_node)
                     .unwrap_or(0);
                 let return_type = member
                     .child_by_field_name("type")
@@ -1280,6 +1859,9 @@ fn walk_type_body<'a>(
                     .ok()
                 };
                 let qname = format!("{container_str}.{name}");
+                let m_is_static = modifiers.is_static;
+                let m_params_for_bind = params.clone();
+                let m_sym_idx = ctx.raw_symbols.len();
                 ctx.raw_symbols.push(JavaSymbol {
                     key: SymbolKey {
                         rel_path: ctx.rel_path.to_string(),
@@ -1323,6 +1905,76 @@ fn walk_type_body<'a>(
                     full_sig,
                 });
                 ctx.in_scope_tparams_per_sym.push(callable_tparams);
+                if let Some(ret_n) = member.child_by_field_name("type") {
+                    collect_named_type_refs_from_node(
+                        ret_n,
+                        ctx.source,
+                        Some(m_sym_idx),
+                        false,
+                        &mut ctx.raw_type_refs,
+                    );
+                }
+                if let Some(p_n) = member.child_by_field_name("parameters") {
+                    collect_named_type_refs_from_node(
+                        p_n,
+                        ctx.source,
+                        Some(m_sym_idx),
+                        false,
+                        &mut ctx.raw_type_refs,
+                    );
+                }
+                if let Some(tp_n) = member.child_by_field_name("type_parameters") {
+                    collect_named_type_refs_from_node(
+                        tp_n,
+                        ctx.source,
+                        Some(m_sym_idx),
+                        false,
+                        &mut ctx.raw_type_refs,
+                    );
+                }
+                let mut mcur = member.walk();
+                for ch in member.children(&mut mcur) {
+                    if matches!(ch.kind(), "modifiers" | "annotation" | "marker_annotation") {
+                        collect_named_type_refs_from_node(
+                            ch,
+                            ctx.source,
+                            Some(m_sym_idx),
+                            true,
+                            &mut ctx.raw_type_refs,
+                        );
+                    } else if ch.kind() == "throws" {
+                        collect_named_type_refs_from_node(
+                            ch,
+                            ctx.source,
+                            Some(m_sym_idx),
+                            false,
+                            &mut ctx.raw_type_refs,
+                        );
+                    }
+                }
+                if let Some(body_n) = member.child_by_field_name("body") {
+                    let mut events = Vec::new();
+                    for p in &m_params_for_bind {
+                        if let Some(pn) = &p.name {
+                            if !p.ty.normalized_source.is_empty() {
+                                events.push(JavaBodyEvent::LocalBind {
+                                    name: pn.clone(),
+                                    type_expr: p.ty.normalized_source.clone(),
+                                });
+                            }
+                        }
+                    }
+                    walk_body_node(body_n, ctx.source, &mut events);
+                    ctx.raw_body_events.push((
+                        m_sym_idx,
+                        JavaCallableBodyEvents {
+                            enclosing_key: String::new(),
+                            owner_type_qname: container_str.clone(),
+                            is_static: m_is_static,
+                            events,
+                        },
+                    ));
+                }
             }
             "constructor_declaration" | "compact_constructor_declaration" => {
                 let Some(name_node) = member.child_by_field_name("name") else {
@@ -1378,6 +2030,8 @@ fn walk_type_body<'a>(
                     .ok()
                 };
                 let qname = format!("{container_str}.{name}");
+                let c_params_for_bind = params.clone();
+                let c_sym_idx = ctx.raw_symbols.len();
                 ctx.raw_symbols.push(JavaSymbol {
                     key: SymbolKey {
                         rel_path: ctx.rel_path.to_string(),
@@ -1421,6 +2075,38 @@ fn walk_type_body<'a>(
                     full_sig,
                 });
                 ctx.in_scope_tparams_per_sym.push(callable_tparams);
+                if let Some(p_n) = member.child_by_field_name("parameters") {
+                    collect_named_type_refs_from_node(
+                        p_n,
+                        ctx.source,
+                        Some(c_sym_idx),
+                        false,
+                        &mut ctx.raw_type_refs,
+                    );
+                }
+                if let Some(body_n) = member.child_by_field_name("body") {
+                    let mut events = Vec::new();
+                    for p in &c_params_for_bind {
+                        if let Some(pn) = &p.name {
+                            if !p.ty.normalized_source.is_empty() {
+                                events.push(JavaBodyEvent::LocalBind {
+                                    name: pn.clone(),
+                                    type_expr: p.ty.normalized_source.clone(),
+                                });
+                            }
+                        }
+                    }
+                    walk_body_node(body_n, ctx.source, &mut events);
+                    ctx.raw_body_events.push((
+                        c_sym_idx,
+                        JavaCallableBodyEvents {
+                            enclosing_key: String::new(),
+                            owner_type_qname: container_str.clone(),
+                            is_static: false,
+                            events,
+                        },
+                    ));
+                }
             }
             _ => {}
         }
@@ -1460,6 +2146,8 @@ pub fn extract_java_file_with_parser(
             imports: Vec::new(),
             symbols: Vec::new(),
             heritage: Vec::new(),
+            type_refs: Vec::new(),
+            body_events: Vec::new(),
             parse_status: JavaParseStatus::Failed,
             parse_error_count: 1,
             has_wildcard_import: false,
@@ -1483,6 +2171,8 @@ pub fn extract_java_file_with_parser(
         sig_candidates: Vec::new(),
         in_scope_tparams_per_sym: Vec::new(),
         heritage: Vec::new(),
+        raw_type_refs: Vec::new(),
+        raw_body_events: Vec::new(),
     };
 
     let empty_tparams = BTreeMap::new();
@@ -1630,73 +2320,183 @@ pub fn extract_java_file_with_parser(
     let body_fp = hex::encode(&body_hasher.finalize().as_bytes()[..16]);
 
     let mut res_hasher = blake3::Hasher::new();
-    res_hasher.update(norm_path.as_bytes());
-    res_hasher.update(b"\x00");
+    let hash_frame = |h: &mut blake3::Hasher, tag: &[u8], data: &[u8]| {
+        h.update(&(tag.len() as u32).to_le_bytes());
+        h.update(tag);
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(data);
+    };
+    let hash_type_spec = |h: &mut blake3::Hasher, prefix: &[u8], ts: &JavaTypeSpec| {
+        hash_frame(h, prefix, ts.normalized_source.as_bytes());
+        hash_frame(h, b"raw", ts.base_raw_type.as_bytes());
+        hash_frame(h, b"prim_dims", &[ts.is_primitive as u8, ts.array_dims]);
+    };
+
+    hash_frame(&mut res_hasher, b"rel_path", norm_path.as_bytes());
+    hash_frame(
+        &mut res_hasher,
+        b"flags",
+        &[
+            is_module_info as u8,
+            is_package_info as u8,
+            has_wildcard_import as u8,
+            match parse_status {
+                JavaParseStatus::Ok => 0,
+                JavaParseStatus::PartialError => 1,
+                JavaParseStatus::Failed => 2,
+            },
+        ],
+    );
+    hash_frame(
+        &mut res_hasher,
+        b"parse_errs",
+        &parse_error_count.to_le_bytes(),
+    );
     if let Some(pkg) = &package_name {
-        res_hasher.update(pkg.as_bytes());
+        hash_frame(&mut res_hasher, b"pkg", pkg.as_bytes());
+    } else {
+        hash_frame(&mut res_hasher, b"pkg_none", b"");
     }
-    res_hasher.update(b"\x00");
     if let Some(jm) = &jpms_module {
-        res_hasher.update(jm.module_name.as_bytes());
-        res_hasher.update(&[jm.is_open as u8]);
+        hash_frame(&mut res_hasher, b"jpms_mod", jm.module_name.as_bytes());
+        hash_frame(&mut res_hasher, b"jpms_open", &[jm.is_open as u8]);
         for r in &jm.requires {
-            res_hasher.update(r.module_name.as_bytes());
-            res_hasher.update(&[r.is_transitive as u8, r.is_static as u8]);
+            hash_frame(&mut res_hasher, b"jpms_req", r.module_name.as_bytes());
+            hash_frame(
+                &mut res_hasher,
+                b"jpms_req_f",
+                &[r.is_transitive as u8, r.is_static as u8],
+            );
         }
         for e in &jm.exports {
-            res_hasher.update(e.package_name.as_bytes());
+            hash_frame(&mut res_hasher, b"jpms_exp", e.package_name.as_bytes());
+            hash_frame(
+                &mut res_hasher,
+                b"jpms_exp_n",
+                &(e.to_modules.len() as u32).to_le_bytes(),
+            );
             for m in &e.to_modules {
-                res_hasher.update(m.as_bytes());
+                hash_frame(&mut res_hasher, b"jpms_exp_to", m.as_bytes());
             }
         }
         for o in &jm.opens {
-            res_hasher.update(o.package_name.as_bytes());
+            hash_frame(&mut res_hasher, b"jpms_opn", o.package_name.as_bytes());
             for m in &o.to_modules {
-                res_hasher.update(m.as_bytes());
+                hash_frame(&mut res_hasher, b"jpms_opn_to", m.as_bytes());
+            }
+        }
+        for u in &jm.uses {
+            hash_frame(&mut res_hasher, b"jpms_use", u.as_bytes());
+        }
+        for (prov, impls) in &jm.provides {
+            hash_frame(&mut res_hasher, b"jpms_prov", prov.as_bytes());
+            for im in impls {
+                hash_frame(&mut res_hasher, b"jpms_impl", im.as_bytes());
             }
         }
     }
     for imp in &imports {
-        res_hasher.update(imp.raw_path.as_bytes());
-        res_hasher.update(&[imp.is_static as u8, imp.is_wildcard as u8]);
+        hash_frame(&mut res_hasher, b"imp", imp.raw_path.as_bytes());
+        hash_frame(
+            &mut res_hasher,
+            b"imp_f",
+            &[imp.is_static as u8, imp.is_wildcard as u8],
+        );
     }
     for h in &ctx.heritage {
-        res_hasher.update(h.owner_qualified_name.as_bytes());
-        res_hasher.update(h.target_type.as_bytes());
+        hash_frame(&mut res_hasher, b"her_owner", h.owner_qualified_name.as_bytes());
+        hash_frame(
+            &mut res_hasher,
+            b"her_kind",
+            &[match h.kind {
+                JavaHeritageKind::ExtendsClass => 0,
+                JavaHeritageKind::ImplementsInterface => 1,
+                JavaHeritageKind::ExtendsInterface => 2,
+                JavaHeritageKind::Permits => 3,
+            }],
+        );
+        hash_frame(&mut res_hasher, b"her_tgt", h.target_type.as_bytes());
     }
     for sym in &ctx.raw_symbols {
-        res_hasher.update(sym.key.to_canonical_string().as_bytes());
-        res_hasher.update(&[
-            (sym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly) as u8,
-            sym.erased_collision_detected as u8,
-            sym.modifiers.is_static as u8,
-            sym.modifiers.is_final as u8,
-            sym.modifiers.is_abstract as u8,
-        ]);
+        hash_frame(&mut res_hasher, b"sym_key", sym.key.to_canonical_string().as_bytes());
+        hash_frame(&mut res_hasher, b"sym_qname", sym.qualified_name.as_bytes());
+        hash_frame(&mut res_hasher, b"sym_kind", sym.kind.as_bytes());
+        hash_frame(
+            &mut res_hasher,
+            b"sym_flags",
+            &[
+                (sym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly) as u8,
+                sym.has_parse_error as u8,
+                sym.erased_collision_detected as u8,
+                match sym.modifiers.visibility {
+                    JavaVisibility::Public => 0,
+                    JavaVisibility::Protected => 1,
+                    JavaVisibility::PackagePrivate => 2,
+                    JavaVisibility::Private => 3,
+                },
+                sym.modifiers.is_static as u8,
+                sym.modifiers.is_final as u8,
+                sym.modifiers.is_abstract as u8,
+                sym.modifiers.is_default as u8,
+                sym.modifiers.is_sealed as u8,
+                sym.modifiers.is_non_sealed as u8,
+            ],
+        );
         for ann in &sym.modifiers.annotations {
-            res_hasher.update(ann.as_bytes());
+            hash_frame(&mut res_hasher, b"sym_ann", ann.as_bytes());
         }
         for tp in &sym.type_params {
-            res_hasher.update(tp.name.as_bytes());
+            hash_frame(&mut res_hasher, b"sym_tp", tp.name.as_bytes());
             for b in &tp.bounds {
-                res_hasher.update(b.as_bytes());
+                hash_frame(&mut res_hasher, b"sym_tp_b", b.as_bytes());
             }
         }
         if let Some(c) = &sym.callable {
-            res_hasher.update(c.normalized_full_sig.as_bytes());
-            res_hasher.update(&[c.is_varargs as u8, c.is_compact_record_constructor as u8]);
+            hash_frame(&mut res_hasher, b"call_sig", c.normalized_full_sig.as_bytes());
+            hash_frame(
+                &mut res_hasher,
+                b"call_f",
+                &[c.is_varargs as u8, c.is_compact_record_constructor as u8],
+            );
+            for p in &c.params {
+                hash_frame(&mut res_hasher, b"p_var", &[p.is_varargs as u8]);
+                hash_type_spec(&mut res_hasher, b"p_ty", &p.ty);
+            }
             if let Some(rt) = &c.return_type {
-                res_hasher.update(rt.normalized_source.as_bytes());
+                hash_type_spec(&mut res_hasher, b"ret_ty", rt);
             }
         }
         if let Some(ft) = &sym.field_type {
-            res_hasher.update(ft.normalized_source.as_bytes());
+            hash_type_spec(&mut res_hasher, b"fld_ty", ft);
+        }
+        for rc in &sym.record_components {
+            hash_frame(
+                &mut res_hasher,
+                b"rc_name",
+                rc.name.as_deref().unwrap_or("").as_bytes(),
+            );
+            hash_frame(&mut res_hasher, b"rc_var", &[rc.is_varargs as u8]);
+            hash_type_spec(&mut res_hasher, b"rc_ty", &rc.ty);
         }
     }
     let resolution_fp = hex::encode(&res_hasher.finalize().as_bytes()[..16]);
 
     let symbols = std::mem::take(&mut ctx.raw_symbols);
     let heritage = std::mem::take(&mut ctx.heritage);
+    let mut type_refs = Vec::with_capacity(ctx.raw_type_refs.len());
+    for (idx_opt, mut tr) in std::mem::take(&mut ctx.raw_type_refs) {
+        tr.enclosing_symbol = idx_opt
+            .and_then(|i| symbols.get(i))
+            .map(|s| s.key.to_canonical_string());
+        type_refs.push(tr);
+    }
+    let mut body_events = Vec::with_capacity(ctx.raw_body_events.len());
+    for (idx, mut be) in std::mem::take(&mut ctx.raw_body_events) {
+        if let Some(sym) = symbols.get(idx) {
+            be.enclosing_key = sym.key.to_canonical_string();
+            body_events.push(be);
+        }
+    }
     drop(ctx);
 
     JavaFileExtraction {
@@ -1708,6 +2508,8 @@ pub fn extract_java_file_with_parser(
         imports,
         symbols,
         heritage,
+        type_refs,
+        body_events,
         parse_status,
         parse_error_count,
         has_wildcard_import,
@@ -1781,5 +2583,53 @@ mod tests {
         let pkg_ext = extract_java_file("src/main/java/com/acme/api/package-info.java", pkg_src);
         assert!(pkg_ext.is_package_info);
         assert_eq!(pkg_ext.package_name.as_deref(), Some("com.acme.api"));
+    }
+
+    #[test]
+    fn p2b2_ja_r01_dimensions_ignore_comment_and_annotation_brackets() {
+        let _guard = JAVA_PARSE_TEST_LOCK.lock().unwrap();
+        let comment_1 = b"package p; class D { void f(String /* [ ] [ */ [] xs) {} }\n";
+        let comment_2 = b"package p; class D { void f(String [] /* [ ] */ [] xs) {} }\n";
+        let annot_1 = b"package p; class D { void f(String @Tag(\"[0][1]\") [] xs) {} }\n";
+        let annot_2 = b"package p; class D { void f(String @Tag(\"[a]\") [] @Tag(\"[b]\") [] xs) {} }\n";
+        let plain = b"package p; class D { void f(String[] xs) {} }\n";
+        let decl_arr = b"package p; class D { void f(String xs /* [ */ []) {} }\n";
+        let decl_annot = b"package p; class D { void f(String xs @Tag(\"[0]\") []) {} }\n";
+        let varargs_annot = b"package p; class D { void f(String ... @Tag(\"[0]\") xs) {} }\n";
+
+        let get_f = |src: &[u8]| {
+            let ext = extract_java_file("D.java", src);
+            assert_eq!(ext.parse_status, JavaParseStatus::Ok);
+            ext.symbols.into_iter().find(|s| s.name == "f").unwrap()
+        };
+
+        let s_c1 = get_f(comment_1);
+        let s_c2 = get_f(comment_2);
+        let s_a1 = get_f(annot_1);
+        let s_a2 = get_f(annot_2);
+        let s_pl = get_f(plain);
+        let s_da = get_f(decl_arr);
+        let s_dn = get_f(decl_annot);
+        let s_va = get_f(varargs_annot);
+
+        assert_eq!(s_c1.callable.as_ref().unwrap().normalized_full_sig, "params:(String[])");
+        assert_eq!(s_c2.callable.as_ref().unwrap().normalized_full_sig, "params:(String[][])");
+        assert_eq!(s_a1.callable.as_ref().unwrap().normalized_full_sig, "params:(String[])");
+        assert_eq!(s_a2.callable.as_ref().unwrap().normalized_full_sig, "params:(String[][])");
+
+        assert_eq!(s_c1.key, s_pl.key);
+        assert_eq!(s_a1.key, s_pl.key);
+        assert_eq!(s_da.key, s_pl.key);
+        assert_eq!(s_dn.key, s_pl.key);
+        assert_eq!(s_va.key, s_pl.key);
+
+        assert!(!s_pl.callable.as_ref().unwrap().is_varargs);
+        assert!(s_va.callable.as_ref().unwrap().is_varargs);
+
+        // Irrelevant comment changes preserve canonical_key, sig_hash, and ast_v2
+        let plain_with_comment = b"package p; class D { void f(String /* [ignored] */ [] xs) {} }\n";
+        let s_pwc = get_f(plain_with_comment);
+        assert_eq!(s_pwc.key, s_pl.key);
+        assert_eq!(s_pwc.fingerprint, s_pl.fingerprint);
     }
 }

@@ -58,6 +58,7 @@ pub struct WorktreeSourceSnapshot {
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const RESOLUTION_PROFILE_ID_V1: u32 = 1;
 pub const GO_SEMANTICS_COMPAT_VER: u32 = 5;
+pub const JAVA_SEMANTICS_COMPAT_VER: u32 = 1;
 
 pub const LANG_MASK_PYTHON: u32 = 1 << 0;
 pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
@@ -308,6 +309,9 @@ fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
     if (mask & LANG_MASK_GO) != 0 && rel_path.ends_with(".go") {
         return true;
     }
+    if (mask & LANG_MASK_JAVA) != 0 && rel_path.ends_with(".java") {
+        return true;
+    }
     false
 }
 
@@ -346,6 +350,11 @@ fn compute_dirty_sig_v2(
     if (enabled_langs_mask & LANG_MASK_GO) != 0 && has_go_inputs {
         h.update(b"go-sem-compat\0");
         h.update(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
+    }
+    let has_java_inputs = sources.keys().any(|p| p.ends_with(".java"));
+    if (enabled_langs_mask & LANG_MASK_JAVA) != 0 && has_java_inputs {
+        h.update(b"java-sem-compat\0");
+        h.update(&JAVA_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
     let out = h.finalize();
     let mut sig = [0u8; 16];
@@ -922,6 +931,12 @@ fn scan_platform_workspace(
                         if child_mask == 0 {
                             continue;
                         }
+                    }
+                }
+                if (child_mask & LANG_MASK_JAVA) != 0 && name == ".gradle" {
+                    child_mask &= !LANG_MASK_JAVA;
+                    if child_mask == 0 {
+                        continue;
                     }
                 }
                 walk_ws_fd(

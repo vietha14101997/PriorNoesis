@@ -1,0 +1,3962 @@
+use crate::ir::{
+    verify_p1_ir_01_postcondition, EdgeProvenanceKind, FileIrSummary, GraphIr,
+    IncrementalUpdateReport, IrEdge, IrIdentityStability, IrInvariantError, IrNode,
+    IrResolutionCompleteness, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
+    UnresolvedReference,
+};
+use crate::ir_cache::{
+    decode_rkyv, encode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
+};
+use crate::java_lang::{
+    extract_java_file_with_parser, new_java_parser, normalize_java_rel_path, JavaArgExpr,
+    JavaBodyEvent, JavaCallReceiver, JavaCallableBodyEvents, JavaCallableMeta, JavaFileExtraction,
+    JavaHeritageKind, JavaHeritageSpec, JavaImportSpec, JavaJpmsExports, JavaJpmsModuleInfo,
+    JavaJpmsRequires, JavaModifiers, JavaParamSpec, JavaParseStatus, JavaSymbol, JavaTypeParamSpec,
+    JavaTypeRefSite, JavaTypeSpec, JavaVisibility,
+};
+use crate::scanner::JAVA_SEMANTICS_COMPAT_VER;
+use crate::{Confidence, FileCapability, RelationKind};
+use jev_symbol::{Fingerprint, SymbolKey};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+
+const JAVA_IR_BLOB_MAGIC: &[u8; 8] = b"JAVAIRV\0";
+const JAVA_IR_HEADER_LEN: usize = 12;
+
+const CORE_JAVA_LANG_TYPES: &[&str] = &[
+    "Object",
+    "String",
+    "Class",
+    "Throwable",
+    "Exception",
+    "RuntimeException",
+    "Error",
+    "Integer",
+    "Long",
+    "Double",
+    "Float",
+    "Boolean",
+    "Byte",
+    "Short",
+    "Character",
+    "Number",
+    "Math",
+    "System",
+    "Thread",
+    "Runnable",
+    "AutoCloseable",
+    "Comparable",
+    "Iterable",
+    "Cloneable",
+    "CharSequence",
+    "Override",
+    "Deprecated",
+    "SuppressWarnings",
+    "FunctionalInterface",
+    "IllegalArgumentException",
+    "IllegalStateException",
+    "NullPointerException",
+    "UnsupportedOperationException",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JavaSourceRootKind {
+    Main,
+    Test,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JavaRootIdentity {
+    pub root_id: String,
+    pub module_root: String,
+    pub kind: JavaSourceRootKind,
+}
+
+fn classify_java_source_root(rel_path: &str) -> JavaRootIdentity {
+    let norm = normalize_java_rel_path(rel_path);
+    if let Some((prefix, _)) = norm.split_once("/src/main/java/") {
+        return JavaRootIdentity {
+            root_id: format!("{prefix}/src/main/java"),
+            module_root: prefix.to_string(),
+            kind: JavaSourceRootKind::Main,
+        };
+    }
+    if let Some((prefix, _)) = norm.split_once("/src/test/java/") {
+        return JavaRootIdentity {
+            root_id: format!("{prefix}/src/test/java"),
+            module_root: prefix.to_string(),
+            kind: JavaSourceRootKind::Test,
+        };
+    }
+    if norm.starts_with("src/main/java/") {
+        return JavaRootIdentity {
+            root_id: "src/main/java".to_string(),
+            module_root: String::new(),
+            kind: JavaSourceRootKind::Main,
+        };
+    }
+    if norm.starts_with("src/test/java/") {
+        return JavaRootIdentity {
+            root_id: "src/test/java".to_string(),
+            module_root: String::new(),
+            kind: JavaSourceRootKind::Test,
+        };
+    }
+    if norm.starts_with("src/") {
+        return JavaRootIdentity {
+            root_id: "src".to_string(),
+            module_root: String::new(),
+            kind: JavaSourceRootKind::Main,
+        };
+    }
+    JavaRootIdentity {
+        root_id: String::new(),
+        module_root: String::new(),
+        kind: JavaSourceRootKind::Main,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct JavaParsedFile {
+    rel_path: String,
+    content_blake3: String,
+    ext: JavaFileExtraction,
+    root: JavaRootIdentity,
+}
+
+#[derive(Debug, Clone)]
+struct JavaResolvedFile {
+    summary: FileIrSummary,
+    nodes: BTreeMap<String, IrNode>,
+    edges: BTreeSet<IrEdge>,
+    unresolved: BTreeSet<UnresolvedReference>,
+    forward_file_deps: BTreeSet<String>,
+    unresolved_waiters: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct JavaFileCacheEntry {
+    parsed: JavaParsedFile,
+    resolved: JavaResolvedFile,
+}
+
+#[derive(Debug, Clone)]
+struct TypeEntry {
+    file_path: String,
+    root: JavaRootIdentity,
+    package_name: Option<String>,
+    fqn: String,
+    node_key: String,
+    visibility: JavaVisibility,
+    stability: IrIdentityStability,
+    has_parse_error: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CallableEntry {
+    file_path: String,
+    root: JavaRootIdentity,
+    package_name: Option<String>,
+    top_level_owner: String,
+    owner_fqn: String,
+    sym: JavaSymbol,
+}
+
+#[derive(Debug, Clone)]
+struct FieldEntry {
+    file_path: String,
+    root: JavaRootIdentity,
+    package_name: Option<String>,
+    top_level_owner: String,
+    owner_fqn: String,
+    sym: JavaSymbol,
+}
+
+#[derive(Debug, Clone)]
+struct JpmsRootInfo {
+    module_file: String,
+    info: JavaJpmsModuleInfo,
+    readable_modules: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct JavaWorkspaceModel {
+    files_by_path: BTreeMap<String, JavaParsedFile>,
+    types_by_fqn: BTreeMap<String, Vec<TypeEntry>>,
+    types_by_pkg: BTreeMap<String, Vec<TypeEntry>>,
+    callables_by_owner: BTreeMap<(String, String), Vec<CallableEntry>>,
+    fields_by_owner: BTreeMap<(String, String), Vec<FieldEntry>>,
+    heritage_by_owner: BTreeMap<String, Vec<JavaHeritageSpec>>,
+    jpms_by_module_name: BTreeMap<String, JpmsRootInfo>,
+    jpms_by_root_id: BTreeMap<String, String>,
+    known_packages: BTreeSet<String>,
+}
+
+fn fqn_for_type(pkg: Option<&str>, qname: &str) -> String {
+    match pkg {
+        Some(p) if !p.is_empty() => format!("{p}.{qname}"),
+        _ => qname.to_string(),
+    }
+}
+
+fn top_level_of_qname(qname: &str) -> &str {
+    qname.split('.').next().unwrap_or(qname)
+}
+
+impl JavaWorkspaceModel {
+    fn from_parsed_files(files: &BTreeMap<String, JavaFileCacheEntry>) -> Self {
+        let mut model = Self::default();
+        for (rel, entry) in files {
+            let parsed = &entry.parsed;
+            model.files_by_path.insert(rel.clone(), parsed.clone());
+            if let Some(pkg) = &parsed.ext.package_name {
+                model.known_packages.insert(pkg.clone());
+            }
+            if let Some(jm) = &parsed.ext.jpms_module {
+                model.jpms_by_root_id.insert(
+                    parsed.root.root_id.clone(),
+                    jm.module_name.clone(),
+                );
+                model.jpms_by_module_name.insert(
+                    jm.module_name.clone(),
+                    JpmsRootInfo {
+                        module_file: rel.clone(),
+                        info: jm.clone(),
+                        readable_modules: BTreeSet::new(),
+                    },
+                );
+            }
+            let pkg_opt = parsed.ext.package_name.as_deref();
+            for sym in &parsed.ext.symbols {
+                let ck = sym.key.to_canonical_string();
+                match sym.kind.as_str() {
+                    "class" | "interface" | "enum" | "record" | "annotation" => {
+                        let fqn = fqn_for_type(pkg_opt, &sym.qualified_name);
+                        let te = TypeEntry {
+                            file_path: rel.clone(),
+                            root: parsed.root.clone(),
+                            package_name: parsed.ext.package_name.clone(),
+                            fqn: fqn.clone(),
+                            node_key: ck,
+                            visibility: sym.modifiers.visibility,
+                            stability: sym.identity_stability,
+                            has_parse_error: sym.has_parse_error,
+                        };
+                        model.types_by_fqn.entry(fqn).or_default().push(te.clone());
+                        model
+                            .types_by_pkg
+                            .entry(parsed.ext.package_name.clone().unwrap_or_default())
+                            .or_default()
+                            .push(te);
+                    }
+                    "method" | "constructor" => {
+                        if let Some(cont) = &sym.container {
+                            let owner_fqn = fqn_for_type(pkg_opt, cont);
+                            model
+                                .callables_by_owner
+                                .entry((owner_fqn.clone(), sym.name.clone()))
+                                .or_default()
+                                .push(CallableEntry {
+                                    file_path: rel.clone(),
+                                    root: parsed.root.clone(),
+                                    package_name: parsed.ext.package_name.clone(),
+                                    top_level_owner: top_level_of_qname(cont).to_string(),
+                                    owner_fqn,
+                                    sym: sym.clone(),
+                                });
+                        }
+                    }
+                    "field" | "enum_constant" => {
+                        if let Some(cont) = &sym.container {
+                            let owner_fqn = fqn_for_type(pkg_opt, cont);
+                            model
+                                .fields_by_owner
+                                .entry((owner_fqn.clone(), sym.name.clone()))
+                                .or_default()
+                                .push(FieldEntry {
+                                    file_path: rel.clone(),
+                                    root: parsed.root.clone(),
+                                    package_name: parsed.ext.package_name.clone(),
+                                    top_level_owner: top_level_of_qname(cont).to_string(),
+                                    owner_fqn,
+                                    sym: sym.clone(),
+                                });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for h in &parsed.ext.heritage {
+                let owner_fqn = fqn_for_type(pkg_opt, &h.owner_qualified_name);
+                model
+                    .heritage_by_owner
+                    .entry(owner_fqn)
+                    .or_default()
+                    .push(h.clone());
+            }
+        }
+
+        // Compute JPMS transitive readability closure (direct requires + requires transitive)
+        let mod_names: Vec<String> = model.jpms_by_module_name.keys().cloned().collect();
+        for mname in mod_names {
+            let mut visited = BTreeSet::new();
+            let mut queue = VecDeque::new();
+            visited.insert(mname.clone());
+            if let Some(info) = model.jpms_by_module_name.get(&mname) {
+                for req in &info.info.requires {
+                    if visited.insert(req.module_name.clone()) {
+                        queue.push_back(req.module_name.clone());
+                    }
+                }
+            }
+            while let Some(cur) = queue.pop_front() {
+                if let Some(cur_info) = model.jpms_by_module_name.get(&cur) {
+                    for req in &cur_info.info.requires {
+                        if req.is_transitive && visited.insert(req.module_name.clone()) {
+                            queue.push_back(req.module_name.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(entry) = model.jpms_by_module_name.get_mut(&mname) {
+                entry.readable_modules = visited;
+            }
+        }
+
+        model
+    }
+
+    fn effective_jpms_sig_for_root(&self, root_id: &str) -> String {
+        let Some(mod_name) = self.jpms_by_root_id.get(root_id) else {
+            return String::new();
+        };
+        let Some(jm) = self.jpms_by_module_name.get(mod_name) else {
+            return mod_name.clone();
+        };
+        format!("{mod_name}:{:?}", jm.readable_modules)
+    }
+
+    fn check_type_visibility(
+        &self,
+        consumer: &JavaRootIdentity,
+        provider: &TypeEntry,
+        deps: &mut BTreeSet<String>,
+    ) -> Result<(), UnresolvedRefReason> {
+        if consumer.root_id == provider.root.root_id {
+            return Ok(());
+        }
+        if consumer.module_root == provider.root.module_root {
+            if consumer.kind == JavaSourceRootKind::Test
+                && provider.root.kind == JavaSourceRootKind::Main
+            {
+                return Ok(());
+            }
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!(
+                    "source-root boundary blocks {:?} -> {:?}",
+                    consumer.kind, provider.root.kind
+                ),
+            });
+        }
+        // Cross-module: require JPMS module-info on both roots + readability + exports
+        let Some(cons_mod_name) = self.jpms_by_root_id.get(&consumer.root_id) else {
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!("unlinked module root '{}'", consumer.module_root),
+            });
+        };
+        let Some(prov_mod_name) = self.jpms_by_root_id.get(&provider.root.root_id) else {
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!("provider root '{}' has no JPMS module-info", provider.root.module_root),
+            });
+        };
+        let Some(cons_jpms) = self.jpms_by_module_name.get(cons_mod_name) else {
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!("missing JPMS info for '{cons_mod_name}'"),
+            });
+        };
+        let Some(prov_jpms) = self.jpms_by_module_name.get(prov_mod_name) else {
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!("missing JPMS info for '{prov_mod_name}'"),
+            });
+        };
+        deps.insert(cons_jpms.module_file.clone());
+        deps.insert(prov_jpms.module_file.clone());
+
+        if !cons_jpms.readable_modules.contains(prov_mod_name) {
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!("JPMS module '{cons_mod_name}' does not read '{prov_mod_name}'"),
+            });
+        }
+        let prov_pkg = provider.package_name.as_deref().unwrap_or("");
+        let exported = prov_jpms.info.exports.iter().any(|exp| {
+            exp.package_name == prov_pkg
+                && (exp.to_modules.is_empty() || exp.to_modules.iter().any(|m| m == cons_mod_name))
+        });
+        if !exported {
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!(
+                    "package '{prov_pkg}' is not exported by JPMS module '{prov_mod_name}' to '{cons_mod_name}'"
+                ),
+            });
+        }
+        if provider.visibility != JavaVisibility::Public {
+            return Err(UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!("type '{}' is not public across module boundary", provider.fqn),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TypeLookupOutcome {
+    Resolved(TypeEntry),
+    ExternalCoreJavaLang,
+    Unresolved(UnresolvedRefReason),
+}
+
+fn resolve_type_name(
+    model: &JavaWorkspaceModel,
+    file: &JavaParsedFile,
+    enclosing_type_qnames: &[String],
+    raw_type: &str,
+    deps: &mut BTreeSet<String>,
+    waiters: &mut BTreeSet<String>,
+) -> TypeLookupOutcome {
+    let clean = raw_type.trim();
+    if clean.is_empty() {
+        return TypeLookupOutcome::Unresolved(UnresolvedRefReason::UnboundName);
+    }
+
+    // Qualified name lookup (contains '.')
+    if clean.contains('.') {
+        if let Some(cands) = model.types_by_fqn.get(clean) {
+            let mut visible = Vec::new();
+            let mut blocked_reason: Option<UnresolvedRefReason> = None;
+            for te in cands {
+                match model.check_type_visibility(&file.root, te, deps) {
+                    Ok(()) => visible.push(te.clone()),
+                    Err(r) => blocked_reason = Some(r),
+                }
+            }
+            if visible.len() == 1 {
+                deps.insert(visible[0].file_path.clone());
+                return TypeLookupOutcome::Resolved(visible.into_iter().next().unwrap());
+            }
+            if visible.len() > 1 {
+                return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
+                    candidates: visible.into_iter().map(|t| t.node_key).collect(),
+                });
+            }
+            if let Some(r) = blocked_reason {
+                return TypeLookupOutcome::Unresolved(r);
+            }
+        }
+        if clean.starts_with("java.lang.") {
+            return TypeLookupOutcome::ExternalCoreJavaLang;
+        }
+        waiters.insert(format!("fqn:{clean}"));
+        return TypeLookupOutcome::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
+    }
+
+    // 1. Enclosing lexical types (innermost to outermost)
+    let pkg_opt = file.ext.package_name.as_deref();
+    for enc_qn in enclosing_type_qnames.iter().rev() {
+        let nested_fqn = fqn_for_type(pkg_opt, &format!("{enc_qn}.{clean}"));
+        if let Some(cands) = model.types_by_fqn.get(&nested_fqn) {
+            if cands.len() == 1 {
+                deps.insert(cands[0].file_path.clone());
+                return TypeLookupOutcome::Resolved(cands[0].clone());
+            }
+        }
+        let self_fqn = fqn_for_type(pkg_opt, enc_qn);
+        if enc_qn.rsplit('.').next() == Some(clean) {
+            if let Some(cands) = model.types_by_fqn.get(&self_fqn) {
+                if cands.len() == 1 {
+                    deps.insert(cands[0].file_path.clone());
+                    return TypeLookupOutcome::Resolved(cands[0].clone());
+                }
+            }
+        }
+    }
+
+    // 2. Single-type imports (non-static, non-wildcard)
+    let single_matches: Vec<&JavaImportSpec> = file
+        .ext
+        .imports
+        .iter()
+        .filter(|i| !i.is_static && !i.is_wildcard && i.raw_path.rsplit('.').next() == Some(clean))
+        .collect();
+    if single_matches.len() > 1 {
+        return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
+            candidates: single_matches.iter().map(|i| i.raw_path.clone()).collect(),
+        });
+    }
+    if let Some(imp) = single_matches.first() {
+        if let Some(cands) = model.types_by_fqn.get(&imp.raw_path) {
+            let mut visible = Vec::new();
+            let mut blocked = None;
+            for te in cands {
+                match model.check_type_visibility(&file.root, te, deps) {
+                    Ok(()) => visible.push(te.clone()),
+                    Err(r) => blocked = Some(r),
+                }
+            }
+            if visible.len() == 1 {
+                deps.insert(visible[0].file_path.clone());
+                return TypeLookupOutcome::Resolved(visible.into_iter().next().unwrap());
+            }
+            if visible.len() > 1 {
+                return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
+                    candidates: visible.into_iter().map(|t| t.node_key).collect(),
+                });
+            }
+            if let Some(r) = blocked {
+                return TypeLookupOutcome::Unresolved(r);
+            }
+        }
+        if imp.raw_path.starts_with("java.lang.") {
+            return TypeLookupOutcome::ExternalCoreJavaLang;
+        }
+        waiters.insert(format!("fqn:{}", imp.raw_path));
+        return TypeLookupOutcome::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
+    }
+
+    // 3. Same-package visible types (shadows on-demand imports including java.lang.*)
+    let my_pkg = file.ext.package_name.as_deref().unwrap_or("");
+    if let Some(pkg_types) = model.types_by_pkg.get(my_pkg) {
+        let same_pkg: Vec<TypeEntry> = pkg_types
+            .iter()
+            .filter(|t| {
+                !t.fqn
+                    .strip_prefix(if my_pkg.is_empty() { "" } else { my_pkg })
+                    .unwrap_or(&t.fqn)
+                    .trim_start_matches('.')
+                    .contains('.')
+                    && t.fqn.rsplit('.').next() == Some(clean)
+                    && model.check_type_visibility(&file.root, t, deps).is_ok()
+            })
+            .cloned()
+            .collect();
+        if same_pkg.len() == 1 {
+            deps.insert(same_pkg[0].file_path.clone());
+            return TypeLookupOutcome::Resolved(same_pkg.into_iter().next().unwrap());
+        }
+        if same_pkg.len() > 1 {
+            return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
+                candidates: same_pkg.into_iter().map(|t| t.node_key).collect(),
+            });
+        }
+    }
+
+    // 4. On-demand tier: explicit non-static wildcards + implicit java.lang.* (D4 equal footing!)
+    let mut ondemand_workspace_cands: Vec<TypeEntry> = Vec::new();
+    let mut unknown_wildcard_present = false;
+    for imp in file
+        .ext
+        .imports
+        .iter()
+        .filter(|i| !i.is_static && i.is_wildcard)
+    {
+        waiters.insert(format!("wild:{}", imp.raw_path));
+        if let Some(pkg_types) = model.types_by_pkg.get(&imp.raw_path) {
+            for te in pkg_types {
+                let rel_qname = te
+                    .fqn
+                    .strip_prefix(&imp.raw_path)
+                    .unwrap_or(&te.fqn)
+                    .trim_start_matches('.');
+                if !rel_qname.contains('.')
+                    && rel_qname == clean
+                    && model.check_type_visibility(&file.root, te, deps).is_ok()
+                {
+                    ondemand_workspace_cands.push(te.clone());
+                }
+            }
+        } else {
+            unknown_wildcard_present = true;
+        }
+    }
+
+    let is_core_java_lang = CORE_JAVA_LANG_TYPES.contains(&clean);
+    if is_core_java_lang && !ondemand_workspace_cands.is_empty() {
+        let mut cands: Vec<String> = ondemand_workspace_cands
+            .into_iter()
+            .map(|t| t.node_key)
+            .collect();
+        cands.push(format!("java.lang.{clean}"));
+        return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
+            candidates: cands,
+        });
+    }
+    if ondemand_workspace_cands.len() > 1 {
+        return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
+            candidates: ondemand_workspace_cands
+                .into_iter()
+                .map(|t| t.node_key)
+                .collect(),
+        });
+    }
+    if ondemand_workspace_cands.len() == 1 {
+        if unknown_wildcard_present && !is_core_java_lang {
+            return TypeLookupOutcome::Unresolved(UnresolvedRefReason::WildcardSourceUnavailable);
+        }
+        let hit = ondemand_workspace_cands.into_iter().next().unwrap();
+        deps.insert(hit.file_path.clone());
+        return TypeLookupOutcome::Resolved(hit);
+    }
+    if is_core_java_lang {
+        return TypeLookupOutcome::ExternalCoreJavaLang;
+    }
+    if unknown_wildcard_present {
+        return TypeLookupOutcome::Unresolved(UnresolvedRefReason::WildcardSourceUnavailable);
+    }
+
+    waiters.insert(format!("type:{my_pkg}:{clean}"));
+    TypeLookupOutcome::Unresolved(UnresolvedRefReason::UnboundName)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgApp {
+    Exact,
+    Potentially,
+    Inapplicable,
+}
+
+fn classify_arg_vs_param(
+    arg: &JavaArgExpr,
+    param_ty: &JavaTypeSpec,
+    model: &JavaWorkspaceModel,
+    file: &JavaParsedFile,
+    enclosing_type_qnames: &[String],
+    local_types: &BTreeMap<String, String>,
+) -> ArgApp {
+    let p_dims = param_ty.array_dims;
+    let p_raw = param_ty.base_raw_type.as_str();
+    let p_prim = param_ty.is_primitive;
+
+    match arg {
+        JavaArgExpr::NullLit => {
+            if p_prim && p_dims == 0 {
+                ArgApp::Inapplicable
+            } else {
+                ArgApp::Exact
+            }
+        }
+        JavaArgExpr::IntLit => {
+            if p_dims > 0 {
+                ArgApp::Inapplicable
+            } else if p_prim && matches!(p_raw, "int" | "long" | "float" | "double") {
+                ArgApp::Exact
+            } else if matches!(
+                p_raw,
+                "Integer" | "java.lang.Integer" | "Number" | "java.lang.Number" | "Object" | "java.lang.Object"
+            ) {
+                ArgApp::Potentially
+            } else {
+                ArgApp::Inapplicable
+            }
+        }
+        JavaArgExpr::LongLit => {
+            if p_dims > 0 {
+                ArgApp::Inapplicable
+            } else if p_prim && matches!(p_raw, "long" | "float" | "double") {
+                ArgApp::Exact
+            } else if matches!(
+                p_raw,
+                "Long" | "java.lang.Long" | "Number" | "java.lang.Number" | "Object" | "java.lang.Object"
+            ) {
+                ArgApp::Potentially
+            } else {
+                ArgApp::Inapplicable
+            }
+        }
+        JavaArgExpr::FloatLit => {
+            if p_dims > 0 {
+                ArgApp::Inapplicable
+            } else if p_prim && matches!(p_raw, "float" | "double") {
+                ArgApp::Exact
+            } else if matches!(p_raw, "Float" | "java.lang.Float" | "Object" | "java.lang.Object") {
+                ArgApp::Potentially
+            } else {
+                ArgApp::Inapplicable
+            }
+        }
+        JavaArgExpr::DoubleLit => {
+            if p_dims > 0 {
+                ArgApp::Inapplicable
+            } else if p_prim && p_raw == "double" {
+                ArgApp::Exact
+            } else if matches!(p_raw, "Double" | "java.lang.Double" | "Object" | "java.lang.Object") {
+                ArgApp::Potentially
+            } else {
+                ArgApp::Inapplicable
+            }
+        }
+        JavaArgExpr::BoolLit => {
+            if p_dims > 0 {
+                ArgApp::Inapplicable
+            } else if p_prim && p_raw == "boolean" {
+                ArgApp::Exact
+            } else if matches!(p_raw, "Boolean" | "java.lang.Boolean" | "Object" | "java.lang.Object") {
+                ArgApp::Potentially
+            } else {
+                ArgApp::Inapplicable
+            }
+        }
+        JavaArgExpr::CharLit => {
+            if p_dims > 0 {
+                ArgApp::Inapplicable
+            } else if p_prim && matches!(p_raw, "char" | "int" | "long" | "float" | "double") {
+                ArgApp::Exact
+            } else if matches!(
+                p_raw,
+                "Character" | "java.lang.Character" | "Object" | "java.lang.Object"
+            ) {
+                ArgApp::Potentially
+            } else {
+                ArgApp::Inapplicable
+            }
+        }
+        JavaArgExpr::StringLit => {
+            if p_dims > 0 || p_prim {
+                ArgApp::Inapplicable
+            } else if p_raw == "String" || p_raw == "java.lang.String" {
+                ArgApp::Exact
+            } else {
+                ArgApp::Potentially
+            }
+        }
+        JavaArgExpr::ArrayCreation { elem_type, dims } => {
+            // J-C02: Array-to-reference (Object/Cloneable/Serializable) and array covariance
+            // (Sub[] -> Base[], String[][] -> Object[]) MUST remain PotentiallyApplicable!
+            if p_dims == 0 {
+                if p_prim {
+                    ArgApp::Inapplicable
+                } else if matches!(
+                    p_raw,
+                    "Object" | "java.lang.Object" | "Cloneable" | "java.lang.Cloneable" | "Serializable" | "java.io.Serializable"
+                ) {
+                    ArgApp::Potentially
+                } else {
+                    ArgApp::Inapplicable
+                }
+            } else if p_dims == *dims {
+                if elem_type == p_raw
+                    || elem_type.ends_with(&format!(".{p_raw}"))
+                    || p_raw.ends_with(&format!(".{elem_type}"))
+                {
+                    ArgApp::Exact
+                } else if p_prim || matches!(elem_type.as_str(), "int" | "long" | "double" | "float" | "boolean" | "char" | "byte" | "short") {
+                    ArgApp::Inapplicable
+                } else {
+                    // Reference array covariance (Sub[] -> Base[])
+                    let _ = (model, file, enclosing_type_qnames);
+                    ArgApp::Potentially
+                }
+            } else if *dims > p_dims
+                && !p_prim
+                && matches!(
+                    p_raw,
+                    "Object" | "java.lang.Object" | "Cloneable" | "java.lang.Cloneable" | "Serializable" | "java.io.Serializable"
+                )
+            {
+                ArgApp::Potentially
+            } else {
+                ArgApp::Inapplicable
+            }
+        }
+        JavaArgExpr::Ident(name) => {
+            if let Some(loc_ty) = local_types.get(name) {
+                if loc_ty == param_ty.normalized_source.as_str() {
+                    ArgApp::Exact
+                } else {
+                    ArgApp::Potentially
+                }
+            } else {
+                ArgApp::Potentially
+            }
+        }
+        JavaArgExpr::Unknown => ArgApp::Potentially,
+    }
+}
+
+fn evaluate_fixed_applicability(
+    args: &[JavaArgExpr],
+    params: &[JavaParamSpec],
+    model: &JavaWorkspaceModel,
+    file: &JavaParsedFile,
+    enclosing_type_qnames: &[String],
+    local_types: &BTreeMap<String, String>,
+) -> ArgApp {
+    if args.len() != params.len() {
+        return ArgApp::Inapplicable;
+    }
+    let mut overall = ArgApp::Exact;
+    for (arg, param) in args.iter().zip(params.iter()) {
+        match classify_arg_vs_param(
+            arg,
+            &param.ty,
+            model,
+            file,
+            enclosing_type_qnames,
+            local_types,
+        ) {
+            ArgApp::Inapplicable => return ArgApp::Inapplicable,
+            ArgApp::Potentially => overall = ArgApp::Potentially,
+            ArgApp::Exact => {}
+        }
+    }
+    overall
+}
+
+fn evaluate_expanded_varargs_applicability(
+    args: &[JavaArgExpr],
+    params: &[JavaParamSpec],
+    model: &JavaWorkspaceModel,
+    file: &JavaParsedFile,
+    enclosing_type_qnames: &[String],
+    local_types: &BTreeMap<String, String>,
+) -> ArgApp {
+    if params.is_empty() {
+        return ArgApp::Inapplicable;
+    }
+    let fixed_count = params.len() - 1;
+    if args.len() < fixed_count {
+        return ArgApp::Inapplicable;
+    }
+    let mut overall = ArgApp::Exact;
+    for (arg, param) in args[..fixed_count].iter().zip(params[..fixed_count].iter()) {
+        match classify_arg_vs_param(
+            arg,
+            &param.ty,
+            model,
+            file,
+            enclosing_type_qnames,
+            local_types,
+        ) {
+            ArgApp::Inapplicable => return ArgApp::Inapplicable,
+            ArgApp::Potentially => overall = ArgApp::Potentially,
+            ArgApp::Exact => {}
+        }
+    }
+    let last_param = &params[fixed_count];
+    let elem_dims = last_param.ty.array_dims.saturating_sub(1);
+    let elem_ty = JavaTypeSpec {
+        normalized_source: if elem_dims == 0 {
+            last_param.ty.base_raw_type.clone()
+        } else {
+            format!(
+                "{}{}",
+                last_param.ty.base_raw_type,
+                "[]".repeat(elem_dims as usize)
+            )
+        },
+        base_raw_type: last_param.ty.base_raw_type.clone(),
+        is_primitive: last_param.ty.is_primitive,
+        array_dims: elem_dims,
+    };
+    for arg in &args[fixed_count..] {
+        match classify_arg_vs_param(
+            arg,
+            &elem_ty,
+            model,
+            file,
+            enclosing_type_qnames,
+            local_types,
+        ) {
+            ArgApp::Inapplicable => return ArgApp::Inapplicable,
+            ArgApp::Potentially => overall = ArgApp::Potentially,
+            ArgApp::Exact => {}
+        }
+    }
+    overall
+}
+
+fn collect_type_supertypes_bfs(
+    model: &JavaWorkspaceModel,
+    start_fqn: &str,
+    start_file: &JavaParsedFile,
+    deps: &mut BTreeSet<String>,
+    waiters: &mut BTreeSet<String>,
+) -> (Vec<String>, bool) {
+    let mut order = vec![start_fqn.to_string()];
+    let mut visited = BTreeSet::new();
+    visited.insert(start_fqn.to_string());
+    let mut queue = VecDeque::new();
+    queue.push_back((start_fqn.to_string(), start_file.rel_path.clone()));
+    let mut discovery_complete = true;
+
+    while let Some((cur_fqn, cur_file_path)) = queue.pop_front() {
+        let Some(cur_file) = model.files_by_path.get(&cur_file_path) else {
+            discovery_complete = false;
+            continue;
+        };
+        if let Some(specs) = model.heritage_by_owner.get(&cur_fqn) {
+            for h in specs {
+                if !matches!(
+                    h.kind,
+                    JavaHeritageKind::ExtendsClass
+                        | JavaHeritageKind::ImplementsInterface
+                        | JavaHeritageKind::ExtendsInterface
+                ) {
+                    continue;
+                }
+                let raw_t = h.target_type.split('<').next().unwrap_or(&h.target_type).trim();
+                let enc = vec![h.owner_qualified_name.clone()];
+                match resolve_type_name(model, cur_file, &enc, raw_t, deps, waiters) {
+                    TypeLookupOutcome::Resolved(te) => {
+                        if te.has_parse_error {
+                            discovery_complete = false;
+                        }
+                        if visited.insert(te.fqn.clone()) {
+                            order.push(te.fqn.clone());
+                            queue.push_back((te.fqn, te.file_path));
+                        }
+                    }
+                    TypeLookupOutcome::ExternalCoreJavaLang
+                    | TypeLookupOutcome::Unresolved(_) => {
+                        discovery_complete = false;
+                    }
+                }
+            }
+        }
+    }
+    (order, discovery_complete)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_member_accessibility(
+    consumer_file: &JavaParsedFile,
+    consumer_top_level: &str,
+    consumer_supers: &BTreeSet<String>,
+    member_vis: JavaVisibility,
+    member_top_level: &str,
+    member_owner_fqn: &str,
+    member_file_path: &str,
+    member_pkg: Option<&str>,
+    member_root: &JavaRootIdentity,
+) -> bool {
+    match member_vis {
+        JavaVisibility::Public => true,
+        JavaVisibility::Protected => {
+            (consumer_file.ext.package_name.as_deref() == member_pkg
+                && consumer_file.root.module_root == member_root.module_root)
+                || consumer_supers.contains(member_owner_fqn)
+        }
+        JavaVisibility::PackagePrivate => {
+            consumer_file.ext.package_name.as_deref() == member_pkg
+                && consumer_file.root.module_root == member_root.module_root
+        }
+        JavaVisibility::Private => {
+            // J-C04: Enclosing top-level type boundary in same file
+            consumer_file.rel_path == member_file_path && consumer_top_level == member_top_level
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_unique_callable_target<'a>(
+    cands: &[&'a CallableEntry],
+    args: &[JavaArgExpr],
+    model: &JavaWorkspaceModel,
+    file: &JavaParsedFile,
+    enclosing_type_qnames: &[String],
+    local_types: &BTreeMap<String, String>,
+) -> Result<(Option<&'a CallableEntry>, Confidence), UnresolvedRefReason> {
+    let mut fixed_exact: Vec<&'a CallableEntry> = Vec::new();
+    let mut fixed_pot: Vec<&'a CallableEntry> = Vec::new();
+    for &c in cands {
+        let Some(meta) = &c.sym.callable else {
+            continue;
+        };
+        // J-C01: Include variable-arity declarations in fixed-invocation phase using equivalent array type!
+        match evaluate_fixed_applicability(
+            args,
+            &meta.params,
+            model,
+            file,
+            enclosing_type_qnames,
+            local_types,
+        ) {
+            ArgApp::Exact => fixed_exact.push(c),
+            ArgApp::Potentially => fixed_pot.push(c),
+            ArgApp::Inapplicable => {}
+        }
+    }
+
+    let fixed_total = fixed_exact.len() + fixed_pot.len();
+    if fixed_total == 1 {
+        let winner = fixed_exact.first().or_else(|| fixed_pot.first()).copied().unwrap();
+        let conf = if !fixed_exact.is_empty() {
+            Confidence::Extracted
+        } else {
+            Confidence::Inferred
+        };
+        return Ok((Some(winner), conf));
+    }
+    if fixed_exact.len() == 1
+        && !fixed_exact[0]
+            .sym
+            .callable
+            .as_ref()
+            .is_some_and(|c| c.is_varargs)
+        && fixed_pot
+            .iter()
+            .all(|c| c.sym.callable.as_ref().is_some_and(|m| m.is_varargs))
+    {
+        return Ok((Some(fixed_exact[0]), Confidence::Extracted));
+    }
+    if fixed_total > 1 {
+        return Err(UnresolvedRefReason::AmbiguousTarget {
+            candidates: fixed_exact
+                .into_iter()
+                .chain(fixed_pot)
+                .map(|c| c.sym.key.to_canonical_string())
+                .collect(),
+        });
+    }
+
+    // Expanded varargs phase: ONLY reached when ALL fixed-invocation candidates are Inapplicable!
+    let mut var_exact: Vec<&'a CallableEntry> = Vec::new();
+    let mut var_pot: Vec<&'a CallableEntry> = Vec::new();
+    for &c in cands {
+        let Some(meta) = &c.sym.callable else {
+            continue;
+        };
+        if !meta.is_varargs {
+            continue;
+        }
+        match evaluate_expanded_varargs_applicability(
+            args,
+            &meta.params,
+            model,
+            file,
+            enclosing_type_qnames,
+            local_types,
+        ) {
+            ArgApp::Exact => var_exact.push(c),
+            ArgApp::Potentially => var_pot.push(c),
+            ArgApp::Inapplicable => {}
+        }
+    }
+    let var_total = var_exact.len() + var_pot.len();
+    if var_total == 1 {
+        let winner = var_exact.first().or_else(|| var_pot.first()).copied().unwrap();
+        let conf = if !var_exact.is_empty() {
+            Confidence::Extracted
+        } else {
+            Confidence::Inferred
+        };
+        return Ok((Some(winner), conf));
+    }
+    if var_total > 1 {
+        return Err(UnresolvedRefReason::AmbiguousTarget {
+            candidates: var_exact
+                .into_iter()
+                .chain(var_pot)
+                .map(|c| c.sym.key.to_canonical_string())
+                .collect(),
+        });
+    }
+
+    Ok((None, Confidence::Inferred))
+}
+
+fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> JavaResolvedFile {
+    let mut nodes = BTreeMap::new();
+    let mut edges = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
+    let mut deps = BTreeSet::new();
+    let mut waiters = BTreeSet::new();
+
+    let pkg_name = parsed.ext.package_name.as_deref().unwrap_or("");
+    let module_node_key = format!("{}::<module>#module", parsed.rel_path);
+    let mod_display = if parsed.ext.is_module_info {
+        parsed
+            .ext
+            .jpms_module
+            .as_ref()
+            .map(|m| m.module_name.clone())
+            .unwrap_or_else(|| "module-info".to_string())
+    } else if !pkg_name.is_empty() {
+        pkg_name.to_string()
+    } else {
+        parsed.rel_path.clone()
+    };
+
+    // Effective resolution_fp incorporates root identity and effective JPMS state (J-B-R01)
+    let mut eff_res_h = blake3::Hasher::new();
+    eff_res_h.update(parsed.ext.resolution_fp.as_bytes());
+    eff_res_h.update(b"\x00");
+    eff_res_h.update(parsed.root.root_id.as_bytes());
+    eff_res_h.update(b"\x00");
+    eff_res_h.update(parsed.root.module_root.as_bytes());
+    eff_res_h.update(&[match parsed.root.kind {
+        JavaSourceRootKind::Main => 0,
+        JavaSourceRootKind::Test => 1,
+    }]);
+    eff_res_h.update(model.effective_jpms_sig_for_root(&parsed.root.root_id).as_bytes());
+    let eff_resolution_fp = hex::encode(&eff_res_h.finalize().as_bytes()[..16]);
+
+    // Same-package peers & root module-info are dependencies for conservative invalidation
+    if let Some(pkg_peers) = model.types_by_pkg.get(pkg_name) {
+        for peer in pkg_peers {
+            if peer.file_path != parsed.rel_path && peer.root.module_root == parsed.root.module_root
+            {
+                deps.insert(peer.file_path.clone());
+            }
+        }
+    }
+    if let Some(mod_name) = model.jpms_by_root_id.get(&parsed.root.root_id) {
+        if let Some(jm) = model.jpms_by_module_name.get(mod_name) {
+            if jm.module_file != parsed.rel_path {
+                deps.insert(jm.module_file.clone());
+            }
+        }
+    }
+
+    let max_end_line = parsed
+        .ext
+        .symbols
+        .iter()
+        .map(|s| s.end_line)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    nodes.insert(
+        module_node_key.clone(),
+        IrNode {
+            canonical_key: module_node_key.clone(),
+            file_path: parsed.rel_path.clone(),
+            module_name: mod_display.clone(),
+            container: None,
+            name: "<module>".to_string(),
+            qualified_name: mod_display.clone(),
+            kind: "module".to_string(),
+            start_line: 1,
+            end_line: max_end_line,
+            identity_kind: NodeIdentityKind::Module,
+            identity_stability: IrIdentityStability::DurableCanonical,
+            has_parse_error: parsed.ext.parse_status != JavaParseStatus::Ok,
+            ast_v2_fp: None,
+            resolution_fp: eff_resolution_fp.clone(),
+            docstring: None,
+        },
+    );
+
+    for sym in &parsed.ext.symbols {
+        let ck = sym.key.to_canonical_string();
+        nodes.insert(
+            ck.clone(),
+            IrNode {
+                canonical_key: ck,
+                file_path: parsed.rel_path.clone(),
+                module_name: mod_display.clone(),
+                container: sym.container.clone(),
+                name: sym.name.clone(),
+                qualified_name: sym.qualified_name.clone(),
+                kind: sym.kind.clone(),
+                start_line: sym.start_line,
+                end_line: sym.end_line,
+                identity_kind: NodeIdentityKind::Symbol,
+                identity_stability: sym.identity_stability,
+                has_parse_error: sym.has_parse_error,
+                ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
+                resolution_fp: eff_resolution_fp.clone(),
+                docstring: sym.docstring.clone(),
+            },
+        );
+    }
+
+    // JPMS requires -> ImportsFrom between module-info.java files
+    if let Some(jm) = &parsed.ext.jpms_module {
+        for req in &jm.requires {
+            waiters.insert(format!("jpms:{}", req.module_name));
+            if let Some(target_jm) = model.jpms_by_module_name.get(&req.module_name) {
+                let dst_mod_key = format!("{}::<module>#module", target_jm.module_file);
+                deps.insert(target_jm.module_file.clone());
+                edges.insert(IrEdge::new(
+                    module_node_key.clone(),
+                    dst_mod_key,
+                    RelationKind::ImportsFrom,
+                    EdgeProvenanceKind::ExplicitImportModule,
+                    parsed.rel_path.clone(),
+                    req.line,
+                    vec![format!("requires {}", req.module_name)],
+                ));
+            } else if !req.module_name.starts_with("java.")
+                && !req.module_name.starts_with("jdk.")
+            {
+                unresolved.insert(UnresolvedReference {
+                    file: parsed.rel_path.clone(),
+                    enclosing_symbol: Some(module_node_key.clone()),
+                    line: req.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: req.module_name.clone(),
+                    reason: UnresolvedRefReason::ExternalOrMissingModule,
+                });
+            }
+        }
+    }
+
+    // Imports resolution
+    for imp in &parsed.ext.imports {
+        if imp.is_wildcard {
+            if imp.is_static {
+                waiters.insert(format!("swild:{}", imp.raw_path));
+                if let Some(cands) = model.types_by_fqn.get(&imp.raw_path) {
+                    let visible: Vec<&TypeEntry> = cands
+                        .iter()
+                        .filter(|t| model.check_type_visibility(&parsed.root, t, &mut deps).is_ok())
+                        .collect();
+                    if visible.len() == 1 {
+                        let t = visible[0];
+                        deps.insert(t.file_path.clone());
+                        if t.stability == IrIdentityStability::DurableCanonical {
+                            edges.insert(IrEdge::new(
+                                module_node_key.clone(),
+                                t.node_key.clone(),
+                                RelationKind::ImportsFrom,
+                                EdgeProvenanceKind::WildcardImportResolution,
+                                parsed.rel_path.clone(),
+                                imp.line,
+                                vec![format!("import static {}.*", imp.raw_path)],
+                            ));
+                        }
+                    }
+                }
+            } else {
+                waiters.insert(format!("wild:{}", imp.raw_path));
+                if let Some(pkg_types) = model.types_by_pkg.get(&imp.raw_path) {
+                    let mut linked_files = BTreeSet::new();
+                    for t in pkg_types {
+                        if model.check_type_visibility(&parsed.root, t, &mut deps).is_ok()
+                            && linked_files.insert(t.file_path.clone())
+                        {
+                            deps.insert(t.file_path.clone());
+                            edges.insert(IrEdge::new(
+                                module_node_key.clone(),
+                                format!("{}::<module>#module", t.file_path),
+                                RelationKind::ImportsFrom,
+                                EdgeProvenanceKind::WildcardImportResolution,
+                                parsed.rel_path.clone(),
+                                imp.line,
+                                vec![format!("import {}.*", imp.raw_path)],
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if !imp.is_static {
+            waiters.insert(format!("fqn:{}", imp.raw_path));
+            if let Some(cands) = model.types_by_fqn.get(&imp.raw_path) {
+                let mut visible = Vec::new();
+                let mut blocked = None;
+                for t in cands {
+                    match model.check_type_visibility(&parsed.root, t, &mut deps) {
+                        Ok(()) => visible.push(t),
+                        Err(r) => blocked = Some(r),
+                    }
+                }
+                if visible.len() == 1 {
+                    let t = visible[0];
+                    deps.insert(t.file_path.clone());
+                    if t.stability == IrIdentityStability::DurableCanonical {
+                        edges.insert(IrEdge::new(
+                            module_node_key.clone(),
+                            t.node_key.clone(),
+                            RelationKind::ImportsFrom,
+                            EdgeProvenanceKind::ExplicitFromImportSymbol,
+                            parsed.rel_path.clone(),
+                            imp.line,
+                            vec![format!("import {}", imp.raw_path)],
+                        ));
+                    }
+                } else if visible.len() > 1 {
+                    unresolved.insert(UnresolvedReference {
+                        file: parsed.rel_path.clone(),
+                        enclosing_symbol: Some(module_node_key.clone()),
+                        line: imp.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: imp.raw_path.clone(),
+                        reason: UnresolvedRefReason::AmbiguousTarget {
+                            candidates: visible.into_iter().map(|t| t.node_key.clone()).collect(),
+                        },
+                    });
+                } else if let Some(r) = blocked {
+                    unresolved.insert(UnresolvedReference {
+                        file: parsed.rel_path.clone(),
+                        enclosing_symbol: Some(module_node_key.clone()),
+                        line: imp.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: imp.raw_path.clone(),
+                        reason: r,
+                    });
+                }
+            } else if !imp.raw_path.starts_with("java.") && !imp.raw_path.starts_with("javax.") {
+                unresolved.insert(UnresolvedReference {
+                    file: parsed.rel_path.clone(),
+                    enclosing_symbol: Some(module_node_key.clone()),
+                    line: imp.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: imp.raw_path.clone(),
+                    reason: UnresolvedRefReason::ExternalOrMissingModule,
+                });
+            }
+        }
+    }
+
+    // Heritage resolution -> Inherits edges
+    for h in &parsed.ext.heritage {
+        let owner_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), &h.owner_qualified_name);
+        let owner_node_key = model
+            .types_by_fqn
+            .get(&owner_fqn)
+            .and_then(|v| v.iter().find(|t| t.file_path == parsed.rel_path))
+            .map(|t| t.node_key.clone());
+        let Some(src_key) = owner_node_key else {
+            continue;
+        };
+        let raw_t = h.target_type.split('<').next().unwrap_or(&h.target_type).trim();
+        let enc = vec![h.owner_qualified_name.clone()];
+        match resolve_type_name(model, parsed, &enc, raw_t, &mut deps, &mut waiters) {
+            TypeLookupOutcome::Resolved(te) => {
+                if te.stability == IrIdentityStability::SnapshotOrdinalOnly {
+                    unresolved.insert(UnresolvedReference {
+                        file: parsed.rel_path.clone(),
+                        enclosing_symbol: Some(src_key),
+                        line: h.line,
+                        kind: UnresolvedRefKind::Inheritance,
+                        raw_target: raw_t.to_string(),
+                        reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                            candidates: vec![te.node_key],
+                        },
+                    });
+                } else {
+                    let prov = match h.kind {
+                        JavaHeritageKind::ImplementsInterface => {
+                            EdgeProvenanceKind::ImplementsInterface
+                        }
+                        JavaHeritageKind::ExtendsInterface => {
+                            EdgeProvenanceKind::InterfaceExtends
+                        }
+                        JavaHeritageKind::ExtendsClass | JavaHeritageKind::Permits => {
+                            EdgeProvenanceKind::ExplicitClassBase
+                        }
+                    };
+                    edges.insert(IrEdge::new(
+                        src_key,
+                        te.node_key,
+                        RelationKind::Inherits,
+                        prov,
+                        parsed.rel_path.clone(),
+                        h.line,
+                        vec![h.target_type.clone()],
+                    ));
+                }
+            }
+            TypeLookupOutcome::ExternalCoreJavaLang => {}
+            TypeLookupOutcome::Unresolved(reason) => {
+                unresolved.insert(UnresolvedReference {
+                    file: parsed.rel_path.clone(),
+                    enclosing_symbol: Some(src_key),
+                    line: h.line,
+                    kind: UnresolvedRefKind::Inheritance,
+                    raw_target: raw_t.to_string(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    // Type references on declarations -> References edges
+    for tr in &parsed.ext.type_refs {
+        let Some(src_key) = tr.enclosing_symbol.clone() else {
+            continue;
+        };
+        let enc = parsed
+            .ext
+            .symbols
+            .iter()
+            .find(|s| s.key.to_canonical_string() == src_key)
+            .and_then(|s| s.container.clone().or_else(|| Some(s.qualified_name.clone())))
+            .map(|q| vec![q])
+            .unwrap_or_default();
+        // Skip type parameters in enclosing symbol/type
+        let is_tparam = parsed
+            .ext
+            .symbols
+            .iter()
+            .find(|s| s.key.to_canonical_string() == src_key)
+            .is_some_and(|s| s.type_params.iter().any(|tp| tp.name == tr.type_expr));
+        if is_tparam {
+            continue;
+        }
+        match resolve_type_name(model, parsed, &enc, &tr.type_expr, &mut deps, &mut waiters) {
+            TypeLookupOutcome::Resolved(te) => {
+                if te.stability == IrIdentityStability::DurableCanonical {
+                    let prov = if tr.is_annotation {
+                        EdgeProvenanceKind::DecoratorReference
+                    } else {
+                        EdgeProvenanceKind::TypeAnnotationReference
+                    };
+                    edges.insert(IrEdge::new(
+                        src_key,
+                        te.node_key,
+                        RelationKind::References,
+                        prov,
+                        parsed.rel_path.clone(),
+                        tr.line,
+                        vec![tr.type_expr.clone()],
+                    ));
+                }
+            }
+            TypeLookupOutcome::ExternalCoreJavaLang => {}
+            TypeLookupOutcome::Unresolved(reason) => {
+                unresolved.insert(UnresolvedReference {
+                    file: parsed.rel_path.clone(),
+                    enclosing_symbol: Some(src_key),
+                    line: tr.line,
+                    kind: UnresolvedRefKind::Reference,
+                    raw_target: tr.type_expr.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    // Body events resolution (calls, constructors, method references, field refs, local type refs)
+    for be in &parsed.ext.body_events {
+        let src_key = be.enclosing_key.clone();
+        let owner_top = top_level_of_qname(&be.owner_type_qname);
+        let mut enc_type_qnames = Vec::new();
+        let mut acc = String::new();
+        for seg in be.owner_type_qname.split('.') {
+            if !acc.is_empty() {
+                acc.push('.');
+            }
+            acc.push_str(seg);
+            enc_type_qnames.push(acc.clone());
+        }
+        let mut consumer_supers: BTreeSet<String> = BTreeSet::new();
+        for enc_qn in &enc_type_qnames {
+            let enc_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), enc_qn);
+            let (supers, _) =
+                collect_type_supertypes_bfs(model, &enc_fqn, parsed, &mut deps, &mut waiters);
+            for st in supers {
+                consumer_supers.insert(st);
+            }
+        }
+
+        let mut scopes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
+        let flat_locals = |sc: &[BTreeMap<String, String>]| -> BTreeMap<String, String> {
+            let mut m = BTreeMap::new();
+            for s in sc {
+                for (k, v) in s {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            m
+        };
+
+        for ev in &be.events {
+            match ev {
+                JavaBodyEvent::ScopeEnter => scopes.push(BTreeMap::new()),
+                JavaBodyEvent::ScopeExit => {
+                    if scopes.len() > 1 {
+                        scopes.pop();
+                    }
+                }
+                JavaBodyEvent::LocalBind { name, type_expr } => {
+                    if let Some(top) = scopes.last_mut() {
+                        top.insert(name.clone(), type_expr.clone());
+                    }
+                }
+                JavaBodyEvent::TypeRef { type_expr, line } => {
+                    match resolve_type_name(
+                        model,
+                        parsed,
+                        &enc_type_qnames,
+                        type_expr,
+                        &mut deps,
+                        &mut waiters,
+                    ) {
+                        TypeLookupOutcome::Resolved(te) => {
+                            if te.stability == IrIdentityStability::DurableCanonical {
+                                edges.insert(IrEdge::new(
+                                    src_key.clone(),
+                                    te.node_key,
+                                    RelationKind::References,
+                                    EdgeProvenanceKind::TypeAnnotationReference,
+                                    parsed.rel_path.clone(),
+                                    *line,
+                                    vec![type_expr.clone()],
+                                ));
+                            }
+                        }
+                        TypeLookupOutcome::ExternalCoreJavaLang => {}
+                        TypeLookupOutcome::Unresolved(reason) => {
+                            unresolved.insert(UnresolvedReference {
+                                file: parsed.rel_path.clone(),
+                                enclosing_symbol: Some(src_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Reference,
+                                raw_target: type_expr.clone(),
+                                reason,
+                            });
+                        }
+                    }
+                }
+                JavaBodyEvent::ConstructorCall {
+                    target_type,
+                    is_anonymous: _,
+                    args,
+                    line,
+                } => {
+                    match resolve_type_name(
+                        model,
+                        parsed,
+                        &enc_type_qnames,
+                        target_type,
+                        &mut deps,
+                        &mut waiters,
+                    ) {
+                        TypeLookupOutcome::Resolved(te) => {
+                            let simple = target_type.rsplit('.').next().unwrap_or(target_type);
+                            let ctors: Vec<&CallableEntry> = model
+                                .callables_by_owner
+                                .get(&(te.fqn.clone(), simple.to_string()))
+                                .map(|v| {
+                                    v.iter()
+                                        .filter(|c| {
+                                            c.sym.kind == "constructor"
+                                                && check_member_accessibility(
+                                                    parsed,
+                                                    owner_top,
+                                                    &consumer_supers,
+                                                    c.sym.modifiers.visibility,
+                                                    &c.top_level_owner,
+                                                    &c.owner_fqn,
+                                                    &c.file_path,
+                                                    c.package_name.as_deref(),
+                                                    &c.root,
+                                                )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if ctors.is_empty() {
+                                // D2: No synthetic implicit constructor nodes and no Calls edges targeting type nodes!
+                                if te.stability == IrIdentityStability::DurableCanonical {
+                                    edges.insert(IrEdge::new(
+                                        src_key.clone(),
+                                        te.node_key,
+                                        RelationKind::References,
+                                        EdgeProvenanceKind::TypeAnnotationReference,
+                                        parsed.rel_path.clone(),
+                                        *line,
+                                        vec![format!("new {target_type}() [implicit]")],
+                                    ));
+                                }
+                            } else {
+                                let locals = flat_locals(&scopes);
+                                match select_unique_callable_target(
+                                    &ctors,
+                                    args,
+                                    model,
+                                    parsed,
+                                    &enc_type_qnames,
+                                    &locals,
+                                ) {
+                                    Ok((Some(winner), conf)) => {
+                                        if winner.sym.identity_stability
+                                            == IrIdentityStability::SnapshotOrdinalOnly
+                                        {
+                                            unresolved.insert(UnresolvedReference {
+                                                file: parsed.rel_path.clone(),
+                                                enclosing_symbol: Some(src_key.clone()),
+                                                line: *line,
+                                                kind: UnresolvedRefKind::Call,
+                                                raw_target: format!("new {target_type}"),
+                                                reason:
+                                                    UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                                        candidates: vec![winner
+                                                            .sym
+                                                            .key
+                                                            .to_canonical_string()],
+                                                    },
+                                            });
+                                        } else {
+                                            let prov = if conf == Confidence::Extracted {
+                                                EdgeProvenanceKind::LexicalDirectCall
+                                            } else {
+                                                EdgeProvenanceKind::ConstructorBindingMethodDispatch
+                                            };
+                                            edges.insert(IrEdge::new(
+                                                src_key.clone(),
+                                                winner.sym.key.to_canonical_string(),
+                                                RelationKind::Calls,
+                                                prov,
+                                                parsed.rel_path.clone(),
+                                                *line,
+                                                vec![format!("new {target_type}")],
+                                            ));
+                                        }
+                                    }
+                                    Ok((None, _)) => {
+                                        unresolved.insert(UnresolvedReference {
+                                            file: parsed.rel_path.clone(),
+                                            enclosing_symbol: Some(src_key.clone()),
+                                            line: *line,
+                                            kind: UnresolvedRefKind::Call,
+                                            raw_target: format!("new {target_type}"),
+                                            reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                                        });
+                                    }
+                                    Err(reason) => {
+                                        unresolved.insert(UnresolvedReference {
+                                            file: parsed.rel_path.clone(),
+                                            enclosing_symbol: Some(src_key.clone()),
+                                            line: *line,
+                                            kind: UnresolvedRefKind::Call,
+                                            raw_target: format!("new {target_type}"),
+                                            reason,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        TypeLookupOutcome::ExternalCoreJavaLang => {}
+                        TypeLookupOutcome::Unresolved(reason) => {
+                            unresolved.insert(UnresolvedReference {
+                                file: parsed.rel_path.clone(),
+                                enclosing_symbol: Some(src_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: format!("new {target_type}"),
+                                reason,
+                            });
+                        }
+                    }
+                }
+                JavaBodyEvent::MethodRef {
+                    target,
+                    method_name,
+                    line,
+                } => {
+                    // Method references NEVER emit Calls; emit References only when uniquely bound & discovery_complete.
+                    let locals = flat_locals(&scopes);
+                    let target_fqn_opt = if target == "this" {
+                        Some(fqn_for_type(
+                            parsed.ext.package_name.as_deref(),
+                            &be.owner_type_qname,
+                        ))
+                    } else if let Some(lt) = locals.get(target) {
+                        let raw_lt = lt.split('<').next().unwrap_or(lt).trim();
+                        match resolve_type_name(
+                            model,
+                            parsed,
+                            &enc_type_qnames,
+                            raw_lt,
+                            &mut deps,
+                            &mut waiters,
+                        ) {
+                            TypeLookupOutcome::Resolved(te) => Some(te.fqn),
+                            _ => None,
+                        }
+                    } else {
+                        match resolve_type_name(
+                            model,
+                            parsed,
+                            &enc_type_qnames,
+                            target,
+                            &mut deps,
+                            &mut waiters,
+                        ) {
+                            TypeLookupOutcome::Resolved(te) => Some(te.fqn),
+                            _ => None,
+                        }
+                    };
+                    let Some(target_fqn) = target_fqn_opt else {
+                        unresolved.insert(UnresolvedReference {
+                            file: parsed.rel_path.clone(),
+                            enclosing_symbol: Some(src_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Reference,
+                            raw_target: format!("{target}::{method_name}"),
+                            reason: UnresolvedRefReason::UnboundName,
+                        });
+                        continue;
+                    };
+                    let (supertypes, disc_ok) =
+                        collect_type_supertypes_bfs(model, &target_fqn, parsed, &mut deps, &mut waiters);
+                    if !disc_ok {
+                        unresolved.insert(UnresolvedReference {
+                            file: parsed.rel_path.clone(),
+                            enclosing_symbol: Some(src_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Reference,
+                            raw_target: format!("{target}::{method_name}"),
+                            reason: UnresolvedRefReason::ExternalOrMissingModule,
+                        });
+                        continue;
+                    }
+                    let mut cands = Vec::new();
+                    let mut seen_sigs: BTreeSet<&str> = BTreeSet::new();
+                    for st in &supertypes {
+                        if let Some(list) = model.callables_by_owner.get(&(st.clone(), method_name.clone())) {
+                            for c in list {
+                                if c.sym.kind == "method"
+                                    && check_member_accessibility(
+                                        parsed,
+                                        owner_top,
+                                        &consumer_supers,
+                                        c.sym.modifiers.visibility,
+                                        &c.top_level_owner,
+                                        &c.owner_fqn,
+                                        &c.file_path,
+                                        c.package_name.as_deref(),
+                                        &c.root,
+                                    )
+                                {
+                                    let sig_key = c
+                                        .sym
+                                        .callable
+                                        .as_ref()
+                                        .map(|m| m.normalized_full_sig.as_str())
+                                        .unwrap_or("");
+                                    if seen_sigs.insert(sig_key) {
+                                        deps.insert(c.file_path.clone());
+                                        cands.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if cands.len() == 1 && cands[0].sym.identity_stability == IrIdentityStability::DurableCanonical {
+                        let prov = if cands[0].file_path == parsed.rel_path {
+                            EdgeProvenanceKind::LexicalSymbolReference
+                        } else {
+                            EdgeProvenanceKind::ImportedSymbolReference
+                        };
+                        edges.insert(IrEdge::new(
+                            src_key.clone(),
+                            cands[0].sym.key.to_canonical_string(),
+                            RelationKind::References,
+                            prov,
+                            parsed.rel_path.clone(),
+                            *line,
+                            vec![format!("{target}::{method_name}")],
+                        ));
+                    } else if cands.len() > 1 {
+                        unresolved.insert(UnresolvedReference {
+                            file: parsed.rel_path.clone(),
+                            enclosing_symbol: Some(src_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Reference,
+                            raw_target: format!("{target}::{method_name}"),
+                            reason: UnresolvedRefReason::AmbiguousTarget {
+                                candidates: cands
+                                    .into_iter()
+                                    .map(|c| c.sym.key.to_canonical_string())
+                                    .collect(),
+                            },
+                        });
+                    } else {
+                        unresolved.insert(UnresolvedReference {
+                            file: parsed.rel_path.clone(),
+                            enclosing_symbol: Some(src_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Reference,
+                            raw_target: format!("{target}::{method_name}"),
+                            reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                        });
+                    }
+                }
+                JavaBodyEvent::MethodCall {
+                    receiver,
+                    method_name,
+                    args,
+                    line,
+                } => {
+                    let locals = flat_locals(&scopes);
+                    let mut cands: Vec<&CallableEntry> = Vec::new();
+                    let mut discovery_complete = true;
+                    let mut receiver_start_fqn: Option<String> = None;
+                    let mut is_super_dispatch = false;
+
+                    match receiver {
+                        JavaCallReceiver::Implicit => {
+                            // J-C04: Lexical method-name shadowing!
+                            // Walk enclosing types innermost->outermost; STOP at first lexical group
+                            // that declares (directly or via supertypes) any method named `method_name`.
+                            let mut found_lexical_group = false;
+                            for enc_qn in enc_type_qnames.iter().rev() {
+                                let enc_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), enc_qn);
+                                let (supers, disc_ok) = collect_type_supertypes_bfs(
+                                    model,
+                                    &enc_fqn,
+                                    parsed,
+                                    &mut deps,
+                                    &mut waiters,
+                                );
+                                if !disc_ok {
+                                    discovery_complete = false;
+                                }
+                                let mut group_cands = Vec::new();
+                                let mut seen_sigs: BTreeSet<&str> = BTreeSet::new();
+                                for st in &supers {
+                                    if let Some(list) =
+                                        model.callables_by_owner.get(&(st.clone(), method_name.clone()))
+                                    {
+                                        for c in list {
+                                            if c.sym.kind == "method"
+                                                && check_member_accessibility(
+                                                    parsed,
+                                                    owner_top,
+                                                    &consumer_supers,
+                                                    c.sym.modifiers.visibility,
+                                                    &c.top_level_owner,
+                                                    &c.owner_fqn,
+                                                    &c.file_path,
+                                                    c.package_name.as_deref(),
+                                                    &c.root,
+                                                )
+                                                && (!be.is_static || c.sym.modifiers.is_static)
+                                            {
+                                                let sig_key = c
+                                                    .sym
+                                                    .callable
+                                                    .as_ref()
+                                                    .map(|m| m.normalized_full_sig.as_str())
+                                                    .unwrap_or("");
+                                                if seen_sigs.insert(sig_key) {
+                                                    deps.insert(c.file_path.clone());
+                                                    group_cands.push(c);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !group_cands.is_empty() || !discovery_complete {
+                                    cands = group_cands;
+                                    receiver_start_fqn = Some(enc_fqn);
+                                    found_lexical_group = true;
+                                    break;
+                                }
+                            }
+                            // Only if NO enclosing lexical group declared `method_name` AND discovery was complete,
+                            // check static imports (J-C04): single-static takes precedence over wildcard-static!
+                            if !found_lexical_group && discovery_complete {
+                                for imp in parsed
+                                    .ext
+                                    .imports
+                                    .iter()
+                                    .filter(|i| i.is_static && !i.is_wildcard)
+                                {
+                                    if let Some((owner_t, mname)) = imp.raw_path.rsplit_once('.') {
+                                        if mname == method_name {
+                                            if let Some(t_cands) = model.types_by_fqn.get(owner_t) {
+                                                if let Some(te) = t_cands.iter().find(|t| {
+                                                    model
+                                                        .check_type_visibility(
+                                                            &parsed.root,
+                                                            t,
+                                                            &mut deps,
+                                                        )
+                                                        .is_ok()
+                                                }) {
+                                                    if let Some(list) = model
+                                                        .callables_by_owner
+                                                        .get(&(te.fqn.clone(), mname.to_string()))
+                                                    {
+                                                        for c in list {
+                                                            if c.sym.modifiers.is_static
+                                                                && check_member_accessibility(
+                                                                    parsed,
+                                                                    owner_top,
+                                                                    &consumer_supers,
+                                                                    c.sym.modifiers.visibility,
+                                                                    &c.top_level_owner,
+                                                                    &c.owner_fqn,
+                                                                    &c.file_path,
+                                                                    c.package_name.as_deref(),
+                                                                    &c.root,
+                                                                )
+                                                            {
+                                                                deps.insert(c.file_path.clone());
+                                                                cands.push(c);
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    discovery_complete = false;
+                                                }
+                                            } else {
+                                                discovery_complete = false;
+                                            }
+                                        }
+                                    }
+                                }
+                                if cands.is_empty() && discovery_complete {
+                                    for imp in parsed
+                                        .ext
+                                        .imports
+                                        .iter()
+                                        .filter(|i| i.is_static && i.is_wildcard)
+                                    {
+                                        waiters.insert(format!("swild:{}", imp.raw_path));
+                                        if let Some(t_cands) = model.types_by_fqn.get(&imp.raw_path) {
+                                            if let Some(te) = t_cands.iter().find(|t| {
+                                                model
+                                                    .check_type_visibility(
+                                                        &parsed.root,
+                                                        t,
+                                                        &mut deps,
+                                                    )
+                                                    .is_ok()
+                                            }) {
+                                                if let Some(list) = model.callables_by_owner.get(&(
+                                                    te.fqn.clone(),
+                                                    method_name.clone(),
+                                                )) {
+                                                    for c in list {
+                                                        if c.sym.modifiers.is_static
+                                                            && check_member_accessibility(
+                                                                parsed,
+                                                                owner_top,
+                                                                &consumer_supers,
+                                                                c.sym.modifiers.visibility,
+                                                                &c.top_level_owner,
+                                                                &c.owner_fqn,
+                                                                &c.file_path,
+                                                                c.package_name.as_deref(),
+                                                                &c.root,
+                                                            )
+                                                        {
+                                                            deps.insert(c.file_path.clone());
+                                                            cands.push(c);
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                discovery_complete = false;
+                                            }
+                                        } else {
+                                            discovery_complete = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        JavaCallReceiver::This => {
+                            let enc_fqn = fqn_for_type(
+                                parsed.ext.package_name.as_deref(),
+                                &be.owner_type_qname,
+                            );
+                            receiver_start_fqn = Some(enc_fqn.clone());
+                            let (supers, disc_ok) = collect_type_supertypes_bfs(
+                                model,
+                                &enc_fqn,
+                                parsed,
+                                &mut deps,
+                                &mut waiters,
+                            );
+                            discovery_complete = disc_ok;
+                            let mut seen_sigs: BTreeSet<&str> = BTreeSet::new();
+                            for st in &supers {
+                                if let Some(list) =
+                                    model.callables_by_owner.get(&(st.clone(), method_name.clone()))
+                                {
+                                    for c in list {
+                                        if c.sym.kind == "method"
+                                            && check_member_accessibility(
+                                                parsed,
+                                                owner_top,
+                                                &consumer_supers,
+                                                c.sym.modifiers.visibility,
+                                                &c.top_level_owner,
+                                                &c.owner_fqn,
+                                                &c.file_path,
+                                                c.package_name.as_deref(),
+                                                &c.root,
+                                            )
+                                        {
+                                            let sig_key = c
+                                                .sym
+                                                .callable
+                                                .as_ref()
+                                                .map(|m| m.normalized_full_sig.as_str())
+                                                .unwrap_or("");
+                                            if seen_sigs.insert(sig_key) {
+                                                deps.insert(c.file_path.clone());
+                                                cands.push(c);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        JavaCallReceiver::Super => {
+                            is_super_dispatch = true;
+                            let enc_fqn = fqn_for_type(
+                                parsed.ext.package_name.as_deref(),
+                                &be.owner_type_qname,
+                            );
+                            let (supers, disc_ok) = collect_type_supertypes_bfs(
+                                model,
+                                &enc_fqn,
+                                parsed,
+                                &mut deps,
+                                &mut waiters,
+                            );
+                            discovery_complete = disc_ok;
+                            let mut seen_sigs: BTreeSet<&str> = BTreeSet::new();
+                            for st in supers.iter().skip(1) {
+                                if let Some(list) =
+                                    model.callables_by_owner.get(&(st.clone(), method_name.clone()))
+                                {
+                                    for c in list {
+                                        if c.sym.kind == "method"
+                                            && !c.sym.modifiers.is_static
+                                            && check_member_accessibility(
+                                                parsed,
+                                                owner_top,
+                                                &consumer_supers,
+                                                c.sym.modifiers.visibility,
+                                                &c.top_level_owner,
+                                                &c.owner_fqn,
+                                                &c.file_path,
+                                                c.package_name.as_deref(),
+                                                &c.root,
+                                            )
+                                        {
+                                            let sig_key = c
+                                                .sym
+                                                .callable
+                                                .as_ref()
+                                                .map(|m| m.normalized_full_sig.as_str())
+                                                .unwrap_or("");
+                                            if seen_sigs.insert(sig_key) {
+                                                deps.insert(c.file_path.clone());
+                                                cands.push(c);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        JavaCallReceiver::ExprName(recv_name) => {
+                            if let Some(loc_ty) = locals.get(recv_name) {
+                                let raw_lt = loc_ty.split('<').next().unwrap_or(loc_ty).trim();
+                                match resolve_type_name(
+                                    model,
+                                    parsed,
+                                    &enc_type_qnames,
+                                    raw_lt,
+                                    &mut deps,
+                                    &mut waiters,
+                                ) {
+                                    TypeLookupOutcome::Resolved(te) => {
+                                        receiver_start_fqn = Some(te.fqn.clone());
+                                        let (supers, disc_ok) = collect_type_supertypes_bfs(
+                                            model,
+                                            &te.fqn,
+                                            parsed,
+                                            &mut deps,
+                                            &mut waiters,
+                                        );
+                                        discovery_complete = disc_ok;
+                                        let mut seen_sigs: BTreeSet<&str> = BTreeSet::new();
+                                        for st in &supers {
+                                            if let Some(list) = model
+                                                .callables_by_owner
+                                                .get(&(st.clone(), method_name.clone()))
+                                            {
+                                                for c in list {
+                                                    if c.sym.kind == "method"
+                                                        && !c.sym.modifiers.is_static
+                                                        && check_member_accessibility(
+                                                            parsed,
+                                                            owner_top,
+                                                            &consumer_supers,
+                                                            c.sym.modifiers.visibility,
+                                                            &c.top_level_owner,
+                                                            &c.owner_fqn,
+                                                            &c.file_path,
+                                                            c.package_name.as_deref(),
+                                                            &c.root,
+                                                        )
+                                                    {
+                                                        let sig_key = c
+                                                            .sym
+                                                            .callable
+                                                            .as_ref()
+                                                            .map(|m| m.normalized_full_sig.as_str())
+                                                            .unwrap_or("");
+                                                        if seen_sigs.insert(sig_key) {
+                                                            deps.insert(c.file_path.clone());
+                                                            cands.push(c);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TypeLookupOutcome::ExternalCoreJavaLang => {
+                                        discovery_complete = false;
+                                    }
+                                    TypeLookupOutcome::Unresolved(_) => {
+                                        discovery_complete = false;
+                                    }
+                                }
+                            } else {
+                                // Try static method on type name
+                                match resolve_type_name(
+                                    model,
+                                    parsed,
+                                    &enc_type_qnames,
+                                    recv_name,
+                                    &mut deps,
+                                    &mut waiters,
+                                ) {
+                                    TypeLookupOutcome::Resolved(te) => {
+                                        receiver_start_fqn = Some(te.fqn.clone());
+                                        if let Some(list) = model
+                                            .callables_by_owner
+                                            .get(&(te.fqn.clone(), method_name.clone()))
+                                        {
+                                            for c in list {
+                                                if c.sym.modifiers.is_static
+                                                    && check_member_accessibility(
+                                                        parsed,
+                                                        owner_top,
+                                                        &consumer_supers,
+                                                        c.sym.modifiers.visibility,
+                                                        &c.top_level_owner,
+                                                        &c.owner_fqn,
+                                                        &c.file_path,
+                                                        c.package_name.as_deref(),
+                                                        &c.root,
+                                                    )
+                                                {
+                                                    deps.insert(c.file_path.clone());
+                                                    cands.push(c);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        discovery_complete = false;
+                                    }
+                                }
+                            }
+                        }
+                        JavaCallReceiver::ConstructorOf(ty_name) => {
+                            match resolve_type_name(
+                                model,
+                                parsed,
+                                &enc_type_qnames,
+                                ty_name,
+                                &mut deps,
+                                &mut waiters,
+                            ) {
+                                TypeLookupOutcome::Resolved(te) => {
+                                    receiver_start_fqn = Some(te.fqn.clone());
+                                    let (supers, disc_ok) = collect_type_supertypes_bfs(
+                                        model,
+                                        &te.fqn,
+                                        parsed,
+                                        &mut deps,
+                                        &mut waiters,
+                                    );
+                                    discovery_complete = disc_ok;
+                                    let mut seen_sigs: BTreeSet<&str> = BTreeSet::new();
+                                    for st in &supers {
+                                        if let Some(list) = model
+                                            .callables_by_owner
+                                            .get(&(st.clone(), method_name.clone()))
+                                        {
+                                            for c in list {
+                                                if c.sym.kind == "method"
+                                                    && !c.sym.modifiers.is_static
+                                                    && check_member_accessibility(
+                                                        parsed,
+                                                        owner_top,
+                                                        &consumer_supers,
+                                                        c.sym.modifiers.visibility,
+                                                        &c.top_level_owner,
+                                                        &c.owner_fqn,
+                                                        &c.file_path,
+                                                        c.package_name.as_deref(),
+                                                        &c.root,
+                                                    )
+                                                {
+                                                    let sig_key = c
+                                                        .sym
+                                                        .callable
+                                                        .as_ref()
+                                                        .map(|m| m.normalized_full_sig.as_str())
+                                                        .unwrap_or("");
+                                                    if seen_sigs.insert(sig_key) {
+                                                        deps.insert(c.file_path.clone());
+                                                        cands.push(c);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    discovery_complete = false;
+                                }
+                            }
+                        }
+                        JavaCallReceiver::FieldAccess { .. } | JavaCallReceiver::Dynamic => {
+                            discovery_complete = false;
+                        }
+                    }
+
+                    // J-C03: Incomplete candidate discovery MUST fail closed! No directly-declared exact-match bypass!
+                    if !discovery_complete {
+                        unresolved.insert(UnresolvedReference {
+                            file: parsed.rel_path.clone(),
+                            enclosing_symbol: Some(src_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: method_name.clone(),
+                            reason: UnresolvedRefReason::ExternalOrMissingModule,
+                        });
+                        continue;
+                    }
+
+                    match select_unique_callable_target(
+                        &cands,
+                        args,
+                        model,
+                        parsed,
+                        &enc_type_qnames,
+                        &locals,
+                    ) {
+                        Ok((Some(winner), conf)) => {
+                            if winner.sym.identity_stability
+                                == IrIdentityStability::SnapshotOrdinalOnly
+                            {
+                                unresolved.insert(UnresolvedReference {
+                                    file: parsed.rel_path.clone(),
+                                    enclosing_symbol: Some(src_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: method_name.clone(),
+                                    reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                        candidates: vec![winner.sym.key.to_canonical_string()],
+                                    },
+                                });
+                            } else {
+                                let is_inherited_dispatch = receiver_start_fqn
+                                    .as_deref()
+                                    .is_some_and(|start| winner.owner_fqn != start);
+                                let prov = if is_super_dispatch {
+                                    EdgeProvenanceKind::SuperMethodDispatch
+                                } else if is_inherited_dispatch {
+                                    EdgeProvenanceKind::InheritedMethodDispatch
+                                } else if conf == Confidence::Inferred {
+                                    EdgeProvenanceKind::TypeAnnotationMethodDispatch
+                                } else if winner.file_path == parsed.rel_path {
+                                    EdgeProvenanceKind::LexicalDirectCall
+                                } else {
+                                    EdgeProvenanceKind::ImportedDirectCall
+                                };
+                                edges.insert(IrEdge::new(
+                                    src_key.clone(),
+                                    winner.sym.key.to_canonical_string(),
+                                    RelationKind::Calls,
+                                    prov,
+                                    parsed.rel_path.clone(),
+                                    *line,
+                                    vec![method_name.clone()],
+                                ));
+                            }
+                        }
+                        Ok((None, _)) => {
+                            unresolved.insert(UnresolvedReference {
+                                file: parsed.rel_path.clone(),
+                                enclosing_symbol: Some(src_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: method_name.clone(),
+                                reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                            });
+                        }
+                        Err(reason) => {
+                            unresolved.insert(UnresolvedReference {
+                                file: parsed.rel_path.clone(),
+                                enclosing_symbol: Some(src_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: method_name.clone(),
+                                reason,
+                            });
+                        }
+                    }
+                }
+                JavaBodyEvent::FieldRef {
+                    receiver,
+                    field_name,
+                    line,
+                } => {
+                    let locals = flat_locals(&scopes);
+                    let owner_fqn_opt = match receiver {
+                        JavaCallReceiver::This => Some(fqn_for_type(
+                            parsed.ext.package_name.as_deref(),
+                            &be.owner_type_qname,
+                        )),
+                        JavaCallReceiver::ExprName(n) => {
+                            if let Some(lt) = locals.get(n) {
+                                let raw_lt = lt.split('<').next().unwrap_or(lt).trim();
+                                match resolve_type_name(
+                                    model,
+                                    parsed,
+                                    &enc_type_qnames,
+                                    raw_lt,
+                                    &mut deps,
+                                    &mut waiters,
+                                ) {
+                                    TypeLookupOutcome::Resolved(te) => Some(te.fqn),
+                                    _ => None,
+                                }
+                            } else {
+                                match resolve_type_name(
+                                    model,
+                                    parsed,
+                                    &enc_type_qnames,
+                                    n,
+                                    &mut deps,
+                                    &mut waiters,
+                                ) {
+                                    TypeLookupOutcome::Resolved(te) => Some(te.fqn),
+                                    _ => None,
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(owner_fqn) = owner_fqn_opt {
+                        if let Some(flist) =
+                            model.fields_by_owner.get(&(owner_fqn, field_name.clone()))
+                        {
+                            if flist.len() == 1
+                                && flist[0].sym.identity_stability
+                                    == IrIdentityStability::DurableCanonical
+                                && check_member_accessibility(
+                                    parsed,
+                                    owner_top,
+                                    &consumer_supers,
+                                    flist[0].sym.modifiers.visibility,
+                                    &flist[0].top_level_owner,
+                                    &flist[0].owner_fqn,
+                                    &flist[0].file_path,
+                                    flist[0].package_name.as_deref(),
+                                    &flist[0].root,
+                                )
+                            {
+                                deps.insert(flist[0].file_path.clone());
+                                let prov = if flist[0].file_path == parsed.rel_path {
+                                    EdgeProvenanceKind::LexicalSymbolReference
+                                } else {
+                                    EdgeProvenanceKind::ImportedSymbolReference
+                                };
+                                edges.insert(IrEdge::new(
+                                    src_key.clone(),
+                                    flist[0].sym.key.to_canonical_string(),
+                                    RelationKind::References,
+                                    prov,
+                                    parsed.rel_path.clone(),
+                                    *line,
+                                    vec![field_name.clone()],
+                                ));
+                            }
+                        }
+                    }
+                }
+                JavaBodyEvent::UnsupportedScopeBarrier { .. } => {}
+            }
+        }
+    }
+
+    deps.remove(&parsed.rel_path);
+    let completeness = if parsed.ext.has_wildcard_import {
+        IrResolutionCompleteness::ConservativeApproximate
+    } else {
+        IrResolutionCompleteness::Complete
+    };
+    let capability = FileCapability {
+        language: "java".to_string(),
+        analysis_tier: 2,
+        parse_status: parsed.ext.parse_status.as_str().to_string(),
+        symbol_resolution: if parsed.ext.parse_status == JavaParseStatus::Failed {
+            "unavailable".to_string()
+        } else {
+            "ast_v2_local".to_string()
+        },
+        call_graph: if parsed.ext.parse_status == JavaParseStatus::Failed {
+            "unavailable".to_string()
+        } else {
+            "java_ast_v2_cross_file".to_string()
+        },
+        unresolved_references: unresolved.len() as u32,
+    };
+
+    JavaResolvedFile {
+        summary: FileIrSummary {
+            rel_path: parsed.rel_path.clone(),
+            module_name: mod_display,
+            content_blake3: parsed.content_blake3.clone(),
+            body_fp: parsed.ext.body_fp.clone(),
+            resolution_fp: eff_resolution_fp,
+            resolution_completeness: completeness,
+            has_wildcard_import: parsed.ext.has_wildcard_import,
+            parse_error_count: parsed.ext.parse_error_count,
+            capability,
+        },
+        nodes,
+        edges,
+        unresolved,
+        forward_file_deps: deps,
+        unresolved_waiters: waiters,
+    }
+}
+
+fn assemble_java_graph_ir(files: &BTreeMap<String, JavaFileCacheEntry>) -> Result<GraphIr, IrInvariantError> {
+    let mut ir = GraphIr::default();
+    for (rel, entry) in files {
+        let res = &entry.resolved;
+        ir.files.insert(rel.clone(), res.summary.clone());
+        for (k, n) in &res.nodes {
+            ir.nodes.insert(k.clone(), n.clone());
+        }
+        for e in &res.edges {
+            ir.edges.insert(e.clone());
+        }
+        for u in &res.unresolved {
+            ir.unresolved_references.insert(u.clone());
+        }
+        if !res.forward_file_deps.is_empty() {
+            ir.dependencies
+                .forward_deps
+                .insert(rel.clone(), res.forward_file_deps.clone());
+        }
+        for wk in &res.unresolved_waiters {
+            ir.dependencies
+                .unresolved_module_waiters
+                .entry(wk.clone())
+                .or_default()
+                .insert(rel.clone());
+        }
+    }
+    ir.dependencies.rebuild_from_forward();
+    ir.validate_invariants()?;
+    Ok(ir)
+}
+
+#[derive(Debug, Clone)]
+pub struct JavaGraphBuilder {
+    files: BTreeMap<String, JavaFileCacheEntry>,
+    graph: GraphIr,
+}
+
+impl JavaGraphBuilder {
+    pub fn build_full_from_map(sources: &BTreeMap<String, Vec<u8>>) -> Result<Self, IrInvariantError> {
+        Self::build_full_from_map_with_manifests(sources, &BTreeMap::new())
+    }
+
+    pub fn build_full_from_map_with_manifests(
+        sources: &BTreeMap<String, Vec<u8>>,
+        _manifests: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, IrInvariantError> {
+        let mut parser = new_java_parser();
+        let mut files = BTreeMap::new();
+        for (raw_rel, bytes) in sources {
+            let rel = normalize_java_rel_path(raw_rel);
+            if !rel.ends_with(".java") {
+                continue;
+            }
+            let content_blake3 = hex::encode(blake3::hash(bytes).as_bytes());
+            let ext = extract_java_file_with_parser(parser.as_mut(), &rel, bytes);
+            let root = classify_java_source_root(&rel);
+            let parsed = JavaParsedFile {
+                rel_path: rel.clone(),
+                content_blake3,
+                ext,
+                root,
+            };
+            let placeholder = JavaResolvedFile {
+                summary: FileIrSummary {
+                    rel_path: rel.clone(),
+                    module_name: String::new(),
+                    content_blake3: String::new(),
+                    body_fp: String::new(),
+                    resolution_fp: String::new(),
+                    resolution_completeness: IrResolutionCompleteness::Complete,
+                    has_wildcard_import: false,
+                    parse_error_count: 0,
+                    capability: FileCapability {
+                        language: "java".into(),
+                        analysis_tier: 2,
+                        parse_status: "ok".into(),
+                        symbol_resolution: "ast_v2_local".into(),
+                        call_graph: "java_ast_v2_cross_file".into(),
+                        unresolved_references: 0,
+                    },
+                },
+                nodes: BTreeMap::new(),
+                edges: BTreeSet::new(),
+                unresolved: BTreeSet::new(),
+                forward_file_deps: BTreeSet::new(),
+                unresolved_waiters: BTreeSet::new(),
+            };
+            files.insert(rel, JavaFileCacheEntry { parsed, resolved: placeholder });
+        }
+
+        let model = JavaWorkspaceModel::from_parsed_files(&files);
+        let keys: Vec<String> = files.keys().cloned().collect();
+        for k in keys {
+            let parsed = files.get(&k).unwrap().parsed.clone();
+            let resolved = resolve_java_file(&model, &parsed);
+            files.get_mut(&k).unwrap().resolved = resolved;
+        }
+        let graph = assemble_java_graph_ir(&files)?;
+        Ok(Self { files, graph })
+    }
+
+    pub fn build_full_from_dir(root: &Path) -> Result<Self, std::io::Error> {
+        let mut sources = BTreeMap::new();
+        fn walk(
+            base: &Path,
+            dir: &Path,
+            sources: &mut BTreeMap<String, Vec<u8>>,
+        ) -> Result<(), std::io::Error> {
+            for ent in std::fs::read_dir(dir)? {
+                let ent = ent?;
+                let p = ent.path();
+                let name = ent.file_name();
+                let nstr = name.to_string_lossy();
+                if p.is_dir() {
+                    if !matches!(
+                        nstr.as_ref(),
+                        ".git" | "target" | ".gradle" | "node_modules" | "__pycache__"
+                    ) {
+                        walk(base, &p, sources)?;
+                    }
+                } else if p.is_file() && nstr.ends_with(".java") {
+                    let rel = p
+                        .strip_prefix(base)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    sources.insert(rel, std::fs::read(&p)?);
+                }
+            }
+            Ok(())
+        }
+        walk(root, root, &mut sources)?;
+        Self::build_full_from_map(&sources)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    pub fn graph(&self) -> &GraphIr {
+        &self.graph
+    }
+
+    pub fn into_graph(self) -> GraphIr {
+        self.graph
+    }
+
+    pub fn apply_changes(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_with_staged_check(
+            updated_sources,
+            removed_sources,
+            _updated_manifests,
+            _removed_manifests,
+            |_, _| Ok(()),
+        )
+    }
+
+    pub fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        let mut next_files = self.files.clone();
+        let mut parser = new_java_parser();
+        let mut report = IncrementalUpdateReport::default();
+
+        let mut changed_or_removed_res: BTreeSet<String> = BTreeSet::new();
+        let mut body_only_changed: BTreeSet<String> = BTreeSet::new();
+        let mut module_info_changed = false;
+
+        for raw_rem in removed_sources {
+            let rem = normalize_java_rel_path(raw_rem);
+            if next_files.remove(&rem).is_some() {
+                changed_or_removed_res.insert(rem.clone());
+                report.removed_files.insert(rem.clone());
+                if rem.ends_with("module-info.java") {
+                    module_info_changed = true;
+                }
+            }
+        }
+
+        for (raw_rel, bytes) in updated_sources {
+            let rel = normalize_java_rel_path(raw_rel);
+            if !rel.ends_with(".java") {
+                continue;
+            }
+            let content_blake3 = hex::encode(blake3::hash(bytes).as_bytes());
+            if let Some(prev) = self.files.get(&rel) {
+                if prev.parsed.content_blake3 == content_blake3 {
+                    continue;
+                }
+            }
+            report.reparsed_files.insert(rel.clone());
+            let ext = extract_java_file_with_parser(parser.as_mut(), &rel, bytes);
+            let root = classify_java_source_root(&rel);
+            if rel.ends_with("module-info.java") {
+                module_info_changed = true;
+            }
+            let is_res_changed = match self.files.get(&rel) {
+                None => true,
+                Some(prev) => prev.parsed.ext.resolution_fp != ext.resolution_fp,
+            };
+            if is_res_changed {
+                changed_or_removed_res.insert(rel.clone());
+            } else {
+                body_only_changed.insert(rel.clone());
+            }
+            let parsed = JavaParsedFile {
+                rel_path: rel.clone(),
+                content_blake3,
+                ext,
+                root,
+            };
+            let placeholder = self
+                .files
+                .get(&rel)
+                .map(|e| e.resolved.clone())
+                .unwrap_or_else(|| JavaResolvedFile {
+                    summary: FileIrSummary {
+                        rel_path: rel.clone(),
+                        module_name: String::new(),
+                        content_blake3: String::new(),
+                        body_fp: String::new(),
+                        resolution_fp: String::new(),
+                        resolution_completeness: IrResolutionCompleteness::Complete,
+                        has_wildcard_import: false,
+                        parse_error_count: 0,
+                        capability: FileCapability {
+                            language: "java".into(),
+                            analysis_tier: 2,
+                            parse_status: "ok".into(),
+                            symbol_resolution: "ast_v2_local".into(),
+                            call_graph: "java_ast_v2_cross_file".into(),
+                            unresolved_references: 0,
+                        },
+                    },
+                    nodes: BTreeMap::new(),
+                    edges: BTreeSet::new(),
+                    unresolved: BTreeSet::new(),
+                    forward_file_deps: BTreeSet::new(),
+                    unresolved_waiters: BTreeSet::new(),
+                });
+            next_files.insert(rel, JavaFileCacheEntry { parsed, resolved: placeholder });
+        }
+
+        let model = JavaWorkspaceModel::from_parsed_files(&next_files);
+        let mut to_reresolve = BTreeSet::new();
+        for f in &body_only_changed {
+            if next_files.contains_key(f) {
+                to_reresolve.insert(f.clone());
+            }
+        }
+        for f in &changed_or_removed_res {
+            if next_files.contains_key(f) {
+                to_reresolve.insert(f.clone());
+            }
+            for dep in self.graph.dependencies.transitive_dependents(f) {
+                if next_files.contains_key(&dep) {
+                    to_reresolve.insert(dep);
+                }
+            }
+        }
+        if module_info_changed {
+            for rel in next_files.keys() {
+                to_reresolve.insert(rel.clone());
+            }
+        } else if !changed_or_removed_res.is_empty() {
+            // Conservatively re-resolve any file whose waiters match newly added/changed packages/types/wildcards,
+            // same-package peers in the same module root, or files with wildcard imports.
+            let mut active_waiter_hits: BTreeSet<String> = BTreeSet::new();
+            let mut affected_pkg_roots: BTreeSet<(String, String)> = BTreeSet::new();
+            for f in &changed_or_removed_res {
+                for entry in [self.files.get(f), next_files.get(f)].into_iter().flatten() {
+                    let pkg = entry.parsed.ext.package_name.as_deref().unwrap_or("");
+                    affected_pkg_roots.insert((entry.parsed.root.module_root.clone(), pkg.to_string()));
+                    active_waiter_hits.insert(format!("wild:{pkg}"));
+                    for s in &entry.parsed.ext.symbols {
+                        if matches!(
+                            s.kind.as_str(),
+                            "class" | "interface" | "enum" | "record" | "annotation"
+                        ) {
+                            let fqn = fqn_for_type(entry.parsed.ext.package_name.as_deref(), &s.qualified_name);
+                            active_waiter_hits.insert(format!("fqn:{fqn}"));
+                            active_waiter_hits.insert(format!("type:{pkg}:{}", s.name));
+                            active_waiter_hits.insert(format!("swild:{fqn}"));
+                        }
+                    }
+                    if let Some(jm) = &entry.parsed.ext.jpms_module {
+                        active_waiter_hits.insert(format!("jpms:{}", jm.module_name));
+                    }
+                }
+            }
+            for wk in active_waiter_hits {
+                if let Some(waiter_files) = self.graph.dependencies.unresolved_module_waiters.get(&wk) {
+                    for wf in waiter_files {
+                        if next_files.contains_key(wf) {
+                            to_reresolve.insert(wf.clone());
+                        }
+                    }
+                }
+            }
+            for (rel, entry) in &next_files {
+                let pkg = entry.parsed.ext.package_name.as_deref().unwrap_or("");
+                if entry.parsed.ext.has_wildcard_import
+                    || affected_pkg_roots.contains(&(entry.parsed.root.module_root.clone(), pkg.to_string()))
+                {
+                    to_reresolve.insert(rel.clone());
+                }
+            }
+        }
+
+        for rel in &to_reresolve {
+            if let Some(entry) = next_files.get_mut(rel) {
+                entry.resolved = resolve_java_file(&model, &entry.parsed);
+                report.reresolved_files.insert(rel.clone());
+            }
+        }
+
+        let next_graph = assemble_java_graph_ir(&next_files)?;
+        let surviving: BTreeSet<String> = next_files.keys().cloned().collect();
+        let approx_changed: BTreeSet<String> = changed_or_removed_res
+            .iter()
+            .filter(|f| {
+                self.files
+                    .get(*f)
+                    .is_some_and(|e| e.parsed.ext.has_wildcard_import)
+                    || next_files
+                        .get(*f)
+                        .is_some_and(|e| e.parsed.ext.has_wildcard_import)
+            })
+            .cloned()
+            .collect();
+        if !approx_changed.is_empty() {
+            report.conservative_fallback_triggered = true;
+        }
+        verify_p1_ir_01_postcondition(
+            &self.graph.dependencies,
+            &next_graph.dependencies,
+            &approx_changed,
+            &surviving,
+            &report,
+        )?;
+        check_fn(&next_graph, &report)?;
+        self.files = next_files;
+        self.graph = next_graph;
+        Ok(report)
+    }
+
+    pub(crate) fn export_cache_entries(&self) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
+        let mut out = Vec::with_capacity(self.files.len());
+        for (rel, entry) in &self.files {
+            let parsed_dto = JavaParsedFileDto::from(&entry.parsed);
+            let resolved_dto = JavaResolvedFileDto::from(&entry.resolved);
+            let parsed_payload = frame_java_payload(encode_rkyv(&parsed_dto)?);
+            let resolved_payload = frame_java_payload(encode_rkyv(&resolved_dto)?);
+            let ps_str = entry.resolved.summary.capability.parse_status.clone();
+            let comp_str = match entry.resolved.summary.resolution_completeness {
+                IrResolutionCompleteness::Complete => "complete",
+                IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+            };
+            out.push(ExportedPartitionFile {
+                rel_path: rel.clone(),
+                partition: "java",
+                content_blake3: entry.parsed.content_blake3.clone(),
+                body_fp: entry.parsed.ext.body_fp.clone(),
+                file_resolution_fp: entry.parsed.ext.resolution_fp.clone(),
+                resolution_fp: entry.resolved.summary.resolution_fp.clone(),
+                resolution_completeness: comp_str,
+                parse_status: ps_str,
+                parse_error_count: entry.parsed.ext.parse_error_count,
+                has_wildcard_import: entry.parsed.ext.has_wildcard_import,
+                parsed_payload,
+                resolved_payload,
+                forward_file_deps: entry.resolved.forward_file_deps.clone(),
+                unresolved_waiter_keys: entry.resolved.unresolved_waiters.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn from_hydrated_entries(
+        entries: &[&HydratedPartitionFile],
+        _manifests: BTreeMap<String, Vec<u8>>,
+        max_blob_bytes: usize,
+        max_total_bytes: usize,
+        decoded_acc: &mut usize,
+    ) -> Result<Self, IrCacheError> {
+        let mut files = BTreeMap::new();
+        for h in entries {
+            let parsed_inner = unframe_java_payload(
+                &h.parsed_payload,
+                max_blob_bytes,
+                max_total_bytes,
+                decoded_acc,
+                &h.rel_path,
+            )?;
+            let resolved_inner = unframe_java_payload(
+                &h.resolved_payload,
+                max_blob_bytes,
+                max_total_bytes,
+                decoded_acc,
+                &h.rel_path,
+            )?;
+            let parsed_dto: JavaParsedFileDto =
+                decode_rkyv(parsed_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
+            let resolved_dto: JavaResolvedFileDto =
+                decode_rkyv(resolved_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
+            let parsed: JavaParsedFile = parsed_dto.into();
+            let resolved: JavaResolvedFile = resolved_dto.into();
+            if parsed.rel_path != h.rel_path
+                || resolved.summary.rel_path != h.rel_path
+                || parsed.content_blake3 != h.content_blake3
+                || parsed.ext.body_fp != h.body_fp
+                || parsed.ext.resolution_fp != h.file_resolution_fp
+                || resolved.summary.resolution_fp != h.resolution_fp
+                || resolved.forward_file_deps != h.expected_file_deps
+                || resolved.unresolved_waiters != h.expected_waiter_keys
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated Java cache metadata mismatch for '{}'",
+                    h.rel_path
+                )));
+            }
+            files.insert(h.rel_path.clone(), JavaFileCacheEntry { parsed, resolved });
+        }
+        let graph = assemble_java_graph_ir(&files)?;
+        Ok(Self { files, graph })
+    }
+}
+
+fn frame_java_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(JAVA_IR_HEADER_LEN + raw_rkyv.len());
+    out.extend_from_slice(JAVA_IR_BLOB_MAGIC);
+    out.extend_from_slice(&JAVA_SEMANTICS_COMPAT_VER.to_le_bytes());
+    out.extend_from_slice(&raw_rkyv);
+    out
+}
+
+fn unframe_java_payload<'a>(
+    bytes: &'a [u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    rel_path: &str,
+) -> Result<&'a [u8], IrCacheError> {
+    if bytes.len() > max_blob_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "blob len {} exceeds max_blob_bytes {max_blob_bytes}",
+            bytes.len()
+        )));
+    }
+    let next_acc = decoded_acc.saturating_add(JAVA_IR_HEADER_LEN);
+    if next_acc > max_total_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "total decoded bytes {next_acc} exceeds max_total_hydrated_bytes {max_total_bytes}"
+        )));
+    }
+    if bytes.len() < JAVA_IR_HEADER_LEN || &bytes[..8] != JAVA_IR_BLOB_MAGIC {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "Java cache payload missing JAVAIRV magic for '{rel_path}'"
+        )));
+    }
+    let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if ver != JAVA_SEMANTICS_COMPAT_VER {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "Java cache payload version {ver} != expected {JAVA_SEMANTICS_COMPAT_VER} for '{rel_path}'"
+        )));
+    }
+    *decoded_acc = next_acc;
+    Ok(&bytes[JAVA_IR_HEADER_LEN..])
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaTypeSpecDto {
+    normalized_source: String,
+    base_raw_type: String,
+    is_primitive: bool,
+    array_dims: u8,
+}
+
+impl From<&JavaTypeSpec> for JavaTypeSpecDto {
+    fn from(t: &JavaTypeSpec) -> Self {
+        Self {
+            normalized_source: t.normalized_source.clone(),
+            base_raw_type: t.base_raw_type.clone(),
+            is_primitive: t.is_primitive,
+            array_dims: t.array_dims,
+        }
+    }
+}
+
+impl From<JavaTypeSpecDto> for JavaTypeSpec {
+    fn from(d: JavaTypeSpecDto) -> Self {
+        Self {
+            normalized_source: d.normalized_source,
+            base_raw_type: d.base_raw_type,
+            is_primitive: d.is_primitive,
+            array_dims: d.array_dims,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaParamSpecDto {
+    name: Option<String>,
+    ty: JavaTypeSpecDto,
+    is_varargs: bool,
+}
+
+impl From<&JavaParamSpec> for JavaParamSpecDto {
+    fn from(p: &JavaParamSpec) -> Self {
+        Self {
+            name: p.name.clone(),
+            ty: JavaTypeSpecDto::from(&p.ty),
+            is_varargs: p.is_varargs,
+        }
+    }
+}
+
+impl From<JavaParamSpecDto> for JavaParamSpec {
+    fn from(d: JavaParamSpecDto) -> Self {
+        Self {
+            name: d.name,
+            ty: d.ty.into(),
+            is_varargs: d.is_varargs,
+        }
+    }
+}
+
+type CallableParamsDto = (
+    Vec<JavaParamSpecDto>,
+    bool,
+    bool,
+    Option<JavaTypeSpecDto>,
+    String,
+);
+type ResolvedEdgeDto = (String, String, u8, u8, u8, String, u32, Vec<String>);
+type UnresolvedRefDto = (String, Option<String>, u32, u8, String, u8, String, Vec<String>);
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaJpmsRequiresDto {
+    module_name: String,
+    is_transitive: bool,
+    is_static: bool,
+    line: u32,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaJpmsExportsDto {
+    package_name: String,
+    to_modules: Vec<String>,
+    line: u32,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaJpmsModuleDto {
+    module_name: String,
+    is_open: bool,
+    requires: Vec<JavaJpmsRequiresDto>,
+    exports: Vec<JavaJpmsExportsDto>,
+    opens: Vec<JavaJpmsExportsDto>,
+    uses: Vec<String>,
+    provides: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+enum JavaCallReceiverDto {
+    Implicit,
+    This,
+    Super,
+    ExprName(String),
+    FieldAccess { base: String, field: String },
+    ConstructorOf(String),
+    Dynamic,
+}
+
+impl From<&JavaCallReceiver> for JavaCallReceiverDto {
+    fn from(r: &JavaCallReceiver) -> Self {
+        match r {
+            JavaCallReceiver::Implicit => Self::Implicit,
+            JavaCallReceiver::This => Self::This,
+            JavaCallReceiver::Super => Self::Super,
+            JavaCallReceiver::ExprName(s) => Self::ExprName(s.clone()),
+            JavaCallReceiver::FieldAccess { base, field } => Self::FieldAccess {
+                base: base.clone(),
+                field: field.clone(),
+            },
+            JavaCallReceiver::ConstructorOf(s) => Self::ConstructorOf(s.clone()),
+            JavaCallReceiver::Dynamic => Self::Dynamic,
+        }
+    }
+}
+
+impl From<JavaCallReceiverDto> for JavaCallReceiver {
+    fn from(d: JavaCallReceiverDto) -> Self {
+        match d {
+            JavaCallReceiverDto::Implicit => Self::Implicit,
+            JavaCallReceiverDto::This => Self::This,
+            JavaCallReceiverDto::Super => Self::Super,
+            JavaCallReceiverDto::ExprName(s) => Self::ExprName(s),
+            JavaCallReceiverDto::FieldAccess { base, field } => Self::FieldAccess { base, field },
+            JavaCallReceiverDto::ConstructorOf(s) => Self::ConstructorOf(s),
+            JavaCallReceiverDto::Dynamic => Self::Dynamic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+enum JavaArgExprDto {
+    IntLit,
+    LongLit,
+    FloatLit,
+    DoubleLit,
+    BoolLit,
+    CharLit,
+    StringLit,
+    NullLit,
+    ArrayCreation { elem_type: String, dims: u8 },
+    Ident(String),
+    Unknown,
+}
+
+impl From<&JavaArgExpr> for JavaArgExprDto {
+    fn from(a: &JavaArgExpr) -> Self {
+        match a {
+            JavaArgExpr::IntLit => Self::IntLit,
+            JavaArgExpr::LongLit => Self::LongLit,
+            JavaArgExpr::FloatLit => Self::FloatLit,
+            JavaArgExpr::DoubleLit => Self::DoubleLit,
+            JavaArgExpr::BoolLit => Self::BoolLit,
+            JavaArgExpr::CharLit => Self::CharLit,
+            JavaArgExpr::StringLit => Self::StringLit,
+            JavaArgExpr::NullLit => Self::NullLit,
+            JavaArgExpr::ArrayCreation { elem_type, dims } => Self::ArrayCreation {
+                elem_type: elem_type.clone(),
+                dims: *dims,
+            },
+            JavaArgExpr::Ident(s) => Self::Ident(s.clone()),
+            JavaArgExpr::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<JavaArgExprDto> for JavaArgExpr {
+    fn from(d: JavaArgExprDto) -> Self {
+        match d {
+            JavaArgExprDto::IntLit => Self::IntLit,
+            JavaArgExprDto::LongLit => Self::LongLit,
+            JavaArgExprDto::FloatLit => Self::FloatLit,
+            JavaArgExprDto::DoubleLit => Self::DoubleLit,
+            JavaArgExprDto::BoolLit => Self::BoolLit,
+            JavaArgExprDto::CharLit => Self::CharLit,
+            JavaArgExprDto::StringLit => Self::StringLit,
+            JavaArgExprDto::NullLit => Self::NullLit,
+            JavaArgExprDto::ArrayCreation { elem_type, dims } => {
+                Self::ArrayCreation { elem_type, dims }
+            }
+            JavaArgExprDto::Ident(s) => Self::Ident(s),
+            JavaArgExprDto::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+enum JavaBodyEventDto {
+    ScopeEnter,
+    ScopeExit,
+    LocalBind {
+        name: String,
+        type_expr: String,
+    },
+    MethodCall {
+        receiver: JavaCallReceiverDto,
+        method_name: String,
+        args: Vec<JavaArgExprDto>,
+        line: u32,
+    },
+    ConstructorCall {
+        target_type: String,
+        is_anonymous: bool,
+        args: Vec<JavaArgExprDto>,
+        line: u32,
+    },
+    MethodRef {
+        target: String,
+        method_name: String,
+        line: u32,
+    },
+    FieldRef {
+        receiver: JavaCallReceiverDto,
+        field_name: String,
+        line: u32,
+    },
+    TypeRef {
+        type_expr: String,
+        line: u32,
+    },
+    UnsupportedScopeBarrier {
+        kind: String,
+        line: u32,
+    },
+}
+
+impl From<&JavaBodyEvent> for JavaBodyEventDto {
+    fn from(e: &JavaBodyEvent) -> Self {
+        match e {
+            JavaBodyEvent::ScopeEnter => Self::ScopeEnter,
+            JavaBodyEvent::ScopeExit => Self::ScopeExit,
+            JavaBodyEvent::LocalBind { name, type_expr } => Self::LocalBind {
+                name: name.clone(),
+                type_expr: type_expr.clone(),
+            },
+            JavaBodyEvent::MethodCall {
+                receiver,
+                method_name,
+                args,
+                line,
+            } => Self::MethodCall {
+                receiver: JavaCallReceiverDto::from(receiver),
+                method_name: method_name.clone(),
+                args: args.iter().map(JavaArgExprDto::from).collect(),
+                line: *line,
+            },
+            JavaBodyEvent::ConstructorCall {
+                target_type,
+                is_anonymous,
+                args,
+                line,
+            } => Self::ConstructorCall {
+                target_type: target_type.clone(),
+                is_anonymous: *is_anonymous,
+                args: args.iter().map(JavaArgExprDto::from).collect(),
+                line: *line,
+            },
+            JavaBodyEvent::MethodRef {
+                target,
+                method_name,
+                line,
+            } => Self::MethodRef {
+                target: target.clone(),
+                method_name: method_name.clone(),
+                line: *line,
+            },
+            JavaBodyEvent::FieldRef {
+                receiver,
+                field_name,
+                line,
+            } => Self::FieldRef {
+                receiver: JavaCallReceiverDto::from(receiver),
+                field_name: field_name.clone(),
+                line: *line,
+            },
+            JavaBodyEvent::TypeRef { type_expr, line } => Self::TypeRef {
+                type_expr: type_expr.clone(),
+                line: *line,
+            },
+            JavaBodyEvent::UnsupportedScopeBarrier { kind, line } => {
+                Self::UnsupportedScopeBarrier {
+                    kind: kind.clone(),
+                    line: *line,
+                }
+            }
+        }
+    }
+}
+
+impl From<JavaBodyEventDto> for JavaBodyEvent {
+    fn from(d: JavaBodyEventDto) -> Self {
+        match d {
+            JavaBodyEventDto::ScopeEnter => Self::ScopeEnter,
+            JavaBodyEventDto::ScopeExit => Self::ScopeExit,
+            JavaBodyEventDto::LocalBind { name, type_expr } => Self::LocalBind { name, type_expr },
+            JavaBodyEventDto::MethodCall {
+                receiver,
+                method_name,
+                args,
+                line,
+            } => Self::MethodCall {
+                receiver: receiver.into(),
+                method_name,
+                args: args.into_iter().map(Into::into).collect(),
+                line,
+            },
+            JavaBodyEventDto::ConstructorCall {
+                target_type,
+                is_anonymous,
+                args,
+                line,
+            } => Self::ConstructorCall {
+                target_type,
+                is_anonymous,
+                args: args.into_iter().map(Into::into).collect(),
+                line,
+            },
+            JavaBodyEventDto::MethodRef {
+                target,
+                method_name,
+                line,
+            } => Self::MethodRef {
+                target,
+                method_name,
+                line,
+            },
+            JavaBodyEventDto::FieldRef {
+                receiver,
+                field_name,
+                line,
+            } => Self::FieldRef {
+                receiver: receiver.into(),
+                field_name,
+                line,
+            },
+            JavaBodyEventDto::TypeRef { type_expr, line } => Self::TypeRef { type_expr, line },
+            JavaBodyEventDto::UnsupportedScopeBarrier { kind, line } => {
+                Self::UnsupportedScopeBarrier { kind, line }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaCallableBodyEventsDto {
+    enclosing_key: String,
+    owner_type_qname: String,
+    is_static: bool,
+    events: Vec<JavaBodyEventDto>,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaSymbolDto {
+    key_canonical: String,
+    name: String,
+    container: Option<String>,
+    qualified_name: String,
+    kind: String,
+    start_line: u32,
+    end_line: u32,
+    header_start_byte: u64,
+    decl_start_byte: u64,
+    decl_end_byte: u64,
+    stmt_end_byte: u64,
+    name_start_byte: u64,
+    name_end_byte: u64,
+    stability: u8,
+    has_parse_error: bool,
+    fingerprint_raw: Option<String>,
+    docstring: Option<String>,
+    visibility: u8,
+    is_static: bool,
+    is_final: bool,
+    is_abstract: bool,
+    is_default: bool,
+    is_sealed: bool,
+    is_non_sealed: bool,
+    annotations: Vec<String>,
+    type_params: Vec<(String, Vec<String>)>,
+    callable_params: Option<CallableParamsDto>,
+    field_type: Option<JavaTypeSpecDto>,
+    record_components: Vec<JavaParamSpecDto>,
+    erased_collision_detected: bool,
+}
+
+impl From<&JavaSymbol> for JavaSymbolDto {
+    fn from(s: &JavaSymbol) -> Self {
+        Self {
+            key_canonical: s.key.to_canonical_string(),
+            name: s.name.clone(),
+            container: s.container.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: s.kind.clone(),
+            start_line: s.start_line,
+            end_line: s.end_line,
+            header_start_byte: s.header_start_byte as u64,
+            decl_start_byte: s.decl_start_byte as u64,
+            decl_end_byte: s.decl_end_byte as u64,
+            stmt_end_byte: s.stmt_end_byte as u64,
+            name_start_byte: s.name_start_byte as u64,
+            name_end_byte: s.name_end_byte as u64,
+            stability: if s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly { 1 } else { 0 },
+            has_parse_error: s.has_parse_error,
+            fingerprint_raw: s.fingerprint.as_ref().map(|f| f.as_storage_string()),
+            docstring: s.docstring.clone(),
+            visibility: match s.modifiers.visibility {
+                JavaVisibility::Public => 0,
+                JavaVisibility::Protected => 1,
+                JavaVisibility::PackagePrivate => 2,
+                JavaVisibility::Private => 3,
+            },
+            is_static: s.modifiers.is_static,
+            is_final: s.modifiers.is_final,
+            is_abstract: s.modifiers.is_abstract,
+            is_default: s.modifiers.is_default,
+            is_sealed: s.modifiers.is_sealed,
+            is_non_sealed: s.modifiers.is_non_sealed,
+            annotations: s.modifiers.annotations.clone(),
+            type_params: s.type_params.iter().map(|tp| (tp.name.clone(), tp.bounds.clone())).collect(),
+            callable_params: s.callable.as_ref().map(|c| {
+                (
+                    c.params.iter().map(JavaParamSpecDto::from).collect(),
+                    c.is_varargs,
+                    c.is_compact_record_constructor,
+                    c.return_type.as_ref().map(JavaTypeSpecDto::from),
+                    c.normalized_full_sig.clone(),
+                )
+            }),
+            field_type: s.field_type.as_ref().map(JavaTypeSpecDto::from),
+            record_components: s.record_components.iter().map(JavaParamSpecDto::from).collect(),
+            erased_collision_detected: s.erased_collision_detected,
+        }
+    }
+}
+
+impl From<JavaSymbolDto> for JavaSymbol {
+    fn from(d: JavaSymbolDto) -> Self {
+        let key = SymbolKey::from_canonical_string(&d.key_canonical).unwrap_or(SymbolKey {
+            rel_path: String::new(),
+            container: d.container.clone(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            sig_hash: None,
+        });
+        Self {
+            key,
+            name: d.name,
+            container: d.container,
+            qualified_name: d.qualified_name,
+            kind: d.kind,
+            start_line: d.start_line,
+            end_line: d.end_line,
+            header_start_byte: d.header_start_byte as usize,
+            decl_start_byte: d.decl_start_byte as usize,
+            decl_end_byte: d.decl_end_byte as usize,
+            stmt_end_byte: d.stmt_end_byte as usize,
+            name_start_byte: d.name_start_byte as usize,
+            name_end_byte: d.name_end_byte as usize,
+            identity_stability: if d.stability == 1 {
+                IrIdentityStability::SnapshotOrdinalOnly
+            } else {
+                IrIdentityStability::DurableCanonical
+            },
+            has_parse_error: d.has_parse_error,
+            fingerprint: d.fingerprint_raw.as_deref().and_then(|raw| {
+                let meta = Fingerprint::parse_ast_v2(raw)?;
+                let bytes = hex::decode(&meta.hash_hex).ok()?;
+                let arr: [u8; 16] = bytes.try_into().ok()?;
+                Some(Fingerprint::AstV2 {
+                    lang: meta.lang,
+                    normalizer_ver: meta.normalizer_ver,
+                    grammar_epoch: meta.grammar_epoch,
+                    blake3_128: arr,
+                })
+            }),
+            docstring: d.docstring,
+            modifiers: JavaModifiers {
+                visibility: match d.visibility {
+                    0 => JavaVisibility::Public,
+                    1 => JavaVisibility::Protected,
+                    3 => JavaVisibility::Private,
+                    _ => JavaVisibility::PackagePrivate,
+                },
+                is_static: d.is_static,
+                is_final: d.is_final,
+                is_abstract: d.is_abstract,
+                is_default: d.is_default,
+                is_sealed: d.is_sealed,
+                is_non_sealed: d.is_non_sealed,
+                annotations: d.annotations,
+            },
+            type_params: d
+                .type_params
+                .into_iter()
+                .map(|(name, bounds)| JavaTypeParamSpec { name, bounds })
+                .collect(),
+            callable: d.callable_params.map(|(ps, iv, ic, rt, sig)| JavaCallableMeta {
+                params: ps.into_iter().map(Into::into).collect(),
+                is_varargs: iv,
+                is_compact_record_constructor: ic,
+                return_type: rt.map(Into::into),
+                normalized_full_sig: sig,
+            }),
+            field_type: d.field_type.map(Into::into),
+            record_components: d.record_components.into_iter().map(Into::into).collect(),
+            erased_collision_detected: d.erased_collision_detected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaParsedFileDto {
+    rel_path: String,
+    content_blake3: String,
+    package_name: Option<String>,
+    is_module_info: bool,
+    is_package_info: bool,
+    jpms_module: Option<JavaJpmsModuleDto>,
+    imports: Vec<(String, bool, bool, u32)>,
+    symbols: Vec<JavaSymbolDto>,
+    heritage: Vec<(String, u8, String, u32)>,
+    type_refs: Vec<(Option<String>, String, bool, u32)>,
+    body_events: Vec<JavaCallableBodyEventsDto>,
+    parse_status: u8,
+    parse_error_count: u32,
+    has_wildcard_import: bool,
+    body_fp: String,
+    resolution_fp: String,
+    root_id: String,
+    module_root: String,
+    root_kind: u8,
+}
+
+impl From<&JavaParsedFile> for JavaParsedFileDto {
+    fn from(p: &JavaParsedFile) -> Self {
+        Self {
+            rel_path: p.rel_path.clone(),
+            content_blake3: p.content_blake3.clone(),
+            package_name: p.ext.package_name.clone(),
+            is_module_info: p.ext.is_module_info,
+            is_package_info: p.ext.is_package_info,
+            jpms_module: p.ext.jpms_module.as_ref().map(|jm| JavaJpmsModuleDto {
+                module_name: jm.module_name.clone(),
+                is_open: jm.is_open,
+                requires: jm
+                    .requires
+                    .iter()
+                    .map(|r| JavaJpmsRequiresDto {
+                        module_name: r.module_name.clone(),
+                        is_transitive: r.is_transitive,
+                        is_static: r.is_static,
+                        line: r.line,
+                    })
+                    .collect(),
+                exports: jm
+                    .exports
+                    .iter()
+                    .map(|e| JavaJpmsExportsDto {
+                        package_name: e.package_name.clone(),
+                        to_modules: e.to_modules.clone(),
+                        line: e.line,
+                    })
+                    .collect(),
+                opens: jm
+                    .opens
+                    .iter()
+                    .map(|o| JavaJpmsExportsDto {
+                        package_name: o.package_name.clone(),
+                        to_modules: o.to_modules.clone(),
+                        line: o.line,
+                    })
+                    .collect(),
+                uses: jm.uses.clone(),
+                provides: jm.provides.clone(),
+            }),
+            imports: p
+                .ext
+                .imports
+                .iter()
+                .map(|i| (i.raw_path.clone(), i.is_static, i.is_wildcard, i.line))
+                .collect(),
+            symbols: p.ext.symbols.iter().map(JavaSymbolDto::from).collect(),
+            heritage: p
+                .ext
+                .heritage
+                .iter()
+                .map(|h| {
+                    (
+                        h.owner_qualified_name.clone(),
+                        match h.kind {
+                            JavaHeritageKind::ExtendsClass => 0,
+                            JavaHeritageKind::ImplementsInterface => 1,
+                            JavaHeritageKind::ExtendsInterface => 2,
+                            JavaHeritageKind::Permits => 3,
+                        },
+                        h.target_type.clone(),
+                        h.line,
+                    )
+                })
+                .collect(),
+            type_refs: p
+                .ext
+                .type_refs
+                .iter()
+                .map(|tr| (tr.enclosing_symbol.clone(), tr.type_expr.clone(), tr.is_annotation, tr.line))
+                .collect(),
+            body_events: p
+                .ext
+                .body_events
+                .iter()
+                .map(|be| JavaCallableBodyEventsDto {
+                    enclosing_key: be.enclosing_key.clone(),
+                    owner_type_qname: be.owner_type_qname.clone(),
+                    is_static: be.is_static,
+                    events: be.events.iter().map(JavaBodyEventDto::from).collect(),
+                })
+                .collect(),
+            parse_status: match p.ext.parse_status {
+                JavaParseStatus::Ok => 0,
+                JavaParseStatus::PartialError => 1,
+                JavaParseStatus::Failed => 2,
+            },
+            parse_error_count: p.ext.parse_error_count,
+            has_wildcard_import: p.ext.has_wildcard_import,
+            body_fp: p.ext.body_fp.clone(),
+            resolution_fp: p.ext.resolution_fp.clone(),
+            root_id: p.root.root_id.clone(),
+            module_root: p.root.module_root.clone(),
+            root_kind: match p.root.kind {
+                JavaSourceRootKind::Main => 0,
+                JavaSourceRootKind::Test => 1,
+            },
+        }
+    }
+}
+
+impl From<JavaParsedFileDto> for JavaParsedFile {
+    fn from(d: JavaParsedFileDto) -> Self {
+        let ext = JavaFileExtraction {
+            rel_path: d.rel_path.clone(),
+            package_name: d.package_name,
+            is_module_info: d.is_module_info,
+            is_package_info: d.is_package_info,
+            jpms_module: d.jpms_module.map(|jm| JavaJpmsModuleInfo {
+                module_name: jm.module_name,
+                is_open: jm.is_open,
+                requires: jm
+                    .requires
+                    .into_iter()
+                    .map(|r| JavaJpmsRequires {
+                        module_name: r.module_name,
+                        is_transitive: r.is_transitive,
+                        is_static: r.is_static,
+                        line: r.line,
+                    })
+                    .collect(),
+                exports: jm
+                    .exports
+                    .into_iter()
+                    .map(|e| JavaJpmsExports {
+                        package_name: e.package_name,
+                        to_modules: e.to_modules,
+                        line: e.line,
+                    })
+                    .collect(),
+                opens: jm
+                    .opens
+                    .into_iter()
+                    .map(|o| JavaJpmsExports {
+                        package_name: o.package_name,
+                        to_modules: o.to_modules,
+                        line: o.line,
+                    })
+                    .collect(),
+                uses: jm.uses,
+                provides: jm.provides,
+            }),
+            imports: d
+                .imports
+                .into_iter()
+                .map(|(raw_path, is_static, is_wildcard, line)| JavaImportSpec {
+                    raw_path,
+                    is_static,
+                    is_wildcard,
+                    line,
+                })
+                .collect(),
+            symbols: d.symbols.into_iter().map(Into::into).collect(),
+            heritage: d
+                .heritage
+                .into_iter()
+                .map(|(owner_qualified_name, k, target_type, line)| JavaHeritageSpec {
+                    owner_qualified_name,
+                    kind: match k {
+                        1 => JavaHeritageKind::ImplementsInterface,
+                        2 => JavaHeritageKind::ExtendsInterface,
+                        3 => JavaHeritageKind::Permits,
+                        _ => JavaHeritageKind::ExtendsClass,
+                    },
+                    target_type,
+                    line,
+                })
+                .collect(),
+            type_refs: d
+                .type_refs
+                .into_iter()
+                .map(|(enclosing_symbol, type_expr, is_annotation, line)| JavaTypeRefSite {
+                    enclosing_symbol,
+                    type_expr,
+                    is_annotation,
+                    line,
+                })
+                .collect(),
+            body_events: d
+                .body_events
+                .into_iter()
+                .map(|be| JavaCallableBodyEvents {
+                    enclosing_key: be.enclosing_key,
+                    owner_type_qname: be.owner_type_qname,
+                    is_static: be.is_static,
+                    events: be.events.into_iter().map(Into::into).collect(),
+                })
+                .collect(),
+            parse_status: match d.parse_status {
+                1 => JavaParseStatus::PartialError,
+                2 => JavaParseStatus::Failed,
+                _ => JavaParseStatus::Ok,
+            },
+            parse_error_count: d.parse_error_count,
+            has_wildcard_import: d.has_wildcard_import,
+            body_fp: d.body_fp,
+            resolution_fp: d.resolution_fp,
+        };
+        Self {
+            rel_path: d.rel_path,
+            content_blake3: d.content_blake3,
+            ext,
+            root: JavaRootIdentity {
+                root_id: d.root_id,
+                module_root: d.module_root,
+                kind: if d.root_kind == 1 {
+                    JavaSourceRootKind::Test
+                } else {
+                    JavaSourceRootKind::Main
+                },
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaIrNodeDto {
+    canonical_key: String,
+    file_path: String,
+    module_name: String,
+    container: Option<String>,
+    name: String,
+    qualified_name: String,
+    kind: String,
+    start_line: u32,
+    end_line: u32,
+    is_mod: bool,
+    is_ord: bool,
+    has_parse_error: bool,
+    ast_v2_fp: Option<String>,
+    resolution_fp: String,
+    docstring: Option<String>,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JavaResolvedFileDto {
+    rel_path: String,
+    module_name: String,
+    content_blake3: String,
+    body_fp: String,
+    resolution_fp: String,
+    completeness: u8,
+    has_wildcard_import: bool,
+    parse_error_count: u32,
+    cap_language: String,
+    cap_tier: u8,
+    cap_parse_status: String,
+    cap_sym_res: String,
+    cap_call_graph: String,
+    cap_unresolved: u32,
+    nodes: Vec<JavaIrNodeDto>,
+    edges: Vec<ResolvedEdgeDto>,
+    unresolved: Vec<UnresolvedRefDto>,
+    forward_file_deps: Vec<String>,
+    unresolved_waiters: Vec<String>,
+}
+
+fn encode_prov_kind(k: EdgeProvenanceKind) -> u8 {
+    match k {
+        EdgeProvenanceKind::ExplicitImportModule => 0,
+        EdgeProvenanceKind::ExplicitFromImportSymbol => 1,
+        EdgeProvenanceKind::LexicalDirectCall => 2,
+        EdgeProvenanceKind::ImportedDirectCall => 3,
+        EdgeProvenanceKind::ExplicitClassBase => 4,
+        EdgeProvenanceKind::LexicalSymbolReference => 5,
+        EdgeProvenanceKind::ImportedSymbolReference => 6,
+        EdgeProvenanceKind::DecoratorReference => 7,
+        EdgeProvenanceKind::TypeAnnotationReference => 8,
+        EdgeProvenanceKind::WildcardImportResolution => 9,
+        EdgeProvenanceKind::ConstructorBindingMethodDispatch => 10,
+        EdgeProvenanceKind::TypeAnnotationMethodDispatch => 11,
+        EdgeProvenanceKind::InheritedMethodDispatch => 12,
+        EdgeProvenanceKind::ImplementsInterface => 13,
+        EdgeProvenanceKind::InterfaceExtends => 14,
+        _ => 15,
+    }
+}
+
+fn decode_prov_kind(v: u8) -> EdgeProvenanceKind {
+    match v {
+        0 => EdgeProvenanceKind::ExplicitImportModule,
+        1 => EdgeProvenanceKind::ExplicitFromImportSymbol,
+        2 => EdgeProvenanceKind::LexicalDirectCall,
+        3 => EdgeProvenanceKind::ImportedDirectCall,
+        4 => EdgeProvenanceKind::ExplicitClassBase,
+        5 => EdgeProvenanceKind::LexicalSymbolReference,
+        6 => EdgeProvenanceKind::ImportedSymbolReference,
+        7 => EdgeProvenanceKind::DecoratorReference,
+        8 => EdgeProvenanceKind::TypeAnnotationReference,
+        9 => EdgeProvenanceKind::WildcardImportResolution,
+        10 => EdgeProvenanceKind::ConstructorBindingMethodDispatch,
+        11 => EdgeProvenanceKind::TypeAnnotationMethodDispatch,
+        12 => EdgeProvenanceKind::InheritedMethodDispatch,
+        13 => EdgeProvenanceKind::ImplementsInterface,
+        14 => EdgeProvenanceKind::InterfaceExtends,
+        _ => EdgeProvenanceKind::TypeAnnotationReference,
+    }
+}
+
+impl From<&JavaResolvedFile> for JavaResolvedFileDto {
+    fn from(r: &JavaResolvedFile) -> Self {
+        Self {
+            rel_path: r.summary.rel_path.clone(),
+            module_name: r.summary.module_name.clone(),
+            content_blake3: r.summary.content_blake3.clone(),
+            body_fp: r.summary.body_fp.clone(),
+            resolution_fp: r.summary.resolution_fp.clone(),
+            completeness: if r.summary.resolution_completeness == IrResolutionCompleteness::Complete {
+                0
+            } else {
+                1
+            },
+            has_wildcard_import: r.summary.has_wildcard_import,
+            parse_error_count: r.summary.parse_error_count,
+            cap_language: r.summary.capability.language.clone(),
+            cap_tier: r.summary.capability.analysis_tier,
+            cap_parse_status: r.summary.capability.parse_status.clone(),
+            cap_sym_res: r.summary.capability.symbol_resolution.clone(),
+            cap_call_graph: r.summary.capability.call_graph.clone(),
+            cap_unresolved: r.summary.capability.unresolved_references,
+            nodes: r
+                .nodes
+                .values()
+                .map(|n| JavaIrNodeDto {
+                    canonical_key: n.canonical_key.clone(),
+                    file_path: n.file_path.clone(),
+                    module_name: n.module_name.clone(),
+                    container: n.container.clone(),
+                    name: n.name.clone(),
+                    qualified_name: n.qualified_name.clone(),
+                    kind: n.kind.clone(),
+                    start_line: n.start_line,
+                    end_line: n.end_line,
+                    is_mod: n.identity_kind == NodeIdentityKind::Module,
+                    is_ord: n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+                    has_parse_error: n.has_parse_error,
+                    ast_v2_fp: n.ast_v2_fp.clone(),
+                    resolution_fp: n.resolution_fp.clone(),
+                    docstring: n.docstring.clone(),
+                })
+                .collect(),
+            edges: r
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.src.clone(),
+                        e.dst.clone(),
+                        e.relation as u8,
+                        if e.confidence == Confidence::Extracted { 0 } else { 1 },
+                        encode_prov_kind(e.provenance.kind),
+                        e.provenance.site_file.clone(),
+                        e.provenance.site_line,
+                        e.provenance.evidence.clone(),
+                    )
+                })
+                .collect(),
+            unresolved: r
+                .unresolved
+                .iter()
+                .map(|u| {
+                    let kind = match u.kind {
+                        UnresolvedRefKind::Import => 0,
+                        UnresolvedRefKind::Call => 1,
+                        UnresolvedRefKind::Inheritance => 2,
+                        UnresolvedRefKind::Reference => 3,
+                    };
+                    let (rk, detail, cands) = match &u.reason {
+                        UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+                        UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+                        UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
+                        UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                            (3, String::new(), candidates.clone())
+                        }
+                        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                            (4, String::new(), candidates.clone())
+                        }
+                        UnresolvedRefReason::WildcardSourceUnavailable => (5, String::new(), Vec::new()),
+                        UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                            (6, detail.clone(), Vec::new())
+                        }
+                        _ => (0, String::new(), Vec::new()),
+                    };
+                    (
+                        u.file.clone(),
+                        u.enclosing_symbol.clone(),
+                        u.line,
+                        kind,
+                        u.raw_target.clone(),
+                        rk,
+                        detail,
+                        cands,
+                    )
+                })
+                .collect(),
+            forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
+            unresolved_waiters: r.unresolved_waiters.iter().cloned().collect(),
+        }
+    }
+}
+
+impl From<JavaResolvedFileDto> for JavaResolvedFile {
+    fn from(d: JavaResolvedFileDto) -> Self {
+        let mut nodes = BTreeMap::new();
+        for n in d.nodes {
+            nodes.insert(
+                n.canonical_key.clone(),
+                IrNode {
+                    canonical_key: n.canonical_key,
+                    file_path: n.file_path,
+                    module_name: n.module_name,
+                    container: n.container,
+                    name: n.name,
+                    qualified_name: n.qualified_name,
+                    kind: n.kind,
+                    start_line: n.start_line,
+                    end_line: n.end_line,
+                    identity_kind: if n.is_mod {
+                        NodeIdentityKind::Module
+                    } else {
+                        NodeIdentityKind::Symbol
+                    },
+                    identity_stability: if n.is_ord {
+                        IrIdentityStability::SnapshotOrdinalOnly
+                    } else {
+                        IrIdentityStability::DurableCanonical
+                    },
+                    has_parse_error: n.has_parse_error,
+                    ast_v2_fp: n.ast_v2_fp,
+                    resolution_fp: n.resolution_fp,
+                    docstring: n.docstring,
+                },
+            );
+        }
+        let edges = d
+            .edges
+            .into_iter()
+            .map(|(src, dst, rel_u8, _conf_u8, pk_u8, site_file, site_line, evidence)| {
+                let rel = match rel_u8 {
+                    0 => RelationKind::Calls,
+                    1 => RelationKind::ImportsFrom,
+                    2 => RelationKind::Inherits,
+                    3 => RelationKind::References,
+                    4 => RelationKind::IndirectCall,
+                    _ => RelationKind::RationaleFor,
+                };
+                IrEdge::new(src, dst, rel, decode_prov_kind(pk_u8), site_file, site_line, evidence)
+            })
+            .collect();
+        let unresolved = d
+            .unresolved
+            .into_iter()
+            .map(|(file, enclosing_symbol, line, kind_u8, raw_target, rk, detail, candidates)| {
+                let kind = match kind_u8 {
+                    0 => UnresolvedRefKind::Import,
+                    1 => UnresolvedRefKind::Call,
+                    2 => UnresolvedRefKind::Inheritance,
+                    _ => UnresolvedRefKind::Reference,
+                };
+                let reason = match rk {
+                    1 => UnresolvedRefReason::SymbolNotFoundInModule,
+                    2 => UnresolvedRefReason::UnboundName,
+                    3 => UnresolvedRefReason::AmbiguousTarget { candidates },
+                    4 => UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates },
+                    5 => UnresolvedRefReason::WildcardSourceUnavailable,
+                    6 => UnresolvedRefReason::UnsupportedBuildConfig { detail },
+                    _ => UnresolvedRefReason::ExternalOrMissingModule,
+                };
+                UnresolvedReference {
+                    file,
+                    enclosing_symbol,
+                    line,
+                    kind,
+                    raw_target,
+                    reason,
+                }
+            })
+            .collect();
+        Self {
+            summary: FileIrSummary {
+                rel_path: d.rel_path,
+                module_name: d.module_name,
+                content_blake3: d.content_blake3,
+                body_fp: d.body_fp,
+                resolution_fp: d.resolution_fp,
+                resolution_completeness: if d.completeness == 0 {
+                    IrResolutionCompleteness::Complete
+                } else {
+                    IrResolutionCompleteness::ConservativeApproximate
+                },
+                has_wildcard_import: d.has_wildcard_import,
+                parse_error_count: d.parse_error_count,
+                capability: FileCapability {
+                    language: d.cap_language,
+                    analysis_tier: d.cap_tier,
+                    parse_status: d.cap_parse_status,
+                    symbol_resolution: d.cap_sym_res,
+                    call_graph: d.cap_call_graph,
+                    unresolved_references: d.cap_unresolved,
+                },
+            },
+            nodes,
+            edges,
+            unresolved,
+            forward_file_deps: d.forward_file_deps.into_iter().collect(),
+            unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
+        }
+    }
+}

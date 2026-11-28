@@ -185,10 +185,9 @@ impl UnifiedSymbolResolver {
             Some("rust")
         } else if Self::is_go_path(rel_path) {
             Some("go")
+        } else if Self::is_java_path(rel_path) {
+            Some("java")
         } else {
-            // Note (Phase 2B.2 Checkpoint J-A): LanguageId::Java remains
-            // GrammarRegisteredAdapterPending until J-B, so public registry-aligned
-            // expected_ast_v2_lang_for_path keeps returning None for `.java`.
             None
         }
     }

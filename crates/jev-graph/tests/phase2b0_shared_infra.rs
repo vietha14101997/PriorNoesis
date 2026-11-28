@@ -406,10 +406,11 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
             .unwrap()
             .unwrap();
         let snap_v2 = db.load_snapshot_v2().unwrap().unwrap();
-        let expected_epochs = if cfg!(feature = "lang-go") {
-            r#"{"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-        } else {
-            r#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#
+        let expected_epochs = match (cfg!(feature = "lang-go"), cfg!(feature = "lang-java")) {
+            (true, true) => r#"{"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#,
+            (true, false) => r#"{"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#,
+            (false, true) => r#"{"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#,
+            (false, false) => r#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#,
         };
         assert_eq!(snap_v2.meta.grammar_epochs_json, expected_epochs);
         assert_eq!(
@@ -758,8 +759,8 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     assert_eq!(tier1b_descs.len(), 6);
     for d in tier1b_descs {
         assert!(d.grammar_compiled);
-        if d.id == LanguageId::Go {
-            // Checkpoint 2B.1 promoted Go to Implemented while keeping remaining 5 Tier 1B pending.
+        if matches!(d.id, LanguageId::Go | LanguageId::Java) {
+            // Checkpoint 2B.1 promoted Go and Phase 2B.2 promoted Java to Implemented while keeping remaining 4 Tier 1B pending.
             assert_eq!(d.support_status, LanguageSupportStatus::Implemented);
             assert!(d.is_active_implemented());
             assert_eq!(d.grammar_epoch, Some(1));
@@ -774,11 +775,12 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     }
 
     assert_ne!(compiled_grammars_mask(), enabled_implemented_langs_mask());
-    let expected_impl_mask = enabled_tier1a_langs_mask() | jev_graph::scanner::LANG_MASK_GO;
+    let expected_impl_mask =
+        enabled_tier1a_langs_mask() | jev_graph::scanner::LANG_MASK_GO | jev_graph::scanner::LANG_MASK_JAVA;
     assert_eq!(enabled_implemented_langs_mask(), expected_impl_mask);
     assert_eq!(
         implemented_grammar_epochs().keys().cloned().collect::<Vec<_>>(),
-        vec!["go", "javascript", "python", "rust", "typescript"]
+        vec!["go", "java", "javascript", "python", "rust", "typescript"]
     );
 
     // Mixed workspace with pending Tier 1B sources & manifests must produce identical Tier 1A snapshot, GraphIr & CSR
@@ -788,7 +790,6 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     seed_tier1a_worktree(&ws_a);
     seed_tier1a_worktree(&ws_b);
 
-    fs::write(ws_b.join("App.java"), "public class App {}\n").unwrap();
     fs::write(ws_b.join("App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n").unwrap();
     fs::write(ws_b.join("Program.cs"), "class Program {}\n").unwrap();
     fs::write(ws_b.join("lib.c"), "int c_fn(void) { return 1; }\n").unwrap();
@@ -810,7 +811,11 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     assert_eq!(g_a, g_b);
 
     assert_eq!(ScanOptions::default().enabled_langs_mask, expected_impl_mask);
-    for p in ["App.java", "Program.cs", "lib.c", "lib.hpp", "run.sh"] {
+    assert_eq!(
+        UnifiedSymbolResolver::expected_ast_v2_lang_for_path("App.java"),
+        Some("java")
+    );
+    for p in ["Program.cs", "lib.c", "lib.hpp", "run.sh"] {
         assert_eq!(UnifiedSymbolResolver::expected_ast_v2_lang_for_path(p), None);
     }
 }

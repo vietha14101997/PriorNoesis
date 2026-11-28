@@ -1,5 +1,7 @@
 #[cfg(feature = "lang-go")]
 use crate::go_ir::{is_go_manifest as is_go_manifest_file, GoGraphBuilder};
+#[cfg(feature = "lang-java")]
+use crate::java_ir::JavaGraphBuilder;
 use crate::ir::{
     FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
     IrEdge, IrInvariantError, IrNode, UnresolvedReference,
@@ -76,7 +78,7 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
-pub(crate) const PARTITION_SLOTS: usize = 4;
+pub(crate) const PARTITION_SLOTS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PartitionKind {
@@ -84,10 +86,12 @@ pub(crate) enum PartitionKind {
     TsJs = 1,
     Rust = 2,
     Go = 3,
+    Java = 4,
 }
 
 impl PartitionKind {
-    pub const ALL: [Self; PARTITION_SLOTS] = [Self::Python, Self::TsJs, Self::Rust, Self::Go];
+    pub const ALL: [Self; PARTITION_SLOTS] =
+        [Self::Python, Self::TsJs, Self::Rust, Self::Go, Self::Java];
 
     pub const fn slot_idx(self) -> usize {
         self as usize
@@ -99,6 +103,7 @@ impl PartitionKind {
             Self::TsJs => "ts_js",
             Self::Rust => "rust",
             Self::Go => "go",
+            Self::Java => "java",
         }
     }
 
@@ -108,11 +113,12 @@ impl PartitionKind {
             Self::TsJs => "tsjs",
             Self::Rust => "rs",
             Self::Go => "go",
+            Self::Java => "java",
         }
     }
 
     pub const fn sets_conservative_fallback_on_initial_create(self) -> bool {
-        matches!(self, Self::TsJs | Self::Rust | Self::Go)
+        matches!(self, Self::TsJs | Self::Rust | Self::Go | Self::Java)
     }
 
     pub const fn is_compiled(self) -> bool {
@@ -121,6 +127,7 @@ impl PartitionKind {
             Self::TsJs => cfg!(any(feature = "lang-typescript", feature = "lang-javascript")),
             Self::Rust => cfg!(feature = "lang-rust"),
             Self::Go => cfg!(feature = "lang-go"),
+            Self::Java => cfg!(feature = "lang-java"),
         }
     }
 
@@ -130,6 +137,7 @@ impl PartitionKind {
             "ts_js" => Some(Self::TsJs),
             "rust" => Some(Self::Rust),
             "go" => Some(Self::Go),
+            "java" => Some(Self::Java),
             _ => None,
         }
     }
@@ -153,6 +161,8 @@ impl PartitionKind {
             Some(Self::Rust)
         } else if norm_rel.ends_with(".go") {
             Some(Self::Go)
+        } else if norm_rel.ends_with(".java") {
+            Some(Self::Java)
         } else if norm_rel.ends_with(".ts")
             || norm_rel.ends_with(".tsx")
             || norm_rel.ends_with(".mts")
@@ -176,6 +186,7 @@ impl PartitionKind {
             Self::Python => cfg!(feature = "lang-python"),
             Self::Rust => cfg!(feature = "lang-rust"),
             Self::Go => cfg!(feature = "lang-go"),
+            Self::Java => cfg!(feature = "lang-java"),
             Self::TsJs => {
                 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
                 {
@@ -409,6 +420,56 @@ impl LanguagePartition for GoGraphBuilder {
     }
 }
 
+#[cfg(feature = "lang-java")]
+impl LanguagePartition for JavaGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            check_fn,
+        )
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+        )
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PartitionInstance {
     #[cfg(feature = "lang-python")]
@@ -419,6 +480,8 @@ enum PartitionInstance {
     Rust(RustGraphBuilder),
     #[cfg(feature = "lang-go")]
     Go(Box<GoGraphBuilder>),
+    #[cfg(feature = "lang-java")]
+    Java(Box<JavaGraphBuilder>),
 }
 
 impl LanguagePartition for PartitionInstance {
@@ -432,6 +495,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Rust(b) => LanguagePartition::graph(b),
             #[cfg(feature = "lang-go")]
             Self::Go(b) => LanguagePartition::graph(b.as_ref()),
+            #[cfg(feature = "lang-java")]
+            Self::Java(b) => LanguagePartition::graph(b.as_ref()),
         }
     }
 
@@ -483,6 +548,15 @@ impl LanguagePartition for PartitionInstance {
                 removed_manifests,
                 check_fn,
             ),
+            #[cfg(feature = "lang-java")]
+            Self::Java(b) => LanguagePartition::apply_changes_with_staged_check(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
         }
     }
 
@@ -526,6 +600,14 @@ impl LanguagePartition for PartitionInstance {
                 updated_manifests,
                 removed_manifests,
             ),
+            #[cfg(feature = "lang-java")]
+            Self::Java(b) => LanguagePartition::apply_changes_partition(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
         }
     }
 
@@ -541,6 +623,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Rust(b) => LanguagePartition::export_cache_entries(b),
             #[cfg(feature = "lang-go")]
             Self::Go(b) => LanguagePartition::export_cache_entries(b.as_ref()),
+            #[cfg(feature = "lang-java")]
+            Self::Java(b) => LanguagePartition::export_cache_entries(b.as_ref()),
         }
     }
 }
@@ -607,6 +691,19 @@ fn build_partition_from_sources(
                 ))))
             }
             #[cfg(not(feature = "lang-go"))]
+            {
+                let _ = all_manifests;
+                Ok(None)
+            }
+        }
+        PartitionKind::Java => {
+            #[cfg(feature = "lang-java")]
+            {
+                Ok(Some(PartitionInstance::Java(Box::new(
+                    JavaGraphBuilder::build_full_from_map_with_manifests(sources, all_manifests)?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-java"))]
             {
                 let _ = all_manifests;
                 Ok(None)
@@ -711,6 +808,27 @@ fn hydrate_partition_from_entries(
                 let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
                 Err(crate::ir_cache::IrCacheError::Integrity(
                     "cached go entries present while lang-go is disabled".to_string(),
+                ))
+            }
+        }
+        PartitionKind::Java => {
+            #[cfg(feature = "lang-java")]
+            {
+                Ok(Some(PartitionInstance::Java(Box::new(
+                    JavaGraphBuilder::from_hydrated_entries(
+                        entries,
+                        all_manifests.clone(),
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-java"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached java entries present while lang-java is disabled".to_string(),
                 ))
             }
         }
@@ -1530,6 +1648,7 @@ impl WorkspaceGraphBuilder {
             base: &Path,
             dir: &Path,
             suppress_go: bool,
+            suppress_java: bool,
             sources: &mut BTreeMap<String, Vec<u8>>,
             manifests: &mut BTreeMap<String, Vec<u8>>,
         ) -> Result<(), std::io::Error> {
@@ -1548,7 +1667,8 @@ impl WorkspaceGraphBuilder {
                             || (dir_has_go_mod
                                 && nstr.as_ref() == "vendor"
                                 && p.join("modules.txt").is_file());
-                        walk(base, &p, child_suppress_go, sources, manifests)?;
+                        let child_suppress_java = suppress_java || nstr.as_ref() == ".gradle";
+                        walk(base, &p, child_suppress_go, child_suppress_java, sources, manifests)?;
                     }
                 } else if p.is_file() {
                     let rel = p
@@ -1563,6 +1683,10 @@ impl WorkspaceGraphBuilder {
                         if suppress_go && pk == PartitionKind::Go {
                             continue;
                         }
+                        #[cfg(feature = "lang-java")]
+                        if suppress_java && pk == PartitionKind::Java {
+                            continue;
+                        }
                         let _ = pk;
                         sources.insert(rel, std::fs::read(&p)?);
                     }
@@ -1570,7 +1694,7 @@ impl WorkspaceGraphBuilder {
             }
             Ok(())
         }
-        walk(root, root, false, &mut sources, &mut manifests)?;
+        walk(root, root, false, false, &mut sources, &mut manifests)?;
         Self::build_full_from_map_with_manifests(&sources, &manifests)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
