@@ -266,6 +266,7 @@ pub struct CsCallableMeta {
 pub enum CsTypeDeclConflict {
     Unique,
     SameFileCompatiblePartial,
+    UnresolvedPartialCompatibility,
     DuplicateNonPartial,
     IncompatibleDeclarationConflict,
 }
@@ -304,6 +305,8 @@ pub struct CsHeritageSpec {
     pub owner_qualified_name: String,
     pub owner_logical_fqn: String,
     pub target_type: String,
+    pub base_list_index: usize,
+    pub is_primary_ctor_base: bool,
     pub line: u32,
 }
 
@@ -1743,16 +1746,54 @@ fn strip_leading_ns_prefix(shape: &CsTypeCollisionShape, ns: &str) -> Option<CsT
     }
 }
 
+const MAX_COLLISION_DEPTH: u8 = 8;
+const MAX_COLLISION_STEPS: u32 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CsCollisionCmp {
+    ProvenDistinct,
+    MayCollide,
+    IndeterminateBudgetExhausted,
+}
+
+impl CsCollisionCmp {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ProvenDistinct, _) | (_, Self::ProvenDistinct) => Self::ProvenDistinct,
+            (Self::IndeterminateBudgetExhausted, _) | (_, Self::IndeterminateBudgetExhausted) => {
+                Self::IndeterminateBudgetExhausted
+            }
+            (Self::MayCollide, Self::MayCollide) => Self::MayCollide,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::MayCollide, _) | (_, Self::MayCollide) => Self::MayCollide,
+            (Self::IndeterminateBudgetExhausted, _) | (_, Self::IndeterminateBudgetExhausted) => {
+                Self::IndeterminateBudgetExhausted
+            }
+            (Self::ProvenDistinct, Self::ProvenDistinct) => Self::ProvenDistinct,
+        }
+    }
+
+    fn fails_closed_collides(self) -> bool {
+        !matches!(self, Self::ProvenDistinct)
+    }
+}
+
 fn prefix_shapes_equal(
     a: &CsTypeCollisionShape,
     b: &CsTypeCollisionShape,
     ctx: &CsScopeCollisionCtx,
     depth: u8,
-) -> bool {
+    steps: &mut u32,
+) -> CsCollisionCmp {
     use CsTypeCollisionShape as S;
-    if depth > 8 {
-        return false;
+    if depth > MAX_COLLISION_DEPTH || *steps >= MAX_COLLISION_STEPS {
+        return CsCollisionCmp::IndeterminateBudgetExhausted;
     }
+    *steps += 1;
     match (a, b) {
         (
             S::Named {
@@ -1766,12 +1807,14 @@ fn prefix_shapes_equal(
                 name: nb,
             },
         ) => {
-            na == nb
-                && match (qa, qb) {
-                    (None, None) => true,
-                    (Some(xa), Some(xb)) => prefix_shapes_equal(xa, xb, ctx, depth + 1),
-                    _ => false,
-                }
+            if na != nb {
+                return CsCollisionCmp::ProvenDistinct;
+            }
+            match (qa, qb) {
+                (None, None) => CsCollisionCmp::MayCollide,
+                (Some(xa), Some(xb)) => prefix_shapes_equal(xa, xb, ctx, depth + 1, steps),
+                _ => CsCollisionCmp::ProvenDistinct,
+            }
         }
         (
             S::Generic {
@@ -1787,19 +1830,26 @@ fn prefix_shapes_equal(
                 args: args_b,
             },
         ) => {
-            na == nb
-                && args_a.len() == args_b.len()
-                && match (qa, qb) {
-                    (None, None) => true,
-                    (Some(xa), Some(xb)) => prefix_shapes_equal(xa, xb, ctx, depth + 1),
-                    _ => false,
+            if na != nb || args_a.len() != args_b.len() {
+                return CsCollisionCmp::ProvenDistinct;
+            }
+            let mut res = match (qa, qb) {
+                (None, None) => CsCollisionCmp::MayCollide,
+                (Some(xa), Some(xb)) => prefix_shapes_equal(xa, xb, ctx, depth + 1, steps),
+                _ => CsCollisionCmp::ProvenDistinct,
+            };
+            if res == CsCollisionCmp::ProvenDistinct {
+                return CsCollisionCmp::ProvenDistinct;
+            }
+            for (xa, xb) in args_a.iter().zip(args_b.iter()) {
+                res = res.and(shapes_may_collide_inner(xa, xb, ctx, depth + 1, steps));
+                if res == CsCollisionCmp::ProvenDistinct {
+                    return CsCollisionCmp::ProvenDistinct;
                 }
-                && args_a
-                    .iter()
-                    .zip(args_b.iter())
-                    .all(|(xa, xb)| shapes_may_collide_inner(xa, xb, ctx, depth + 1))
+            }
+            res
         }
-        _ => false,
+        _ => CsCollisionCmp::ProvenDistinct,
     }
 }
 
@@ -1808,10 +1858,12 @@ fn qualifier_matches_in_scope(
     ctx: &CsScopeCollisionCtx,
     member_name: &str,
     depth: u8,
-) -> bool {
-    if depth > 8 {
-        return false;
+    steps: &mut u32,
+) -> CsCollisionCmp {
+    if depth > MAX_COLLISION_DEPTH || *steps >= MAX_COLLISION_STEPS {
+        return CsCollisionCmp::IndeterminateBudgetExhausted;
     }
+    *steps += 1;
     let q_clean = strip_global_root(q);
     let mut candidates = vec![q_clean.clone()];
     for ns in &ctx.ns_prefixes {
@@ -1820,6 +1872,7 @@ fn qualifier_matches_in_scope(
         }
     }
 
+    let mut res = CsCollisionCmp::ProvenDistinct;
     for (k, enc) in ctx.enclosing_types.iter().enumerate().rev() {
         let shadowed_by_inner = ctx.enclosing_types[k + 1..]
             .iter()
@@ -1828,12 +1881,11 @@ fn qualifier_matches_in_scope(
             continue;
         }
         for cand in &candidates {
-            if enc
-                .suffix_shapes
-                .iter()
-                .any(|ps| prefix_shapes_equal(cand, ps, ctx, depth + 1))
-            {
-                return true;
+            for ps in &enc.suffix_shapes {
+                res = res.or(prefix_shapes_equal(cand, ps, ctx, depth + 1, steps));
+                if res == CsCollisionCmp::MayCollide {
+                    return CsCollisionCmp::MayCollide;
+                }
             }
         }
     }
@@ -1846,19 +1898,20 @@ fn qualifier_matches_in_scope(
         if let Some((_root_alias, parts)) = flatten_qual_chain(&q_clean) {
             let joined = parts.join(".");
             if ctx.ns_prefixes.iter().any(|p| p == &joined) {
-                return true;
+                return CsCollisionCmp::MayCollide;
             }
         }
     }
-    false
+    res
 }
 
-fn shapes_may_collide(
+fn shapes_may_collide_cmp(
     a: &CsTypeCollisionShape,
     b: &CsTypeCollisionShape,
     ctx: &CsScopeCollisionCtx,
-) -> bool {
-    shapes_may_collide_inner(a, b, ctx, 0)
+) -> CsCollisionCmp {
+    let mut steps = 0u32;
+    shapes_may_collide_inner(a, b, ctx, 0, &mut steps)
 }
 
 fn shapes_may_collide_inner(
@@ -1866,40 +1919,76 @@ fn shapes_may_collide_inner(
     b: &CsTypeCollisionShape,
     ctx: &CsScopeCollisionCtx,
     depth: u8,
-) -> bool {
+    steps: &mut u32,
+) -> CsCollisionCmp {
     use CsTypeCollisionShape as S;
-    if depth > 8 {
-        return false;
+    if depth > MAX_COLLISION_DEPTH || *steps >= MAX_COLLISION_STEPS {
+        return CsCollisionCmp::IndeterminateBudgetExhausted;
     }
+    *steps += 1;
     if matches!(a, S::UnresolvedAlias(_)) || matches!(b, S::UnresolvedAlias(_)) {
-        return true;
+        return CsCollisionCmp::MayCollide;
     }
     match (a, b) {
-        (S::Predef(ka), S::Predef(kb)) => ka == kb,
-        (S::NullablePredef(ka), S::NullablePredef(kb)) => ka == kb,
-        (S::Predef(_), S::NullablePredef(_)) | (S::NullablePredef(_), S::Predef(_)) => false,
-        (S::Binder(ba), S::Binder(bb)) => ba == bb,
-        (S::Binder(_), _) | (_, S::Binder(_)) => false,
+        (S::Predef(ka), S::Predef(kb)) => {
+            if ka == kb {
+                CsCollisionCmp::MayCollide
+            } else {
+                CsCollisionCmp::ProvenDistinct
+            }
+        }
+        (S::NullablePredef(ka), S::NullablePredef(kb)) => {
+            if ka == kb {
+                CsCollisionCmp::MayCollide
+            } else {
+                CsCollisionCmp::ProvenDistinct
+            }
+        }
+        (S::Predef(_), S::NullablePredef(_)) | (S::NullablePredef(_), S::Predef(_)) => {
+            CsCollisionCmp::ProvenDistinct
+        }
+        (S::Binder(ba), S::Binder(bb)) => {
+            if ba == bb {
+                CsCollisionCmp::MayCollide
+            } else {
+                CsCollisionCmp::ProvenDistinct
+            }
+        }
+        (S::Binder(_), _) | (_, S::Binder(_)) => CsCollisionCmp::ProvenDistinct,
         (S::Array { elem: ea, ranks: ra }, S::Array { elem: eb, ranks: rb }) => {
-            ra == rb && shapes_may_collide_inner(ea, eb, ctx, depth + 1)
+            if ra != rb {
+                CsCollisionCmp::ProvenDistinct
+            } else {
+                shapes_may_collide_inner(ea, eb, ctx, depth + 1, steps)
+            }
         }
         (S::Tuple(ta), S::Tuple(tb)) => {
-            ta.len() == tb.len()
-                && ta
-                    .iter()
-                    .zip(tb.iter())
-                    .all(|(x, y)| shapes_may_collide_inner(x, y, ctx, depth + 1))
+            if ta.len() != tb.len() {
+                return CsCollisionCmp::ProvenDistinct;
+            }
+            let mut res = CsCollisionCmp::MayCollide;
+            for (x, y) in ta.iter().zip(tb.iter()) {
+                res = res.and(shapes_may_collide_inner(x, y, ctx, depth + 1, steps));
+                if res == CsCollisionCmp::ProvenDistinct {
+                    return CsCollisionCmp::ProvenDistinct;
+                }
+            }
+            res
         }
         (S::Ref { elem: ea, .. }, S::Ref { elem: eb, .. }) => {
-            shapes_may_collide_inner(ea, eb, ctx, depth + 1)
+            shapes_may_collide_inner(ea, eb, ctx, depth + 1, steps)
         }
         (S::Predef(kw), other) | (other, S::Predef(kw)) => {
             if let Some((Some(al), parts)) = flatten_qual_chain(other) {
                 if al != "global" && parts.len() == 2 && parts[0] == "System" {
-                    return system_type_to_predefined_keyword(parts[1]) == Some(kw.as_str());
+                    return if system_type_to_predefined_keyword(parts[1]) == Some(kw.as_str()) {
+                        CsCollisionCmp::MayCollide
+                    } else {
+                        CsCollisionCmp::ProvenDistinct
+                    };
                 }
             }
-            false
+            CsCollisionCmp::ProvenDistinct
         }
         (
             S::NullablePredef(kw),
@@ -1927,11 +2016,12 @@ fn shapes_may_collide_inner(
                             &S::Predef(kw.clone()),
                             ctx,
                             depth + 1,
+                            steps,
                         );
                     }
                 }
             }
-            false
+            CsCollisionCmp::ProvenDistinct
         }
         (
             S::Named {
@@ -1944,7 +2034,13 @@ fn shapes_may_collide_inner(
                 qualifier: qb,
                 name: nb,
             },
-        ) => na == nb && qualifiers_may_collide(aa, qa, ab, qb, ctx, na, depth + 1),
+        ) => {
+            if na != nb {
+                CsCollisionCmp::ProvenDistinct
+            } else {
+                qualifiers_may_collide(aa, qa, ab, qb, ctx, na, depth + 1, steps)
+            }
+        }
         (
             S::Generic {
                 alias: aa,
@@ -1959,19 +2055,33 @@ fn shapes_may_collide_inner(
                 args: args_b,
             },
         ) => {
-            na == nb
-                && args_a.len() == args_b.len()
-                && qualifiers_may_collide(aa, qa, ab, qb, ctx, na, depth + 1)
-                && args_a
-                    .iter()
-                    .zip(args_b.iter())
-                    .all(|(xa, xb)| shapes_may_collide_inner(xa, xb, ctx, depth + 1))
+            if na != nb || args_a.len() != args_b.len() {
+                return CsCollisionCmp::ProvenDistinct;
+            }
+            let mut res = qualifiers_may_collide(aa, qa, ab, qb, ctx, na, depth + 1, steps);
+            if res == CsCollisionCmp::ProvenDistinct {
+                return CsCollisionCmp::ProvenDistinct;
+            }
+            for (xa, xb) in args_a.iter().zip(args_b.iter()) {
+                res = res.and(shapes_may_collide_inner(xa, xb, ctx, depth + 1, steps));
+                if res == CsCollisionCmp::ProvenDistinct {
+                    return CsCollisionCmp::ProvenDistinct;
+                }
+            }
+            res
         }
-        (S::Raw(ra), S::Raw(rb)) => ra == rb,
-        _ => false,
+        (S::Raw(ra), S::Raw(rb)) => {
+            if ra == rb {
+                CsCollisionCmp::MayCollide
+            } else {
+                CsCollisionCmp::ProvenDistinct
+            }
+        }
+        _ => CsCollisionCmp::ProvenDistinct,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn qualifiers_may_collide(
     _aa: &Option<String>,
     qa: &Option<Box<CsTypeCollisionShape>>,
@@ -1980,33 +2090,39 @@ fn qualifiers_may_collide(
     ctx: &CsScopeCollisionCtx,
     member_name: &str,
     depth: u8,
-) -> bool {
-    if depth > 8 {
-        return false;
+    steps: &mut u32,
+) -> CsCollisionCmp {
+    if depth > MAX_COLLISION_DEPTH || *steps >= MAX_COLLISION_STEPS {
+        return CsCollisionCmp::IndeterminateBudgetExhausted;
     }
+    *steps += 1;
     match (qa, qb) {
-        (None, None) => true,
-        (Some(q), None) => qualifier_matches_in_scope(q, ctx, member_name, depth + 1),
-        (None, Some(q)) => qualifier_matches_in_scope(q, ctx, member_name, depth + 1),
+        (None, None) => CsCollisionCmp::MayCollide,
+        (Some(q), None) | (None, Some(q)) => {
+            qualifier_matches_in_scope(q, ctx, member_name, depth + 1, steps)
+        }
         (Some(xa), Some(xb)) => {
-            if shapes_may_collide_inner(xa, xb, ctx, depth + 1) {
-                return true;
+            let mut res = shapes_may_collide_inner(xa, xb, ctx, depth + 1, steps);
+            if res == CsCollisionCmp::MayCollide {
+                return CsCollisionCmp::MayCollide;
             }
             let xa_clean = strip_global_root(xa);
             let xb_clean = strip_global_root(xb);
             for ns in &ctx.ns_prefixes {
                 if let Some(sa) = strip_leading_ns_prefix(&xa_clean, ns) {
-                    if shapes_may_collide_inner(&sa, &xb_clean, ctx, depth + 1) {
-                        return true;
+                    res = res.or(shapes_may_collide_inner(&sa, &xb_clean, ctx, depth + 1, steps));
+                    if res == CsCollisionCmp::MayCollide {
+                        return CsCollisionCmp::MayCollide;
                     }
                 }
                 if let Some(sb) = strip_leading_ns_prefix(&xb_clean, ns) {
-                    if shapes_may_collide_inner(&xa_clean, &sb, ctx, depth + 1) {
-                        return true;
+                    res = res.or(shapes_may_collide_inner(&xa_clean, &sb, ctx, depth + 1, steps));
+                    if res == CsCollisionCmp::MayCollide {
+                        return CsCollisionCmp::MayCollide;
                     }
                 }
             }
-            false
+            res
         }
     }
 }
@@ -2392,6 +2508,7 @@ struct ExtractCtx<'a> {
     symbol_scope_ctxs: Vec<CsScopeCollisionCtx>,
     sig_candidates: Vec<SigCandidate>,
     heritage: Vec<CsHeritageSpec>,
+    heritage_specs: Vec<CsTypeSpec>,
     scope_barriers: Vec<CsScopeBarrier>,
 }
 
@@ -2746,12 +2863,14 @@ fn walk_type_decl<'a>(
     let mut bl_cur = node.walk();
     for ch in node.children(&mut bl_cur) {
         if ch.kind() == "base_list" {
+            let mut base_list_index = 0usize;
             let mut bc = ch.walk();
             for bch in ch.children(&mut bc) {
                 if !bch.is_named() || bch.kind() == "comment" {
                     continue;
                 }
-                let target_node = if bch.kind() == "primary_constructor_base_type" {
+                let is_primary_ctor_base = bch.kind() == "primary_constructor_base_type";
+                let target_node = if is_primary_ctor_base {
                     bch.child_by_field_name("type")
                 } else {
                     Some(bch)
@@ -2759,14 +2878,26 @@ fn walk_type_decl<'a>(
                 if let Some(tn) = target_node {
                     let t_str = clean_text_no_comments(tn, ctx.source).replace(' ', "");
                     if !t_str.is_empty() {
+                        let target_spec = build_type_spec(
+                            tn,
+                            ctx.source,
+                            &next_scopes,
+                            &[],
+                            scope,
+                            &ctx.type_index,
+                        );
                         ctx.heritage.push(CsHeritageSpec {
                             owner_symbol_idx: type_idx,
                             owner_canonical_key: String::new(),
                             owner_qualified_name: type_path_with_arity.clone(),
                             owner_logical_fqn: logical_fqn.clone(),
                             target_type: t_str,
+                            base_list_index,
+                            is_primary_ctor_base,
                             line: bch.start_position().row as u32 + 1,
                         });
+                        ctx.heritage_specs.push(target_spec);
+                        base_list_index += 1;
                     }
                 }
             }
@@ -3737,33 +3868,345 @@ fn walk_namespace_block<'a>(
     }
 }
 
-fn csharp_semantic_signatures_may_collide(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CsPartialBaseCompat {
+    Compatible,
+    Unresolved,
+    Conflicting,
+}
+
+fn extract_type_fqn_chain(shape: &CsTypeCollisionShape) -> Option<(Option<&str>, Vec<String>)> {
+    match shape {
+        CsTypeCollisionShape::Named {
+            alias,
+            qualifier,
+            name,
+        } => {
+            if let Some(q) = qualifier {
+                let (q_alias, mut parts) = extract_type_fqn_chain(q)?;
+                parts.push(name.clone());
+                Some((alias.as_deref().or(q_alias), parts))
+            } else {
+                Some((alias.as_deref(), vec![name.clone()]))
+            }
+        }
+        CsTypeCollisionShape::Generic {
+            alias,
+            qualifier,
+            name,
+            args,
+        } => {
+            let name_with_arity = format_type_name_with_arity(name, args.len());
+            if let Some(q) = qualifier {
+                let (q_alias, mut parts) = extract_type_fqn_chain(q)?;
+                parts.push(name_with_arity);
+                Some((alias.as_deref().or(q_alias), parts))
+            } else {
+                Some((alias.as_deref(), vec![name_with_arity]))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_same_file_base_kind(
+    shape: &CsTypeCollisionShape,
+    part_container: Option<&str>,
+    part_scope_ctx: &CsScopeCollisionCtx,
+    same_file_kinds: &BTreeMap<String, BTreeSet<CsTypeKind>>,
+) -> Option<(String, CsTypeKind)> {
+    let (alias, segs) = extract_type_fqn_chain(shape)?;
+    if let Some(al) = alias {
+        if al != "global" {
+            return None;
+        }
+    }
+    let rel_path = segs.join(".");
+    if alias == Some("global") {
+        let kinds = same_file_kinds.get(&rel_path)?;
+        if kinds.len() == 1 {
+            return Some((rel_path, *kinds.iter().next()?));
+        }
+        return None;
+    }
+
+    if let Some(cont) = part_container {
+        let parts: Vec<&str> = cont.split('.').collect();
+        for end in (1..=parts.len()).rev() {
+            let prefix = parts[..end].join(".");
+            let cand = format!("{prefix}.{rel_path}");
+            if let Some(kinds) = same_file_kinds.get(&cand) {
+                if kinds.len() == 1 {
+                    return Some((cand, *kinds.iter().next()?));
+                }
+                return None;
+            }
+        }
+    }
+    if let Some(kinds) = same_file_kinds.get(&rel_path) {
+        if kinds.len() == 1 {
+            return Some((rel_path, *kinds.iter().next()?));
+        }
+        return None;
+    }
+
+    let mut ns_matches: Vec<(String, CsTypeKind)> = Vec::new();
+    for ns in &part_scope_ctx.ns_prefixes {
+        let cand = format!("{ns}.{rel_path}");
+        if let Some(kinds) = same_file_kinds.get(&cand) {
+            if kinds.len() != 1 {
+                return None;
+            }
+            if let Some(&k) = kinds.iter().next() {
+                if !ns_matches.iter().any(|(f, _)| f == &cand) {
+                    ns_matches.push((cand, k));
+                }
+            }
+        }
+    }
+    if ns_matches.len() == 1 {
+        ns_matches.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn shape_contains_unresolved_alias(shape: &CsTypeCollisionShape) -> bool {
+    use CsTypeCollisionShape as S;
+    match shape {
+        S::UnresolvedAlias(_) => true,
+        S::Named { qualifier, .. } => qualifier
+            .as_deref()
+            .is_some_and(shape_contains_unresolved_alias),
+        S::Generic {
+            qualifier, args, ..
+        } => {
+            qualifier
+                .as_deref()
+                .is_some_and(shape_contains_unresolved_alias)
+                || args.iter().any(shape_contains_unresolved_alias)
+        }
+        S::Array { elem, .. } | S::Ref { elem, .. } => shape_contains_unresolved_alias(elem),
+        S::Tuple(elems) => elems.iter().any(shape_contains_unresolved_alias),
+        _ => false,
+    }
+}
+
+fn shape_args_are_grounded(
+    shape: &CsTypeCollisionShape,
+    part_container: Option<&str>,
+    part_scope_ctx: &CsScopeCollisionCtx,
+    same_file_kinds: &BTreeMap<String, BTreeSet<CsTypeKind>>,
+) -> bool {
+    use CsTypeCollisionShape as S;
+    match shape {
+        S::Predef(_) | S::NullablePredef(_) | S::Binder(_) => true,
+        S::Array { elem, .. } | S::Ref { elem, .. } => {
+            shape_args_are_grounded(elem, part_container, part_scope_ctx, same_file_kinds)
+        }
+        S::Tuple(elems) => elems
+            .iter()
+            .all(|e| shape_args_are_grounded(e, part_container, part_scope_ctx, same_file_kinds)),
+        S::Named { .. } => {
+            resolve_same_file_base_kind(shape, part_container, part_scope_ctx, same_file_kinds)
+                .is_some()
+        }
+        S::Generic { args, .. } => {
+            resolve_same_file_base_kind(shape, part_container, part_scope_ctx, same_file_kinds)
+                .is_some()
+                && args.iter().all(|a| {
+                    shape_args_are_grounded(a, part_container, part_scope_ctx, same_file_kinds)
+                })
+        }
+        S::UnresolvedAlias(_) | S::Raw(_) => false,
+    }
+}
+
+fn classify_partial_base_compat(
+    first_kind: CsTypeKind,
+    indices: &[usize],
+    ctx: &ExtractCtx<'_>,
+    same_file_kinds: &BTreeMap<String, BTreeSet<CsTypeKind>>,
+    heritage_by_owner: &BTreeMap<usize, Vec<usize>>,
+) -> CsPartialBaseCompat {
+    if !matches!(first_kind, CsTypeKind::Class | CsTypeKind::RecordClass) {
+        return CsPartialBaseCompat::Compatible;
+    }
+
+    let mut known_bases: Vec<(Option<String>, usize, &CsTypeCollisionShape)> = Vec::new();
+    let mut unresolved: Vec<(usize, &CsTypeCollisionShape)> = Vec::new();
+
+    for &part_idx in indices {
+        let Some(h_indices) = heritage_by_owner.get(&part_idx) else {
+            continue;
+        };
+        let Some(&h_idx) = h_indices
+            .iter()
+            .find(|&&hi| ctx.heritage[hi].base_list_index == 0 || ctx.heritage[hi].is_primary_ctor_base)
+        else {
+            continue;
+        };
+        let h = &ctx.heritage[h_idx];
+        let spec = &ctx.heritage_specs[h_idx];
+        let part_container = ctx.raw_symbols[part_idx].container.as_deref();
+        let part_scope = &ctx.symbol_scope_ctxs[part_idx];
+
+        if h.is_primary_ctor_base {
+            let fqn = resolve_same_file_base_kind(
+                &spec.collision_shape,
+                part_container,
+                part_scope,
+                same_file_kinds,
+            )
+            .map(|(f, _)| f);
+            known_bases.push((fqn, part_idx, &spec.collision_shape));
+            continue;
+        }
+
+        match &spec.collision_shape {
+            CsTypeCollisionShape::Predef(kw) => {
+                known_bases.push((Some(format!("predef:{kw}")), part_idx, &spec.collision_shape));
+            }
+            CsTypeCollisionShape::Named { .. } | CsTypeCollisionShape::Generic { .. } => {
+                match resolve_same_file_base_kind(
+                    &spec.collision_shape,
+                    part_container,
+                    part_scope,
+                    same_file_kinds,
+                ) {
+                    Some((_, CsTypeKind::Interface)) => {}
+                    Some((fqn, _)) => {
+                        known_bases.push((Some(fqn), part_idx, &spec.collision_shape));
+                    }
+                    None => {
+                        unresolved.push((part_idx, &spec.collision_shape));
+                    }
+                }
+            }
+            _ => {
+                unresolved.push((part_idx, &spec.collision_shape));
+            }
+        }
+    }
+
+    if known_bases.is_empty() && unresolved.len() <= 1 {
+        return CsPartialBaseCompat::Compatible;
+    }
+    if known_bases.len() == 1 && unresolved.is_empty() {
+        return CsPartialBaseCompat::Compatible;
+    }
+
+    let mut any_unresolved = !unresolved.is_empty();
+    for i in 0..known_bases.len() {
+        for j in (i + 1)..known_bases.len() {
+            let (fa, ia, sa) = &known_bases[i];
+            let (fb, ib, sb) = &known_bases[j];
+            match (fa, fb) {
+                (Some(qa), Some(qb)) => {
+                    if qa != qb {
+                        return CsPartialBaseCompat::Conflicting;
+                    }
+                    let merged_ctx = merge_collision_ctxs(
+                        &ctx.symbol_scope_ctxs[*ia],
+                        &ctx.symbol_scope_ctxs[*ib],
+                    );
+                    match shapes_may_collide_cmp(sa, sb, &merged_ctx) {
+                        CsCollisionCmp::ProvenDistinct => {
+                            let ga = shape_args_are_grounded(
+                                sa,
+                                ctx.raw_symbols[*ia].container.as_deref(),
+                                &ctx.symbol_scope_ctxs[*ia],
+                                same_file_kinds,
+                            );
+                            let gb = shape_args_are_grounded(
+                                sb,
+                                ctx.raw_symbols[*ib].container.as_deref(),
+                                &ctx.symbol_scope_ctxs[*ib],
+                                same_file_kinds,
+                            );
+                            if ga && gb {
+                                return CsPartialBaseCompat::Conflicting;
+                            }
+                            any_unresolved = true;
+                        }
+                        CsCollisionCmp::IndeterminateBudgetExhausted => {
+                            any_unresolved = true;
+                        }
+                        CsCollisionCmp::MayCollide => {}
+                    }
+                }
+                _ => {
+                    any_unresolved = true;
+                }
+            }
+        }
+    }
+
+    if !known_bases.is_empty() {
+        return if any_unresolved {
+            CsPartialBaseCompat::Unresolved
+        } else {
+            CsPartialBaseCompat::Compatible
+        };
+    }
+
+    let all_same_unresolved = (0..unresolved.len()).all(|i| {
+        let (ia, sa) = unresolved[i];
+        !shape_contains_unresolved_alias(sa)
+            && ((i + 1)..unresolved.len()).all(|j| {
+                let (ib, sb) = unresolved[j];
+                ctx.symbol_scope_ctxs[ia].ns_prefixes == ctx.symbol_scope_ctxs[ib].ns_prefixes
+                    && sa == sb
+            })
+    });
+    if all_same_unresolved {
+        CsPartialBaseCompat::Compatible
+    } else {
+        CsPartialBaseCompat::Unresolved
+    }
+}
+
+fn csharp_semantic_signatures_cmp(
     a: &CsCallableMeta,
     b: &CsCallableMeta,
     ctx_a: &CsScopeCollisionCtx,
     ctx_b: &CsScopeCollisionCtx,
-) -> bool {
+) -> CsCollisionCmp {
     if a.params.len() != b.params.len()
         || a.method_generic_arity != b.method_generic_arity
         || a.is_static_constructor != b.is_static_constructor
     {
-        return false;
+        return CsCollisionCmp::ProvenDistinct;
+    }
+    if a.params
+        .iter()
+        .zip(b.params.iter())
+        .any(|(pa, pb)| pa.pass_mode.is_by_ref() != pb.pass_mode.is_by_ref())
+    {
+        return CsCollisionCmp::ProvenDistinct;
     }
     let merged_ctx = merge_collision_ctxs(ctx_a, ctx_b);
-    let iface_match = match (&a.explicit_interface_spec, &b.explicit_interface_spec) {
-        (None, None) => true,
+    let mut res = match (&a.explicit_interface_spec, &b.explicit_interface_spec) {
+        (None, None) => CsCollisionCmp::MayCollide,
         (Some(ia), Some(ib)) => {
-            shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &merged_ctx)
+            shapes_may_collide_cmp(&ia.collision_shape, &ib.collision_shape, &merged_ctx)
         }
-        _ => false,
+        _ => CsCollisionCmp::ProvenDistinct,
     };
-    if !iface_match {
-        return false;
+    if res == CsCollisionCmp::ProvenDistinct {
+        return CsCollisionCmp::ProvenDistinct;
     }
-    a.params.iter().zip(b.params.iter()).all(|(pa, pb)| {
-        pa.pass_mode.is_by_ref() == pb.pass_mode.is_by_ref()
-            && shapes_may_collide(&pa.ty.collision_shape, &pb.ty.collision_shape, &merged_ctx)
-    })
+    for (pa, pb) in a.params.iter().zip(b.params.iter()) {
+        res = res.and(shapes_may_collide_cmp(
+            &pa.ty.collision_shape,
+            &pb.ty.collision_shape,
+            &merged_ctx,
+        ));
+        if res == CsCollisionCmp::ProvenDistinct {
+            return CsCollisionCmp::ProvenDistinct;
+        }
+    }
+    res
 }
 
 fn ensure_ordinal_sig_hash(
@@ -3844,6 +4287,7 @@ pub fn extract_csharp_file_with_parser(
         symbol_scope_ctxs: Vec::new(),
         sig_candidates: Vec::new(),
         heritage: Vec::new(),
+        heritage_specs: Vec::new(),
         scope_barriers: Vec::new(),
     };
 
@@ -3921,7 +4365,21 @@ pub fn extract_csharp_file_with_parser(
     let mut ord_counts: BTreeMap<(Option<String>, String, String, String), usize> =
         BTreeMap::new();
 
-    // 2. R04: Physical type declaration conflict classification & transitive member downgrade
+    // 2. R04 + R08: Physical type declaration conflict classification & transitive member downgrade
+    let mut same_file_kinds: BTreeMap<String, BTreeSet<CsTypeKind>> = BTreeMap::new();
+    for sym in &ctx.raw_symbols {
+        if let Some(tm) = &sym.type_meta {
+            same_file_kinds
+                .entry(tm.logical_fqn_with_arity.clone())
+                .or_default()
+                .insert(tm.type_kind);
+        }
+    }
+    let mut heritage_by_owner: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (hi, h) in ctx.heritage.iter().enumerate() {
+        heritage_by_owner.entry(h.owner_symbol_idx).or_default().push(hi);
+    }
+
     let mut type_groups: BTreeMap<(Option<String>, String), Vec<usize>> = BTreeMap::new();
     for (idx, sym) in ctx.raw_symbols.iter().enumerate() {
         if sym.type_meta.is_some() {
@@ -4016,6 +4474,18 @@ pub fn extract_csharp_file_with_parser(
                 non_empty.len() <= 1 || non_empty.windows(2).all(|w| w[0] == w[1])
             });
 
+        let base_compat = if same_kind {
+            classify_partial_base_compat(
+                first_kind,
+                indices,
+                &ctx,
+                &same_file_kinds,
+                &heritage_by_owner,
+            )
+        } else {
+            CsPartialBaseCompat::Compatible
+        };
+
         let conflict = if all_partial
             && same_kind
             && same_file_local
@@ -4027,7 +4497,13 @@ pub fn extract_csharp_file_with_parser(
             && compatible_constraints
             && at_most_one_primary_ctor
         {
-            CsTypeDeclConflict::SameFileCompatiblePartial
+            match base_compat {
+                CsPartialBaseCompat::Compatible => CsTypeDeclConflict::SameFileCompatiblePartial,
+                CsPartialBaseCompat::Unresolved => CsTypeDeclConflict::UnresolvedPartialCompatibility,
+                CsPartialBaseCompat::Conflicting => {
+                    CsTypeDeclConflict::IncompatibleDeclarationConflict
+                }
+            }
         } else if same_kind
             && !all_partial
             && same_file_local
@@ -4038,6 +4514,7 @@ pub fn extract_csharp_file_with_parser(
             && same_type_param_names_and_variance
             && compatible_constraints
             && at_most_one_primary_ctor
+            && base_compat != CsPartialBaseCompat::Conflicting
         {
             CsTypeDeclConflict::DuplicateNonPartial
         } else {
@@ -4100,12 +4577,14 @@ pub fn extract_csharp_file_with_parser(
                 let ca = ctx.raw_symbols[indices[i]].callable.as_ref();
                 let cb = ctx.raw_symbols[indices[j]].callable.as_ref();
                 if let (Some(ca), Some(cb)) = (ca, cb) {
-                    if csharp_semantic_signatures_may_collide(
+                    if csharp_semantic_signatures_cmp(
                         ca,
                         cb,
                         &ctx.symbol_scope_ctxs[indices[i]],
                         &ctx.symbol_scope_ctxs[indices[j]],
-                    ) {
+                    )
+                    .fails_closed_collides()
+                    {
                         collides[i] = true;
                         collides[j] = true;
                     }
@@ -4152,7 +4631,9 @@ pub fn extract_csharp_file_with_parser(
                         &ctx.symbol_scope_ctxs[indices[i]],
                         &ctx.symbol_scope_ctxs[indices[j]],
                     );
-                    if shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &merged_ctx) {
+                    if shapes_may_collide_cmp(&ia.collision_shape, &ib.collision_shape, &merged_ctx)
+                        .fails_closed_collides()
+                    {
                         collides[i] = true;
                         collides[j] = true;
                     }
@@ -4283,6 +4764,8 @@ pub fn extract_csharp_file_with_parser(
         hash_frame(&mut res_hasher, b"her_ckey", h.owner_canonical_key.as_bytes());
         hash_frame(&mut res_hasher, b"her_own", h.owner_logical_fqn.as_bytes());
         hash_frame(&mut res_hasher, b"her_tgt", h.target_type.as_bytes());
+        hash_frame(&mut res_hasher, b"her_bidx", &(h.base_list_index as u64).to_le_bytes());
+        hash_frame(&mut res_hasher, b"her_pctor", &[h.is_primary_ctor_base as u8]);
     }
     for b in &ctx.scope_barriers {
         hash_frame(&mut res_hasher, b"bar_kind", b.kind.as_bytes());

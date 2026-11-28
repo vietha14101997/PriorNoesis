@@ -1131,7 +1131,7 @@ public class ExtAliasIfaceImpl {
 fn p2b3_csa_r04_physical_declaration_ownership_and_conflicts() {
     let resolver = UnifiedSymbolResolver::new();
 
-    // 1. Two compatible same-file partial declarations
+    // 1a. R08-ADJ-1: Original Partial.cs omits declarations for IA/IB -> UnresolvedPartialCompatibility
     let partial_src = b"\
 namespace P;
 public partial class W : IA {
@@ -1155,25 +1155,26 @@ partial class W : IB {
     let (p2_idx, p2) = w_parts[1];
     assert_eq!(
         p1.type_meta.as_ref().unwrap().decl_conflict,
-        CsTypeDeclConflict::SameFileCompatiblePartial
+        CsTypeDeclConflict::UnresolvedPartialCompatibility
     );
     assert_eq!(
         p2.type_meta.as_ref().unwrap().decl_conflict,
-        CsTypeDeclConflict::SameFileCompatiblePartial
+        CsTypeDeclConflict::UnresolvedPartialCompatibility
     );
-    assert_eq!(p1.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
-    assert_eq!(p2.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+    for s in &pext.symbols {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+        assert!(s.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("Partial.cs", partial_src, Some(&s.key.to_canonical_string()))
+            .is_err());
+    }
     assert_ne!(p1.key, p2.key);
-    assert!(resolver
-        .build_anchor_from_bytes("Partial.cs", partial_src, Some(&p1.key.to_canonical_string()))
-        .is_err());
 
     let (a_idx, a_sym) = pext.symbols.iter().enumerate().find(|(_, s)| s.name == "A").unwrap();
     let (b_idx, b_sym) = pext.symbols.iter().enumerate().find(|(_, s)| s.name == "B").unwrap();
     assert_eq!(a_sym.owner_type_symbol_idx, Some(p1_idx));
     assert_eq!(b_sym.owner_type_symbol_idx, Some(p2_idx));
-    assert_eq!(a_sym.identity_stability, IrIdentityStability::DurableCanonical);
-    assert_eq!(b_sym.identity_stability, IrIdentityStability::DurableCanonical);
     assert!(p1.decl_start_byte <= a_sym.decl_start_byte && a_sym.decl_end_byte <= p1.decl_end_byte);
     assert!(p2.decl_start_byte <= b_sym.decl_start_byte && b_sym.decl_end_byte <= p2.decl_end_byte);
 
@@ -1181,8 +1182,6 @@ partial class W : IB {
     assert_eq!(dups.len(), 2);
     assert_eq!(dups[0].owner_type_symbol_idx, Some(p1_idx));
     assert_eq!(dups[1].owner_type_symbol_idx, Some(p2_idx));
-    assert_eq!(dups[0].identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
-    assert_eq!(dups[1].identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
 
     assert_eq!(pext.heritage[0].owner_symbol_idx, p1_idx);
     assert_eq!(pext.heritage[0].owner_canonical_key, p1.key.to_canonical_string());
@@ -1201,6 +1200,56 @@ partial class W : IB {
         .unwrap();
     assert_eq!(bl1.owner_symbol_idx, Some(a_idx));
     assert_eq!(bl2.owner_symbol_idx, Some(b_idx));
+
+    // 1b. Companion witness with same-file declared interfaces IA and IB -> SameFileCompatiblePartial
+    let partial_declared_src = b"\
+namespace P;
+public interface IA {}
+public interface IB {}
+public partial class W : IA {
+    public void A() { int L1() => 1; _ = L1(); }
+    public void Dup() {}
+}
+partial class W : IB {
+    public void B() { int L2() => 2; _ = L2(); }
+    public void Dup() {}
+}
+";
+    let pdext = extract_csharp_file("PartialDeclaredInterfaces.cs", partial_declared_src);
+    let pd_parts: Vec<_> = pdext
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name == "W")
+        .collect();
+    assert_eq!(pd_parts.len(), 2);
+    let (pd1_idx, pd1) = pd_parts[0];
+    let (pd2_idx, pd2) = pd_parts[1];
+    assert_eq!(
+        pd1.type_meta.as_ref().unwrap().decl_conflict,
+        CsTypeDeclConflict::SameFileCompatiblePartial
+    );
+    assert_eq!(
+        pd2.type_meta.as_ref().unwrap().decl_conflict,
+        CsTypeDeclConflict::SameFileCompatiblePartial
+    );
+    let pd_a = pdext.symbols.iter().find(|s| s.name == "A").unwrap();
+    let pd_b = pdext.symbols.iter().find(|s| s.name == "B").unwrap();
+    assert_eq!(pd_a.owner_type_symbol_idx, Some(pd1_idx));
+    assert_eq!(pd_b.owner_type_symbol_idx, Some(pd2_idx));
+    assert_eq!(pd_a.identity_stability, IrIdentityStability::DurableCanonical);
+    assert_eq!(pd_b.identity_stability, IrIdentityStability::DurableCanonical);
+    assert!(resolver
+        .build_anchor_from_bytes(
+            "PartialDeclaredInterfaces.cs",
+            partial_declared_src,
+            Some(&pd_a.key.to_canonical_string())
+        )
+        .is_ok());
+    let pd_dups: Vec<_> = pdext.symbols.iter().filter(|s| s.name == "Dup").collect();
+    assert_eq!(pd_dups.len(), 2);
+    assert_eq!(pd_dups[0].identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+    assert_eq!(pd_dups[1].identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
 
     // 2. Duplicate non-partial declarations downgrade both types AND their members
     let dup_non_partial = b"namespace P; public class W { public void A() {} } public class W { public void B() {} }\n";
@@ -1581,5 +1630,301 @@ fn p2b3_csa_r06_partial_declaration_compatibility() {
         assert_eq!(b.owner_type_symbol_idx, Some(parts[1].0));
         assert_eq!(a.identity_stability, IrIdentityStability::DurableCanonical);
         assert_eq!(b.identity_stability, IrIdentityStability::DurableCanonical);
+    }
+}
+
+#[test]
+fn p2b3_csa_r07_comparison_budget_exhaustion_fails_closed() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    // 1. Deep 10-level generic nesting with object/dynamic leaf (methods + explicit-interface property)
+    let deep_gen_src = b"\
+class B<T> {}
+interface I<T> { int Val { get; } }
+class C : I<B<B<B<B<B<B<B<B<B<B<object>>>>>>>>>>> {
+    void F(B<B<B<B<B<B<B<B<B<B<object>>>>>>>>>> x) {}
+    void F(B<B<B<B<B<B<B<B<B<B<dynamic>>>>>>>>>> x) {}
+    int I<B<B<B<B<B<B<B<B<B<B<object>>>>>>>>>>.Val => 1;
+    int I<B<B<B<B<B<B<B<B<B<B<dynamic>>>>>>>>>>.Val => 2;
+}
+";
+    let dg_ext = extract_csharp_file("R07DeepGen.cs", deep_gen_src);
+    assert_eq!(dg_ext.symbols.len(), 8);
+    for s in dg_ext
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("C"))
+    {
+        assert_eq!(
+            s.identity_stability,
+            IrIdentityStability::SnapshotOrdinalOnly,
+            "deep generic member {} must fail closed",
+            s.name
+        );
+        if s.name == "F" {
+            assert!(s.semantic_collision_detected);
+        }
+        assert!(s.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("R07DeepGen.cs", deep_gen_src, Some(&s.key.to_canonical_string()))
+            .is_err());
+    }
+
+    // 2. Equivalent 10-level nested qualifications exceeding depth budget
+    let deep_qual_src = b"\
+class L1 { class L2 { class L3 { class L4 { class L5 { class L6 { class L7 { class L8 { class L9 { class L10 {
+    public class Item {}
+    public interface I { void Run(); int Val { get; } }
+    class Impl : I {
+        void F(Item x) {}
+        void F(L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.Item x) {}
+        void I.Run() {}
+        void L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.I.Run() {}
+        int I.Val => 1;
+        int L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.I.Val => 2;
+    }
+} } } } } } } } } }
+";
+    let dq_ext = extract_csharp_file("R07DeepQual.cs", deep_qual_src);
+    assert_eq!(dq_ext.symbols.len(), 21);
+    let impl_members: Vec<_> = dq_ext
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.Impl"))
+        .collect();
+    assert_eq!(impl_members.len(), 6);
+    for m in impl_members {
+        assert_eq!(
+            m.identity_stability,
+            IrIdentityStability::SnapshotOrdinalOnly,
+            "deep qualified {} ({}) must fail closed",
+            m.name,
+            m.kind
+        );
+        assert!(m.semantic_collision_detected);
+        assert!(m.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("R07DeepQual.cs", deep_qual_src, Some(&m.key.to_canonical_string()))
+            .is_err());
+    }
+
+    // 3. Deeply nested types WITH an independently proven distinguishing component stay DurableCanonical
+    let dist_src = b"\
+class B<T> {}
+class Pair<A, C> {}
+class L1 { class L2 { class L3 { class L4 { class L5 { class L6 { class L7 { class L8 { class L9 { class L10 {
+    public class Item {}
+    void F(B<B<B<B<B<B<B<B<B<B<object>>>>>>>>>> a, int b) {}
+    void F(B<B<B<B<B<B<B<B<B<B<dynamic>>>>>>>>>> a, string b) {}
+    void G(Pair<B<B<B<B<B<B<B<B<B<B<object>>>>>>>>>>, int> x) {}
+    void G(Pair<B<B<B<B<B<B<B<B<B<B<dynamic>>>>>>>>>>, string> x) {}
+    void H(L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.Item a, int b) {}
+    void H(Item a, string b) {}
+} } } } } } } } } }
+";
+    let dist_ext = extract_csharp_file("R07Distinguishing.cs", dist_src);
+    assert_eq!(dist_ext.symbols.len(), 19);
+    for m in dist_ext
+        .symbols
+        .iter()
+        .filter(|s| matches!(s.name.as_str(), "F" | "G" | "H"))
+    {
+        assert_eq!(
+            m.identity_stability,
+            IrIdentityStability::DurableCanonical,
+            "proven distinct overload {} ({}) must remain DurableCanonical",
+            m.name,
+            m.callable.as_ref().unwrap().normalized_full_sig
+        );
+        assert!(!m.semantic_collision_detected);
+        assert!(!m.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("R07Distinguishing.cs", dist_src, Some(&m.key.to_canonical_string()))
+            .is_ok());
+    }
+}
+
+#[test]
+fn p2b3_csa_r08_partial_base_class_compatibility_and_reordered_interfaces() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    // 1. Owner control: proven conflicting same-file base classes -> IncompatibleDeclarationConflict
+    let owner_ctrl = b"\
+class BaseA {}
+class BaseB {}
+partial class Widget : BaseA { public void A() {} }
+partial class Widget : BaseB { public void B() {} }
+";
+    let oc_ext = extract_csharp_file("R08OwnerCtrl.cs", owner_ctrl);
+    assert_eq!(oc_ext.symbols.len(), 6);
+    assert_eq!(oc_ext.heritage.len(), 2);
+    let oc_widgets: Vec<_> = oc_ext
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name == "Widget")
+        .collect();
+    assert_eq!(oc_widgets.len(), 2);
+    for (w_idx, w) in &oc_widgets {
+        assert_eq!(
+            w.type_meta.as_ref().unwrap().decl_conflict,
+            CsTypeDeclConflict::IncompatibleDeclarationConflict
+        );
+        assert_eq!(w.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(w.semantic_collision_detected);
+        assert!(w.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("R08OwnerCtrl.cs", owner_ctrl, Some(&w.key.to_canonical_string()))
+            .is_err());
+        let h_idx = if *w_idx == oc_widgets[0].0 { 0 } else { 1 };
+        assert_eq!(oc_ext.heritage[h_idx].owner_symbol_idx, *w_idx);
+        assert_eq!(
+            oc_ext.heritage[h_idx].owner_canonical_key,
+            w.key.to_canonical_string()
+        );
+        assert_eq!(oc_ext.heritage[h_idx].base_list_index, 0);
+    }
+    for m_name in ["A", "B"] {
+        let m = oc_ext.symbols.iter().find(|s| s.name == m_name).unwrap();
+        assert_eq!(m.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(m.semantic_collision_detected);
+        assert!(m.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("R08OwnerCtrl.cs", owner_ctrl, Some(&m.key.to_canonical_string()))
+            .is_err());
+    }
+
+    // 2. Conflicting generic base-class type arguments & conflicting record primary-ctor base
+    for (fname, code) in [
+        (
+            "R08GenBaseConflict.cs",
+            b"class Base<T> {}\npartial class Widget : Base<int> { public void A() {} }\npartial class Widget : Base<string> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08RecordBaseConflict.cs",
+            b"record BaseA(int X);\nrecord BaseB(int X);\npartial record W(int X) : BaseA(X) { public void A() {} }\npartial record W : BaseB { public void B() {} }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        for t in ext
+            .symbols
+            .iter()
+            .filter(|s| matches!(s.name.as_str(), "Widget" | "W"))
+        {
+            assert_eq!(
+                t.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::IncompatibleDeclarationConflict,
+                "expected IncompatibleDeclarationConflict in {fname}"
+            );
+        }
+        for m_name in ["A", "B"] {
+            let m = ext.symbols.iter().find(|s| s.name == m_name).unwrap();
+            assert_eq!(m.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(m.semantic_collision_detected);
+        }
+    }
+
+    // 3. Unresolved partial class base-list compatibility -> UnresolvedPartialCompatibility + member downgrade
+    for (fname, code) in [
+        (
+            "R08UnresolvedBoth.cs",
+            b"partial class Widget : UnknownA { public void A() {} }\npartial class Widget : UnknownB { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08KnownAndUnresolved.cs",
+            b"class BaseA {}\npartial class Widget : BaseA { public void A() {} }\npartial class Widget : UnknownB { public void B() {} }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        for t in ext.symbols.iter().filter(|s| s.name == "Widget") {
+            assert_eq!(
+                t.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::UnresolvedPartialCompatibility,
+                "expected UnresolvedPartialCompatibility in {fname}"
+            );
+            assert_eq!(t.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(t.semantic_collision_detected);
+        }
+        for m_name in ["A", "B"] {
+            let m = ext.symbols.iter().find(|s| s.name == m_name).unwrap();
+            assert_eq!(m.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(m.semantic_collision_detected);
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&m.key.to_canonical_string()))
+                .is_err());
+        }
+    }
+
+    // 4. Compatible controls & valid reordered-interface-constraint witnesses -> SameFileCompatiblePartial + DurableCanonical members
+    for (fname, code) in [
+        (
+            "R08SameBase.cs",
+            b"namespace P;\nclass BaseA {}\npartial class Widget : BaseA { public void A() {} }\npartial class Widget : P.BaseA { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08SingleBaseEmptyOther.cs",
+            b"class BaseA {}\npartial class Widget : BaseA { public void A() {} }\npartial class Widget { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08SingleBaseIfaceOther.cs",
+            b"class BaseA {}\ninterface IB {}\npartial class Widget : BaseA { public void A() {} }\npartial class Widget : IB { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08SameBaseExtraIfaces.cs",
+            b"class BaseA {}\npartial class Widget : BaseA, IExt1 { public void A() {} }\npartial class Widget : BaseA, IExt2 { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08SameFileIfaces.cs",
+            b"interface IA {}\ninterface IB {}\npartial class Widget : IA { public void A() {} }\npartial class Widget : IB { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08PartialStructExtIfaces.cs",
+            b"partial struct S : IExtA { public void A() {} }\npartial struct S : IExtB { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R08PartialIfaceExtIfaces.cs",
+            b"partial interface I : IExtA { void A(); }\npartial interface I : IExtB { void B(); }\n".as_slice(),
+        ),
+        (
+            "R08SameUnresolvedSameScope.cs",
+            b"partial class Widget : ExtBase { public void A() {} }\npartial class Widget : ExtBase { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06CC1ValidReorderedIfaces.cs",
+            b"interface IA {}\ninterface IB {}\npartial class Box<T> where T : IA, IB { public void A() {} }\npartial class Box<T> where T : IB, IA { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06CC1ValidPrimaryAndReorderedIfaces.cs",
+            b"interface IA {}\ninterface IB {}\npartial class Box2<T> where T : class, IA, IB, new() { public void A() {} }\npartial class Box2<T> where T : class, IB, IA, new() { public void B() {} }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        let parts: Vec<_> = ext
+            .symbols
+            .iter()
+            .filter(|s| matches!(s.name.as_str(), "Widget" | "S" | "I" | "Box`1" | "Box2`1"))
+            .collect();
+        assert_eq!(parts.len(), 2, "expected 2 partial parts in {fname}");
+        for p in &parts {
+            assert_eq!(
+                p.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::SameFileCompatiblePartial,
+                "expected SameFileCompatiblePartial in {fname}"
+            );
+            assert_eq!(p.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(!p.semantic_collision_detected);
+        }
+        for m_name in ["A", "B"] {
+            let m = ext.symbols.iter().find(|s| s.name == m_name).unwrap();
+            assert_eq!(
+                m.identity_stability,
+                IrIdentityStability::DurableCanonical,
+                "expected DurableCanonical for {fname}::{m_name}"
+            );
+            assert!(!m.semantic_collision_detected);
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&m.key.to_canonical_string()))
+                .is_ok());
+        }
     }
 }
