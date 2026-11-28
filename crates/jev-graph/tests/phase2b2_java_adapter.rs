@@ -1405,3 +1405,279 @@ fn p2b2_jb_r05_override_unrelated_interfaces_and_protected_jls662() {
         "J-B-R05: b.prot(), os.prot(), and cross-package new Base() must all fail closed"
     );
 }
+
+#[test]
+fn p2b2_jb_r06_primitive_array_conversion_controls() {
+    // 1. Exact frozen ArrayCase counterexample: pick(new int[1]) -> pick(int[]...) (params:(int[][])), NEVER pick(Object[])
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "ArrayCase.java".to_string(),
+        b"class ArrayCase {\n  void pick(Object[] xs) {}\n  void pick(int[]... xs) {}\n  void run() { pick(new int[1]); }\n}\n".to_vec(),
+    );
+    let g = JavaGraphBuilder::build_full_from_map(&srcs).unwrap().into_graph();
+    let calls: Vec<_> = g
+        .edges
+        .iter()
+        .filter(|e| e.src.contains("ArrayCase.run#method") && e.relation == RelationKind::Calls)
+        .collect();
+    assert_eq!(calls.len(), 1, "ArrayCase.run() must emit exactly 1 Calls edge");
+    assert!(
+        calls[0].dst.contains("ArrayCase.pick#method#"),
+        "must call ArrayCase.pick"
+    );
+    let pick_varargs_key = g
+        .nodes
+        .iter()
+        .find(|(k, n)| k.contains("ArrayCase.pick#method") && n.start_line == 3)
+        .map(|(k, _)| k.clone())
+        .unwrap();
+    assert_eq!(
+        calls[0].dst, pick_varargs_key,
+        "R06: pick(new int[1]) must resolve to pick(int[]...) ([[I)V, NEVER pick(Object[])"
+    );
+
+    // 2. Multidimensional primitive arrays & Serializable[] vs Serializable(0-D)
+    let mut multi_srcs = BTreeMap::new();
+    multi_srcs.insert(
+        "MultiPrim.java".to_string(),
+        b"class MultiPrim {\n  void m1(Object[] xs) {}\n  void m1(int[][]... xs) {}\n  void m2(Object[][] xs) {}\n  void m2(int[][]... xs) {}\n  void m3(java.io.Serializable[] xs) {}\n  void m3(int[]... xs) {}\n  void m4(java.io.Serializable xs) {}\n  void m4(int[]... xs) {}\n  void run() {\n    m1(new int[1][1]);\n    m2(new int[1][1]);\n    m3(new int[1]);\n    m4(new int[1]);\n  }\n}\n".to_vec(),
+    );
+    let gm = JavaGraphBuilder::build_full_from_map(&multi_srcs).unwrap().into_graph();
+    // m1: int[][] -> Object[] (src.dims > dst.dims) stays Potentially blocker -> no false Calls
+    assert!(!gm.edges.iter().any(|e| {
+        e.src.contains("MultiPrim.run#method") && e.dst.contains("MultiPrim.m1#method") && e.relation == RelationKind::Calls
+    }));
+    // m2: int[][] -> Object[][] is Inapplicable -> resolves to m2(int[][]...) (line 5)
+    let m2_var_key = gm
+        .nodes
+        .iter()
+        .find(|(k, n)| k.contains("MultiPrim.m2#method") && n.start_line == 5)
+        .map(|(k, _)| k.clone())
+        .unwrap();
+    assert!(gm.edges.iter().any(|e| {
+        e.src.contains("MultiPrim.run#method") && e.dst == m2_var_key && e.relation == RelationKind::Calls
+    }));
+    // m3: int[] -> Serializable[] is Inapplicable -> resolves to m3(int[]...) (line 7)
+    let m3_var_key = gm
+        .nodes
+        .iter()
+        .find(|(k, n)| k.contains("MultiPrim.m3#method") && n.start_line == 7)
+        .map(|(k, _)| k.clone())
+        .unwrap();
+    assert!(gm.edges.iter().any(|e| {
+        e.src.contains("MultiPrim.run#method") && e.dst == m3_var_key && e.relation == RelationKind::Calls
+    }));
+    // m4: int[] -> Serializable (0-D) remains Potentially blocker -> fails closed
+    assert!(!gm.edges.iter().any(|e| {
+        e.src.contains("MultiPrim.run#method") && e.dst.contains("MultiPrim.m4#method") && e.relation == RelationKind::Calls
+    }));
+}
+
+#[test]
+fn p2b2_jb_r07_provider_identity_two_module_and_incremental_controls() {
+    // 1. Exact frozen two-module duplicate-FQN control
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "mod-a/src/main/java/p/Service.java".to_string(),
+        b"package p;\npublic class Service { public static void pick(long x) {} }\n".to_vec(),
+    );
+    srcs.insert(
+        "mod-a/src/main/java/p/Consumer.java".to_string(),
+        b"package p;\npublic class Consumer { void run() { Service.pick(1); } }\n".to_vec(),
+    );
+    srcs.insert(
+        "mod-a/src/main/java/q/CrossConsumer.java".to_string(),
+        b"package q;\nimport p.Service;\npublic class CrossConsumer { void run() { Service.pick(1); } }\n".to_vec(),
+    );
+    srcs.insert(
+        "mod-b/src/main/java/p/Service.java".to_string(),
+        b"package p;\npublic class Service { public static void pick(int x) {} }\n".to_vec(),
+    );
+    let g = JavaGraphBuilder::build_full_from_map(&srcs).unwrap().into_graph();
+    assert!(
+        g.edges.iter().any(|e| {
+            e.src.contains("mod-a/src/main/java/p/Consumer.java::Consumer.run#method")
+                && e.dst.starts_with("mod-a/src/main/java/p/Service.java::Service.pick#method#")
+                && e.relation == RelationKind::Calls
+        }),
+        "R07: mod-a Consumer must resolve Service.pick(1) to mod-a p.Service.pick(long)"
+    );
+    assert!(
+        !g.edges.iter().any(|e| e.dst.starts_with("mod-b/")),
+        "R07: unlinked mod-b callable must NEVER enter mod-a candidate set"
+    );
+
+    // 2. Provider-context hierarchy traversal control (Mod A Sub extends Base; Mod B Sub extends Other; Mod A q.App has no import for Base)
+    let mut h_srcs = BTreeMap::new();
+    h_srcs.insert(
+        "mod-a/src/main/java/b/Base.java".to_string(),
+        b"package b;\npublic class Base { public void ping() {} }\n".to_vec(),
+    );
+    h_srcs.insert(
+        "mod-a/src/main/java/p/Sub.java".to_string(),
+        b"package p;\nimport b.Base;\npublic class Sub extends Base {}\n".to_vec(),
+    );
+    h_srcs.insert(
+        "mod-a/src/main/java/q/App.java".to_string(),
+        b"package q;\nimport p.Sub;\npublic class App { void run(Sub s) { s.ping(); } }\n".to_vec(),
+    );
+    h_srcs.insert(
+        "mod-b/src/main/java/p/Sub.java".to_string(),
+        b"package p;\npublic class Sub extends MissingOther {}\n".to_vec(),
+    );
+    let gh = JavaGraphBuilder::build_full_from_map(&h_srcs).unwrap().into_graph();
+    assert!(
+        gh.edges.iter().any(|e| {
+            e.src.contains("App.run#method")
+                && e.dst.starts_with("mod-a/src/main/java/b/Base.java::Base.ping#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R07: hierarchy traversal must use resolved mod-a p.Sub provider context, not consumer or mod-b"
+    );
+
+    // 3. Incremental duplicate-FQN add/remove controls
+    let mut base_srcs = BTreeMap::new();
+    base_srcs.insert(
+        "mod-a/src/main/java/p/Service.java".to_string(),
+        b"package p;\npublic class Service { public static void pick(long x) {} }\n".to_vec(),
+    );
+    base_srcs.insert(
+        "mod-a/src/main/java/p/Consumer.java".to_string(),
+        b"package p;\npublic class Consumer { void run() { Service.pick(1); } }\n".to_vec(),
+    );
+    base_srcs.insert(
+        "mod-a/src/main/java/q/CrossConsumer.java".to_string(),
+        b"package q;\nimport p.Service;\npublic class CrossConsumer { void run() { Service.pick(1); } }\n".to_vec(),
+    );
+    let mut inc = JavaGraphBuilder::build_full_from_map(&base_srcs).unwrap();
+
+    // Step A: add unlinked mod-b p.Service -> mod-a consumers keep resolving cleanly
+    let mod_b_svc = b"package p;\npublic class Service { public static void pick(int x) {} }\n".to_vec();
+    let mut upd_b = BTreeMap::new();
+    upd_b.insert("mod-b/src/main/java/p/Service.java".to_string(), mod_b_svc.clone());
+    inc.apply_changes(&upd_b, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    let mut cold_b = base_srcs.clone();
+    cold_b.insert("mod-b/src/main/java/p/Service.java".to_string(), mod_b_svc);
+    assert_eq!(inc.graph(), JavaGraphBuilder::build_full_from_map(&cold_b).unwrap().graph());
+
+    // Step B: add same-module duplicate mod-a ServiceDup -> BOTH same-pkg and cross-pkg consumers invalidate to AmbiguousTarget
+    let dup_a = b"package p;\npublic class Service { public static void pick(int x) {} }\n".to_vec();
+    let mut upd_dup = BTreeMap::new();
+    upd_dup.insert("mod-a/src/main/java/p/ServiceDup.java".to_string(), dup_a.clone());
+    let rep_dup = inc.apply_changes(&upd_dup, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(rep_dup.reresolved_files.contains("mod-a/src/main/java/p/Consumer.java"));
+    assert!(rep_dup.reresolved_files.contains("mod-a/src/main/java/q/CrossConsumer.java"));
+    let mut cold_dup = cold_b.clone();
+    cold_dup.insert("mod-a/src/main/java/p/ServiceDup.java".to_string(), dup_a);
+    assert_eq!(inc.graph(), JavaGraphBuilder::build_full_from_map(&cold_dup).unwrap().graph());
+    assert!(!inc.graph().edges.iter().any(|e| {
+        (e.src.contains("Consumer.run#method") || e.src.contains("CrossConsumer.run#method"))
+            && e.relation == RelationKind::Calls
+    }));
+
+    // Step C: remove mod-a ServiceDup -> BOTH consumers restore Calls to mod-a p.Service.pick(long)
+    let mut rem = BTreeSet::new();
+    rem.insert("mod-a/src/main/java/p/ServiceDup.java".to_string());
+    let rep_rem = inc.apply_changes(&BTreeMap::new(), &rem, &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(rep_rem.reresolved_files.contains("mod-a/src/main/java/p/Consumer.java"));
+    assert!(rep_rem.reresolved_files.contains("mod-a/src/main/java/q/CrossConsumer.java"));
+    assert_eq!(inc.graph(), JavaGraphBuilder::build_full_from_map(&cold_b).unwrap().graph());
+    assert!(inc.graph().edges.iter().any(|e| {
+        e.src.contains("CrossConsumer.run#method")
+            && e.dst.starts_with("mod-a/src/main/java/p/Service.java::Service.pick#method")
+            && e.relation == RelationKind::Calls
+    }));
+}
+
+#[test]
+fn p2b2_jb_r08_inherited_static_candidate_completeness_controls() {
+    // 1. Exact frozen StaticCase: Child.pick(1) -> Parent.pick(int), NEVER Child.pick(long)
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "StaticCase.java".to_string(),
+        b"class Parent {\n  static void pick(int n) {}\n  static void hide(int n) {}\n}\nclass Child extends Parent {\n  static void pick(long n) {}\n  static void hide(int n) {}\n}\nclass ChildExt extends ExternalUnknown {\n  static void pick(long n) {}\n}\nclass StaticCase {\n  void run() {\n    Child.pick(1);\n    Child.hide(1);\n    ChildExt.pick(1);\n  }\n}\n".to_vec(),
+    );
+    let g = JavaGraphBuilder::build_full_from_map(&srcs).unwrap().into_graph();
+    assert!(
+        g.edges.iter().any(|e| {
+            e.src.contains("StaticCase.run#method")
+                && e.dst.contains("Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08: Child.pick(1) must resolve to inherited Parent.pick(int)"
+    );
+    assert!(
+        !g.edges.iter().any(|e| {
+            e.src.contains("StaticCase.run#method")
+                && e.dst.contains("Child.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08: Child.pick(1) must NEVER select Child.pick(long)"
+    );
+    assert!(
+        g.edges.iter().any(|e| {
+            e.src.contains("StaticCase.run#method")
+                && e.dst.contains("Child.hide#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08: same-signature Child.hide(int) hides Parent.hide(int)"
+    );
+    assert!(
+        !g.edges.iter().any(|e| {
+            e.src.contains("StaticCase.run#method")
+                && e.dst.contains("ChildExt.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08: incomplete superclass on ChildExt must fail closed (never select ChildExt.pick(long))"
+    );
+
+    // 2. Inherited static-import completeness (single-static & wildcard-static)
+    let mut imp_srcs = BTreeMap::new();
+    imp_srcs.insert(
+        "p/Parent.java".to_string(),
+        b"package p; public class Parent { public static void pick(int n) {} }\n".to_vec(),
+    );
+    imp_srcs.insert(
+        "p/Child.java".to_string(),
+        b"package p; public class Child extends Parent { public static void pick(long n) {} }\n".to_vec(),
+    );
+    imp_srcs.insert(
+        "p/ChildExt.java".to_string(),
+        b"package p; public class ChildExt extends ExternalUnknown { public static void pick(long n) {} }\n".to_vec(),
+    );
+    imp_srcs.insert(
+        "u/UseSingle.java".to_string(),
+        b"package u; import static p.Child.pick; public class UseSingle { void run() { pick(1); } }\n".to_vec(),
+    );
+    imp_srcs.insert(
+        "u/UseWild.java".to_string(),
+        b"package u; import static p.Child.*; public class UseWild { void run() { pick(1); } }\n".to_vec(),
+    );
+    imp_srcs.insert(
+        "u/UseInc.java".to_string(),
+        b"package u; import static p.ChildExt.pick; public class UseInc { void run() { pick(1); } }\n".to_vec(),
+    );
+    let gi = JavaGraphBuilder::build_full_from_map(&imp_srcs).unwrap().into_graph();
+    assert!(
+        gi.edges.iter().any(|e| {
+            e.src.contains("UseSingle.run#method")
+                && e.dst.contains("Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08: import static p.Child.pick; must discover inherited Parent.pick(int)"
+    );
+    assert!(
+        gi.edges.iter().any(|e| {
+            e.src.contains("UseWild.run#method")
+                && e.dst.contains("Parent.pick#method")
+                && e.relation == RelationKind::Calls
+        }),
+        "R08: import static p.Child.*; must discover inherited Parent.pick(int)"
+    );
+    assert!(
+        !gi.edges.iter().any(|e| {
+            e.src.contains("UseInc.run#method") && e.relation == RelationKind::Calls
+        }),
+        "R08: static import on ChildExt with incomplete superclass must fail closed"
+    );
+}

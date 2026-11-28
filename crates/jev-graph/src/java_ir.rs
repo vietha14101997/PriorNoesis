@@ -140,6 +140,12 @@ struct JavaFileCacheEntry {
     resolved: JavaResolvedFile,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TypeIdentity {
+    file_path: String,
+    fqn: String,
+}
+
 #[derive(Debug, Clone)]
 struct TypeEntry {
     file_path: String,
@@ -152,6 +158,15 @@ struct TypeEntry {
     has_parse_error: bool,
 }
 
+impl TypeEntry {
+    fn id(&self) -> TypeIdentity {
+        TypeIdentity {
+            file_path: self.file_path.clone(),
+            fqn: self.fqn.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CallableEntry {
     file_path: String,
@@ -162,6 +177,15 @@ struct CallableEntry {
     sym: JavaSymbol,
 }
 
+impl CallableEntry {
+    fn owner_id(&self) -> TypeIdentity {
+        TypeIdentity {
+            file_path: self.file_path.clone(),
+            fqn: self.owner_fqn.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FieldEntry {
     file_path: String,
@@ -170,6 +194,15 @@ struct FieldEntry {
     top_level_owner: String,
     owner_fqn: String,
     sym: JavaSymbol,
+}
+
+impl FieldEntry {
+    fn owner_id(&self) -> TypeIdentity {
+        TypeIdentity {
+            file_path: self.file_path.clone(),
+            fqn: self.owner_fqn.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -184,9 +217,9 @@ struct JavaWorkspaceModel {
     files_by_path: BTreeMap<String, JavaParsedFile>,
     types_by_fqn: BTreeMap<String, Vec<TypeEntry>>,
     types_by_pkg: BTreeMap<String, Vec<TypeEntry>>,
-    callables_by_owner: BTreeMap<(String, String), Vec<CallableEntry>>,
-    fields_by_owner: BTreeMap<(String, String), Vec<FieldEntry>>,
-    heritage_by_owner: BTreeMap<String, Vec<JavaHeritageSpec>>,
+    callables_by_owner: BTreeMap<(TypeIdentity, String), Vec<CallableEntry>>,
+    fields_by_owner: BTreeMap<(TypeIdentity, String), Vec<FieldEntry>>,
+    heritage_by_owner: BTreeMap<TypeIdentity, Vec<JavaHeritageSpec>>,
     jpms_by_module_name: BTreeMap<String, JpmsRootInfo>,
     jpms_by_root_id: BTreeMap<String, String>,
     known_packages: BTreeSet<String>,
@@ -252,9 +285,13 @@ impl JavaWorkspaceModel {
                     "method" | "constructor" => {
                         if let Some(cont) = &sym.container {
                             let owner_fqn = fqn_for_type(pkg_opt, cont);
+                            let owner_id = TypeIdentity {
+                                file_path: rel.clone(),
+                                fqn: owner_fqn.clone(),
+                            };
                             model
                                 .callables_by_owner
-                                .entry((owner_fqn.clone(), sym.name.clone()))
+                                .entry((owner_id, sym.name.clone()))
                                 .or_default()
                                 .push(CallableEntry {
                                     file_path: rel.clone(),
@@ -269,9 +306,13 @@ impl JavaWorkspaceModel {
                     "field" | "enum_constant" => {
                         if let Some(cont) = &sym.container {
                             let owner_fqn = fqn_for_type(pkg_opt, cont);
+                            let owner_id = TypeIdentity {
+                                file_path: rel.clone(),
+                                fqn: owner_fqn.clone(),
+                            };
                             model
                                 .fields_by_owner
-                                .entry((owner_fqn.clone(), sym.name.clone()))
+                                .entry((owner_id, sym.name.clone()))
                                 .or_default()
                                 .push(FieldEntry {
                                     file_path: rel.clone(),
@@ -288,9 +329,13 @@ impl JavaWorkspaceModel {
             }
             for h in &parsed.ext.heritage {
                 let owner_fqn = fqn_for_type(pkg_opt, &h.owner_qualified_name);
+                let owner_id = TypeIdentity {
+                    file_path: rel.clone(),
+                    fqn: owner_fqn,
+                };
                 model
                     .heritage_by_owner
-                    .entry(owner_fqn)
+                    .entry(owner_id)
                     .or_default()
                     .push(h.clone());
             }
@@ -460,6 +505,10 @@ fn resolve_type_name(
                 return TypeLookupOutcome::Resolved(visible.into_iter().next().unwrap());
             }
             if visible.len() > 1 {
+                for t in &visible {
+                    deps.insert(t.file_path.clone());
+                    waiters.insert(format!("fqn:{}", t.fqn));
+                }
                 return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                     candidates: visible.into_iter().map(|t| t.node_key).collect(),
                 });
@@ -475,22 +524,22 @@ fn resolve_type_name(
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
     }
 
-    // 1. Enclosing lexical types (innermost to outermost)
+    // 1. Enclosing lexical types (innermost to outermost, strictly in current file)
     let pkg_opt = file.ext.package_name.as_deref();
     for enc_qn in enclosing_type_qnames.iter().rev() {
         let nested_fqn = fqn_for_type(pkg_opt, &format!("{enc_qn}.{clean}"));
         if let Some(cands) = model.types_by_fqn.get(&nested_fqn) {
-            if cands.len() == 1 {
-                deps.insert(cands[0].file_path.clone());
-                return TypeLookupOutcome::Resolved(cands[0].clone());
+            if let Some(hit) = cands.iter().find(|c| c.file_path == file.rel_path) {
+                deps.insert(hit.file_path.clone());
+                return TypeLookupOutcome::Resolved(hit.clone());
             }
         }
         let self_fqn = fqn_for_type(pkg_opt, enc_qn);
         if enc_qn.rsplit('.').next() == Some(clean) {
             if let Some(cands) = model.types_by_fqn.get(&self_fqn) {
-                if cands.len() == 1 {
-                    deps.insert(cands[0].file_path.clone());
-                    return TypeLookupOutcome::Resolved(cands[0].clone());
+                if let Some(hit) = cands.iter().find(|c| c.file_path == file.rel_path) {
+                    deps.insert(hit.file_path.clone());
+                    return TypeLookupOutcome::Resolved(hit.clone());
                 }
             }
         }
@@ -523,6 +572,10 @@ fn resolve_type_name(
                 return TypeLookupOutcome::Resolved(visible.into_iter().next().unwrap());
             }
             if visible.len() > 1 {
+                for t in &visible {
+                    deps.insert(t.file_path.clone());
+                    waiters.insert(format!("fqn:{}", t.fqn));
+                }
                 return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                     candidates: visible.into_iter().map(|t| t.node_key).collect(),
                 });
@@ -559,6 +612,10 @@ fn resolve_type_name(
             return TypeLookupOutcome::Resolved(same_pkg.into_iter().next().unwrap());
         }
         if same_pkg.len() > 1 {
+            for t in &same_pkg {
+                deps.insert(t.file_path.clone());
+                waiters.insert(format!("fqn:{}", t.fqn));
+            }
             return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                 candidates: same_pkg.into_iter().map(|t| t.node_key).collect(),
             });
@@ -596,6 +653,9 @@ fn resolve_type_name(
 
     let is_core_java_lang = CORE_JAVA_LANG_TYPES.contains(&clean);
     if is_core_java_lang && !ondemand_workspace_cands.is_empty() {
+        for t in &ondemand_workspace_cands {
+            deps.insert(t.file_path.clone());
+        }
         let mut cands: Vec<String> = ondemand_workspace_cands
             .into_iter()
             .map(|t| t.node_key)
@@ -606,6 +666,9 @@ fn resolve_type_name(
         });
     }
     if ondemand_workspace_cands.len() > 1 {
+        for t in &ondemand_workspace_cands {
+            deps.insert(t.file_path.clone());
+        }
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: ondemand_workspace_cands
                 .into_iter()
@@ -888,6 +951,12 @@ fn is_proven_type_convertible(
         dst.base,
         ResolvedBaseType::Uncertain | ResolvedBaseType::TypeVariable(_)
     ) {
+        if matches!(src.base, ResolvedBaseType::Primitive(_))
+            && src.dims > 0
+            && src.dims == dst.dims
+        {
+            return ArgApp::Inapplicable;
+        }
         return if src.dims >= dst.dims {
             ArgApp::Potentially
         } else {
@@ -899,6 +968,13 @@ fn is_proven_type_convertible(
         if src.base == dst.base {
             return ArgApp::ProvenExact;
         }
+        // R06: Equal-dimension primitive arrays (e.g., int[] vs Object[], int[] vs long[])
+        // are NEVER subtypes of each other.
+        if matches!(src.base, ResolvedBaseType::Primitive(_))
+            || matches!(dst.base, ResolvedBaseType::Primitive(_))
+        {
+            return ArgApp::Inapplicable;
+        }
         if matches!(&dst.base, ResolvedBaseType::CoreJavaLang(q) if q == "java.lang.Object") {
             return ArgApp::ProvenSubtype;
         }
@@ -908,14 +984,22 @@ fn is_proven_type_convertible(
                     fqn: sfqn,
                     file_path: sfile_path,
                 },
-                ResolvedBaseType::WorkspaceType { fqn: dfqn, .. },
+                ResolvedBaseType::WorkspaceType {
+                    fqn: dfqn,
+                    file_path: dfile_path,
+                },
             ) => {
-                let Some(sfile) = model.files_by_path.get(sfile_path) else {
-                    return ArgApp::Potentially;
+                let src_id = TypeIdentity {
+                    file_path: sfile_path.clone(),
+                    fqn: sfqn.clone(),
+                };
+                let dst_id = TypeIdentity {
+                    file_path: dfile_path.clone(),
+                    fqn: dfqn.clone(),
                 };
                 let (supers, disc_ok) =
-                    collect_type_supertypes_bfs(model, sfqn, sfile, deps, waiters);
-                if supers.iter().any(|s| s == dfqn) {
+                    collect_type_supertypes_bfs(model, &src_id, deps, waiters);
+                if supers.contains(&dst_id) {
                     ArgApp::ProvenSubtype
                 } else if disc_ok {
                     ArgApp::Inapplicable
@@ -930,11 +1014,12 @@ fn is_proven_type_convertible(
                 },
                 ResolvedBaseType::CoreJavaLang(_),
             ) => {
-                let Some(sfile) = model.files_by_path.get(sfile_path) else {
-                    return ArgApp::Potentially;
+                let src_id = TypeIdentity {
+                    file_path: sfile_path.clone(),
+                    fqn: sfqn.clone(),
                 };
                 let (_supers, disc_ok) =
-                    collect_type_supertypes_bfs(model, sfqn, sfile, deps, waiters);
+                    collect_type_supertypes_bfs(model, &src_id, deps, waiters);
                 if disc_ok {
                     ArgApp::Inapplicable
                 } else {
@@ -1217,26 +1302,33 @@ fn evaluate_expanded_varargs_applicability(
     overall
 }
 
+fn type_has_parse_error(model: &JavaWorkspaceModel, id: &TypeIdentity) -> bool {
+    model
+        .types_by_fqn
+        .get(&id.fqn)
+        .and_then(|v| v.iter().find(|t| t.file_path == id.file_path))
+        .is_some_and(|t| t.has_parse_error)
+}
+
 fn collect_type_supertypes_bfs(
     model: &JavaWorkspaceModel,
-    start_fqn: &str,
-    start_file: &JavaParsedFile,
+    start: &TypeIdentity,
     deps: &mut BTreeSet<String>,
     waiters: &mut BTreeSet<String>,
-) -> (Vec<String>, bool) {
-    let mut order = vec![start_fqn.to_string()];
+) -> (Vec<TypeIdentity>, bool) {
+    let mut order = vec![start.clone()];
     let mut visited = BTreeSet::new();
-    visited.insert(start_fqn.to_string());
+    visited.insert(start.clone());
     let mut queue = VecDeque::new();
-    queue.push_back((start_fqn.to_string(), start_file.rel_path.clone()));
-    let mut discovery_complete = true;
+    queue.push_back(start.clone());
+    let mut discovery_complete = !type_has_parse_error(model, start);
 
-    while let Some((cur_fqn, cur_file_path)) = queue.pop_front() {
-        let Some(cur_file) = model.files_by_path.get(&cur_file_path) else {
+    while let Some(cur) = queue.pop_front() {
+        let Some(cur_file) = model.files_by_path.get(&cur.file_path) else {
             discovery_complete = false;
             continue;
         };
-        if let Some(specs) = model.heritage_by_owner.get(&cur_fqn) {
+        if let Some(specs) = model.heritage_by_owner.get(&cur) {
             for h in specs {
                 if !matches!(
                     h.kind,
@@ -1253,9 +1345,57 @@ fn collect_type_supertypes_bfs(
                         if te.has_parse_error {
                             discovery_complete = false;
                         }
-                        if visited.insert(te.fqn.clone()) {
-                            order.push(te.fqn.clone());
-                            queue.push_back((te.fqn, te.file_path));
+                        let next_id = te.id();
+                        if visited.insert(next_id.clone()) {
+                            order.push(next_id.clone());
+                            queue.push_back(next_id);
+                        }
+                    }
+                    TypeLookupOutcome::ExternalCoreJavaLang(_)
+                    | TypeLookupOutcome::Unresolved(_) => {
+                        discovery_complete = false;
+                    }
+                }
+            }
+        }
+    }
+    (order, discovery_complete)
+}
+
+fn collect_static_class_hierarchy_bfs(
+    model: &JavaWorkspaceModel,
+    start: &TypeIdentity,
+    deps: &mut BTreeSet<String>,
+    waiters: &mut BTreeSet<String>,
+) -> (Vec<TypeIdentity>, bool) {
+    let mut order = vec![start.clone()];
+    let mut visited = BTreeSet::new();
+    visited.insert(start.clone());
+    let mut queue = VecDeque::new();
+    queue.push_back(start.clone());
+    let mut discovery_complete = !type_has_parse_error(model, start);
+
+    while let Some(cur) = queue.pop_front() {
+        let Some(cur_file) = model.files_by_path.get(&cur.file_path) else {
+            discovery_complete = false;
+            continue;
+        };
+        if let Some(specs) = model.heritage_by_owner.get(&cur) {
+            for h in specs {
+                if h.kind != JavaHeritageKind::ExtendsClass {
+                    continue;
+                }
+                let raw_t = h.target_type.split('<').next().unwrap_or(&h.target_type).trim();
+                let enc = enclosing_qname_prefixes(&h.owner_qualified_name);
+                match resolve_type_name(model, cur_file, &enc, raw_t, deps, waiters) {
+                    TypeLookupOutcome::Resolved(te) => {
+                        if te.has_parse_error {
+                            discovery_complete = false;
+                        }
+                        let next_id = te.id();
+                        if visited.insert(next_id.clone()) {
+                            order.push(next_id.clone());
+                            queue.push_back(next_id);
                         }
                     }
                     TypeLookupOutcome::ExternalCoreJavaLang(_)
@@ -1270,9 +1410,9 @@ fn collect_type_supertypes_bfs(
 }
 
 enum MemberAccessContext<'a> {
-    SelfOrSuper { self_fqn: &'a str },
+    SelfOrSuper { self_id: &'a TypeIdentity },
     StaticMember,
-    ExplicitInstance { receiver_supers: &'a BTreeSet<String> },
+    ExplicitInstance { receiver_supers: &'a BTreeSet<TypeIdentity> },
     Constructor,
 }
 
@@ -1280,13 +1420,12 @@ enum MemberAccessContext<'a> {
 fn check_member_accessibility(
     consumer_file: &JavaParsedFile,
     consumer_top_level: &str,
-    enclosing_supers: &[(String, BTreeSet<String>)],
+    enclosing_supers: &[(TypeIdentity, BTreeSet<TypeIdentity>)],
     ctx: MemberAccessContext<'_>,
     member_vis: JavaVisibility,
     member_is_static: bool,
     member_top_level: &str,
-    member_owner_fqn: &str,
-    member_file_path: &str,
+    member_owner_id: &TypeIdentity,
     member_pkg: Option<&str>,
     member_root: &JavaRootIdentity,
 ) -> bool {
@@ -1301,25 +1440,25 @@ fn check_member_accessibility(
             // JLS §6.6.2 cross-package protected access
             match ctx {
                 MemberAccessContext::Constructor => false,
-                MemberAccessContext::SelfOrSuper { self_fqn } => enclosing_supers
+                MemberAccessContext::SelfOrSuper { self_id } => enclosing_supers
                     .iter()
-                    .find(|(fqn, _)| fqn == self_fqn)
-                    .is_some_and(|(_, supers)| supers.contains(member_owner_fqn)),
+                    .find(|(id, _)| id == self_id)
+                    .is_some_and(|(_, supers)| supers.contains(member_owner_id)),
                 MemberAccessContext::StaticMember => {
                     member_is_static
                         && enclosing_supers
                             .iter()
-                            .any(|(_, supers)| supers.contains(member_owner_fqn))
+                            .any(|(_, supers)| supers.contains(member_owner_id))
                 }
                 MemberAccessContext::ExplicitInstance { receiver_supers } => {
                     if member_is_static {
                         enclosing_supers
                             .iter()
-                            .any(|(_, supers)| supers.contains(member_owner_fqn))
+                            .any(|(_, supers)| supers.contains(member_owner_id))
                     } else {
-                        enclosing_supers.iter().any(|(enc_fqn, enc_sup)| {
-                            enc_sup.contains(member_owner_fqn)
-                                && receiver_supers.contains(enc_fqn)
+                        enclosing_supers.iter().any(|(enc_id, enc_sup)| {
+                            enc_sup.contains(member_owner_id)
+                                && receiver_supers.contains(enc_id)
                         })
                     }
                 }
@@ -1331,7 +1470,8 @@ fn check_member_accessibility(
         }
         JavaVisibility::Private => {
             // J-C04: Enclosing top-level type boundary in same file
-            consumer_file.rel_path == member_file_path && consumer_top_level == member_top_level
+            consumer_file.rel_path == member_owner_id.file_path
+                && consumer_top_level == member_top_level
         }
     }
 }
@@ -1408,19 +1548,12 @@ fn prune_proven_overrides<'a>(
     if raw_cands.len() <= 1 {
         return raw_cands;
     }
-    let mut supers_by_owner: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut supers_by_owner: BTreeMap<TypeIdentity, BTreeSet<TypeIdentity>> = BTreeMap::new();
     for &c in &raw_cands {
-        let owner = c.owner_fqn.as_str();
-        if !supers_by_owner.contains_key(owner) {
-            let set = if let Some(f) = model.files_by_path.get(&c.file_path) {
-                let (s, _) = collect_type_supertypes_bfs(model, owner, f, deps, waiters);
-                s.into_iter().collect()
-            } else {
-                let mut s = BTreeSet::new();
-                s.insert(owner.to_string());
-                s
-            };
-            supers_by_owner.insert(owner, set);
+        let owner_id = c.owner_id();
+        if let std::collections::btree_map::Entry::Vacant(e) = supers_by_owner.entry(owner_id) {
+            let (s, _) = collect_type_supertypes_bfs(model, e.key(), deps, waiters);
+            e.insert(s.into_iter().collect());
         }
     }
 
@@ -1436,8 +1569,10 @@ fn prune_proven_overrides<'a>(
             if !base_c.sym.modifiers.is_static
                 && base_c.sym.modifiers.visibility != JavaVisibility::Private
             {
+                let base_id = base_c.owner_id();
                 for (j, &sub_c) in raw_cands.iter().enumerate() {
-                    if i == j || sub_c.owner_fqn == base_c.owner_fqn {
+                    let sub_id = sub_c.owner_id();
+                    if i == j || sub_id == base_id {
                         continue;
                     }
                     if sub_c.sym.modifiers.is_static
@@ -1452,11 +1587,11 @@ fn prune_proven_overrides<'a>(
                         continue;
                     }
                     let sub_inherits_base = supers_by_owner
-                        .get(sub_c.owner_fqn.as_str())
-                        .is_some_and(|s| s.contains(&base_c.owner_fqn));
+                        .get(&sub_id)
+                        .is_some_and(|s| s.contains(&base_id));
                     let base_inherits_sub = supers_by_owner
-                        .get(base_c.owner_fqn.as_str())
-                        .is_some_and(|s| s.contains(&sub_c.owner_fqn));
+                        .get(&base_id)
+                        .is_some_and(|s| s.contains(&sub_id));
                     if sub_inherits_base
                         && !base_inherits_sub
                         && params_by_idx[j].as_ref() == Some(base_params)
@@ -1468,6 +1603,66 @@ fn prune_proven_overrides<'a>(
             }
         }
         if !shadowed {
+            out.push(base_c);
+        }
+    }
+    out
+}
+
+fn prune_proven_static_hiding<'a>(
+    model: &JavaWorkspaceModel,
+    chain: &[TypeIdentity],
+    raw_cands: Vec<&'a CallableEntry>,
+    deps: &mut BTreeSet<String>,
+    waiters: &mut BTreeSet<String>,
+) -> Vec<&'a CallableEntry> {
+    if raw_cands.len() <= 1 {
+        return raw_cands;
+    }
+    let pos_by_owner: BTreeMap<&TypeIdentity, usize> =
+        chain.iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let params_by_idx: Vec<Option<Vec<ResolvedJavaType>>> = raw_cands
+        .iter()
+        .map(|c| resolve_callable_concrete_params(model, c, deps, waiters))
+        .collect();
+
+    let mut out = Vec::with_capacity(raw_cands.len());
+    for (i, &base_c) in raw_cands.iter().enumerate() {
+        let mut hidden = false;
+        if let Some(base_params) = &params_by_idx[i] {
+            if base_c.sym.modifiers.is_static
+                && base_c.sym.modifiers.visibility != JavaVisibility::Private
+            {
+                let base_id = base_c.owner_id();
+                let base_pos = pos_by_owner.get(&base_id).copied();
+                for (j, &sub_c) in raw_cands.iter().enumerate() {
+                    if i == j || !sub_c.sym.modifiers.is_static {
+                        continue;
+                    }
+                    if sub_c.sym.modifiers.visibility == JavaVisibility::Private {
+                        continue;
+                    }
+                    let sub_id = sub_c.owner_id();
+                    if sub_id == base_id {
+                        continue;
+                    }
+                    if base_c.sym.modifiers.visibility == JavaVisibility::PackagePrivate
+                        && (sub_c.package_name != base_c.package_name
+                            || sub_c.root.module_root != base_c.root.module_root)
+                    {
+                        continue;
+                    }
+                    let sub_pos = pos_by_owner.get(&sub_id).copied();
+                    if let (Some(sp), Some(bp)) = (sub_pos, base_pos) {
+                        if sp < bp && params_by_idx[j].as_ref() == Some(base_params) {
+                            hidden = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !hidden {
             out.push(base_c);
         }
     }
@@ -2011,12 +2206,16 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
             .find(|s| s.key.to_canonical_string() == src_key);
         let caller_tps =
             collect_type_params_for_enclosing(parsed, &enc_type_qnames, caller_sym);
-        let mut enclosing_supers: Vec<(String, BTreeSet<String>)> = Vec::new();
+        let mut enclosing_supers: Vec<(TypeIdentity, BTreeSet<TypeIdentity>)> = Vec::new();
         for enc_qn in &enc_type_qnames {
             let enc_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), enc_qn);
+            let enc_id = TypeIdentity {
+                file_path: parsed.rel_path.clone(),
+                fqn: enc_fqn,
+            };
             let (supers, _) =
-                collect_type_supertypes_bfs(model, &enc_fqn, parsed, &mut deps, &mut waiters);
-            enclosing_supers.push((enc_fqn, supers.into_iter().collect()));
+                collect_type_supertypes_bfs(model, &enc_id, &mut deps, &mut waiters);
+            enclosing_supers.push((enc_id, supers.into_iter().collect()));
         }
 
         let mut scopes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
@@ -2096,7 +2295,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                             let simple = target_type.rsplit('.').next().unwrap_or(target_type);
                             let ctors: Vec<&CallableEntry> = model
                                 .callables_by_owner
-                                .get(&(te.fqn.clone(), simple.to_string()))
+                                .get(&(te.id(), simple.to_string()))
                                 .map(|v| {
                                     v.iter()
                                         .filter(|c| {
@@ -2109,8 +2308,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                     c.sym.modifiers.visibility,
                                                     c.sym.modifiers.is_static,
                                                     &c.top_level_owner,
-                                                    &c.owner_fqn,
-                                                    &c.file_path,
+                                                    &c.owner_id(),
                                                     c.package_name.as_deref(),
                                                     &c.root,
                                                 )
@@ -2223,11 +2421,14 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                     // Method references NEVER emit Calls; emit References only when uniquely bound & discovery_complete.
                     let locals = flat_locals(&scopes);
                     let is_this_ref = target == "this";
-                    let target_fqn_opt = if is_this_ref {
-                        Some(fqn_for_type(
-                            parsed.ext.package_name.as_deref(),
-                            &be.owner_type_qname,
-                        ))
+                    let target_id_opt = if is_this_ref {
+                        Some(TypeIdentity {
+                            file_path: parsed.rel_path.clone(),
+                            fqn: fqn_for_type(
+                                parsed.ext.package_name.as_deref(),
+                                &be.owner_type_qname,
+                            ),
+                        })
                     } else if let Some(lt) = locals.get(target) {
                         let raw_lt = lt.split('<').next().unwrap_or(lt).trim();
                         match resolve_type_name(
@@ -2238,7 +2439,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                             &mut deps,
                             &mut waiters,
                         ) {
-                            TypeLookupOutcome::Resolved(te) => Some(te.fqn),
+                            TypeLookupOutcome::Resolved(te) => Some(te.id()),
                             _ => None,
                         }
                     } else {
@@ -2250,11 +2451,11 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                             &mut deps,
                             &mut waiters,
                         ) {
-                            TypeLookupOutcome::Resolved(te) => Some(te.fqn),
+                            TypeLookupOutcome::Resolved(te) => Some(te.id()),
                             _ => None,
                         }
                     };
-                    let Some(target_fqn) = target_fqn_opt else {
+                    let Some(target_id) = target_id_opt else {
                         unresolved.insert(UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
@@ -2266,7 +2467,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                         continue;
                     };
                     let (supertypes, disc_ok) =
-                        collect_type_supertypes_bfs(model, &target_fqn, parsed, &mut deps, &mut waiters);
+                        collect_type_supertypes_bfs(model, &target_id, &mut deps, &mut waiters);
                     if !disc_ok {
                         unresolved.insert(UnresolvedReference {
                             file: parsed.rel_path.clone(),
@@ -2278,13 +2479,13 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                         });
                         continue;
                     }
-                    let target_supers: BTreeSet<String> = supertypes.iter().cloned().collect();
+                    let target_supers: BTreeSet<TypeIdentity> = supertypes.iter().cloned().collect();
                     let mut raw_cands = Vec::new();
                     for st in &supertypes {
                         if let Some(list) = model.callables_by_owner.get(&(st.clone(), method_name.clone())) {
                             for c in list {
                                 let ctx = if is_this_ref {
-                                    MemberAccessContext::SelfOrSuper { self_fqn: &target_fqn }
+                                    MemberAccessContext::SelfOrSuper { self_id: &target_id }
                                 } else if c.sym.modifiers.is_static {
                                     MemberAccessContext::StaticMember
                                 } else {
@@ -2301,8 +2502,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                         c.sym.modifiers.visibility,
                                         c.sym.modifiers.is_static,
                                         &c.top_level_owner,
-                                        &c.owner_fqn,
-                                        &c.file_path,
+                                        &c.owner_id(),
                                         c.package_name.as_deref(),
                                         &c.root,
                                     )
@@ -2363,7 +2563,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                     let locals = flat_locals(&scopes);
                     let mut cands: Vec<&CallableEntry> = Vec::new();
                     let mut discovery_complete = true;
-                    let mut receiver_start_fqn: Option<String> = None;
+                    let mut receiver_start_id: Option<TypeIdentity> = None;
                     let mut is_super_dispatch = false;
                     let mut static_cross_tier_ambiguous = false;
 
@@ -2375,17 +2575,30 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                             let mut found_lexical_group = false;
                             for enc_qn in enc_type_qnames.iter().rev() {
                                 let enc_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), enc_qn);
+                                let enc_id = TypeIdentity {
+                                    file_path: parsed.rel_path.clone(),
+                                    fqn: enc_fqn,
+                                };
                                 let (supers, disc_ok) = collect_type_supertypes_bfs(
                                     model,
-                                    &enc_fqn,
-                                    parsed,
+                                    &enc_id,
                                     &mut deps,
                                     &mut waiters,
                                 );
-                                if !disc_ok {
+                                let (static_chain, static_disc_ok) =
+                                    collect_static_class_hierarchy_bfs(
+                                        model,
+                                        &enc_id,
+                                        &mut deps,
+                                        &mut waiters,
+                                    );
+                                if !disc_ok || !static_disc_ok {
                                     discovery_complete = false;
                                 }
-                                let mut raw_group_cands = Vec::new();
+                                let static_chain_set: BTreeSet<&TypeIdentity> =
+                                    static_chain.iter().collect();
+                                let mut raw_inst_cands = Vec::new();
+                                let mut raw_stat_cands = Vec::new();
                                 for st in &supers {
                                     if let Some(list) =
                                         model.callables_by_owner.get(&(st.clone(), method_name.clone()))
@@ -2397,39 +2610,53 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                     owner_top,
                                                     &enclosing_supers,
                                                     MemberAccessContext::SelfOrSuper {
-                                                        self_fqn: &enc_fqn,
+                                                        self_id: &enc_id,
                                                     },
                                                     c.sym.modifiers.visibility,
                                                     c.sym.modifiers.is_static,
                                                     &c.top_level_owner,
-                                                    &c.owner_fqn,
-                                                    &c.file_path,
+                                                    &c.owner_id(),
                                                     c.package_name.as_deref(),
                                                     &c.root,
                                                 )
                                                 && (!be.is_static || c.sym.modifiers.is_static)
                                             {
-                                                deps.insert(c.file_path.clone());
-                                                raw_group_cands.push(c);
+                                                if c.sym.modifiers.is_static {
+                                                    if static_chain_set.contains(&c.owner_id()) {
+                                                        deps.insert(c.file_path.clone());
+                                                        raw_stat_cands.push(c);
+                                                    }
+                                                } else {
+                                                    deps.insert(c.file_path.clone());
+                                                    raw_inst_cands.push(c);
+                                                }
                                             }
                                         }
                                     }
                                 }
-                                let group_cands = prune_proven_overrides(
+                                let mut group_cands = prune_proven_overrides(
                                     model,
-                                    raw_group_cands,
+                                    raw_inst_cands,
                                     &mut deps,
                                     &mut waiters,
                                 );
+                                let stat_cands = prune_proven_static_hiding(
+                                    model,
+                                    &static_chain,
+                                    raw_stat_cands,
+                                    &mut deps,
+                                    &mut waiters,
+                                );
+                                group_cands.extend(stat_cands);
                                 if !group_cands.is_empty() || !discovery_complete {
                                     cands = group_cands;
-                                    receiver_start_fqn = Some(enc_fqn);
+                                    receiver_start_id = Some(enc_id);
                                     found_lexical_group = true;
                                     break;
                                 }
                             }
                             // Only if NO enclosing lexical group declared `method_name` AND discovery was complete,
-                            // check static imports (J-C04 + J-B-R04): ALWAYS inspect both single-static and wildcard-static!
+                            // check static imports (J-C04 + J-B-R04 + R08): ALWAYS inspect both single-static and wildcard-static!
                             if !found_lexical_group && discovery_complete {
                                 let mut single_static_cands: Vec<&CallableEntry> = Vec::new();
                                 for imp in parsed
@@ -2441,39 +2668,68 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     if let Some((owner_t, mname)) = imp.raw_path.rsplit_once('.') {
                                         if mname == method_name {
                                             if let Some(t_cands) = model.types_by_fqn.get(owner_t) {
-                                                if let Some(te) = t_cands.iter().find(|t| {
-                                                    model
-                                                        .check_type_visibility(
-                                                            &parsed.root,
-                                                            t,
+                                                let visible: Vec<&TypeEntry> = t_cands
+                                                    .iter()
+                                                    .filter(|t| {
+                                                        model
+                                                            .check_type_visibility(
+                                                                &parsed.root,
+                                                                t,
+                                                                &mut deps,
+                                                            )
+                                                            .is_ok()
+                                                    })
+                                                    .collect();
+                                                if visible.len() == 1 {
+                                                    let te = visible[0];
+                                                    let (chain, disc_ok) =
+                                                        collect_static_class_hierarchy_bfs(
+                                                            model,
+                                                            &te.id(),
                                                             &mut deps,
-                                                        )
-                                                        .is_ok()
-                                                }) {
-                                                    if let Some(list) = model
-                                                        .callables_by_owner
-                                                        .get(&(te.fqn.clone(), mname.to_string()))
-                                                    {
-                                                        for c in list {
-                                                            if c.sym.modifiers.is_static
-                                                                && check_member_accessibility(
-                                                                    parsed,
-                                                                    owner_top,
-                                                                    &enclosing_supers,
-                                                                    MemberAccessContext::StaticMember,
-                                                                    c.sym.modifiers.visibility,
-                                                                    c.sym.modifiers.is_static,
-                                                                    &c.top_level_owner,
-                                                                    &c.owner_fqn,
-                                                                    &c.file_path,
-                                                                    c.package_name.as_deref(),
-                                                                    &c.root,
-                                                                )
+                                                            &mut waiters,
+                                                        );
+                                                    if !disc_ok {
+                                                        discovery_complete = false;
+                                                    } else {
+                                                        let mut raw = Vec::new();
+                                                        for st in &chain {
+                                                            if let Some(list) =
+                                                                model.callables_by_owner.get(&(
+                                                                    st.clone(),
+                                                                    mname.to_string(),
+                                                                ))
                                                             {
-                                                                deps.insert(c.file_path.clone());
-                                                                single_static_cands.push(c);
+                                                                for c in list {
+                                                                    if c.sym.modifiers.is_static
+                                                                        && check_member_accessibility(
+                                                                            parsed,
+                                                                            owner_top,
+                                                                            &enclosing_supers,
+                                                                            MemberAccessContext::StaticMember,
+                                                                            c.sym.modifiers.visibility,
+                                                                            c.sym.modifiers.is_static,
+                                                                            &c.top_level_owner,
+                                                                            &c.owner_id(),
+                                                                            c.package_name.as_deref(),
+                                                                            &c.root,
+                                                                        )
+                                                                    {
+                                                                        deps.insert(c.file_path.clone());
+                                                                        raw.push(c);
+                                                                    }
+                                                                }
                                                             }
                                                         }
+                                                        single_static_cands.extend(
+                                                            prune_proven_static_hiding(
+                                                                model,
+                                                                &chain,
+                                                                raw,
+                                                                &mut deps,
+                                                                &mut waiters,
+                                                            ),
+                                                        );
                                                     }
                                                 } else {
                                                     discovery_complete = false;
@@ -2506,50 +2762,76 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                 {
                                     waiters.insert(format!("swild:{}", imp.raw_path));
                                     if let Some(t_cands) = model.types_by_fqn.get(&imp.raw_path) {
-                                        if let Some(te) = t_cands.iter().find(|t| {
-                                            model
-                                                .check_type_visibility(
-                                                    &parsed.root,
-                                                    t,
+                                        let visible: Vec<&TypeEntry> = t_cands
+                                            .iter()
+                                            .filter(|t| {
+                                                model
+                                                    .check_type_visibility(
+                                                        &parsed.root,
+                                                        t,
+                                                        &mut deps,
+                                                    )
+                                                    .is_ok()
+                                            })
+                                            .collect();
+                                        if visible.len() == 1 {
+                                            let te = visible[0];
+                                            let (chain, disc_ok) =
+                                                collect_static_class_hierarchy_bfs(
+                                                    model,
+                                                    &te.id(),
                                                     &mut deps,
-                                                )
-                                                .is_ok()
-                                        }) {
-                                            if let Some(list) = model.callables_by_owner.get(&(
-                                                te.fqn.clone(),
-                                                method_name.clone(),
-                                            )) {
-                                                for c in list {
-                                                    if c.sym.modifiers.is_static
-                                                        && check_member_accessibility(
-                                                            parsed,
-                                                            owner_top,
-                                                            &enclosing_supers,
-                                                            MemberAccessContext::StaticMember,
-                                                            c.sym.modifiers.visibility,
-                                                            c.sym.modifiers.is_static,
-                                                            &c.top_level_owner,
-                                                            &c.owner_fqn,
-                                                            &c.file_path,
-                                                            c.package_name.as_deref(),
-                                                            &c.root,
-                                                        )
-                                                    {
-                                                        // Single-static shadows wildcard-static ONLY at identical concrete signature
-                                                        let shadowed_by_single =
-                                                            resolve_callable_concrete_params(
-                                                                model,
-                                                                c,
-                                                                &mut deps,
-                                                                &mut waiters,
-                                                            )
-                                                            .is_some_and(|ps| {
-                                                                single_static_sigs.contains(&ps)
-                                                            });
-                                                        if !shadowed_by_single {
-                                                            deps.insert(c.file_path.clone());
-                                                            wildcard_static_cands.push(c);
+                                                    &mut waiters,
+                                                );
+                                            if !disc_ok {
+                                                discovery_complete = false;
+                                            } else {
+                                                let mut raw = Vec::new();
+                                                for st in &chain {
+                                                    if let Some(list) = model.callables_by_owner.get(
+                                                        &(st.clone(), method_name.clone()),
+                                                    ) {
+                                                        for c in list {
+                                                            if c.sym.modifiers.is_static
+                                                                && check_member_accessibility(
+                                                                    parsed,
+                                                                    owner_top,
+                                                                    &enclosing_supers,
+                                                                    MemberAccessContext::StaticMember,
+                                                                    c.sym.modifiers.visibility,
+                                                                    c.sym.modifiers.is_static,
+                                                                    &c.top_level_owner,
+                                                                    &c.owner_id(),
+                                                                    c.package_name.as_deref(),
+                                                                    &c.root,
+                                                                )
+                                                            {
+                                                                deps.insert(c.file_path.clone());
+                                                                raw.push(c);
+                                                            }
                                                         }
+                                                    }
+                                                }
+                                                for c in prune_proven_static_hiding(
+                                                    model,
+                                                    &chain,
+                                                    raw,
+                                                    &mut deps,
+                                                    &mut waiters,
+                                                ) {
+                                                    // Single-static shadows wildcard-static ONLY at identical concrete signature
+                                                    let shadowed_by_single =
+                                                        resolve_callable_concrete_params(
+                                                            model,
+                                                            c,
+                                                            &mut deps,
+                                                            &mut waiters,
+                                                        )
+                                                        .is_some_and(|ps| {
+                                                            single_static_sigs.contains(&ps)
+                                                        });
+                                                    if !shadowed_by_single {
+                                                        wildcard_static_cands.push(c);
                                                     }
                                                 }
                                             }
@@ -2614,16 +2896,29 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                 parsed.ext.package_name.as_deref(),
                                 &be.owner_type_qname,
                             );
-                            receiver_start_fqn = Some(enc_fqn.clone());
+                            let enc_id = TypeIdentity {
+                                file_path: parsed.rel_path.clone(),
+                                fqn: enc_fqn,
+                            };
+                            receiver_start_id = Some(enc_id.clone());
                             let (supers, disc_ok) = collect_type_supertypes_bfs(
                                 model,
-                                &enc_fqn,
-                                parsed,
+                                &enc_id,
                                 &mut deps,
                                 &mut waiters,
                             );
-                            discovery_complete = disc_ok;
-                            let mut raw_cands = Vec::new();
+                            let (static_chain, static_disc_ok) =
+                                collect_static_class_hierarchy_bfs(
+                                    model,
+                                    &enc_id,
+                                    &mut deps,
+                                    &mut waiters,
+                                );
+                            discovery_complete = disc_ok && static_disc_ok;
+                            let static_chain_set: BTreeSet<&TypeIdentity> =
+                                static_chain.iter().collect();
+                            let mut raw_inst_cands = Vec::new();
+                            let mut raw_stat_cands = Vec::new();
                             for st in &supers {
                                 if let Some(list) =
                                     model.callables_by_owner.get(&(st.clone(), method_name.clone()))
@@ -2635,29 +2930,42 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                 owner_top,
                                                 &enclosing_supers,
                                                 MemberAccessContext::SelfOrSuper {
-                                                    self_fqn: &enc_fqn,
+                                                    self_id: &enc_id,
                                                 },
                                                 c.sym.modifiers.visibility,
                                                 c.sym.modifiers.is_static,
                                                 &c.top_level_owner,
-                                                &c.owner_fqn,
-                                                &c.file_path,
+                                                &c.owner_id(),
                                                 c.package_name.as_deref(),
                                                 &c.root,
                                             )
                                         {
-                                            deps.insert(c.file_path.clone());
-                                            raw_cands.push(c);
+                                            if c.sym.modifiers.is_static {
+                                                if static_chain_set.contains(&c.owner_id()) {
+                                                    deps.insert(c.file_path.clone());
+                                                    raw_stat_cands.push(c);
+                                                }
+                                            } else {
+                                                deps.insert(c.file_path.clone());
+                                                raw_inst_cands.push(c);
+                                            }
                                         }
                                     }
                                 }
                             }
                             cands = prune_proven_overrides(
                                 model,
-                                raw_cands,
+                                raw_inst_cands,
                                 &mut deps,
                                 &mut waiters,
                             );
+                            cands.extend(prune_proven_static_hiding(
+                                model,
+                                &static_chain,
+                                raw_stat_cands,
+                                &mut deps,
+                                &mut waiters,
+                            ));
                         }
                         JavaCallReceiver::Super => {
                             is_super_dispatch = true;
@@ -2665,10 +2973,13 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                 parsed.ext.package_name.as_deref(),
                                 &be.owner_type_qname,
                             );
+                            let enc_id = TypeIdentity {
+                                file_path: parsed.rel_path.clone(),
+                                fqn: enc_fqn,
+                            };
                             let (supers, disc_ok) = collect_type_supertypes_bfs(
                                 model,
-                                &enc_fqn,
-                                parsed,
+                                &enc_id,
                                 &mut deps,
                                 &mut waiters,
                             );
@@ -2686,13 +2997,12 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                 owner_top,
                                                 &enclosing_supers,
                                                 MemberAccessContext::SelfOrSuper {
-                                                    self_fqn: &enc_fqn,
+                                                    self_id: &enc_id,
                                                 },
                                                 c.sym.modifiers.visibility,
                                                 c.sym.modifiers.is_static,
                                                 &c.top_level_owner,
-                                                &c.owner_fqn,
-                                                &c.file_path,
+                                                &c.owner_id(),
                                                 c.package_name.as_deref(),
                                                 &c.root,
                                             )
@@ -2722,16 +3032,16 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     &mut waiters,
                                 ) {
                                     TypeLookupOutcome::Resolved(te) => {
-                                        receiver_start_fqn = Some(te.fqn.clone());
+                                        let te_id = te.id();
+                                        receiver_start_id = Some(te_id.clone());
                                         let (supers, disc_ok) = collect_type_supertypes_bfs(
                                             model,
-                                            &te.fqn,
-                                            parsed,
+                                            &te_id,
                                             &mut deps,
                                             &mut waiters,
                                         );
                                         discovery_complete = disc_ok;
-                                        let recv_supers: BTreeSet<String> =
+                                        let recv_supers: BTreeSet<TypeIdentity> =
                                             supers.iter().cloned().collect();
                                         let mut raw_cands = Vec::new();
                                         for st in &supers {
@@ -2752,8 +3062,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                             c.sym.modifiers.visibility,
                                                             c.sym.modifiers.is_static,
                                                             &c.top_level_owner,
-                                                            &c.owner_fqn,
-                                                            &c.file_path,
+                                                            &c.owner_id(),
                                                             c.package_name.as_deref(),
                                                             &c.root,
                                                         )
@@ -2779,7 +3088,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     }
                                 }
                             } else {
-                                // Try static method on type name
+                                // R08: Static method call on type name (walks superclass chain!)
                                 match resolve_type_name(
                                     model,
                                     parsed,
@@ -2789,32 +3098,49 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     &mut waiters,
                                 ) {
                                     TypeLookupOutcome::Resolved(te) => {
-                                        receiver_start_fqn = Some(te.fqn.clone());
-                                        if let Some(list) = model
-                                            .callables_by_owner
-                                            .get(&(te.fqn.clone(), method_name.clone()))
-                                        {
-                                            for c in list {
-                                                if c.sym.modifiers.is_static
-                                                    && check_member_accessibility(
-                                                        parsed,
-                                                        owner_top,
-                                                        &enclosing_supers,
-                                                        MemberAccessContext::StaticMember,
-                                                        c.sym.modifiers.visibility,
-                                                        c.sym.modifiers.is_static,
-                                                        &c.top_level_owner,
-                                                        &c.owner_fqn,
-                                                        &c.file_path,
-                                                        c.package_name.as_deref(),
-                                                        &c.root,
-                                                    )
-                                                {
-                                                    deps.insert(c.file_path.clone());
-                                                    cands.push(c);
+                                        let te_id = te.id();
+                                        receiver_start_id = Some(te_id.clone());
+                                        let (chain, disc_ok) = collect_static_class_hierarchy_bfs(
+                                            model,
+                                            &te_id,
+                                            &mut deps,
+                                            &mut waiters,
+                                        );
+                                        discovery_complete = disc_ok;
+                                        let mut raw = Vec::new();
+                                        for st in &chain {
+                                            if let Some(list) = model
+                                                .callables_by_owner
+                                                .get(&(st.clone(), method_name.clone()))
+                                            {
+                                                for c in list {
+                                                    if c.sym.modifiers.is_static
+                                                        && check_member_accessibility(
+                                                            parsed,
+                                                            owner_top,
+                                                            &enclosing_supers,
+                                                            MemberAccessContext::StaticMember,
+                                                            c.sym.modifiers.visibility,
+                                                            c.sym.modifiers.is_static,
+                                                            &c.top_level_owner,
+                                                            &c.owner_id(),
+                                                            c.package_name.as_deref(),
+                                                            &c.root,
+                                                        )
+                                                    {
+                                                        deps.insert(c.file_path.clone());
+                                                        raw.push(c);
+                                                    }
                                                 }
                                             }
                                         }
+                                        cands = prune_proven_static_hiding(
+                                            model,
+                                            &chain,
+                                            raw,
+                                            &mut deps,
+                                            &mut waiters,
+                                        );
                                     }
                                     _ => {
                                         discovery_complete = false;
@@ -2832,16 +3158,16 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                 &mut waiters,
                             ) {
                                 TypeLookupOutcome::Resolved(te) => {
-                                    receiver_start_fqn = Some(te.fqn.clone());
+                                    let te_id = te.id();
+                                    receiver_start_id = Some(te_id.clone());
                                     let (supers, disc_ok) = collect_type_supertypes_bfs(
                                         model,
-                                        &te.fqn,
-                                        parsed,
+                                        &te_id,
                                         &mut deps,
                                         &mut waiters,
                                     );
                                     discovery_complete = disc_ok;
-                                    let recv_supers: BTreeSet<String> =
+                                    let recv_supers: BTreeSet<TypeIdentity> =
                                         supers.iter().cloned().collect();
                                     let mut raw_cands = Vec::new();
                                     for st in &supers {
@@ -2862,8 +3188,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                                         c.sym.modifiers.visibility,
                                                         c.sym.modifiers.is_static,
                                                         &c.top_level_owner,
-                                                        &c.owner_fqn,
-                                                        &c.file_path,
+                                                        &c.owner_id(),
                                                         c.package_name.as_deref(),
                                                         &c.root,
                                                     )
@@ -2947,9 +3272,9 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     },
                                 });
                             } else {
-                                let is_inherited_dispatch = receiver_start_fqn
-                                    .as_deref()
-                                    .is_some_and(|start| winner.owner_fqn != start);
+                                let is_inherited_dispatch = receiver_start_id
+                                    .as_ref()
+                                    .is_some_and(|start| winner.owner_id() != *start);
                                 let prov = if is_super_dispatch {
                                     EdgeProvenanceKind::SuperMethodDispatch
                                 } else if is_inherited_dispatch {
@@ -3001,15 +3326,21 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                 } => {
                     let locals = flat_locals(&scopes);
                     enum FieldRecv {
-                        SelfType(String),
-                        Instance { owner_fqn: String, recv_supers: BTreeSet<String> },
-                        StaticType(String),
+                        SelfType(TypeIdentity),
+                        Instance {
+                            owner_id: TypeIdentity,
+                            recv_supers: BTreeSet<TypeIdentity>,
+                        },
+                        StaticType(TypeIdentity),
                     }
                     let field_recv_opt = match receiver {
-                        JavaCallReceiver::This => Some(FieldRecv::SelfType(fqn_for_type(
-                            parsed.ext.package_name.as_deref(),
-                            &be.owner_type_qname,
-                        ))),
+                        JavaCallReceiver::This => Some(FieldRecv::SelfType(TypeIdentity {
+                            file_path: parsed.rel_path.clone(),
+                            fqn: fqn_for_type(
+                                parsed.ext.package_name.as_deref(),
+                                &be.owner_type_qname,
+                            ),
+                        })),
                         JavaCallReceiver::ExprName(n) => {
                             if let Some(lt) = locals.get(n) {
                                 let raw_lt = lt.split('<').next().unwrap_or(lt).trim();
@@ -3022,15 +3353,15 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     &mut waiters,
                                 ) {
                                     TypeLookupOutcome::Resolved(te) => {
+                                        let te_id = te.id();
                                         let (supers, _) = collect_type_supertypes_bfs(
                                             model,
-                                            &te.fqn,
-                                            parsed,
+                                            &te_id,
                                             &mut deps,
                                             &mut waiters,
                                         );
                                         Some(FieldRecv::Instance {
-                                            owner_fqn: te.fqn,
+                                            owner_id: te_id,
                                             recv_supers: supers.into_iter().collect(),
                                         })
                                     }
@@ -3046,7 +3377,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     &mut waiters,
                                 ) {
                                     TypeLookupOutcome::Resolved(te) => {
-                                        Some(FieldRecv::StaticType(te.fqn))
+                                        Some(FieldRecv::StaticType(te.id()))
                                     }
                                     _ => None,
                                 }
@@ -3055,19 +3386,19 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                         _ => None,
                     };
                     if let Some(frecv) = field_recv_opt {
-                        let owner_fqn = match &frecv {
+                        let owner_id = match &frecv {
                             FieldRecv::SelfType(f)
-                            | FieldRecv::Instance { owner_fqn: f, .. }
+                            | FieldRecv::Instance { owner_id: f, .. }
                             | FieldRecv::StaticType(f) => f.clone(),
                         };
                         if let Some(flist) =
-                            model.fields_by_owner.get(&(owner_fqn, field_name.clone()))
+                            model.fields_by_owner.get(&(owner_id, field_name.clone()))
                         {
                             let static_ok = !matches!(frecv, FieldRecv::StaticType(_))
                                 || flist[0].sym.modifiers.is_static;
                             let ctx = match &frecv {
                                 FieldRecv::SelfType(f) => {
-                                    MemberAccessContext::SelfOrSuper { self_fqn: f }
+                                    MemberAccessContext::SelfOrSuper { self_id: f }
                                 }
                                 FieldRecv::Instance { recv_supers, .. } => {
                                     MemberAccessContext::ExplicitInstance {
@@ -3088,8 +3419,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     flist[0].sym.modifiers.visibility,
                                     flist[0].sym.modifiers.is_static,
                                     &flist[0].top_level_owner,
-                                    &flist[0].owner_fqn,
-                                    &flist[0].file_path,
+                                    &flist[0].owner_id(),
                                     flist[0].package_name.as_deref(),
                                     &flist[0].root,
                                 )
@@ -3442,6 +3772,7 @@ impl JavaGraphBuilder {
             // same-package peers in the same module root, or files with wildcard imports.
             let mut active_waiter_hits: BTreeSet<String> = BTreeSet::new();
             let mut affected_pkg_roots: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut affected_type_fqns: BTreeSet<String> = BTreeSet::new();
             for f in &changed_or_removed_res {
                 for entry in [self.files.get(f), next_files.get(f)].into_iter().flatten() {
                     let pkg = entry.parsed.ext.package_name.as_deref().unwrap_or("");
@@ -3453,6 +3784,7 @@ impl JavaGraphBuilder {
                             "class" | "interface" | "enum" | "record" | "annotation"
                         ) {
                             let fqn = fqn_for_type(entry.parsed.ext.package_name.as_deref(), &s.qualified_name);
+                            affected_type_fqns.insert(fqn.clone());
                             active_waiter_hits.insert(format!("fqn:{fqn}"));
                             active_waiter_hits.insert(format!("type:{pkg}:{}", s.name));
                             active_waiter_hits.insert(format!("swild:{fqn}"));
@@ -3460,6 +3792,29 @@ impl JavaGraphBuilder {
                     }
                     if let Some(jm) = &entry.parsed.ext.jpms_module {
                         active_waiter_hits.insert(format!("jpms:{}", jm.module_name));
+                    }
+                }
+            }
+            if !affected_type_fqns.is_empty() {
+                for (peer_rel, peer_entry) in &self.files {
+                    let declares_affected = peer_entry.parsed.ext.symbols.iter().any(|s| {
+                        matches!(
+                            s.kind.as_str(),
+                            "class" | "interface" | "enum" | "record" | "annotation"
+                        ) && affected_type_fqns.contains(&fqn_for_type(
+                            peer_entry.parsed.ext.package_name.as_deref(),
+                            &s.qualified_name,
+                        ))
+                    });
+                    if declares_affected {
+                        if next_files.contains_key(peer_rel) {
+                            to_reresolve.insert(peer_rel.clone());
+                        }
+                        for dep in self.graph.dependencies.transitive_dependents(peer_rel) {
+                            if next_files.contains_key(&dep) {
+                                to_reresolve.insert(dep);
+                            }
+                        }
                     }
                 }
             }
