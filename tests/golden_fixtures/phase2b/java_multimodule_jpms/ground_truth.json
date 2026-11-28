@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_java_multimodule_jpms",
+  "checkpoint_ja_modules": [
+    {
+      "file": "mod-a/src/main/java/module-info.java",
+      "module_name": "com.acme.moda",
+      "exports": [
+        "com.acme.moda.api"
+      ],
+      "requires": []
+    },
+    {
+      "file": "mod-b/src/main/java/module-info.java",
+      "module_name": "com.acme.modb",
+      "exports": [],
+      "requires": [
+        "com.acme.moda"
+      ]
+    }
+  ],
+  "checkpoint_ja_symbols": [
+    {
+      "canonical_key": "mod-a/src/main/java/com/acme/moda/api/PublicApi.java::PublicApi#class",
+      "container": null,
+      "name": "PublicApi",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-a/src/main/java/com/acme/moda/api/PublicApi.java::PublicApi.ping#method#4346a6c95410169c",
+      "container": "PublicApi",
+      "name": "ping",
+      "kind": "method",
+      "full_sig": "params:()",
+      "sig_hash": "4346a6c95410169c",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-a/src/main/java/com/acme/moda/internal/HiddenImpl.java::HiddenImpl#class",
+      "container": null,
+      "name": "HiddenImpl",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-a/src/main/java/com/acme/moda/internal/HiddenImpl.java::HiddenImpl.secret#method#4346a6c95410169c",
+      "container": "HiddenImpl",
+      "name": "secret",
+      "kind": "method",
+      "full_sig": "params:()",
+      "sig_hash": "4346a6c95410169c",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-a/src/test/java/com/acme/moda/api/PublicApiTest.java::PublicApiTest#class",
+      "container": null,
+      "name": "PublicApiTest",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-a/src/test/java/com/acme/moda/api/PublicApiTest.java::PublicApiTest.testPing#method#4346a6c95410169c",
+      "container": "PublicApiTest",
+      "name": "testPing",
+      "kind": "method",
+      "full_sig": "params:()",
+      "sig_hash": "4346a6c95410169c",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-b/src/main/java/com/acme/modb/App.java::App#class",
+      "container": null,
+      "name": "App",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-b/src/main/java/com/acme/modb/App.java::App.run#method#4346a6c95410169c",
+      "container": "App",
+      "name": "run",
+      "kind": "method",
+      "full_sig": "params:()",
+      "sig_hash": "4346a6c95410169c",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-c/src/main/java/com/acme/modc/Unlinked.java::Unlinked#class",
+      "container": null,
+      "name": "Unlinked",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "mod-c/src/main/java/com/acme/modc/Unlinked.java::Unlinked.run#method#4346a6c95410169c",
+      "container": "Unlinked",
+      "name": "run",
+      "kind": "method",
+      "full_sig": "params:()",
+      "sig_hash": "4346a6c95410169c",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    }
+  ],
+  "checkpoint_jb_controls": [
+    {
+      "id": "jpms_exported_cross_module_allowed",
+      "from": "mod-b/src/main/java/com/acme/modb/App.java",
+      "to": "mod-a/src/main/java/com/acme/moda/api/PublicApi.java"
+    },
+    {
+      "id": "jpms_unexported_cross_module_blocked",
+      "from": "mod-b/src/main/java/com/acme/modb/App.java",
+      "to": "mod-a/src/main/java/com/acme/moda/internal/HiddenImpl.java"
+    },
+    {
+      "id": "main_test_same_module_allowed",
+      "from": "mod-a/src/test/java/com/acme/moda/api/PublicApiTest.java",
+      "to": "mod-a/src/main/java/com/acme/moda/api/PublicApi.java"
+    },
+    {
+      "id": "unlinked_root_unsupported_build_config",
+      "from": "mod-c/src/main/java/com/acme/modc/Unlinked.java",
+      "to": "mod-a/src/main/java/com/acme/moda/api/PublicApi.java"
+    }
+  ]
+}

@@ -9,6 +9,7 @@ pub const TYPESCRIPT_GRAMMAR_EPOCH: u32 = 1;
 pub const JAVASCRIPT_GRAMMAR_EPOCH: u32 = 1;
 pub const RUST_GRAMMAR_EPOCH: u32 = 1;
 pub const GO_GRAMMAR_EPOCH: u32 = 1;
+pub const JAVA_GRAMMAR_EPOCH: u32 = 1;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AstV2Error {
@@ -749,16 +750,16 @@ pub fn compute_ts_js_ast_v2(
     })
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
+#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
 pub(crate) const BOUNDED_HASH_BUF_CAP: usize = 16 * 1024;
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
+#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
 pub(crate) struct BoundedBufHasher<'a> {
     hasher: &'a mut Hasher,
     buf: &'a mut Vec<u8>,
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
+#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
 impl<'a> BoundedBufHasher<'a> {
     pub(crate) fn new(hasher: &'a mut Hasher, buf: &'a mut Vec<u8>) -> Self {
         buf.clear();
@@ -883,13 +884,13 @@ pub fn has_rust_parse_error_in_subtree_or_scope(
     false
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
+#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
 trait AstFrameSink {
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]);
     fn write_raw(&mut self, bytes: &[u8]);
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
+#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
 impl AstFrameSink for Hasher {
     #[inline]
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
@@ -902,7 +903,7 @@ impl AstFrameSink for Hasher {
     }
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go"))]
+#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
 impl<'a> AstFrameSink for BoundedBufHasher<'a> {
     #[inline]
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
@@ -1266,6 +1267,282 @@ pub(crate) fn compute_go_ast_v2_reusing<'a>(
     })
 }
 
+#[cfg(feature = "lang-java")]
+#[derive(Debug, Default)]
+pub struct JavaAstContext<'a> {
+    pub modifiers: Option<Node<'a>>,
+    pub field_type: Option<Node<'a>>,
+    pub record_parameters: Option<Node<'a>>,
+    pub extra_context_nodes: &'a [Node<'a>],
+}
+
+#[cfg(feature = "lang-java")]
+fn is_java_container_body_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "program"
+            | "class_body"
+            | "interface_body"
+            | "enum_body"
+            | "enum_body_declarations"
+            | "annotation_type_body"
+    )
+}
+
+#[cfg(feature = "lang-java")]
+fn is_java_type_decl_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration"
+    )
+}
+
+#[cfg(feature = "lang-java")]
+fn is_java_enclosing_stmt_scope_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
+            | "static_initializer"
+            | "block"
+            | "if_statement"
+            | "try_statement"
+            | "try_with_resources_statement"
+            | "catch_clause"
+            | "finally_clause"
+            | "for_statement"
+            | "enhanced_for_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_expression"
+            | "switch_block"
+    )
+}
+
+#[cfg(feature = "lang-java")]
+pub fn has_java_parse_error_in_subtree_or_scope(
+    target: Node<'_>,
+    extra_context_nodes: &[Node<'_>],
+) -> bool {
+    if target.has_error() || target.is_error() || target.is_missing() {
+        return true;
+    }
+    for ctx in extra_context_nodes {
+        if ctx.has_error() || ctx.is_error() || ctx.is_missing() {
+            return true;
+        }
+    }
+
+    let t_start = target.start_byte();
+    let t_end = target.end_byte();
+
+    let mut cur_opt = target.parent();
+    while let Some(cur) = cur_opt {
+        if cur.is_error() || cur.is_missing() {
+            return true;
+        }
+        let kind = cur.kind();
+        if kind == "program" {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if (child.is_error() || child.is_missing())
+                    && child.start_byte() < t_end
+                    && child.end_byte() > t_start
+                {
+                    return true;
+                }
+            }
+            break;
+        } else if is_java_container_body_kind(kind) {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if child.is_error() || child.is_missing() {
+                    return true;
+                }
+            }
+        } else if is_java_type_decl_kind(kind) {
+            let body_id = cur.child_by_field_name("body").map(|b| b.id());
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if Some(child.id()) != body_id
+                    && (child.has_error() || child.is_error() || child.is_missing())
+                {
+                    return true;
+                }
+            }
+        } else if is_java_enclosing_stmt_scope_kind(kind) && cur.has_error() {
+            return true;
+        }
+        cur_opt = cur.parent();
+    }
+    false
+}
+
+#[cfg(feature = "lang-java")]
+fn has_java_string_interpolation(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let ch = cursor.node();
+            if ch.kind() == "string_interpolation" {
+                return true;
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            loop {
+                if cursor.node().id() == node.id() {
+                    return false;
+                }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "lang-java")]
+fn serialize_java_node_cursor<'a, S: AstFrameSink>(
+    root: Node<'a>,
+    root_field_name: Option<&str>,
+    source: &[u8],
+    sink: &mut S,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+) {
+    cursor.reset(root);
+    let mut depth: usize = 0;
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let descended = if matches!(kind, "line_comment" | "block_comment") {
+            false
+        } else {
+            let fname = if depth == 0 {
+                root_field_name
+            } else {
+                cursor.field_name()
+            };
+            sink.write_ast_frame(b"N(", kind.as_bytes());
+            sink.write_ast_frame(b"F", fname.unwrap_or("").as_bytes());
+            if node.child_count() == 0
+                || kind == "character_literal"
+                || (kind == "string_literal" && !has_java_string_interpolation(node))
+            {
+                let tok = &source[node.start_byte()..node.end_byte()];
+                sink.write_ast_frame(b"L", tok);
+                sink.write_raw(b")N");
+                false
+            } else if cursor.goto_first_child() {
+                depth += 1;
+                true
+            } else {
+                sink.write_raw(b")N");
+                false
+            }
+        };
+        if descended {
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+            sink.write_raw(b")N");
+        }
+    }
+}
+
+#[cfg(feature = "lang-java")]
+pub(crate) fn compute_java_ast_v2_reusing<'a>(
+    walk_root: Node<'a>,
+    source: &[u8],
+    ctx: &JavaAstContext<'a>,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+    buf: &mut Vec<u8>,
+) -> Result<Fingerprint, AstV2Error> {
+    let mut extra = ctx.extra_context_nodes.to_vec();
+    if let Some(m) = ctx.modifiers {
+        extra.push(m);
+    }
+    if let Some(ft) = ctx.field_type {
+        extra.push(ft);
+    }
+    if let Some(rp) = ctx.record_parameters {
+        extra.push(rp);
+    }
+    if has_java_parse_error_in_subtree_or_scope(walk_root, &extra) {
+        return Err(AstV2Error::ParseError(format!(
+            "syntax error or missing token in '{}' at L{}",
+            walk_root.kind(),
+            walk_root.start_position().row + 1
+        )));
+    }
+
+    let mut hasher = Hasher::new();
+    let hdr = format!("java:v{AST_V2_NORMALIZER_VER}:e{JAVA_GRAMMAR_EPOCH}");
+    {
+        let mut bhash = BoundedBufHasher::new(&mut hasher, buf);
+        bhash.write_ast_frame(b"HDR", hdr.as_bytes());
+        if let Some(m) = ctx.modifiers {
+            bhash.write_ast_frame(b"CTX_MODS", b"1");
+            serialize_java_node_cursor(m, Some("modifiers"), source, &mut bhash, cursor);
+        } else {
+            bhash.write_ast_frame(b"CTX_MODS", b"0");
+        }
+        if let Some(ft) = ctx.field_type {
+            bhash.write_ast_frame(b"CTX_FTYPE", b"1");
+            serialize_java_node_cursor(ft, Some("field_type"), source, &mut bhash, cursor);
+        } else {
+            bhash.write_ast_frame(b"CTX_FTYPE", b"0");
+        }
+        if let Some(rp) = ctx.record_parameters {
+            bhash.write_ast_frame(b"CTX_RPARAMS", b"1");
+            serialize_java_node_cursor(rp, Some("record_parameters"), source, &mut bhash, cursor);
+        } else {
+            bhash.write_ast_frame(b"CTX_RPARAMS", b"0");
+        }
+        serialize_java_node_cursor(walk_root, None, source, &mut bhash, cursor);
+        bhash.finish();
+    }
+
+    let digest = hasher.finalize();
+    let mut blake3_128 = [0u8; 16];
+    blake3_128.copy_from_slice(&digest.as_bytes()[..16]);
+
+    Ok(Fingerprint::AstV2 {
+        lang: "java".to_string(),
+        normalizer_ver: AST_V2_NORMALIZER_VER,
+        grammar_epoch: JAVA_GRAMMAR_EPOCH,
+        blake3_128,
+    })
+}
+
+#[cfg(feature = "lang-java")]
+pub fn compute_java_ast_v2(
+    walk_root: Node<'_>,
+    source: &[u8],
+    ctx: &JavaAstContext<'_>,
+) -> Result<Fingerprint, AstV2Error> {
+    let mut cursor = walk_root.walk();
+    let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+    compute_java_ast_v2_reusing(walk_root, source, ctx, &mut cursor, &mut buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1458,5 +1735,135 @@ mod tests {
                 assert_eq!(h_opt.finalize().as_bytes(), h_ref.finalize().as_bytes());
             }
         }
+    }
+
+    #[cfg(feature = "lang-java")]
+    #[test]
+    fn p2b2_ja_java_ast_v2_invariance_bounds_and_error_isolation() {
+        assert_eq!(AST_V2_NORMALIZER_VER, 1);
+        assert_eq!(JAVA_GRAMMAR_EPOCH, 1);
+
+        let mut parser = tree_sitter::Parser::new();
+        let lang_obj = tree_sitter_java::LANGUAGE.into();
+        parser.set_language(&lang_obj).unwrap();
+
+        let src_a = "package p;\npublic class Demo {\n  // line comment\n  @Deprecated\n  public int f(String... xs) { /* block */ return xs.length; }\n}\n";
+        let src_b = "package p;\npublic class Demo { @Deprecated public int f( String...   xs ){return xs.length;} }\n";
+        let src_arr = "package p;\npublic class Demo { @Deprecated public int f(String[] xs) { return xs.length; } }\n";
+        let src_no_ann = "package p;\npublic class Demo { public int f(String... xs) { return xs.length; } }\n";
+
+        let mut parse_method = |s: &str| {
+            let tree = parser.parse(s.as_bytes(), None).unwrap();
+            let root = tree.root_node();
+            let mut cur = root.walk();
+            let cls = root
+                .children(&mut cur)
+                .find(|n| n.kind() == "class_declaration")
+                .unwrap();
+            let body = cls.child_by_field_name("body").unwrap();
+            let mut bcur = body.walk();
+            let meth = body
+                .children(&mut bcur)
+                .find(|n| n.kind() == "method_declaration")
+                .unwrap();
+            compute_java_ast_v2(meth, s.as_bytes(), &JavaAstContext::default()).unwrap()
+        };
+
+        let fp_a = parse_method(src_a);
+        let fp_b = parse_method(src_b);
+        let fp_arr = parse_method(src_arr);
+        let fp_no_ann = parse_method(src_no_ann);
+
+        assert_eq!(fp_a, fp_b);
+        assert_ne!(fp_a, fp_arr);
+        assert_ne!(fp_a, fp_no_ann);
+        assert!(fp_a.as_storage_string().starts_with("ast-v2:java:1:1:"));
+
+        // Compact record constructor sensitive to record_parameters context
+        let rec_1 = "public record R(int x) { public R {} }\n";
+        let rec_2 = "public record R(int x, int y) { public R {} }\n";
+        let mut parse_compact = |s: &str| {
+            let tree = parser.parse(s.as_bytes(), None).unwrap();
+            let root = tree.root_node();
+            let mut cur = root.walk();
+            let rec = root
+                .children(&mut cur)
+                .find(|n| n.kind() == "record_declaration")
+                .unwrap();
+            let rparams = rec.child_by_field_name("parameters");
+            let body = rec.child_by_field_name("body").unwrap();
+            let mut bcur = body.walk();
+            let cc = body
+                .children(&mut bcur)
+                .find(|n| n.kind() == "compact_constructor_declaration")
+                .unwrap();
+            compute_java_ast_v2(
+                cc,
+                s.as_bytes(),
+                &JavaAstContext {
+                    record_parameters: rparams,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_ne!(parse_compact(rec_1), parse_compact(rec_2));
+
+        // Bounded buffer check (>16 KiB string literal)
+        let big = "a".repeat(20_000);
+        let big_src = format!("public class Big {{ String s() {{ return \"{big}\"; }} }}\n");
+        let big_tree = parser.parse(big_src.as_bytes(), None).unwrap();
+        let big_root = big_tree.root_node();
+        let mut rcur = big_root.walk();
+        let big_cls = big_root
+            .children(&mut rcur)
+            .find(|n| n.kind() == "class_declaration")
+            .unwrap();
+        let mut cur = big_root.walk();
+        let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+        compute_java_ast_v2_reusing(
+            big_cls,
+            big_src.as_bytes(),
+            &JavaAstContext::default(),
+            &mut cur,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(buf.capacity() <= BOUNDED_HASH_BUF_CAP);
+
+        // Sibling isolation + broken header poisoning
+        let err_src = "public class A { public int ok() { return 1; } public int bad() { int y = ; } }\n";
+        let err_tree = parser.parse(err_src.as_bytes(), None).unwrap();
+        let err_root = err_tree.root_node();
+        let mut ecur = err_root.walk();
+        let cls_a = err_root
+            .children(&mut ecur)
+            .find(|n| n.kind() == "class_declaration")
+            .unwrap();
+        let body_a = cls_a.child_by_field_name("body").unwrap();
+        let mut bcur = body_a.walk();
+        let methods: Vec<_> = body_a
+            .children(&mut bcur)
+            .filter(|n| n.kind() == "method_declaration")
+            .collect();
+        assert_eq!(methods.len(), 2);
+        assert!(compute_java_ast_v2(methods[0], err_src.as_bytes(), &JavaAstContext::default()).is_ok());
+        assert!(compute_java_ast_v2(methods[1], err_src.as_bytes(), &JavaAstContext::default()).is_err());
+
+        let hdr_err_src = "public class Broken extends { public int ok() { return 1; } }\n";
+        let hdr_tree = parser.parse(hdr_err_src.as_bytes(), None).unwrap();
+        let hdr_root = hdr_tree.root_node();
+        let mut hcur = hdr_root.walk();
+        let cls_b = hdr_root
+            .children(&mut hcur)
+            .find(|n| n.kind() == "class_declaration")
+            .unwrap();
+        let body_b = cls_b.child_by_field_name("body").unwrap();
+        let mut hbcur = body_b.walk();
+        let ok_in_broken = body_b
+            .children(&mut hbcur)
+            .find(|n| n.kind() == "method_declaration")
+            .unwrap();
+        assert!(compute_java_ast_v2(ok_in_broken, hdr_err_src.as_bytes(), &JavaAstContext::default()).is_err());
     }
 }

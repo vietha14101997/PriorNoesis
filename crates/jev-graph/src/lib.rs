@@ -3,7 +3,8 @@
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 pub mod ast_v2;
 pub mod csr;
@@ -13,6 +14,8 @@ pub mod go_ir;
 pub mod go_lang;
 pub mod ir;
 pub mod ir_cache;
+#[cfg(feature = "lang-java")]
+pub mod java_lang;
 pub mod lang_registry;
 pub mod leiden;
 pub mod mmap_view;

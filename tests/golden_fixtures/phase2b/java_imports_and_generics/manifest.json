@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_java_imports_and_generics",
+  "languages": [
+    "java"
+  ],
+  "source_files": {
+    "src/main/java/com/acme/imp/String.java": "4a445ff0e94562c4fc65d4b39f40251f13e517d18661a9f617a248e6703f9160",
+    "src/main/java/com/acme/imp/UtilA.java": "79648b67b701021d428d5cf2f7e176ce00404acedfeeb40607d7f64b07a1f7f7",
+    "src/main/java/com/acme/imp/UtilB.java": "15ac8b25a87d7ef7e4a6ea69bfbb2258ec81384023c9e58ef8f69d6a245e1e6a",
+    "src/main/java/com/acme/use/Consumer.java": "e586178b0d34d2b38694e4558eb09d12f96994d07a84e145327bd71ad5955b9f"
+  },
+  "ground_truth_sha256": "a2dc8a266241890094a520b99f3cdea634478915788e6bdfedbd06fde7c11047"
+}

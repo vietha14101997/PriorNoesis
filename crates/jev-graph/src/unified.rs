@@ -11,11 +11,14 @@ use std::path::Path;
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 use crate::ast_v2::{ast_v2_metadata_compatible, AST_V2_NORMALIZER_VER};
 #[cfg(feature = "lang-go")]
 use crate::ast_v2::GO_GRAMMAR_EPOCH;
+#[cfg(feature = "lang-java")]
+use crate::ast_v2::JAVA_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-javascript")]
 use crate::ast_v2::JAVASCRIPT_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-python")]
@@ -28,11 +31,14 @@ use crate::ast_v2::TYPESCRIPT_GRAMMAR_EPOCH;
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 use crate::ir::IrIdentityStability;
 #[cfg(feature = "lang-go")]
 use crate::go_lang::{GoFileExtraction, GoParseStatus};
+#[cfg(feature = "lang-java")]
+use crate::java_lang::{JavaFileExtraction, JavaParseStatus};
 #[cfg(feature = "lang-python")]
 use crate::python::{
     extract_python_file, IdentityStability, ParseStatus, PythonFileExtraction, PythonSymbol,
@@ -46,7 +52,8 @@ use crate::ts_js::{extract_ts_js_file, TsJsFileExtraction, TsJsParseStatus};
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 use std::collections::HashMap;
 #[cfg(any(
@@ -54,7 +61,8 @@ use std::collections::HashMap;
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 use std::sync::{Arc, RwLock};
 
@@ -66,6 +74,8 @@ type TsJsExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<TsJsFileExtrac
 type RustExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<RustFileExtraction>>>;
 #[cfg(feature = "lang-go")]
 type GoExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<GoFileExtraction>>>;
+#[cfg(feature = "lang-java")]
+type JavaExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<JavaFileExtraction>>>;
 
 /// Unified Symbol & Anchor Resolver (Phase 2A.2 + Phase 2A.5):
 /// - Routes Python `.py`/`.pyi`, TS/TSX `.ts`/`.tsx`/`.mts`/`.cts`/`.d.ts`, JS/JSX `.js`/`.jsx`/`.mjs`/`.cjs`,
@@ -85,6 +95,8 @@ pub struct UnifiedSymbolResolver {
     rust_cache: RustExtractionCache,
     #[cfg(feature = "lang-go")]
     go_cache: GoExtractionCache,
+    #[cfg(feature = "lang-java")]
+    java_cache: JavaExtractionCache,
 }
 
 impl Default for UnifiedSymbolResolver {
@@ -105,6 +117,8 @@ impl UnifiedSymbolResolver {
             rust_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-go")]
             go_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-java")]
+            java_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -119,6 +133,8 @@ impl UnifiedSymbolResolver {
             rust_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-go")]
             go_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-java")]
+            java_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -154,6 +170,10 @@ impl UnifiedSymbolResolver {
         rel_path.trim().to_ascii_lowercase().ends_with(".go")
     }
 
+    pub fn is_java_path(rel_path: &str) -> bool {
+        rel_path.trim().to_ascii_lowercase().ends_with(".java")
+    }
+
     pub fn expected_ast_v2_lang_for_path(rel_path: &str) -> Option<&'static str> {
         if Self::is_python_path(rel_path) {
             Some("python")
@@ -166,7 +186,26 @@ impl UnifiedSymbolResolver {
         } else if Self::is_go_path(rel_path) {
             Some("go")
         } else {
+            // Note (Phase 2B.2 Checkpoint J-A): LanguageId::Java remains
+            // GrammarRegisteredAdapterPending until J-B, so public registry-aligned
+            // expected_ast_v2_lang_for_path keeps returning None for `.java`.
             None
+        }
+    }
+
+    #[cfg(any(
+        feature = "lang-python",
+        feature = "lang-typescript",
+        feature = "lang-javascript",
+        feature = "lang-rust",
+        feature = "lang-go",
+        feature = "lang-java"
+    ))]
+    fn resolver_ast_v2_lang_for_path(rel_path: &str) -> Option<&'static str> {
+        if Self::is_java_path(rel_path) {
+            Some("java")
+        } else {
+            Self::expected_ast_v2_lang_for_path(rel_path)
         }
     }
 
@@ -245,6 +284,25 @@ impl UnifiedSymbolResolver {
         }
         ext
     }
+
+    #[cfg(feature = "lang-java")]
+    fn extract_java_cached(&self, rel_path: &str, source_bytes: &[u8]) -> Arc<JavaFileExtraction> {
+        let digest: [u8; 32] = *blake3::hash(source_bytes).as_bytes();
+        let key = (rel_path.to_string(), digest);
+        if let Ok(guard) = self.java_cache.read() {
+            if let Some(hit) = guard.get(&key) {
+                return Arc::clone(hit);
+            }
+        }
+        let ext = Arc::new(crate::java_lang::extract_java_file(rel_path, source_bytes));
+        if let Ok(mut guard) = self.java_cache.write() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&ext));
+        }
+        ext
+    }
 }
 
 #[cfg(feature = "lang-python")]
@@ -262,7 +320,8 @@ enum PythonMatch<'a> {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn normalize_rel_path(p: &str) -> String {
     p.trim()
@@ -275,7 +334,8 @@ fn normalize_rel_path(p: &str) -> String {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 #[derive(Clone, Copy)]
 struct NonPySymbolRef<'a> {
@@ -300,7 +360,8 @@ struct NonPySymbolRef<'a> {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 enum NonPyMatch<'a> {
     UniqueDurable(NonPySymbolRef<'a>),
@@ -315,7 +376,8 @@ enum NonPyMatch<'a> {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn finalize_nonpy_matches<'a>(
     parse_ok: bool,
@@ -349,7 +411,8 @@ fn finalize_nonpy_matches<'a>(
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn match_nonpy_by_canonical_key<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -395,7 +458,15 @@ fn match_nonpy_by_canonical_key<'a>(
             sym.name == ck.name
                 && sym.container == ck.container.as_deref()
                 && sym.kind == ck.kind
-                && (ck.sig_hash.is_none() || sym.key.sig_hash == ck.sig_hash)
+                && (ck.sig_hash.is_none()
+                    || sym.key.sig_hash == ck.sig_hash
+                    || (sym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
+                        && sym
+                            .key
+                            .sig_hash
+                            .as_deref()
+                            .and_then(|sh| sh.split_once('_').map(|(base, _)| base))
+                            == ck.sig_hash.as_deref()))
         })
         .collect();
     finalize_nonpy_matches(parse_ok, matches)
@@ -405,7 +476,8 @@ fn match_nonpy_by_canonical_key<'a>(
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn match_nonpy_by_hint<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -446,7 +518,8 @@ fn match_nonpy_by_hint<'a>(
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn is_brace_legacy_ext(rel_path: &str) -> bool {
     let ext = Path::new(rel_path)
@@ -477,7 +550,8 @@ fn is_brace_legacy_ext(rel_path: &str) -> bool {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn strip_c_style_comments_with_orig_map(source: &str) -> (String, Vec<Option<usize>>) {
     let bytes = source.as_bytes();
@@ -540,7 +614,8 @@ fn strip_c_style_comments_with_orig_map(source: &str) -> (String, Vec<Option<usi
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn is_ascii_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -550,7 +625,8 @@ fn is_ascii_word(b: u8) -> bool {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn is_regex_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
@@ -560,7 +636,8 @@ fn is_regex_ascii_ws(b: u8) -> bool {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn skip_regex_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && is_regex_ascii_ws(bytes[i]) {
@@ -573,7 +650,8 @@ fn skip_regex_ws(bytes: &[u8], mut i: usize) -> usize {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn match_kw_ws(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
     if bytes.get(i..i + kw.len()) == Some(kw) {
@@ -589,7 +667,8 @@ fn match_kw_ws(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn find_pat1(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
@@ -639,7 +718,8 @@ fn find_pat1(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn find_pat2(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
@@ -681,7 +761,8 @@ fn find_pat2(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn find_pat3(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     let bytes = cleaned.as_bytes();
@@ -760,7 +841,8 @@ fn find_pat3(cleaned: &str, leaf: &str) -> Option<(usize, usize)> {
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize)> {
     let leaf = symbol.rsplit('.').next().unwrap_or("");
@@ -825,7 +907,8 @@ fn replay_brace_legacy_span(cleaned: &str, symbol: &str) -> Option<(usize, usize
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
-    feature = "lang-go"
+    feature = "lang-go",
+    feature = "lang-java"
 ))]
 fn prove_brace_legacy_same_target(
     source_bytes: &[u8],
@@ -1048,7 +1131,8 @@ impl UnifiedSymbolResolver {
         feature = "lang-typescript",
         feature = "lang-javascript",
         feature = "lang-rust",
-        feature = "lang-go"
+        feature = "lang-go",
+        feature = "lang-java"
     ))]
     fn with_nonpy_symbols<R>(
         &self,
@@ -1160,6 +1244,32 @@ impl UnifiedSymbolResolver {
                 .collect();
             return Some(f(ext.parse_status == GoParseStatus::Ok, &refs));
         }
+        #[cfg(feature = "lang-java")]
+        if Self::is_java_path(rel_path) {
+            let ext = self.extract_java_cached(rel_path, source_bytes);
+            let refs: Vec<NonPySymbolRef<'_>> = ext
+                .symbols
+                .iter()
+                .map(|s| NonPySymbolRef {
+                    key: &s.key,
+                    name: &s.name,
+                    container: s.container.as_deref(),
+                    qualified_name: &s.qualified_name,
+                    kind: &s.kind,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    header_start_byte: s.header_start_byte,
+                    decl_end_byte: s.decl_end_byte,
+                    stmt_end_byte: s.stmt_end_byte,
+                    name_start_byte: s.name_start_byte,
+                    name_end_byte: s.name_end_byte,
+                    identity_stability: s.identity_stability,
+                    has_parse_error: s.has_parse_error,
+                    fingerprint: s.fingerprint.as_ref(),
+                })
+                .collect();
+            return Some(f(ext.parse_status == JavaParseStatus::Ok, &refs));
+        }
         let _ = (rel_path, source_bytes, f);
         None
     }
@@ -1212,12 +1322,14 @@ impl SymbolResolver for UnifiedSymbolResolver {
             feature = "lang-typescript",
             feature = "lang-javascript",
             feature = "lang-rust",
-            feature = "lang-go"
+            feature = "lang-go",
+            feature = "lang-java"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
             || Self::is_rust_path(&key.rel_path)
             || Self::is_go_path(&key.rel_path)
+            || Self::is_java_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1303,12 +1415,14 @@ impl SymbolResolver for UnifiedSymbolResolver {
             feature = "lang-typescript",
             feature = "lang-javascript",
             feature = "lang-rust",
-            feature = "lang-go"
+            feature = "lang-go",
+            feature = "lang-java"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
             || Self::is_rust_path(&key.rel_path)
             || Self::is_go_path(&key.rel_path)
+            || Self::is_java_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1427,7 +1541,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-typescript",
             feature = "lang-javascript",
             feature = "lang-rust",
-            feature = "lang-go"
+            feature = "lang-go",
+            feature = "lang-java"
         ))]
         if let Some(res) = self.with_nonpy_symbols(rel_path, source_bytes, |parse_ok, syms| {
             let matched = if cleaned.contains("::")
@@ -1517,6 +1632,24 @@ impl AnchorResolver for UnifiedSymbolResolver {
 
         if let Some(saved_v2) = input.fp_v2_ast.map(str::trim).filter(|s| !s.is_empty()) {
             // Priority 5: Enforce AST-v2 version compatibility + expected path language on read (no silent downgrade).
+            #[cfg(any(
+                feature = "lang-python",
+                feature = "lang-typescript",
+                feature = "lang-javascript",
+                feature = "lang-rust",
+                feature = "lang-go",
+                feature = "lang-java"
+            ))]
+            let lang_matches_path = Self::resolver_ast_v2_lang_for_path(input.rel_path)
+                .is_some_and(|exp| saved_v2.starts_with(&format!("ast-v2:{exp}:")));
+            #[cfg(not(any(
+                feature = "lang-python",
+                feature = "lang-typescript",
+                feature = "lang-javascript",
+                feature = "lang-rust",
+                feature = "lang-go",
+                feature = "lang-java"
+            )))]
             let lang_matches_path = Self::expected_ast_v2_lang_for_path(input.rel_path)
                 .is_some_and(|exp| saved_v2.starts_with(&format!("ast-v2:{exp}:")));
             if !lang_matches_path || !self.is_ast_v2_compatible(saved_v2) {
@@ -1579,7 +1712,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 feature = "lang-typescript",
                 feature = "lang-javascript",
                 feature = "lang-rust",
-                feature = "lang-go"
+                feature = "lang-go",
+                feature = "lang-java"
             ))]
             if let Some(res) =
                 self.with_nonpy_symbols(input.rel_path, source_bytes, |parse_ok, syms| {
@@ -1730,17 +1864,19 @@ impl AnchorResolver for UnifiedSymbolResolver {
             };
         }
 
-        // Priority 2b: Legacy TS/JS/Rust anchor verification + R1 exact-byte-offset same-target proof.
+        // Priority 2b: Legacy TS/JS/Rust/Go/Java anchor verification + R1 exact-byte-offset same-target proof.
         #[cfg(any(
             feature = "lang-typescript",
             feature = "lang-javascript",
             feature = "lang-rust",
-            feature = "lang-go"
+            feature = "lang-go",
+            feature = "lang-java"
         ))]
         if (Self::is_typescript_path(input.rel_path)
             || Self::is_javascript_path(input.rel_path)
             || Self::is_rust_path(input.rel_path)
-            || Self::is_go_path(input.rel_path))
+            || Self::is_go_path(input.rel_path)
+            || Self::is_java_path(input.rel_path))
             && (input.canonical_key.is_some()
                 || input
                     .symbol_name
@@ -1879,7 +2015,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-typescript",
             feature = "lang-javascript",
             feature = "lang-rust",
-            feature = "lang-go"
+            feature = "lang-go",
+            feature = "lang-java"
         ))]
         {
             #[cfg(feature = "lang-python")]
@@ -1927,6 +2064,15 @@ impl AnchorResolver for UnifiedSymbolResolver {
             ) {
                 return true;
             }
+            #[cfg(feature = "lang-java")]
+            if ast_v2_metadata_compatible(
+                raw_fp_v2,
+                "java",
+                AST_V2_NORMALIZER_VER,
+                JAVA_GRAMMAR_EPOCH,
+            ) {
+                return true;
+            }
             let _ = raw_fp_v2;
             false
         }
@@ -1935,7 +2081,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-typescript",
             feature = "lang-javascript",
             feature = "lang-rust",
-            feature = "lang-go"
+            feature = "lang-go",
+            feature = "lang-java"
         )))]
         {
             let _ = raw_fp_v2;
@@ -2022,11 +2169,12 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-typescript",
             feature = "lang-javascript",
             feature = "lang-rust",
-            feature = "lang-go"
+            feature = "lang-go",
+            feature = "lang-java"
         ))]
         if !Self::is_python_path(candidate_rel_path) {
             if let Some(saved_v2) = input.fp_v2_ast.map(str::trim).filter(|s| !s.is_empty()) {
-                let lang_matches_path = Self::expected_ast_v2_lang_for_path(candidate_rel_path)
+                let lang_matches_path = Self::resolver_ast_v2_lang_for_path(candidate_rel_path)
                     .is_some_and(|exp| saved_v2.starts_with(&format!("ast-v2:{exp}:")));
                 if !lang_matches_path || !self.is_ast_v2_compatible(saved_v2) {
                     return None;
@@ -2298,6 +2446,87 @@ mod isolated_feature_runtime_tests {
                     fp_v2_ast: Some("ast-v2:rust:1:1:00000000000000000000000000000000"),
                 },
                 rs_src,
+            );
+            assert_eq!(ver.state, AnchorState::VerificationUnavailable);
+            assert!(ver.upgrade.is_none());
+        }
+    }
+
+    #[test]
+    fn p2b2_ja_isolated_java_feature_runtime() {
+        let resolver = UnifiedSymbolResolver::new();
+        let java_src = b"package p;\npublic class Demo {\n  public int add(int x) { return x + 1; }\n}\n";
+        let java_ctor_src = b"package p;\npublic class Demo {\n  public Demo() {}\n}\n";
+
+        if cfg!(feature = "lang-java") {
+            let spec = resolver
+                .build_anchor_from_bytes("Demo.java", java_src, Some("Demo.add"))
+                .expect("java enabled");
+            let fp_v2 = spec.fp_v2_ast.as_deref().unwrap();
+            assert!(fp_v2.starts_with("ast-v2:java:1:1:"));
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "Demo.java",
+                    symbol_name: Some("Demo.add"),
+                    canonical_key: spec.canonical_key.as_deref(),
+                    signature_hash: spec.signature_hash.as_deref(),
+                    fp_v1_legacy: spec.fp_v1_legacy.as_deref(),
+                    fp_v2_ast: Some(fp_v2),
+                },
+                java_src,
+            );
+            assert_eq!(ver.state, AnchorState::AnchorUnchanged);
+
+            // R1 legacy class upgrade (unique leaf name, brace_symbol_fingerprint matches `class Demo`)
+            let legacy_cls_fp = jev_symbol::legacy_v1::brace_symbol_fingerprint(
+                std::str::from_utf8(java_src).unwrap(),
+                "Demo",
+            )
+            .unwrap();
+            let upg = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "Demo.java",
+                    symbol_name: Some("Demo"),
+                    canonical_key: None,
+                    signature_hash: None,
+                    fp_v1_legacy: Some(&legacy_cls_fp),
+                    fp_v2_ast: None,
+                },
+                java_src,
+            );
+            assert_eq!(upg.state, AnchorState::AnchorUnchanged);
+            assert!(upg.upgrade.is_some());
+
+            // R1 fail closed when class has explicit constructor (non-unique leaf name `Demo`)
+            let legacy_ctor_cls_fp = jev_symbol::legacy_v1::brace_symbol_fingerprint(
+                std::str::from_utf8(java_ctor_src).unwrap(),
+                "Demo",
+            )
+            .unwrap();
+            let fail_ambig = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "Demo.java",
+                    symbol_name: Some("Demo"),
+                    canonical_key: None,
+                    signature_hash: None,
+                    fp_v1_legacy: Some(&legacy_ctor_cls_fp),
+                    fp_v2_ast: None,
+                },
+                java_ctor_src,
+            );
+            assert_eq!(fail_ambig.state, AnchorState::AmbiguousTarget);
+            assert!(fail_ambig.upgrade.is_none());
+        } else {
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "Demo.java",
+                    symbol_name: Some("Demo.add"),
+                    canonical_key: Some("Demo.java::Demo.add#method#0123456789abcdef"),
+                    signature_hash: Some("0123456789abcdef"),
+                    fp_v1_legacy: None,
+                    fp_v2_ast: Some("ast-v2:java:1:1:00000000000000000000000000000000"),
+                },
+                java_src,
             );
             assert_eq!(ver.state, AnchorState::VerificationUnavailable);
             assert!(ver.upgrade.is_none());

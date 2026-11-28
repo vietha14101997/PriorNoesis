@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_java_multimodule_jpms",
+  "languages": [
+    "java"
+  ],
+  "source_files": {
+    "mod-a/src/main/java/com/acme/moda/api/PublicApi.java": "abc913d278464eaa4286667d91b54510afe7c7af9bd12bcd369b38898473dc82",
+    "mod-a/src/main/java/com/acme/moda/internal/HiddenImpl.java": "bef472bf4035eb269bf3abaa662641ae38a200d4da3d3185ae744588cb2488b8",
+    "mod-a/src/main/java/module-info.java": "dac6e153f09c6e8a47b86a95344462accff255c7e048517b792ed2e232da7fca",
+    "mod-a/src/test/java/com/acme/moda/api/PublicApiTest.java": "9acff6c48d745c563c27537d858db871f01236074c7187ade7e1df078331cc05",
+    "mod-b/src/main/java/com/acme/modb/App.java": "b4af26397cf40b595b7180b703acffcebc46687c2df296b16b1a1b23025716ce",
+    "mod-b/src/main/java/module-info.java": "6f93ba5e36fb1b2c359c3363cc4727b594194acec3a5339ed03fe3ab613edb01",
+    "mod-c/src/main/java/com/acme/modc/Unlinked.java": "10f743f4f129b2ee7706b6591e50ef54da268c515a0b6975d7341af7b58de7ad"
+  },
+  "ground_truth_sha256": "81d97579ff6bc5f73fed2699865b8b0d60e00957508c75d379a4b5a7a9d7f147"
+}

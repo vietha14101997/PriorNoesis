@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_java_core_overloads",
+  "languages": [
+    "java"
+  ],
+  "source_files": {
+    "src/main/java/com/acme/core/Collisions.java": "76cffb666efb428c13af1c18a7e7eadc0b51fbedf5b66d7bb88e9ee312f45cc6",
+    "src/main/java/com/acme/core/Overloads.java": "0a31ecdd1250c9722f0d089b37420d17ace3943e087ce5b34877ff70376de1dc",
+    "src/main/java/com/acme/core/PartialError.java": "404944ad65506b610a7097b98e31475b90c2ead787caf929e4efcf30c68cf513",
+    "src/main/java/com/acme/core/PointRecord.java": "0a21d61ff9155ee84bddd61e7acb79b471af9f3e0aac71e698ebea7c8400ebdd"
+  },
+  "ground_truth_sha256": "2aec5aa468c93d57f48ac14bacc8aee3225ec6445d42d7be6d65018dc4a818df"
+}

@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "fixture_name": "phase2b_java_imports_and_generics",
+  "checkpoint_ja_symbols": [
+    {
+      "canonical_key": "src/main/java/com/acme/imp/String.java::String#class",
+      "container": null,
+      "name": "String",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/imp/UtilA.java::UtilA#class",
+      "container": null,
+      "name": "UtilA",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/imp/UtilA.java::UtilA.helper#method#7093d295a4b85ae3",
+      "container": "UtilA",
+      "name": "helper",
+      "kind": "method",
+      "full_sig": "params:(int)",
+      "sig_hash": "7093d295a4b85ae3",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/imp/UtilB.java::UtilB#class",
+      "container": null,
+      "name": "UtilB",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/imp/UtilB.java::UtilB.helper#method#7093d295a4b85ae3",
+      "container": "UtilB",
+      "name": "helper",
+      "kind": "method",
+      "full_sig": "params:(int)",
+      "sig_hash": "7093d295a4b85ae3",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/use/Consumer.java::Consumer#class",
+      "container": null,
+      "name": "Consumer",
+      "kind": "class",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/use/Consumer.java::Consumer.ambiguousName#field",
+      "container": "Consumer",
+      "name": "ambiguousName",
+      "kind": "field",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/use/Consumer.java::Consumer.blockedWildcard#field",
+      "container": "Consumer",
+      "name": "blockedWildcard",
+      "kind": "field",
+      "full_sig": null,
+      "sig_hash": null,
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/use/Consumer.java::Consumer.callHelper#method#4346a6c95410169c",
+      "container": "Consumer",
+      "name": "callHelper",
+      "kind": "method",
+      "full_sig": "params:()",
+      "sig_hash": "4346a6c95410169c",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    },
+    {
+      "canonical_key": "src/main/java/com/acme/use/Consumer.java::Consumer.close#method#4346a6c95410169c",
+      "container": "Consumer",
+      "name": "close",
+      "kind": "method",
+      "full_sig": "params:()",
+      "sig_hash": "4346a6c95410169c",
+      "identity_stability": "durable_canonical",
+      "is_varargs": false,
+      "erased_collision_detected": false,
+      "has_parse_error": false
+    }
+  ],
+  "consumer_imports": [
+    {
+      "raw_path": "com.acme.imp",
+      "is_static": false,
+      "is_wildcard": true
+    },
+    {
+      "raw_path": "ext.unknown",
+      "is_static": false,
+      "is_wildcard": true
+    },
+    {
+      "raw_path": "com.acme.imp.UtilA",
+      "is_static": true,
+      "is_wildcard": true
+    },
+    {
+      "raw_path": "com.acme.imp.UtilB",
+      "is_static": true,
+      "is_wildcard": true
+    }
+  ],
+  "checkpoint_jb_controls": [
+    {
+      "id": "D4_java_lang_ondemand_conflict",
+      "site": "src/main/java/com/acme/use/Consumer.java",
+      "rule": "String conflicts between implicit java.lang.* and com.acme.imp.* -> fail closed"
+    },
+    {
+      "id": "unknown_wildcard_blocking",
+      "site": "src/main/java/com/acme/use/Consumer.java",
+      "rule": "ext.unknown.* blocks local uniqueness for UnknownType"
+    },
+    {
+      "id": "J-C04_static_import_conflict",
+      "site": "src/main/java/com/acme/use/Consumer.java",
+      "rule": "helper(1) conflicts between static com.acme.imp.UtilA.* and UtilB.* -> AmbiguousTarget"
+    }
+  ]
+}
