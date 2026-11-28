@@ -271,6 +271,12 @@ pub fn scan_workspace_worktree_digest_only(
     Ok(snap.digest)
 }
 
+#[inline]
+fn has_csproj_filename(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() > 7 && b[b.len() - 7..].eq_ignore_ascii_case(b".csproj")
+}
+
 fn is_manifest_file_name(name: &str, enabled_langs_mask: u32) -> bool {
     if matches!(
         name,
@@ -284,7 +290,7 @@ fn is_manifest_file_name(name: &str, enabled_langs_mask: u32) -> bool {
     (enabled_langs_mask & LANG_MASK_CSHARP) != 0
         && (name.eq_ignore_ascii_case("Directory.Build.props")
             || name.eq_ignore_ascii_case("Directory.Build.targets")
-            || (name.len() > 7 && name[name.len() - 7..].eq_ignore_ascii_case(".csproj")))
+            || has_csproj_filename(name))
 }
 
 fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
@@ -374,7 +380,7 @@ fn compute_dirty_sig_v2(
                 .unwrap_or("");
             fname.eq_ignore_ascii_case("Directory.Build.props")
                 || fname.eq_ignore_ascii_case("Directory.Build.targets")
-                || (p.len() > 7 && p[p.len() - 7..].eq_ignore_ascii_case(".csproj"))
+                || has_csproj_filename(fname)
         });
     if (enabled_langs_mask & LANG_MASK_CSHARP) != 0 && has_csharp_inputs {
         h.update(b"csharp-sem-compat\0");
@@ -878,7 +884,7 @@ fn scan_platform_workspace(
             gm_rc == 0 && (gm_st.st_mode & libc::S_IFMT) == libc::S_IFREG
         });
         let dir_has_regular_csproj = entries.iter().any(|(en, c_en)| {
-            if !(en.len() > 7 && en[en.len() - 7..].eq_ignore_ascii_case(".csproj")) {
+            if !has_csproj_filename(en) {
                 return false;
             }
             let mut cs_st: libc::stat = unsafe { std::mem::zeroed() };

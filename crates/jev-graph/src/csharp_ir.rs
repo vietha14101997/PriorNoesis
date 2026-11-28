@@ -1,5 +1,5 @@
 //! Bounded Phase 2B.3 Checkpoint CS-B: C# Graph IR builder, project topology,
-//! cross-file resolution, incremental updates, and CSIRV v1 rkyv cache codec.
+//! cross-file resolution, incremental updates, and CSIRV v2 rkyv cache codec.
 //!
 //! Workspace-root trust boundary (CS-B-C01 / D-CS-B3):
 //! Static analysis inspects manifests only within the analyzed workspace root.
@@ -30,7 +30,7 @@ use crate::scanner::CSHARP_SEMANTICS_COMPAT_VER;
 use crate::{FileCapability, RelationKind};
 
 const CSHARP_IR_CACHE_MAGIC: &[u8; 8] = b"CSIRV\0\0\0";
-const CSHARP_IR_CACHE_FORMAT_VER: u32 = 1;
+const CSHARP_IR_CACHE_FORMAT_VER: u32 = 2;
 const CSHARP_IR_CACHE_HEADER_LEN: usize = 12;
 
 // ============================================================================
@@ -89,11 +89,16 @@ pub struct CsIrTypeRefEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum CsIrArgKind {
-    IntLit(i128),
+    IntLitDecimal(i128),
+    LongLit(i128),
+    UIntLit(u64),
+    ULongLit(u64),
     BoolLit,
     StringLit,
     CharLit,
     FloatLit,
+    DoubleLit,
+    DecimalLit,
     NullLit,
     Ident(String),
     Unknown,
@@ -137,6 +142,7 @@ pub struct CsIrAuxExtraction {
     pub calls: Vec<CsIrCallEvent>,
     pub isolated_ranges: Vec<(usize, usize)>,
     pub incomplete_using_context: bool,
+    pub has_incomplete_global_using: bool,
     pub has_conditional_or_malformed_types: bool,
     pub csb_provider_fp: String,
     pub csb_file_resolution_fp: String,
@@ -308,8 +314,8 @@ fn count_top_level_commas(s: &str) -> usize {
 
 fn parse_receiver_chain(node: Node<'_>, src: &[u8]) -> CsIrReceiverKind {
     match node.kind() {
-        "this_expression" => CsIrReceiverKind::This,
-        "base_expression" => CsIrReceiverKind::Base,
+        "this_expression" | "this" => CsIrReceiverKind::This,
+        "base_expression" | "base" => CsIrReceiverKind::Base,
         "identifier" => CsIrReceiverKind::Ident(node_text(node, src)),
         "alias_qualified_name" => CsIrReceiverKind::GlobalQualified,
         "object_creation_expression" => {
@@ -358,33 +364,61 @@ fn parse_receiver_chain(node: Node<'_>, src: &[u8]) -> CsIrReceiverKind {
     }
 }
 
+fn parse_decimal_int_literal(raw: &str) -> Option<(i128, bool, bool)> {
+    let s = raw.trim();
+    if s.starts_with("0x") || s.starts_with("0X") || s.starts_with("0b") || s.starts_with("0B") {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (digits, has_u, has_l) = if let Some(d) = lower.strip_suffix("ul").or_else(|| lower.strip_suffix("lu")) {
+        (d, true, true)
+    } else if let Some(d) = lower.strip_suffix('u') {
+        (d, true, false)
+    } else if let Some(d) = lower.strip_suffix('l') {
+        (d, false, true)
+    } else {
+        (lower.as_str(), false, false)
+    };
+    let clean = digits.replace('_', "");
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = clean.parse::<i128>().ok()?;
+    Some((val, has_u, has_l))
+}
+
 fn classify_arg_expr(node: Node<'_>, src: &[u8]) -> CsIrArgKind {
     let k = node.kind();
     let txt = node_text(node, src);
     match k {
-        "integer_literal" => {
-            let clean = txt
-                .trim_end_matches(['u', 'U', 'l', 'L'])
-                .replace('_', "");
-            if let Ok(v) = clean.parse::<i128>() {
-                CsIrArgKind::IntLit(v)
+        "integer_literal" => match parse_decimal_int_literal(&txt) {
+            Some((v, true, true)) => u64::try_from(v).map(CsIrArgKind::ULongLit).unwrap_or(CsIrArgKind::Unknown),
+            Some((v, true, false)) => u64::try_from(v).map(CsIrArgKind::UIntLit).unwrap_or(CsIrArgKind::Unknown),
+            Some((v, false, true)) => CsIrArgKind::LongLit(v),
+            Some((v, false, false)) => CsIrArgKind::IntLitDecimal(v),
+            None => CsIrArgKind::Unknown,
+        },
+        "prefix_unary_expression" => {
+            if let Some(stripped) = txt.strip_prefix('-') {
+                match parse_decimal_int_literal(stripped) {
+                    Some((v, false, true)) => CsIrArgKind::LongLit(-v),
+                    Some((v, false, false)) => CsIrArgKind::IntLitDecimal(-v),
+                    _ => CsIrArgKind::Unknown,
+                }
             } else {
                 CsIrArgKind::Unknown
             }
         }
-        "prefix_unary_expression" => {
-            if let Some(stripped) = txt.strip_prefix('-') {
-                let clean = stripped
-                    .trim()
-                    .trim_end_matches(['u', 'U', 'l', 'L'])
-                    .replace('_', "");
-                if let Ok(v) = clean.parse::<i128>() {
-                    return CsIrArgKind::IntLit(-v);
-                }
+        "real_literal" => {
+            let lower = txt.trim().to_ascii_lowercase();
+            if lower.ends_with('f') {
+                CsIrArgKind::FloatLit
+            } else if lower.ends_with('m') {
+                CsIrArgKind::DecimalLit
+            } else {
+                CsIrArgKind::DoubleLit
             }
-            CsIrArgKind::Unknown
         }
-        "real_literal" => CsIrArgKind::FloatLit,
         "boolean_literal" => CsIrArgKind::BoolLit,
         "string_literal" | "interpolated_string_expression" | "verbatim_string_literal" => {
             CsIrArgKind::StringLit
@@ -501,6 +535,10 @@ fn walk_aux(
         "using_directive" => {
             if isolated || node.has_error() {
                 aux.incomplete_using_context = true;
+                let text = node_text(node, src);
+                if text.starts_with("global") || text.contains("global ") {
+                    aux.has_incomplete_global_using = true;
+                }
             } else {
                 let text = node_text(node, src);
                 let is_global = text.starts_with("global ");
@@ -974,6 +1012,7 @@ fn extract_csb_aux(
     ph.update(extract.resolution_fp.as_bytes());
     ph.update(&[
         aux.incomplete_using_context as u8,
+        aux.has_incomplete_global_using as u8,
         aux.has_conditional_or_malformed_types as u8,
     ]);
     for u in &aux.usings {
@@ -1071,6 +1110,12 @@ struct CsProjectTopology {
     topology_fp: String,
 }
 
+#[inline]
+fn has_csproj_filename(fname: &str) -> bool {
+    let b = fname.as_bytes();
+    b.len() > 7 && b[b.len() - 7..].eq_ignore_ascii_case(b".csproj")
+}
+
 pub(crate) fn is_csharp_manifest_rel_path(rel_path: &str) -> bool {
     let norm = normalize_csharp_rel_path(rel_path);
     let file_name = Path::new(&norm)
@@ -1079,7 +1124,7 @@ pub(crate) fn is_csharp_manifest_rel_path(rel_path: &str) -> bool {
         .unwrap_or("");
     file_name.eq_ignore_ascii_case("Directory.Build.props")
         || file_name.eq_ignore_ascii_case("Directory.Build.targets")
-        || (norm.len() > 7 && norm[norm.len() - 7..].eq_ignore_ascii_case(".csproj"))
+        || has_csproj_filename(file_name)
 }
 
 pub(crate) fn is_csharp_bin_or_obj_rel_path(
@@ -1100,7 +1145,11 @@ pub(crate) fn is_csharp_bin_or_obj_rel_path(
             };
             let has_csproj = all_manifests.keys().any(|m| {
                 let mn = normalize_csharp_rel_path(m);
-                if !(mn.len() > 7 && mn[mn.len() - 7..].eq_ignore_ascii_case(".csproj")) {
+                let m_fname = Path::new(&mn)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if !has_csproj_filename(m_fname) {
                     return false;
                 }
                 let mdir = Path::new(&mn)
@@ -1117,44 +1166,6 @@ pub(crate) fn is_csharp_bin_or_obj_rel_path(
     false
 }
 
-fn strip_xml_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        if let Some(end) = rest[start + 4..].find("-->") {
-            rest = &rest[start + 4 + end + 3..];
-        } else {
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower_attrs = attrs.to_ascii_lowercase();
-    let needle = format!("{}=", name.to_ascii_lowercase());
-    let mut search_from = 0usize;
-    while let Some(pos) = lower_attrs[search_from..].find(&needle) {
-        let abs_pos = search_from + pos;
-        let boundary_ok =
-            abs_pos == 0 || attrs.as_bytes()[abs_pos - 1].is_ascii_whitespace();
-        if boundary_ok {
-            let after_eq = attrs[abs_pos + needle.len()..].trim_start();
-            if let Some(quote) = after_eq.chars().next() {
-                if quote == '"' || quote == '\'' {
-                    if let Some(end_q) = after_eq[1..].find(quote) {
-                        return Some(after_eq[1..1 + end_q].to_string());
-                    }
-                }
-            }
-        }
-        search_from = abs_pos + needle.len();
-    }
-    None
-}
-
 fn has_msbuild_wildcards_or_vars(s: &str) -> bool {
     s.contains('*')
         || s.contains('?')
@@ -1163,11 +1174,117 @@ fn has_msbuild_wildcards_or_vars(s: &str) -> bool {
         || s.contains("%(")
 }
 
+fn is_valid_xml_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn parse_xml_attributes(mut s: &str) -> Result<Vec<(String, String)>, String> {
+    let mut attrs = Vec::new();
+    let mut seen_lower = BTreeSet::new();
+    loop {
+        s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if s.is_empty() {
+            break;
+        }
+        let name_end = s
+            .find(|c: char| c.is_ascii_whitespace() || c == '=')
+            .ok_or_else(|| "malformed XML attribute without '='".to_string())?;
+        let attr_name = &s[..name_end];
+        if !is_valid_xml_name(attr_name) {
+            return Err(format!("invalid XML attribute name `{attr_name}`"));
+        }
+        let lower_name = attr_name.to_ascii_lowercase();
+        if !seen_lower.insert(lower_name) {
+            return Err(format!("duplicate XML attribute `{attr_name}`"));
+        }
+        s = s[name_end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if !s.starts_with('=') {
+            return Err(format!("expected '=' after XML attribute `{attr_name}`"));
+        }
+        s = s[1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let quote = s
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')
+            .ok_or_else(|| format!("expected quoted value for XML attribute `{attr_name}`"))?;
+        s = &s[1..];
+        let end_q = s
+            .find(quote)
+            .ok_or_else(|| format!("unterminated XML attribute `{attr_name}`"))?;
+        let val = &s[..end_q];
+        if val.contains('<') || val.contains('&') {
+            return Err(format!("unsupported '<' or '&' in XML attribute `{attr_name}`"));
+        }
+        attrs.push((attr_name.to_string(), val.to_string()));
+        s = &s[end_q + 1..];
+        if !s.is_empty() && !s.chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
+            return Err(format!("missing whitespace after XML attribute `{attr_name}`"));
+        }
+    }
+    Ok(attrs)
+}
+
+type ParsedXmlStartTag = (String, Vec<(String, String)>, bool);
+
+fn parse_xml_start_tag_body(body: &str) -> Result<ParsedXmlStartTag, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("empty XML tag".to_string());
+    }
+    let (self_closing, core) = if let Some(c) = trimmed.strip_suffix('/') {
+        (true, c.trim_end())
+    } else {
+        (false, trimmed)
+    };
+    let (name, attrs_str) = match core.find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => (&core[..idx], &core[idx..]),
+        None => (core, ""),
+    };
+    if !is_valid_xml_name(name) {
+        return Err(format!("invalid XML tag name `{name}`"));
+    }
+    let attrs = parse_xml_attributes(attrs_str)?;
+    Ok((name.to_string(), attrs, self_closing))
+}
+
+fn find_tag_close_outside_quotes(rest: &str) -> Result<usize, String> {
+    let bytes = rest.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'<' => {
+                return Err("unexpected '<' inside XML tag".to_string());
+            }
+            None if b == b'>' => return Ok(i),
+            None => {}
+        }
+    }
+    Err("unclosed XML tag".to_string())
+}
+
 fn normalize_joined_rel_path(base_dir: &str, rel_ref: &str) -> Option<String> {
-    let cleaned = rel_ref.trim().replace('\\', "/");
-    if cleaned.is_empty() || has_msbuild_wildcards_or_vars(&cleaned) {
+    let trimmed = rel_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(';')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_msbuild_wildcards_or_vars(trimmed)
+    {
         return None;
     }
+    let cleaned = trimmed.replace('\\', "/");
     let mut stack: Vec<&str> = if base_dir.is_empty() {
         Vec::new()
     } else {
@@ -1181,6 +1298,9 @@ fn normalize_joined_rel_path(base_dir: &str, rel_ref: &str) -> Option<String> {
             }
             other => stack.push(other),
         }
+    }
+    if stack.is_empty() {
+        return None;
     }
     Some(stack.join("/"))
 }
@@ -1201,6 +1321,26 @@ fn fail_proj(
         project_references: Vec::new(),
         manifest_fp,
     }
+}
+
+fn is_allowed_csproj_sdk(sdk: &str) -> bool {
+    matches!(
+        sdk.trim().to_ascii_lowercase().as_str(),
+        "microsoft.net.sdk"
+            | "microsoft.net.sdk.web"
+            | "microsoft.net.sdk.worker"
+            | "microsoft.net.sdk.razor"
+            | "microsoft.net.sdk.blazorwebassembly"
+    )
+}
+
+#[derive(Debug, Clone)]
+enum XmlCtx {
+    Project,
+    PropertyGroup,
+    PropertyLeaf(String, String),
+    ItemGroup,
+    ItemLeaf(String),
 }
 
 fn parse_csproj_manifest(
@@ -1237,241 +1377,338 @@ fn parse_csproj_manifest(
         );
     };
 
-    let text = strip_xml_comments(raw_text);
-    let mut saw_sdk_project = false;
-    let mut enable_default_compile_items = true;
+    let mut rest = raw_text.strip_prefix('\u{FEFF}').unwrap_or(raw_text);
+    let mut saw_root = false;
+    let mut finished_root = false;
+    let mut saw_xml_decl = false;
+    let mut enable_default_compile_items: Option<bool> = None;
     let mut compile_includes: Vec<String> = Vec::new();
     let mut compile_removes: Vec<String> = Vec::new();
     let mut seen_includes: BTreeSet<String> = BTreeSet::new();
+    let mut seen_removes: BTreeSet<String> = BTreeSet::new();
     let mut project_references: Vec<String> = Vec::new();
+    let mut seen_proj_refs: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<XmlCtx> = Vec::new();
 
-    let mut rest = text.as_str();
-    while let Some(lt) = rest.find('<') {
-        rest = &rest[lt + 1..];
-        let Some(gt) = rest.find('>') else {
-            return fail_proj(
-                norm_csproj,
-                project_dir,
-                CsProjectStatus::UnsupportedUnbounded("malformed XML in .csproj".to_string()),
-                manifest_fp,
-            );
-        };
-        let tag_body = rest[..gt].trim();
-        rest = &rest[gt + 1..];
-        if tag_body.starts_with('?') || tag_body.starts_with('/') || tag_body.starts_with('!') {
-            continue;
-        }
-        let self_closing = tag_body.ends_with('/');
-        let tag_clean = tag_body.trim_end_matches('/').trim();
-        let (tag_name, attrs) = match tag_clean.find(char::is_whitespace) {
-            Some(idx) => (&tag_clean[..idx], tag_clean[idx..].trim()),
-            None => (tag_clean, ""),
-        };
+    let fail = |msg: String| {
+        fail_proj(
+            norm_csproj.clone(),
+            project_dir.clone(),
+            CsProjectStatus::UnsupportedUnbounded(msg),
+            manifest_fp.clone(),
+        )
+    };
 
-        if extract_xml_attr(attrs, "Condition").is_some() {
-            return fail_proj(
-                norm_csproj,
-                project_dir,
-                CsProjectStatus::UnsupportedUnbounded(format!(
-                    "conditional MSBuild element <{tag_name}> unsupported"
-                )),
-                manifest_fp,
-            );
-        }
-
-        if matches!(
-            tag_name,
-            "Import"
-                | "Choose"
-                | "When"
-                | "Otherwise"
-                | "Target"
-                | "UsingTask"
-                | "TargetFrameworks"
-                | "Using"
-                | "DefaultItemExcludes"
-        ) {
-            return fail_proj(
-                norm_csproj,
-                project_dir,
-                CsProjectStatus::UnsupportedUnbounded(format!(
-                    "unsupported MSBuild element <{tag_name}>"
-                )),
-                manifest_fp,
-            );
-        }
-
-        match tag_name {
-            "Project" => {
-                if let Some(sdk) = extract_xml_attr(attrs, "Sdk") {
-                    if sdk.to_ascii_lowercase().starts_with("microsoft.net.sdk") {
-                        saw_sdk_project = true;
-                    } else {
-                        return fail_proj(
-                            norm_csproj,
-                            project_dir,
-                            CsProjectStatus::UnsupportedUnbounded(format!(
-                                "unsupported Project Sdk=\"{sdk}\""
-                            )),
-                            manifest_fp,
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            let text_seg = &rest[..lt];
+            if text_seg.contains('&') {
+                return fail("XML entity references unsupported in .csproj".to_string());
+            }
+            if !text_seg.trim().is_empty() {
+                match stack.last_mut() {
+                    Some(XmlCtx::PropertyLeaf(_, buf)) => buf.push_str(text_seg),
+                    _ => {
+                        return fail(
+                            "unexpected non-whitespace XML text outside allowed property element"
+                                .to_string(),
                         );
                     }
                 }
             }
-            "EnableDefaultCompileItems" | "EnableDefaultItems" => {
+            rest = &rest[lt + 1..];
+            if rest.starts_with("!--") {
+                let comment_body = &rest[3..];
+                let Some(end_c) = comment_body.find("-->") else {
+                    return fail("unclosed XML comment in .csproj".to_string());
+                };
+                if comment_body[..end_c].contains("--") {
+                    return fail("invalid '--' inside XML comment in .csproj".to_string());
+                }
+                rest = &comment_body[end_c + 3..];
+                continue;
+            }
+            if rest.starts_with("![CDATA[") || rest.starts_with('!') {
+                return fail("unsupported XML CDATA/DOCTYPE/declaration in .csproj".to_string());
+            }
+            if rest.starts_with('?') {
+                let Some(end_pi) = rest[1..].find("?>") else {
+                    return fail("unclosed XML processing instruction in .csproj".to_string());
+                };
+                let pi_body = rest[1..1 + end_pi].trim();
+                if saw_root || saw_xml_decl || !pi_body.starts_with("xml") {
+                    return fail("unsupported XML processing instruction in .csproj".to_string());
+                }
+                saw_xml_decl = true;
+                rest = &rest[1 + end_pi + 2..];
+                continue;
+            }
+            if rest.starts_with('/') {
+                let Some(gt) = rest[1..].find('>') else {
+                    return fail("unclosed XML closing tag in .csproj".to_string());
+                };
+                let close_name = rest[1..1 + gt].trim();
+                rest = &rest[1 + gt + 1..];
+                let Some(ctx) = stack.pop() else {
+                    return fail(format!("unexpected closing tag </{close_name}>"));
+                };
+                let expected_name = match &ctx {
+                    XmlCtx::Project => "Project",
+                    XmlCtx::PropertyGroup => "PropertyGroup",
+                    XmlCtx::PropertyLeaf(n, _) => n.as_str(),
+                    XmlCtx::ItemGroup => "ItemGroup",
+                    XmlCtx::ItemLeaf(n) => n.as_str(),
+                };
+                if close_name != expected_name {
+                    return fail(format!(
+                        "mismatched XML closing tag </{close_name}> (expected </{expected_name}>)"
+                    ));
+                }
+                match ctx {
+                    XmlCtx::Project => finished_root = true,
+                    XmlCtx::PropertyLeaf(prop_name, buf) => {
+                        let val = buf.trim();
+                        if val.is_empty() || has_msbuild_wildcards_or_vars(val) {
+                            return fail(format!(
+                                "empty or dynamic <{prop_name}> value unsupported"
+                            ));
+                        }
+                        match prop_name.as_str() {
+                            "EnableDefaultCompileItems" | "EnableDefaultItems" => {
+                                let b = if val.eq_ignore_ascii_case("true") {
+                                    true
+                                } else if val.eq_ignore_ascii_case("false") {
+                                    false
+                                } else {
+                                    return fail(format!(
+                                        "unsupported {prop_name} value: {val}"
+                                    ));
+                                };
+                                if let Some(prev) = enable_default_compile_items {
+                                    if prev != b {
+                                        return fail(format!(
+                                            "conflicting {prop_name} values in .csproj"
+                                        ));
+                                    }
+                                }
+                                enable_default_compile_items = Some(b);
+                            }
+                            "TargetFramework" => {
+                                if val.contains(';') {
+                                    return fail("multi-TargetFramework unsupported".to_string());
+                                }
+                            }
+                            "ImplicitUsings" => {
+                                if !(val.eq_ignore_ascii_case("disable")
+                                    || val.eq_ignore_ascii_case("false"))
+                                {
+                                    return fail(format!(
+                                        "ImplicitUsings={val} unsupported (only disable/false allowed)"
+                                    ));
+                                }
+                            }
+                            "OutputType" | "AssemblyName" | "RootNamespace" | "LangVersion"
+                            | "Nullable" => {}
+                            _ => {
+                                return fail(format!(
+                                    "unsupported MSBuild property <{prop_name}>"
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Opening or self-closing tag
+            let gt = match find_tag_close_outside_quotes(rest) {
+                Ok(i) => i,
+                Err(e) => return fail(e),
+            };
+            let tag_body = &rest[..gt];
+            rest = &rest[gt + 1..];
+            let (tag_name, attrs, self_closing) = match parse_xml_start_tag_body(tag_body) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+
+            if finished_root {
+                return fail(format!("unexpected content after </Project>: <{tag_name}>"));
+            }
+
+            if stack.is_empty() {
+                if saw_root || tag_name != "Project" {
+                    return fail(format!("expected root <Project> element, got <{tag_name}>"));
+                }
+                saw_root = true;
+                if attrs.len() != 1 || !attrs[0].0.eq_ignore_ascii_case("Sdk") {
+                    return fail("Project must have only a single Sdk attribute".to_string());
+                }
+                if !is_allowed_csproj_sdk(&attrs[0].1) {
+                    return fail(format!("unsupported Project Sdk=\"{}\"", attrs[0].1));
+                }
                 if self_closing {
-                    return fail_proj(
-                        norm_csproj,
-                        project_dir,
-                        CsProjectStatus::UnsupportedUnbounded(format!("empty <{tag_name}/>")),
-                        manifest_fp,
-                    );
+                    finished_root = true;
+                } else {
+                    stack.push(XmlCtx::Project);
                 }
-                let close_tag = format!("</{tag_name}>");
-                if let Some(close_idx) = rest.find(&close_tag) {
-                    let val = rest[..close_idx].trim();
-                    if val.eq_ignore_ascii_case("true") {
-                        enable_default_compile_items = true;
-                    } else if val.eq_ignore_ascii_case("false") {
-                        enable_default_compile_items = false;
-                    } else {
-                        return fail_proj(
-                            norm_csproj,
-                            project_dir,
-                            CsProjectStatus::UnsupportedUnbounded(format!(
-                                "unsupported {tag_name} value: {val}"
-                            )),
-                            manifest_fp,
-                        );
-                    }
-                }
+                continue;
             }
-            "Compile" => {
-                if extract_xml_attr(attrs, "Update").is_some()
-                    || extract_xml_attr(attrs, "Exclude").is_some()
-                    || extract_xml_attr(attrs, "Link").is_some()
-                {
-                    return fail_proj(
-                        norm_csproj,
-                        project_dir,
-                        CsProjectStatus::UnsupportedUnbounded(
-                            "<Compile Update/Exclude/Link> unsupported".to_string(),
-                        ),
-                        manifest_fp,
-                    );
-                }
-                if let Some(inc) = extract_xml_attr(attrs, "Include") {
-                    if let Some(resolved) = normalize_joined_rel_path(&project_dir, &inc) {
-                        if is_csharp_bin_or_obj_rel_path(&resolved, all_manifests)
-                            || !source_paths.contains(&resolved)
-                        {
-                            return fail_proj(
-                                norm_csproj,
-                                project_dir,
-                                CsProjectStatus::UnsupportedUnbounded(format!(
-                                    "<Compile Include=\"{inc}\"> intersects suppressed or missing path"
-                                )),
-                                manifest_fp,
-                            );
+
+            match stack.last() {
+                Some(XmlCtx::Project) => {
+                    if !attrs.is_empty() {
+                        return fail(format!(
+                            "attributes on <{tag_name}> unsupported (e.g. Condition)"
+                        ));
+                    }
+                    match tag_name.as_str() {
+                        "PropertyGroup" => {
+                            if !self_closing {
+                                stack.push(XmlCtx::PropertyGroup);
+                            }
                         }
-                        if !seen_includes.insert(resolved.clone()) {
-                            return fail_proj(
-                                norm_csproj,
-                                project_dir,
-                                CsProjectStatus::UnsupportedUnbounded(format!(
-                                    "duplicate <Compile Include=\"{inc}\">"
-                                )),
-                                manifest_fp,
-                            );
+                        "ItemGroup" => {
+                            if !self_closing {
+                                stack.push(XmlCtx::ItemGroup);
+                            }
                         }
-                        compile_includes.push(resolved);
-                    } else {
-                        return fail_proj(
-                            norm_csproj,
-                            project_dir,
-                            CsProjectStatus::UnsupportedUnbounded(format!(
-                                "unsupported <Compile Include=\"{inc}\">"
-                            )),
-                            manifest_fp,
-                        );
+                        other => {
+                            return fail(format!("unsupported MSBuild element <{other}>"));
+                        }
                     }
                 }
-                if let Some(rem) = extract_xml_attr(attrs, "Remove") {
-                    if let Some(resolved) = normalize_joined_rel_path(&project_dir, &rem) {
-                        compile_removes.push(resolved);
-                    } else {
-                        return fail_proj(
-                            norm_csproj,
-                            project_dir,
-                            CsProjectStatus::UnsupportedUnbounded(format!(
-                                "unsupported <Compile Remove=\"{rem}\">"
-                            )),
-                            manifest_fp,
-                        );
+                Some(XmlCtx::PropertyGroup) => {
+                    if !attrs.is_empty() {
+                        return fail(format!(
+                            "attributes on property <{tag_name}> unsupported"
+                        ));
                     }
+                    if self_closing {
+                        return fail(format!("empty <{tag_name}/> unsupported"));
+                    }
+                    if !matches!(
+                        tag_name.as_str(),
+                        "EnableDefaultCompileItems"
+                            | "EnableDefaultItems"
+                            | "TargetFramework"
+                            | "ImplicitUsings"
+                            | "OutputType"
+                            | "AssemblyName"
+                            | "RootNamespace"
+                            | "LangVersion"
+                            | "Nullable"
+                    ) {
+                        return fail(format!("unsupported MSBuild property <{tag_name}>"));
+                    }
+                    stack.push(XmlCtx::PropertyLeaf(tag_name, String::new()));
                 }
-            }
-            "ProjectReference" => {
-                if let Some(inc) = extract_xml_attr(attrs, "Include") {
-                    if let Some(target_csproj) = normalize_joined_rel_path(&project_dir, &inc) {
-                        if all_csproj_paths.contains(&target_csproj) {
-                            project_references.push(target_csproj);
+                Some(XmlCtx::ItemGroup) => match tag_name.as_str() {
+                    "Compile" => {
+                        if attrs.len() != 1 {
+                            return fail("<Compile> must have exactly one Include or Remove attribute".to_string());
+                        }
+                        let (aname, aval) = &attrs[0];
+                        if aname.eq_ignore_ascii_case("Include") {
+                            let Some(resolved) = normalize_joined_rel_path(&project_dir, aval) else {
+                                return fail(format!("unsupported <Compile Include=\"{aval}\">"));
+                            };
+                            if !dir_is_ancestor(&project_dir, &resolved)
+                                || !resolved.ends_with(".cs")
+                                || is_csharp_bin_or_obj_rel_path(&resolved, all_manifests)
+                                || !source_paths.contains(&resolved)
+                            {
+                                return fail(format!(
+                                    "<Compile Include=\"{aval}\"> outside project, suppressed, or missing"
+                                ));
+                            }
+                            if !seen_includes.insert(resolved.clone()) {
+                                return fail(format!("duplicate <Compile Include=\"{aval}\">"));
+                            }
+                            compile_includes.push(resolved);
+                        } else if aname.eq_ignore_ascii_case("Remove") {
+                            let Some(resolved) = normalize_joined_rel_path(&project_dir, aval) else {
+                                return fail(format!("unsupported <Compile Remove=\"{aval}\">"));
+                            };
+                            if !dir_is_ancestor(&project_dir, &resolved) {
+                                return fail(format!(
+                                    "<Compile Remove=\"{aval}\"> outside project directory"
+                                ));
+                            }
+                            if seen_removes.insert(resolved.clone()) {
+                                compile_removes.push(resolved);
+                            }
                         } else {
-                            return fail_proj(
-                                norm_csproj,
-                                project_dir,
-                                CsProjectStatus::UnsupportedUnbounded(format!(
-                                    "missing ProjectReference target: {target_csproj}"
-                                )),
-                                manifest_fp,
+                            return fail(format!("unsupported <Compile {aname}=...> attribute"));
+                        }
+                        if !self_closing {
+                            stack.push(XmlCtx::ItemLeaf(tag_name));
+                        }
+                    }
+                    "ProjectReference" => {
+                        if attrs.len() != 1 || !attrs[0].0.eq_ignore_ascii_case("Include") {
+                            return fail(
+                                "<ProjectReference> must have only a single Include attribute"
+                                    .to_string(),
                             );
                         }
-                    } else {
-                        return fail_proj(
-                            norm_csproj,
-                            project_dir,
-                            CsProjectStatus::UnsupportedUnbounded(format!(
+                        let inc = &attrs[0].1;
+                        let Some(target_csproj) = normalize_joined_rel_path(&project_dir, inc) else {
+                            return fail(format!(
                                 "unsupported ProjectReference Include=\"{inc}\""
-                            )),
-                            manifest_fp,
-                        );
+                            ));
+                        };
+                        if target_csproj == norm_csproj || !all_csproj_paths.contains(&target_csproj) {
+                            return fail(format!(
+                                "missing or invalid ProjectReference target: {target_csproj}"
+                            ));
+                        }
+                        if seen_proj_refs.insert(target_csproj.clone()) {
+                            project_references.push(target_csproj);
+                        }
+                        if !self_closing {
+                            stack.push(XmlCtx::ItemLeaf(tag_name));
+                        }
                     }
+                    other => {
+                        return fail(format!("unsupported MSBuild item <{other}>"));
+                    }
+                },
+                Some(XmlCtx::PropertyLeaf(parent, _)) | Some(XmlCtx::ItemLeaf(parent)) => {
+                    return fail(format!(
+                        "unsupported child element <{tag_name}> inside <{parent}>"
+                    ));
                 }
+                None => unreachable!(),
             }
-            _ => {}
+        } else {
+            if rest.contains('&') {
+                return fail("XML entity references unsupported in .csproj".to_string());
+            }
+            if !rest.trim().is_empty() {
+                return fail("unexpected trailing non-whitespace text in .csproj".to_string());
+            }
+            break;
         }
     }
 
-    if !saw_sdk_project {
-        return fail_proj(
-            norm_csproj,
-            project_dir,
-            CsProjectStatus::UnsupportedUnbounded("non-SDK-style .csproj unsupported".to_string()),
-            manifest_fp,
-        );
+    if !saw_root || !finished_root || !stack.is_empty() {
+        return fail("incomplete or unclosed XML in .csproj".to_string());
     }
 
-    // Narrow ordered subset guard (CS-B-C01):
-    // Mode 1 (enable_default_compile_items == true): only literal Remove allowed (no Include).
-    // Mode 2 (enable_default_compile_items == false): only literal Include allowed (no Remove).
-    if (enable_default_compile_items && !compile_includes.is_empty())
-        || (!enable_default_compile_items && !compile_removes.is_empty())
+    let enable_default = enable_default_compile_items.unwrap_or(true);
+    if (enable_default && !compile_includes.is_empty())
+        || (!enable_default && !compile_removes.is_empty())
     {
-        return fail_proj(
-            norm_csproj,
-            project_dir,
-            CsProjectStatus::UnsupportedUnbounded(
-                "mixed Compile Include and Remove/DefaultCompileItems unsupported".to_string(),
-            ),
-            manifest_fp,
-        );
+        return fail("mixed Compile Include and Remove/DefaultCompileItems unsupported".to_string());
     }
 
     CsProjectInfo {
         csproj_path: norm_csproj,
         project_dir,
         status: CsProjectStatus::Valid,
-        enable_default_compile_items,
+        enable_default_compile_items: enable_default,
         compile_includes,
         compile_removes,
         project_references,
@@ -1520,7 +1757,7 @@ fn build_project_topology(
                 .unwrap_or("")
                 .to_string();
             dir_build_dirs.insert(dir);
-        } else if norm.len() > 7 && norm[norm.len() - 7..].eq_ignore_ascii_case(".csproj") {
+        } else if has_csproj_filename(fname) {
             csproj_paths.insert(norm);
         }
     }
@@ -1668,14 +1905,126 @@ struct CsDeclIndexEntry {
 #[derive(Debug, Clone)]
 struct CsLogicalType {
     scope: CsTypeScope,
-    fqn_with_arity: String,
     part_entries: Vec<CsDeclIndexEntry>,
     compatible: bool,
     is_multipart: bool,
     has_unresolved_base: bool,
     has_incomplete_members: bool,
-    resolved_base_keys: Vec<String>,
-    colliding_member_sigs: BTreeMap<String, Vec<String>>,
+    resolved_base_class_keys: Vec<String>,
+    resolved_base_interface_keys: Vec<String>,
+    colliding_member_keys: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CsResolvedValueType {
+    ProvenPredef(&'static str),
+    ProvenNominal(String),
+    Unknown,
+}
+
+fn canonical_predef_keyword(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "int" => Some("int"),
+        "long" => Some("long"),
+        "short" => Some("short"),
+        "sbyte" => Some("sbyte"),
+        "byte" => Some("byte"),
+        "ushort" => Some("ushort"),
+        "uint" => Some("uint"),
+        "ulong" => Some("ulong"),
+        "float" => Some("float"),
+        "double" => Some("double"),
+        "decimal" => Some("decimal"),
+        "bool" => Some("bool"),
+        "char" => Some("char"),
+        "string" => Some("string"),
+        "object" => Some("object"),
+        _ => None,
+    }
+}
+
+fn is_builtin_constraint_kw(c: &str) -> bool {
+    matches!(
+        c.trim(),
+        "class" | "class?" | "struct" | "notnull" | "unmanaged" | "new()"
+    )
+}
+
+fn split_top_level_type_args(raw: &str) -> (String, Option<Vec<String>>, bool) {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_suffix('?') {
+        s = rest.trim();
+    }
+    let has_constructed_qual = if s.ends_with('>') {
+        if let Some(open_idx) = find_matching_angle_open(s) {
+            let prefix = &s[..open_idx];
+            if prefix.contains('<') {
+                return (s.to_string(), None, true);
+            }
+            let inner = &s[open_idx + 1..s.len() - 1];
+            let mut args = Vec::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (idx, b) in inner.bytes().enumerate() {
+                match b {
+                    b'<' | b'(' | b'[' => depth += 1,
+                    b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => {
+                        args.push(inner[start..idx].trim().to_string());
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            args.push(inner[start..].trim().to_string());
+            return (s.to_string(), Some(args), false);
+        }
+        false
+    } else {
+        s.contains('<')
+    };
+    (s.to_string(), None, has_constructed_qual)
+}
+
+fn has_active_using_static(
+    file: &str,
+    byte_pos: usize,
+    aux: &CsIrAuxExtraction,
+    topo: &CsProjectTopology,
+    project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
+) -> bool {
+    if aux.usings.iter().any(|u| {
+        !u.is_global
+            && u.is_static
+            && byte_pos >= u.scope_start_byte
+            && byte_pos <= u.scope_end_byte
+    }) {
+        return true;
+    }
+    if let Some(proj) = topo.file_to_project.get(file) {
+        if let Some(g) = project_global_usings.get(proj) {
+            if g.iter().any(|u| u.is_static) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_type_param_in_scope(
+    ext: &CSharpFileExtraction,
+    byte_pos: usize,
+    name: &str,
+) -> bool {
+    for sym in &ext.symbols {
+        if byte_pos >= sym.decl_start_byte
+            && byte_pos <= sym.stmt_end_byte
+            && sym.type_params.iter().any(|tp| tp.name == name)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_accessible_across_projects(vis: CsVisibility, same_project: bool) -> bool {
@@ -1726,19 +2075,6 @@ fn visible_projects_for_file(topo: &CsProjectTopology, file: &str) -> Vec<(Strin
     out
 }
 
-fn enclosing_namespace_at_byte(aux: &CsIrAuxExtraction, byte_pos: usize) -> Option<String> {
-    let mut best: Option<&CsIrNamespaceBlock> = None;
-    for nb in &aux.namespace_blocks {
-        if byte_pos >= nb.start_byte && byte_pos <= nb.end_byte {
-            let span = nb.end_byte - nb.start_byte;
-            if best.is_none_or(|b| span < (b.end_byte - b.start_byte)) {
-                best = Some(nb);
-            }
-        }
-    }
-    best.map(|b| b.fqn.clone())
-}
-
 fn is_shadowed_by_barrier(aux: &CsIrAuxExtraction, name: &str, byte_pos: usize) -> bool {
     aux.barriers.iter().any(|b| {
         b.name == name
@@ -1756,6 +2092,87 @@ enum TypeLookupResult {
     NotFound,
 }
 
+enum TierLookup {
+    Unique(String),
+    Ambiguous(Vec<String>),
+    Blocked,
+    None,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_fqn_tier(
+    fqns: &BTreeSet<String>,
+    file: &str,
+    visible_projs: &[(String, bool)],
+    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
+    logical_types: &BTreeMap<String, CsLogicalType>,
+) -> TierLookup {
+    let mut matched_keys: BTreeSet<String> = BTreeSet::new();
+    let mut saw_blocker = false;
+
+    for fqn_arity in fqns {
+        let fl_key = format!("{}::{fqn_arity}", CsTypeScope::FileLocal(file.to_string()).key_prefix());
+        if let Some(lt) = logical_types.get(&fl_key) {
+            if !lt.compatible {
+                saw_blocker = true;
+            } else {
+                matched_keys.insert(fl_key);
+            }
+        }
+        if visible_projs.is_empty() {
+            let orph_key = format!(
+                "{}::{fqn_arity}",
+                CsTypeScope::OrphanFile(file.to_string()).key_prefix()
+            );
+            if let Some(lt) = logical_types.get(&orph_key) {
+                if !lt.compatible {
+                    saw_blocker = true;
+                } else {
+                    matched_keys.insert(orph_key);
+                }
+            }
+        } else {
+            for (proj, same_proj) in visible_projs {
+                let pkey = format!("{}::{fqn_arity}", CsTypeScope::Project(proj.clone()).key_prefix());
+                if let Some(lt) = logical_types.get(&pkey) {
+                    let any_acc = lt.part_entries.iter().any(|e| {
+                        let sym = &extractions[&e.file].0.symbols[e.symbol_idx];
+                        is_accessible_across_projects(sym.modifiers.visibility, *same_proj)
+                    });
+                    if any_acc {
+                        if !lt.compatible {
+                            saw_blocker = true;
+                        } else {
+                            matched_keys.insert(pkey);
+                        }
+                    } else if *same_proj {
+                        // Inaccessible private/protected nested type in same project could still shadow/block
+                        saw_blocker = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_blocker {
+        TierLookup::Blocked
+    } else if matched_keys.len() == 1 {
+        TierLookup::Unique(matched_keys.into_iter().next().unwrap())
+    } else if matched_keys.len() > 1 {
+        let mut cands = BTreeSet::new();
+        for lkey in matched_keys {
+            if let Some(lt) = logical_types.get(&lkey) {
+                for e in &lt.part_entries {
+                    cands.insert(sym_canonical_key(&extractions[&e.file].0.symbols[e.symbol_idx]));
+                }
+            }
+        }
+        TierLookup::Ambiguous(cands.into_iter().collect())
+    } else {
+        TierLookup::None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_type_name(
     file: &str,
@@ -1768,10 +2185,15 @@ fn resolve_type_name(
     topo: &CsProjectTopology,
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
     extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
     logical_types: &BTreeMap<String, CsLogicalType>,
 ) -> TypeLookupResult {
-    if aux.incomplete_using_context && !is_global {
+    let caller_proj = topo.file_to_project.get(file);
+    if !is_global
+        && (aux.incomplete_using_context
+            || caller_proj.is_some_and(|p| incomplete_global_using_projects.contains(p)))
+    {
         return TypeLookupResult::BlockedIncomplete;
     }
     let visible_projs = visible_projects_for_file(topo, file);
@@ -1785,6 +2207,21 @@ fn resolve_type_name(
     {
         return TypeLookupResult::BlockedIncomplete;
     }
+    if !is_global
+        && qualifier.is_none()
+        && extractions
+            .get(file)
+            .is_some_and(|(ext, _)| is_type_param_in_scope(ext, byte_pos, raw_name))
+    {
+        return TypeLookupResult::BlockedIncomplete;
+    }
+    if !is_global
+        && qualifier.is_none()
+        && has_active_using_static(file, byte_pos, aux, topo, project_global_usings)
+    {
+        return TypeLookupResult::BlockedIncomplete;
+    }
+
     let full_rel = if let Some(q) = qualifier {
         format!("{q}.{raw_name}")
     } else {
@@ -1798,112 +2235,232 @@ fn resolve_type_name(
         }
     };
 
-    let mut candidate_fqns: Vec<String> = Vec::new();
     if is_global {
-        candidate_fqns.push(with_arity(&full_rel));
-    } else {
-        // 1. Local & file using aliases
-        for u in &aux.usings {
-            if !u.is_global && byte_pos >= u.scope_start_byte && byte_pos <= u.scope_end_byte {
-                if let Some(alias) = &u.alias {
-                    if qualifier.is_none() && alias == raw_name {
-                        candidate_fqns.push(with_arity(&u.raw_target));
-                    } else if qualifier == Some(alias.as_str()) {
-                        candidate_fqns.push(with_arity(&format!("{}.{raw_name}", u.raw_target)));
-                    }
-                }
+        let mut tier = BTreeSet::new();
+        tier.insert(with_arity(&full_rel));
+        return match probe_fqn_tier(&tier, file, &visible_projs, extractions, logical_types) {
+            TierLookup::Unique(k) => TypeLookupResult::Unique(k),
+            TierLookup::Ambiguous(c) => TypeLookupResult::Ambiguous(c),
+            TierLookup::Blocked => TypeLookupResult::BlockedIncomplete,
+            TierLookup::None => TypeLookupResult::NotFound,
+        };
+    }
+
+    // 1. Enclosing type scopes (innermost to outermost) for nested type lookups
+    if let Some((ext, _)) = extractions.get(file) {
+        let mut enc_types: Vec<(&CsSymbol, usize)> = ext
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.type_meta.is_some()
+                    && byte_pos >= s.decl_start_byte
+                    && byte_pos <= s.stmt_end_byte
+            })
+            .map(|s| (s, s.stmt_end_byte.saturating_sub(s.decl_start_byte)))
+            .collect();
+        enc_types.sort_by_key(|(_, span)| *span);
+        for (tsym, _) in enc_types {
+            let mut tier = BTreeSet::new();
+            tier.insert(with_arity(&format!("{}.{full_rel}", tsym.qualified_name)));
+            match probe_fqn_tier(&tier, file, &visible_projs, extractions, logical_types) {
+                TierLookup::Unique(k) => return TypeLookupResult::Unique(k),
+                TierLookup::Ambiguous(c) => return TypeLookupResult::Ambiguous(c),
+                TierLookup::Blocked => return TypeLookupResult::BlockedIncomplete,
+                TierLookup::None => {}
             }
         }
-        // 2. Own-project global using aliases (NEVER across ProjectReference per CS-B-C02)
-        if let Some(caller_proj) = topo.file_to_project.get(file) {
-            if let Some(g_usings) = project_global_usings.get(caller_proj) {
-                for u in g_usings {
-                    if let Some(alias) = &u.alias {
-                        if qualifier.is_none() && alias == raw_name {
-                            candidate_fqns.push(with_arity(&u.raw_target));
-                        } else if qualifier == Some(alias.as_str()) {
-                            candidate_fqns.push(with_arity(&format!("{}.{raw_name}", u.raw_target)));
+    }
+
+    // Helper for checking matching aliases in a set of using entries
+    let first_seg = qualifier
+        .and_then(|q| q.split('.').next())
+        .unwrap_or(raw_name);
+    let alias_rest = if let Some(q) = qualifier {
+        if let Some(rest) = q.strip_prefix(&format!("{first_seg}.")) {
+            Some(format!("{rest}.{raw_name}"))
+        } else if q == first_seg {
+            Some(raw_name.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2. Enclosing namespace blocks (innermost to outermost)
+    let mut ns_blocks: Vec<(&CsIrNamespaceBlock, usize)> = aux
+        .namespace_blocks
+        .iter()
+        .filter(|nb| byte_pos >= nb.start_byte && byte_pos <= nb.end_byte)
+        .map(|nb| (nb, nb.end_byte.saturating_sub(nb.start_byte)))
+        .collect();
+    ns_blocks.sort_by_key(|(_, span)| *span);
+
+    for (nb, _) in &ns_blocks {
+        // 2a. Direct member of enclosing namespace
+        let mut direct_tier = BTreeSet::new();
+        direct_tier.insert(with_arity(&format!("{}.{full_rel}", nb.fqn)));
+        match probe_fqn_tier(&direct_tier, file, &visible_projs, extractions, logical_types) {
+            TierLookup::Unique(k) => return TypeLookupResult::Unique(k),
+            TierLookup::Ambiguous(c) => return TypeLookupResult::Ambiguous(c),
+            TierLookup::Blocked => return TypeLookupResult::BlockedIncomplete,
+            TierLookup::None => {}
+        }
+
+        // 2b. Aliases declared inside this namespace block
+        let mut alias_targets = BTreeSet::new();
+        let mut matched_alias = false;
+        let mut alias_invalid = false;
+        for u in &aux.usings {
+            if !u.is_global
+                && u.scope_start_byte >= nb.start_byte
+                && u.scope_end_byte <= nb.end_byte
+                && byte_pos >= u.scope_start_byte
+                && byte_pos <= u.scope_end_byte
+            {
+                if let Some(alias) = &u.alias {
+                    if alias == first_seg {
+                        matched_alias = true;
+                        if u.raw_target.contains('<') || u.raw_target.is_empty() {
+                            alias_invalid = true;
+                        } else if let Some(rest) = &alias_rest {
+                            alias_targets.insert(with_arity(&format!("{}.{rest}", u.raw_target)));
+                        } else {
+                            alias_targets.insert(with_arity(&u.raw_target));
                         }
                     }
                 }
             }
         }
-        // 3. Enclosing namespace chain
-        if let Some(ns) = enclosing_namespace_at_byte(aux, byte_pos) {
-            let parts: Vec<&str> = ns.split('.').collect();
-            for len in (1..=parts.len()).rev() {
-                candidate_fqns.push(with_arity(&format!("{}.{full_rel}", parts[..len].join("."))));
+        if matched_alias {
+            if alias_invalid || alias_targets.len() != 1 {
+                return TypeLookupResult::BlockedIncomplete;
             }
+            return match probe_fqn_tier(&alias_targets, file, &visible_projs, extractions, logical_types) {
+                TierLookup::Unique(k) => TypeLookupResult::Unique(k),
+                TierLookup::Ambiguous(c) => TypeLookupResult::Ambiguous(c),
+                TierLookup::Blocked | TierLookup::None => TypeLookupResult::BlockedIncomplete,
+            };
         }
-        // 4. Direct FQN
-        candidate_fqns.push(with_arity(&full_rel));
-        // 5. File-scoped using directives
+
+        // 2c. Non-alias usings declared inside this namespace block (all together!)
+        let mut using_tier = BTreeSet::new();
         for u in &aux.usings {
             if !u.is_global
                 && u.alias.is_none()
                 && !u.is_static
+                && u.scope_start_byte >= nb.start_byte
+                && u.scope_end_byte <= nb.end_byte
                 && byte_pos >= u.scope_start_byte
                 && byte_pos <= u.scope_end_byte
             {
-                candidate_fqns.push(with_arity(&format!("{}.{full_rel}", u.raw_target)));
+                using_tier.insert(with_arity(&format!("{}.{full_rel}", u.raw_target)));
             }
         }
-        // 6. Own-project global using directives (NEVER across ProjectReference per CS-B-C02)
-        if let Some(caller_proj) = topo.file_to_project.get(file) {
-            if let Some(g_usings) = project_global_usings.get(caller_proj) {
-                for u in g_usings {
-                    if u.alias.is_none() && !u.is_static {
-                        candidate_fqns.push(with_arity(&format!("{}.{full_rel}", u.raw_target)));
+        if !using_tier.is_empty() {
+            match probe_fqn_tier(&using_tier, file, &visible_projs, extractions, logical_types) {
+                TierLookup::Unique(k) => return TypeLookupResult::Unique(k),
+                TierLookup::Ambiguous(c) => return TypeLookupResult::Ambiguous(c),
+                TierLookup::Blocked => return TypeLookupResult::BlockedIncomplete,
+                TierLookup::None => {}
+            }
+        }
+    }
+
+    // 3. Compilation-unit (top-level) tier:
+    // 3a. Direct FQN
+    let mut global_direct = BTreeSet::new();
+    global_direct.insert(with_arity(&full_rel));
+    match probe_fqn_tier(&global_direct, file, &visible_projs, extractions, logical_types) {
+        TierLookup::Unique(k) => return TypeLookupResult::Unique(k),
+        TierLookup::Ambiguous(c) => return TypeLookupResult::Ambiguous(c),
+        TierLookup::Blocked => return TypeLookupResult::BlockedIncomplete,
+        TierLookup::None => {}
+    }
+
+    // 3b. Top-level file aliases + own-project global aliases
+    let mut top_alias_targets = BTreeSet::new();
+    let mut top_matched_alias = false;
+    let mut top_alias_invalid = false;
+    let outermost_ns = ns_blocks.last().map(|(nb, _)| (nb.start_byte, nb.end_byte));
+    for u in &aux.usings {
+        let is_top_file = !u.is_global
+            && outermost_ns.is_none_or(|(s, e)| u.scope_start_byte < s || u.scope_end_byte > e);
+        if is_top_file && byte_pos >= u.scope_start_byte && byte_pos <= u.scope_end_byte {
+            if let Some(alias) = &u.alias {
+                if alias == first_seg {
+                    top_matched_alias = true;
+                    if u.raw_target.contains('<') || u.raw_target.is_empty() {
+                        top_alias_invalid = true;
+                    } else if let Some(rest) = &alias_rest {
+                        top_alias_targets.insert(with_arity(&format!("{}.{rest}", u.raw_target)));
+                    } else {
+                        top_alias_targets.insert(with_arity(&u.raw_target));
                     }
                 }
             }
         }
     }
-
-    // Build ordered scopes visible to this file:
-    // FileLocal(file) -> Project(own) + Project(direct refs) OR OrphanFile(file)
-    let mut matched_keys: BTreeSet<String> = BTreeSet::new();
-    for fqn_arity in &candidate_fqns {
-        // Check file-local first (same file only)
-        let fl_key = format!("{}::{fqn_arity}", CsTypeScope::FileLocal(file.to_string()).key_prefix());
-        if logical_types.contains_key(&fl_key) {
-            matched_keys.insert(fl_key);
-        }
-        if visible_projs.is_empty() {
-            // Orphan or blocked file: same-file lookup ONLY (D-CS-1)
-            let orph_key = format!(
-                "{}::{fqn_arity}",
-                CsTypeScope::OrphanFile(file.to_string()).key_prefix()
-            );
-            if logical_types.contains_key(&orph_key) {
-                matched_keys.insert(orph_key);
-            }
-        } else {
-            for (proj, same_proj) in &visible_projs {
-                let pkey = format!("{}::{fqn_arity}", CsTypeScope::Project(proj.clone()).key_prefix());
-                if let Some(lt) = logical_types.get(&pkey) {
-                    let any_acc = lt.part_entries.iter().any(|e| {
-                        let sym = &extractions[&e.file].0.symbols[e.symbol_idx];
-                        is_accessible_across_projects(sym.modifiers.visibility, *same_proj)
-                    });
-                    if any_acc {
-                        matched_keys.insert(pkey);
+    if let Some(cproj) = caller_proj {
+        if let Some(g_usings) = project_global_usings.get(cproj) {
+            for u in g_usings {
+                if let Some(alias) = &u.alias {
+                    if alias == first_seg {
+                        top_matched_alias = true;
+                        if u.raw_target.contains('<') || u.raw_target.is_empty() {
+                            top_alias_invalid = true;
+                        } else if let Some(rest) = &alias_rest {
+                            top_alias_targets.insert(with_arity(&format!("{}.{rest}", u.raw_target)));
+                        } else {
+                            top_alias_targets.insert(with_arity(&u.raw_target));
+                        }
                     }
                 }
             }
         }
-        if !matched_keys.is_empty() {
-            break;
+    }
+    if top_matched_alias {
+        if top_alias_invalid || top_alias_targets.len() != 1 {
+            return TypeLookupResult::BlockedIncomplete;
         }
+        return match probe_fqn_tier(&top_alias_targets, file, &visible_projs, extractions, logical_types) {
+            TierLookup::Unique(k) => TypeLookupResult::Unique(k),
+            TierLookup::Ambiguous(c) => TypeLookupResult::Ambiguous(c),
+            TierLookup::Blocked | TierLookup::None => TypeLookupResult::BlockedIncomplete,
+        };
     }
 
-    if matched_keys.len() == 1 {
-        TypeLookupResult::Unique(matched_keys.into_iter().next().unwrap())
-    } else if matched_keys.len() > 1 {
-        TypeLookupResult::Ambiguous(matched_keys.into_iter().collect())
-    } else {
-        TypeLookupResult::NotFound
+    // 3c. Top-level file usings + own-project global usings evaluated TOGETHER
+    let mut top_using_tier = BTreeSet::new();
+    for u in &aux.usings {
+        if !u.is_global
+            && u.alias.is_none()
+            && !u.is_static
+            && byte_pos >= u.scope_start_byte
+            && byte_pos <= u.scope_end_byte
+        {
+            top_using_tier.insert(with_arity(&format!("{}.{full_rel}", u.raw_target)));
+        }
     }
+    if let Some(cproj) = caller_proj {
+        if let Some(g_usings) = project_global_usings.get(cproj) {
+            for u in g_usings {
+                if u.alias.is_none() && !u.is_static {
+                    top_using_tier.insert(with_arity(&format!("{}.{full_rel}", u.raw_target)));
+                }
+            }
+        }
+    }
+    if !top_using_tier.is_empty() {
+        return match probe_fqn_tier(&top_using_tier, file, &visible_projs, extractions, logical_types) {
+            TierLookup::Unique(k) => TypeLookupResult::Unique(k),
+            TierLookup::Ambiguous(c) => TypeLookupResult::Ambiguous(c),
+            TierLookup::Blocked => TypeLookupResult::BlockedIncomplete,
+            TierLookup::None => TypeLookupResult::NotFound,
+        };
+    }
+
+    TypeLookupResult::NotFound
 }
 
 fn logical_type_key_for_sym(
@@ -1924,11 +2481,253 @@ fn logical_type_key_for_sym(
     (scope, fqn_arity, full_key)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_simple_type_ref_in_scope(
+    raw: &str,
+    file: &str,
+    byte_pos: usize,
+    aux: &CsIrAuxExtraction,
+    topo: &CsProjectTopology,
+    project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
+    incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
+    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
+    logical_types: &BTreeMap<String, CsLogicalType>,
+) -> CsResolvedValueType {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "var"
+        || trimmed == "dynamic"
+        || trimmed.contains('<')
+        || trimmed.contains('[')
+        || trimmed.contains('(')
+        || trimmed.contains('?')
+        || trimmed.contains('*')
+    {
+        return CsResolvedValueType::Unknown;
+    }
+    if let Some(kw) = canonical_predef_keyword(trimmed) {
+        return CsResolvedValueType::ProvenPredef(kw);
+    }
+    if let Some(rest) = trimmed.strip_prefix("global::System.") {
+        if let Some(kw) = match rest {
+            "Int32" => Some("int"),
+            "Int64" => Some("long"),
+            "Int16" => Some("short"),
+            "SByte" => Some("sbyte"),
+            "Byte" => Some("byte"),
+            "UInt16" => Some("ushort"),
+            "UInt32" => Some("uint"),
+            "UInt64" => Some("ulong"),
+            "Single" => Some("float"),
+            "Double" => Some("double"),
+            "Decimal" => Some("decimal"),
+            "Boolean" => Some("bool"),
+            "Char" => Some("char"),
+            "String" => Some("string"),
+            "Object" => Some("object"),
+            _ => None,
+        } {
+            if !aux.has_conditional_or_malformed_types {
+                return CsResolvedValueType::ProvenPredef(kw);
+            }
+        }
+    }
+    let (qual, name, arity, is_global) = extract_name_and_arity(trimmed);
+    if arity != 0 {
+        return CsResolvedValueType::Unknown;
+    }
+    match resolve_type_name(
+        file,
+        byte_pos,
+        &name,
+        qual.as_deref(),
+        0,
+        is_global,
+        aux,
+        topo,
+        project_global_usings,
+        incomplete_type_projects,
+        incomplete_global_using_projects,
+        extractions,
+        logical_types,
+    ) {
+        TypeLookupResult::Unique(lkey) if logical_types.get(&lkey).is_some_and(|lt| lt.compatible) => {
+            CsResolvedValueType::ProvenNominal(lkey)
+        }
+        _ => CsResolvedValueType::Unknown,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_param_type(
+    p: &crate::csharp_lang::CsParamSpec,
+    callee_file: &str,
+    callee_byte: usize,
+    aux: &CsIrAuxExtraction,
+    topo: &CsProjectTopology,
+    project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
+    incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
+    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
+    logical_types: &BTreeMap<String, CsLogicalType>,
+) -> CsResolvedValueType {
+    if p.ty.contains_dynamic || p.ty.contains_nullable_annotation {
+        return CsResolvedValueType::Unknown;
+    }
+    if p.ty.identity_confidence == crate::csharp_lang::CsTypeIdentityConfidence::Proven {
+        if let crate::csharp_lang::CsTypeCollisionShape::Predef(kw) = &p.ty.collision_shape {
+            if let Some(ckw) = canonical_predef_keyword(kw) {
+                return CsResolvedValueType::ProvenPredef(ckw);
+            }
+        }
+        return CsResolvedValueType::Unknown;
+    }
+    // UnresolvedContextual: never normalize contextual System.Int32 as predefined;
+    // only resolve simple nominal type spellings in callee's own scope.
+    if !matches!(
+        p.ty.collision_shape,
+        crate::csharp_lang::CsTypeCollisionShape::Named { alias: None, .. }
+    ) {
+        return CsResolvedValueType::Unknown;
+    }
+    let raw = p.ty.raw_spelling.trim();
+    if raw.is_empty()
+        || raw.contains('<')
+        || raw.contains('[')
+        || raw.contains('(')
+        || raw.contains('?')
+        || raw.contains('*')
+        || canonical_predef_keyword(raw).is_some()
+    {
+        return CsResolvedValueType::Unknown;
+    }
+    let (qual, name, arity, is_global) = extract_name_and_arity(raw);
+    if arity != 0 {
+        return CsResolvedValueType::Unknown;
+    }
+    match resolve_type_name(
+        callee_file,
+        callee_byte,
+        &name,
+        qual.as_deref(),
+        0,
+        is_global,
+        aux,
+        topo,
+        project_global_usings,
+        incomplete_type_projects,
+        incomplete_global_using_projects,
+        extractions,
+        logical_types,
+    ) {
+        TypeLookupResult::Unique(lkey) if logical_types.get(&lkey).is_some_and(|lt| lt.compatible) => {
+            CsResolvedValueType::ProvenNominal(lkey)
+        }
+        _ => CsResolvedValueType::Unknown,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn callables_may_collide(
+    a_sym: &CsSymbol,
+    a_file: &str,
+    b_sym: &CsSymbol,
+    b_file: &str,
+    topo: &CsProjectTopology,
+    project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
+    incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
+    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
+    logical_types: &BTreeMap<String, CsLogicalType>,
+) -> bool {
+    let (Some(acm), Some(bcm)) = (&a_sym.callable, &b_sym.callable) else {
+        return false;
+    };
+    let a_is_ctor = a_sym.kind == "constructor";
+    let b_is_ctor = b_sym.kind == "constructor";
+    if a_is_ctor != b_is_ctor
+        || a_sym.name != b_sym.name
+        || acm.method_generic_arity != bcm.method_generic_arity
+        || acm.params.len() != bcm.params.len()
+        || acm.is_static_constructor != bcm.is_static_constructor
+    {
+        return false;
+    }
+    let a_aux = &extractions[a_file].1;
+    let b_aux = &extractions[b_file].1;
+    for (pa, pb) in acm.params.iter().zip(bcm.params.iter()) {
+        let a_byref = !matches!(pa.pass_mode, CsPassMode::Value);
+        let b_byref = !matches!(pb.pass_mode, CsPassMode::Value);
+        if a_byref != b_byref {
+            return false;
+        }
+        // Proven distinct nullable vs non-nullable value types do not collide
+        let a_null_predef = matches!(
+            pa.ty.collision_shape,
+            crate::csharp_lang::CsTypeCollisionShape::NullablePredef(_)
+        );
+        let b_null_predef = matches!(
+            pb.ty.collision_shape,
+            crate::csharp_lang::CsTypeCollisionShape::NullablePredef(_)
+        );
+        if a_null_predef != b_null_predef
+            && pa.ty.identity_confidence == crate::csharp_lang::CsTypeIdentityConfidence::Proven
+            && pb.ty.identity_confidence == crate::csharp_lang::CsTypeIdentityConfidence::Proven
+        {
+            return false;
+        }
+        let ta = resolve_param_type(
+            pa,
+            a_file,
+            a_sym.decl_start_byte,
+            a_aux,
+            topo,
+            project_global_usings,
+            incomplete_type_projects,
+            incomplete_global_using_projects,
+            extractions,
+            logical_types,
+        );
+        let tb = resolve_param_type(
+            pb,
+            b_file,
+            b_sym.decl_start_byte,
+            b_aux,
+            topo,
+            project_global_usings,
+            incomplete_type_projects,
+            incomplete_global_using_projects,
+            extractions,
+            logical_types,
+        );
+        let param_collides = match (&ta, &tb) {
+            (CsResolvedValueType::ProvenPredef(ka), CsResolvedValueType::ProvenPredef(kb)) => {
+                ka == kb
+            }
+            (CsResolvedValueType::ProvenNominal(na), CsResolvedValueType::ProvenNominal(nb)) => {
+                na == nb
+            }
+            (CsResolvedValueType::ProvenPredef(k), CsResolvedValueType::ProvenNominal(_))
+            | (CsResolvedValueType::ProvenNominal(_), CsResolvedValueType::ProvenPredef(k)) => {
+                // object and dynamic collide; distinct predefined value/string vs nominal do not
+                *k == "object" && (pa.ty.contains_dynamic || pb.ty.contains_dynamic)
+            }
+            _ => true, // Any Unknown (including dynamic, contextual System.Int32, unresolved, nullable ref) conservatively collides
+        };
+        if !param_collides {
+            return false;
+        }
+    }
+    true
+}
+
 fn build_logical_types(
     extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
     topo: &CsProjectTopology,
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
 ) -> BTreeMap<String, CsLogicalType> {
     let mut grouped: BTreeMap<String, (CsTypeScope, String, Vec<CsDeclIndexEntry>)> = BTreeMap::new();
 
@@ -1949,25 +2748,28 @@ fn build_logical_types(
     }
 
     let mut logical_types = BTreeMap::new();
-    for (full_key, (scope, fqn_arity, entries)) in &grouped {
+    for (full_key, (scope, _fqn_arity, entries)) in &grouped {
         let first_sym = &extractions[&entries[0].file].0.symbols[entries[0].symbol_idx];
         let first_tm = first_sym.type_meta.as_ref().unwrap();
         let kind = first_tm.type_kind;
 
         let compatible = if entries.len() == 1 {
             !first_sym.has_parse_error
+                && first_sym.identity_stability == IrIdentityStability::DurableCanonical
+                && !first_sym.semantic_collision_detected
                 && matches!(
                     first_tm.decl_conflict,
                     CsTypeDeclConflict::Unique | CsTypeDeclConflict::SameFileCompatiblePartial
                 )
         } else if matches!(scope, CsTypeScope::FileLocal(_) | CsTypeScope::OrphanFile(_)) {
-            // File-local types never merge across files; orphan files never merge across files.
             entries.iter().all(|e| e.file == entries[0].file)
                 && entries.iter().all(|e| {
                     let s = &extractions[&e.file].0.symbols[e.symbol_idx];
                     let tm = s.type_meta.as_ref().unwrap();
                     !s.has_parse_error
+                        && !s.semantic_collision_detected
                         && tm.is_partial
+                        && !tm.has_primary_constructor
                         && matches!(
                             tm.decl_conflict,
                             CsTypeDeclConflict::Unique | CsTypeDeclConflict::SameFileCompatiblePartial
@@ -1977,6 +2779,9 @@ fn build_logical_types(
             let first_static = first_sym.modifiers.is_static;
             let first_abstract = first_sym.modifiers.is_abstract;
             let first_sealed = first_sym.modifiers.is_sealed;
+            let first_ref = first_sym.modifiers.is_ref;
+            let first_readonly = first_sym.modifiers.is_readonly;
+            let first_unsafe = first_sym.modifiers.is_unsafe;
             let first_exp_vis = if first_sym.modifiers.has_explicit_visibility {
                 Some(first_sym.modifiers.visibility)
             } else {
@@ -1990,14 +2795,27 @@ fn build_logical_types(
                     ok = false;
                     break;
                 };
+                let tparams_ok = s.type_params.len() == first_sym.type_params.len()
+                    && s.type_params.iter().zip(first_sym.type_params.iter()).all(|(a, b)| {
+                        a.name == b.name
+                            && a.variance == b.variance
+                            && (a.constraints.is_empty() && b.constraints.is_empty()
+                                || (a.constraints == b.constraints
+                                    && a.constraints.iter().all(|c| is_builtin_constraint_kw(c))))
+                    });
                 if s.has_parse_error
+                    || s.semantic_collision_detected
                     || !tm.is_partial
                     || tm.is_file_local
+                    || tm.has_primary_constructor
                     || tm.type_kind != kind
                     || s.modifiers.is_static != first_static
                     || s.modifiers.is_abstract != first_abstract
                     || s.modifiers.is_sealed != first_sealed
-                    || s.type_params.len() != first_sym.type_params.len()
+                    || s.modifiers.is_ref != first_ref
+                    || s.modifiers.is_readonly != first_readonly
+                    || s.modifiers.is_unsafe != first_unsafe
+                    || !tparams_ok
                     || !matches!(
                         tm.decl_conflict,
                         CsTypeDeclConflict::Unique | CsTypeDeclConflict::SameFileCompatiblePartial
@@ -2007,6 +2825,10 @@ fn build_logical_types(
                     break;
                 }
                 if s.modifiers.has_explicit_visibility {
+                    if s.modifiers.visibility == CsVisibility::File {
+                        ok = false;
+                        break;
+                    }
                     if let Some(prev) = seen_exp_vis {
                         if prev != s.modifiers.visibility {
                             ok = false;
@@ -2020,8 +2842,6 @@ fn build_logical_types(
             ok
         };
 
-        // Re-adjudicate cross-file member conflicts across all parts (CS-B-C04).
-        let mut sig_keys_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut has_incomplete_members = false;
         for e in entries {
             let ext = &extractions[&e.file].0;
@@ -2031,64 +2851,76 @@ fn build_logical_types(
                     has_incomplete_members = true;
                 }
             }
-            for sym in &ext.symbols {
-                if sym.owner_type_symbol_idx == Some(e.symbol_idx)
-                    || sym.container.as_deref() == Some(tsym.qualified_name.as_str())
-                {
-                    if let Some(cm) = &sym.callable {
-                        let sig_key = format!(
-                            "{}:{}:{}",
-                            sym.name, cm.method_generic_arity, cm.normalized_full_sig
-                        );
-                        sig_keys_map
-                            .entry(sig_key)
-                            .or_default()
-                            .push(sym_canonical_key(sym));
-                    }
-                }
-            }
         }
-        let colliding_member_sigs: BTreeMap<String, Vec<String>> = sig_keys_map
-            .into_iter()
-            .filter(|(_, cks)| cks.len() > 1)
-            .map(|(k, mut cks)| {
-                cks.sort();
-                cks.dedup();
-                (k, cks)
-            })
-            .collect();
 
         logical_types.insert(
             full_key.clone(),
             CsLogicalType {
                 scope: scope.clone(),
-                fqn_with_arity: fqn_arity.clone(),
                 part_entries: entries.clone(),
                 compatible,
                 is_multipart: entries.len() > 1,
                 has_unresolved_base: false,
                 has_incomplete_members,
-                resolved_base_keys: Vec::new(),
-                colliding_member_sigs,
+                resolved_base_class_keys: Vec::new(),
+                resolved_base_interface_keys: Vec::new(),
+                colliding_member_keys: BTreeMap::new(),
             },
         );
     }
 
-    // Second pass: resolve each logical type's base types in each part's own lexical/project context
+    // Second pass: resolve each logical type's base types & constructed type args in each part's own lexical context
     let keys: Vec<String> = logical_types.keys().cloned().collect();
-    for lkey in keys {
-        let entries = logical_types[&lkey].part_entries.clone();
-        let mut resolved_bases: BTreeSet<String> = BTreeSet::new();
-        let mut base_classes_seen: BTreeSet<String> = BTreeSet::new();
-        let mut base_conflict = false;
+    for lkey in &keys {
+        let entries = logical_types[lkey].part_entries.clone();
+        let mut resolved_base_classes: BTreeSet<String> = BTreeSet::new();
+        let mut resolved_base_interfaces: BTreeSet<String> = BTreeSet::new();
+        let mut base_classes_seen: BTreeSet<(String, Option<Vec<CsResolvedValueType>>)> =
+            BTreeSet::new();
         let mut has_unresolved_base = false;
 
         for e in &entries {
             let (ext, aux) = &extractions[&e.file];
             let tsym = &ext.symbols[e.symbol_idx];
-            let tck = sym_canonical_key(tsym);
             for h in &ext.heritage {
-                if h.owner_canonical_key == tck {
+                if h.owner_symbol_idx == e.symbol_idx {
+                    let (_, raw_args, has_constructed_qual) =
+                        split_top_level_type_args(&h.target_type);
+                    if has_constructed_qual {
+                        has_unresolved_base = true;
+                        continue;
+                    }
+                    let resolved_args = if let Some(args) = raw_args {
+                        let mut r_args = Vec::with_capacity(args.len());
+                        let mut all_ok = true;
+                        for a in args {
+                            let ra = resolve_simple_type_ref_in_scope(
+                                &a,
+                                &e.file,
+                                tsym.decl_start_byte,
+                                aux,
+                                topo,
+                                project_global_usings,
+                                incomplete_type_projects,
+                                incomplete_global_using_projects,
+                                extractions,
+                                &logical_types,
+                            );
+                            if ra == CsResolvedValueType::Unknown {
+                                all_ok = false;
+                                break;
+                            }
+                            r_args.push(ra);
+                        }
+                        if !all_ok {
+                            has_unresolved_base = true;
+                            continue;
+                        }
+                        Some(r_args)
+                    } else {
+                        None
+                    };
+
                     let (qual, name, arity, is_global) = extract_name_and_arity(&h.target_type);
                     match resolve_type_name(
                         &e.file,
@@ -2101,6 +2933,7 @@ fn build_logical_types(
                         topo,
                         project_global_usings,
                         incomplete_type_projects,
+                        incomplete_global_using_projects,
                         extractions,
                         &logical_types,
                     ) {
@@ -2112,10 +2945,12 @@ fn build_logical_types(
                                     .as_ref()
                                     .map(|m| m.type_kind);
                                 if matches!(bkind, Some(CsTypeKind::Class | CsTypeKind::RecordClass)) {
-                                    base_classes_seen.insert(bkey.clone());
+                                    base_classes_seen.insert((bkey.clone(), resolved_args));
+                                    resolved_base_classes.insert(bkey);
+                                } else if matches!(bkind, Some(CsTypeKind::Interface)) {
+                                    resolved_base_interfaces.insert(bkey);
                                 }
                             }
-                            resolved_bases.insert(bkey);
                         }
                         TypeLookupResult::Ambiguous(_)
                         | TypeLookupResult::BlockedIncomplete
@@ -2126,15 +2961,65 @@ fn build_logical_types(
                 }
             }
         }
-        if base_classes_seen.len() > 1 || (entries.len() > 1 && has_unresolved_base) {
-            base_conflict = true;
-        }
-        if let Some(lt) = logical_types.get_mut(&lkey) {
+        let base_conflict =
+            base_classes_seen.len() > 1 || (entries.len() > 1 && has_unresolved_base);
+        if let Some(lt) = logical_types.get_mut(lkey) {
             if base_conflict {
                 lt.compatible = false;
             }
             lt.has_unresolved_base = has_unresolved_base;
-            lt.resolved_base_keys = resolved_bases.into_iter().collect();
+            lt.resolved_base_class_keys = resolved_base_classes.into_iter().collect();
+            lt.resolved_base_interface_keys = resolved_base_interfaces.into_iter().collect();
+        }
+    }
+
+    // Third pass: semantic member collision re-adjudication using finalized physical ownership
+    for lkey in &keys {
+        let entries = logical_types[lkey].part_entries.clone();
+        let mut owned_callables: Vec<(&str, &CsSymbol)> = Vec::new();
+        for e in &entries {
+            let ext = &extractions[&e.file].0;
+            for sym in &ext.symbols {
+                if sym.owner_type_symbol_idx == Some(e.symbol_idx) && sym.callable.is_some() {
+                    owned_callables.push((e.file.as_str(), sym));
+                }
+            }
+        }
+        let mut colliding_member_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for i in 0..owned_callables.len() {
+            for j in (i + 1)..owned_callables.len() {
+                let (fa, sa) = owned_callables[i];
+                let (fb, sb) = owned_callables[j];
+                if callables_may_collide(
+                    sa,
+                    fa,
+                    sb,
+                    fb,
+                    topo,
+                    project_global_usings,
+                    incomplete_type_projects,
+                    incomplete_global_using_projects,
+                    extractions,
+                    &logical_types,
+                ) {
+                    let cka = sym_canonical_key(sa);
+                    let ckb = sym_canonical_key(sb);
+                    colliding_member_keys
+                        .entry(cka.clone())
+                        .or_default()
+                        .extend([cka.clone(), ckb.clone()]);
+                    colliding_member_keys
+                        .entry(ckb.clone())
+                        .or_default()
+                        .extend([cka, ckb]);
+                }
+            }
+        }
+        if let Some(lt) = logical_types.get_mut(lkey) {
+            lt.colliding_member_keys = colliding_member_keys
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect();
         }
     }
 
@@ -2153,114 +3038,206 @@ enum ArgMatch {
     Exact,
 }
 
-fn norm_predef_type(raw: &str) -> String {
-    let s = raw.trim().trim_start_matches("global::");
-    match s {
-        "System.Int32" | "int" => "int".to_string(),
-        "System.Int64" | "long" => "long".to_string(),
-        "System.Int16" | "short" => "short".to_string(),
-        "System.SByte" | "sbyte" => "sbyte".to_string(),
-        "System.Byte" | "byte" => "byte".to_string(),
-        "System.UInt16" | "ushort" => "ushort".to_string(),
-        "System.UInt32" | "uint" => "uint".to_string(),
-        "System.UInt64" | "ulong" => "ulong".to_string(),
-        "System.Single" | "float" => "float".to_string(),
-        "System.Double" | "double" => "double".to_string(),
-        "System.Decimal" | "decimal" => "decimal".to_string(),
-        "System.Boolean" | "bool" => "bool".to_string(),
-        "System.Char" | "char" => "char".to_string(),
-        "System.String" | "string" => "string".to_string(),
-        "System.Object" | "object" => "object".to_string(),
-        other => other.to_string(),
-    }
-}
-
 fn eval_arg_applicability(
-    param_ty: &str,
+    param_ty: &CsResolvedValueType,
+    param_is_nullable_predef: bool,
     param_mode: CsPassMode,
     arg_mode: CsPassMode,
     arg_kind: &CsIrArgKind,
-    arg_ident_ty: Option<&str>,
+    arg_ident_ty: &CsResolvedValueType,
 ) -> ArgMatch {
-    if param_mode != arg_mode {
-        return ArgMatch::NotApplicable;
-    }
-    let pnorm = norm_predef_type(param_ty);
-    if param_mode != CsPassMode::Value {
-        // By-ref requires exact type identity (no numeric widening per CS-B-C03).
-        return match arg_ident_ty {
-            Some(at) if norm_predef_type(at) == pnorm => ArgMatch::Exact,
-            Some(_) => ArgMatch::NotApplicable,
-            None => ArgMatch::PotentiallyApplicable,
+    if param_mode != CsPassMode::Value || arg_mode != CsPassMode::Value {
+        if param_mode == CsPassMode::In && arg_mode == CsPassMode::Value {
+            return ArgMatch::PotentiallyApplicable;
+        }
+        if param_mode != arg_mode {
+            return ArgMatch::NotApplicable;
+        }
+        return match (arg_ident_ty, param_ty) {
+            (CsResolvedValueType::ProvenPredef(a), CsResolvedValueType::ProvenPredef(p)) => {
+                if a == p && !param_is_nullable_predef {
+                    ArgMatch::Exact
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            (CsResolvedValueType::ProvenNominal(a), CsResolvedValueType::ProvenNominal(p)) => {
+                if a == p {
+                    ArgMatch::Exact
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            (CsResolvedValueType::ProvenPredef(_), CsResolvedValueType::ProvenNominal(_))
+            | (CsResolvedValueType::ProvenNominal(_), CsResolvedValueType::ProvenPredef(_)) => {
+                ArgMatch::NotApplicable
+            }
+            _ => ArgMatch::PotentiallyApplicable,
         };
     }
 
+    if param_is_nullable_predef {
+        return ArgMatch::PotentiallyApplicable;
+    }
+
+    let p_kw = match param_ty {
+        CsResolvedValueType::ProvenPredef(kw) => Some(*kw),
+        _ => None,
+    };
+
     match arg_kind {
-        CsIrArgKind::IntLit(v) => {
-            let fits_i32 = *v >= i32::MIN as i128 && *v <= i32::MAX as i128;
-            match pnorm.as_str() {
-                "int" if fits_i32 => ArgMatch::Exact,
-                "long" if !fits_i32 => ArgMatch::Exact,
-                "long" | "float" | "double" | "decimal" => ArgMatch::ImplicitConversion,
-                "sbyte" if *v >= i8::MIN as i128 && *v <= i8::MAX as i128 => {
-                    ArgMatch::ImplicitConversion
+        CsIrArgKind::IntLitDecimal(v) => match p_kw {
+            Some("int") => {
+                if *v >= i32::MIN as i128 && *v <= i32::MAX as i128 {
+                    ArgMatch::Exact
+                } else {
+                    ArgMatch::NotApplicable
                 }
-                "byte" if *v >= 0 && *v <= u8::MAX as i128 => ArgMatch::ImplicitConversion,
-                "short" if *v >= i16::MIN as i128 && *v <= i16::MAX as i128 => {
-                    ArgMatch::ImplicitConversion
-                }
-                "ushort" if *v >= 0 && *v <= u16::MAX as i128 => ArgMatch::ImplicitConversion,
-                "uint" if *v >= 0 && *v <= u32::MAX as i128 => ArgMatch::ImplicitConversion,
-                "ulong" if *v >= 0 => ArgMatch::ImplicitConversion,
-                "object" => ArgMatch::ImplicitConversion,
-                _ => ArgMatch::NotApplicable,
             }
-        }
-        CsIrArgKind::BoolLit => match pnorm.as_str() {
-            "bool" => ArgMatch::Exact,
-            "object" => ArgMatch::ImplicitConversion,
-            _ => ArgMatch::NotApplicable,
+            Some("long" | "float" | "double" | "decimal") => ArgMatch::ImplicitConversion,
+            Some("short") => {
+                if *v >= i16::MIN as i128 && *v <= i16::MAX as i128 {
+                    ArgMatch::ImplicitConversion
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            Some("sbyte") => {
+                if *v >= i8::MIN as i128 && *v <= i8::MAX as i128 {
+                    ArgMatch::ImplicitConversion
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            Some("byte") => {
+                if *v >= 0 && *v <= u8::MAX as i128 {
+                    ArgMatch::ImplicitConversion
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            Some("ushort") => {
+                if *v >= 0 && *v <= u16::MAX as i128 {
+                    ArgMatch::ImplicitConversion
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            Some("uint") => {
+                if *v >= 0 && *v <= u32::MAX as i128 {
+                    ArgMatch::ImplicitConversion
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            Some("ulong") => {
+                if *v >= 0 && *v <= u64::MAX as i128 {
+                    ArgMatch::ImplicitConversion
+                } else {
+                    ArgMatch::NotApplicable
+                }
+            }
+            Some("object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
         },
-        CsIrArgKind::StringLit => match pnorm.as_str() {
-            "string" => ArgMatch::Exact,
-            "object" => ArgMatch::ImplicitConversion,
-            _ => ArgMatch::NotApplicable,
+        CsIrArgKind::LongLit(v) => match p_kw {
+            Some("long") => ArgMatch::Exact,
+            Some("ulong") if *v >= 0 => ArgMatch::ImplicitConversion,
+            Some("float" | "double" | "decimal" | "object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
         },
-        CsIrArgKind::CharLit => match pnorm.as_str() {
-            "char" => ArgMatch::Exact,
-            "ushort" | "int" | "uint" | "long" | "ulong" | "float" | "double" | "decimal"
-            | "object" => ArgMatch::ImplicitConversion,
-            _ => ArgMatch::NotApplicable,
-        },
-        CsIrArgKind::FloatLit => match pnorm.as_str() {
-            "double" => ArgMatch::Exact,
-            "object" => ArgMatch::ImplicitConversion,
-            _ => ArgMatch::NotApplicable,
-        },
-        CsIrArgKind::NullLit => {
-            if matches!(
-                pnorm.as_str(),
-                "int" | "long" | "short" | "byte" | "sbyte" | "ushort" | "uint" | "ulong"
-                    | "bool" | "char" | "float" | "double" | "decimal"
-            ) {
-                ArgMatch::NotApplicable
-            } else {
+        CsIrArgKind::UIntLit(v) => match p_kw {
+            Some("uint") if *v <= u32::MAX as u64 => ArgMatch::Exact,
+            Some("long" | "ulong" | "float" | "double" | "decimal" | "object") => {
                 ArgMatch::ImplicitConversion
             }
-        }
-        CsIrArgKind::Ident(_) => {
-            if let Some(at) = arg_ident_ty {
-                let anorm = norm_predef_type(at);
-                if anorm == pnorm {
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::ULongLit(_) => match p_kw {
+            Some("ulong") => ArgMatch::Exact,
+            Some("float" | "double" | "decimal" | "object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::FloatLit => match p_kw {
+            Some("float") => ArgMatch::Exact,
+            Some("double" | "object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::DoubleLit => match p_kw {
+            Some("double") => ArgMatch::Exact,
+            Some("object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::DecimalLit => match p_kw {
+            Some("decimal") => ArgMatch::Exact,
+            Some("object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::BoolLit => match p_kw {
+            Some("bool") => ArgMatch::Exact,
+            Some("object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::StringLit => match p_kw {
+            Some("string") => ArgMatch::Exact,
+            Some("object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::CharLit => match p_kw {
+            Some("char") => ArgMatch::Exact,
+            Some(
+                "ushort" | "int" | "uint" | "long" | "ulong" | "float" | "double" | "decimal"
+                | "object",
+            ) => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::NullLit => match p_kw {
+            Some("string" | "object") => ArgMatch::ImplicitConversion,
+            Some(_) => ArgMatch::NotApplicable,
+            None => ArgMatch::PotentiallyApplicable,
+        },
+        CsIrArgKind::Ident(_) => match (arg_ident_ty, param_ty) {
+            (CsResolvedValueType::ProvenNominal(a), CsResolvedValueType::ProvenNominal(p)) => {
+                if a == p {
+                    ArgMatch::Exact
+                } else {
+                    ArgMatch::PotentiallyApplicable
+                }
+            }
+            (CsResolvedValueType::ProvenPredef(a), CsResolvedValueType::ProvenPredef(p)) => {
+                if a == p {
                     return ArgMatch::Exact;
                 }
-                // Check safe numeric widening or object boxing
                 let widens = matches!(
-                    (anorm.as_str(), pnorm.as_str()),
+                    (*a, *p),
                     ("sbyte", "short" | "int" | "long" | "float" | "double" | "decimal")
-                        | ("byte", "short" | "ushort" | "int" | "uint" | "long" | "ulong" | "float" | "double" | "decimal")
+                        | (
+                            "byte",
+                            "short"
+                                | "ushort"
+                                | "int"
+                                | "uint"
+                                | "long"
+                                | "ulong"
+                                | "float"
+                                | "double"
+                                | "decimal"
+                        )
                         | ("short", "int" | "long" | "float" | "double" | "decimal")
-                        | ("ushort", "int" | "uint" | "long" | "ulong" | "float" | "double" | "decimal")
+                        | (
+                            "ushort",
+                            "int" | "uint" | "long" | "ulong" | "float" | "double" | "decimal"
+                        )
                         | ("int", "long" | "float" | "double" | "decimal")
                         | ("uint", "long" | "ulong" | "float" | "double" | "decimal")
                         | ("long", "float" | "double" | "decimal")
@@ -2271,28 +3248,15 @@ fn eval_arg_applicability(
                 if widens {
                     return ArgMatch::ImplicitConversion;
                 }
-                // Narrowing targets could match a `const int` identifier in C# -> block unsafe base fallthrough!
-                if anorm == "int" && matches!(pnorm.as_str(), "byte" | "sbyte" | "short" | "ushort" | "uint" | "ulong") {
+                if *a == "int"
+                    && matches!(*p, "byte" | "sbyte" | "short" | "ushort" | "uint" | "ulong")
+                {
                     return ArgMatch::PotentiallyApplicable;
                 }
-                let is_known_predef = |t: &str| {
-                    matches!(
-                        t,
-                        "int" | "long" | "short" | "byte" | "sbyte" | "ushort" | "uint" | "ulong"
-                            | "float" | "double" | "decimal" | "bool" | "char" | "string" | "object"
-                    )
-                };
-                if is_known_predef(&anorm) && is_known_predef(&pnorm) {
-                    ArgMatch::NotApplicable
-                } else {
-                    // Nominal types / interfaces / user-defined conversions could still be applicable
-                    ArgMatch::PotentiallyApplicable
-                }
-            } else {
-                // Unresolved identifier: could be a `const` narrowing or exact match -> block unsafe fallthrough!
-                ArgMatch::PotentiallyApplicable
+                ArgMatch::NotApplicable
             }
-        }
+            _ => ArgMatch::PotentiallyApplicable,
+        },
         CsIrArgKind::Unknown => ArgMatch::PotentiallyApplicable,
     }
 }
@@ -2305,14 +3269,22 @@ enum CandidateApplicability {
     ProvenExact,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_callable_applicability(
     sym: &CsSymbol,
+    callee_file: &str,
     method_name: &str,
     type_arg_count: usize,
     arg_modes: &[u8],
     arg_kinds: &[CsIrArgKind],
-    arg_ident_types: &[Option<String>],
+    arg_ident_types: &[CsResolvedValueType],
     has_named_arg: bool,
+    topo: &CsProjectTopology,
+    project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
+    incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
+    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
+    logical_types: &BTreeMap<String, CsLogicalType>,
 ) -> CandidateApplicability {
     let Some(cm) = &sym.callable else {
         return CandidateApplicability::NotApplicable;
@@ -2330,23 +3302,99 @@ fn eval_callable_applicability(
     if cm.method_generic_arity as usize != type_arg_count || cm.params.len() != arg_modes.len() {
         return CandidateApplicability::NotApplicable;
     }
+    let callee_aux = &extractions[callee_file].1;
     let mut all_exact = true;
+    let mut saw_potential = false;
     for (idx, p) in cm.params.iter().enumerate() {
         let am = decode_pass_mode(arg_modes[idx]);
         let ak = arg_kinds.get(idx).unwrap_or(&CsIrArgKind::Unknown);
-        let aty = arg_ident_types.get(idx).and_then(|o| o.as_deref());
-        match eval_arg_applicability(&p.ty.normalized_source, p.pass_mode, am, ak, aty) {
+        let aty = arg_ident_types
+            .get(idx)
+            .unwrap_or(&CsResolvedValueType::Unknown);
+        let p_ty = resolve_param_type(
+            p,
+            callee_file,
+            sym.decl_start_byte,
+            callee_aux,
+            topo,
+            project_global_usings,
+            incomplete_type_projects,
+            incomplete_global_using_projects,
+            extractions,
+            logical_types,
+        );
+        let p_null_predef = matches!(
+            p.ty.collision_shape,
+            crate::csharp_lang::CsTypeCollisionShape::NullablePredef(_)
+        );
+        match eval_arg_applicability(&p_ty, p_null_predef, p.pass_mode, am, ak, aty) {
             ArgMatch::NotApplicable => return CandidateApplicability::NotApplicable,
-            ArgMatch::PotentiallyApplicable => return CandidateApplicability::PotentiallyApplicable,
+            ArgMatch::PotentiallyApplicable => saw_potential = true,
             ArgMatch::ImplicitConversion => all_exact = false,
             ArgMatch::Exact => {}
         }
     }
-    if all_exact {
+    if saw_potential {
+        CandidateApplicability::PotentiallyApplicable
+    } else if all_exact {
         CandidateApplicability::ProvenExact
     } else {
         CandidateApplicability::ProvenImplicit
     }
+}
+
+fn logical_type_derives_from(
+    sub_lkey: &str,
+    target_lkey: &str,
+    logical_types: &BTreeMap<String, CsLogicalType>,
+) -> bool {
+    if sub_lkey == target_lkey {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(sub_lkey.to_string());
+    queue.push_back(sub_lkey.to_string());
+    while let Some(cur) = queue.pop_front() {
+        if visited.len() > 32 {
+            break;
+        }
+        if let Some(lt) = logical_types.get(&cur) {
+            for b in &lt.resolved_base_class_keys {
+                if b == target_lkey {
+                    return true;
+                }
+                if visited.insert(b.clone()) {
+                    queue.push_back(b.clone());
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_protected_accessible(
+    declaring_lkey: &str,
+    initial_receiver_lkey: &str,
+    caller_logical_keys: &BTreeSet<String>,
+    is_direct_self_or_base_or_static: bool,
+    logical_types: &BTreeMap<String, CsLogicalType>,
+) -> bool {
+    if caller_logical_keys.contains(declaring_lkey) {
+        return true;
+    }
+    let caller_derives = caller_logical_keys
+        .iter()
+        .any(|ck| logical_type_derives_from(ck, declaring_lkey, logical_types));
+    if !caller_derives {
+        return false;
+    }
+    if is_direct_self_or_base_or_static {
+        return true;
+    }
+    caller_logical_keys
+        .iter()
+        .any(|ck| logical_type_derives_from(initial_receiver_lkey, ck, logical_types))
 }
 
 enum MethodResolutionOutcome {
@@ -2359,16 +3407,22 @@ enum MethodResolutionOutcome {
 #[allow(clippy::too_many_arguments)]
 fn resolve_method_on_logical_type(
     logical_key: &str,
+    initial_receiver_key: &str,
+    is_direct_self_or_base_or_static: bool,
     caller_proj: Option<&str>,
     caller_file: &str,
-    caller_type_fqns: &BTreeSet<String>,
+    caller_logical_keys: &BTreeSet<String>,
     require_static: Option<bool>,
     method_name: &str,
     type_arg_count: usize,
     arg_modes: &[u8],
     arg_kinds: &[CsIrArgKind],
-    arg_ident_types: &[Option<String>],
+    arg_ident_types: &[CsResolvedValueType],
     has_named_arg: bool,
+    topo: &CsProjectTopology,
+    project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
+    incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
     extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
     logical_types: &BTreeMap<String, CsLogicalType>,
     depth: usize,
@@ -2391,33 +3445,59 @@ fn resolve_method_on_logical_type(
         return MethodResolutionOutcome::BlockedPotentiallyApplicable;
     }
 
+    let first_kind = extractions[&lt.part_entries[0].file].0.symbols[lt.part_entries[0].symbol_idx]
+        .type_meta
+        .as_ref()
+        .map(|m| m.type_kind);
+    let is_interface_type = matches!(first_kind, Some(CsTypeKind::Interface));
+
     let same_proj = match &lt.scope {
         CsTypeScope::Project(p) => caller_proj == Some(p.as_str()),
         CsTypeScope::FileLocal(f) | CsTypeScope::OrphanFile(f) => caller_file == f,
     };
-    let same_type = caller_type_fqns.contains(&lt.fqn_with_arity);
-    let same_type_or_derived = depth > 0 || same_type;
+    let same_type = caller_logical_keys.contains(logical_key);
+    let protected_ok = is_protected_accessible(
+        logical_key,
+        initial_receiver_key,
+        caller_logical_keys,
+        is_direct_self_or_base_or_static,
+        logical_types,
+    );
 
-    let mut exact_matches: Vec<(String, String, String)> = Vec::new();
-    let mut implicit_matches: Vec<(String, String, String)> = Vec::new();
+    let mut exact_matches: Vec<(String, String)> = Vec::new();
+    let mut implicit_matches: Vec<(String, String)> = Vec::new();
     let mut has_potential_blocker = false;
     let mut has_non_method_name_collision = false;
 
     for entry in &lt.part_entries {
         let ext = &extractions[&entry.file].0;
-        let type_sym = &ext.symbols[entry.symbol_idx];
         for sym in &ext.symbols {
-            let belongs = sym.owner_type_symbol_idx == Some(entry.symbol_idx)
-                || sym.container.as_deref() == Some(type_sym.qualified_name.as_str());
-            if !belongs {
+            if sym.owner_type_symbol_idx != Some(entry.symbol_idx) {
                 continue;
             }
             if sym.callable.is_none() && sym.name == method_name {
-                // Non-method member with same name hides base methods in C#
                 has_non_method_name_collision = true;
                 continue;
             }
             if let Some(cm) = &sym.callable {
+                if sym.kind == "constructor" || cm.is_static_constructor {
+                    continue;
+                }
+                if sym.explicit_interface.is_some()
+                    || sym.explicit_interface_spec.is_some()
+                    || cm.explicit_interface.is_some()
+                    || cm.explicit_interface_spec.is_some()
+                {
+                    continue;
+                }
+                if cm.is_extension_method
+                    || cm.params.first().is_some_and(|p| p.is_this_extension)
+                {
+                    if sym.name == method_name {
+                        has_potential_blocker = true;
+                    }
+                    continue;
+                }
                 if let Some(req_st) = require_static {
                     if sym.modifiers.is_static != req_st {
                         continue;
@@ -2425,7 +3505,7 @@ fn resolve_method_on_logical_type(
                 }
                 if !is_member_accessible(
                     sym.modifiers.visibility,
-                    same_type_or_derived,
+                    protected_ok,
                     same_type,
                     same_proj,
                 ) {
@@ -2433,65 +3513,78 @@ fn resolve_method_on_logical_type(
                 }
                 match eval_callable_applicability(
                     sym,
+                    &entry.file,
                     method_name,
                     type_arg_count,
                     arg_modes,
                     arg_kinds,
                     arg_ident_types,
                     has_named_arg,
+                    topo,
+                    project_global_usings,
+                    incomplete_type_projects,
+                    incomplete_global_using_projects,
+                    extractions,
+                    logical_types,
                 ) {
                     CandidateApplicability::NotApplicable => {}
                     CandidateApplicability::PotentiallyApplicable => {
+                        let ck = sym_canonical_key(sym);
+                        if let Some(cands) = lt.colliding_member_keys.get(&ck) {
+                            return MethodResolutionOutcome::Ambiguous(cands.clone());
+                        }
                         has_potential_blocker = true;
                     }
                     CandidateApplicability::ProvenExact => {
-                        let sig_key = format!(
-                            "{}:{}:{}",
-                            sym.name, cm.method_generic_arity, cm.normalized_full_sig
-                        );
-                        exact_matches.push((sym_canonical_key(sym), entry.file.clone(), sig_key));
+                        if sym.has_parse_error
+                            || sym.identity_stability != IrIdentityStability::DurableCanonical
+                            || sym.semantic_collision_detected
+                        {
+                            has_potential_blocker = true;
+                        } else {
+                            exact_matches.push((sym_canonical_key(sym), entry.file.clone()));
+                        }
                     }
                     CandidateApplicability::ProvenImplicit => {
-                        let sig_key = format!(
-                            "{}:{}:{}",
-                            sym.name, cm.method_generic_arity, cm.normalized_full_sig
-                        );
-                        implicit_matches.push((sym_canonical_key(sym), entry.file.clone(), sig_key));
+                        if sym.has_parse_error
+                            || sym.identity_stability != IrIdentityStability::DurableCanonical
+                            || sym.semantic_collision_detected
+                        {
+                            has_potential_blocker = true;
+                        } else {
+                            implicit_matches.push((sym_canonical_key(sym), entry.file.clone()));
+                        }
                     }
                 }
             }
         }
     }
 
-    if has_non_method_name_collision {
-        return MethodResolutionOutcome::BlockedPotentiallyApplicable;
-    }
-
-    if has_potential_blocker {
+    if has_non_method_name_collision || has_potential_blocker {
         return MethodResolutionOutcome::BlockedPotentiallyApplicable;
     }
 
     if exact_matches.len() == 1 {
-        let (ck, f, sig_key) = exact_matches.remove(0);
-        if let Some(cands) = lt.colliding_member_sigs.get(&sig_key) {
+        let (ck, f) = exact_matches.remove(0);
+        if let Some(cands) = lt.colliding_member_keys.get(&ck) {
             return MethodResolutionOutcome::Ambiguous(cands.clone());
         }
         return MethodResolutionOutcome::Resolved(ck, f);
     } else if exact_matches.len() > 1 {
         return MethodResolutionOutcome::Ambiguous(
-            exact_matches.into_iter().map(|(ck, _, _)| ck).collect(),
+            exact_matches.into_iter().map(|(ck, _)| ck).collect(),
         );
     }
 
     if implicit_matches.len() == 1 {
-        let (ck, f, sig_key) = implicit_matches.remove(0);
-        if let Some(cands) = lt.colliding_member_sigs.get(&sig_key) {
+        let (ck, f) = implicit_matches.remove(0);
+        if let Some(cands) = lt.colliding_member_keys.get(&ck) {
             return MethodResolutionOutcome::Ambiguous(cands.clone());
         }
         return MethodResolutionOutcome::Resolved(ck, f);
     } else if implicit_matches.len() > 1 {
         return MethodResolutionOutcome::Ambiguous(
-            implicit_matches.into_iter().map(|(ck, _, _)| ck).collect(),
+            implicit_matches.into_iter().map(|(ck, _)| ck).collect(),
         );
     }
 
@@ -2499,14 +3592,21 @@ fn resolve_method_on_logical_type(
         return MethodResolutionOutcome::BlockedPotentiallyApplicable;
     }
 
-    // Walk lexically resolved base types ONLY (CS-B-C03: no workspace-wide name scan)
+    let base_keys = if is_interface_type {
+        &lt.resolved_base_interface_keys
+    } else {
+        &lt.resolved_base_class_keys
+    };
+
     let mut base_winners: Vec<(String, String)> = Vec::new();
-    for bkey in &lt.resolved_base_keys {
+    for bkey in base_keys {
         match resolve_method_on_logical_type(
             bkey,
+            initial_receiver_key,
+            is_direct_self_or_base_or_static,
             caller_proj,
             caller_file,
-            caller_type_fqns,
+            caller_logical_keys,
             require_static,
             method_name,
             type_arg_count,
@@ -2514,6 +3614,10 @@ fn resolve_method_on_logical_type(
             arg_kinds,
             arg_ident_types,
             has_named_arg,
+            topo,
+            project_global_usings,
+            incomplete_type_projects,
+            incomplete_global_using_projects,
             extractions,
             logical_types,
             depth + 1,
@@ -2539,13 +3643,12 @@ fn resolve_method_on_logical_type(
     }
 }
 
-fn lookup_var_type(
+fn lookup_var_type_checked(
     ident: &str,
     byte_pos: usize,
     aux: &CsIrAuxExtraction,
     enclosing_type_fqn: Option<&str>,
 ) -> Option<String> {
-    // 1. Innermost local/param binding before byte_pos
     let mut best_local: Option<&CsIrVarBinding> = None;
     for vb in &aux.var_bindings {
         if !vb.is_member
@@ -2564,7 +3667,9 @@ fn lookup_var_type(
     if let Some(bl) = best_local {
         return Some(bl.raw_type.clone());
     }
-    // 2. Member field/property on enclosing type
+    if is_shadowed_by_barrier(aux, ident, byte_pos) {
+        return None;
+    }
     if let Some(tfqn) = enclosing_type_fqn {
         for vb in &aux.var_bindings {
             if vb.is_member && vb.name == ident && vb.owner_type_fqn.as_deref() == Some(tfqn) {
@@ -2573,6 +3678,63 @@ fn lookup_var_type(
         }
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_arg_ident_type(
+    ident: &str,
+    byte_pos: usize,
+    caller_file: &str,
+    aux: &CsIrAuxExtraction,
+    enclosing_type_fqn: Option<&str>,
+    topo: &CsProjectTopology,
+    project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
+    incomplete_type_projects: &BTreeSet<String>,
+    incomplete_global_using_projects: &BTreeSet<String>,
+    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
+    logical_types: &BTreeMap<String, CsLogicalType>,
+) -> CsResolvedValueType {
+    let mut best_local: Option<&CsIrVarBinding> = None;
+    for vb in &aux.var_bindings {
+        if !vb.is_member
+            && vb.name == ident
+            && byte_pos >= vb.scope_start_byte
+            && byte_pos <= vb.scope_end_byte
+            && vb.decl_byte < byte_pos
+            && best_local.is_none_or(|b| {
+                (vb.scope_end_byte - vb.scope_start_byte)
+                    <= (b.scope_end_byte - b.scope_start_byte)
+            })
+        {
+            best_local = Some(vb);
+        }
+    }
+    let chosen = if let Some(bl) = best_local {
+        Some(bl)
+    } else if is_shadowed_by_barrier(aux, ident, byte_pos) {
+        None
+    } else if let Some(tfqn) = enclosing_type_fqn {
+        aux.var_bindings
+            .iter()
+            .find(|vb| vb.is_member && vb.name == ident && vb.owner_type_fqn.as_deref() == Some(tfqn))
+    } else {
+        None
+    };
+    let Some(vb) = chosen else {
+        return CsResolvedValueType::Unknown;
+    };
+    resolve_simple_type_ref_in_scope(
+        &vb.raw_type,
+        caller_file,
+        vb.decl_byte,
+        aux,
+        topo,
+        project_global_usings,
+        incomplete_type_projects,
+        incomplete_global_using_projects,
+        extractions,
+        logical_types,
+    )
 }
 
 fn csharp_ir_node_kind(sym: &CsSymbol) -> &'static str {
@@ -2685,12 +3847,18 @@ impl CSharpGraphBuilder {
         // Collect project-scoped global usings ONLY for their own admitted project (CS-B-C02).
         let mut project_global_usings: BTreeMap<String, Vec<CsIrUsingEntry>> = BTreeMap::new();
         let mut incomplete_type_projects: BTreeSet<String> = BTreeSet::new();
+        let mut incomplete_global_using_projects: BTreeSet<String> = BTreeSet::new();
         let mut workspace_incomplete_types = false;
         for (f, (_, aux)) in &self.extractions {
             if aux.has_conditional_or_malformed_types {
                 workspace_incomplete_types = true;
                 if let Some(proj) = self.topology.file_to_project.get(f) {
                     incomplete_type_projects.insert(proj.clone());
+                }
+            }
+            if aux.has_incomplete_global_using {
+                if let Some(proj) = self.topology.file_to_project.get(f) {
+                    incomplete_global_using_projects.insert(proj.clone());
                 }
             }
             if let Some(proj) = self.topology.file_to_project.get(f) {
@@ -2710,6 +3878,7 @@ impl CSharpGraphBuilder {
             &self.topology,
             &project_global_usings,
             &incomplete_type_projects,
+            &incomplete_global_using_projects,
         );
 
         for file in target_files {
@@ -2763,11 +3932,7 @@ impl CSharpGraphBuilder {
             };
             nodes.insert(file_mod_key.clone(), mod_node);
 
-            let mut caller_type_fqns = BTreeSet::new();
             for sym in &ext.symbols {
-                if let Some(tm) = &sym.type_meta {
-                    caller_type_fqns.insert(tm.logical_fqn_with_arity.clone());
-                }
                 let ck = sym_canonical_key(sym);
                 let kind = csharp_ir_node_kind(sym);
                 let node = IrNode {
@@ -2799,8 +3964,13 @@ impl CSharpGraphBuilder {
             for h in &ext.heritage {
                 if let Some(owner_sym) = ext
                     .symbols
-                    .iter()
-                    .find(|s| sym_canonical_key(s) == h.owner_canonical_key)
+                    .get(h.owner_symbol_idx)
+                    .filter(|s| sym_canonical_key(s) == h.owner_canonical_key)
+                    .or_else(|| {
+                        ext.symbols
+                            .iter()
+                            .find(|s| sym_canonical_key(s) == h.owner_canonical_key)
+                    })
                 {
                     let (qual, name, arity, is_global) = extract_name_and_arity(&h.target_type);
                     let res = resolve_type_name(
@@ -2814,6 +3984,7 @@ impl CSharpGraphBuilder {
                         &self.topology,
                         &project_global_usings,
                         &incomplete_type_projects,
+                        &incomplete_global_using_projects,
                         &self.extractions,
                         &logical_types,
                     );
@@ -2919,6 +4090,7 @@ impl CSharpGraphBuilder {
                     &self.topology,
                     &project_global_usings,
                     &incomplete_type_projects,
+                    &incomplete_global_using_projects,
                     &self.extractions,
                     &logical_types,
                 ) {
@@ -2991,7 +4163,7 @@ impl CSharpGraphBuilder {
                 }
             }
 
-            // Call events (CS-B-C03)
+            // Call events (CS-B-C03 + R03-A..D)
             for call in &aux.calls {
                 if call.isolated {
                     continue;
@@ -3001,151 +4173,348 @@ impl CSharpGraphBuilder {
                     .clone()
                     .unwrap_or_else(|| file_mod_key.clone());
 
+                // Exact enclosing physical caller type chain (innermost -> outermost)
+                let mut enc_types_at_call: Vec<(&CsSymbol, usize)> = ext
+                    .symbols
+                    .iter()
+                    .filter(|s| {
+                        s.type_meta.is_some()
+                            && call.byte_offset >= s.decl_start_byte
+                            && call.byte_offset <= s.stmt_end_byte
+                    })
+                    .map(|s| (s, s.stmt_end_byte.saturating_sub(s.decl_start_byte)))
+                    .collect();
+                enc_types_at_call.sort_by_key(|(_, span)| *span);
+                let caller_logical_keys: BTreeSet<String> = enc_types_at_call
+                    .iter()
+                    .map(|(s, _)| logical_type_key_for_sym(file, s, &self.topology).2)
+                    .collect();
+                let innermost_enc_sym = enc_types_at_call.first().map(|(s, _)| *s);
+                let enc_tfqn = innermost_enc_sym.map(|s| s.qualified_name.clone());
+
+                let mut enc_callable: Option<&CsSymbol> = None;
+                let mut best_c_span = usize::MAX;
+                for sym in &ext.symbols {
+                    if sym.callable.is_some()
+                        && call.byte_offset >= sym.decl_start_byte
+                        && call.byte_offset <= sym.stmt_end_byte
+                    {
+                        let sp = sym.stmt_end_byte.saturating_sub(sym.decl_start_byte);
+                        if sp < best_c_span {
+                            best_c_span = sp;
+                            enc_callable = Some(sym);
+                        }
+                    }
+                }
+                let caller_is_static = if let Some(csym) = enc_callable {
+                    Some(csym.modifiers.is_static)
+                } else {
+                    Some(false)
+                };
+
+                let arg_ident_types: Vec<CsResolvedValueType> = call
+                    .arg_kinds
+                    .iter()
+                    .map(|ak| match ak {
+                        CsIrArgKind::Ident(id) => resolve_arg_ident_type(
+                            id,
+                            call.byte_offset,
+                            file,
+                            aux,
+                            enc_tfqn.as_deref(),
+                            &self.topology,
+                            &project_global_usings,
+                            &incomplete_type_projects,
+                            &incomplete_global_using_projects,
+                            &self.extractions,
+                            &logical_types,
+                        ),
+                        _ => CsResolvedValueType::Unknown,
+                    })
+                    .collect();
+
                 if call.is_object_creation {
-                    // D-CS-3: Never synthesize implicit constructors or emit Calls to type nodes.
-                    // Only emit Calls if an explicit matching constructor declaration exists!
+                    // D-CS-3 + R03-C: Never synthesize implicit constructors or emit Calls to type nodes.
                     let (qual, name, arity, is_global) = extract_name_and_arity(&call.raw_target);
-                    if let TypeLookupResult::Unique(lkey) = resolve_type_name(
-                        file,
-                        call.byte_offset,
-                        &name,
-                        qual.as_deref(),
-                        arity,
-                        is_global,
-                        aux,
-                        &self.topology,
-                        &project_global_usings,
-                        &incomplete_type_projects,
-                        &self.extractions,
-                        &logical_types,
-                    ) {
-                        if let Some(lt) = logical_types.get(&lkey) {
-                            if lt.compatible && !lt.is_multipart {
-                                let enc_tfqn = enclosing_type_fqn_at_byte(ext, call.byte_offset);
-                                let arg_ident_types: Vec<Option<String>> = call
-                                    .arg_kinds
-                                    .iter()
-                                    .map(|ak| match ak {
-                                        CsIrArgKind::Ident(id) => lookup_var_type(
-                                            id,
-                                            call.byte_offset,
-                                            aux,
-                                            enc_tfqn.as_deref(),
-                                        ),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                // Check explicit constructor only (sym.kind == "constructor")
-                                let entry = &lt.part_entries[0];
-                                let targ_ext = &self.extractions[&entry.file].0;
-                                let tsym = &targ_ext.symbols[entry.symbol_idx];
-                                let mut exact_ctors = Vec::new();
-                                let mut impl_ctors = Vec::new();
-                                for sym in &targ_ext.symbols {
-                                    if sym.kind == "constructor"
-                                        && (sym.owner_type_symbol_idx == Some(entry.symbol_idx)
-                                            || sym.container.as_deref()
-                                                == Some(tsym.qualified_name.as_str()))
-                                    {
-                                        match eval_callable_applicability(
-                                            sym,
-                                            &sym.name,
-                                            0,
-                                            &call.arg_modes,
-                                            &call.arg_kinds,
-                                            &arg_ident_types,
-                                            call.has_named_arg,
-                                        ) {
-                                            CandidateApplicability::ProvenExact => {
-                                                exact_ctors.push((sym_canonical_key(sym), entry.file.clone()));
+                    let mut ctor_outcome = MethodResolutionOutcome::NotFound;
+                    if aux.incomplete_using_context
+                        || caller_proj.is_some_and(|p| incomplete_global_using_projects.contains(p))
+                    {
+                        ctor_outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                    } else {
+                        match resolve_type_name(
+                            file,
+                            call.byte_offset,
+                            &name,
+                            qual.as_deref(),
+                            arity,
+                            is_global,
+                            aux,
+                            &self.topology,
+                            &project_global_usings,
+                            &incomplete_type_projects,
+                            &incomplete_global_using_projects,
+                            &self.extractions,
+                            &logical_types,
+                        ) {
+                            TypeLookupResult::Unique(lkey) => {
+                                if let Some(lt) = logical_types.get(&lkey) {
+                                    if !lt.compatible {
+                                        let cands = lt
+                                            .part_entries
+                                            .iter()
+                                            .map(|e| {
+                                                sym_canonical_key(
+                                                    &self.extractions[&e.file].0.symbols[e.symbol_idx],
+                                                )
+                                            })
+                                            .collect();
+                                        ctor_outcome = MethodResolutionOutcome::Ambiguous(cands);
+                                    } else if lt.is_multipart || lt.has_incomplete_members {
+                                        ctor_outcome =
+                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                    } else {
+                                        let entry = &lt.part_entries[0];
+                                        let targ_ext = &self.extractions[&entry.file].0;
+                                        let tsym = &targ_ext.symbols[entry.symbol_idx];
+                                        let tkind = tsym.type_meta.as_ref().map(|m| m.type_kind);
+                                        let instantiable = !matches!(
+                                            tkind,
+                                            Some(
+                                                CsTypeKind::Interface
+                                                    | CsTypeKind::Enum
+                                                    | CsTypeKind::Delegate
+                                            )
+                                        ) && !tsym.modifiers.is_abstract
+                                            && !tsym.modifiers.is_static;
+                                        if instantiable {
+                                            let same_proj = match &lt.scope {
+                                                CsTypeScope::Project(p) => {
+                                                    caller_proj == Some(p.as_str())
+                                                }
+                                                CsTypeScope::FileLocal(f)
+                                                | CsTypeScope::OrphanFile(f) => file == f,
+                                            };
+                                            let same_type = caller_logical_keys.contains(&lkey);
+                                            let mut exact_ctors = Vec::new();
+                                            let mut impl_ctors = Vec::new();
+                                            let mut has_ctor_blocker = false;
+                                            for sym in &targ_ext.symbols {
+                                                if sym.kind == "constructor"
+                                                    && sym.owner_type_symbol_idx
+                                                        == Some(entry.symbol_idx)
+                                                {
+                                                    let Some(cm) = &sym.callable else {
+                                                        continue;
+                                                    };
+                                                    if cm.is_static_constructor
+                                                        || sym.modifiers.is_static
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if !is_member_accessible(
+                                                        sym.modifiers.visibility,
+                                                        same_type,
+                                                        same_type,
+                                                        same_proj,
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                    match eval_callable_applicability(
+                                                        sym,
+                                                        &entry.file,
+                                                        &sym.name,
+                                                        0,
+                                                        &call.arg_modes,
+                                                        &call.arg_kinds,
+                                                        &arg_ident_types,
+                                                        call.has_named_arg,
+                                                        &self.topology,
+                                                        &project_global_usings,
+                                                        &incomplete_type_projects,
+                                                        &incomplete_global_using_projects,
+                                                        &self.extractions,
+                                                        &logical_types,
+                                                    ) {
+                                                        CandidateApplicability::NotApplicable => {}
+                                                        CandidateApplicability::PotentiallyApplicable => {
+                                                            has_ctor_blocker = true;
+                                                        }
+                                                        CandidateApplicability::ProvenExact => {
+                                                            if sym.has_parse_error
+                                                                || sym.identity_stability
+                                                                    != IrIdentityStability::DurableCanonical
+                                                                || sym.semantic_collision_detected
+                                                            {
+                                                                has_ctor_blocker = true;
+                                                            } else {
+                                                                exact_ctors.push((
+                                                                    sym_canonical_key(sym),
+                                                                    entry.file.clone(),
+                                                                ));
+                                                            }
+                                                        }
+                                                        CandidateApplicability::ProvenImplicit => {
+                                                            if sym.has_parse_error
+                                                                || sym.identity_stability
+                                                                    != IrIdentityStability::DurableCanonical
+                                                                || sym.semantic_collision_detected
+                                                            {
+                                                                has_ctor_blocker = true;
+                                                            } else {
+                                                                impl_ctors.push((
+                                                                    sym_canonical_key(sym),
+                                                                    entry.file.clone(),
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            CandidateApplicability::ProvenImplicit => {
-                                                impl_ctors.push((sym_canonical_key(sym), entry.file.clone()));
+                                            if has_ctor_blocker {
+                                                ctor_outcome =
+                                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                            } else if exact_ctors.len() == 1 {
+                                                let (ck, f) = exact_ctors.remove(0);
+                                                if let Some(cands) =
+                                                    lt.colliding_member_keys.get(&ck)
+                                                {
+                                                    ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                                        cands.clone(),
+                                                    );
+                                                } else {
+                                                    ctor_outcome =
+                                                        MethodResolutionOutcome::Resolved(ck, f);
+                                                }
+                                            } else if exact_ctors.len() > 1 {
+                                                ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                                    exact_ctors.into_iter().map(|(c, _)| c).collect(),
+                                                );
+                                            } else if impl_ctors.len() == 1 {
+                                                let (ck, f) = impl_ctors.remove(0);
+                                                if let Some(cands) =
+                                                    lt.colliding_member_keys.get(&ck)
+                                                {
+                                                    ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                                        cands.clone(),
+                                                    );
+                                                } else {
+                                                    ctor_outcome =
+                                                        MethodResolutionOutcome::Resolved(ck, f);
+                                                }
+                                            } else if impl_ctors.len() > 1 {
+                                                ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                                    impl_ctors.into_iter().map(|(c, _)| c).collect(),
+                                                );
                                             }
-                                            _ => {}
                                         }
                                     }
                                 }
-                                let winner = if exact_ctors.len() == 1 {
-                                    Some(exact_ctors.remove(0))
-                                } else if exact_ctors.is_empty() && impl_ctors.len() == 1 {
-                                    Some(impl_ctors.remove(0))
-                                } else {
-                                    None
-                                };
-                                if let Some((dst_key, dst_file)) = winner {
-                                    let prov = if dst_file != *file {
-                                        forward_file_deps.insert(dst_file);
-                                        EdgeProvenanceKind::ImportedDirectCall
-                                    } else {
-                                        EdgeProvenanceKind::LexicalDirectCall
-                                    };
-                                    edges.push(IrEdge::new(
-                                        src_key,
-                                        dst_key,
-                                        RelationKind::Calls,
-                                        prov,
-                                        file.clone(),
-                                        call.line,
-                                        vec![call.raw_target.clone()],
-                                    ));
-                                }
                             }
+                            TypeLookupResult::Ambiguous(cands) => {
+                                ctor_outcome = MethodResolutionOutcome::Ambiguous(cands);
+                            }
+                            TypeLookupResult::BlockedIncomplete => {
+                                ctor_outcome =
+                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            }
+                            TypeLookupResult::NotFound => {}
+                        }
+                    }
+
+                    match ctor_outcome {
+                        MethodResolutionOutcome::Resolved(dst_key, dst_file) => {
+                            let prov = if dst_file != *file {
+                                forward_file_deps.insert(dst_file);
+                                EdgeProvenanceKind::ImportedDirectCall
+                            } else {
+                                EdgeProvenanceKind::LexicalDirectCall
+                            };
+                            edges.push(IrEdge::new(
+                                src_key,
+                                dst_key,
+                                RelationKind::Calls,
+                                prov,
+                                file.clone(),
+                                call.line,
+                                vec![call.raw_target.clone()],
+                            ));
+                        }
+                        MethodResolutionOutcome::Ambiguous(cands) => {
+                            unresolved.push(UnresolvedReference {
+                                file: file.clone(),
+                                enclosing_symbol: call.enclosing_symbol.clone(),
+                                line: call.line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: call.raw_target.clone(),
+                                reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                            });
+                        }
+                        MethodResolutionOutcome::BlockedPotentiallyApplicable => {
+                            unresolved.push(UnresolvedReference {
+                                file: file.clone(),
+                                enclosing_symbol: call.enclosing_symbol.clone(),
+                                line: call.line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: call.raw_target.clone(),
+                                reason: UnresolvedRefReason::UnboundName,
+                            });
+                        }
+                        MethodResolutionOutcome::NotFound => {
+                            if let Some(proj) = caller_proj {
+                                unresolved_waiters.insert(format!("cs:proj:{proj}:name:{name}"));
+                            }
+                            unresolved.push(UnresolvedReference {
+                                file: file.clone(),
+                                enclosing_symbol: call.enclosing_symbol.clone(),
+                                line: call.line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: call.raw_target.clone(),
+                                reason: if caller_proj.is_none() {
+                                    UnresolvedRefReason::ExternalOrMissingModule
+                                } else {
+                                    UnresolvedRefReason::SymbolNotFoundInModule
+                                },
+                            });
                         }
                     }
                     continue;
                 }
 
-                if matches!(call.receiver, CsIrReceiverKind::Unqualified)
-                    && is_shadowed_by_barrier(aux, &call.method_name, call.byte_offset)
-                {
-                    continue;
-                }
-
-                let enc_tfqn = enclosing_type_fqn_at_byte(ext, call.byte_offset);
-                let arg_ident_types: Vec<Option<String>> = call
-                    .arg_kinds
-                    .iter()
-                    .map(|ak| match ak {
-                        CsIrArgKind::Ident(id) => {
-                            lookup_var_type(id, call.byte_offset, aux, enc_tfqn.as_deref())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
                 let mut outcome = MethodResolutionOutcome::NotFound;
 
-                if aux.incomplete_using_context {
+                if aux.incomplete_using_context
+                    || caller_proj.is_some_and(|p| incomplete_global_using_projects.contains(p))
+                {
                     outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
                 } else {
                     match &call.receiver {
-                        CsIrReceiverKind::Unqualified | CsIrReceiverKind::This => {
-                            if let Some(tfqn) = &enc_tfqn {
-                                let scope = if let Some(p) = caller_proj {
-                                    CsTypeScope::Project(p.to_string())
-                                } else {
-                                    CsTypeScope::OrphanFile(file.clone())
+                        CsIrReceiverKind::Unqualified => {
+                            if is_shadowed_by_barrier(aux, &call.method_name, call.byte_offset)
+                                || has_active_using_static(
+                                    file,
+                                    call.byte_offset,
+                                    aux,
+                                    &self.topology,
+                                    &project_global_usings,
+                                )
+                            {
+                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            } else if let Some(enc_sym) = innermost_enc_sym {
+                                let lkey =
+                                    logical_type_key_for_sym(file, enc_sym, &self.topology).2;
+                                let req_static = match caller_is_static {
+                                    Some(true) => Some(true),
+                                    Some(false) => None,
+                                    None => Some(true),
                                 };
-                                let arity_fqn = ext
-                                    .symbols
-                                    .iter()
-                                    .find(|s| s.qualified_name == *tfqn && s.type_meta.is_some())
-                                    .and_then(|s| s.type_meta.as_ref())
-                                    .map(|m| m.logical_fqn_with_arity.clone())
-                                    .unwrap_or_else(|| tfqn.clone());
-                                let lkey = format!("{}::{arity_fqn}", scope.key_prefix());
-                                let req_static =
-                                    if matches!(call.receiver, CsIrReceiverKind::This) {
-                                        Some(false)
-                                    } else {
-                                        None
-                                    };
                                 outcome = resolve_method_on_logical_type(
                                     &lkey,
+                                    &lkey,
+                                    true,
                                     caller_proj,
                                     file,
-                                    &caller_type_fqns,
+                                    &caller_logical_keys,
                                     req_static,
                                     &call.method_name,
                                     call.type_arg_count,
@@ -3153,6 +4522,45 @@ impl CSharpGraphBuilder {
                                     &call.arg_kinds,
                                     &arg_ident_types,
                                     call.has_named_arg,
+                                    &self.topology,
+                                    &project_global_usings,
+                                    &incomplete_type_projects,
+                                    &incomplete_global_using_projects,
+                                    &self.extractions,
+                                    &logical_types,
+                                    0,
+                                );
+                                if enc_types_at_call.len() > 1
+                                    && matches!(outcome, MethodResolutionOutcome::NotFound)
+                                {
+                                    outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                }
+                            }
+                        }
+                        CsIrReceiverKind::This => {
+                            if caller_is_static != Some(false) {
+                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            } else if let Some(enc_sym) = innermost_enc_sym {
+                                let lkey =
+                                    logical_type_key_for_sym(file, enc_sym, &self.topology).2;
+                                outcome = resolve_method_on_logical_type(
+                                    &lkey,
+                                    &lkey,
+                                    true,
+                                    caller_proj,
+                                    file,
+                                    &caller_logical_keys,
+                                    Some(false),
+                                    &call.method_name,
+                                    call.type_arg_count,
+                                    &call.arg_modes,
+                                    &call.arg_kinds,
+                                    &arg_ident_types,
+                                    call.has_named_arg,
+                                    &self.topology,
+                                    &project_global_usings,
+                                    &incomplete_type_projects,
+                                    &incomplete_global_using_projects,
                                     &self.extractions,
                                     &logical_types,
                                     0,
@@ -3160,27 +4568,27 @@ impl CSharpGraphBuilder {
                             }
                         }
                         CsIrReceiverKind::Base => {
-                            if let Some(tfqn) = &enc_tfqn {
-                                let scope = if let Some(p) = caller_proj {
-                                    CsTypeScope::Project(p.to_string())
-                                } else {
-                                    CsTypeScope::OrphanFile(file.clone())
-                                };
-                                let arity_fqn = ext
-                                    .symbols
-                                    .iter()
-                                    .find(|s| s.qualified_name == *tfqn && s.type_meta.is_some())
-                                    .and_then(|s| s.type_meta.as_ref())
-                                    .map(|m| m.logical_fqn_with_arity.clone())
-                                    .unwrap_or_else(|| tfqn.clone());
-                                let lkey = format!("{}::{arity_fqn}", scope.key_prefix());
+                            if caller_is_static != Some(false) {
+                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            } else if let Some(enc_sym) = innermost_enc_sym {
+                                let lkey =
+                                    logical_type_key_for_sym(file, enc_sym, &self.topology).2;
                                 if let Some(lt) = logical_types.get(&lkey) {
-                                    for bkey in &lt.resolved_base_keys {
+                                    if !lt.compatible
+                                        || lt.has_unresolved_base
+                                        || lt.resolved_base_class_keys.len() != 1
+                                    {
+                                        outcome =
+                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                    } else {
+                                        let bkey = &lt.resolved_base_class_keys[0];
                                         outcome = resolve_method_on_logical_type(
                                             bkey,
+                                            &lkey,
+                                            true,
                                             caller_proj,
                                             file,
-                                            &caller_type_fqns,
+                                            &caller_logical_keys,
                                             Some(false),
                                             &call.method_name,
                                             call.type_arg_count,
@@ -3188,20 +4596,21 @@ impl CSharpGraphBuilder {
                                             &call.arg_kinds,
                                             &arg_ident_types,
                                             call.has_named_arg,
+                                            &self.topology,
+                                            &project_global_usings,
+                                            &incomplete_type_projects,
+                                            &incomplete_global_using_projects,
                                             &self.extractions,
                                             &logical_types,
                                             1,
                                         );
-                                        if !matches!(outcome, MethodResolutionOutcome::NotFound) {
-                                            break;
-                                        }
                                     }
                                 }
                             }
                         }
                         CsIrReceiverKind::ObjectCreation(type_raw) => {
                             let (qual, name, arity, is_global) = extract_name_and_arity(type_raw);
-                            if let TypeLookupResult::Unique(lkey) = resolve_type_name(
+                            match resolve_type_name(
                                 file,
                                 call.byte_offset,
                                 &name,
@@ -3212,35 +4621,53 @@ impl CSharpGraphBuilder {
                                 &self.topology,
                                 &project_global_usings,
                                 &incomplete_type_projects,
+                                &incomplete_global_using_projects,
                                 &self.extractions,
                                 &logical_types,
                             ) {
-                                outcome = resolve_method_on_logical_type(
-                                    &lkey,
-                                    caller_proj,
-                                    file,
-                                    &caller_type_fqns,
-                                    Some(false),
-                                    &call.method_name,
-                                    call.type_arg_count,
-                                    &call.arg_modes,
-                                    &call.arg_kinds,
-                                    &arg_ident_types,
-                                    call.has_named_arg,
-                                    &self.extractions,
-                                    &logical_types,
-                                    0,
-                                );
+                                TypeLookupResult::Unique(lkey) => {
+                                    outcome = resolve_method_on_logical_type(
+                                        &lkey,
+                                        &lkey,
+                                        false,
+                                        caller_proj,
+                                        file,
+                                        &caller_logical_keys,
+                                        Some(false),
+                                        &call.method_name,
+                                        call.type_arg_count,
+                                        &call.arg_modes,
+                                        &call.arg_kinds,
+                                        &arg_ident_types,
+                                        call.has_named_arg,
+                                        &self.topology,
+                                        &project_global_usings,
+                                        &incomplete_type_projects,
+                                        &incomplete_global_using_projects,
+                                        &self.extractions,
+                                        &logical_types,
+                                        0,
+                                    );
+                                }
+                                TypeLookupResult::Ambiguous(cands) => {
+                                    outcome = MethodResolutionOutcome::Ambiguous(cands);
+                                }
+                                TypeLookupResult::BlockedIncomplete => {
+                                    outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                }
+                                TypeLookupResult::NotFound => {}
                             }
                         }
                         CsIrReceiverKind::Ident(id) => {
-                            // 1. Check local/param/field variable type first!
-                            if let Some(var_ty) =
-                                lookup_var_type(id, call.byte_offset, aux, enc_tfqn.as_deref())
-                            {
+                            if let Some(var_ty) = lookup_var_type_checked(
+                                id,
+                                call.byte_offset,
+                                aux,
+                                enc_tfqn.as_deref(),
+                            ) {
                                 let (qual, name, arity, is_global) =
                                     extract_name_and_arity(&var_ty);
-                                if let TypeLookupResult::Unique(lkey) = resolve_type_name(
+                                match resolve_type_name(
                                     file,
                                     call.byte_offset,
                                     &name,
@@ -3251,93 +4678,165 @@ impl CSharpGraphBuilder {
                                     &self.topology,
                                     &project_global_usings,
                                     &incomplete_type_projects,
+                                    &incomplete_global_using_projects,
                                     &self.extractions,
                                     &logical_types,
                                 ) {
-                                    outcome = resolve_method_on_logical_type(
-                                        &lkey,
-                                        caller_proj,
-                                        file,
-                                        &caller_type_fqns,
-                                        Some(false),
-                                        &call.method_name,
-                                        call.type_arg_count,
-                                        &call.arg_modes,
-                                        &call.arg_kinds,
-                                        &arg_ident_types,
-                                        call.has_named_arg,
-                                        &self.extractions,
-                                        &logical_types,
-                                        0,
-                                    );
+                                    TypeLookupResult::Unique(lkey) => {
+                                        outcome = resolve_method_on_logical_type(
+                                            &lkey,
+                                            &lkey,
+                                            false,
+                                            caller_proj,
+                                            file,
+                                            &caller_logical_keys,
+                                            Some(false),
+                                            &call.method_name,
+                                            call.type_arg_count,
+                                            &call.arg_modes,
+                                            &call.arg_kinds,
+                                            &arg_ident_types,
+                                            call.has_named_arg,
+                                            &self.topology,
+                                            &project_global_usings,
+                                            &incomplete_type_projects,
+                                            &incomplete_global_using_projects,
+                                            &self.extractions,
+                                            &logical_types,
+                                            0,
+                                        );
+                                    }
+                                    TypeLookupResult::Ambiguous(cands) => {
+                                        outcome = MethodResolutionOutcome::Ambiguous(cands);
+                                    }
+                                    TypeLookupResult::BlockedIncomplete => {
+                                        outcome =
+                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                    }
+                                    TypeLookupResult::NotFound => {
+                                        if var_ty == "var" || var_ty == "dynamic" {
+                                            outcome =
+                                                MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                        }
+                                    }
                                 }
-                            } else if let TypeLookupResult::Unique(lkey) = resolve_type_name(
-                                file,
-                                call.byte_offset,
-                                id,
-                                None,
-                                0,
-                                false,
-                                aux,
-                                &self.topology,
-                                &project_global_usings,
-                                &incomplete_type_projects,
-                                &self.extractions,
-                                &logical_types,
-                            ) {
-                                // 2. Static type call Type.Method(...)
-                                outcome = resolve_method_on_logical_type(
-                                    &lkey,
-                                    caller_proj,
-                                    file,
-                                    &caller_type_fqns,
-                                    Some(true),
-                                    &call.method_name,
-                                    call.type_arg_count,
-                                    &call.arg_modes,
-                                    &call.arg_kinds,
-                                    &arg_ident_types,
-                                    call.has_named_arg,
-                                    &self.extractions,
-                                    &logical_types,
-                                    0,
-                                );
-                            }
-                        }
-                        CsIrReceiverKind::Chain(parts) => {
-                            if parts.len() >= 2 {
-                                let qual = parts[..parts.len() - 1].join(".");
-                                let name = &parts[parts.len() - 1];
-                                if let TypeLookupResult::Unique(lkey) = resolve_type_name(
+                            } else if is_shadowed_by_barrier(aux, id, call.byte_offset) {
+                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            } else {
+                                match resolve_type_name(
                                     file,
                                     call.byte_offset,
-                                    name,
-                                    Some(&qual),
+                                    id,
+                                    None,
                                     0,
                                     false,
                                     aux,
                                     &self.topology,
                                     &project_global_usings,
                                     &incomplete_type_projects,
+                                    &incomplete_global_using_projects,
                                     &self.extractions,
                                     &logical_types,
                                 ) {
-                                    outcome = resolve_method_on_logical_type(
-                                        &lkey,
-                                        caller_proj,
+                                    TypeLookupResult::Unique(lkey) => {
+                                        outcome = resolve_method_on_logical_type(
+                                            &lkey,
+                                            &lkey,
+                                            true,
+                                            caller_proj,
+                                            file,
+                                            &caller_logical_keys,
+                                            Some(true),
+                                            &call.method_name,
+                                            call.type_arg_count,
+                                            &call.arg_modes,
+                                            &call.arg_kinds,
+                                            &arg_ident_types,
+                                            call.has_named_arg,
+                                            &self.topology,
+                                            &project_global_usings,
+                                            &incomplete_type_projects,
+                                            &incomplete_global_using_projects,
+                                            &self.extractions,
+                                            &logical_types,
+                                            0,
+                                        );
+                                    }
+                                    TypeLookupResult::Ambiguous(cands) => {
+                                        outcome = MethodResolutionOutcome::Ambiguous(cands);
+                                    }
+                                    TypeLookupResult::BlockedIncomplete => {
+                                        outcome =
+                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                    }
+                                    TypeLookupResult::NotFound => {}
+                                }
+                            }
+                        }
+                        CsIrReceiverKind::Chain(parts) => {
+                            if parts.len() >= 2 {
+                                let head = &parts[0];
+                                if is_shadowed_by_barrier(aux, head, call.byte_offset)
+                                    || lookup_var_type_checked(
+                                        head,
+                                        call.byte_offset,
+                                        aux,
+                                        enc_tfqn.as_deref(),
+                                    )
+                                    .is_some()
+                                {
+                                    outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                } else {
+                                    let qual = parts[..parts.len() - 1].join(".");
+                                    let name = &parts[parts.len() - 1];
+                                    match resolve_type_name(
                                         file,
-                                        &caller_type_fqns,
-                                        Some(true),
-                                        &call.method_name,
-                                        call.type_arg_count,
-                                        &call.arg_modes,
-                                        &call.arg_kinds,
-                                        &arg_ident_types,
-                                        call.has_named_arg,
+                                        call.byte_offset,
+                                        name,
+                                        Some(&qual),
+                                        0,
+                                        false,
+                                        aux,
+                                        &self.topology,
+                                        &project_global_usings,
+                                        &incomplete_type_projects,
+                                        &incomplete_global_using_projects,
                                         &self.extractions,
                                         &logical_types,
-                                        0,
-                                    );
+                                    ) {
+                                        TypeLookupResult::Unique(lkey) => {
+                                            outcome = resolve_method_on_logical_type(
+                                                &lkey,
+                                                &lkey,
+                                                true,
+                                                caller_proj,
+                                                file,
+                                                &caller_logical_keys,
+                                                Some(true),
+                                                &call.method_name,
+                                                call.type_arg_count,
+                                                &call.arg_modes,
+                                                &call.arg_kinds,
+                                                &arg_ident_types,
+                                                call.has_named_arg,
+                                                &self.topology,
+                                                &project_global_usings,
+                                                &incomplete_type_projects,
+                                                &incomplete_global_using_projects,
+                                                &self.extractions,
+                                                &logical_types,
+                                                0,
+                                            );
+                                        }
+                                        TypeLookupResult::Ambiguous(cands) => {
+                                            outcome = MethodResolutionOutcome::Ambiguous(cands);
+                                        }
+                                        TypeLookupResult::BlockedIncomplete => {
+                                            outcome =
+                                                MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                        }
+                                        TypeLookupResult::NotFound => {}
+                                    }
                                 }
                             }
                         }
@@ -3540,6 +5039,15 @@ impl CSharpGraphBuilder {
         for r in removed_sources {
             let nr = normalize_csharp_rel_path(r);
             if staged.sources.remove(&nr).is_some() {
+                if let Some((_, old_aux)) = self.extractions.get(&nr) {
+                    if old_aux.usings.iter().any(|us| us.is_global)
+                        || old_aux.has_conditional_or_malformed_types
+                        || old_aux.has_incomplete_global_using
+                        || old_aux.incomplete_using_context
+                    {
+                        global_surface_changed = true;
+                    }
+                }
                 staged.extractions.remove(&nr);
                 staged.resolved_files.remove(&nr);
                 removed_files.insert(nr.clone());
@@ -3564,12 +5072,14 @@ impl CSharpGraphBuilder {
                     provider_changed_files.insert(nu.clone());
                     if aux.usings.iter().any(|us| us.is_global)
                         || aux.has_conditional_or_malformed_types
+                        || aux.has_incomplete_global_using
                         || self
                             .extractions
                             .get(&nu)
                             .is_some_and(|(_, oa)| {
                                 oa.usings.iter().any(|us| us.is_global)
                                     || oa.has_conditional_or_malformed_types
+                                    || oa.has_incomplete_global_using
                             })
                     {
                         global_surface_changed = true;
@@ -3629,11 +5139,25 @@ impl CSharpGraphBuilder {
                     .or_default()
                     .insert(InvalidationReason::ResolutionSurfaceChanged);
             }
-        } else {
+        } else if !provider_changed_files.is_empty() {
             reresolved_files.extend(reparsed_files.iter().cloned());
-            // Only propagate to dependents if provider surface actually changed (body-only edits
-            // trigger 0 dependent reresolves per CS-B-C05).
+            // R05-A: Conservative project-scoped + consumer-project invalidation whenever any
+            // provider surface changes (catches newly competing providers, visibility flips,
+            // partial-part additions/removals, etc.).
+            let mut affected_projects: BTreeSet<String> = BTreeSet::new();
+            let mut orphan_provider_changed = false;
             for sf in &provider_changed_files {
+                let p_old = self.topology.file_to_project.get(sf);
+                let p_new = staged.topology.file_to_project.get(sf);
+                if let Some(p) = p_old {
+                    affected_projects.insert(p.clone());
+                }
+                if let Some(p) = p_new {
+                    affected_projects.insert(p.clone());
+                }
+                if p_old.is_none() && p_new.is_none() {
+                    orphan_provider_changed = true;
+                }
                 for rd in self.rev_deps.transitive_dependents(sf) {
                     if staged.sources.contains_key(&rd) {
                         reresolved_files.insert(rd.clone());
@@ -3643,55 +5167,42 @@ impl CSharpGraphBuilder {
                             .insert(InvalidationReason::TransitiveReverseDependent);
                     }
                 }
-                // Also invalidate partial-type siblings in the same project
-                if let Some(proj) = staged.topology.file_to_project.get(sf) {
-                    for (other_f, other_proj) in &staged.topology.file_to_project {
-                        if other_proj == proj && other_f != sf {
-                            reresolved_files.insert(other_f.clone());
-                            invalidation_map
-                                .entry(other_f.clone())
-                                .or_default()
-                                .insert(InvalidationReason::ResolutionSurfaceChanged);
+            }
+            if orphan_provider_changed {
+                reresolved_files = source_paths.clone();
+                conservative_fallback_triggered = true;
+                approx_changed_files.extend(source_paths.iter().cloned());
+            } else {
+                // Expand to all projects directly or transitively referencing any affected project
+                let mut changed_closure = affected_projects.clone();
+                loop {
+                    let prev_len = changed_closure.len();
+                    for (proj, info) in &staged.topology.projects {
+                        if info
+                            .project_references
+                            .iter()
+                            .any(|r| changed_closure.contains(r))
+                        {
+                            changed_closure.insert(proj.clone());
                         }
+                    }
+                    if changed_closure.len() == prev_len {
+                        break;
+                    }
+                }
+                for (f, p) in &staged.topology.file_to_project {
+                    if changed_closure.contains(p) && staged.sources.contains_key(f) {
+                        reresolved_files.insert(f.clone());
+                        invalidation_map
+                            .entry(f.clone())
+                            .or_default()
+                            .insert(InvalidationReason::ResolutionSurfaceChanged);
                     }
                 }
             }
-            for pf in &provider_changed_files {
-                if let Some((ext, _)) = staged.extractions.get(pf) {
-                    let p_proj = staged.topology.file_to_project.get(pf);
-                    for sym in &ext.symbols {
-                        let mut candidate_waiter_keys = Vec::new();
-                        if let Some(proj) = p_proj {
-                            candidate_waiter_keys.push(format!("cs:proj:{proj}:name:{}", sym.name));
-                            candidate_waiter_keys.push(format!("cs:proj:{proj}:member:{}", sym.name));
-                            // Also direct ProjectReference consumers
-                            for (cproj, cinfo) in &staged.topology.projects {
-                                if cinfo.project_references.contains(proj) {
-                                    candidate_waiter_keys
-                                        .push(format!("cs:proj:{cproj}:name:{}", sym.name));
-                                    candidate_waiter_keys
-                                        .push(format!("cs:proj:{cproj}:member:{}", sym.name));
-                                }
-                            }
-                        }
-                        for wkey in candidate_waiter_keys {
-                            if let Some(waiters) =
-                                staged.rev_deps.unresolved_module_waiters.get(&wkey)
-                            {
-                                for w in waiters {
-                                    if staged.sources.contains_key(w) {
-                                        reresolved_files.insert(w.clone());
-                                        invalidation_map
-                                            .entry(w.clone())
-                                            .or_default()
-                                            .insert(InvalidationReason::MissingModuleAppeared);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        } else {
+            // Body-only edits: provider surfaces unchanged -> 0 dependent reresolves (CS-B-C05).
+            reresolved_files.extend(reparsed_files.iter().cloned());
         }
 
         staged.resolve_files(&reresolved_files);
@@ -3706,10 +5217,11 @@ impl CSharpGraphBuilder {
             .difference(&reresolved_files)
             .cloned()
             .collect();
+        let parse_reused_file_count = source_paths.difference(&reparsed_files).count() as u64;
 
         let report = IncrementalUpdateReport {
             parsed_file_count: reparsed_files.len() as u64,
-            parse_reused_file_count: unchanged_reused_files.len() as u64,
+            parse_reused_file_count,
             resolved_file_count: reresolved_files.len() as u64,
             fully_reused_file_count: unchanged_reused_files.len() as u64,
             parse_call_count: reparsed_files.len() as u64,
@@ -3793,20 +5305,32 @@ impl CSharpGraphBuilder {
         let mut resolved_files = BTreeMap::new();
 
         for h in entries {
-            let parsed_inner = unframe_csirv_payload(
+            let (parsed_ver, parsed_inner) = parse_csirv_frame(
                 &h.parsed_payload,
                 max_blob_bytes,
                 max_total_bytes,
                 decoded_acc,
                 &h.rel_path,
             )?;
-            let resolved_inner = unframe_csirv_payload(
+            let (resolved_ver, resolved_inner) = parse_csirv_frame(
                 &h.resolved_payload,
                 max_blob_bytes,
                 max_total_bytes,
                 decoded_acc,
                 &h.rel_path,
             )?;
+            if parsed_ver != resolved_ver {
+                return Err(IrCacheError::Integrity(format!(
+                    "C# cache payload version mismatch ({parsed_ver} vs {resolved_ver}) for '{}'",
+                    h.rel_path
+                )));
+            }
+            if parsed_ver != CSHARP_IR_CACHE_FORMAT_VER {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "C# cache payload version {parsed_ver} != expected {CSHARP_IR_CACHE_FORMAT_VER} for '{}'",
+                    h.rel_path
+                )));
+            }
             let parsed_dto: CsParsedFileDto =
                 decode_rkyv(parsed_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
             let resolved_dto: CsResolvedFileDto =
@@ -3821,7 +5345,7 @@ impl CSharpGraphBuilder {
                     h.rel_path
                 )));
             }
-            let extract = parsed_dto.extract.into_extraction();
+            let extract = parsed_dto.extract.into_extraction()?;
             let (ext, aux, rf) =
                 resolved_dto.into_resolved(parsed_dto.source_bytes.clone(), extract)?;
             if rf.rel_path != h.rel_path
@@ -3871,13 +5395,13 @@ fn frame_csirv_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
     out
 }
 
-fn unframe_csirv_payload<'a>(
+fn parse_csirv_frame<'a>(
     bytes: &'a [u8],
     max_blob_bytes: usize,
     max_total_bytes: usize,
     decoded_acc: &mut usize,
     rel_path: &str,
-) -> Result<&'a [u8], IrCacheError> {
+) -> Result<(u32, &'a [u8]), IrCacheError> {
     if bytes.len() > max_blob_bytes {
         return Err(IrCacheError::CapExceeded(format!(
             "blob len {} exceeds max_blob_bytes {max_blob_bytes}",
@@ -3891,49 +5415,399 @@ fn unframe_csirv_payload<'a>(
         )));
     }
     if bytes.len() < CSHARP_IR_CACHE_HEADER_LEN || &bytes[..8] != CSHARP_IR_CACHE_MAGIC {
-        return Err(IrCacheError::IncompatiblePartition(format!(
+        return Err(IrCacheError::Integrity(format!(
             "C# cache payload missing CSIRV magic for '{rel_path}'"
         )));
     }
     let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if ver != CSHARP_IR_CACHE_FORMAT_VER {
-        return Err(IrCacheError::IncompatiblePartition(format!(
-            "C# cache payload version {ver} != expected {CSHARP_IR_CACHE_FORMAT_VER} for '{rel_path}'"
-        )));
-    }
     *decoded_acc = next_acc;
-    Ok(&bytes[CSHARP_IR_CACHE_HEADER_LEN..])
+    Ok((ver, &bytes[CSHARP_IR_CACHE_HEADER_LEN..]))
+}
+
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CsCollisionNodeDto {
+    tag: u8,
+    text: String,
+    opt_text: Option<String>,
+    flag: bool,
+    children: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CsCollisionShapeDto {
+    nodes: Vec<CsCollisionNodeDto>,
+    root: u32,
+}
+
+impl CsCollisionShapeDto {
+    fn from_shape(shape: &crate::csharp_lang::CsTypeCollisionShape) -> Self {
+        let mut nodes = Vec::new();
+        let root = Self::push_shape(shape, &mut nodes);
+        Self { nodes, root }
+    }
+
+    fn push_shape(
+        shape: &crate::csharp_lang::CsTypeCollisionShape,
+        nodes: &mut Vec<CsCollisionNodeDto>,
+    ) -> u32 {
+        use crate::csharp_lang::CsTypeCollisionShape as S;
+        let node = match shape {
+            S::Predef(s) => CsCollisionNodeDto {
+                tag: 0,
+                text: s.clone(),
+                opt_text: None,
+                flag: false,
+                children: Vec::new(),
+            },
+            S::NullablePredef(s) => CsCollisionNodeDto {
+                tag: 1,
+                text: s.clone(),
+                opt_text: None,
+                flag: false,
+                children: Vec::new(),
+            },
+            S::Binder(s) => CsCollisionNodeDto {
+                tag: 2,
+                text: s.clone(),
+                opt_text: None,
+                flag: false,
+                children: Vec::new(),
+            },
+            S::Named {
+                alias,
+                qualifier,
+                name,
+            } => {
+                let children = qualifier
+                    .as_ref()
+                    .map(|q| vec![Self::push_shape(q, nodes)])
+                    .unwrap_or_default();
+                CsCollisionNodeDto {
+                    tag: 3,
+                    text: name.clone(),
+                    opt_text: alias.clone(),
+                    flag: false,
+                    children,
+                }
+            }
+            S::Generic {
+                alias,
+                qualifier,
+                name,
+                args,
+            } => {
+                let mut children = Vec::with_capacity(1 + args.len());
+                if let Some(q) = qualifier {
+                    children.push(Self::push_shape(q, nodes));
+                }
+                let has_q = qualifier.is_some();
+                for a in args {
+                    children.push(Self::push_shape(a, nodes));
+                }
+                CsCollisionNodeDto {
+                    tag: 4,
+                    text: name.clone(),
+                    opt_text: alias.clone(),
+                    flag: has_q,
+                    children,
+                }
+            }
+            S::Array { elem, ranks } => {
+                let c = Self::push_shape(elem, nodes);
+                CsCollisionNodeDto {
+                    tag: 5,
+                    text: ranks.clone(),
+                    opt_text: None,
+                    flag: false,
+                    children: vec![c],
+                }
+            }
+            S::Tuple(elems) => {
+                let children = elems.iter().map(|e| Self::push_shape(e, nodes)).collect();
+                CsCollisionNodeDto {
+                    tag: 6,
+                    text: String::new(),
+                    opt_text: None,
+                    flag: false,
+                    children,
+                }
+            }
+            S::Ref { readonly, elem } => {
+                let c = Self::push_shape(elem, nodes);
+                CsCollisionNodeDto {
+                    tag: 7,
+                    text: String::new(),
+                    opt_text: None,
+                    flag: *readonly,
+                    children: vec![c],
+                }
+            }
+            S::UnresolvedAlias(s) => CsCollisionNodeDto {
+                tag: 8,
+                text: s.clone(),
+                opt_text: None,
+                flag: false,
+                children: Vec::new(),
+            },
+            S::Raw(s) => CsCollisionNodeDto {
+                tag: 9,
+                text: s.clone(),
+                opt_text: None,
+                flag: false,
+                children: Vec::new(),
+            },
+        };
+        let idx = nodes.len() as u32;
+        nodes.push(node);
+        idx
+    }
+
+    fn into_shape(self) -> Result<crate::csharp_lang::CsTypeCollisionShape, IrCacheError> {
+        Self::decode_node(&self.nodes, self.root, 0)
+    }
+
+    fn decode_node(
+        nodes: &[CsCollisionNodeDto],
+        idx: u32,
+        depth: usize,
+    ) -> Result<crate::csharp_lang::CsTypeCollisionShape, IrCacheError> {
+        use crate::csharp_lang::CsTypeCollisionShape as S;
+        if depth > 64 {
+            return Err(IrCacheError::Integrity(
+                "C# collision shape nesting depth exceeded".to_string(),
+            ));
+        }
+        let n = nodes
+            .get(idx as usize)
+            .ok_or_else(|| IrCacheError::Integrity("invalid C# collision node index".to_string()))?;
+        match n.tag {
+            0 => Ok(S::Predef(n.text.clone())),
+            1 => Ok(S::NullablePredef(n.text.clone())),
+            2 => Ok(S::Binder(n.text.clone())),
+            3 => {
+                let qualifier = if let Some(&q_idx) = n.children.first() {
+                    Some(Box::new(Self::decode_node(nodes, q_idx, depth + 1)?))
+                } else {
+                    None
+                };
+                Ok(S::Named {
+                    alias: n.opt_text.clone(),
+                    qualifier,
+                    name: n.text.clone(),
+                })
+            }
+            4 => {
+                let (qualifier, arg_slice) = if n.flag {
+                    let q_idx = *n.children.first().ok_or_else(|| {
+                        IrCacheError::Integrity("missing generic qualifier child".to_string())
+                    })?;
+                    (
+                        Some(Box::new(Self::decode_node(nodes, q_idx, depth + 1)?)),
+                        &n.children[1..],
+                    )
+                } else {
+                    (None, n.children.as_slice())
+                };
+                let mut args = Vec::with_capacity(arg_slice.len());
+                for &a_idx in arg_slice {
+                    args.push(Self::decode_node(nodes, a_idx, depth + 1)?);
+                }
+                Ok(S::Generic {
+                    alias: n.opt_text.clone(),
+                    qualifier,
+                    name: n.text.clone(),
+                    args,
+                })
+            }
+            5 => {
+                let c_idx = *n.children.first().ok_or_else(|| {
+                    IrCacheError::Integrity("missing array elem child".to_string())
+                })?;
+                Ok(S::Array {
+                    elem: Box::new(Self::decode_node(nodes, c_idx, depth + 1)?),
+                    ranks: n.text.clone(),
+                })
+            }
+            6 => {
+                let mut elems = Vec::with_capacity(n.children.len());
+                for &c_idx in &n.children {
+                    elems.push(Self::decode_node(nodes, c_idx, depth + 1)?);
+                }
+                Ok(S::Tuple(elems))
+            }
+            7 => {
+                let c_idx = *n.children.first().ok_or_else(|| {
+                    IrCacheError::Integrity("missing ref elem child".to_string())
+                })?;
+                Ok(S::Ref {
+                    readonly: n.flag,
+                    elem: Box::new(Self::decode_node(nodes, c_idx, depth + 1)?),
+                })
+            }
+            8 => Ok(S::UnresolvedAlias(n.text.clone())),
+            9 => Ok(S::Raw(n.text.clone())),
+            other => Err(IrCacheError::Integrity(format!(
+                "invalid C# collision shape tag {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CsTypeSpecDto {
+    normalized_source: String,
+    semantic_collision_norm: String,
+    raw_spelling: String,
+    is_predefined_value_type: bool,
+    is_predefined_ref_type: bool,
+    contains_dynamic: bool,
+    contains_nullable_annotation: bool,
+    identity_confidence: u8,
+    collision_shape: CsCollisionShapeDto,
+}
+
+impl CsTypeSpecDto {
+    fn from_spec(ts: &crate::csharp_lang::CsTypeSpec) -> Self {
+        Self {
+            normalized_source: ts.normalized_source.clone(),
+            semantic_collision_norm: ts.semantic_collision_norm.clone(),
+            raw_spelling: ts.raw_spelling.clone(),
+            is_predefined_value_type: ts.is_predefined_value_type,
+            is_predefined_ref_type: ts.is_predefined_ref_type,
+            contains_dynamic: ts.contains_dynamic,
+            contains_nullable_annotation: ts.contains_nullable_annotation,
+            identity_confidence: match ts.identity_confidence {
+                crate::csharp_lang::CsTypeIdentityConfidence::Proven => 0,
+                crate::csharp_lang::CsTypeIdentityConfidence::UnresolvedContextual => 1,
+            },
+            collision_shape: CsCollisionShapeDto::from_shape(&ts.collision_shape),
+        }
+    }
+
+    fn into_spec(self) -> Result<crate::csharp_lang::CsTypeSpec, IrCacheError> {
+        let confidence = match self.identity_confidence {
+            0 => crate::csharp_lang::CsTypeIdentityConfidence::Proven,
+            1 => crate::csharp_lang::CsTypeIdentityConfidence::UnresolvedContextual,
+            other => {
+                return Err(IrCacheError::Integrity(format!(
+                    "invalid C# identity_confidence tag {other}"
+                )));
+            }
+        };
+        Ok(crate::csharp_lang::CsTypeSpec {
+            normalized_source: self.normalized_source,
+            semantic_collision_norm: self.semantic_collision_norm,
+            raw_spelling: self.raw_spelling,
+            is_predefined_value_type: self.is_predefined_value_type,
+            is_predefined_ref_type: self.is_predefined_ref_type,
+            contains_dynamic: self.contains_dynamic,
+            contains_nullable_annotation: self.contains_nullable_annotation,
+            identity_confidence: confidence,
+            collision_shape: self.collision_shape.into_shape()?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct CsParamDto {
     name: Option<String>,
-    norm_src: String,
+    ty: CsTypeSpecDto,
     pass_mode: u8,
     is_params: bool,
+    is_this_extension: bool,
+    is_scoped: bool,
     has_default_value: bool,
+}
+
+impl CsParamDto {
+    fn from_param(p: &crate::csharp_lang::CsParamSpec) -> Self {
+        Self {
+            name: p.name.clone(),
+            ty: CsTypeSpecDto::from_spec(&p.ty),
+            pass_mode: encode_pass_mode(p.pass_mode),
+            is_params: p.is_params,
+            is_this_extension: p.is_this_extension,
+            is_scoped: p.is_scoped,
+            has_default_value: p.has_default_value,
+        }
+    }
+
+    fn into_param(self) -> Result<crate::csharp_lang::CsParamSpec, IrCacheError> {
+        if self.pass_mode > 4 {
+            return Err(IrCacheError::Integrity(format!(
+                "invalid C# pass_mode tag {}",
+                self.pass_mode
+            )));
+        }
+        Ok(crate::csharp_lang::CsParamSpec {
+            name: self.name,
+            ty: self.ty.into_spec()?,
+            pass_mode: decode_pass_mode(self.pass_mode),
+            is_params: self.is_params,
+            is_this_extension: self.is_this_extension,
+            is_scoped: self.is_scoped,
+            has_default_value: self.has_default_value,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CsTypeParamDto {
+    name: String,
+    variance: Option<String>,
+    constraints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct CsCallableDto {
     params: Vec<CsParamDto>,
     is_params: bool,
+    is_extension_method: bool,
+    is_static_constructor: bool,
     is_partial: bool,
     has_body: bool,
     method_generic_arity: u8,
+    explicit_interface: Option<String>,
+    explicit_interface_spec: Option<CsTypeSpecDto>,
+    return_type: Option<CsTypeSpecDto>,
     normalized_full_sig: String,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct CsTypeMetaDto {
     type_kind: u8,
+    namespace_name: Option<String>,
+    type_path_with_arity: String,
     logical_fqn_with_arity: String,
     generic_arity: u8,
     is_partial: bool,
     is_file_local: bool,
+    has_primary_constructor: bool,
+    primary_constructor_params: Vec<CsParamDto>,
     has_conditional_members: bool,
     has_unsupported_members: bool,
     decl_conflict: u8,
+}
+
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CsModifiersDto {
+    vis: u8,
+    is_static: bool,
+    is_partial: bool,
+    is_abstract: bool,
+    is_sealed: bool,
+    is_virtual: bool,
+    is_override: bool,
+    is_new: bool,
+    is_readonly: bool,
+    is_ref: bool,
+    is_async: bool,
+    is_extern: bool,
+    is_unsafe: bool,
+    is_const: bool,
+    is_file_local: bool,
+    has_explicit_visibility: bool,
+    annotations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -3946,40 +5820,74 @@ struct CsSymbolDto {
     kind: String,
     start_line: u32,
     end_line: u32,
+    header_start_byte: usize,
     decl_start_byte: usize,
+    decl_end_byte: usize,
     stmt_end_byte: usize,
+    name_start_byte: usize,
+    name_end_byte: usize,
     is_ord: bool,
     has_parse_error: bool,
     fp_hex: Option<String>,
     docstring: Option<String>,
     namespace_name: Option<String>,
-    vis: u8,
-    is_static: bool,
-    is_abstract: bool,
-    is_sealed: bool,
-    is_override: bool,
-    has_explicit_vis: bool,
-    type_param_count: usize,
+    explicit_interface: Option<String>,
+    explicit_interface_spec: Option<CsTypeSpecDto>,
+    modifiers: CsModifiersDto,
+    type_params: Vec<CsTypeParamDto>,
     type_meta: Option<CsTypeMetaDto>,
     callable: Option<CsCallableDto>,
+    member_type: Option<CsTypeSpecDto>,
+    semantic_collision_detected: bool,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct CsHeritageDto {
+    owner_symbol_idx: usize,
     owner_canonical_key: String,
+    owner_qualified_name: String,
+    owner_logical_fqn: String,
     target_type: String,
+    base_list_index: usize,
+    is_primary_ctor_base: bool,
+    line: u32,
+}
+
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CsUsingDirectiveDto {
+    raw_target: String,
+    alias: Option<String>,
+    is_global: bool,
+    is_static: bool,
+    is_unsupported_alias: bool,
+    namespace_scope: Option<String>,
+    line: u32,
+}
+
+#[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+struct CsScopeBarrierDto {
+    owner_symbol_idx: Option<usize>,
+    enclosing_symbol: Option<String>,
+    kind: String,
+    bound_names: Vec<String>,
     line: u32,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct CsFileExtractDto {
     rel_path: String,
+    usings: Vec<CsUsingDirectiveDto>,
     has_extern_alias: bool,
+    has_top_level_statements: bool,
+    has_conditional_compilation: bool,
+    conditional_region_lines: Vec<u32>,
+    symbols: Vec<CsSymbolDto>,
+    heritage: Vec<CsHeritageDto>,
+    scope_barriers: Vec<CsScopeBarrierDto>,
+    parse_status: u8,
     parse_error_count: u32,
     body_fp: String,
     resolution_fp: String,
-    symbols: Vec<CsSymbolDto>,
-    heritage: Vec<CsHeritageDto>,
 }
 
 fn encode_vis(v: CsVisibility) -> u8 {
@@ -3994,15 +5902,18 @@ fn encode_vis(v: CsVisibility) -> u8 {
     }
 }
 
-fn decode_vis(v: u8) -> CsVisibility {
+fn decode_vis_strict(v: u8) -> Result<CsVisibility, IrCacheError> {
     match v {
-        0 => CsVisibility::Public,
-        1 => CsVisibility::Internal,
-        2 => CsVisibility::Protected,
-        3 => CsVisibility::ProtectedInternal,
-        4 => CsVisibility::PrivateProtected,
-        6 => CsVisibility::File,
-        _ => CsVisibility::Private,
+        0 => Ok(CsVisibility::Public),
+        1 => Ok(CsVisibility::Internal),
+        2 => Ok(CsVisibility::Protected),
+        3 => Ok(CsVisibility::ProtectedInternal),
+        4 => Ok(CsVisibility::PrivateProtected),
+        5 => Ok(CsVisibility::Private),
+        6 => Ok(CsVisibility::File),
+        other => Err(IrCacheError::Integrity(format!(
+            "invalid C# visibility tag {other}"
+        ))),
     }
 }
 
@@ -4028,15 +5939,18 @@ fn encode_type_kind(k: CsTypeKind) -> u8 {
     }
 }
 
-fn decode_type_kind(k: u8) -> CsTypeKind {
+fn decode_type_kind_strict(k: u8) -> Result<CsTypeKind, IrCacheError> {
     match k {
-        1 => CsTypeKind::Struct,
-        2 => CsTypeKind::Interface,
-        3 => CsTypeKind::Enum,
-        4 => CsTypeKind::RecordClass,
-        5 => CsTypeKind::RecordStruct,
-        6 => CsTypeKind::Delegate,
-        _ => CsTypeKind::Class,
+        0 => Ok(CsTypeKind::Class),
+        1 => Ok(CsTypeKind::Struct),
+        2 => Ok(CsTypeKind::Interface),
+        3 => Ok(CsTypeKind::Enum),
+        4 => Ok(CsTypeKind::RecordClass),
+        5 => Ok(CsTypeKind::RecordStruct),
+        6 => Ok(CsTypeKind::Delegate),
+        other => Err(IrCacheError::Integrity(format!(
+            "invalid C# type_kind tag {other}"
+        ))),
     }
 }
 
@@ -4050,13 +5964,16 @@ fn encode_decl_conflict(c: CsTypeDeclConflict) -> u8 {
     }
 }
 
-fn decode_decl_conflict(c: u8) -> CsTypeDeclConflict {
+fn decode_decl_conflict_strict(c: u8) -> Result<CsTypeDeclConflict, IrCacheError> {
     match c {
-        0 => CsTypeDeclConflict::Unique,
-        1 => CsTypeDeclConflict::SameFileCompatiblePartial,
-        2 => CsTypeDeclConflict::UnresolvedPartialCompatibility,
-        3 => CsTypeDeclConflict::DuplicateNonPartial,
-        _ => CsTypeDeclConflict::IncompatibleDeclarationConflict,
+        0 => Ok(CsTypeDeclConflict::Unique),
+        1 => Ok(CsTypeDeclConflict::SameFileCompatiblePartial),
+        2 => Ok(CsTypeDeclConflict::UnresolvedPartialCompatibility),
+        3 => Ok(CsTypeDeclConflict::DuplicateNonPartial),
+        4 => Ok(CsTypeDeclConflict::IncompatibleDeclarationConflict),
+        other => Err(IrCacheError::Integrity(format!(
+            "invalid C# decl_conflict tag {other}"
+        ))),
     }
 }
 
@@ -4064,10 +5981,23 @@ impl CsFileExtractDto {
     fn from_extraction(ext: &CSharpFileExtraction) -> Self {
         Self {
             rel_path: ext.rel_path.clone(),
+            usings: ext
+                .usings
+                .iter()
+                .map(|u| CsUsingDirectiveDto {
+                    raw_target: u.raw_target.clone(),
+                    alias: u.alias.clone(),
+                    is_global: u.is_global,
+                    is_static: u.is_static,
+                    is_unsupported_alias: u.is_unsupported_alias,
+                    namespace_scope: u.namespace_scope.clone(),
+                    line: u.line,
+                })
+                .collect(),
             has_extern_alias: ext.has_extern_alias,
-            parse_error_count: ext.parse_error_count,
-            body_fp: ext.body_fp.clone(),
-            resolution_fp: ext.resolution_fp.clone(),
+            has_top_level_statements: ext.has_top_level_statements,
+            has_conditional_compilation: ext.has_conditional_compilation,
+            conditional_region_lines: ext.conditional_region_lines.clone(),
             symbols: ext
                 .symbols
                 .iter()
@@ -4080,228 +6010,340 @@ impl CsFileExtractDto {
                     kind: s.kind.clone(),
                     start_line: s.start_line,
                     end_line: s.end_line,
+                    header_start_byte: s.header_start_byte,
                     decl_start_byte: s.decl_start_byte,
+                    decl_end_byte: s.decl_end_byte,
                     stmt_end_byte: s.stmt_end_byte,
+                    name_start_byte: s.name_start_byte,
+                    name_end_byte: s.name_end_byte,
                     is_ord: s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
                     has_parse_error: s.has_parse_error,
                     fp_hex: fp_to_opt_string(s.fingerprint.as_ref()),
                     docstring: s.docstring.clone(),
                     namespace_name: s.namespace_name.clone(),
-                    vis: encode_vis(s.modifiers.visibility),
-                    is_static: s.modifiers.is_static,
-                    is_abstract: s.modifiers.is_abstract,
-                    is_sealed: s.modifiers.is_sealed,
-                    is_override: s.modifiers.is_override,
-                    has_explicit_vis: s.modifiers.has_explicit_visibility,
-                    type_param_count: s.type_params.len(),
+                    explicit_interface: s.explicit_interface.clone(),
+                    explicit_interface_spec: s
+                        .explicit_interface_spec
+                        .as_ref()
+                        .map(CsTypeSpecDto::from_spec),
+                    modifiers: CsModifiersDto {
+                        vis: encode_vis(s.modifiers.visibility),
+                        is_static: s.modifiers.is_static,
+                        is_partial: s.modifiers.is_partial,
+                        is_abstract: s.modifiers.is_abstract,
+                        is_sealed: s.modifiers.is_sealed,
+                        is_virtual: s.modifiers.is_virtual,
+                        is_override: s.modifiers.is_override,
+                        is_new: s.modifiers.is_new,
+                        is_readonly: s.modifiers.is_readonly,
+                        is_ref: s.modifiers.is_ref,
+                        is_async: s.modifiers.is_async,
+                        is_extern: s.modifiers.is_extern,
+                        is_unsafe: s.modifiers.is_unsafe,
+                        is_const: s.modifiers.is_const,
+                        is_file_local: s.modifiers.is_file_local,
+                        has_explicit_visibility: s.modifiers.has_explicit_visibility,
+                        annotations: s.modifiers.annotations.clone(),
+                    },
+                    type_params: s
+                        .type_params
+                        .iter()
+                        .map(|tp| CsTypeParamDto {
+                            name: tp.name.clone(),
+                            variance: tp.variance.clone(),
+                            constraints: tp.constraints.clone(),
+                        })
+                        .collect(),
                     type_meta: s.type_meta.as_ref().map(|tm| CsTypeMetaDto {
                         type_kind: encode_type_kind(tm.type_kind),
+                        namespace_name: tm.namespace_name.clone(),
+                        type_path_with_arity: tm.type_path_with_arity.clone(),
                         logical_fqn_with_arity: tm.logical_fqn_with_arity.clone(),
                         generic_arity: tm.generic_arity,
                         is_partial: tm.is_partial,
                         is_file_local: tm.is_file_local,
+                        has_primary_constructor: tm.has_primary_constructor,
+                        primary_constructor_params: tm
+                            .primary_constructor_params
+                            .iter()
+                            .map(CsParamDto::from_param)
+                            .collect(),
                         has_conditional_members: tm.has_conditional_members,
                         has_unsupported_members: tm.has_unsupported_members,
                         decl_conflict: encode_decl_conflict(tm.decl_conflict),
                     }),
                     callable: s.callable.as_ref().map(|cm| CsCallableDto {
-                        params: cm
-                            .params
-                            .iter()
-                            .map(|p| CsParamDto {
-                                name: p.name.clone(),
-                                norm_src: p.ty.normalized_source.clone(),
-                                pass_mode: encode_pass_mode(p.pass_mode),
-                                is_params: p.is_params,
-                                has_default_value: p.has_default_value,
-                            })
-                            .collect(),
+                        params: cm.params.iter().map(CsParamDto::from_param).collect(),
                         is_params: cm.is_params,
+                        is_extension_method: cm.is_extension_method,
+                        is_static_constructor: cm.is_static_constructor,
                         is_partial: cm.is_partial,
                         has_body: cm.has_body,
                         method_generic_arity: cm.method_generic_arity,
+                        explicit_interface: cm.explicit_interface.clone(),
+                        explicit_interface_spec: cm
+                            .explicit_interface_spec
+                            .as_ref()
+                            .map(CsTypeSpecDto::from_spec),
+                        return_type: cm.return_type.as_ref().map(CsTypeSpecDto::from_spec),
                         normalized_full_sig: cm.normalized_full_sig.clone(),
                     }),
+                    member_type: s.member_type.as_ref().map(CsTypeSpecDto::from_spec),
+                    semantic_collision_detected: s.semantic_collision_detected,
                 })
                 .collect(),
             heritage: ext
                 .heritage
                 .iter()
                 .map(|h| CsHeritageDto {
+                    owner_symbol_idx: h.owner_symbol_idx,
                     owner_canonical_key: h.owner_canonical_key.clone(),
+                    owner_qualified_name: h.owner_qualified_name.clone(),
+                    owner_logical_fqn: h.owner_logical_fqn.clone(),
                     target_type: h.target_type.clone(),
+                    base_list_index: h.base_list_index,
+                    is_primary_ctor_base: h.is_primary_ctor_base,
                     line: h.line,
                 })
                 .collect(),
+            scope_barriers: ext
+                .scope_barriers
+                .iter()
+                .map(|sb| CsScopeBarrierDto {
+                    owner_symbol_idx: sb.owner_symbol_idx,
+                    enclosing_symbol: sb.enclosing_symbol.clone(),
+                    kind: sb.kind.clone(),
+                    bound_names: sb.bound_names.clone(),
+                    line: sb.line,
+                })
+                .collect(),
+            parse_status: match ext.parse_status {
+                crate::csharp_lang::CSharpParseStatus::Ok => 0,
+                crate::csharp_lang::CSharpParseStatus::PartialError => 1,
+                crate::csharp_lang::CSharpParseStatus::Failed => 2,
+            },
+            parse_error_count: ext.parse_error_count,
+            body_fp: ext.body_fp.clone(),
+            resolution_fp: ext.resolution_fp.clone(),
         }
     }
 
-    fn into_extraction(self) -> CSharpFileExtraction {
+    fn into_extraction(self) -> Result<CSharpFileExtraction, IrCacheError> {
         use crate::csharp_lang::{
-            CSharpParseStatus, CsCallableMeta, CsHeritageSpec, CsModifiers, CsParamSpec,
-            CsTypeCollisionShape, CsTypeIdentityConfidence, CsTypeMeta, CsTypeParamSpec, CsTypeSpec,
+            CSharpParseStatus, CsCallableMeta, CsHeritageSpec, CsModifiers, CsScopeBarrier,
+            CsTypeMeta, CsTypeParamSpec, CsUsingDirective,
         };
-        let symbols = self
-            .symbols
-            .into_iter()
-            .map(|s| {
-                let key = jev_symbol::SymbolKey::from_canonical_string(&s.canonical_key).unwrap_or(
-                    jev_symbol::SymbolKey {
-                        rel_path: self.rel_path.clone(),
-                        container: s.container.clone(),
-                        name: s.name.clone(),
-                        kind: s.kind.clone(),
-                        sig_hash: None,
-                    },
-                );
-                let mut fp_bytes = [0u8; 16];
-                let fp = s.fp_hex.and_then(|h| {
-                    let dec = hex::decode(h).ok()?;
-                    if dec.len() == 16 {
-                        fp_bytes.copy_from_slice(&dec);
-                        Some(jev_symbol::Fingerprint::AstV2 {
-                            lang: "csharp".to_string(),
-                            normalizer_ver: crate::ast_v2::AST_V2_NORMALIZER_VER,
-                            grammar_epoch: crate::ast_v2::CSHARP_GRAMMAR_EPOCH,
-                            blake3_128: fp_bytes,
-                        })
-                    } else {
-                        None
-                    }
-                });
-                let type_params = (0..s.type_param_count)
-                    .map(|i| CsTypeParamSpec {
-                        name: format!("T{i}"),
-                        variance: None,
-                        constraints: Vec::new(),
+        let parse_status = match self.parse_status {
+            0 => CSharpParseStatus::Ok,
+            1 => CSharpParseStatus::PartialError,
+            2 => CSharpParseStatus::Failed,
+            other => {
+                return Err(IrCacheError::Integrity(format!(
+                    "invalid C# parse_status tag {other}"
+                )));
+            }
+        };
+        let mut symbols = Vec::with_capacity(self.symbols.len());
+        for s in self.symbols {
+            let key = jev_symbol::SymbolKey::from_canonical_string(&s.canonical_key).unwrap_or(
+                jev_symbol::SymbolKey {
+                    rel_path: self.rel_path.clone(),
+                    container: s.container.clone(),
+                    name: s.name.clone(),
+                    kind: s.kind.clone(),
+                    sig_hash: None,
+                },
+            );
+            let mut fp_bytes = [0u8; 16];
+            let fp = s.fp_hex.and_then(|h| {
+                let dec = hex::decode(h).ok()?;
+                if dec.len() == 16 {
+                    fp_bytes.copy_from_slice(&dec);
+                    Some(jev_symbol::Fingerprint::AstV2 {
+                        lang: "csharp".to_string(),
+                        normalizer_ver: crate::ast_v2::AST_V2_NORMALIZER_VER,
+                        grammar_epoch: crate::ast_v2::CSHARP_GRAMMAR_EPOCH,
+                        blake3_128: fp_bytes,
                     })
-                    .collect();
-                CsSymbol {
-                    key,
-                    owner_type_symbol_idx: s.owner_type_symbol_idx,
-                    name: s.name,
-                    container: s.container,
-                    qualified_name: s.qualified_name,
-                    kind: s.kind,
-                    start_line: s.start_line,
-                    end_line: s.end_line,
-                    header_start_byte: s.decl_start_byte,
-                    decl_start_byte: s.decl_start_byte,
-                    decl_end_byte: s.stmt_end_byte,
-                    stmt_end_byte: s.stmt_end_byte,
-                    name_start_byte: s.decl_start_byte,
-                    name_end_byte: s.decl_start_byte,
-                    identity_stability: if s.is_ord {
-                        IrIdentityStability::SnapshotOrdinalOnly
-                    } else {
-                        IrIdentityStability::DurableCanonical
-                    },
-                    has_parse_error: s.has_parse_error,
-                    fingerprint: fp,
-                    docstring: s.docstring,
-                    namespace_name: s.namespace_name,
-                    explicit_interface: None,
-                    explicit_interface_spec: None,
-                    modifiers: CsModifiers {
-                        visibility: decode_vis(s.vis),
-                        is_static: s.is_static,
-                        is_partial: s.type_meta.as_ref().is_some_and(|t| t.is_partial),
-                        is_abstract: s.is_abstract,
-                        is_sealed: s.is_sealed,
-                        is_override: s.is_override,
-                        is_file_local: s.type_meta.as_ref().is_some_and(|t| t.is_file_local),
-                        has_explicit_visibility: s.has_explicit_vis,
-                        ..Default::default()
-                    },
-                    type_params,
-                    type_meta: s.type_meta.map(|tm| CsTypeMeta {
-                        type_kind: decode_type_kind(tm.type_kind),
-                        namespace_name: None,
-                        type_path_with_arity: tm.logical_fqn_with_arity.clone(),
+                } else {
+                    None
+                }
+            });
+            let type_params = s
+                .type_params
+                .into_iter()
+                .map(|tp| CsTypeParamSpec {
+                    name: tp.name,
+                    variance: tp.variance,
+                    constraints: tp.constraints,
+                })
+                .collect();
+            let type_meta = match s.type_meta {
+                Some(tm) => {
+                    let mut pcp = Vec::with_capacity(tm.primary_constructor_params.len());
+                    for p in tm.primary_constructor_params {
+                        pcp.push(p.into_param()?);
+                    }
+                    Some(CsTypeMeta {
+                        type_kind: decode_type_kind_strict(tm.type_kind)?,
+                        namespace_name: tm.namespace_name,
+                        type_path_with_arity: tm.type_path_with_arity,
                         logical_fqn_with_arity: tm.logical_fqn_with_arity,
                         generic_arity: tm.generic_arity,
                         is_partial: tm.is_partial,
                         is_file_local: tm.is_file_local,
-                        has_primary_constructor: false,
-                        primary_constructor_params: Vec::new(),
+                        has_primary_constructor: tm.has_primary_constructor,
+                        primary_constructor_params: pcp,
                         has_conditional_members: tm.has_conditional_members,
                         has_unsupported_members: tm.has_unsupported_members,
-                        decl_conflict: decode_decl_conflict(tm.decl_conflict),
-                    }),
-                    callable: s.callable.map(|cm| CsCallableMeta {
-                        params: cm
-                            .params
-                            .into_iter()
-                            .map(|p| CsParamSpec {
-                                name: p.name,
-                                ty: CsTypeSpec {
-                                    normalized_source: p.norm_src.clone(),
-                                    semantic_collision_norm: p.norm_src.clone(),
-                                    raw_spelling: p.norm_src.clone(),
-                                    is_predefined_value_type: false,
-                                    is_predefined_ref_type: false,
-                                    contains_dynamic: false,
-                                    contains_nullable_annotation: false,
-                                    identity_confidence: CsTypeIdentityConfidence::Proven,
-                                    collision_shape: CsTypeCollisionShape::Raw(p.norm_src),
-                                },
-                                pass_mode: decode_pass_mode(p.pass_mode),
-                                is_params: p.is_params,
-                                is_this_extension: false,
-                                is_scoped: false,
-                                has_default_value: p.has_default_value,
-                            })
-                            .collect(),
+                        decl_conflict: decode_decl_conflict_strict(tm.decl_conflict)?,
+                    })
+                }
+                None => None,
+            };
+            let callable = match s.callable {
+                Some(cm) => {
+                    let mut params = Vec::with_capacity(cm.params.len());
+                    for p in cm.params {
+                        params.push(p.into_param()?);
+                    }
+                    let explicit_interface_spec = match cm.explicit_interface_spec {
+                        Some(sp) => Some(sp.into_spec()?),
+                        None => None,
+                    };
+                    let return_type = match cm.return_type {
+                        Some(rt) => Some(rt.into_spec()?),
+                        None => None,
+                    };
+                    Some(CsCallableMeta {
+                        params,
                         is_params: cm.is_params,
-                        is_extension_method: false,
-                        is_static_constructor: false,
+                        is_extension_method: cm.is_extension_method,
+                        is_static_constructor: cm.is_static_constructor,
                         is_partial: cm.is_partial,
                         has_body: cm.has_body,
                         method_generic_arity: cm.method_generic_arity,
-                        explicit_interface: None,
-                        explicit_interface_spec: None,
-                        return_type: None,
+                        explicit_interface: cm.explicit_interface,
+                        explicit_interface_spec,
+                        return_type,
                         normalized_full_sig: cm.normalized_full_sig,
-                    }),
-                    member_type: None,
-                    semantic_collision_detected: false,
+                    })
                 }
-            })
-            .collect();
+                None => None,
+            };
+            let explicit_interface_spec = match s.explicit_interface_spec {
+                Some(sp) => Some(sp.into_spec()?),
+                None => None,
+            };
+            let member_type = match s.member_type {
+                Some(mt) => Some(mt.into_spec()?),
+                None => None,
+            };
+            symbols.push(CsSymbol {
+                key,
+                owner_type_symbol_idx: s.owner_type_symbol_idx,
+                name: s.name,
+                container: s.container,
+                qualified_name: s.qualified_name,
+                kind: s.kind,
+                start_line: s.start_line,
+                end_line: s.end_line,
+                header_start_byte: s.header_start_byte,
+                decl_start_byte: s.decl_start_byte,
+                decl_end_byte: s.decl_end_byte,
+                stmt_end_byte: s.stmt_end_byte,
+                name_start_byte: s.name_start_byte,
+                name_end_byte: s.name_end_byte,
+                identity_stability: if s.is_ord {
+                    IrIdentityStability::SnapshotOrdinalOnly
+                } else {
+                    IrIdentityStability::DurableCanonical
+                },
+                has_parse_error: s.has_parse_error,
+                fingerprint: fp,
+                docstring: s.docstring,
+                namespace_name: s.namespace_name,
+                explicit_interface: s.explicit_interface,
+                explicit_interface_spec,
+                modifiers: CsModifiers {
+                    visibility: decode_vis_strict(s.modifiers.vis)?,
+                    is_static: s.modifiers.is_static,
+                    is_partial: s.modifiers.is_partial,
+                    is_abstract: s.modifiers.is_abstract,
+                    is_sealed: s.modifiers.is_sealed,
+                    is_virtual: s.modifiers.is_virtual,
+                    is_override: s.modifiers.is_override,
+                    is_new: s.modifiers.is_new,
+                    is_readonly: s.modifiers.is_readonly,
+                    is_ref: s.modifiers.is_ref,
+                    is_async: s.modifiers.is_async,
+                    is_extern: s.modifiers.is_extern,
+                    is_unsafe: s.modifiers.is_unsafe,
+                    is_const: s.modifiers.is_const,
+                    is_file_local: s.modifiers.is_file_local,
+                    has_explicit_visibility: s.modifiers.has_explicit_visibility,
+                    annotations: s.modifiers.annotations,
+                },
+                type_params,
+                type_meta,
+                callable,
+                member_type,
+                semantic_collision_detected: s.semantic_collision_detected,
+            });
+        }
         let heritage = self
             .heritage
             .into_iter()
-            .enumerate()
-            .map(|(i, h)| CsHeritageSpec {
-                owner_symbol_idx: 0,
+            .map(|h| CsHeritageSpec {
+                owner_symbol_idx: h.owner_symbol_idx,
                 owner_canonical_key: h.owner_canonical_key,
-                owner_qualified_name: String::new(),
-                owner_logical_fqn: String::new(),
+                owner_qualified_name: h.owner_qualified_name,
+                owner_logical_fqn: h.owner_logical_fqn,
                 target_type: h.target_type,
-                base_list_index: i,
-                is_primary_ctor_base: false,
+                base_list_index: h.base_list_index,
+                is_primary_ctor_base: h.is_primary_ctor_base,
                 line: h.line,
             })
             .collect();
-        CSharpFileExtraction {
+        let usings = self
+            .usings
+            .into_iter()
+            .map(|u| CsUsingDirective {
+                raw_target: u.raw_target,
+                alias: u.alias,
+                is_global: u.is_global,
+                is_static: u.is_static,
+                is_unsupported_alias: u.is_unsupported_alias,
+                namespace_scope: u.namespace_scope,
+                line: u.line,
+            })
+            .collect();
+        let scope_barriers = self
+            .scope_barriers
+            .into_iter()
+            .map(|sb| CsScopeBarrier {
+                owner_symbol_idx: sb.owner_symbol_idx,
+                enclosing_symbol: sb.enclosing_symbol,
+                kind: sb.kind,
+                bound_names: sb.bound_names,
+                line: sb.line,
+            })
+            .collect();
+        Ok(CSharpFileExtraction {
             rel_path: self.rel_path,
-            usings: Vec::new(),
+            usings,
             has_extern_alias: self.has_extern_alias,
-            has_top_level_statements: false,
-            has_conditional_compilation: false,
-            conditional_region_lines: Vec::new(),
+            has_top_level_statements: self.has_top_level_statements,
+            has_conditional_compilation: self.has_conditional_compilation,
+            conditional_region_lines: self.conditional_region_lines,
             symbols,
             heritage,
-            scope_barriers: Vec::new(),
-            parse_status: if self.parse_error_count == 0 {
-                CSharpParseStatus::Ok
-            } else {
-                CSharpParseStatus::PartialError
-            },
+            scope_barriers,
+            parse_status,
             parse_error_count: self.parse_error_count,
             body_fp: self.body_fp,
             resolution_fp: self.resolution_fp,
-        }
+        })
     }
 }
 
@@ -4620,5 +6662,57 @@ mod tests {
         assert!(tree_fail.is_none());
         let from_tree_fail = extract_csharp_file_from_tree("Fail.cs", valid, tree_fail.as_ref());
         assert_eq!(direct_fail, from_tree_fail);
+    }
+
+    #[test]
+    fn p2b3_csb_utf8_csproj_suffix_safety() {
+        for p in [
+            "DựÁn.csproj",
+            "src/DựÁn.CsPrOj",
+            "Проект.csproj",
+            "dir/Проект.CSPROJ",
+            "项目测试.csproj",
+            "日本語テスト.csproj",
+            "MyApp.CSPROJ",
+        ] {
+            assert!(is_csharp_manifest_rel_path(p), "expected .csproj manifest: {p}");
+        }
+        for p in [
+            "абвгд",
+            "абвгд.txt",
+            "DựÁn.cs",
+            "项目测试.props",
+            ".csproj",
+            "dir/.csproj",
+        ] {
+            assert!(!is_csharp_manifest_rel_path(p), "unexpected .csproj manifest: {p}");
+        }
+    }
+
+    #[test]
+    fn p2b3_csb_extract_dto_lossless_roundtrip() {
+        let src = br#"
+using System;
+using Alias = Ns.Other;
+namespace Demo;
+public class BaseT<T> {}
+public interface IAct { void Do(); }
+public partial class Rich<in T, out U>(int prim) : BaseT<T>, IAct
+    where T : class
+    where U : struct
+{
+    static Rich() {}
+    public Rich(int x) {}
+    void IAct.Do() {}
+    public virtual void Take(ref int a, out string b, dynamic c, System.Int32 d, global::System.Int32 e) { b = ""; }
+}
+public static class Ext {
+    public static void Ping(this Rich<string, int> r) {}
+}
+"#;
+        let (ext, _) = parse_csharp_file_for_ir("Rich.cs", src);
+        let dto = CsFileExtractDto::from_extraction(&ext);
+        let round = dto.into_extraction().expect("lossless DTO decode");
+        assert_eq!(round, ext);
     }
 }

@@ -30,20 +30,17 @@ pub fn csharp_parse_stats() -> CSharpParseStats {
     }
 }
 
-#[cfg(test)]
 thread_local! {
     static CSHARP_THREAD_PARSER_INITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CSHARP_THREAD_FILE_PARSE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-fn reset_csharp_thread_parse_stats() {
+pub fn reset_csharp_thread_parse_stats() {
     CSHARP_THREAD_PARSER_INITS.with(|c| c.set(0));
     CSHARP_THREAD_FILE_PARSE_CALLS.with(|c| c.set(0));
 }
 
-#[cfg(test)]
-fn csharp_thread_parse_stats() -> CSharpParseStats {
+pub fn csharp_thread_parse_stats() -> CSharpParseStats {
     CSharpParseStats {
         parser_inits: CSHARP_THREAD_PARSER_INITS.with(|c| c.get()),
         file_parse_calls: CSHARP_THREAD_FILE_PARSE_CALLS.with(|c| c.get()),
@@ -52,7 +49,6 @@ fn csharp_thread_parse_stats() -> CSharpParseStats {
 
 pub fn new_csharp_parser() -> Option<Parser> {
     CSHARP_PARSER_INITS.fetch_add(1, Ordering::Relaxed);
-    #[cfg(test)]
     CSHARP_THREAD_PARSER_INITS.with(|c| c.set(c.get() + 1));
     let mut parser = Parser::new();
     let lang_obj = tree_sitter_c_sharp::LANGUAGE.into();
@@ -4480,7 +4476,6 @@ pub(crate) fn parse_csharp_tree(
 ) -> Option<Tree> {
     parser_opt.and_then(|p| {
         CSHARP_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
         CSHARP_THREAD_FILE_PARSE_CALLS.with(|c| c.set(c.get() + 1));
         p.parse(source_bytes, None)
     })

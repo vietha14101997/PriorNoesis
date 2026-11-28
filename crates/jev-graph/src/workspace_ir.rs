@@ -31,12 +31,19 @@ pub(crate) fn is_rust_manifest(rel: &str) -> bool {
 }
 
 #[allow(dead_code)]
+#[inline]
+fn has_csproj_filename(fname: &str) -> bool {
+    let b = fname.as_bytes();
+    b.len() > 7 && b[b.len() - 7..].eq_ignore_ascii_case(b".csproj")
+}
+
+#[allow(dead_code)]
 pub(crate) fn is_csharp_manifest(rel: &str) -> bool {
     let p = normalize_ws_rel_path(rel);
     let fname = p.rsplit('/').next().unwrap_or(p.as_str());
     fname.eq_ignore_ascii_case("Directory.Build.props")
         || fname.eq_ignore_ascii_case("Directory.Build.targets")
-        || (fname.len() > 7 && fname[fname.len() - 7..].eq_ignore_ascii_case(".csproj"))
+        || has_csproj_filename(fname)
 }
 
 #[allow(dead_code)]
@@ -1796,9 +1803,7 @@ impl WorkspaceGraphBuilder {
                         p.is_file()
                             && p.file_name()
                                 .and_then(|s| s.to_str())
-                                .is_some_and(|n| {
-                                    n.len() > 7 && n[n.len() - 7..].eq_ignore_ascii_case(".csproj")
-                                })
+                                .is_some_and(has_csproj_filename)
                     });
             for ent in std::fs::read_dir(dir)? {
                 let ent = ent?;

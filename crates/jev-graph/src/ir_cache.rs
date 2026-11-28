@@ -4540,12 +4540,44 @@ mod go_hydrated_observation_tests {
             .unwrap();
             fs::write(
                 ws.join("Lib.cs"),
-                b"namespace App;\npublic class Lib { public void Ping() {} }\n",
+                br#"namespace App;
+public class BaseT<T> {}
+public class Lib {
+    static Lib() {}
+    public Lib() {}
+    public void Ping() {}
+    public void Pick(int x) {}
+    public void Pick(long x) {}
+}
+public interface IAct { void Act(); }
+public class Impl : IAct { void IAct.Act() {} }
+public partial class Box<T> { public void A() { B(); } }
+public partial class Box<U> { public void B() {} }
+public partial class Coll { public void M(ref int x) {} }
+public partial class Coll { public void M(out int x) { x = 0; } }
+"#,
+            )
+            .unwrap();
+            fs::write(
+                ws.join("Types.cs"),
+                b"namespace A { public class Item {} }\nnamespace B { public class Item {} }\nnamespace App { public class Callee { public void Take(A.Item x) {} } }\n",
             )
             .unwrap();
             fs::write(
                 ws.join("Main.cs"),
-                b"namespace App;\npublic class Main { public void Run() { new Lib().Ping(); } }\n",
+                br#"using A;
+using B;
+namespace App;
+public class Main {
+    public void Run(Callee c, B.Item bi, Impl imp, Coll co) {
+        new Lib().Ping();
+        new Lib().Pick(1L);
+        c.Take(bi);
+        int k = 1;
+        co.M(ref k);
+    }
+}
+"#,
             )
             .unwrap();
             let p1 = GraphPublisher::publish_worktree_with_full_options(
@@ -4572,15 +4604,19 @@ mod go_hydrated_observation_tests {
             (layout, compat)
         };
 
-        // 1. Hydrated builder executes 0 C# parses + provider mutation == cold builder GraphIr
+        // 1. Hydrated builder executes EXACT 0 C# parses + 5-way equality + post-hydration R02-R04 controls
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let (layout, compat) = setup_cs(&ws, &graphs);
+
+            let cold_before = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
+            crate::csharp_lang::reset_csharp_thread_parse_stats();
             let (hyd_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
                 &guard,
@@ -4589,11 +4625,33 @@ mod go_hydrated_observation_tests {
                 CachePolicy::Enabled,
             )
             .unwrap();
+            assert_eq!(
+                crate::csharp_lang::csharp_thread_parse_stats().file_parse_calls,
+                0,
+                "CSIRV v2 hydration must execute 0 C# tree-sitter parses"
+            );
             assert_eq!(out, CacheLoadOutcome::Hit);
             assert_eq!(rst, 0);
             let mut hyd = hyd_opt.unwrap();
+            assert_eq!(hyd.graph(), cold_before.graph(), "Cold == Cache-Hydrated");
 
-            let mutated_lib = b"namespace App;\npublic class Lib { private void Ping() {} }\n";
+            // Mutate Lib.cs: make Ping private so hydrated resolver re-resolves Main.cs using preserved metadata!
+            let mutated_lib = br#"namespace App;
+public class BaseT<T> {}
+public class Lib {
+    static Lib() {}
+    public Lib() {}
+    private void Ping() {}
+    public void Pick(int x) {}
+    public void Pick(long x) {}
+}
+public interface IAct { void Act(); }
+public class Impl : IAct { void IAct.Act() {} }
+public partial class Box<T> { public void A() { B(); } }
+public partial class Box<U> { public void B() {} }
+public partial class Coll { public void M(ref int x) {} }
+public partial class Coll { public void M(out int x) { x = 0; } }
+"#;
             fs::write(ws.join("Lib.cs"), mutated_lib).unwrap();
             let mut upd = BTreeMap::new();
             upd.insert("Lib.cs".to_string(), mutated_lib.to_vec());
@@ -4602,11 +4660,113 @@ mod go_hydrated_observation_tests {
                 .unwrap();
             assert!(rep.reresolved_files.contains("Main.cs"));
 
-            let cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
-            assert_eq!(hyd.graph(), cold.graph());
+            let mut inc_from_cold = cold_before;
+            inc_from_cold
+                .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let fresh_cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+
+            assert_eq!(hyd.graph(), fresh_cold.graph(), "Hydrated+Mutation == Fresh Cold");
+            assert_eq!(inc_from_cold.graph(), fresh_cold.graph(), "Incremental == Fresh Cold");
+            // Post-hydration R03-A/B/R04 assertions with exact canonical keys:
+            // Pick(1L) -> Lib.Pick(long) (line 8), never Lib.Pick(int) (line 7); c.Take(bi), Coll.M(ref k), Box.B blocked.
+            let hyd_ir = hyd.graph();
+            let main_run = hyd_ir
+                .nodes
+                .keys()
+                .find(|k| k.starts_with("Main.cs::App.Main.Run#method#"))
+                .unwrap();
+            let pick_long = hyd_ir
+                .nodes
+                .iter()
+                .find(|(k, n)| k.starts_with("Lib.cs::App.Lib.Pick#method#") && n.start_line == 8)
+                .map(|(k, _)| k.clone())
+                .unwrap();
+            let pick_int = hyd_ir
+                .nodes
+                .iter()
+                .find(|(k, n)| k.starts_with("Lib.cs::App.Lib.Pick#method#") && n.start_line == 7)
+                .map(|(k, _)| k.clone())
+                .unwrap();
+            assert!(hyd_ir.edges.iter().any(|e| {
+                e.relation == crate::RelationKind::Calls && e.src == *main_run && e.dst == pick_long
+            }));
+            assert!(!hyd_ir.edges.iter().any(|e| {
+                e.relation == crate::RelationKind::Calls && e.src == *main_run && e.dst == pick_int
+            }));
+            assert!(!hyd_ir.edges.iter().any(|e| {
+                e.relation == crate::RelationKind::Calls
+                    && (e.dst.starts_with("Types.cs::App.Callee.Take#")
+                        || e.dst.starts_with("Lib.cs::App.Coll.M#")
+                        || e.dst.starts_with("Lib.cs::App.Box`1.B#"))
+            }));
         }
 
-        // 2. Incompatible CSIRV version (99) -> IncompatibleReset(1)
+        // 2. Legacy CSIRV v1 payload (ver=1, arbitrary legacy bytes) -> IncompatibleReset(1) BEFORE rkyv decode
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            fs::create_dir_all(&ws).unwrap();
+            let (layout, compat) = setup_cs(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                let mut v1_p = b"CSIRV\0\0\0".to_vec();
+                v1_p.extend_from_slice(&1u32.to_le_bytes());
+                v1_p.extend_from_slice(b"legacy-v1-non-rkyv-bytes");
+                let mut v1_r = b"CSIRV\0\0\0".to_vec();
+                v1_r.extend_from_slice(&1u32.to_le_bytes());
+                v1_r.extend_from_slice(b"legacy-v1-non-rkyv-bytes");
+                f.parsed_payload = v1_p;
+                f.resolved_payload = v1_r;
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 3. Future CSIRV version (99) -> IncompatibleReset(1)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
@@ -4664,7 +4824,52 @@ mod go_hydrated_observation_tests {
             assert_eq!(rst, 1);
         }
 
-        // 3. Corrupt CSIRV payload -> CorruptReset(1)
+        // 4. Mixed CSIRV (v1 parsed, v2 resolved) -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            fs::create_dir_all(&ws).unwrap();
+            let (layout, compat) = setup_cs(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            if let Some(f) = snap.files.first_mut() {
+                f.parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+            }
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 5. Corrupt CSIRV v2 payload -> CorruptReset(1)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
@@ -4682,6 +4887,51 @@ mod go_hydrated_observation_tests {
                 for b in &mut f.parsed_payload[12..] {
                     *b ^= 0xff;
                 }
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+            }
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 6. Bad CSIRV magic bytes -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            fs::create_dir_all(&ws).unwrap();
+            let (layout, compat) = setup_cs(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            if let Some(f) = snap.files.first_mut() {
+                f.parsed_payload[0..5].copy_from_slice(b"BADMG");
                 f.parsed_payload_blake3 = compute_framed_blob_blake3(
                     b"PARSED",
                     &f.rel_path,
