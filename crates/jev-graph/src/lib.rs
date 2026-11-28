@@ -4,10 +4,13 @@
     feature = "lang-javascript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-java"
+    feature = "lang-java",
+    feature = "lang-csharp"
 ))]
 pub mod ast_v2;
 pub mod csr;
+#[cfg(feature = "lang-csharp")]
+pub mod csharp_lang;
 #[cfg(feature = "lang-go")]
 pub mod go_ir;
 #[cfg(feature = "lang-go")]

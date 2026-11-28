@@ -10,6 +10,7 @@ pub const JAVASCRIPT_GRAMMAR_EPOCH: u32 = 1;
 pub const RUST_GRAMMAR_EPOCH: u32 = 1;
 pub const GO_GRAMMAR_EPOCH: u32 = 1;
 pub const JAVA_GRAMMAR_EPOCH: u32 = 1;
+pub const CSHARP_GRAMMAR_EPOCH: u32 = 1;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AstV2Error {
@@ -750,16 +751,31 @@ pub fn compute_ts_js_ast_v2(
     })
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp"
+))]
 pub(crate) const BOUNDED_HASH_BUF_CAP: usize = 16 * 1024;
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp"
+))]
 pub(crate) struct BoundedBufHasher<'a> {
     hasher: &'a mut Hasher,
     buf: &'a mut Vec<u8>,
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp"
+))]
 impl<'a> BoundedBufHasher<'a> {
     pub(crate) fn new(hasher: &'a mut Hasher, buf: &'a mut Vec<u8>) -> Self {
         buf.clear();
@@ -884,13 +900,23 @@ pub fn has_rust_parse_error_in_subtree_or_scope(
     false
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp"
+))]
 trait AstFrameSink {
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]);
     fn write_raw(&mut self, bytes: &[u8]);
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp"
+))]
 impl AstFrameSink for Hasher {
     #[inline]
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
@@ -903,7 +929,12 @@ impl AstFrameSink for Hasher {
     }
 }
 
-#[cfg(any(feature = "lang-rust", feature = "lang-go", feature = "lang-java"))]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp"
+))]
 impl<'a> AstFrameSink for BoundedBufHasher<'a> {
     #[inline]
     fn write_ast_frame(&mut self, tag: &[u8], payload: &[u8]) {
@@ -1543,6 +1574,243 @@ pub fn compute_java_ast_v2(
     compute_java_ast_v2_reusing(walk_root, source, ctx, &mut cursor, &mut buf)
 }
 
+#[cfg(feature = "lang-csharp")]
+#[derive(Debug, Default)]
+pub struct CSharpAstContext<'a, 'b> {
+    pub modifiers: &'b [Node<'a>],
+    pub field_type: Option<Node<'a>>,
+    pub extra_context_nodes: &'b [Node<'a>],
+}
+
+#[cfg(feature = "lang-csharp")]
+fn is_csharp_type_or_ns_decl_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "namespace_declaration"
+            | "file_scoped_namespace_declaration"
+            | "class_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "record_declaration"
+            | "enum_declaration"
+    )
+}
+
+#[cfg(feature = "lang-csharp")]
+fn is_csharp_container_body_kind(kind: &str) -> bool {
+    matches!(kind, "declaration_list" | "enum_member_declaration_list")
+}
+
+#[cfg(feature = "lang-csharp")]
+fn is_csharp_enclosing_stmt_scope_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "method_declaration"
+            | "constructor_declaration"
+            | "property_declaration"
+            | "event_declaration"
+            | "accessor_declaration"
+            | "block"
+            | "if_statement"
+            | "try_statement"
+            | "catch_clause"
+            | "finally_clause"
+            | "for_statement"
+            | "foreach_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_statement"
+            | "using_statement"
+            | "lock_statement"
+    )
+}
+
+#[cfg(feature = "lang-csharp")]
+pub fn has_csharp_parse_error_in_subtree_or_scope(
+    target: Node<'_>,
+    extra_context_nodes: &[Node<'_>],
+) -> bool {
+    if target.has_error() || target.is_error() || target.is_missing() {
+        return true;
+    }
+    for ctx in extra_context_nodes {
+        if ctx.has_error() || ctx.is_error() || ctx.is_missing() {
+            return true;
+        }
+    }
+
+    let t_start = target.start_byte();
+    let t_end = target.end_byte();
+
+    let mut cur_opt = target.parent();
+    while let Some(cur) = cur_opt {
+        if cur.is_error() || cur.is_missing() {
+            return true;
+        }
+        let kind = cur.kind();
+        if kind == "compilation_unit" {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if (child.is_error() || child.is_missing())
+                    && child.start_byte() < t_end
+                    && child.end_byte() > t_start
+                {
+                    return true;
+                }
+            }
+            break;
+        } else if is_csharp_container_body_kind(kind) {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if child.is_error() || child.is_missing() {
+                    return true;
+                }
+            }
+        } else if is_csharp_type_or_ns_decl_kind(kind) {
+            let body_id = cur.child_by_field_name("body").map(|b| b.id());
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if Some(child.id()) != body_id
+                    && (child.has_error() || child.is_error() || child.is_missing())
+                {
+                    return true;
+                }
+            }
+        } else if is_csharp_enclosing_stmt_scope_kind(kind) && cur.has_error() {
+            return true;
+        }
+        cur_opt = cur.parent();
+    }
+    false
+}
+
+#[cfg(feature = "lang-csharp")]
+fn serialize_csharp_node_cursor<'a, S: AstFrameSink>(
+    root: Node<'a>,
+    root_field_name: Option<&str>,
+    source: &[u8],
+    sink: &mut S,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+) {
+    cursor.reset(root);
+    let mut depth: usize = 0;
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let descended = if kind == "comment" {
+            false
+        } else {
+            let fname = if depth == 0 {
+                root_field_name
+            } else {
+                cursor.field_name()
+            };
+            sink.write_ast_frame(b"N(", kind.as_bytes());
+            sink.write_ast_frame(b"F", fname.unwrap_or("").as_bytes());
+            if node.child_count() == 0
+                || matches!(
+                    kind,
+                    "character_literal"
+                        | "string_literal"
+                        | "verbatim_string_literal"
+                        | "raw_string_literal"
+                )
+            {
+                let tok = &source[node.start_byte()..node.end_byte()];
+                sink.write_ast_frame(b"L", tok);
+                sink.write_raw(b")N");
+                false
+            } else if cursor.goto_first_child() {
+                depth += 1;
+                true
+            } else {
+                sink.write_raw(b")N");
+                false
+            }
+        };
+        if descended {
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+            sink.write_raw(b")N");
+        }
+    }
+}
+
+#[cfg(feature = "lang-csharp")]
+pub(crate) fn compute_csharp_ast_v2_reusing<'a, 'b>(
+    walk_root: Node<'a>,
+    source: &[u8],
+    ctx: &CSharpAstContext<'a, 'b>,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+    buf: &mut Vec<u8>,
+) -> Result<Fingerprint, AstV2Error> {
+    let mut extra = Vec::with_capacity(
+        ctx.extra_context_nodes.len() + ctx.modifiers.len() + usize::from(ctx.field_type.is_some()),
+    );
+    extra.extend_from_slice(ctx.extra_context_nodes);
+    extra.extend_from_slice(ctx.modifiers);
+    if let Some(ft) = ctx.field_type {
+        extra.push(ft);
+    }
+    if has_csharp_parse_error_in_subtree_or_scope(walk_root, &extra) {
+        return Err(AstV2Error::ParseError(format!(
+            "syntax error or missing token in '{}' at L{}",
+            walk_root.kind(),
+            walk_root.start_position().row + 1
+        )));
+    }
+
+    let mut hasher = Hasher::new();
+    let hdr = format!("csharp:v{AST_V2_NORMALIZER_VER}:e{CSHARP_GRAMMAR_EPOCH}");
+    {
+        let mut bhash = BoundedBufHasher::new(&mut hasher, buf);
+        bhash.write_ast_frame(b"HDR", hdr.as_bytes());
+        bhash.write_ast_frame(b"CTX_MODS_N", &(ctx.modifiers.len() as u32).to_le_bytes());
+        for m in ctx.modifiers {
+            serialize_csharp_node_cursor(*m, Some("modifier"), source, &mut bhash, cursor);
+        }
+        if let Some(ft) = ctx.field_type {
+            bhash.write_ast_frame(b"CTX_FTYPE", b"1");
+            serialize_csharp_node_cursor(ft, Some("field_type"), source, &mut bhash, cursor);
+        } else {
+            bhash.write_ast_frame(b"CTX_FTYPE", b"0");
+        }
+        serialize_csharp_node_cursor(walk_root, None, source, &mut bhash, cursor);
+        bhash.finish();
+    }
+
+    let digest = hasher.finalize();
+    let mut blake3_128 = [0u8; 16];
+    blake3_128.copy_from_slice(&digest.as_bytes()[..16]);
+
+    Ok(Fingerprint::AstV2 {
+        lang: "csharp".to_string(),
+        normalizer_ver: AST_V2_NORMALIZER_VER,
+        grammar_epoch: CSHARP_GRAMMAR_EPOCH,
+        blake3_128,
+    })
+}
+
+#[cfg(feature = "lang-csharp")]
+pub fn compute_csharp_ast_v2(
+    walk_root: Node<'_>,
+    source: &[u8],
+    ctx: &CSharpAstContext<'_, '_>,
+) -> Result<Fingerprint, AstV2Error> {
+    let mut cursor = walk_root.walk();
+    let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+    compute_csharp_ast_v2_reusing(walk_root, source, ctx, &mut cursor, &mut buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1865,5 +2133,101 @@ mod tests {
             .find(|n| n.kind() == "method_declaration")
             .unwrap();
         assert!(compute_java_ast_v2(ok_in_broken, hdr_err_src.as_bytes(), &JavaAstContext::default()).is_err());
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn p2b3_csa_csharp_ast_v2_invariance_bounds_and_error_isolation() {
+        assert_eq!(AST_V2_NORMALIZER_VER, 1);
+        assert_eq!(CSHARP_GRAMMAR_EPOCH, 1);
+
+        let mut parser = tree_sitter::Parser::new();
+        let lang_obj = tree_sitter_c_sharp::LANGUAGE.into();
+        parser.set_language(&lang_obj).unwrap();
+
+        let src_a = "namespace P;\npublic class Demo {\n  // line comment\n  public int F(params string[] xs) { /* block */ return xs.Length; }\n}\n";
+        let src_b = "namespace P;\npublic class Demo { public int F( params  string[]   xs ){return xs.Length;} }\n";
+        let src_arr = "namespace P;\npublic class Demo { public int F(string[] xs) { return xs.Length; } }\n";
+
+        let mut parse_method = |s: &str| {
+            let tree = parser.parse(s.as_bytes(), None).unwrap();
+            let root = tree.root_node();
+            let mut cur = root.walk();
+            let cls = root
+                .children(&mut cur)
+                .find(|n| n.kind() == "class_declaration")
+                .unwrap();
+            let body = cls.child_by_field_name("body").unwrap();
+            let mut bcur = body.walk();
+            let meth = body
+                .children(&mut bcur)
+                .find(|n| n.kind() == "method_declaration")
+                .unwrap();
+            compute_csharp_ast_v2(meth, s.as_bytes(), &CSharpAstContext::default()).unwrap()
+        };
+
+        let fp_a = parse_method(src_a);
+        let fp_b = parse_method(src_b);
+        let fp_arr = parse_method(src_arr);
+        assert_eq!(fp_a, fp_b);
+        assert_ne!(fp_a, fp_arr);
+        assert!(fp_a.as_storage_string().starts_with("ast-v2:csharp:1:1:"));
+
+        // Bounded buffer check (>16 KiB string literal)
+        let big = "a".repeat(20_000);
+        let big_src = format!("public class Big {{ string S() {{ return \"{big}\"; }} }}\n");
+        let big_tree = parser.parse(big_src.as_bytes(), None).unwrap();
+        let big_root = big_tree.root_node();
+        let mut rcur = big_root.walk();
+        let big_cls = big_root
+            .children(&mut rcur)
+            .find(|n| n.kind() == "class_declaration")
+            .unwrap();
+        let mut cur = big_root.walk();
+        let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+        compute_csharp_ast_v2_reusing(
+            big_cls,
+            big_src.as_bytes(),
+            &CSharpAstContext::default(),
+            &mut cur,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(buf.capacity() <= BOUNDED_HASH_BUF_CAP);
+
+        // Sibling error isolation + broken header poisoning
+        let err_src = "public class A { public int Ok() { return 1; } public int Bad() { int y = ; } }\n";
+        let err_tree = parser.parse(err_src.as_bytes(), None).unwrap();
+        let err_root = err_tree.root_node();
+        let mut ecur = err_root.walk();
+        let cls_a = err_root
+            .children(&mut ecur)
+            .find(|n| n.kind() == "class_declaration")
+            .unwrap();
+        let body_a = cls_a.child_by_field_name("body").unwrap();
+        let mut bcur = body_a.walk();
+        let methods: Vec<_> = body_a
+            .children(&mut bcur)
+            .filter(|n| n.kind() == "method_declaration")
+            .collect();
+        assert_eq!(methods.len(), 2);
+        assert!(compute_csharp_ast_v2(methods[0], err_src.as_bytes(), &CSharpAstContext::default()).is_ok());
+        assert!(compute_csharp_ast_v2(methods[1], err_src.as_bytes(), &CSharpAstContext::default()).is_err());
+
+        let hdr_err_src = "public class Broken : { public int Ok() { return 1; } }\n";
+        let hdr_tree = parser.parse(hdr_err_src.as_bytes(), None).unwrap();
+        let hdr_root = hdr_tree.root_node();
+        let mut hcur = hdr_root.walk();
+        let cls_b = hdr_root
+            .children(&mut hcur)
+            .find(|n| n.kind() == "class_declaration")
+            .unwrap();
+        let body_b = cls_b.child_by_field_name("body").unwrap();
+        let mut hbcur = body_b.walk();
+        let ok_in_broken = body_b
+            .children(&mut hbcur)
+            .find(|n| n.kind() == "method_declaration")
+            .unwrap();
+        assert!(compute_csharp_ast_v2(ok_in_broken, hdr_err_src.as_bytes(), &CSharpAstContext::default()).is_err());
     }
 }
