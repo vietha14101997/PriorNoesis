@@ -24,7 +24,7 @@
     "mod_b/dotuse/use_dot.go": "79158789dd32aa7b3256134f310334b5119bb200666a983c45240ef4a3729d39",
     "mod_b/go.mod": "b807d4462051b7bb2ec3762d5f74aa9bdc384be87f79a51b20b311ea81d936e5"
   },
-  "ground_truth_sha256": "56afef627722cf9704c45dae52d8e5c75fb6f65924befa06e2359b1eee3a7160",
+  "ground_truth_sha256": "02e5d5b70d9faa54b20b35b4a1c5f3f54c9db9e7e31111fe30798d72d91dd5ea",
   "graphify_version": "0.9.112",
   "graphify_sha256": "554ed8b596466c11a0455fc870ea131b93633a07d807418f731fd4913b636350"
 }

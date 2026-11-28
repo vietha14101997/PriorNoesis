@@ -44,7 +44,7 @@
   ],
   "expected_unresolved": [
     {"file": "mod_a/core/core.go", "kind": "call", "raw_target": "d.Tag", "reason": "ambiguous_target"},
-    {"file": "mod_a/plat/use_plat.go", "kind": "call", "raw_target": "OpenDevice", "reason": "ambiguous_target"},
+    {"file": "mod_a/plat/use_plat.go", "kind": "call", "raw_target": "OpenDevice", "reason": "unsupported_build_config"},
     {"file": "mod_b/dotuse/use_dot.go", "kind": "call", "raw_target": "Collide", "reason": "ambiguous_target"}
   ]
 }

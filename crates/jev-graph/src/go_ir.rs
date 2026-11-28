@@ -1,8 +1,8 @@
 use crate::go_lang::{
-    extract_go_file_with_parser, extract_named_type_ref, go_dir_of, new_go_parser,
-    normalize_go_rel_path, GoBodyEvent, GoEmbedEdgeSpec, GoExplicitIfaceAssertion,
-    GoFileBuildMeta, GoFileExtraction, GoFunctionBodyEvents, GoImportSpec, GoParseStatus,
-    GoStructFieldType, GoSymbol, GoTypeRefSite,
+    extract_go_file_with_parser, extract_named_type_ref_allow_predeclared, go_dir_of,
+    is_go_builtin_type_name, new_go_parser, normalize_go_rel_path, GoBodyEvent, GoEmbedEdgeSpec,
+    GoExplicitIfaceAssertion, GoFileBuildMeta, GoFileExtraction, GoFunctionBodyEvents,
+    GoImportSpec, GoParseStatus, GoStructFieldType, GoSymbol, GoTypeRefSite,
 };
 use crate::ir::{
     EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
@@ -299,6 +299,25 @@ struct GoWorkspaceModel {
     global_manifest_fp: String,
 }
 
+#[derive(Debug, Clone)]
+enum ImportPackageResolution {
+    Unique {
+        dir: String,
+        competing_potential_dirs: Vec<String>,
+    },
+    AmbiguousProviders {
+        candidates: Vec<String>,
+        all_potential_dirs: Vec<String>,
+    },
+    UnsupportedConfig {
+        detail: String,
+        potential_dirs: Vec<String>,
+    },
+    ExternalOrMissing {
+        potential_dirs: Vec<String>,
+    },
+}
+
 impl GoWorkspaceModel {
     fn from_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> Self {
         let mut mods_by_dir = BTreeMap::new();
@@ -345,136 +364,222 @@ impl GoWorkspaceModel {
         None
     }
 
-    /// Resolve an import path for a file in `caller_dir` using conservative 3-tier precedence:
-    /// Tier 1: matching `go.work` local `replace`
-    /// Tier 2: matching `caller_mod` local `replace`
-    /// Tier 3: direct module path match (`caller_mod` + `go.work use`)
-    /// Conflicting same-tier matches remain ambiguous; version-qualified or unsafe rules fail closed.
-    fn resolve_import_dirs(
-        &self,
-        caller_dir: &str,
-        import_path: &str,
-    ) -> (Vec<String>, Option<String>) {
-        let caller_mod = self.nearest_mod_for_dir(caller_dir);
-        let mut err_detail: Option<String> = None;
-
-        fn match_replace_rule(r: &GoReplaceRule, import_path: &str) -> Result<Option<(usize, String)>, String> {
-            if import_path == r.old_module || import_path.starts_with(&format!("{}/", r.old_module)) {
-                if r.version_qualified {
-                    return Err(format!(
-                        "version-qualified replace '{}' -> '{}' is unsupported without toolchain",
-                        r.old_module, r.raw_target
-                    ));
-                }
-                if r.unsafe_escape {
-                    return Err(format!(
-                        "replace '{}' -> '{}' escapes worktree root",
-                        r.old_module, r.raw_target
-                    ));
-                }
-                let suffix = import_path
-                    .strip_prefix(&r.old_module)
-                    .unwrap_or("")
-                    .trim_start_matches('/');
-                let dir = if r.target_rel.is_empty() {
-                    suffix.to_string()
-                } else if suffix.is_empty() {
-                    r.target_rel.clone()
-                } else {
-                    format!("{}/{}", r.target_rel, suffix)
-                };
-                return Ok(Some((r.old_module.len(), dir)));
+    fn nearest_enclosing_work(&self, dir: &str) -> Option<&GoWorkManifest> {
+        let mut cur = dir.to_string();
+        loop {
+            if let Some(w) = self.works.iter().find(|w| w.dir == cur) {
+                return Some(w);
             }
-            Ok(None)
+            if cur.is_empty() {
+                break;
+            }
+            cur = match cur.rsplit_once('/') {
+                Some((parent, _)) => parent.to_string(),
+                None => String::new(),
+            };
+        }
+        None
+    }
+
+    /// Returns `(active_work, active_modules)` for `caller_dir`, enforcing D02 workspace
+    /// membership: a module is part of an enclosing `go.work` iff it is listed in `w.uses`.
+    fn effective_scope<'a>(
+        &'a self,
+        caller_dir: &str,
+    ) -> (Option<&'a GoWorkManifest>, Vec<&'a GoModManifest>, Option<String>) {
+        let caller_mod = self.nearest_mod_for_dir(caller_dir);
+        let enclosing_work = self.nearest_enclosing_work(caller_dir);
+
+        if let Some(w) = enclosing_work {
+            let is_member = caller_mod.is_some_and(|cm| {
+                w.uses.iter().any(|(udir, esc)| !esc && udir == &cm.dir)
+            });
+            let check_work_validity = is_member
+                || caller_mod.is_none()
+                || caller_mod.is_some_and(|cm| cm.dir == w.dir);
+            if check_work_validity {
+                if w.malformed {
+                    return (
+                        Some(w),
+                        caller_mod.into_iter().collect(),
+                        Some(format!("malformed {}", w.rel_path)),
+                    );
+                }
+                for (udir, esc) in &w.uses {
+                    if *esc {
+                        return (
+                            Some(w),
+                            caller_mod.into_iter().collect(),
+                            Some(format!("go.work use '{udir}' escapes worktree root")),
+                        );
+                    }
+                }
+            }
+            if is_member {
+                let mut active_mods: Vec<&GoModManifest> = Vec::new();
+                if let Some(cm) = caller_mod {
+                    if cm.malformed {
+                        return (
+                            Some(w),
+                            vec![cm],
+                            Some(format!("malformed {}", cm.rel_path)),
+                        );
+                    }
+                    active_mods.push(cm);
+                }
+                for (udir, esc) in &w.uses {
+                    if !esc {
+                        if let Some(m) = self.mods_by_dir.get(udir) {
+                            if m.malformed {
+                                return (
+                                    Some(w),
+                                    active_mods,
+                                    Some(format!("malformed {}", m.rel_path)),
+                                );
+                            }
+                            if !active_mods.iter().any(|x| x.dir == m.dir) {
+                                active_mods.push(m);
+                            }
+                        }
+                    }
+                }
+                return (Some(w), active_mods, None);
+            }
         }
 
         if let Some(cm) = caller_mod {
             if cm.malformed {
-                err_detail = Some(format!("malformed {}", cm.rel_path));
+                return (None, vec![cm], Some(format!("malformed {}", cm.rel_path)));
             }
+            return (None, vec![cm], None);
         }
-        for w in &self.works {
-            if w.malformed {
-                err_detail = Some(format!("malformed {}", w.rel_path));
-            }
-            for (udir, esc) in &w.uses {
-                if *esc {
-                    err_detail = Some(format!("go.work use '{udir}' escapes worktree root"));
-                }
-            }
-        }
-        if err_detail.is_some() {
-            return (Vec::new(), err_detail);
-        }
+        (None, Vec::new(), None)
+    }
 
-        let pick_best = |cands: Vec<(usize, String)>| -> Vec<String> {
-            if cands.is_empty() {
-                return Vec::new();
+    fn effective_replaces_by_old_mod<'a>(
+        active_work: Option<&'a GoWorkManifest>,
+        active_mods: &[&'a GoModManifest],
+    ) -> BTreeMap<&'a str, Vec<&'a GoReplaceRule>> {
+        let mut by_old: BTreeMap<&'a str, Vec<&'a GoReplaceRule>> = BTreeMap::new();
+        for m in active_mods {
+            for r in &m.replaces {
+                by_old.entry(r.old_module.as_str()).or_default().push(r);
             }
-            let max_len = cands.iter().map(|(l, _)| *l).max().unwrap_or(0);
-            let mut best: Vec<String> = cands
-                .into_iter()
-                .filter(|(l, _)| *l == max_len)
-                .map(|(_, d)| d)
-                .collect();
-            best.sort();
-            best.dedup();
-            best
-        };
-
-        // Tier 1: go.work local replaces
-        let mut work_cands = Vec::new();
-        for w in &self.works {
+        }
+        if let Some(w) = active_work {
+            let mut work_by_old: BTreeMap<&'a str, Vec<&'a GoReplaceRule>> = BTreeMap::new();
             for r in &w.replaces {
-                match match_replace_rule(r, import_path) {
-                    Ok(Some(c)) => work_cands.push(c),
-                    Ok(None) => {}
-                    Err(e) => return (Vec::new(), Some(e)),
-                }
+                work_by_old.entry(r.old_module.as_str()).or_default().push(r);
+            }
+            for (old_m, rules) in work_by_old {
+                // Explicit go.work replace overrides module-level replaces for that old_module.
+                by_old.insert(old_m, rules);
             }
         }
-        let work_best = pick_best(work_cands);
-        if !work_best.is_empty() {
-            return (work_best, None);
+        by_old
+    }
+
+    fn validate_replace_rules(
+        old_mod: &str,
+        rules: &[&GoReplaceRule],
+    ) -> Result<String, String> {
+        for r in rules {
+            if r.version_qualified {
+                return Err(format!(
+                    "version-qualified replace '{}' -> '{}' is unsupported without toolchain",
+                    r.old_module, r.raw_target
+                ));
+            }
+            if r.unsafe_escape {
+                return Err(format!(
+                    "replace '{}' -> '{}' escapes worktree root",
+                    r.old_module, r.raw_target
+                ));
+            }
+        }
+        let mut targets: BTreeSet<&str> = BTreeSet::new();
+        for r in rules {
+            targets.insert(r.target_rel.as_str());
+        }
+        if targets.len() > 1 {
+            let list: Vec<&str> = targets.into_iter().collect();
+            return Err(format!(
+                "contradictory replace directives for '{}': {}",
+                old_mod,
+                list.join(", ")
+            ));
+        }
+        Ok(rules[0].target_rel.clone())
+    }
+
+    fn effective_config_limitation(&self, caller_dir: &str) -> Option<String> {
+        let (active_work, active_mods, scope_err) = self.effective_scope(caller_dir);
+        if scope_err.is_some() {
+            return scope_err;
+        }
+        let by_old = Self::effective_replaces_by_old_mod(active_work, &active_mods);
+        for (old_m, rules) in by_old {
+            if let Err(detail) = Self::validate_replace_rules(old_m, &rules) {
+                return Some(detail);
+            }
+        }
+        None
+    }
+
+    /// Resolve an import path for a file in `caller_dir` using active workspace membership,
+    /// effective replacement rules (with `go.work` override), and actual populated package providers.
+    fn resolve_import_package(
+        &self,
+        caller_dir: &str,
+        import_path: &str,
+        catalog: &GoPackageCatalog,
+    ) -> ImportPackageResolution {
+        let (active_work, active_mods, scope_err) = self.effective_scope(caller_dir);
+        if let Some(detail) = scope_err {
+            return ImportPackageResolution::UnsupportedConfig {
+                detail,
+                potential_dirs: Vec::new(),
+            };
         }
 
-        // Tier 2: caller go.mod local replaces
-        if let Some(cm) = caller_mod {
-            let mut mod_cands = Vec::new();
-            for r in &cm.replaces {
-                match match_replace_rule(r, import_path) {
-                    Ok(Some(c)) => mod_cands.push(c),
-                    Ok(None) => {}
-                    Err(e) => return (Vec::new(), Some(e)),
-                }
-            }
-            let mod_best = pick_best(mod_cands);
-            if !mod_best.is_empty() {
-                return (mod_best, None);
-            }
-        }
+        let by_old = Self::effective_replaces_by_old_mod(active_work, &active_mods);
+        let mut candidates: Vec<(usize, String, bool)> = Vec::new();
+        let mut replaced_prefixes: BTreeSet<&str> = BTreeSet::new();
 
-        // Tier 3: Direct module match (caller's own module + any go.work `use` modules)
-        let mut active_mods: Vec<&GoModManifest> = Vec::new();
-        if let Some(cm) = caller_mod {
-            active_mods.push(cm);
-        }
-        for w in &self.works {
-            for (udir, esc) in &w.uses {
-                if !esc {
-                    if let Some(m) = self.mods_by_dir.get(udir) {
-                        if !active_mods.iter().any(|x| x.dir == m.dir) {
-                            active_mods.push(m);
-                        }
+        for (old_m, rules) in &by_old {
+            if import_path == *old_m || import_path.starts_with(&format!("{old_m}/")) {
+                match Self::validate_replace_rules(old_m, rules) {
+                    Ok(target_rel) => {
+                        replaced_prefixes.insert(*old_m);
+                        let suffix = import_path
+                            .strip_prefix(old_m)
+                            .unwrap_or("")
+                            .trim_start_matches('/');
+                        let dir = if target_rel.is_empty() {
+                            suffix.to_string()
+                        } else if suffix.is_empty() {
+                            target_rel
+                        } else {
+                            format!("{target_rel}/{suffix}")
+                        };
+                        candidates.push((old_m.len(), dir, true));
+                    }
+                    Err(detail) => {
+                        return ImportPackageResolution::UnsupportedConfig {
+                            detail,
+                            potential_dirs: Vec::new(),
+                        };
                     }
                 }
             }
         }
-        let mut direct_cands = Vec::new();
-        for m in active_mods {
-            if !m.module_path.is_empty()
-                && (import_path == m.module_path
-                    || import_path.starts_with(&format!("{}/", m.module_path)))
+
+        for m in &active_mods {
+            if m.module_path.is_empty() || replaced_prefixes.contains(m.module_path.as_str()) {
+                continue;
+            }
+            if import_path == m.module_path
+                || import_path.starts_with(&format!("{}/", m.module_path))
             {
                 let suffix = import_path
                     .strip_prefix(&m.module_path)
@@ -487,10 +592,59 @@ impl GoWorkspaceModel {
                 } else {
                     format!("{}/{}", m.dir, suffix)
                 };
-                direct_cands.push((m.module_path.len(), dir));
+                // Submodule boundary: a parent module cannot own a directory inside a nested go.mod.
+                if self.nearest_mod_for_dir(&dir).map(|nm| nm.dir.as_str())
+                    == Some(m.dir.as_str())
+                {
+                    candidates.push((m.module_path.len(), dir, false));
+                }
             }
         }
-        (pick_best(direct_cands), None)
+
+        if candidates.is_empty() {
+            return ImportPackageResolution::ExternalOrMissing {
+                potential_dirs: Vec::new(),
+            };
+        }
+
+        let mut all_dirs_set: BTreeSet<String> = BTreeSet::new();
+        for (_, d, _) in &candidates {
+            all_dirs_set.insert(d.clone());
+        }
+        let all_potential_dirs: Vec<String> = all_dirs_set.into_iter().collect();
+
+        let mut populated_by_dir: BTreeMap<String, usize> = BTreeMap::new();
+        for (plen, d, _) in &candidates {
+            if !catalog.imported_package_files(d).is_empty() {
+                let entry = populated_by_dir.entry(d.clone()).or_insert(*plen);
+                *entry = (*entry).max(*plen);
+            }
+        }
+
+        if populated_by_dir.is_empty() {
+            return ImportPackageResolution::ExternalOrMissing {
+                potential_dirs: all_potential_dirs,
+            };
+        }
+        if populated_by_dir.len() == 1 {
+            let dir = populated_by_dir.keys().next().unwrap().clone();
+            let competing_potential_dirs = all_potential_dirs
+                .into_iter()
+                .filter(|d| d != &dir)
+                .collect();
+            return ImportPackageResolution::Unique {
+                dir,
+                competing_potential_dirs,
+            };
+        }
+
+        // Multiple distinct populated provider directories -> check longest-prefix vs true multi-provider ambiguity.
+        // If two distinct modules both provide the package, report AmbiguousProviders (D01).
+        let populated_dirs: Vec<String> = populated_by_dir.keys().cloned().collect();
+        ImportPackageResolution::AmbiguousProviders {
+            candidates: populated_dirs,
+            all_potential_dirs,
+        }
     }
 
     fn import_aliases_for_dir(&self, target_dir: &str) -> Vec<String> {
@@ -638,8 +792,17 @@ fn compute_go_resolution_fp(ext: &GoFileExtraction, manifest_fp: &str) -> String
     }
     for s in &ext.symbols {
         rh.update(s.key.to_canonical_string().as_bytes());
-        rh.update(&[s.exported as u8, s.has_build_constraint as u8]);
+        rh.update(&[
+            s.exported as u8,
+            s.has_build_constraint as u8,
+            s.receiver_is_pointer as u8,
+        ]);
         rh.update(s.return_type.as_deref().unwrap_or("").as_bytes());
+    }
+    for sf in &ext.struct_fields {
+        rh.update(sf.struct_name.as_bytes());
+        rh.update(sf.field_name.as_bytes());
+        rh.update(sf.type_expr.as_bytes());
     }
     for e in &ext.embeds {
         rh.update(e.owner_name.as_bytes());
@@ -684,8 +847,123 @@ fn build_go_parsed_file(
 #[allow(clippy::large_enum_variant)]
 enum LookupResult {
     Unique(GoSymbol),
-    Ambiguous(Vec<String>),
+    Ambiguous(Vec<GoSymbol>),
     NotFound,
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedImportAlias {
+    Unique {
+        imp_path: String,
+        target_dir: String,
+        files: Vec<String>,
+    },
+    Ambiguous {
+        candidates: Vec<String>,
+    },
+    UnsupportedConfig {
+        detail: String,
+    },
+    External {
+        imp_path: String,
+    },
+}
+
+fn is_go_type_kind(kind: &str) -> bool {
+    matches!(kind, "struct" | "interface" | "type" | "type_alias")
+}
+
+fn is_symbol_available_to_caller(caller_rel: &str, sym: &GoSymbol) -> bool {
+    !sym.has_build_constraint || sym.key.rel_path == caller_rel
+}
+
+fn resolve_file_import_aliases(
+    pf: &GoParsedFile,
+    catalog: &GoPackageCatalog,
+    ws_model: &GoWorkspaceModel,
+) -> BTreeMap<String, ResolvedImportAlias> {
+    let caller_dir = go_dir_of(&pf.extraction.rel_path);
+    let mut out: BTreeMap<String, ResolvedImportAlias> = BTreeMap::new();
+    for imp in &pf.extraction.imports {
+        if imp.is_dot || imp.is_blank {
+            continue;
+        }
+        let default_alias = imp
+            .alias
+            .clone()
+            .unwrap_or_else(|| imp.path.rsplit('/').next().unwrap_or(&imp.path).to_string());
+        let next = match ws_model.resolve_import_package(&caller_dir, &imp.path, catalog) {
+            ImportPackageResolution::UnsupportedConfig { detail, .. } => {
+                (default_alias, ResolvedImportAlias::UnsupportedConfig { detail })
+            }
+            ImportPackageResolution::AmbiguousProviders { candidates, .. } => {
+                (default_alias, ResolvedImportAlias::Ambiguous { candidates })
+            }
+            ImportPackageResolution::ExternalOrMissing { .. } => (
+                default_alias,
+                ResolvedImportAlias::External {
+                    imp_path: imp.path.clone(),
+                },
+            ),
+            ImportPackageResolution::Unique { dir, .. } => {
+                let pkg_files = catalog.imported_package_files(&dir);
+                let distinct_pkgs: BTreeSet<&str> =
+                    pkg_files.iter().map(|(p, _)| p.as_str()).collect();
+                if distinct_pkgs.len() > 1 {
+                    let cands = distinct_pkgs
+                        .iter()
+                        .map(|p| format!("{dir} (package {p})"))
+                        .collect();
+                    (
+                        default_alias,
+                        ResolvedImportAlias::Ambiguous { candidates: cands },
+                    )
+                } else {
+                    let pkg_name = imp.alias.clone().unwrap_or_else(|| {
+                        (*distinct_pkgs.iter().next().unwrap()).to_string()
+                    });
+                    let files: Vec<String> = pkg_files.into_iter().map(|(_, f)| f).collect();
+                    (
+                        pkg_name,
+                        ResolvedImportAlias::Unique {
+                            imp_path: imp.path.clone(),
+                            target_dir: dir,
+                            files,
+                        },
+                    )
+                }
+            }
+        };
+        let (alias_key, val) = next;
+        match out.get_mut(&alias_key) {
+            None => {
+                out.insert(alias_key, val);
+            }
+            Some(existing) => {
+                let mut cands = Vec::new();
+                match existing {
+                    ResolvedImportAlias::Unique { imp_path, .. }
+                    | ResolvedImportAlias::External { imp_path } => cands.push(imp_path.clone()),
+                    ResolvedImportAlias::Ambiguous { candidates } => {
+                        cands.extend(candidates.iter().cloned())
+                    }
+                    ResolvedImportAlias::UnsupportedConfig { detail } => cands.push(detail.clone()),
+                }
+                match &val {
+                    ResolvedImportAlias::Unique { imp_path, .. }
+                    | ResolvedImportAlias::External { imp_path } => cands.push(imp_path.clone()),
+                    ResolvedImportAlias::Ambiguous { candidates } => {
+                        cands.extend(candidates.iter().cloned())
+                    }
+                    ResolvedImportAlias::UnsupportedConfig { detail } => cands.push(detail.clone()),
+                }
+                cands.sort();
+                cands.dedup();
+                *existing = ResolvedImportAlias::Ambiguous { candidates: cands };
+            }
+        }
+    }
+    out
 }
 
 fn resolve_named_symbol_in_files(
@@ -712,130 +990,286 @@ fn resolve_named_symbol_in_files(
     match matches.len() {
         0 => LookupResult::NotFound,
         1 => LookupResult::Unique(matches.into_iter().next().unwrap()),
-        _ => LookupResult::Ambiguous(
-            matches
-                .into_iter()
-                .map(|s| s.key.to_canonical_string())
-                .collect(),
-        ),
+        _ => LookupResult::Ambiguous(matches),
     }
 }
 
+#[derive(Debug, Clone)]
+enum IncompletePromotedCause {
+    ExternalModule,
+    UnsupportedConfig(String),
+    Ambiguous(Vec<String>),
+    Dynamic,
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+enum PromotedLookupResult {
+    Unique(GoSymbol),
+    Ambiguous(Vec<String>),
+    UnavailableBuild(String, Vec<String>),
+    Incomplete(IncompletePromotedCause, Vec<String>),
+    NotFound,
+}
+
+const MAX_EMBED_DEPTH: usize = 16;
+
 /// Resolve a promoted method across embedded struct/interface DAG WITHOUT deduplicating targets
-/// before assessing multi-path ambiguity (diamond embedding must remain AmbiguousTarget!).
+/// before assessing multi-path ambiguity (diamond embedding must remain AmbiguousTarget!),
+/// using each embedding declaration file's own import table, per-path cycle detection, D03
+/// availability checks, and D06 non-fabrication on bounded/incomplete traversal.
 #[allow(clippy::too_many_arguments)]
 fn resolve_promoted_method(
+    caller_rel: &str,
+    caller_dir: &str,
     owner_dir: &str,
     owner_pkg_files: &[String],
     owner_type: &str,
     method_name: &str,
-    exported_only: bool,
+    initial_has_ptr: bool,
+    enforce_method_set: bool,
     parsed_files: &BTreeMap<String, GoParsedFile>,
     catalog: &GoPackageCatalog,
     ws_model: &GoWorkspaceModel,
-    imports_by_alias: &BTreeMap<String, Vec<String>>,
-) -> LookupResult {
-    // BFS by depth; track distinct paths `(dir, pkg_files, type_name, path_sig)`
-    let mut queue: std::collections::VecDeque<(usize, String, Vec<String>, String, String)> =
-        std::collections::VecDeque::new();
-    let mut visited_in_path: BTreeSet<String> = BTreeSet::new();
+) -> PromotedLookupResult {
+    #[derive(Clone)]
+    struct Frame {
+        depth: usize,
+        cur_dir: String,
+        cur_files: Vec<String>,
+        cur_type: String,
+        has_ptr: bool,
+        path_sig: String,
+        ancestry: Vec<(String, String)>,
+    }
+
+    let mut queue: std::collections::VecDeque<Frame> = std::collections::VecDeque::new();
     let mut found_at_depth: Option<usize> = None;
     let mut paths_found: Vec<(String, GoSymbol)> = Vec::new();
+    let mut incomplete_at_depth: Option<(usize, IncompletePromotedCause)> = None;
+    let mut touched_files: Vec<String> = Vec::new();
+    let mut record_incomplete = |depth: usize, cause: IncompletePromotedCause| {
+        if incomplete_at_depth
+            .as_ref()
+            .is_none_or(|(d, _)| depth < *d)
+        {
+            incomplete_at_depth = Some((depth, cause));
+        }
+    };
 
-    queue.push_back((
-        0,
-        owner_dir.to_string(),
-        owner_pkg_files.to_vec(),
-        owner_type.to_string(),
-        owner_type.to_string(),
-    ));
+    queue.push_back(Frame {
+        depth: 0,
+        cur_dir: owner_dir.to_string(),
+        cur_files: owner_pkg_files.to_vec(),
+        cur_type: owner_type.to_string(),
+        has_ptr: initial_has_ptr,
+        path_sig: owner_type.to_string(),
+        ancestry: vec![(owner_dir.to_string(), owner_type.to_string())],
+    });
 
-    while let Some((depth, cur_dir, cur_files, cur_type, path_sig)) = queue.pop_front() {
+    while let Some(frame) = queue.pop_front() {
+        let depth = frame.depth;
         if let Some(fd) = found_at_depth {
             if depth > fd {
                 break;
             }
         }
-        if !visited_in_path.insert(path_sig.clone()) {
-            continue;
-        }
-        // Check direct method on cur_type
+        let exported_only = frame.cur_dir != caller_dir;
         match resolve_named_symbol_in_files(
-            &cur_files,
+            &frame.cur_files,
             parsed_files,
             method_name,
-            Some(&cur_type),
+            Some(&frame.cur_type),
             exported_only,
         ) {
             LookupResult::Unique(sym) => {
+                if enforce_method_set && sym.receiver_is_pointer && !frame.has_ptr {
+                    // Go method-set rule: a non-addressable value cannot call a pointer-receiver method;
+                    // a direct method at depth 0 also shadows embedded methods of the same name.
+                    if depth == 0 {
+                        return PromotedLookupResult::NotFound;
+                    }
+                    continue;
+                }
+                if !is_symbol_available_to_caller(caller_rel, &sym) {
+                    touched_files.push(sym.key.rel_path.clone());
+                    return PromotedLookupResult::UnavailableBuild(
+                        format!(
+                            "conditional build-constrained method '{}' requires build-tag evaluation",
+                            sym.key.to_canonical_string()
+                        ),
+                        touched_files,
+                    );
+                }
                 if depth > 0 {
                     found_at_depth = Some(depth);
-                    paths_found.push((path_sig.clone(), sym));
+                    paths_found.push((frame.path_sig.clone(), sym));
                 } else {
-                    return LookupResult::Unique(sym);
+                    return PromotedLookupResult::Unique(sym);
                 }
                 continue;
             }
-            LookupResult::Ambiguous(cands) => return LookupResult::Ambiguous(cands),
+            LookupResult::Ambiguous(syms) => {
+                let cands: Vec<String> = syms
+                    .iter()
+                    .map(|s| s.key.to_canonical_string())
+                    .collect();
+                for s in &syms {
+                    touched_files.push(s.key.rel_path.clone());
+                }
+                if syms.iter().any(|s| s.has_build_constraint) {
+                    return PromotedLookupResult::UnavailableBuild(
+                        format!(
+                            "conditional build-constrained method candidates for '{}.{}': {}",
+                            frame.cur_type,
+                            method_name,
+                            cands.join(", ")
+                        ),
+                        touched_files,
+                    );
+                }
+                return PromotedLookupResult::Ambiguous(cands);
+            }
             LookupResult::NotFound => {}
         }
 
-        // Enqueue embedded types of cur_type
-        for f in &cur_files {
+        if depth >= MAX_EMBED_DEPTH {
+            record_incomplete(depth + 1, IncompletePromotedCause::Dynamic);
+            continue;
+        }
+
+        for f in &frame.cur_files {
             let Some(pf) = parsed_files.get(f) else {
                 continue;
             };
+            let mut file_aliases_opt: Option<BTreeMap<String, ResolvedImportAlias>> = None;
             for emb in &pf.extraction.embeds {
-                if emb.owner_name != cur_type {
+                if emb.owner_name != frame.cur_type {
                     continue;
                 }
-                let Some(named) = extract_named_type_ref(&emb.embedded_type_expr) else {
+                let emb_ptr = emb.embedded_type_expr.trim().starts_with('*');
+                let Some(named) = extract_named_type_ref_allow_predeclared(&emb.embedded_type_expr)
+                else {
                     continue;
                 };
                 if let Some((pkg_alias, tname)) = named.split_once('.') {
-                    if let Some(imp_paths) = imports_by_alias.get(pkg_alias) {
-                        for imp_p in imp_paths {
-                            let (dirs, _) = ws_model.resolve_import_dirs(&cur_dir, imp_p);
-                            for d in dirs {
-                                for (_, kf) in catalog.imported_package_files(&d) {
-                                    let _ = kf;
-                                }
-                                let tgt_files: Vec<String> = catalog
-                                    .imported_package_files(&d)
-                                    .into_iter()
-                                    .map(|(_, kf)| kf)
-                                    .collect();
-                                if !tgt_files.is_empty() {
-                                    let next_sig = format!("{path_sig}->{imp_p}.{tname}");
-                                    queue.push_back((
+                    let aliases = file_aliases_opt
+                        .get_or_insert_with(|| resolve_file_import_aliases(pf, catalog, ws_model));
+                    match aliases.get(pkg_alias) {
+                        Some(ResolvedImportAlias::Unique {
+                            target_dir, files, ..
+                        }) => {
+                            if let LookupResult::Unique(emb_sym) = resolve_named_symbol_in_files(
+                                files,
+                                parsed_files,
+                                tname,
+                                None,
+                                target_dir != caller_dir,
+                            ) {
+                                if !is_symbol_available_to_caller(caller_rel, &emb_sym) {
+                                    touched_files.push(emb_sym.key.rel_path.clone());
+                                    record_incomplete(
                                         depth + 1,
-                                        d,
-                                        tgt_files,
-                                        tname.to_string(),
-                                        next_sig,
-                                    ));
+                                        IncompletePromotedCause::UnsupportedConfig(format!(
+                                            "conditional build-constrained embedded type '{}' requires build-tag evaluation",
+                                            emb_sym.key.to_canonical_string()
+                                        )),
+                                    );
+                                    continue;
                                 }
                             }
+                            let key = (target_dir.clone(), tname.to_string());
+                            if frame.ancestry.contains(&key) {
+                                continue;
+                            }
+                            let mut next_ancestry = frame.ancestry.clone();
+                            next_ancestry.push(key);
+                            queue.push_back(Frame {
+                                depth: depth + 1,
+                                cur_dir: target_dir.clone(),
+                                cur_files: files.clone(),
+                                cur_type: tname.to_string(),
+                                has_ptr: frame.has_ptr || emb_ptr,
+                                path_sig: format!("{}->{}.{}", frame.path_sig, target_dir, tname),
+                                ancestry: next_ancestry,
+                            });
+                        }
+                        Some(ResolvedImportAlias::External { .. }) => {
+                            record_incomplete(depth + 1, IncompletePromotedCause::ExternalModule);
+                        }
+                        Some(ResolvedImportAlias::UnsupportedConfig { detail }) => {
+                            record_incomplete(
+                                depth + 1,
+                                IncompletePromotedCause::UnsupportedConfig(detail.clone()),
+                            );
+                        }
+                        Some(ResolvedImportAlias::Ambiguous { candidates }) => {
+                            record_incomplete(
+                                depth + 1,
+                                IncompletePromotedCause::Ambiguous(candidates.clone()),
+                            );
+                        }
+                        None => {
+                            record_incomplete(depth + 1, IncompletePromotedCause::Dynamic);
                         }
                     }
                 } else {
-                    let next_sig = format!("{path_sig}->{named}");
-                    queue.push_back((
-                        depth + 1,
-                        cur_dir.clone(),
-                        cur_files.clone(),
-                        named,
-                        next_sig,
-                    ));
+                    if let LookupResult::Unique(emb_sym) = resolve_named_symbol_in_files(
+                        &frame.cur_files,
+                        parsed_files,
+                        &named,
+                        None,
+                        false,
+                    ) {
+                        if !is_symbol_available_to_caller(caller_rel, &emb_sym) {
+                            touched_files.push(emb_sym.key.rel_path.clone());
+                            record_incomplete(
+                                depth + 1,
+                                IncompletePromotedCause::UnsupportedConfig(format!(
+                                    "conditional build-constrained embedded type '{}' requires build-tag evaluation",
+                                    emb_sym.key.to_canonical_string()
+                                )),
+                            );
+                            continue;
+                        }
+                    }
+                    let key = (frame.cur_dir.clone(), named.clone());
+                    if frame.ancestry.contains(&key) {
+                        continue;
+                    }
+                    let mut next_ancestry = frame.ancestry.clone();
+                    next_ancestry.push(key);
+                    queue.push_back(Frame {
+                        depth: depth + 1,
+                        cur_dir: frame.cur_dir.clone(),
+                        cur_files: frame.cur_files.clone(),
+                        cur_type: named.clone(),
+                        has_ptr: frame.has_ptr || emb_ptr,
+                        path_sig: format!("{}->{}", frame.path_sig, named),
+                        ancestry: next_ancestry,
+                    });
                 }
             }
         }
     }
 
     match paths_found.len() {
-        0 => LookupResult::NotFound,
-        1 => LookupResult::Unique(paths_found.into_iter().next().unwrap().1),
-        _ => LookupResult::Ambiguous(
+        0 => {
+            if let Some((_, cause)) = incomplete_at_depth {
+                PromotedLookupResult::Incomplete(cause, touched_files)
+            } else {
+                PromotedLookupResult::NotFound
+            }
+        }
+        1 => {
+            if let Some((inc_depth, cause)) = incomplete_at_depth {
+                if inc_depth <= found_at_depth.unwrap_or(usize::MAX) {
+                    return PromotedLookupResult::Incomplete(cause, touched_files);
+                }
+            }
+            PromotedLookupResult::Unique(paths_found.into_iter().next().unwrap().1)
+        }
+        _ => PromotedLookupResult::Ambiguous(
             paths_found
                 .into_iter()
                 .map(|(ps, s)| format!("{ps}:{}", s.key.to_canonical_string()))
@@ -852,49 +1286,151 @@ enum LocalBindingKind {
 }
 
 #[derive(Debug, Clone)]
+enum LocalTypeState {
+    Resolved {
+        files: Vec<String>,
+        type_name: String,
+        dir: String,
+    },
+    ExternalModule,
+    BlockedConfig(String),
+    AmbiguousImport(Vec<String>),
+    UnavailableBuild(String, Vec<String>),
+    DynamicOrUnknown,
+}
+
+#[derive(Debug, Clone)]
 struct LocalBinding {
     #[allow(dead_code)]
     kind: LocalBindingKind,
-    resolved_type: Option<(Vec<String>, String, bool)>, // (pkg_files, base_type, exported_only)
+    type_state: LocalTypeState,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_type_ref_target(
+    caller_rel: &str,
     type_expr: &str,
     same_pkg_files: &[String],
     caller_dir: &str,
     parsed_files: &BTreeMap<String, GoParsedFile>,
     catalog: &GoPackageCatalog,
-    ws_model: &GoWorkspaceModel,
-    imports_by_alias: &BTreeMap<String, Vec<String>>,
+    import_aliases: &BTreeMap<String, ResolvedImportAlias>,
     dot_import_dirs: &[String],
-) -> Option<(Vec<String>, String, bool)> {
-    let named = extract_named_type_ref(type_expr)?;
+) -> LocalTypeState {
+    let Some(named) = extract_named_type_ref_allow_predeclared(type_expr) else {
+        return LocalTypeState::DynamicOrUnknown;
+    };
     if let Some((alias, tname)) = named.split_once('.') {
-        let imp_paths = imports_by_alias.get(alias)?;
-        if imp_paths.len() != 1 {
-            return None;
-        }
-        let (dirs, err) = ws_model.resolve_import_dirs(caller_dir, &imp_paths[0]);
-        if err.is_some() || dirs.len() != 1 {
-            return None;
-        }
-        let files: Vec<String> = catalog
-            .imported_package_files(&dirs[0])
-            .into_iter()
-            .map(|(_, f)| f)
-            .collect();
-        if files.is_empty() {
-            return None;
-        }
-        let _ = parsed_files;
-        return Some((files, tname.to_string(), true));
+        return match import_aliases.get(alias) {
+            Some(ResolvedImportAlias::Unique {
+                target_dir, files, ..
+            }) => {
+                match resolve_named_symbol_in_files(files, parsed_files, tname, None, true) {
+                    LookupResult::Unique(sym) => {
+                        if !is_symbol_available_to_caller(caller_rel, &sym) {
+                            return LocalTypeState::UnavailableBuild(
+                                format!(
+                                    "conditional build-constrained type '{}' requires build-tag evaluation",
+                                    sym.key.to_canonical_string()
+                                ),
+                                vec![sym.key.rel_path.clone()],
+                            );
+                        }
+                    }
+                    LookupResult::Ambiguous(syms) => {
+                        let mut cands: Vec<String> =
+                            syms.iter().map(|s| s.key.to_canonical_string()).collect();
+                        cands.sort();
+                        cands.dedup();
+                        let files_t: Vec<String> =
+                            syms.iter().map(|s| s.key.rel_path.clone()).collect();
+                        if syms.iter().any(|s| s.has_build_constraint) {
+                            return LocalTypeState::UnavailableBuild(
+                                format!(
+                                    "conditional build-constrained type candidates for '{named}': {}",
+                                    cands.join(", ")
+                                ),
+                                files_t,
+                            );
+                        }
+                        return LocalTypeState::AmbiguousImport(cands);
+                    }
+                    LookupResult::NotFound => {}
+                }
+                LocalTypeState::Resolved {
+                    files: files.clone(),
+                    type_name: tname.to_string(),
+                    dir: target_dir.clone(),
+                }
+            }
+            Some(ResolvedImportAlias::External { .. }) => LocalTypeState::ExternalModule,
+            Some(ResolvedImportAlias::UnsupportedConfig { detail }) => {
+                LocalTypeState::BlockedConfig(detail.clone())
+            }
+            Some(ResolvedImportAlias::Ambiguous { candidates }) => {
+                LocalTypeState::AmbiguousImport(candidates.clone())
+            }
+            None => LocalTypeState::DynamicOrUnknown,
+        };
     }
-    if matches!(
-        resolve_named_symbol_in_files(same_pkg_files, parsed_files, &named, None, false),
-        LookupResult::Unique(_)
-    ) {
-        return Some((same_pkg_files.to_vec(), named, false));
+    if is_go_builtin_type_name(&named) && !import_aliases.contains_key(&named) {
+        if let LookupResult::Unique(sym) =
+            resolve_named_symbol_in_files(same_pkg_files, parsed_files, &named, None, false)
+        {
+            if is_go_type_kind(&sym.kind) {
+                if !is_symbol_available_to_caller(caller_rel, &sym) {
+                    return LocalTypeState::UnavailableBuild(
+                        format!(
+                            "conditional build-constrained type '{}' requires build-tag evaluation",
+                            sym.key.to_canonical_string()
+                        ),
+                        vec![sym.key.rel_path.clone()],
+                    );
+                }
+                return LocalTypeState::Resolved {
+                    files: same_pkg_files.to_vec(),
+                    type_name: named,
+                    dir: caller_dir.to_string(),
+                };
+            }
+        }
+        return LocalTypeState::DynamicOrUnknown;
+    }
+    match resolve_named_symbol_in_files(same_pkg_files, parsed_files, &named, None, false) {
+        LookupResult::Unique(sym) if is_go_type_kind(&sym.kind) => {
+            if !is_symbol_available_to_caller(caller_rel, &sym) {
+                return LocalTypeState::UnavailableBuild(
+                    format!(
+                        "conditional build-constrained type '{}' requires build-tag evaluation",
+                        sym.key.to_canonical_string()
+                    ),
+                    vec![sym.key.rel_path.clone()],
+                );
+            }
+            return LocalTypeState::Resolved {
+                files: same_pkg_files.to_vec(),
+                type_name: named,
+                dir: caller_dir.to_string(),
+            };
+        }
+        LookupResult::Ambiguous(syms) => {
+            let mut cands: Vec<String> =
+                syms.iter().map(|s| s.key.to_canonical_string()).collect();
+            cands.sort();
+            cands.dedup();
+            let files_t: Vec<String> = syms.iter().map(|s| s.key.rel_path.clone()).collect();
+            if syms.iter().any(|s| s.has_build_constraint) {
+                return LocalTypeState::UnavailableBuild(
+                    format!(
+                        "conditional build-constrained type candidates for '{named}': {}",
+                        cands.join(", ")
+                    ),
+                    files_t,
+                );
+            }
+            return LocalTypeState::AmbiguousImport(cands);
+        }
+        _ => {}
     }
     for d in dot_import_dirs {
         let files: Vec<String> = catalog
@@ -902,14 +1438,44 @@ fn resolve_type_ref_target(
             .into_iter()
             .map(|(_, f)| f)
             .collect();
-        if matches!(
-            resolve_named_symbol_in_files(&files, parsed_files, &named, None, true),
-            LookupResult::Unique(_)
-        ) {
-            return Some((files, named, true));
+        match resolve_named_symbol_in_files(&files, parsed_files, &named, None, true) {
+            LookupResult::Unique(sym) if is_go_type_kind(&sym.kind) => {
+                if !is_symbol_available_to_caller(caller_rel, &sym) {
+                    return LocalTypeState::UnavailableBuild(
+                        format!(
+                            "conditional build-constrained type '{}' requires build-tag evaluation",
+                            sym.key.to_canonical_string()
+                        ),
+                        vec![sym.key.rel_path.clone()],
+                    );
+                }
+                return LocalTypeState::Resolved {
+                    files,
+                    type_name: named,
+                    dir: d.clone(),
+                };
+            }
+            LookupResult::Ambiguous(syms) => {
+                let mut cands: Vec<String> =
+                    syms.iter().map(|s| s.key.to_canonical_string()).collect();
+                cands.sort();
+                cands.dedup();
+                let files_t: Vec<String> = syms.iter().map(|s| s.key.rel_path.clone()).collect();
+                if syms.iter().any(|s| s.has_build_constraint) {
+                    return LocalTypeState::UnavailableBuild(
+                        format!(
+                            "conditional build-constrained type candidates for '{named}': {}",
+                            cands.join(", ")
+                        ),
+                        files_t,
+                    );
+                }
+                return LocalTypeState::AmbiguousImport(cands);
+            }
+            _ => {}
         }
     }
-    None
+    LocalTypeState::DynamicOrUnknown
 }
 
 fn resolve_single_go_file(
@@ -929,7 +1495,7 @@ fn resolve_single_go_file(
     let mut forward_file_deps: BTreeSet<String> = BTreeSet::new();
     let mut unresolved_waiters: BTreeSet<String> = BTreeSet::new();
     let mut probed_targets: Vec<ProbedTarget> = Vec::new();
-    let mut approx = ext.parse_status != GoParseStatus::Ok || ext.build_meta.has_build_constraint;
+    let mut approx = ext.parse_status != GoParseStatus::Ok;
 
     // 1. Canonical module node `<rel_path>::<module>#module`
     let mod_key = format!("{rel}::<module>#module");
@@ -979,10 +1545,8 @@ fn resolve_single_go_file(
         }
     }
 
-    // 3. Resolve imports
-    let mut imports_by_alias: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut external_import_aliases: BTreeMap<String, String> = BTreeMap::new();
-    let mut blocked_import_aliases: BTreeMap<String, String> = BTreeMap::new();
+    // 3. Resolve imports using unified per-alias state and actual package-provider resolution
+    let mut import_aliases: BTreeMap<String, ResolvedImportAlias> = BTreeMap::new();
     let mut dot_import_dirs: Vec<String> = Vec::new();
     let mut has_wildcard_import = false;
 
@@ -995,191 +1559,311 @@ fn resolve_single_go_file(
             .alias
             .clone()
             .unwrap_or_else(|| imp.path.rsplit('/').next().unwrap_or(&imp.path).to_string());
-        let (dirs, err_detail) = ws_model.resolve_import_dirs(&caller_dir, &imp.path);
-        if let Some(detail) = err_detail {
-            approx = true;
-            if !imp.is_blank && !imp.is_dot {
-                blocked_import_aliases.insert(default_alias, detail.clone());
+        let mut insert_alias = |alias_key: String, val: ResolvedImportAlias| {
+            if imp.is_blank || imp.is_dot {
+                return;
             }
-            unresolved.push(UnresolvedReference {
-                file: rel.clone(),
-                enclosing_symbol: None,
-                line: imp.line,
-                kind: UnresolvedRefKind::Import,
-                raw_target: imp.path.clone(),
-                reason: UnresolvedRefReason::UnsupportedBuildConfig { detail },
-            });
-            continue;
-        }
-        if dirs.len() > 1 {
-            approx = true;
-            if !imp.is_blank && !imp.is_dot {
-                blocked_import_aliases.insert(
-                    default_alias,
-                    format!("ambiguous import dirs: {}", dirs.join(", ")),
-                );
-            }
-            unresolved.push(UnresolvedReference {
-                file: rel.clone(),
-                enclosing_symbol: None,
-                line: imp.line,
-                kind: UnresolvedRefKind::Import,
-                raw_target: imp.path.clone(),
-                reason: UnresolvedRefReason::AmbiguousTarget { candidates: dirs },
-            });
-            continue;
-        }
-        if dirs.is_empty() {
-            unresolved_waiters.insert(format!("go:pkg:{}", imp.path));
-            if !imp.is_blank && !imp.is_dot {
-                external_import_aliases.insert(default_alias, imp.path.clone());
-            }
-            if imp.is_dot {
-                unresolved.push(UnresolvedReference {
-                    file: rel.clone(),
-                    enclosing_symbol: None,
-                    line: imp.line,
-                    kind: UnresolvedRefKind::Import,
-                    raw_target: imp.path.clone(),
-                    reason: UnresolvedRefReason::WildcardSourceUnavailable,
-                });
-            } else {
-                unresolved.push(UnresolvedReference {
-                    file: rel.clone(),
-                    enclosing_symbol: None,
-                    line: imp.line,
-                    kind: UnresolvedRefKind::Import,
-                    raw_target: imp.path.clone(),
-                    reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
-            }
-            probed_targets.push(ProbedTarget {
-                specifier: imp.path.clone(),
-                probed_rel_path: imp.path.clone(),
-                outcome: ProbeOutcome::Negative,
-            });
-            continue;
-        }
-
-        let target_dir = &dirs[0];
-        let pkg_files = catalog.imported_package_files(target_dir);
-        if pkg_files.is_empty() {
-            unresolved_waiters.insert(format!("go:pkg:{}", imp.path));
-            unresolved_waiters.insert(format!("go:pkg_dir:{target_dir}"));
-            if imp.is_dot {
-                dot_import_dirs.push(target_dir.clone());
-                unresolved.push(UnresolvedReference {
-                    file: rel.clone(),
-                    enclosing_symbol: None,
-                    line: imp.line,
-                    kind: UnresolvedRefKind::Import,
-                    raw_target: imp.path.clone(),
-                    reason: UnresolvedRefReason::WildcardSourceUnavailable,
-                });
-            } else {
-                if !imp.is_blank {
-                    external_import_aliases.insert(default_alias, imp.path.clone());
+            match import_aliases.get_mut(&alias_key) {
+                None => {
+                    import_aliases.insert(alias_key, val);
                 }
-                unresolved.push(UnresolvedReference {
-                    file: rel.clone(),
-                    enclosing_symbol: None,
-                    line: imp.line,
-                    kind: UnresolvedRefKind::Import,
-                    raw_target: imp.path.clone(),
-                    reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
+                Some(existing) => {
+                    let mut cands = Vec::new();
+                    match existing {
+                        ResolvedImportAlias::Unique { imp_path, .. }
+                        | ResolvedImportAlias::External { imp_path } => {
+                            cands.push(imp_path.clone())
+                        }
+                        ResolvedImportAlias::Ambiguous { candidates } => {
+                            cands.extend(candidates.iter().cloned())
+                        }
+                        ResolvedImportAlias::UnsupportedConfig { detail } => {
+                            cands.push(detail.clone())
+                        }
+                    }
+                    match &val {
+                        ResolvedImportAlias::Unique { imp_path, .. }
+                        | ResolvedImportAlias::External { imp_path } => {
+                            cands.push(imp_path.clone())
+                        }
+                        ResolvedImportAlias::Ambiguous { candidates } => {
+                            cands.extend(candidates.iter().cloned())
+                        }
+                        ResolvedImportAlias::UnsupportedConfig { detail } => {
+                            cands.push(detail.clone())
+                        }
+                    }
+                    cands.sort();
+                    cands.dedup();
+                    *existing = ResolvedImportAlias::Ambiguous { candidates: cands };
+                }
             }
-            continue;
-        }
-
-        let distinct_pkgs: BTreeSet<&str> = pkg_files.iter().map(|(p, _)| p.as_str()).collect();
-        if distinct_pkgs.len() > 1 {
-            approx = true;
-            let cands: Vec<String> = distinct_pkgs
-                .iter()
-                .map(|p| format!("{target_dir} (package {p})"))
-                .collect();
-            if !imp.is_blank && !imp.is_dot {
-                blocked_import_aliases.insert(
-                    default_alias,
-                    format!("multiple packages in '{target_dir}'"),
-                );
-            }
-            unresolved.push(UnresolvedReference {
-                file: rel.clone(),
-                enclosing_symbol: None,
-                line: imp.line,
-                kind: UnresolvedRefKind::Import,
-                raw_target: imp.path.clone(),
-                reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-            });
-            continue;
-        }
-        let pkg_name = if let Some(ref al) = imp.alias {
-            al.clone()
-        } else {
-            (*distinct_pkgs.iter().next().unwrap()).to_string()
         };
 
-        if imp.is_dot {
-            dot_import_dirs.push(target_dir.clone());
-        } else if !imp.is_blank {
-            imports_by_alias
-                .entry(pkg_name)
-                .or_default()
-                .push(imp.path.clone());
-        }
-
-        for (_, tf) in &pkg_files {
-            if tf != rel {
-                forward_file_deps.insert(tf.clone());
+        match ws_model.resolve_import_package(&caller_dir, &imp.path, catalog) {
+            ImportPackageResolution::UnsupportedConfig {
+                detail,
+                potential_dirs,
+            } => {
+                approx = true;
+                for pd in &potential_dirs {
+                    unresolved_waiters.insert(format!("go:pkg_dir:{pd}"));
+                    for (_, tf) in catalog.imported_package_files(pd) {
+                        if tf != *rel {
+                            forward_file_deps.insert(tf);
+                        }
+                    }
+                }
+                unresolved_waiters.insert(format!("go:pkg:{}", imp.path));
+                insert_alias(
+                    default_alias,
+                    ResolvedImportAlias::UnsupportedConfig {
+                        detail: detail.clone(),
+                    },
+                );
+                unresolved.push(UnresolvedReference {
+                    file: rel.clone(),
+                    enclosing_symbol: None,
+                    line: imp.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: imp.path.clone(),
+                    reason: UnresolvedRefReason::UnsupportedBuildConfig { detail },
+                });
             }
-        }
-        if let Some((_, rep_tf)) = pkg_files.first() {
-            let prov_kind = if imp.is_dot {
-                EdgeProvenanceKind::WildcardImportResolution
-            } else {
-                EdgeProvenanceKind::ExplicitImportModule
-            };
-            edges.push(IrEdge::new(
-                mod_key.clone(),
-                format!("{rep_tf}::<module>#module"),
-                RelationKind::ImportsFrom,
-                prov_kind,
-                rel.clone(),
-                imp.line,
-                vec![format!("go_import:{}", imp.path)],
-            ));
-            probed_targets.push(ProbedTarget {
-                specifier: imp.path.clone(),
-                probed_rel_path: rep_tf.clone(),
-                outcome: ProbeOutcome::Positive,
-            });
+            ImportPackageResolution::AmbiguousProviders {
+                candidates,
+                all_potential_dirs,
+            } => {
+                approx = true;
+                for pd in &all_potential_dirs {
+                    unresolved_waiters.insert(format!("go:pkg_dir:{pd}"));
+                    for (_, tf) in catalog.imported_package_files(pd) {
+                        if tf != *rel {
+                            forward_file_deps.insert(tf);
+                        }
+                    }
+                }
+                unresolved_waiters.insert(format!("go:pkg:{}", imp.path));
+                insert_alias(
+                    default_alias,
+                    ResolvedImportAlias::Ambiguous {
+                        candidates: candidates.clone(),
+                    },
+                );
+                unresolved.push(UnresolvedReference {
+                    file: rel.clone(),
+                    enclosing_symbol: None,
+                    line: imp.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: imp.path.clone(),
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates },
+                });
+            }
+            ImportPackageResolution::ExternalOrMissing { potential_dirs } => {
+                unresolved_waiters.insert(format!("go:pkg:{}", imp.path));
+                for pd in &potential_dirs {
+                    unresolved_waiters.insert(format!("go:pkg_dir:{pd}"));
+                }
+                insert_alias(
+                    default_alias,
+                    ResolvedImportAlias::External {
+                        imp_path: imp.path.clone(),
+                    },
+                );
+                if imp.is_dot {
+                    unresolved.push(UnresolvedReference {
+                        file: rel.clone(),
+                        enclosing_symbol: None,
+                        line: imp.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: imp.path.clone(),
+                        reason: UnresolvedRefReason::WildcardSourceUnavailable,
+                    });
+                } else {
+                    unresolved.push(UnresolvedReference {
+                        file: rel.clone(),
+                        enclosing_symbol: None,
+                        line: imp.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: imp.path.clone(),
+                        reason: UnresolvedRefReason::ExternalOrMissingModule,
+                    });
+                }
+                probed_targets.push(ProbedTarget {
+                    specifier: imp.path.clone(),
+                    probed_rel_path: imp.path.clone(),
+                    outcome: ProbeOutcome::Negative,
+                });
+            }
+            ImportPackageResolution::Unique {
+                dir: target_dir,
+                competing_potential_dirs,
+            } => {
+                for pd in &competing_potential_dirs {
+                    unresolved_waiters.insert(format!("go:pkg_dir:{pd}"));
+                }
+                let pkg_files = catalog.imported_package_files(&target_dir);
+                let distinct_pkgs: BTreeSet<&str> =
+                    pkg_files.iter().map(|(p, _)| p.as_str()).collect();
+                if distinct_pkgs.len() > 1 {
+                    approx = true;
+                    let cands: Vec<String> = distinct_pkgs
+                        .iter()
+                        .map(|p| format!("{target_dir} (package {p})"))
+                        .collect();
+                    for (_, tf) in &pkg_files {
+                        if tf != rel {
+                            forward_file_deps.insert(tf.clone());
+                        }
+                    }
+                    insert_alias(
+                        default_alias,
+                        ResolvedImportAlias::Ambiguous {
+                            candidates: cands.clone(),
+                        },
+                    );
+                    unresolved.push(UnresolvedReference {
+                        file: rel.clone(),
+                        enclosing_symbol: None,
+                        line: imp.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: imp.path.clone(),
+                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                    });
+                    continue;
+                }
+                let pkg_name = if let Some(ref al) = imp.alias {
+                    al.clone()
+                } else {
+                    (*distinct_pkgs.iter().next().unwrap()).to_string()
+                };
+                let files: Vec<String> = pkg_files.iter().map(|(_, f)| f.clone()).collect();
+                if imp.is_dot {
+                    dot_import_dirs.push(target_dir.clone());
+                } else if !imp.is_blank {
+                    insert_alias(
+                        pkg_name,
+                        ResolvedImportAlias::Unique {
+                            imp_path: imp.path.clone(),
+                            target_dir: target_dir.clone(),
+                            files: files.clone(),
+                        },
+                    );
+                }
+
+                for (_, tf) in &pkg_files {
+                    if tf != rel {
+                        forward_file_deps.insert(tf.clone());
+                    }
+                }
+                if let Some((_, rep_tf)) = pkg_files.first() {
+                    let prov_kind = if imp.is_dot {
+                        EdgeProvenanceKind::WildcardImportResolution
+                    } else {
+                        EdgeProvenanceKind::ExplicitImportModule
+                    };
+                    edges.push(IrEdge::new(
+                        mod_key.clone(),
+                        format!("{rep_tf}::<module>#module"),
+                        RelationKind::ImportsFrom,
+                        prov_kind,
+                        rel.clone(),
+                        imp.line,
+                        vec![format!("go_import:{}", imp.path)],
+                    ));
+                    probed_targets.push(ProbedTarget {
+                        specifier: imp.path.clone(),
+                        probed_rel_path: rep_tf.clone(),
+                        outcome: ProbeOutcome::Positive,
+                    });
+                }
+            }
         }
     }
 
-    // Helper closure for checking build-variant conservatism
-    fn record_target_build_provenance(
-        ext: &GoFileExtraction,
-        rel: &str,
-        tgt: &GoSymbol,
-        ev: &mut Vec<String>,
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ambiguous_symbols_unresolved(
+        caller_rel: &str,
+        enclosing: Option<&str>,
+        line: u32,
+        kind: UnresolvedRefKind,
+        raw_target: String,
+        syms: &[GoSymbol],
         approx: &mut bool,
+        forward_file_deps: &mut BTreeSet<String>,
+        unresolved: &mut Vec<UnresolvedReference>,
     ) {
-        if tgt.has_build_constraint && (!ext.build_meta.has_build_constraint || tgt.key.rel_path != rel) {
-            *approx = true;
-            ev.push(format!("build_variant_target:{}", tgt.key.rel_path));
+        *approx = true;
+        let mut cands: Vec<String> = Vec::with_capacity(syms.len());
+        for s in syms {
+            if s.key.rel_path != caller_rel {
+                forward_file_deps.insert(s.key.rel_path.clone());
+            }
+            cands.push(s.key.to_canonical_string());
         }
+        cands.sort();
+        cands.dedup();
+        let reason = if syms.iter().any(|s| s.has_build_constraint) {
+            UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!(
+                    "conditional build-constrained candidates for '{}': {}",
+                    raw_target,
+                    cands.join(", ")
+                ),
+            }
+        } else {
+            UnresolvedRefReason::AmbiguousTarget { candidates: cands }
+        };
+        unresolved.push(UnresolvedReference {
+            file: caller_rel.to_string(),
+            enclosing_symbol: enclosing.map(str::to_string),
+            line,
+            kind,
+            raw_target,
+            reason,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_symbol_availability_or_withhold(
+        caller_rel: &str,
+        enclosing: Option<&str>,
+        line: u32,
+        kind: UnresolvedRefKind,
+        raw_target: &str,
+        tgt: &GoSymbol,
+        approx: &mut bool,
+        forward_file_deps: &mut BTreeSet<String>,
+        unresolved: &mut Vec<UnresolvedReference>,
+    ) -> bool {
+        if tgt.key.rel_path != caller_rel {
+            forward_file_deps.insert(tgt.key.rel_path.clone());
+        }
+        if is_symbol_available_to_caller(caller_rel, tgt) {
+            return true;
+        }
+        *approx = true;
+        unresolved.push(UnresolvedReference {
+            file: caller_rel.to_string(),
+            enclosing_symbol: enclosing.map(str::to_string),
+            line,
+            kind,
+            raw_target: raw_target.to_string(),
+            reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: format!(
+                    "conditional build-constrained target '{}' requires build-tag evaluation",
+                    tgt.key.to_canonical_string()
+                ),
+            },
+        });
+        false
     }
 
     struct ResolveTypeCtx<'a> {
         rel: &'a str,
-        caller_dir: &'a str,
-        imports_by_alias: &'a BTreeMap<String, Vec<String>>,
-        blocked_import_aliases: &'a BTreeMap<String, String>,
+        import_aliases: &'a BTreeMap<String, ResolvedImportAlias>,
         dot_import_dirs: &'a [String],
         same_pkg_files: &'a [String],
-        ws_model: &'a GoWorkspaceModel,
         catalog: &'a GoPackageCatalog,
         parsed_files: &'a BTreeMap<String, GoParsedFile>,
     }
@@ -1193,100 +1877,160 @@ fn resolve_single_go_file(
         kind: UnresolvedRefKind,
         type_params: &BTreeSet<String>,
         local_type_shadows: &BTreeSet<String>,
+        local_value_shadows: &BTreeSet<String>,
         approx: &mut bool,
         forward_file_deps: &mut BTreeSet<String>,
         unresolved: &mut Vec<UnresolvedReference>,
         unresolved_waiters: &mut BTreeSet<String>,
     ) -> Option<GoSymbol> {
-        let named = extract_named_type_ref(type_expr)?;
-        if !named.contains('.') && (type_params.contains(&named) || local_type_shadows.contains(&named)) {
-            return None;
-        }
-        let mut imp_path_for_waiter: Option<String> = None;
-        let res = if let Some((alias, tname)) = named.split_once('.') {
-            if let Some(detail) = ctx.blocked_import_aliases.get(alias) {
-                *approx = true;
-                unresolved.push(UnresolvedReference {
-                    file: ctx.rel.to_string(),
-                    enclosing_symbol: enclosing.map(str::to_string),
-                    line,
-                    kind,
-                    raw_target: named,
-                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                        detail: detail.clone(),
-                    },
-                });
+        let named = extract_named_type_ref_allow_predeclared(type_expr)?;
+        if let Some((alias, tname)) = named.split_once('.') {
+            if local_value_shadows.contains(alias)
+                || local_type_shadows.contains(alias)
+                || type_params.contains(alias)
+            {
                 return None;
             }
-            let Some(imp_paths) = ctx.imports_by_alias.get(alias) else {
-                unresolved.push(UnresolvedReference {
-                    file: ctx.rel.to_string(),
-                    enclosing_symbol: enclosing.map(str::to_string),
-                    line,
-                    kind,
-                    raw_target: named,
-                    reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
-                return None;
+            let (imp_path, files) = match ctx.import_aliases.get(alias) {
+                Some(ResolvedImportAlias::UnsupportedConfig { detail }) => {
+                    *approx = true;
+                    unresolved.push(UnresolvedReference {
+                        file: ctx.rel.to_string(),
+                        enclosing_symbol: enclosing.map(str::to_string),
+                        line,
+                        kind,
+                        raw_target: named,
+                        reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                            detail: detail.clone(),
+                        },
+                    });
+                    return None;
+                }
+                Some(ResolvedImportAlias::Ambiguous { candidates }) => {
+                    *approx = true;
+                    unresolved.push(UnresolvedReference {
+                        file: ctx.rel.to_string(),
+                        enclosing_symbol: enclosing.map(str::to_string),
+                        line,
+                        kind,
+                        raw_target: named,
+                        reason: UnresolvedRefReason::AmbiguousTarget {
+                            candidates: candidates.clone(),
+                        },
+                    });
+                    return None;
+                }
+                Some(ResolvedImportAlias::External { .. }) | None => {
+                    unresolved.push(UnresolvedReference {
+                        file: ctx.rel.to_string(),
+                        enclosing_symbol: enclosing.map(str::to_string),
+                        line,
+                        kind,
+                        raw_target: named,
+                        reason: UnresolvedRefReason::ExternalOrMissingModule,
+                    });
+                    return None;
+                }
+                Some(ResolvedImportAlias::Unique {
+                    imp_path, files, ..
+                }) => (imp_path.clone(), files),
             };
-            if imp_paths.len() > 1 {
-                *approx = true;
-                unresolved.push(UnresolvedReference {
-                    file: ctx.rel.to_string(),
-                    enclosing_symbol: enclosing.map(str::to_string),
-                    line,
-                    kind,
-                    raw_target: named,
-                    reason: UnresolvedRefReason::AmbiguousTarget {
-                        candidates: imp_paths.clone(),
-                    },
-                });
-                return None;
+            match resolve_named_symbol_in_files(files, ctx.parsed_files, tname, None, true) {
+                LookupResult::Unique(s) => {
+                    if !is_go_type_kind(&s.kind) {
+                        unresolved_waiters.insert(format!("go:type:{named}"));
+                        unresolved_waiters.insert(format!("go:sym:{imp_path}::{tname}"));
+                        unresolved.push(UnresolvedReference {
+                            file: ctx.rel.to_string(),
+                            enclosing_symbol: enclosing.map(str::to_string),
+                            line,
+                            kind,
+                            raw_target: named,
+                            reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                        });
+                        return None;
+                    }
+                    if check_symbol_availability_or_withhold(
+                        ctx.rel,
+                        enclosing,
+                        line,
+                        kind,
+                        &named,
+                        &s,
+                        approx,
+                        forward_file_deps,
+                        unresolved,
+                    ) {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                }
+                LookupResult::Ambiguous(syms) => {
+                    emit_ambiguous_symbols_unresolved(
+                        ctx.rel,
+                        enclosing,
+                        line,
+                        kind,
+                        named,
+                        &syms,
+                        approx,
+                        forward_file_deps,
+                        unresolved,
+                    );
+                    None
+                }
+                LookupResult::NotFound => {
+                    unresolved_waiters.insert(format!("go:type:{named}"));
+                    unresolved_waiters.insert(format!("go:sym:{imp_path}::{tname}"));
+                    unresolved.push(UnresolvedReference {
+                        file: ctx.rel.to_string(),
+                        enclosing_symbol: enclosing.map(str::to_string),
+                        line,
+                        kind,
+                        raw_target: named,
+                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                    });
+                    None
+                }
             }
-            let (dirs, _) = ctx.ws_model.resolve_import_dirs(ctx.caller_dir, &imp_paths[0]);
-            if dirs.len() > 1 {
-                *approx = true;
-                unresolved.push(UnresolvedReference {
-                    file: ctx.rel.to_string(),
-                    enclosing_symbol: enclosing.map(str::to_string),
-                    line,
-                    kind,
-                    raw_target: named,
-                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: dirs },
-                });
-                return None;
-            }
-            if dirs.is_empty() {
-                unresolved.push(UnresolvedReference {
-                    file: ctx.rel.to_string(),
-                    enclosing_symbol: enclosing.map(str::to_string),
-                    line,
-                    kind,
-                    raw_target: named,
-                    reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
-                return None;
-            }
-            let files: Vec<String> = ctx
-                .catalog
-                .imported_package_files(&dirs[0])
-                .into_iter()
-                .map(|(_, f)| f)
-                .collect();
-            if files.is_empty() {
-                unresolved.push(UnresolvedReference {
-                    file: ctx.rel.to_string(),
-                    enclosing_symbol: enclosing.map(str::to_string),
-                    line,
-                    kind,
-                    raw_target: named,
-                    reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
-                return None;
-            }
-            imp_path_for_waiter = Some(imp_paths[0].clone());
-            resolve_named_symbol_in_files(&files, ctx.parsed_files, tname, None, true)
         } else {
+            if type_params.contains(&named)
+                || local_type_shadows.contains(&named)
+                || local_value_shadows.contains(&named)
+            {
+                return None;
+            }
+            // P01 Constraint 3: File-block import aliases shadow universe predeclared type names.
+            if is_go_builtin_type_name(&named) {
+                if let Some(alias_state) = ctx.import_aliases.get(&named) {
+                    let reason = match alias_state {
+                        ResolvedImportAlias::UnsupportedConfig { detail } => {
+                            *approx = true;
+                            UnresolvedRefReason::UnsupportedBuildConfig {
+                                detail: detail.clone(),
+                            }
+                        }
+                        ResolvedImportAlias::Ambiguous { candidates } => {
+                            *approx = true;
+                            UnresolvedRefReason::AmbiguousTarget {
+                                candidates: candidates.clone(),
+                            }
+                        }
+                        ResolvedImportAlias::Unique { .. }
+                        | ResolvedImportAlias::External { .. } => UnresolvedRefReason::UnboundName,
+                    };
+                    unresolved.push(UnresolvedReference {
+                        file: ctx.rel.to_string(),
+                        enclosing_symbol: enclosing.map(str::to_string),
+                        line,
+                        kind,
+                        raw_target: named,
+                        reason,
+                    });
+                    return None;
+                }
+            }
             let r1 = resolve_named_symbol_in_files(
                 ctx.same_pkg_files,
                 ctx.parsed_files,
@@ -1294,8 +2038,7 @@ fn resolve_single_go_file(
                 None,
                 false,
             );
-            if matches!(r1, LookupResult::NotFound) && !ctx.dot_import_dirs.is_empty() {
-                let mut dot_cands = Vec::new();
+            let res = if matches!(r1, LookupResult::NotFound) && !ctx.dot_import_dirs.is_empty() {
                 let mut dot_syms = Vec::new();
                 for d in ctx.dot_import_dirs {
                     let files: Vec<String> = ctx
@@ -1306,59 +2049,71 @@ fn resolve_single_go_file(
                         .collect();
                     match resolve_named_symbol_in_files(&files, ctx.parsed_files, &named, None, true)
                     {
-                        LookupResult::Unique(s) => {
-                            dot_cands.push(s.key.to_canonical_string());
-                            dot_syms.push(s);
-                        }
-                        LookupResult::Ambiguous(cs) => dot_cands.extend(cs),
+                        LookupResult::Unique(s) => dot_syms.push(s),
+                        LookupResult::Ambiguous(cs) => dot_syms.extend(cs),
                         LookupResult::NotFound => {}
                     }
                 }
-                if dot_cands.len() > 1 {
-                    LookupResult::Ambiguous(dot_cands)
-                } else if let Some(s) = dot_syms.into_iter().next() {
-                    LookupResult::Unique(s)
-                } else {
-                    LookupResult::NotFound
+                match dot_syms.len() {
+                    0 => LookupResult::NotFound,
+                    1 => LookupResult::Unique(dot_syms.into_iter().next().unwrap()),
+                    _ => LookupResult::Ambiguous(dot_syms),
                 }
             } else {
                 r1
-            }
-        };
-        match res {
-            LookupResult::Unique(s) => {
-                if s.key.rel_path != ctx.rel {
-                    forward_file_deps.insert(s.key.rel_path.clone());
-                }
-                Some(s)
-            }
-            LookupResult::Ambiguous(cands) => {
-                *approx = true;
-                unresolved.push(UnresolvedReference {
-                    file: ctx.rel.to_string(),
-                    enclosing_symbol: enclosing.map(str::to_string),
-                    line,
-                    kind,
-                    raw_target: named,
-                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                });
-                None
-            }
-            LookupResult::NotFound => {
-                unresolved_waiters.insert(format!("go:type:{named}"));
-                if let Some((_al, tname)) = named.split_once('.') {
-                    if let Some(ip) = imp_path_for_waiter {
-                        unresolved_waiters.insert(format!("go:sym:{ip}::{tname}"));
+            };
+            match res {
+                LookupResult::Unique(s) => {
+                    if !is_go_type_kind(&s.kind) {
+                        // A same-package non-type declaration shadows any universe predeclared type;
+                        // emit NO References edge and NO forward_file_deps!
+                        unresolved_waiters.insert(format!("go:type:{named}"));
+                        unresolved.push(UnresolvedReference {
+                            file: ctx.rel.to_string(),
+                            enclosing_symbol: enclosing.map(str::to_string),
+                            line,
+                            kind,
+                            raw_target: named,
+                            reason: UnresolvedRefReason::UnboundName,
+                        });
+                        return None;
                     }
-                    unresolved.push(UnresolvedReference {
-                        file: ctx.rel.to_string(),
-                        enclosing_symbol: enclosing.map(str::to_string),
+                    if check_symbol_availability_or_withhold(
+                        ctx.rel,
+                        enclosing,
                         line,
                         kind,
-                        raw_target: named,
-                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                    });
-                } else {
+                        &named,
+                        &s,
+                        approx,
+                        forward_file_deps,
+                        unresolved,
+                    ) {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                }
+                LookupResult::Ambiguous(syms) => {
+                    emit_ambiguous_symbols_unresolved(
+                        ctx.rel,
+                        enclosing,
+                        line,
+                        kind,
+                        named,
+                        &syms,
+                        approx,
+                        forward_file_deps,
+                        unresolved,
+                    );
+                    None
+                }
+                LookupResult::NotFound => {
+                    if is_go_builtin_type_name(&named) {
+                        // Unshadowed Go universe predeclared type -> silent no-op.
+                        return None;
+                    }
+                    unresolved_waiters.insert(format!("go:type:{named}"));
                     for d in ctx.dot_import_dirs {
                         unresolved_waiters.insert(format!("go:dir:{d}::{named}"));
                     }
@@ -1370,27 +2125,88 @@ fn resolve_single_go_file(
                         raw_target: named,
                         reason: UnresolvedRefReason::UnboundName,
                     });
+                    None
                 }
-                None
             }
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum InterfaceCategory {
+        ProvenInterface,
+        NonInterface,
+        Unproven,
+    }
+
+    fn is_proven_interface_symbol(
+        sym: &GoSymbol,
+        caller_rel: &str,
+        parsed_files: &BTreeMap<String, GoParsedFile>,
+        catalog: &GoPackageCatalog,
+        ws_model: &GoWorkspaceModel,
+    ) -> InterfaceCategory {
+        let mut cur = sym.clone();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        for _ in 0..8 {
+            let key_str = cur.key.to_canonical_string();
+            if !visited.insert(key_str) {
+                return InterfaceCategory::Unproven;
+            }
+            if cur.kind == "interface" {
+                return InterfaceCategory::ProvenInterface;
+            }
+            if cur.kind != "type_alias" {
+                return InterfaceCategory::NonInterface;
+            }
+            let Some(ref target_expr) = cur.return_type else {
+                return InterfaceCategory::Unproven;
+            };
+            let Some(named) = extract_named_type_ref_allow_predeclared(target_expr) else {
+                return InterfaceCategory::NonInterface;
+            };
+            let Some(def_pf) = parsed_files.get(&cur.key.rel_path) else {
+                return InterfaceCategory::Unproven;
+            };
+            let next_sym = if let Some((al, tn)) = named.split_once('.') {
+                let aliases = resolve_file_import_aliases(def_pf, catalog, ws_model);
+                match aliases.get(al) {
+                    Some(ResolvedImportAlias::Unique { files, .. }) => {
+                        match resolve_named_symbol_in_files(files, parsed_files, tn, None, true) {
+                            LookupResult::Unique(s) => s,
+                            _ => return InterfaceCategory::Unproven,
+                        }
+                    }
+                    _ => return InterfaceCategory::Unproven,
+                }
+            } else {
+                let same_files = catalog.visible_same_package_files(def_pf);
+                match resolve_named_symbol_in_files(&same_files, parsed_files, &named, None, false)
+                {
+                    LookupResult::Unique(s) => s,
+                    _ => return InterfaceCategory::Unproven,
+                }
+            };
+            if !is_symbol_available_to_caller(caller_rel, &next_sym) {
+                return InterfaceCategory::Unproven;
+            }
+            cur = next_sym;
+        }
+        InterfaceCategory::Unproven
+    }
+
     let empty_tp = BTreeSet::new();
     let empty_lt = BTreeSet::new();
+    let empty_lv = BTreeSet::new();
     let type_ctx = ResolveTypeCtx {
         rel,
-        caller_dir: &caller_dir,
-        imports_by_alias: &imports_by_alias,
-        blocked_import_aliases: &blocked_import_aliases,
+        import_aliases: &import_aliases,
         dot_import_dirs: &dot_import_dirs,
         same_pkg_files: &same_pkg_files,
-        ws_model,
         catalog,
         parsed_files,
     };
 
-    // 4. Struct & interface embeds (`Inherits`)
+    // 4. Struct & interface embeds (`Inherits` only when interface category is proven for interface embeds)
     for emb in &ext.embeds {
         let Some(owner_sym) = ext
             .symbols
@@ -1413,32 +2229,87 @@ fn resolve_single_go_file(
             UnresolvedRefKind::Inheritance,
             &owner_tp,
             &empty_lt,
+            &empty_lv,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
             &mut unresolved_waiters,
         ) {
-            let prov = if emb.owner_kind == "interface" {
-                EdgeProvenanceKind::InterfaceExtends
+            if emb.owner_kind == "interface" {
+                match is_proven_interface_symbol(&tgt, rel, parsed_files, catalog, ws_model) {
+                    InterfaceCategory::ProvenInterface => {
+                        edges.push(IrEdge::new(
+                            owner_key,
+                            tgt.key.to_canonical_string(),
+                            RelationKind::Inherits,
+                            EdgeProvenanceKind::InterfaceExtends,
+                            rel.clone(),
+                            emb.line,
+                            vec![format!("go_embed:{}", emb.embedded_type_expr)],
+                        ));
+                    }
+                    InterfaceCategory::NonInterface | InterfaceCategory::Unproven => {
+                        edges.push(IrEdge::new(
+                            owner_key,
+                            tgt.key.to_canonical_string(),
+                            RelationKind::References,
+                            EdgeProvenanceKind::TypeAnnotationReference,
+                            rel.clone(),
+                            emb.line,
+                            vec![format!("go_type_set_term:{}", emb.embedded_type_expr)],
+                        ));
+                    }
+                }
             } else {
-                EdgeProvenanceKind::ExplicitClassBase
-            };
-            let mut ev = vec![format!("go_embed:{}", emb.embedded_type_expr)];
-            record_target_build_provenance(ext, rel, &tgt, &mut ev, &mut approx);
-            edges.push(IrEdge::new(
-                owner_key,
-                tgt.key.to_canonical_string(),
-                RelationKind::Inherits,
-                prov,
-                rel.clone(),
-                emb.line,
-                ev,
-            ));
+                edges.push(IrEdge::new(
+                    owner_key,
+                    tgt.key.to_canonical_string(),
+                    RelationKind::Inherits,
+                    EdgeProvenanceKind::ExplicitClassBase,
+                    rel.clone(),
+                    emb.line,
+                    vec![format!("go_embed:{}", emb.embedded_type_expr)],
+                ));
+            }
         }
     }
 
-    // 5. Explicit compile-time interface assertions (`var _ I = (*T)(nil)`)
+    // 5. Explicit compile-time interface assertions (`var _ I = (*T)(nil)` / `var _ I = new(T)`)
+    let is_pkg_new_unshadowed = !import_aliases.contains_key("new")
+        && matches!(
+            resolve_named_symbol_in_files(&same_pkg_files, parsed_files, "new", None, false),
+            LookupResult::NotFound
+        );
     for asrt in &ext.interface_assertions {
+        if asrt.impl_from_new_builtin && !is_pkg_new_unshadowed {
+            continue;
+        }
+        for rhs_tr in &asrt.impl_type_refs {
+            if let Some(tgt) = resolve_type_sym_ctx(
+                &type_ctx,
+                rhs_tr,
+                Some(&mod_key),
+                asrt.line,
+                UnresolvedRefKind::Reference,
+                &empty_tp,
+                &empty_lt,
+                &empty_lv,
+                &mut approx,
+                &mut forward_file_deps,
+                &mut unresolved,
+                &mut unresolved_waiters,
+            ) {
+                edges.push(IrEdge::new(
+                    mod_key.clone(),
+                    tgt.key.to_canonical_string(),
+                    RelationKind::References,
+                    EdgeProvenanceKind::TypeAnnotationReference,
+                    rel.clone(),
+                    asrt.line,
+                    vec![format!("go_type_ref:{rhs_tr}")],
+                ));
+            }
+        }
         let iface_sym = resolve_type_sym_ctx(
             &type_ctx,
             &asrt.iface_expr,
@@ -1447,6 +2318,7 @@ fn resolve_single_go_file(
             UnresolvedRefKind::Inheritance,
             &empty_tp,
             &empty_lt,
+            &empty_lv,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
@@ -1460,31 +2332,32 @@ fn resolve_single_go_file(
             UnresolvedRefKind::Inheritance,
             &empty_tp,
             &empty_lt,
+            &empty_lv,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
             &mut unresolved_waiters,
         );
         if let (Some(iface), Some(imp)) = (iface_sym, impl_sym) {
-            let mut ev = vec!["go_explicit_interface_assertion_source_evidence".to_string()];
-            record_target_build_provenance(ext, rel, &iface, &mut ev, &mut approx);
-            edges.push(IrEdge::new(
-                imp.key.to_canonical_string(),
-                iface.key.to_canonical_string(),
-                RelationKind::Inherits,
-                EdgeProvenanceKind::ImplementsInterface,
-                rel.clone(),
-                asrt.line,
-                ev,
-            ));
+            if is_proven_interface_symbol(&iface, rel, parsed_files, catalog, ws_model)
+                == InterfaceCategory::ProvenInterface
+            {
+                edges.push(IrEdge::new(
+                    imp.key.to_canonical_string(),
+                    iface.key.to_canonical_string(),
+                    RelationKind::Inherits,
+                    EdgeProvenanceKind::ImplementsInterface,
+                    rel.clone(),
+                    asrt.line,
+                    vec!["go_explicit_interface_assertion_source_evidence".to_string()],
+                ));
+            }
         }
     }
 
-    // 6. Type references on struct fields, signatures, and vars
+    // 6. Type references on struct fields, signatures, vars, and blank-identifier decls (`<module>`)
     for tr in &ext.type_refs {
-        let Some(src_key) = tr.enclosing_symbol.as_deref() else {
-            continue;
-        };
+        let src_key = tr.enclosing_symbol.as_deref().unwrap_or(&mod_key);
         let tr_tp: BTreeSet<String> = ext
             .decl_type_params
             .get(src_key)
@@ -1498,13 +2371,12 @@ fn resolve_single_go_file(
             UnresolvedRefKind::Reference,
             &tr_tp,
             &empty_lt,
+            &empty_lv,
             &mut approx,
             &mut forward_file_deps,
             &mut unresolved,
             &mut unresolved_waiters,
         ) {
-            let mut ev = vec![format!("go_type_ref:{}", tr.type_expr)];
-            record_target_build_provenance(ext, rel, &tgt, &mut ev, &mut approx);
             edges.push(IrEdge::new(
                 src_key.to_string(),
                 tgt.key.to_canonical_string(),
@@ -1512,7 +2384,7 @@ fn resolve_single_go_file(
                 EdgeProvenanceKind::TypeAnnotationReference,
                 rel.clone(),
                 tr.line,
-                ev,
+                vec![format!("go_type_ref:{}", tr.type_expr)],
             ));
         }
     }
@@ -1530,26 +2402,30 @@ fn resolve_single_go_file(
                 rv.clone(),
                 LocalBinding {
                     kind: LocalBindingKind::Param,
-                    resolved_type: Some((same_pkg_files.clone(), rb.clone(), false)),
+                    type_state: LocalTypeState::Resolved {
+                        files: same_pkg_files.clone(),
+                        type_name: rb.clone(),
+                        dir: caller_dir.clone(),
+                    },
                 },
             );
         }
         for (pname, ptype) in &fbe.params {
             let rt = resolve_type_ref_target(
+                rel,
                 ptype,
                 &same_pkg_files,
                 &caller_dir,
                 parsed_files,
                 catalog,
-                ws_model,
-                &imports_by_alias,
+                &import_aliases,
                 &dot_import_dirs,
             );
             scopes[0].insert(
                 pname.clone(),
                 LocalBinding {
                     kind: LocalBindingKind::Param,
-                    resolved_type: rt,
+                    type_state: rt,
                 },
             );
         }
@@ -1571,8 +2447,182 @@ fn resolve_single_go_file(
             out
         };
 
+        let active_value_shadows = |scopes: &[BTreeMap<String, LocalBinding>]| -> BTreeSet<String> {
+            let mut out = BTreeSet::new();
+            for s in scopes {
+                for k in s.keys() {
+                    out.insert(k.clone());
+                }
+            }
+            out
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BranchKind {
+            BuiltinArg,
+            CallTypeArgs,
+        }
+        #[derive(Clone, Copy)]
+        struct BranchFrame {
+            kind: BranchKind,
+            use_type: bool,
+            in_expr: bool,
+            parent_active: bool,
+        }
+        let mut branch_stack: Vec<BranchFrame> = Vec::new();
+        let is_branch_active = |bs: &[BranchFrame]| -> bool {
+            bs.last().is_none_or(|f| {
+                f.parent_active && ((f.use_type && !f.in_expr) || (!f.use_type && f.in_expr))
+            })
+        };
+
+        let is_unshadowed_builtin_now =
+            |scopes: &[BTreeMap<String, LocalBinding>], name: &str| -> bool {
+                if !is_go_builtin(name) {
+                    return false;
+                }
+                if lookup_local(scopes, name).is_some()
+                    || fbe_type_params.contains(name)
+                    || import_aliases.contains_key(name)
+                {
+                    return false;
+                }
+                matches!(
+                    resolve_named_symbol_in_files(&same_pkg_files, parsed_files, name, None, false),
+                    LookupResult::NotFound
+                )
+            };
+
         for ev in &fbe.events {
             match ev {
+                GoBodyEvent::BuiltinArgTypeBranchBegin { builtin } => {
+                    let parent_active = is_branch_active(&branch_stack);
+                    let use_type = if parent_active {
+                        is_unshadowed_builtin_now(&scopes, builtin)
+                    } else {
+                        false
+                    };
+                    branch_stack.push(BranchFrame {
+                        kind: BranchKind::BuiltinArg,
+                        use_type,
+                        in_expr: false,
+                        parent_active,
+                    });
+                    continue;
+                }
+                GoBodyEvent::BuiltinArgExprBranchBegin => {
+                    match branch_stack.last_mut() {
+                        Some(top) if top.kind == BranchKind::BuiltinArg && !top.in_expr => {
+                            top.in_expr = true;
+                        }
+                        _ => {
+                            approx = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                GoBodyEvent::BuiltinArgBranchEnd => {
+                    match branch_stack.pop() {
+                        Some(top) if top.kind == BranchKind::BuiltinArg && top.in_expr => {}
+                        _ => {
+                            approx = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                GoBodyEvent::CallTypeArgsTypeBranchBegin { callee_expr } => {
+                    let parent_active = is_branch_active(&branch_stack);
+                    let use_type = if parent_active {
+                        let clean_callee =
+                            callee_expr.split('[').next().unwrap_or(callee_expr).trim();
+                        let parts: Vec<&str> = clean_callee.split('.').collect();
+                        if parts.len() == 1 {
+                            let fn_name = parts[0];
+                            if let Some(lb) = lookup_local(&scopes, fn_name) {
+                                matches!(lb.kind, LocalBindingKind::TypeShadow)
+                            } else if let LookupResult::Unique(tgt) = resolve_named_symbol_in_files(
+                                &same_pkg_files,
+                                parsed_files,
+                                fn_name,
+                                None,
+                                false,
+                            ) {
+                                tgt.kind != "var"
+                            } else {
+                                true
+                            }
+                        } else if parts.len() == 2 {
+                            let root_ident = parts[0];
+                            if lookup_local(&scopes, root_ident).is_some() {
+                                false
+                            } else if let Some(ResolvedImportAlias::Unique { files, .. }) =
+                                import_aliases.get(root_ident)
+                            {
+                                if let LookupResult::Unique(tgt) = resolve_named_symbol_in_files(
+                                    files,
+                                    parsed_files,
+                                    parts[1],
+                                    None,
+                                    true,
+                                ) {
+                                    tgt.kind != "var"
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    branch_stack.push(BranchFrame {
+                        kind: BranchKind::CallTypeArgs,
+                        use_type,
+                        in_expr: false,
+                        parent_active,
+                    });
+                    continue;
+                }
+                GoBodyEvent::CallTypeArgsExprBranchBegin => {
+                    match branch_stack.last_mut() {
+                        Some(top) if top.kind == BranchKind::CallTypeArgs && !top.in_expr => {
+                            top.in_expr = true;
+                        }
+                        _ => {
+                            approx = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                GoBodyEvent::CallTypeArgsBranchEnd => {
+                    match branch_stack.pop() {
+                        Some(top) if top.kind == BranchKind::CallTypeArgs && top.in_expr => {}
+                        _ => {
+                            approx = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    if !is_branch_active(&branch_stack) {
+                        continue;
+                    }
+                }
+            }
+            match ev {
+                GoBodyEvent::BuiltinArgTypeBranchBegin { .. }
+                | GoBodyEvent::BuiltinArgExprBranchBegin
+                | GoBodyEvent::BuiltinArgBranchEnd
+                | GoBodyEvent::CallTypeArgsTypeBranchBegin { .. }
+                | GoBodyEvent::CallTypeArgsExprBranchBegin
+                | GoBodyEvent::CallTypeArgsBranchEnd => {}
                 GoBodyEvent::ScopeEnter => {
                     scopes.push(BTreeMap::new());
                     local_type_shadows.push(BTreeSet::new());
@@ -1594,7 +2644,7 @@ fn resolve_single_go_file(
                             name.clone(),
                             LocalBinding {
                                 kind: LocalBindingKind::TypeShadow,
-                                resolved_type: None,
+                                type_state: LocalTypeState::DynamicOrUnknown,
                             },
                         );
                     }
@@ -1607,91 +2657,127 @@ fn resolve_single_go_file(
                 } => {
                     let resolved_t = if let Some(et) = explicit_type {
                         resolve_type_ref_target(
+                            rel,
                             et,
                             &same_pkg_files,
                             &caller_dir,
                             parsed_files,
                             catalog,
-                            ws_model,
-                            &imports_by_alias,
+                            &import_aliases,
                             &dot_import_dirs,
                         )
                     } else if let Some(it) = inferred_type {
                         if let Some(callee) = it.strip_prefix("__call_ret__:") {
-                            // Infer return type from resolved function/method if unique
-                            if let Some((alias, fname)) = callee.split_once('.') {
+                            let clean_c = callee.split('[').next().unwrap_or(callee).trim();
+                            if let Some((alias, fname)) = clean_c.split_once('.') {
                                 if lookup_local(&scopes, alias).is_none() {
-                                    imports_by_alias.get(alias).and_then(|imps| {
-                                        if imps.len() != 1 {
-                                            return None;
+                                    match import_aliases.get(alias) {
+                                        Some(ResolvedImportAlias::Unique {
+                                            target_dir,
+                                            files,
+                                            ..
+                                        }) => {
+                                            match resolve_named_symbol_in_files(
+                                                files,
+                                                parsed_files,
+                                                fname,
+                                                None,
+                                                true,
+                                            ) {
+                                                LookupResult::Unique(sym)
+                                                    if sym.kind == "function"
+                                                        && is_symbol_available_to_caller(rel, &sym) =>
+                                                {
+                                                    if let Some(rt) = sym.return_type {
+                                                        if let Some(def_pf) =
+                                                            parsed_files.get(&sym.key.rel_path)
+                                                        {
+                                                            let def_aliases =
+                                                                resolve_file_import_aliases(
+                                                                    def_pf, catalog, ws_model,
+                                                                );
+                                                            resolve_type_ref_target(
+                                                                rel,
+                                                                &rt,
+                                                                files,
+                                                                target_dir,
+                                                                parsed_files,
+                                                                catalog,
+                                                                &def_aliases,
+                                                                &[],
+                                                            )
+                                                        } else {
+                                                            LocalTypeState::DynamicOrUnknown
+                                                        }
+                                                    } else {
+                                                        LocalTypeState::DynamicOrUnknown
+                                                    }
+                                                }
+                                                _ => LocalTypeState::DynamicOrUnknown,
+                                            }
                                         }
-                                        let (dirs, _) = ws_model.resolve_import_dirs(&caller_dir, &imps[0]);
-                                        if dirs.len() != 1 {
-                                            return None;
-                                        }
-                                        let files: Vec<String> = catalog
-                                            .imported_package_files(&dirs[0])
-                                            .into_iter()
-                                            .map(|(_, f)| f)
-                                            .collect();
-                                        match resolve_named_symbol_in_files(&files, parsed_files, fname, None, true) {
-                                            LookupResult::Unique(sym) => sym.return_type.and_then(|rt| {
-                                                resolve_type_ref_target(
-                                                    &rt,
-                                                    &files,
-                                                    &dirs[0],
-                                                    parsed_files,
-                                                    catalog,
-                                                    ws_model,
-                                                    &imports_by_alias,
-                                                    &[],
-                                                )
-                                            }),
-                                            _ => None,
-                                        }
-                                    })
+                                        // Unknown return type of external function stays DynamicOrUnknown -> DynamicReceiver (D07)
+                                        _ => LocalTypeState::DynamicOrUnknown,
+                                    }
                                 } else {
-                                    None
+                                    LocalTypeState::DynamicOrUnknown
                                 }
-                            } else if lookup_local(&scopes, callee).is_none() {
+                            } else if !is_unshadowed_builtin_now(&scopes, clean_c)
+                                && lookup_local(&scopes, clean_c).is_none()
+                            {
                                 match resolve_named_symbol_in_files(
                                     &same_pkg_files,
                                     parsed_files,
-                                    callee,
+                                    clean_c,
                                     None,
                                     false,
                                 ) {
-                                    LookupResult::Unique(sym) => sym.return_type.and_then(|rt| {
-                                        resolve_type_ref_target(
-                                            &rt,
-                                            &same_pkg_files,
-                                            &caller_dir,
-                                            parsed_files,
-                                            catalog,
-                                            ws_model,
-                                            &imports_by_alias,
-                                            &dot_import_dirs,
-                                        )
-                                    }),
-                                    _ => None,
+                                    LookupResult::Unique(sym)
+                                        if sym.kind == "function"
+                                            && is_symbol_available_to_caller(rel, &sym) =>
+                                    {
+                                        if let Some(rt) = sym.return_type {
+                                            if let Some(def_pf) = parsed_files.get(&sym.key.rel_path)
+                                            {
+                                                let def_aliases = resolve_file_import_aliases(
+                                                    def_pf, catalog, ws_model,
+                                                );
+                                                resolve_type_ref_target(
+                                                    rel,
+                                                    &rt,
+                                                    &same_pkg_files,
+                                                    &caller_dir,
+                                                    parsed_files,
+                                                    catalog,
+                                                    &def_aliases,
+                                                    &dot_import_dirs,
+                                                )
+                                            } else {
+                                                LocalTypeState::DynamicOrUnknown
+                                            }
+                                        } else {
+                                            LocalTypeState::DynamicOrUnknown
+                                        }
+                                    }
+                                    _ => LocalTypeState::DynamicOrUnknown,
                                 }
                             } else {
-                                None
+                                LocalTypeState::DynamicOrUnknown
                             }
                         } else {
                             resolve_type_ref_target(
+                                rel,
                                 it,
                                 &same_pkg_files,
                                 &caller_dir,
                                 parsed_files,
                                 catalog,
-                                ws_model,
-                                &imports_by_alias,
+                                &import_aliases,
                                 &dot_import_dirs,
                             )
                         }
                     } else {
-                        None
+                        LocalTypeState::DynamicOrUnknown
                     };
                     if let Some(top) = scopes.last_mut() {
                         top.insert(
@@ -1700,13 +2786,14 @@ fn resolve_single_go_file(
                                 kind: LocalBindingKind::Var {
                                     is_func_literal: *is_func_literal,
                                 },
-                                resolved_type: resolved_t,
+                                type_state: resolved_t,
                             },
                         );
                     }
                 }
                 GoBodyEvent::TypeRef { type_expr, line } => {
                     let cur_lt = active_type_shadows(&local_type_shadows);
+                    let cur_lv = active_value_shadows(&scopes);
                     if let Some(tgt) = resolve_type_sym_ctx(
                         &type_ctx,
                         type_expr,
@@ -1715,13 +2802,12 @@ fn resolve_single_go_file(
                         UnresolvedRefKind::Reference,
                         &fbe_type_params,
                         &cur_lt,
+                        &cur_lv,
                         &mut approx,
                         &mut forward_file_deps,
                         &mut unresolved,
                         &mut unresolved_waiters,
                     ) {
-                        let mut ev_list = vec![format!("go_body_type_ref:{type_expr}")];
-                        record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
                         edges.push(IrEdge::new(
                             fbe.enclosing_key.clone(),
                             tgt.key.to_canonical_string(),
@@ -1729,7 +2815,7 @@ fn resolve_single_go_file(
                             EdgeProvenanceKind::TypeAnnotationReference,
                             rel.clone(),
                             *line,
-                            ev_list,
+                            vec![format!("go_body_type_ref:{type_expr}")],
                         ));
                     }
                 }
@@ -1739,12 +2825,8 @@ fn resolve_single_go_file(
                     if parts.len() == 1 {
                         let nm = parts[0];
                         if lookup_local(&scopes, nm).is_some()
-                            || is_go_builtin(nm)
-                            || is_go_predeclared_value(nm)
-                            || imports_by_alias.contains_key(nm)
-                            || external_import_aliases.contains_key(nm)
-                            || blocked_import_aliases.contains_key(nm)
                             || fbe_type_params.contains(nm)
+                            || import_aliases.contains_key(nm)
                         {
                             continue;
                         }
@@ -1758,7 +2840,6 @@ fn resolve_single_go_file(
                         );
                         let res = if matches!(r1, LookupResult::NotFound) && !dot_import_dirs.is_empty() {
                             from_dot = true;
-                            let mut cands = Vec::new();
                             let mut syms = Vec::new();
                             for d in &dot_import_dirs {
                                 let files: Vec<String> = catalog
@@ -1767,20 +2848,15 @@ fn resolve_single_go_file(
                                     .map(|(_, f)| f)
                                     .collect();
                                 match resolve_named_symbol_in_files(&files, parsed_files, nm, None, true) {
-                                    LookupResult::Unique(s) => {
-                                        cands.push(s.key.to_canonical_string());
-                                        syms.push(s);
-                                    }
-                                    LookupResult::Ambiguous(cs) => cands.extend(cs),
+                                    LookupResult::Unique(s) => syms.push(s),
+                                    LookupResult::Ambiguous(cs) => syms.extend(cs),
                                     LookupResult::NotFound => {}
                                 }
                             }
-                            if cands.len() > 1 {
-                                LookupResult::Ambiguous(cands)
-                            } else if let Some(s) = syms.into_iter().next() {
-                                LookupResult::Unique(s)
-                            } else {
-                                LookupResult::NotFound
+                            match syms.len() {
+                                0 => LookupResult::NotFound,
+                                1 => LookupResult::Unique(syms.into_iter().next().unwrap()),
+                                _ => LookupResult::Ambiguous(syms),
                             }
                         } else {
                             r1
@@ -1790,36 +2866,45 @@ fn resolve_single_go_file(
                                 if matches!(tgt.kind.as_str(), "const" | "var" | "function")
                                     && tgt.identity_stability == IrIdentityStability::DurableCanonical =>
                             {
-                                if tgt.key.rel_path != *rel {
-                                    forward_file_deps.insert(tgt.key.rel_path.clone());
-                                }
-                                let prov = if from_dot {
-                                    EdgeProvenanceKind::WildcardImportResolution
-                                } else {
-                                    EdgeProvenanceKind::LexicalSymbolReference
-                                };
-                                let mut ev_list = vec![format!("go_val_ref:{clean_ident}")];
-                                record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                edges.push(IrEdge::new(
-                                    fbe.enclosing_key.clone(),
-                                    tgt.key.to_canonical_string(),
-                                    RelationKind::References,
-                                    prov,
-                                    rel.clone(),
+                                if check_symbol_availability_or_withhold(
+                                    rel,
+                                    Some(&fbe.enclosing_key),
                                     *line,
-                                    ev_list,
-                                ));
+                                    UnresolvedRefKind::Reference,
+                                    clean_ident,
+                                    &tgt,
+                                    &mut approx,
+                                    &mut forward_file_deps,
+                                    &mut unresolved,
+                                ) {
+                                    let prov = if from_dot {
+                                        EdgeProvenanceKind::WildcardImportResolution
+                                    } else {
+                                        EdgeProvenanceKind::LexicalSymbolReference
+                                    };
+                                    edges.push(IrEdge::new(
+                                        fbe.enclosing_key.clone(),
+                                        tgt.key.to_canonical_string(),
+                                        RelationKind::References,
+                                        prov,
+                                        rel.clone(),
+                                        *line,
+                                        vec![format!("go_val_ref:{clean_ident}")],
+                                    ));
+                                }
                             }
-                            LookupResult::Ambiguous(cands) => {
-                                approx = true;
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Reference,
-                                    raw_target: clean_ident.to_string(),
-                                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                                });
+                            LookupResult::Ambiguous(syms) => {
+                                emit_ambiguous_symbols_unresolved(
+                                    rel,
+                                    Some(&fbe.enclosing_key),
+                                    *line,
+                                    UnresolvedRefKind::Reference,
+                                    clean_ident.to_string(),
+                                    &syms,
+                                    &mut approx,
+                                    &mut forward_file_deps,
+                                    &mut unresolved,
+                                );
                             }
                             _ => {}
                         }
@@ -1829,8 +2914,21 @@ fn resolve_single_go_file(
                         if lookup_local(&scopes, root_ident).is_some() {
                             continue;
                         }
-                        if let Some(imp_paths) = imports_by_alias.get(root_ident) {
-                            if imp_paths.len() > 1 {
+                        match import_aliases.get(root_ident) {
+                            Some(ResolvedImportAlias::UnsupportedConfig { detail }) => {
+                                approx = true;
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Reference,
+                                    raw_target: clean_ident.to_string(),
+                                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                        detail: detail.clone(),
+                                    },
+                                });
+                            }
+                            Some(ResolvedImportAlias::Ambiguous { candidates }) => {
                                 approx = true;
                                 unresolved.push(UnresolvedReference {
                                     file: rel.clone(),
@@ -1839,68 +2937,529 @@ fn resolve_single_go_file(
                                     kind: UnresolvedRefKind::Reference,
                                     raw_target: clean_ident.to_string(),
                                     reason: UnresolvedRefReason::AmbiguousTarget {
-                                        candidates: imp_paths.clone(),
+                                        candidates: candidates.clone(),
                                     },
                                 });
-                                continue;
                             }
-                            let imp_path = &imp_paths[0];
-                            let (dirs, _) = ws_model.resolve_import_dirs(&caller_dir, imp_path);
-                            if dirs.len() != 1 {
-                                continue;
+                            Some(ResolvedImportAlias::External { .. }) => {
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Reference,
+                                    raw_target: clean_ident.to_string(),
+                                    reason: UnresolvedRefReason::ExternalOrMissingModule,
+                                });
                             }
-                            let files: Vec<String> = catalog
-                                .imported_package_files(&dirs[0])
-                                .into_iter()
-                                .map(|(_, f)| f)
-                                .collect();
-                            if files.is_empty() {
-                                continue;
-                            }
-                            match resolve_named_symbol_in_files(&files, parsed_files, member, None, true) {
-                                LookupResult::Unique(tgt)
-                                    if matches!(tgt.kind.as_str(), "const" | "var" | "function")
-                                        && tgt.identity_stability == IrIdentityStability::DurableCanonical =>
-                                {
-                                    if tgt.key.rel_path != *rel {
-                                        forward_file_deps.insert(tgt.key.rel_path.clone());
+                            Some(ResolvedImportAlias::Unique {
+                                imp_path, files, ..
+                            }) => {
+                                match resolve_named_symbol_in_files(
+                                    files,
+                                    parsed_files,
+                                    member,
+                                    None,
+                                    true,
+                                ) {
+                                    LookupResult::Unique(tgt)
+                                        if matches!(tgt.kind.as_str(), "const" | "var" | "function")
+                                            && tgt.identity_stability
+                                                == IrIdentityStability::DurableCanonical =>
+                                    {
+                                        if check_symbol_availability_or_withhold(
+                                            rel,
+                                            Some(&fbe.enclosing_key),
+                                            *line,
+                                            UnresolvedRefKind::Reference,
+                                            clean_ident,
+                                            &tgt,
+                                            &mut approx,
+                                            &mut forward_file_deps,
+                                            &mut unresolved,
+                                        ) {
+                                            edges.push(IrEdge::new(
+                                                fbe.enclosing_key.clone(),
+                                                tgt.key.to_canonical_string(),
+                                                RelationKind::References,
+                                                EdgeProvenanceKind::ImportedSymbolReference,
+                                                rel.clone(),
+                                                *line,
+                                                vec![format!("go_pkg_val_ref:{clean_ident}")],
+                                            ));
+                                        }
                                     }
-                                    let mut ev_list = vec![format!("go_pkg_val_ref:{clean_ident}")];
-                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                    edges.push(IrEdge::new(
-                                        fbe.enclosing_key.clone(),
-                                        tgt.key.to_canonical_string(),
-                                        RelationKind::References,
-                                        EdgeProvenanceKind::ImportedSymbolReference,
-                                        rel.clone(),
-                                        *line,
-                                        ev_list,
-                                    ));
+                                    LookupResult::Ambiguous(syms) => {
+                                        emit_ambiguous_symbols_unresolved(
+                                            rel,
+                                            Some(&fbe.enclosing_key),
+                                            *line,
+                                            UnresolvedRefKind::Reference,
+                                            clean_ident.to_string(),
+                                            &syms,
+                                            &mut approx,
+                                            &mut forward_file_deps,
+                                            &mut unresolved,
+                                        );
+                                    }
+                                    LookupResult::NotFound => {
+                                        unresolved_waiters
+                                            .insert(format!("go:sym:{imp_path}::{member}"));
+                                    }
+                                    _ => {}
                                 }
-                                LookupResult::Ambiguous(cands) => {
-                                    approx = true;
-                                    unresolved.push(UnresolvedReference {
-                                        file: rel.clone(),
-                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                        line: *line,
-                                        kind: UnresolvedRefKind::Reference,
-                                        raw_target: clean_ident.to_string(),
-                                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                                    });
-                                }
-                                LookupResult::NotFound => {
-                                    unresolved_waiters.insert(format!("go:sym:{imp_path}::{member}"));
-                                }
-                                _ => {}
                             }
-                        } else if external_import_aliases.contains_key(root_ident) {
+                            None => {}
+                        }
+                    }
+                }
+                GoBodyEvent::DirectReturnMethodCall {
+                    callee_fn_expr,
+                    method_name,
+                    raw_target,
+                    line,
+                } => {
+                    let clean_fn = callee_fn_expr
+                        .split('[')
+                        .next()
+                        .unwrap_or(callee_fn_expr)
+                        .trim();
+                    let fn_parts: Vec<&str> = clean_fn.split('.').collect();
+                    let fn_sym_opt: Option<GoSymbol> = if fn_parts.len() == 1 {
+                        let fname = fn_parts[0];
+                        if lookup_local(&scopes, fname).is_some()
+                            || fbe_type_params.contains(fname)
+                            || import_aliases.contains_key(fname)
+                            || is_unshadowed_builtin_now(&scopes, fname)
+                        {
                             unresolved.push(UnresolvedReference {
                                 file: rel.clone(),
                                 enclosing_symbol: Some(fbe.enclosing_key.clone()),
                                 line: *line,
-                                kind: UnresolvedRefKind::Reference,
-                                raw_target: clean_ident.to_string(),
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::DynamicReceiver,
+                            });
+                            continue;
+                        }
+                        let r1 = resolve_named_symbol_in_files(
+                            &same_pkg_files,
+                            parsed_files,
+                            fname,
+                            None,
+                            false,
+                        );
+                        let res = if matches!(r1, LookupResult::NotFound) && !dot_import_dirs.is_empty() {
+                            let mut syms = Vec::new();
+                            for d in &dot_import_dirs {
+                                let files: Vec<String> = catalog
+                                    .imported_package_files(d)
+                                    .into_iter()
+                                    .map(|(_, f)| f)
+                                    .collect();
+                                match resolve_named_symbol_in_files(&files, parsed_files, fname, None, true) {
+                                    LookupResult::Unique(s) => syms.push(s),
+                                    LookupResult::Ambiguous(cs) => syms.extend(cs),
+                                    LookupResult::NotFound => {}
+                                }
+                            }
+                            match syms.len() {
+                                0 => LookupResult::NotFound,
+                                1 => LookupResult::Unique(syms.into_iter().next().unwrap()),
+                                _ => LookupResult::Ambiguous(syms),
+                            }
+                        } else {
+                            r1
+                        };
+                        match res {
+                            LookupResult::Unique(s)
+                                if s.kind == "function"
+                                    && s.identity_stability == IrIdentityStability::DurableCanonical =>
+                            {
+                                if !check_symbol_availability_or_withhold(
+                                    rel,
+                                    Some(&fbe.enclosing_key),
+                                    *line,
+                                    UnresolvedRefKind::Call,
+                                    raw_target,
+                                    &s,
+                                    &mut approx,
+                                    &mut forward_file_deps,
+                                    &mut unresolved,
+                                ) {
+                                    continue;
+                                }
+                                Some(s)
+                            }
+                            LookupResult::Ambiguous(syms) => {
+                                emit_ambiguous_symbols_unresolved(
+                                    rel,
+                                    Some(&fbe.enclosing_key),
+                                    *line,
+                                    UnresolvedRefKind::Call,
+                                    raw_target.clone(),
+                                    &syms,
+                                    &mut approx,
+                                    &mut forward_file_deps,
+                                    &mut unresolved,
+                                );
+                                continue;
+                            }
+                            _ => None,
+                        }
+                    } else if fn_parts.len() == 2 {
+                        let root_ident = fn_parts[0];
+                        let fname = fn_parts[1];
+                        if lookup_local(&scopes, root_ident).is_some() {
+                            // Method-return receiver `s.Make().Load()` is explicitly out of scope -> DynamicReceiver
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::DynamicReceiver,
+                            });
+                            continue;
+                        }
+                        match import_aliases.get(root_ident) {
+                            Some(ResolvedImportAlias::UnsupportedConfig { detail }) => {
+                                approx = true;
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: raw_target.clone(),
+                                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                        detail: detail.clone(),
+                                    },
+                                });
+                                continue;
+                            }
+                            Some(ResolvedImportAlias::Ambiguous { candidates }) => {
+                                approx = true;
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: raw_target.clone(),
+                                    reason: UnresolvedRefReason::AmbiguousTarget {
+                                        candidates: candidates.clone(),
+                                    },
+                                });
+                                continue;
+                            }
+                            Some(ResolvedImportAlias::External { .. }) | None => {
+                                // External function return type is unknown -> DynamicReceiver (D07 & Option 2)
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: raw_target.clone(),
+                                    reason: UnresolvedRefReason::DynamicReceiver,
+                                });
+                                continue;
+                            }
+                            Some(ResolvedImportAlias::Unique { files, .. }) => {
+                                match resolve_named_symbol_in_files(
+                                    files,
+                                    parsed_files,
+                                    fname,
+                                    None,
+                                    true,
+                                ) {
+                                    LookupResult::Unique(s)
+                                        if s.kind == "function"
+                                            && s.identity_stability
+                                                == IrIdentityStability::DurableCanonical =>
+                                    {
+                                        if !check_symbol_availability_or_withhold(
+                                            rel,
+                                            Some(&fbe.enclosing_key),
+                                            *line,
+                                            UnresolvedRefKind::Call,
+                                            raw_target,
+                                            &s,
+                                            &mut approx,
+                                            &mut forward_file_deps,
+                                            &mut unresolved,
+                                        ) {
+                                            continue;
+                                        }
+                                        Some(s)
+                                    }
+                                    LookupResult::Ambiguous(syms) => {
+                                        emit_ambiguous_symbols_unresolved(
+                                            rel,
+                                            Some(&fbe.enclosing_key),
+                                            *line,
+                                            UnresolvedRefKind::Call,
+                                            raw_target.clone(),
+                                            &syms,
+                                            &mut approx,
+                                            &mut forward_file_deps,
+                                            &mut unresolved,
+                                        );
+                                        continue;
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let Some(fn_sym) = fn_sym_opt else {
+                        unresolved.push(UnresolvedReference {
+                            file: rel.clone(),
+                            enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: raw_target.clone(),
+                            reason: UnresolvedRefReason::DynamicReceiver,
+                        });
+                        continue;
+                    };
+                    let Some((ret_base_expr, ret_is_ptr)) = fn_sym
+                        .return_type
+                        .as_deref()
+                        .and_then(parse_single_concrete_return_type)
+                    else {
+                        unresolved.push(UnresolvedReference {
+                            file: rel.clone(),
+                            enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: raw_target.clone(),
+                            reason: UnresolvedRefReason::DynamicReceiver,
+                        });
+                        continue;
+                    };
+                    let Some(fn_pf) = parsed_files.get(&fn_sym.key.rel_path) else {
+                        unresolved.push(UnresolvedReference {
+                            file: rel.clone(),
+                            enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: raw_target.clone(),
+                            reason: UnresolvedRefReason::DynamicReceiver,
+                        });
+                        continue;
+                    };
+                    let fn_dir = go_dir_of(&fn_pf.extraction.rel_path);
+                    let fn_pkg_files = catalog.visible_same_package_files(fn_pf);
+                    let fn_aliases = resolve_file_import_aliases(fn_pf, catalog, ws_model);
+                    let fn_dot_dirs: Vec<String> = fn_pf
+                        .extraction
+                        .imports
+                        .iter()
+                        .filter(|i| i.is_dot)
+                        .filter_map(|i| {
+                            if let ImportPackageResolution::Unique { dir, .. } =
+                                ws_model.resolve_import_package(&fn_dir, &i.path, catalog)
+                            {
+                                Some(dir)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+
+                    let ret_state = resolve_type_ref_target(
+                        rel,
+                        &ret_base_expr,
+                        &fn_pkg_files,
+                        &fn_dir,
+                        parsed_files,
+                        catalog,
+                        &fn_aliases,
+                        &fn_dot_dirs,
+                    );
+                    let (t_files, t_name, t_dir) = match ret_state {
+                        LocalTypeState::Resolved {
+                            files,
+                            type_name,
+                            dir,
+                        } => {
+                            for tf in &files {
+                                if tf != rel {
+                                    forward_file_deps.insert(tf.clone());
+                                }
+                            }
+                            (files, type_name, dir)
+                        }
+                        LocalTypeState::ExternalModule => {
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
                                 reason: UnresolvedRefReason::ExternalOrMissingModule,
+                            });
+                            continue;
+                        }
+                        LocalTypeState::BlockedConfig(detail) => {
+                            approx = true;
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::UnsupportedBuildConfig { detail },
+                            });
+                            continue;
+                        }
+                        LocalTypeState::UnavailableBuild(detail, files_t) => {
+                            for tf in files_t {
+                                if tf != *rel {
+                                    forward_file_deps.insert(tf);
+                                }
+                            }
+                            approx = true;
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::UnsupportedBuildConfig { detail },
+                            });
+                            continue;
+                        }
+                        LocalTypeState::AmbiguousImport(candidates) => {
+                            approx = true;
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::AmbiguousTarget { candidates },
+                            });
+                            continue;
+                        }
+                        LocalTypeState::DynamicOrUnknown => {
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::DynamicReceiver,
+                            });
+                            continue;
+                        }
+                    };
+
+                    if is_interface_type(&t_files, parsed_files, &t_name) {
+                        unresolved.push(UnresolvedReference {
+                            file: rel.clone(),
+                            enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                            line: *line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: raw_target.clone(),
+                            reason: UnresolvedRefReason::DynamicReceiver,
+                        });
+                        continue;
+                    }
+                    match resolve_promoted_method(
+                        rel,
+                        &caller_dir,
+                        &t_dir,
+                        &t_files,
+                        &t_name,
+                        method_name,
+                        ret_is_ptr,
+                        true,
+                        parsed_files,
+                        catalog,
+                        ws_model,
+                    ) {
+                        PromotedLookupResult::Unique(tgt) => {
+                            if tgt.key.rel_path != *rel {
+                                forward_file_deps.insert(tgt.key.rel_path.clone());
+                            }
+                            edges.push(IrEdge::new(
+                                fbe.enclosing_key.clone(),
+                                tgt.key.to_canonical_string(),
+                                RelationKind::Calls,
+                                EdgeProvenanceKind::ReturnTypeMethodDispatch,
+                                rel.clone(),
+                                *line,
+                                vec![format!("go_ret_method_call:{raw_target}")],
+                            ));
+                        }
+                        PromotedLookupResult::Ambiguous(cands) => {
+                            approx = true;
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                            });
+                        }
+                        PromotedLookupResult::UnavailableBuild(detail, files_t) => {
+                            for tf in files_t {
+                                if tf != *rel {
+                                    forward_file_deps.insert(tf);
+                                }
+                            }
+                            approx = true;
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::UnsupportedBuildConfig { detail },
+                            });
+                        }
+                        PromotedLookupResult::Incomplete(cause, files_t) => {
+                            for tf in files_t {
+                                if tf != *rel {
+                                    forward_file_deps.insert(tf);
+                                }
+                            }
+                            let reason = match cause {
+                                IncompletePromotedCause::ExternalModule => {
+                                    UnresolvedRefReason::ExternalOrMissingModule
+                                }
+                                IncompletePromotedCause::UnsupportedConfig(detail) => {
+                                    approx = true;
+                                    UnresolvedRefReason::UnsupportedBuildConfig { detail }
+                                }
+                                IncompletePromotedCause::Ambiguous(candidates) => {
+                                    approx = true;
+                                    UnresolvedRefReason::AmbiguousTarget { candidates }
+                                }
+                                IncompletePromotedCause::Dynamic => {
+                                    UnresolvedRefReason::DynamicReceiver
+                                }
+                            };
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason,
+                            });
+                        }
+                        PromotedLookupResult::NotFound => {
+                            unresolved.push(UnresolvedReference {
+                                file: rel.clone(),
+                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                line: *line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: raw_target.clone(),
+                                reason: UnresolvedRefReason::DynamicReceiver,
                             });
                         }
                     }
@@ -1910,33 +3469,62 @@ fn resolve_single_go_file(
                     let parts: Vec<&str> = clean_callee.split('.').collect();
                     if parts.len() == 1 {
                         let fn_name = parts[0];
-                        if let Some(_local) = lookup_local(&scopes, fn_name) {
-                            // Local variable / func literal shadows package-level function
+                        if let Some(lb) = lookup_local(&scopes, fn_name) {
+                            if !matches!(lb.kind, LocalBindingKind::TypeShadow) {
+                                unresolved.push(UnresolvedReference {
+                                    file: rel.clone(),
+                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                    line: *line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: clean_callee.to_string(),
+                                    reason: UnresolvedRefReason::DynamicCallee,
+                                });
+                            }
+                            continue;
+                        }
+                        if fbe_type_params.contains(fn_name) {
+                            continue;
+                        }
+                        if let Some(alias_state) = import_aliases.get(fn_name) {
+                            let reason = match alias_state {
+                                ResolvedImportAlias::UnsupportedConfig { detail } => {
+                                    approx = true;
+                                    UnresolvedRefReason::UnsupportedBuildConfig {
+                                        detail: detail.clone(),
+                                    }
+                                }
+                                ResolvedImportAlias::Ambiguous { candidates } => {
+                                    approx = true;
+                                    UnresolvedRefReason::AmbiguousTarget {
+                                        candidates: candidates.clone(),
+                                    }
+                                }
+                                ResolvedImportAlias::Unique { .. }
+                                | ResolvedImportAlias::External { .. } => {
+                                    UnresolvedRefReason::DynamicCallee
+                                }
+                            };
                             unresolved.push(UnresolvedReference {
                                 file: rel.clone(),
                                 enclosing_symbol: Some(fbe.enclosing_key.clone()),
                                 line: *line,
                                 kind: UnresolvedRefKind::Call,
                                 raw_target: clean_callee.to_string(),
-                                reason: UnresolvedRefReason::DynamicCallee,
+                                reason,
                             });
                             continue;
                         }
-                        if is_go_builtin(fn_name) {
-                            continue;
-                        }
-                        // Same-package call or dot-import call
+                        // R01: Check same-package & dot-import declarations BEFORE is_go_builtin(fn_name)!
                         let mut from_dot = false;
-                        let res = resolve_named_symbol_in_files(
+                        let r1 = resolve_named_symbol_in_files(
                             &same_pkg_files,
                             parsed_files,
                             fn_name,
                             None,
                             false,
                         );
-                        let res = if matches!(res, LookupResult::NotFound) && !dot_import_dirs.is_empty() {
+                        let res = if matches!(r1, LookupResult::NotFound) && !dot_import_dirs.is_empty() {
                             from_dot = true;
-                            let mut cands = Vec::new();
                             let mut syms = Vec::new();
                             for d in &dot_import_dirs {
                                 let files: Vec<String> = catalog
@@ -1945,74 +3533,83 @@ fn resolve_single_go_file(
                                     .map(|(_, f)| f)
                                     .collect();
                                 match resolve_named_symbol_in_files(&files, parsed_files, fn_name, None, true) {
-                                    LookupResult::Unique(s) => {
-                                        cands.push(s.key.to_canonical_string());
-                                        syms.push(s);
-                                    }
-                                    LookupResult::Ambiguous(cs) => cands.extend(cs),
+                                    LookupResult::Unique(s) => syms.push(s),
+                                    LookupResult::Ambiguous(cs) => syms.extend(cs),
                                     LookupResult::NotFound => {}
                                 }
                             }
-                            if cands.len() > 1 {
-                                LookupResult::Ambiguous(cands)
-                            } else if let Some(s) = syms.into_iter().next() {
-                                LookupResult::Unique(s)
-                            } else {
-                                LookupResult::NotFound
+                            match syms.len() {
+                                0 => LookupResult::NotFound,
+                                1 => LookupResult::Unique(syms.into_iter().next().unwrap()),
+                                _ => LookupResult::Ambiguous(syms),
                             }
                         } else {
-                            res
+                            r1
                         };
                         match res {
                             LookupResult::Unique(tgt) => {
                                 if matches!(tgt.kind.as_str(), "struct" | "interface" | "type" | "type_alias") {
-                                    if tgt.key.rel_path != *rel {
-                                        forward_file_deps.insert(tgt.key.rel_path.clone());
-                                    }
-                                    let prov = if from_dot {
-                                        EdgeProvenanceKind::WildcardImportResolution
-                                    } else {
-                                        EdgeProvenanceKind::TypeAnnotationReference
-                                    };
-                                    let mut ev_list = vec![format!("go_type_conv:{clean_callee}")];
-                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                    edges.push(IrEdge::new(
-                                        fbe.enclosing_key.clone(),
-                                        tgt.key.to_canonical_string(),
-                                        RelationKind::References,
-                                        prov,
-                                        rel.clone(),
+                                    if check_symbol_availability_or_withhold(
+                                        rel,
+                                        Some(&fbe.enclosing_key),
                                         *line,
-                                        ev_list,
-                                    ));
+                                        UnresolvedRefKind::Reference,
+                                        clean_callee,
+                                        &tgt,
+                                        &mut approx,
+                                        &mut forward_file_deps,
+                                        &mut unresolved,
+                                    ) {
+                                        let prov = if from_dot {
+                                            EdgeProvenanceKind::WildcardImportResolution
+                                        } else {
+                                            EdgeProvenanceKind::TypeAnnotationReference
+                                        };
+                                        edges.push(IrEdge::new(
+                                            fbe.enclosing_key.clone(),
+                                            tgt.key.to_canonical_string(),
+                                            RelationKind::References,
+                                            prov,
+                                            rel.clone(),
+                                            *line,
+                                            vec![format!("go_type_conv:{clean_callee}")],
+                                        ));
+                                    }
                                 } else if tgt.kind == "var" {
-                                    if tgt.key.rel_path != *rel {
-                                        forward_file_deps.insert(tgt.key.rel_path.clone());
-                                    }
-                                    let prov = if from_dot {
-                                        EdgeProvenanceKind::WildcardImportResolution
-                                    } else {
-                                        EdgeProvenanceKind::LexicalSymbolReference
-                                    };
-                                    let mut ev_list = vec![format!("go_var_callee:{clean_callee}")];
-                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                    edges.push(IrEdge::new(
-                                        fbe.enclosing_key.clone(),
-                                        tgt.key.to_canonical_string(),
-                                        RelationKind::References,
-                                        prov,
-                                        rel.clone(),
+                                    if check_symbol_availability_or_withhold(
+                                        rel,
+                                        Some(&fbe.enclosing_key),
                                         *line,
-                                        ev_list,
-                                    ));
-                                    unresolved.push(UnresolvedReference {
-                                        file: rel.clone(),
-                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                        line: *line,
-                                        kind: UnresolvedRefKind::Call,
-                                        raw_target: clean_callee.to_string(),
-                                        reason: UnresolvedRefReason::DynamicCallee,
-                                    });
+                                        UnresolvedRefKind::Call,
+                                        clean_callee,
+                                        &tgt,
+                                        &mut approx,
+                                        &mut forward_file_deps,
+                                        &mut unresolved,
+                                    ) {
+                                        let prov = if from_dot {
+                                            EdgeProvenanceKind::WildcardImportResolution
+                                        } else {
+                                            EdgeProvenanceKind::LexicalSymbolReference
+                                        };
+                                        edges.push(IrEdge::new(
+                                            fbe.enclosing_key.clone(),
+                                            tgt.key.to_canonical_string(),
+                                            RelationKind::References,
+                                            prov,
+                                            rel.clone(),
+                                            *line,
+                                            vec![format!("go_var_callee:{clean_callee}")],
+                                        ));
+                                        unresolved.push(UnresolvedReference {
+                                            file: rel.clone(),
+                                            enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                            line: *line,
+                                            kind: UnresolvedRefKind::Call,
+                                            raw_target: clean_callee.to_string(),
+                                            reason: UnresolvedRefReason::DynamicCallee,
+                                        });
+                                    }
                                 } else if tgt.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
                                     unresolved.push(UnresolvedReference {
                                         file: rel.clone(),
@@ -2024,17 +3621,22 @@ fn resolve_single_go_file(
                                             candidates: vec![tgt.key.to_canonical_string()],
                                         },
                                     });
-                                } else {
-                                    if tgt.key.rel_path != *rel {
-                                        forward_file_deps.insert(tgt.key.rel_path.clone());
-                                    }
+                                } else if check_symbol_availability_or_withhold(
+                                    rel,
+                                    Some(&fbe.enclosing_key),
+                                    *line,
+                                    UnresolvedRefKind::Call,
+                                    clean_callee,
+                                    &tgt,
+                                    &mut approx,
+                                    &mut forward_file_deps,
+                                    &mut unresolved,
+                                ) {
                                     let prov = if from_dot {
                                         EdgeProvenanceKind::WildcardImportResolution
                                     } else {
                                         EdgeProvenanceKind::LexicalDirectCall
                                     };
-                                    let mut ev_list = vec![format!("go_call:{clean_callee}")];
-                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
                                     edges.push(IrEdge::new(
                                         fbe.enclosing_key.clone(),
                                         tgt.key.to_canonical_string(),
@@ -2042,22 +3644,27 @@ fn resolve_single_go_file(
                                         prov,
                                         rel.clone(),
                                         *line,
-                                        ev_list,
+                                        vec![format!("go_call:{clean_callee}")],
                                     ));
                                 }
                             }
-                            LookupResult::Ambiguous(cands) => {
-                                approx = true;
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: clean_callee.to_string(),
-                                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                                });
+                            LookupResult::Ambiguous(syms) => {
+                                emit_ambiguous_symbols_unresolved(
+                                    rel,
+                                    Some(&fbe.enclosing_key),
+                                    *line,
+                                    UnresolvedRefKind::Call,
+                                    clean_callee.to_string(),
+                                    &syms,
+                                    &mut approx,
+                                    &mut forward_file_deps,
+                                    &mut unresolved,
+                                );
                             }
                             LookupResult::NotFound => {
+                                if is_go_builtin(fn_name) {
+                                    continue;
+                                }
                                 unresolved_waiters.insert(format!("go:dir:{caller_dir}::{fn_name}"));
                                 for d in &dot_import_dirs {
                                     unresolved_waiters.insert(format!("go:dir:{d}::{fn_name}"));
@@ -2077,58 +3684,141 @@ fn resolve_single_go_file(
                         let root_ident = parts[0];
                         let method_name = parts[parts.len() - 1];
                         if let Some(lb) = lookup_local(&scopes, root_ident) {
-                            // Local variable / param shadows any import alias of the same name!
-                            let mut cur_type_ctx = lb.resolved_type;
-                            let mut dynamic_step = cur_type_ctx.is_none();
+                            let mut cur_state = lb.type_state;
                             if parts.len() > 2 {
                                 for field in &parts[1..parts.len() - 1] {
-                                    let Some((ref t_files, ref t_name, _)) = cur_type_ctx else {
-                                        dynamic_step = true;
+                                    let LocalTypeState::Resolved {
+                                        files: t_files,
+                                        type_name: t_name,
+                                        ..
+                                    } = &cur_state
+                                    else {
                                         break;
                                     };
-                                    let next_ft = find_struct_field_type(t_files, parsed_files, t_name, field);
-                                    if let Some((f_pf, ft_expr)) = next_ft {
-                                        let f_dir = go_dir_of(&f_pf.extraction.rel_path);
-                                        let mut f_imps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                                        for imp in &f_pf.extraction.imports {
-                                            if !imp.is_dot && !imp.is_blank {
-                                                let k = imp.alias.clone().unwrap_or_else(|| {
-                                                    imp.path.rsplit('/').next().unwrap_or(&imp.path).to_string()
-                                                });
-                                                f_imps.entry(k).or_default().push(imp.path.clone());
-                                            }
+                                    match find_struct_field_type(
+                                        rel,
+                                        t_files,
+                                        parsed_files,
+                                        t_name,
+                                        field,
+                                    ) {
+                                        FieldLookupResult::Unique(f_pf, ft_expr) => {
+                                            let f_dir = go_dir_of(&f_pf.extraction.rel_path);
+                                            let f_aliases = resolve_file_import_aliases(
+                                                f_pf, catalog, ws_model,
+                                            );
+                                            cur_state = resolve_type_ref_target(
+                                                rel,
+                                                &ft_expr,
+                                                &catalog.visible_same_package_files(f_pf),
+                                                &f_dir,
+                                                parsed_files,
+                                                catalog,
+                                                &f_aliases,
+                                                &[],
+                                            );
                                         }
-                                        cur_type_ctx = resolve_type_ref_target(
-                                            &ft_expr,
-                                            &catalog.visible_same_package_files(f_pf),
-                                            &f_dir,
-                                            parsed_files,
-                                            catalog,
-                                            ws_model,
-                                            &f_imps,
-                                            &[],
-                                        );
-                                    } else {
-                                        cur_type_ctx = None;
-                                        dynamic_step = true;
-                                        break;
+                                        FieldLookupResult::Ambiguous(cands) => {
+                                            cur_state = LocalTypeState::AmbiguousImport(cands);
+                                            break;
+                                        }
+                                        FieldLookupResult::UnavailableBuild(detail, files_t) => {
+                                            cur_state =
+                                                LocalTypeState::UnavailableBuild(detail, files_t);
+                                            break;
+                                        }
+                                        FieldLookupResult::NotFound => {
+                                            cur_state = LocalTypeState::DynamicOrUnknown;
+                                            break;
+                                        }
                                     }
                                 }
                             }
 
-                            if dynamic_step || cur_type_ctx.is_none() {
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: clean_callee.to_string(),
-                                    reason: UnresolvedRefReason::DynamicReceiver,
-                                });
-                                continue;
-                            }
-                            let (t_files, t_name, exp_only) = cur_type_ctx.unwrap();
-                            // If receiver type is an interface, dynamic interface dispatch -> unresolved!
+                            let (t_files, t_name, t_dir) = match cur_state {
+                                LocalTypeState::Resolved {
+                                    files,
+                                    type_name,
+                                    dir,
+                                } => {
+                                    for tf in &files {
+                                        if tf != rel {
+                                            forward_file_deps.insert(tf.clone());
+                                        }
+                                    }
+                                    (files, type_name, dir)
+                                }
+                                LocalTypeState::ExternalModule => {
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::ExternalOrMissingModule,
+                                    });
+                                    continue;
+                                }
+                                LocalTypeState::BlockedConfig(detail) => {
+                                    approx = true;
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                            detail,
+                                        },
+                                    });
+                                    continue;
+                                }
+                                LocalTypeState::UnavailableBuild(detail, files_t) => {
+                                    for tf in files_t {
+                                        if tf != *rel {
+                                            forward_file_deps.insert(tf);
+                                        }
+                                    }
+                                    approx = true;
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                            detail,
+                                        },
+                                    });
+                                    continue;
+                                }
+                                LocalTypeState::AmbiguousImport(candidates) => {
+                                    approx = true;
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::AmbiguousTarget {
+                                            candidates,
+                                        },
+                                    });
+                                    continue;
+                                }
+                                LocalTypeState::DynamicOrUnknown => {
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::DynamicReceiver,
+                                    });
+                                    continue;
+                                }
+                            };
+
                             if is_interface_type(&t_files, parsed_files, &t_name) {
                                 unresolved.push(UnresolvedReference {
                                     file: rel.clone(),
@@ -2140,23 +3830,25 @@ fn resolve_single_go_file(
                                 });
                                 continue;
                             }
-                            let t_dir = t_files.first().map(|f| go_dir_of(f)).unwrap_or_default();
                             match resolve_promoted_method(
+                                rel,
+                                &caller_dir,
                                 &t_dir,
                                 &t_files,
                                 &t_name,
                                 method_name,
-                                exp_only,
+                                true,
+                                false,
                                 parsed_files,
                                 catalog,
                                 ws_model,
-                                &imports_by_alias,
                             ) {
-                                LookupResult::Unique(tgt) => {
+                                PromotedLookupResult::Unique(tgt) => {
                                     if tgt.key.rel_path != *rel {
                                         forward_file_deps.insert(tgt.key.rel_path.clone());
                                     }
-                                    let is_self = fbe.receiver_var.as_deref() == Some(root_ident) && parts.len() == 2;
+                                    let is_self = fbe.receiver_var.as_deref() == Some(root_ident)
+                                        && parts.len() == 2;
                                     let prov = if tgt.container.as_deref() != Some(&t_name) {
                                         EdgeProvenanceKind::InheritedMethodDispatch
                                     } else if is_self {
@@ -2164,8 +3856,6 @@ fn resolve_single_go_file(
                                     } else {
                                         EdgeProvenanceKind::TypeAnnotationMethodDispatch
                                     };
-                                    let mut ev_list = vec![format!("go_method_call:{clean_callee}")];
-                                    record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
                                     edges.push(IrEdge::new(
                                         fbe.enclosing_key.clone(),
                                         tgt.key.to_canonical_string(),
@@ -2173,10 +3863,10 @@ fn resolve_single_go_file(
                                         prov,
                                         rel.clone(),
                                         *line,
-                                        ev_list,
+                                        vec![format!("go_method_call:{clean_callee}")],
                                     ));
                                 }
-                                LookupResult::Ambiguous(cands) => {
+                                PromotedLookupResult::Ambiguous(cands) => {
                                     approx = true;
                                     unresolved.push(UnresolvedReference {
                                         file: rel.clone(),
@@ -2184,10 +3874,61 @@ fn resolve_single_go_file(
                                         line: *line,
                                         kind: UnresolvedRefKind::Call,
                                         raw_target: clean_callee.to_string(),
-                                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                                        reason: UnresolvedRefReason::AmbiguousTarget {
+                                            candidates: cands,
+                                        },
                                     });
                                 }
-                                LookupResult::NotFound => {
+                                PromotedLookupResult::UnavailableBuild(detail, files_t) => {
+                                    for tf in files_t {
+                                        if tf != *rel {
+                                            forward_file_deps.insert(tf);
+                                        }
+                                    }
+                                    approx = true;
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                            detail,
+                                        },
+                                    });
+                                }
+                                PromotedLookupResult::Incomplete(cause, files_t) => {
+                                    for tf in files_t {
+                                        if tf != *rel {
+                                            forward_file_deps.insert(tf);
+                                        }
+                                    }
+                                    let reason = match cause {
+                                        IncompletePromotedCause::ExternalModule => {
+                                            UnresolvedRefReason::ExternalOrMissingModule
+                                        }
+                                        IncompletePromotedCause::UnsupportedConfig(detail) => {
+                                            approx = true;
+                                            UnresolvedRefReason::UnsupportedBuildConfig { detail }
+                                        }
+                                        IncompletePromotedCause::Ambiguous(candidates) => {
+                                            approx = true;
+                                            UnresolvedRefReason::AmbiguousTarget { candidates }
+                                        }
+                                        IncompletePromotedCause::Dynamic => {
+                                            UnresolvedRefReason::DynamicReceiver
+                                        }
+                                    };
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason,
+                                    });
+                                }
+                                PromotedLookupResult::NotFound => {
                                     unresolved.push(UnresolvedReference {
                                         file: rel.clone(),
                                         enclosing_symbol: Some(fbe.enclosing_key.clone()),
@@ -2200,137 +3941,8 @@ fn resolve_single_go_file(
                             }
                         } else if parts.len() == 2 {
                             // `pkg.Fn(...)` or `pkg.Type(x)`
-                            if let Some(detail) = blocked_import_aliases.get(root_ident) {
-                                approx = true;
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: clean_callee.to_string(),
-                                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                                        detail: detail.clone(),
-                                    },
-                                });
-                                continue;
-                            }
-                            let Some(imp_paths) = imports_by_alias.get(root_ident) else {
-                                let reason = if external_import_aliases.contains_key(root_ident) {
-                                    UnresolvedRefReason::ExternalOrMissingModule
-                                } else {
-                                    UnresolvedRefReason::DynamicReceiver
-                                };
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: clean_callee.to_string(),
-                                    reason,
-                                });
-                                continue;
-                            };
-                            if imp_paths.len() > 1 {
-                                approx = true;
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: clean_callee.to_string(),
-                                    reason: UnresolvedRefReason::AmbiguousTarget {
-                                        candidates: imp_paths.clone(),
-                                    },
-                                });
-                                continue;
-                            }
-                            let imp_path = &imp_paths[0];
-                            let (dirs, _) = ws_model.resolve_import_dirs(&caller_dir, imp_path);
-                            if dirs.len() != 1 {
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: clean_callee.to_string(),
-                                    reason: UnresolvedRefReason::ExternalOrMissingModule,
-                                });
-                                continue;
-                            }
-                            let files: Vec<String> = catalog
-                                .imported_package_files(&dirs[0])
-                                .into_iter()
-                                .map(|(_, f)| f)
-                                .collect();
-                            if files.is_empty() {
-                                unresolved.push(UnresolvedReference {
-                                    file: rel.clone(),
-                                    enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                    line: *line,
-                                    kind: UnresolvedRefKind::Call,
-                                    raw_target: clean_callee.to_string(),
-                                    reason: UnresolvedRefReason::ExternalOrMissingModule,
-                                });
-                                continue;
-                            }
-                            match resolve_named_symbol_in_files(&files, parsed_files, method_name, None, true) {
-                                LookupResult::Unique(tgt) => {
-                                    if matches!(tgt.kind.as_str(), "struct" | "interface" | "type" | "type_alias") {
-                                        if tgt.key.rel_path != *rel {
-                                            forward_file_deps.insert(tgt.key.rel_path.clone());
-                                        }
-                                        let mut ev_list = vec![format!("go_pkg_type_conv:{clean_callee}")];
-                                        record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                        edges.push(IrEdge::new(
-                                            fbe.enclosing_key.clone(),
-                                            tgt.key.to_canonical_string(),
-                                            RelationKind::References,
-                                            EdgeProvenanceKind::TypeAnnotationReference,
-                                            rel.clone(),
-                                            *line,
-                                            ev_list,
-                                        ));
-                                    } else if tgt.kind == "var" {
-                                        if tgt.key.rel_path != *rel {
-                                            forward_file_deps.insert(tgt.key.rel_path.clone());
-                                        }
-                                        let mut ev_list = vec![format!("go_pkg_var_callee:{clean_callee}")];
-                                        record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                        edges.push(IrEdge::new(
-                                            fbe.enclosing_key.clone(),
-                                            tgt.key.to_canonical_string(),
-                                            RelationKind::References,
-                                            EdgeProvenanceKind::ImportedSymbolReference,
-                                            rel.clone(),
-                                            *line,
-                                            ev_list,
-                                        ));
-                                        unresolved.push(UnresolvedReference {
-                                            file: rel.clone(),
-                                            enclosing_symbol: Some(fbe.enclosing_key.clone()),
-                                            line: *line,
-                                            kind: UnresolvedRefKind::Call,
-                                            raw_target: clean_callee.to_string(),
-                                            reason: UnresolvedRefReason::DynamicCallee,
-                                        });
-                                    } else {
-                                        if tgt.key.rel_path != *rel {
-                                            forward_file_deps.insert(tgt.key.rel_path.clone());
-                                        }
-                                        let mut ev_list = vec![format!("go_pkg_call:{clean_callee}")];
-                                        record_target_build_provenance(ext, rel, &tgt, &mut ev_list, &mut approx);
-                                        edges.push(IrEdge::new(
-                                            fbe.enclosing_key.clone(),
-                                            tgt.key.to_canonical_string(),
-                                            RelationKind::Calls,
-                                            EdgeProvenanceKind::ModuleQualifiedCall,
-                                            rel.clone(),
-                                            *line,
-                                            ev_list,
-                                        ));
-                                    }
-                                }
-                                LookupResult::Ambiguous(cands) => {
+                            match import_aliases.get(root_ident) {
+                                Some(ResolvedImportAlias::UnsupportedConfig { detail }) => {
                                     approx = true;
                                     unresolved.push(UnresolvedReference {
                                         file: rel.clone(),
@@ -2338,18 +3950,161 @@ fn resolve_single_go_file(
                                         line: *line,
                                         kind: UnresolvedRefKind::Call,
                                         raw_target: clean_callee.to_string(),
-                                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                                        reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                            detail: detail.clone(),
+                                        },
                                     });
                                 }
-                                LookupResult::NotFound => {
-                                    unresolved_waiters.insert(format!("go:sym:{imp_path}::{method_name}"));
+                                Some(ResolvedImportAlias::Ambiguous { candidates }) => {
+                                    approx = true;
                                     unresolved.push(UnresolvedReference {
                                         file: rel.clone(),
                                         enclosing_symbol: Some(fbe.enclosing_key.clone()),
                                         line: *line,
                                         kind: UnresolvedRefKind::Call,
                                         raw_target: clean_callee.to_string(),
-                                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                                        reason: UnresolvedRefReason::AmbiguousTarget {
+                                            candidates: candidates.clone(),
+                                        },
+                                    });
+                                }
+                                Some(ResolvedImportAlias::External { .. }) => {
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::ExternalOrMissingModule,
+                                    });
+                                }
+                                Some(ResolvedImportAlias::Unique {
+                                    imp_path, files, ..
+                                }) => {
+                                    match resolve_named_symbol_in_files(
+                                        files,
+                                        parsed_files,
+                                        method_name,
+                                        None,
+                                        true,
+                                    ) {
+                                        LookupResult::Unique(tgt) => {
+                                            if is_go_type_kind(&tgt.kind) {
+                                                if check_symbol_availability_or_withhold(
+                                                    rel,
+                                                    Some(&fbe.enclosing_key),
+                                                    *line,
+                                                    UnresolvedRefKind::Reference,
+                                                    clean_callee,
+                                                    &tgt,
+                                                    &mut approx,
+                                                    &mut forward_file_deps,
+                                                    &mut unresolved,
+                                                ) {
+                                                    edges.push(IrEdge::new(
+                                                        fbe.enclosing_key.clone(),
+                                                        tgt.key.to_canonical_string(),
+                                                        RelationKind::References,
+                                                        EdgeProvenanceKind::TypeAnnotationReference,
+                                                        rel.clone(),
+                                                        *line,
+                                                        vec![format!(
+                                                            "go_pkg_type_conv:{clean_callee}"
+                                                        )],
+                                                    ));
+                                                }
+                                            } else if tgt.kind == "var" {
+                                                if check_symbol_availability_or_withhold(
+                                                    rel,
+                                                    Some(&fbe.enclosing_key),
+                                                    *line,
+                                                    UnresolvedRefKind::Call,
+                                                    clean_callee,
+                                                    &tgt,
+                                                    &mut approx,
+                                                    &mut forward_file_deps,
+                                                    &mut unresolved,
+                                                ) {
+                                                    edges.push(IrEdge::new(
+                                                        fbe.enclosing_key.clone(),
+                                                        tgt.key.to_canonical_string(),
+                                                        RelationKind::References,
+                                                        EdgeProvenanceKind::ImportedSymbolReference,
+                                                        rel.clone(),
+                                                        *line,
+                                                        vec![format!(
+                                                            "go_pkg_var_callee:{clean_callee}"
+                                                        )],
+                                                    ));
+                                                    unresolved.push(UnresolvedReference {
+                                                        file: rel.clone(),
+                                                        enclosing_symbol: Some(
+                                                            fbe.enclosing_key.clone(),
+                                                        ),
+                                                        line: *line,
+                                                        kind: UnresolvedRefKind::Call,
+                                                        raw_target: clean_callee.to_string(),
+                                                        reason: UnresolvedRefReason::DynamicCallee,
+                                                    });
+                                                }
+                                            } else if check_symbol_availability_or_withhold(
+                                                rel,
+                                                Some(&fbe.enclosing_key),
+                                                *line,
+                                                UnresolvedRefKind::Call,
+                                                clean_callee,
+                                                &tgt,
+                                                &mut approx,
+                                                &mut forward_file_deps,
+                                                &mut unresolved,
+                                            ) {
+                                                edges.push(IrEdge::new(
+                                                    fbe.enclosing_key.clone(),
+                                                    tgt.key.to_canonical_string(),
+                                                    RelationKind::Calls,
+                                                    EdgeProvenanceKind::ModuleQualifiedCall,
+                                                    rel.clone(),
+                                                    *line,
+                                                    vec![format!("go_pkg_call:{clean_callee}")],
+                                                ));
+                                            }
+                                        }
+                                        LookupResult::Ambiguous(syms) => {
+                                            emit_ambiguous_symbols_unresolved(
+                                                rel,
+                                                Some(&fbe.enclosing_key),
+                                                *line,
+                                                UnresolvedRefKind::Call,
+                                                clean_callee.to_string(),
+                                                &syms,
+                                                &mut approx,
+                                                &mut forward_file_deps,
+                                                &mut unresolved,
+                                            );
+                                        }
+                                        LookupResult::NotFound => {
+                                            unresolved_waiters.insert(format!(
+                                                "go:sym:{imp_path}::{method_name}"
+                                            ));
+                                            unresolved.push(UnresolvedReference {
+                                                file: rel.clone(),
+                                                enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                                line: *line,
+                                                kind: UnresolvedRefKind::Call,
+                                                raw_target: clean_callee.to_string(),
+                                                reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                                            });
+                                        }
+                                    }
+                                }
+                                None => {
+                                    unresolved.push(UnresolvedReference {
+                                        file: rel.clone(),
+                                        enclosing_symbol: Some(fbe.enclosing_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: clean_callee.to_string(),
+                                        reason: UnresolvedRefReason::DynamicReceiver,
                                     });
                                 }
                             }
@@ -2366,6 +4121,9 @@ fn resolve_single_go_file(
                     }
                 }
             }
+        }
+        if !branch_stack.is_empty() {
+            approx = true;
         }
     }
 
@@ -2386,6 +4144,9 @@ fn resolve_single_go_file(
     probed_targets.sort();
     probed_targets.dedup();
 
+    if !unresolved.is_empty() || ws_model.effective_config_limitation(&caller_dir).is_some() {
+        approx = true;
+    }
     let completeness = if approx {
         IrResolutionCompleteness::ConservativeApproximate
     } else {
@@ -2423,23 +4184,136 @@ fn resolve_single_go_file(
     }
 }
 
+fn parse_single_concrete_return_type(raw: &str) -> Option<(String, bool)> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.contains(',') {
+        return None;
+    }
+    if s.starts_with('(') && s.ends_with(')') {
+        s = s[1..s.len() - 1].trim();
+        if s.is_empty() || s.contains(',') {
+            return None;
+        }
+        // Handle single named result `(s *Store)` or `(res Store)`
+        if let Some((first, rest)) = s.split_once(char::is_whitespace) {
+            if !first.starts_with('*')
+                && !first.contains('[')
+                && !first.contains('.')
+                && !matches!(first, "func" | "map" | "chan" | "struct" | "interface")
+            {
+                let rest_t = rest.trim();
+                if !rest_t.is_empty() {
+                    s = rest_t;
+                }
+            }
+        }
+    }
+    let is_ptr = if let Some(rest) = s.strip_prefix('*') {
+        s = rest.trim();
+        true
+    } else {
+        false
+    };
+    if s.starts_with('*')
+        || s.starts_with("[]")
+        || s.starts_with('[')
+        || s.starts_with("map[")
+        || s.starts_with("chan ")
+        || s.starts_with("<-")
+        || s.starts_with("func(")
+        || s.starts_with("struct{")
+        || s.starts_with("struct ")
+        || s.starts_with("interface{")
+        || s.starts_with("interface ")
+    {
+        return None;
+    }
+    let base = extract_named_type_ref_allow_predeclared(s)?;
+    if is_go_builtin_type_name(&base) {
+        return None;
+    }
+    Some((s.to_string(), is_ptr))
+}
+
+enum FieldLookupResult<'a> {
+    Unique(&'a GoParsedFile, String),
+    Ambiguous(Vec<String>),
+    UnavailableBuild(String, Vec<String>),
+    NotFound,
+}
+
 fn find_struct_field_type<'a>(
+    caller_rel: &str,
     files: &[String],
     parsed_files: &'a BTreeMap<String, GoParsedFile>,
     struct_name: &str,
     field_name: &str,
-) -> Option<(&'a GoParsedFile, String)> {
+) -> FieldLookupResult<'a> {
+    let mut matches: Vec<(&'a GoParsedFile, String)> = Vec::new();
     for f in files {
         let Some(pf) = parsed_files.get(f) else {
             continue;
         };
         for sf in &pf.extraction.struct_fields {
             if sf.struct_name == struct_name && sf.field_name == field_name {
-                return Some((pf, sf.type_expr.clone()));
+                matches.push((pf, sf.type_expr.clone()));
+            }
+        }
+        for emb in &pf.extraction.embeds {
+            if emb.owner_name == struct_name && emb.owner_kind == "struct" {
+                if let Some(named) = extract_named_type_ref_allow_predeclared(&emb.embedded_type_expr) {
+                    let base = named.rsplit('.').next().unwrap_or(&named);
+                    if base == field_name {
+                        matches.push((pf, emb.embedded_type_expr.clone()));
+                    }
+                }
             }
         }
     }
-    None
+    match matches.len() {
+        0 => FieldLookupResult::NotFound,
+        1 => {
+            let (pf, te) = matches.into_iter().next().unwrap();
+            if pf.extraction.build_meta.has_build_constraint
+                && pf.extraction.rel_path != caller_rel
+            {
+                return FieldLookupResult::UnavailableBuild(
+                    format!(
+                        "conditional build-constrained field '{struct_name}.{field_name}' in '{}' requires build-tag evaluation",
+                        pf.extraction.rel_path
+                    ),
+                    vec![pf.extraction.rel_path.clone()],
+                );
+            }
+            FieldLookupResult::Unique(pf, te)
+        }
+        _ => {
+            let mut cands: Vec<String> = matches
+                .iter()
+                .map(|(pf, _)| format!("{}::{struct_name}.{field_name}", pf.extraction.rel_path))
+                .collect();
+            cands.sort();
+            cands.dedup();
+            if matches
+                .iter()
+                .any(|(pf, _)| pf.extraction.build_meta.has_build_constraint)
+            {
+                let files_t: Vec<String> = matches
+                    .iter()
+                    .map(|(pf, _)| pf.extraction.rel_path.clone())
+                    .collect();
+                FieldLookupResult::UnavailableBuild(
+                    format!(
+                        "conditional build-constrained field candidates for '{struct_name}.{field_name}': {}",
+                        cands.join(", ")
+                    ),
+                    files_t,
+                )
+            } else {
+                FieldLookupResult::Ambiguous(cands)
+            }
+        }
+    }
 }
 
 fn is_interface_type(
@@ -2458,38 +4332,6 @@ fn is_interface_type(
         }
     }
     false
-}
-
-fn is_go_predeclared_value(name: &str) -> bool {
-    matches!(
-        name,
-        "true"
-            | "false"
-            | "nil"
-            | "iota"
-            | "string"
-            | "int"
-            | "int8"
-            | "int16"
-            | "int32"
-            | "int64"
-            | "uint"
-            | "uint8"
-            | "uint16"
-            | "uint32"
-            | "uint64"
-            | "uintptr"
-            | "byte"
-            | "rune"
-            | "float32"
-            | "float64"
-            | "complex64"
-            | "complex128"
-            | "bool"
-            | "error"
-            | "any"
-            | "comparable"
-    )
 }
 
 fn is_go_builtin(name: &str) -> bool {
@@ -2790,10 +4632,12 @@ impl GoGraphBuilder {
                 }
                 let old_approx = old_entry.resolved.summary.resolution_completeness
                     == IrResolutionCompleteness::ConservativeApproximate;
-                let new_approx = new_pf.extraction.parse_status != GoParseStatus::Ok
+                let new_approx_syntactic = new_pf.extraction.parse_status != GoParseStatus::Ok
                     || new_pf.extraction.imports.iter().any(|i| i.is_dot)
-                    || new_pf.extraction.build_meta.has_build_constraint;
-                if old_approx || new_approx {
+                    || next_ws_model
+                        .effective_config_limitation(&go_dir_of(&np))
+                        .is_some();
+                if old_approx || new_approx_syntactic {
                     reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
                     report.conservative_fallback_triggered = true;
                     rev_seeds.insert(np.clone());
@@ -2808,7 +4652,7 @@ impl GoGraphBuilder {
                 add_triggers_for_dir(&d, &new_pf);
                 if new_pf.extraction.parse_status != GoParseStatus::Ok
                     || new_pf.extraction.imports.iter().any(|i| i.is_dot)
-                    || new_pf.extraction.build_meta.has_build_constraint
+                    || next_ws_model.effective_config_limitation(&d).is_some()
                 {
                     reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
                     report.conservative_fallback_triggered = true;
@@ -2900,12 +4744,19 @@ impl GoGraphBuilder {
         for (rel, pf) in &next_parsed {
             if reresolve_set.contains(rel) {
                 let resolved = resolve_single_go_file(pf, &next_parsed, &next_catalog, &next_ws_model);
-                if resolved.summary.resolution_completeness
-                    == IrResolutionCompleteness::ConservativeApproximate
-                    && direct_reresolve.contains(rel)
-                {
+                let new_approx = resolved.summary.resolution_completeness
+                    == IrResolutionCompleteness::ConservativeApproximate;
+                let old_approx = self.files.get(rel).is_some_and(|e| {
+                    e.resolved.summary.resolution_completeness
+                        == IrResolutionCompleteness::ConservativeApproximate
+                });
+                if old_approx || new_approx {
                     report.conservative_fallback_triggered = true;
                     approx_changed.insert(rel.clone());
+                    invalidation_map
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(InvalidationReason::ConservativeApproximateMetadata);
                 }
                 next_entries.insert(
                     rel.clone(),
@@ -2952,6 +4803,15 @@ impl GoGraphBuilder {
                     reasons.insert(InvalidationReason::ConservativeApproximateMetadata);
                     let pf = &next_parsed[&dep];
                     let resolved = resolve_single_go_file(pf, &next_parsed, &next_catalog, &next_ws_model);
+                    let new_approx = resolved.summary.resolution_completeness
+                        == IrResolutionCompleteness::ConservativeApproximate;
+                    let old_approx = self.files.get(&dep).is_some_and(|e| {
+                        e.resolved.summary.resolution_completeness
+                            == IrResolutionCompleteness::ConservativeApproximate
+                    });
+                    if old_approx || new_approx {
+                        approx_changed.insert(dep.clone());
+                    }
                     next_entries.insert(
                         dep,
                         GoFileCacheEntry {
@@ -3051,7 +4911,48 @@ impl GoGraphBuilder {
                 check_framed_budget(h.resolved_payload.len(), max_blob, max_total, decoded_acc)?;
                 let p_ver = u32::from_le_bytes(h.parsed_payload[8..12].try_into().unwrap());
                 let r_ver = u32::from_le_bytes(h.resolved_payload[8..12].try_into().unwrap());
-                if p_ver != GO_SEMANTICS_COMPAT_VER || r_ver != GO_SEMANTICS_COMPAT_VER {
+                if p_ver != r_ver || p_ver == 0 {
+                    return Err(IrCacheError::Integrity(format!(
+                        "mismatched or invalid Go cache payload version ({p_ver}, {r_ver}) for '{}'",
+                        h.rel_path
+                    )));
+                }
+                if p_ver == 2 {
+                    // Checked legacy Go v2 payload recognition: only classify as IncompatiblePartition
+                    // if BOTH checked rkyv decoding under exact v2 DTOs AND all 8 metadata checks succeed.
+                    let legacy_parsed: GoParsedFileV2LegacyDto = decode_rkyv(
+                        &h.parsed_payload[GO_IR_HEADER_LEN..],
+                        max_blob,
+                        max_total,
+                        decoded_acc,
+                    )?;
+                    let legacy_resolved_dto: GoResolvedFileDto = decode_rkyv(
+                        &h.resolved_payload[GO_IR_HEADER_LEN..],
+                        max_blob,
+                        max_total,
+                        decoded_acc,
+                    )?;
+                    let legacy_resolved: GoResolvedFile = legacy_resolved_dto.into();
+                    if legacy_parsed.rel_path != h.rel_path
+                        || legacy_resolved.summary.rel_path != h.rel_path
+                        || legacy_parsed.content_blake3 != h.content_blake3
+                        || legacy_parsed.body_fp != h.body_fp
+                        || legacy_parsed.file_resolution_fp != h.file_resolution_fp
+                        || legacy_resolved.summary.resolution_fp != h.resolution_fp
+                        || legacy_resolved.forward_file_deps != h.expected_file_deps
+                        || legacy_resolved.unresolved_waiters != h.expected_waiter_keys
+                    {
+                        return Err(IrCacheError::Integrity(format!(
+                            "legacy Go v2 cache metadata mismatch for '{}'",
+                            h.rel_path
+                        )));
+                    }
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "integrity-valid legacy Go v2 cache payload for '{}' requires rebuild under GO_SEMANTICS_COMPAT_VER={GO_SEMANTICS_COMPAT_VER}",
+                        h.rel_path
+                    )));
+                }
+                if p_ver != GO_SEMANTICS_COMPAT_VER {
                     return Err(IrCacheError::IncompatiblePartition(format!(
                         "Go cache payload version ({p_ver}, {r_ver}) != {GO_SEMANTICS_COMPAT_VER} for '{}'",
                         h.rel_path
@@ -3462,6 +5363,8 @@ impl From<GoStructFieldTypeDto> for GoStructFieldType {
 struct GoExplicitIfaceAssertionDto {
     iface_expr: String,
     impl_expr: String,
+    impl_from_new_builtin: bool,
+    impl_type_refs: Vec<String>,
     line: u32,
 }
 
@@ -3470,6 +5373,8 @@ impl From<&GoExplicitIfaceAssertion> for GoExplicitIfaceAssertionDto {
         Self {
             iface_expr: a.iface_expr.clone(),
             impl_expr: a.impl_expr.clone(),
+            impl_from_new_builtin: a.impl_from_new_builtin,
+            impl_type_refs: a.impl_type_refs.clone(),
             line: a.line,
         }
     }
@@ -3480,6 +5385,8 @@ impl From<GoExplicitIfaceAssertionDto> for GoExplicitIfaceAssertion {
         Self {
             iface_expr: d.iface_expr,
             impl_expr: d.impl_expr,
+            impl_from_new_builtin: d.impl_from_new_builtin,
+            impl_type_refs: d.impl_type_refs,
             line: d.line,
         }
     }
@@ -3537,6 +5444,22 @@ enum GoBodyEventDto {
         type_expr: String,
         line: u32,
     },
+    BuiltinArgTypeBranchBegin {
+        builtin: String,
+    },
+    BuiltinArgExprBranchBegin,
+    BuiltinArgBranchEnd,
+    CallTypeArgsTypeBranchBegin {
+        callee_expr: String,
+    },
+    CallTypeArgsExprBranchBegin,
+    CallTypeArgsBranchEnd,
+    DirectReturnMethodCall {
+        callee_fn_expr: String,
+        method_name: String,
+        raw_target: String,
+        line: u32,
+    },
 }
 
 impl From<&GoBodyEvent> for GoBodyEventDto {
@@ -3568,6 +5491,29 @@ impl From<&GoBodyEvent> for GoBodyEventDto {
                 type_expr: type_expr.clone(),
                 line: *line,
             },
+            GoBodyEvent::BuiltinArgTypeBranchBegin { builtin } => Self::BuiltinArgTypeBranchBegin {
+                builtin: builtin.clone(),
+            },
+            GoBodyEvent::BuiltinArgExprBranchBegin => Self::BuiltinArgExprBranchBegin,
+            GoBodyEvent::BuiltinArgBranchEnd => Self::BuiltinArgBranchEnd,
+            GoBodyEvent::CallTypeArgsTypeBranchBegin { callee_expr } => {
+                Self::CallTypeArgsTypeBranchBegin {
+                    callee_expr: callee_expr.clone(),
+                }
+            }
+            GoBodyEvent::CallTypeArgsExprBranchBegin => Self::CallTypeArgsExprBranchBegin,
+            GoBodyEvent::CallTypeArgsBranchEnd => Self::CallTypeArgsBranchEnd,
+            GoBodyEvent::DirectReturnMethodCall {
+                callee_fn_expr,
+                method_name,
+                raw_target,
+                line,
+            } => Self::DirectReturnMethodCall {
+                callee_fn_expr: callee_fn_expr.clone(),
+                method_name: method_name.clone(),
+                raw_target: raw_target.clone(),
+                line: *line,
+            },
         }
     }
 }
@@ -3594,6 +5540,27 @@ impl From<GoBodyEventDto> for GoBodyEvent {
             }
             GoBodyEventDto::ValueRef { ident_expr, line } => Self::ValueRef { ident_expr, line },
             GoBodyEventDto::TypeRef { type_expr, line } => Self::TypeRef { type_expr, line },
+            GoBodyEventDto::BuiltinArgTypeBranchBegin { builtin } => {
+                Self::BuiltinArgTypeBranchBegin { builtin }
+            }
+            GoBodyEventDto::BuiltinArgExprBranchBegin => Self::BuiltinArgExprBranchBegin,
+            GoBodyEventDto::BuiltinArgBranchEnd => Self::BuiltinArgBranchEnd,
+            GoBodyEventDto::CallTypeArgsTypeBranchBegin { callee_expr } => {
+                Self::CallTypeArgsTypeBranchBegin { callee_expr }
+            }
+            GoBodyEventDto::CallTypeArgsExprBranchBegin => Self::CallTypeArgsExprBranchBegin,
+            GoBodyEventDto::CallTypeArgsBranchEnd => Self::CallTypeArgsBranchEnd,
+            GoBodyEventDto::DirectReturnMethodCall {
+                callee_fn_expr,
+                method_name,
+                raw_target,
+                line,
+            } => Self::DirectReturnMethodCall {
+                callee_fn_expr,
+                method_name,
+                raw_target,
+                line,
+            },
         }
     }
 }
@@ -3694,10 +5661,68 @@ impl From<&GoParsedFile> for GoParsedFileDto {
 }
 
 impl GoParsedFileDto {
+    fn validate_body_event_markers(events: &[GoBodyEvent]) -> Result<(), IrCacheError> {
+        let mut stack: Vec<(u8, bool)> = Vec::new();
+        for ev in events {
+            match ev {
+                GoBodyEvent::BuiltinArgTypeBranchBegin { .. } => stack.push((0, false)),
+                GoBodyEvent::BuiltinArgExprBranchBegin => match stack.last_mut() {
+                    Some((0, in_expr)) if !*in_expr => *in_expr = true,
+                    _ => {
+                        return Err(IrCacheError::Codec(
+                            "unbalanced BuiltinArgExprBranchBegin in cached GoBodyEvent stream"
+                                .to_string(),
+                        ))
+                    }
+                },
+                GoBodyEvent::BuiltinArgBranchEnd => match stack.pop() {
+                    Some((0, true)) => {}
+                    _ => {
+                        return Err(IrCacheError::Codec(
+                            "unbalanced BuiltinArgBranchEnd in cached GoBodyEvent stream"
+                                .to_string(),
+                        ))
+                    }
+                },
+                GoBodyEvent::CallTypeArgsTypeBranchBegin { .. } => stack.push((1, false)),
+                GoBodyEvent::CallTypeArgsExprBranchBegin => match stack.last_mut() {
+                    Some((1, in_expr)) if !*in_expr => *in_expr = true,
+                    _ => {
+                        return Err(IrCacheError::Codec(
+                            "unbalanced CallTypeArgsExprBranchBegin in cached GoBodyEvent stream"
+                                .to_string(),
+                        ))
+                    }
+                },
+                GoBodyEvent::CallTypeArgsBranchEnd => match stack.pop() {
+                    Some((1, true)) => {}
+                    _ => {
+                        return Err(IrCacheError::Codec(
+                            "unbalanced CallTypeArgsBranchEnd in cached GoBodyEvent stream"
+                                .to_string(),
+                        ))
+                    }
+                },
+                _ => {}
+            }
+        }
+        if !stack.is_empty() {
+            return Err(IrCacheError::Codec(
+                "unclosed branch marker in cached GoBodyEvent stream".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn try_into_parsed(self) -> Result<GoParsedFile, IrCacheError> {
         let mut symbols = Vec::with_capacity(self.symbols.len());
         for s in self.symbols {
             symbols.push(s.try_into_symbol()?);
+        }
+        let body_events: Vec<GoFunctionBodyEvents> =
+            self.body_events.into_iter().map(Into::into).collect();
+        for fbe in &body_events {
+            Self::validate_body_event_markers(&fbe.events)?;
         }
         Ok(GoParsedFile {
             extraction: GoFileExtraction {
@@ -3717,7 +5742,7 @@ impl GoParsedFileDto {
                     .map(Into::into)
                     .collect(),
                 type_refs: self.type_refs.into_iter().map(Into::into).collect(),
-                body_events: self.body_events.into_iter().map(Into::into).collect(),
+                body_events,
                 decl_type_params: self.decl_type_params.into_iter().collect(),
                 capability: self.capability.into(),
             },
@@ -3727,6 +5752,74 @@ impl GoParsedFileDto {
             effective_manifest_fp: self.effective_manifest_fp,
         })
     }
+}
+
+// Exact frozen GO_SEMANTICS_COMPAT_VER=2 DTOs for strict legacy v2 payload verification
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct GoExplicitIfaceAssertionV2LegacyDto {
+    iface_expr: String,
+    impl_expr: String,
+    line: u32,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+enum GoBodyEventV2LegacyDto {
+    ScopeEnter,
+    ScopeExit,
+    LocalBind {
+        name: String,
+        explicit_type: Option<String>,
+        inferred_type: Option<String>,
+        is_func_literal: bool,
+    },
+    LocalTypeBind {
+        name: String,
+    },
+    CallSite {
+        callee_expr: String,
+        line: u32,
+    },
+    ValueRef {
+        ident_expr: String,
+        line: u32,
+    },
+    TypeRef {
+        type_expr: String,
+        line: u32,
+    },
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct GoFunctionBodyEventsV2LegacyDto {
+    enclosing_key: String,
+    receiver_var: Option<String>,
+    receiver_base_type: Option<String>,
+    params: Vec<(String, String)>,
+    type_params: Vec<String>,
+    events: Vec<GoBodyEventV2LegacyDto>,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct GoParsedFileV2LegacyDto {
+    rel_path: String,
+    package_name: String,
+    module_name: String,
+    build_meta: GoFileBuildMetaDto,
+    parse_status: u8,
+    parse_error_count: u32,
+    imports: Vec<GoImportSpecDto>,
+    symbols: Vec<GoSymbolDto>,
+    embeds: Vec<GoEmbedEdgeSpecDto>,
+    struct_fields: Vec<GoStructFieldTypeDto>,
+    interface_assertions: Vec<GoExplicitIfaceAssertionV2LegacyDto>,
+    type_refs: Vec<GoTypeRefSiteDto>,
+    body_events: Vec<GoFunctionBodyEventsV2LegacyDto>,
+    decl_type_params: Vec<(String, Vec<String>)>,
+    capability: GoFileCapabilityDto,
+    content_blake3: String,
+    body_fp: String,
+    file_resolution_fp: String,
+    effective_manifest_fp: String,
 }
 
 // Exact frozen c65ab2f unframed Go v1 DTOs for strict legacy payload verification
@@ -3828,7 +5921,7 @@ impl From<GoResolvedFileDto> for GoResolvedFile {
 }
 
 #[cfg(test)]
-mod go_native_config_observation_tests {
+pub(crate) mod go_native_config_observation_tests {
     use super::*;
     use crate::scanner::{scan_workspace_worktree_with_options, ScanHooks, ScanOptions, LANG_MASK_GO};
     use serde_json::{json, Value};
@@ -4050,6 +6143,171 @@ mod go_native_config_observation_tests {
         .unwrap();
     }
 
+    pub(crate) fn test_build_v2_legacy_parsed_payload(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        rel_path: &str,
+        override_rel_path: Option<&str>,
+    ) -> Vec<u8> {
+        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
+        let entry = &builder.files[rel_path];
+        let p = &entry.parsed;
+        let dto = GoParsedFileV2LegacyDto {
+            rel_path: override_rel_path.unwrap_or(&p.extraction.rel_path).to_string(),
+            package_name: p.extraction.package_name.clone(),
+            module_name: p.extraction.module_name.clone(),
+            build_meta: (&p.extraction.build_meta).into(),
+            parse_status: encode_parse_status_u8(p.extraction.parse_status),
+            parse_error_count: p.extraction.parse_error_count,
+            imports: p.extraction.imports.iter().map(Into::into).collect(),
+            symbols: p.extraction.symbols.iter().map(Into::into).collect(),
+            embeds: p.extraction.embeds.iter().map(Into::into).collect(),
+            struct_fields: p.extraction.struct_fields.iter().map(Into::into).collect(),
+            interface_assertions: p
+                .extraction
+                .interface_assertions
+                .iter()
+                .map(|a| GoExplicitIfaceAssertionV2LegacyDto {
+                    iface_expr: a.iface_expr.clone(),
+                    impl_expr: a.impl_expr.clone(),
+                    line: a.line,
+                })
+                .collect(),
+            type_refs: p.extraction.type_refs.iter().map(Into::into).collect(),
+            body_events: p
+                .extraction
+                .body_events
+                .iter()
+                .map(|b| GoFunctionBodyEventsV2LegacyDto {
+                    enclosing_key: b.enclosing_key.clone(),
+                    receiver_var: b.receiver_var.clone(),
+                    receiver_base_type: b.receiver_base_type.clone(),
+                    params: b.params.clone(),
+                    type_params: b.type_params.clone(),
+                    events: b
+                        .events
+                        .iter()
+                        .filter_map(|ev| match ev {
+                            GoBodyEvent::ScopeEnter => Some(GoBodyEventV2LegacyDto::ScopeEnter),
+                            GoBodyEvent::ScopeExit => Some(GoBodyEventV2LegacyDto::ScopeExit),
+                            GoBodyEvent::LocalBind {
+                                name,
+                                explicit_type,
+                                inferred_type,
+                                is_func_literal,
+                            } => Some(GoBodyEventV2LegacyDto::LocalBind {
+                                name: name.clone(),
+                                explicit_type: explicit_type.clone(),
+                                inferred_type: inferred_type.clone(),
+                                is_func_literal: *is_func_literal,
+                            }),
+                            GoBodyEvent::LocalTypeBind { name } => {
+                                Some(GoBodyEventV2LegacyDto::LocalTypeBind { name: name.clone() })
+                            }
+                            GoBodyEvent::CallSite { callee_expr, line } => {
+                                Some(GoBodyEventV2LegacyDto::CallSite {
+                                    callee_expr: callee_expr.clone(),
+                                    line: *line,
+                                })
+                            }
+                            GoBodyEvent::ValueRef { ident_expr, line } => {
+                                Some(GoBodyEventV2LegacyDto::ValueRef {
+                                    ident_expr: ident_expr.clone(),
+                                    line: *line,
+                                })
+                            }
+                            GoBodyEvent::TypeRef { type_expr, line } => {
+                                Some(GoBodyEventV2LegacyDto::TypeRef {
+                                    type_expr: type_expr.clone(),
+                                    line: *line,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            decl_type_params: p
+                .extraction
+                .decl_type_params
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            capability: (&p.extraction.capability).into(),
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+            effective_manifest_fp: p.effective_manifest_fp.clone(),
+        };
+        let raw = encode_rkyv(&dto).unwrap();
+        let mut out = Vec::with_capacity(GO_IR_HEADER_LEN + raw.len());
+        out.extend_from_slice(GO_IR_BLOB_MAGIC);
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&raw);
+        out
+    }
+
+    pub(crate) fn test_build_v1_unframed_parsed_payload(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        rel_path: &str,
+    ) -> Vec<u8> {
+        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
+        let p = &builder.files[rel_path].parsed;
+        let dto = GoParsedFileV1LegacyDto {
+            rel_path: p.extraction.rel_path.clone(),
+            package_name: p.extraction.package_name.clone(),
+            module_name: p.extraction.module_name.clone(),
+            build_meta: (&p.extraction.build_meta).into(),
+            parse_status: encode_parse_status_u8(p.extraction.parse_status),
+            parse_error_count: p.extraction.parse_error_count,
+            imports: p.extraction.imports.iter().map(Into::into).collect(),
+            symbols: p.extraction.symbols.iter().map(Into::into).collect(),
+            embeds: p.extraction.embeds.iter().map(Into::into).collect(),
+            struct_fields: p.extraction.struct_fields.iter().map(Into::into).collect(),
+            interface_assertions: p
+                .extraction
+                .interface_assertions
+                .iter()
+                .map(Into::into)
+                .collect(),
+            type_refs: p.extraction.type_refs.iter().map(Into::into).collect(),
+            body_events: p
+                .extraction
+                .body_events
+                .iter()
+                .map(|b| GoFunctionBodyEventsV1LegacyDto {
+                    enclosing_key: b.enclosing_key.clone(),
+                    receiver_var: b.receiver_var.clone(),
+                    receiver_base_type: b.receiver_base_type.clone(),
+                    params: b.params.clone(),
+                    events: Vec::new(),
+                })
+                .collect(),
+            capability: (&p.extraction.capability).into(),
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+            effective_manifest_fp: p.effective_manifest_fp.clone(),
+        };
+        encode_rkyv(&dto).unwrap()
+    }
+
+    pub(crate) fn test_build_v3_unbalanced_marker_parsed_payload(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        rel_path: &str,
+    ) -> Vec<u8> {
+        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
+        let mut p = builder.files[rel_path].parsed.clone();
+        if let Some(fbe) = p.extraction.body_events.first_mut() {
+            fbe.events.push(GoBodyEvent::BuiltinArgTypeBranchBegin {
+                builtin: "new".to_string(),
+            });
+        }
+        frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+    }
+
     #[test]
     fn ckpt2b1a_go_native_config_observation_controls() {
         // 1. Valid go.work + go.mod local replace
@@ -4099,7 +6357,7 @@ mod go_native_config_observation_tests {
         assert_eq!(reps[0]["version_qualified"], json!(true));
         assert!(b_bad.graph().unresolved_references.iter().any(|u| matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
 
-        // 4. Conflicting same-tier replace -> AmbiguousTarget
+        // 4. Conflicting same-tier replace -> UnsupportedBuildConfig (D01)
         let mut mans_amb = BTreeMap::new();
         mans_amb.insert(
             "go.mod".to_string(),
@@ -4108,6 +6366,6 @@ mod go_native_config_observation_tests {
         let mut srcs_amb = BTreeMap::new();
         srcs_amb.insert("main.go".to_string(), b"package main\nimport \"example.com/x\"\nfunc main() {}\n".to_vec());
         let b_amb = GoGraphBuilder::build_full_from_map_with_manifests(&srcs_amb, &mans_amb).unwrap();
-        assert!(b_amb.graph().unresolved_references.iter().any(|u| matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })));
+        assert!(b_amb.graph().unresolved_references.iter().any(|u| matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
     }
 }

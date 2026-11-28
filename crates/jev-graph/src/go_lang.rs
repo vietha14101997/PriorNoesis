@@ -195,6 +195,8 @@ pub struct GoEmbedEdgeSpec {
 pub struct GoExplicitIfaceAssertion {
     pub iface_expr: String,
     pub impl_expr: String,
+    pub impl_from_new_builtin: bool,
+    pub impl_type_refs: Vec<String>,
     pub line: u32,
 }
 
@@ -228,6 +230,22 @@ pub enum GoBodyEvent {
     },
     TypeRef {
         type_expr: String,
+        line: u32,
+    },
+    BuiltinArgTypeBranchBegin {
+        builtin: String,
+    },
+    BuiltinArgExprBranchBegin,
+    BuiltinArgBranchEnd,
+    CallTypeArgsTypeBranchBegin {
+        callee_expr: String,
+    },
+    CallTypeArgsExprBranchBegin,
+    CallTypeArgsBranchEnd,
+    DirectReturnMethodCall {
+        callee_fn_expr: String,
+        method_name: String,
+        raw_target: String,
         line: u32,
     },
 }
@@ -352,7 +370,19 @@ fn extract_type_expr_clean(node: Node<'_>, source: &[u8]) -> String {
 
 /// Strip `*`, `[]`, and generic `[...]` from a Go type expression to extract the base named type
 /// (possibly `pkg.Type` or `Type`), or `None` for anonymous composite types.
+#[allow(dead_code)]
 pub(crate) fn extract_named_type_ref(raw_type: &str) -> Option<String> {
+    let s = extract_named_type_ref_allow_predeclared(raw_type)?;
+    if is_go_builtin_type_name(&s) {
+        return None;
+    }
+    Some(s)
+}
+
+/// Strip `*`, `[]`, and generic `[...]` from a Go type expression to extract the base named type
+/// (possibly `pkg.Type` or `Type`), retaining predeclared spellings so semantic resolution can
+/// check for user-declared shadowing before falling back to Go universe types.
+pub(crate) fn extract_named_type_ref_allow_predeclared(raw_type: &str) -> Option<String> {
     let mut s = raw_type.trim();
     loop {
         if let Some(rest) = s.strip_prefix('*') {
@@ -364,42 +394,13 @@ pub(crate) fn extract_named_type_ref(raw_type: &str) -> Option<String> {
         }
     }
     let s = s.split('[').next().unwrap_or(s).trim();
-    if s.is_empty()
-        || s.contains(' ')
-        || s.contains('{')
-        || s.contains('(')
-        || matches!(
-            s,
-            "string"
-                | "int"
-                | "int8"
-                | "int16"
-                | "int32"
-                | "int64"
-                | "uint"
-                | "uint8"
-                | "uint16"
-                | "uint32"
-                | "uint64"
-                | "uintptr"
-                | "byte"
-                | "rune"
-                | "float32"
-                | "float64"
-                | "complex64"
-                | "complex128"
-                | "bool"
-                | "error"
-                | "any"
-                | "comparable"
-        )
-    {
+    if s.is_empty() || s.contains(' ') || s.contains('{') || s.contains('(') {
         return None;
     }
     Some(s.to_string())
 }
 
-fn is_go_builtin_type_name(s: &str) -> bool {
+pub(crate) fn is_go_builtin_type_name(s: &str) -> bool {
     matches!(
         s,
         "string"
@@ -427,10 +428,12 @@ fn is_go_builtin_type_name(s: &str) -> bool {
     )
 }
 
-/// Bounded syntactic extraction of all written named types (`Type` or `pkg.Type`) inside
-/// composite and generic type expressions (`[]*T`, `map[K]V`, `chan T`, `func(A) B`, `Box[Item]`).
-pub(crate) fn extract_all_named_type_refs_from_node(node: Node<'_>, source: &[u8]) -> Vec<String> {
-    fn walk(n: Node<'_>, source: &[u8], out: &mut Vec<String>) {
+fn extract_all_named_type_refs_inner(
+    node: Node<'_>,
+    source: &[u8],
+    keep_predeclared: bool,
+) -> Vec<String> {
+    fn walk(n: Node<'_>, source: &[u8], keep_predeclared: bool, out: &mut Vec<String>) {
         match n.kind() {
             "qualified_type" => {
                 let q = clean_ws(node_text(n, source));
@@ -440,26 +443,26 @@ pub(crate) fn extract_all_named_type_refs_from_node(node: Node<'_>, source: &[u8
             }
             "type_identifier" => {
                 let name = node_text(n, source).trim();
-                if !name.is_empty() && !is_go_builtin_type_name(name) {
+                if !name.is_empty() && (keep_predeclared || !is_go_builtin_type_name(name)) {
                     out.push(name.to_string());
                 }
             }
             "parameter_declaration" | "variadic_parameter_declaration" => {
                 if let Some(t) = n.child_by_field_name("type") {
-                    walk(t, source, out);
+                    walk(t, source, keep_predeclared, out);
                 }
             }
             "array_type" => {
                 if let Some(el) = n.child_by_field_name("element") {
-                    walk(el, source, out);
+                    walk(el, source, keep_predeclared, out);
                 }
             }
             "generic_type" => {
                 if let Some(t) = n.child_by_field_name("type") {
-                    walk(t, source, out);
+                    walk(t, source, keep_predeclared, out);
                 }
                 if let Some(ta) = n.child_by_field_name("type_arguments") {
-                    walk(ta, source, out);
+                    walk(ta, source, keep_predeclared, out);
                 }
             }
             "struct_type" | "interface_type" => {
@@ -468,14 +471,27 @@ pub(crate) fn extract_all_named_type_refs_from_node(node: Node<'_>, source: &[u8
             _ => {
                 let mut c = n.walk();
                 for ch in n.named_children(&mut c) {
-                    walk(ch, source, out);
+                    walk(ch, source, keep_predeclared, out);
                 }
             }
         }
     }
     let mut out = Vec::new();
-    walk(node, source, &mut out);
+    walk(node, source, keep_predeclared, &mut out);
     out
+}
+
+/// Bounded syntactic extraction of all written named types (`Type` or `pkg.Type`) inside
+/// composite and generic type expressions (`[]*T`, `map[K]V`, `chan T`, `func(A) B`, `Box[Item]`).
+pub(crate) fn extract_all_named_type_refs_from_node(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    extract_all_named_type_refs_inner(node, source, false)
+}
+
+pub(crate) fn extract_all_named_type_refs_keeping_predeclared(
+    node: Node<'_>,
+    source: &[u8],
+) -> Vec<String> {
+    extract_all_named_type_refs_inner(node, source, true)
 }
 
 fn collect_type_param_names(tpl: Node<'_>, source: &[u8]) -> Vec<String> {
@@ -488,6 +504,19 @@ fn collect_type_param_names(tpl: Node<'_>, source: &[u8]) -> Vec<String> {
                 let s = node_text(nm, source).trim();
                 if !s.is_empty() && s != "_" {
                     out.push(s.to_string());
+                }
+            }
+        } else if ch.kind() == "type_elem" {
+            // In `func (b *Box[T, U]) ...`, tree-sitter-go wraps each receiver type argument in `type_elem`.
+            // Extract ONLY genuine bare binder identifiers, never qualified/composite/negated terms.
+            if ch.named_child_count() == 1 {
+                if let Some(inner) = ch.named_child(0) {
+                    if matches!(inner.kind(), "type_identifier" | "identifier") {
+                        let s = node_text(inner, source).trim();
+                        if !s.is_empty() && s != "_" {
+                            out.push(s.to_string());
+                        }
+                    }
                 }
             }
         } else if ch.kind() == "type_identifier" || ch.kind() == "identifier" {
@@ -595,17 +624,297 @@ fn collect_params(param_list: Node<'_>, source: &[u8]) -> Vec<(String, String)> 
     out
 }
 
+const MAX_BRANCH_EXPANSION_DEPTH: usize = 4;
+
+fn is_unambiguous_go_composite_type_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "map_type"
+            | "slice_type"
+            | "channel_type"
+            | "array_type"
+            | "function_type"
+            | "negated_type"
+    )
+}
+
+fn is_go_type_node_kind(kind: &str) -> bool {
+    is_unambiguous_go_composite_type_node(kind)
+        || matches!(
+            kind,
+            "pointer_type"
+                | "generic_type"
+                | "qualified_type"
+                | "type_identifier"
+                | "parenthesized_type"
+        )
+}
+
+fn is_type_shaped_special_arg(node: Node<'_>, source: &[u8]) -> bool {
+    match node.kind() {
+        "type_identifier" | "qualified_type" | "pointer_type" | "generic_type"
+        | "parenthesized_type" | "identifier" | "index_expression" | "index_list_expression" => {
+            true
+        }
+        "selector_expression" => node
+            .child_by_field_name("operand")
+            .is_some_and(|op| op.kind() == "identifier"),
+        "unary_expression" => {
+            node.child_by_field_name("operator")
+                .is_some_and(|op| node_text(op, source).trim() == "*")
+                && node
+                    .child_by_field_name("operand")
+                    .is_some_and(|op| is_type_shaped_special_arg(op, source))
+        }
+        "parenthesized_expression" => node
+            .named_child(0)
+            .is_some_and(|inner| is_type_shaped_special_arg(inner, source)),
+        _ => false,
+    }
+}
+
+fn is_unambiguous_call_type_args(ta: Node<'_>) -> bool {
+    if ta.named_child_count() > 1 {
+        return true;
+    }
+    let Some(te) = ta.named_child(0) else {
+        return true;
+    };
+    if te.kind() != "type_elem" || te.named_child_count() > 1 {
+        return true;
+    }
+    let Some(inner) = te.named_child(0) else {
+        return true;
+    };
+    !matches!(
+        inner.kind(),
+        "type_identifier" | "qualified_type" | "pointer_type" | "generic_type" | "parenthesized_type"
+    )
+}
+
+fn walk_go_type_in_expr(
+    node: Node<'_>,
+    source: &[u8],
+    events: &mut Vec<GoBodyEvent>,
+    branch_depth: usize,
+) {
+    match node.kind() {
+        "qualified_type" => {
+            let q = clean_ws(node_text(node, source));
+            if !q.is_empty() {
+                events.push(GoBodyEvent::TypeRef {
+                    type_expr: q,
+                    line: (node.start_position().row + 1) as u32,
+                });
+            }
+        }
+        "type_identifier" => {
+            let name = node_text(node, source).trim();
+            if !name.is_empty() && name != "_" {
+                events.push(GoBodyEvent::TypeRef {
+                    type_expr: name.to_string(),
+                    line: (node.start_position().row + 1) as u32,
+                });
+            }
+        }
+        "array_type" => {
+            if let Some(len_n) = node.child_by_field_name("length") {
+                walk_go_expr_inner(len_n, source, events, branch_depth);
+            }
+            if let Some(el) = node.child_by_field_name("element") {
+                walk_go_type_in_expr(el, source, events, branch_depth);
+            }
+        }
+        "map_type" => {
+            if let Some(k) = node.child_by_field_name("key") {
+                walk_go_type_in_expr(k, source, events, branch_depth);
+            }
+            if let Some(v) = node.child_by_field_name("value") {
+                walk_go_type_in_expr(v, source, events, branch_depth);
+            }
+        }
+        "slice_type" => {
+            if let Some(el) = node.child_by_field_name("element") {
+                walk_go_type_in_expr(el, source, events, branch_depth);
+            }
+        }
+        "channel_type" => {
+            if let Some(v) = node.child_by_field_name("value") {
+                walk_go_type_in_expr(v, source, events, branch_depth);
+            }
+        }
+        "generic_type" => {
+            if let Some(t) = node.child_by_field_name("type") {
+                walk_go_type_in_expr(t, source, events, branch_depth);
+            }
+            if let Some(ta) = node.child_by_field_name("type_arguments") {
+                walk_go_type_in_expr(ta, source, events, branch_depth);
+            }
+        }
+        "function_type" => {
+            if let Some(plist) = node.child_by_field_name("parameters") {
+                walk_go_type_in_expr(plist, source, events, branch_depth);
+            }
+            if let Some(res) = node.child_by_field_name("result") {
+                walk_go_type_in_expr(res, source, events, branch_depth);
+            }
+        }
+        "parameter_declaration" | "variadic_parameter_declaration" | "type_parameter_declaration" => {
+            if let Some(t) = node.child_by_field_name("type") {
+                walk_go_type_in_expr(t, source, events, branch_depth);
+            }
+        }
+        "struct_type" | "interface_type" => {
+            // Inline anonymous composite bodies are not named type references
+        }
+        _ => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                walk_go_type_in_expr(ch, source, events, branch_depth);
+            }
+        }
+    }
+}
+
+fn walk_go_type_arg_expr(
+    node: Node<'_>,
+    source: &[u8],
+    events: &mut Vec<GoBodyEvent>,
+    branch_depth: usize,
+) {
+    if is_go_type_node_kind(node.kind()) {
+        walk_go_type_in_expr(node, source, events, branch_depth);
+        return;
+    }
+    match node.kind() {
+        "identifier" => {
+            let name = node_text(node, source).trim();
+            if !name.is_empty() && name != "_" {
+                events.push(GoBodyEvent::TypeRef {
+                    type_expr: name.to_string(),
+                    line: (node.start_position().row + 1) as u32,
+                });
+            }
+        }
+        "selector_expression" => {
+            if node
+                .child_by_field_name("operand")
+                .is_some_and(|op| op.kind() == "identifier")
+            {
+                let q = clean_ws(node_text(node, source));
+                if !q.is_empty() {
+                    events.push(GoBodyEvent::TypeRef {
+                        type_expr: q,
+                        line: (node.start_position().row + 1) as u32,
+                    });
+                }
+            } else {
+                walk_go_expr_inner(node, source, events, branch_depth);
+            }
+        }
+        "unary_expression" => {
+            if node
+                .child_by_field_name("operator")
+                .is_some_and(|op| node_text(op, source).trim() == "*")
+            {
+                if let Some(opnd) = node.child_by_field_name("operand") {
+                    walk_go_type_arg_expr(opnd, source, events, branch_depth);
+                    return;
+                }
+            }
+            walk_go_expr_inner(node, source, events, branch_depth);
+        }
+        "parenthesized_expression" => {
+            if let Some(inner) = node.named_child(0) {
+                walk_go_type_arg_expr(inner, source, events, branch_depth);
+            }
+        }
+        "index_expression" => {
+            if let Some(opnd) = node.child_by_field_name("operand") {
+                walk_go_type_arg_expr(opnd, source, events, branch_depth);
+            }
+            if let Some(idx) = node.child_by_field_name("index") {
+                walk_go_type_arg_expr(idx, source, events, branch_depth);
+            }
+        }
+        "index_list_expression" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                walk_go_type_arg_expr(ch, source, events, branch_depth);
+            }
+        }
+        _ => {
+            walk_go_expr_inner(node, source, events, branch_depth);
+        }
+    }
+}
+
+fn walk_go_expr_in_special_arg(
+    node: Node<'_>,
+    source: &[u8],
+    events: &mut Vec<GoBodyEvent>,
+    branch_depth: usize,
+) {
+    match node.kind() {
+        "type_identifier" => {
+            let name = node_text(node, source).trim();
+            if !name.is_empty() && name != "_" {
+                events.push(GoBodyEvent::ValueRef {
+                    ident_expr: name.to_string(),
+                    line: (node.start_position().row + 1) as u32,
+                });
+            }
+        }
+        "qualified_type" => {
+            let expr = clean_ws(node_text(node, source));
+            if !expr.is_empty() {
+                events.push(GoBodyEvent::ValueRef {
+                    ident_expr: expr,
+                    line: (node.start_position().row + 1) as u32,
+                });
+            }
+        }
+        "pointer_type" | "parenthesized_type" | "type_elem" | "type_arguments" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                walk_go_expr_in_special_arg(ch, source, events, branch_depth);
+            }
+        }
+        "generic_type" => {
+            if let Some(t) = node.child_by_field_name("type") {
+                walk_go_expr_in_special_arg(t, source, events, branch_depth);
+            }
+            if let Some(ta) = node.child_by_field_name("type_arguments") {
+                walk_go_expr_in_special_arg(ta, source, events, branch_depth);
+            }
+        }
+        "array_type" => {
+            if let Some(len_n) = node.child_by_field_name("length") {
+                walk_go_expr_inner(len_n, source, events, branch_depth);
+            }
+        }
+        _ => {
+            walk_go_expr_inner(node, source, events, branch_depth);
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
+    walk_go_expr_inner(node, source, events, 0);
+}
+
+fn walk_go_expr_inner(
+    node: Node<'_>,
+    source: &[u8],
+    events: &mut Vec<GoBodyEvent>,
+    branch_depth: usize,
+) {
     match node.kind() {
         "func_literal" => {
             events.push(GoBodyEvent::ScopeEnter);
             if let Some(plist) = node.child_by_field_name("parameters") {
-                for tr in extract_all_named_type_refs_from_node(plist, source) {
-                    events.push(GoBodyEvent::TypeRef {
-                        type_expr: tr,
-                        line: (plist.start_position().row + 1) as u32,
-                    });
-                }
+                walk_go_type_in_expr(plist, source, events, branch_depth);
                 for (pname, ptype) in collect_params(plist, source) {
                     events.push(GoBodyEvent::LocalBind {
                         name: pname,
@@ -616,53 +925,122 @@ fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
                 }
             }
             if let Some(res) = node.child_by_field_name("result") {
-                for tr in extract_all_named_type_refs_from_node(res, source) {
-                    events.push(GoBodyEvent::TypeRef {
-                        type_expr: tr,
-                        line: (res.start_position().row + 1) as u32,
-                    });
-                }
+                walk_go_type_in_expr(res, source, events, branch_depth);
             }
             if let Some(body) = node.child_by_field_name("body") {
-                walk_go_block(body, source, events);
+                walk_go_block_inner(body, source, events, branch_depth);
             }
             events.push(GoBodyEvent::ScopeExit);
         }
         "call_expression" => {
+            let mut is_make_or_new = false;
+            let mut builtin_name = String::new();
+            let mut callee_for_type_args = String::new();
             if let Some(fn_node) = node.child_by_field_name("function") {
-                let callee = clean_ws(node_text(fn_node, source));
-                if !callee.is_empty() {
-                    events.push(GoBodyEvent::CallSite {
-                        callee_expr: callee,
-                        line: (fn_node.start_position().row + 1) as u32,
-                    });
-                }
+                let mut handled_direct_ret_call = false;
                 if fn_node.kind() == "selector_expression" {
-                    if let Some(op) = fn_node.child_by_field_name("operand") {
-                        walk_go_expr(op, source, events);
+                    if let (Some(op), Some(field)) = (
+                        fn_node.child_by_field_name("operand"),
+                        fn_node.child_by_field_name("field"),
+                    ) {
+                        if op.kind() == "call_expression" {
+                            if let Some(inner_fn) = op.child_by_field_name("function") {
+                                let inner_eligible = inner_fn.kind() == "identifier"
+                                    || (inner_fn.kind() == "selector_expression"
+                                        && inner_fn
+                                            .child_by_field_name("operand")
+                                            .is_some_and(|iop| iop.kind() == "identifier"));
+                                if inner_eligible {
+                                    let callee_fn_expr = clean_ws(node_text(inner_fn, source));
+                                    let method_name = node_text(field, source).trim().to_string();
+                                    if !callee_fn_expr.is_empty() && !method_name.is_empty() {
+                                        handled_direct_ret_call = true;
+                                        walk_go_expr_inner(op, source, events, branch_depth);
+                                        events.push(GoBodyEvent::DirectReturnMethodCall {
+                                            raw_target: format!("{callee_fn_expr}().{method_name}"),
+                                            callee_fn_expr,
+                                            method_name,
+                                            line: (field.start_position().row + 1) as u32,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
-                } else if fn_node.kind() == "func_literal" {
-                    walk_go_expr(fn_node, source, events);
+                }
+                if !handled_direct_ret_call {
+                    let callee = clean_ws(node_text(fn_node, source));
+                    if fn_node.kind() == "identifier"
+                        && matches!(callee.as_str(), "make" | "new")
+                        && node.child_by_field_name("type_arguments").is_none()
+                    {
+                        is_make_or_new = true;
+                        builtin_name = callee.clone();
+                    }
+                    callee_for_type_args = callee.clone();
+                    if !callee.is_empty() {
+                        events.push(GoBodyEvent::CallSite {
+                            callee_expr: callee,
+                            line: (fn_node.start_position().row + 1) as u32,
+                        });
+                    }
+                    if fn_node.kind() == "selector_expression" {
+                        if let Some(op) = fn_node.child_by_field_name("operand") {
+                            walk_go_expr_inner(op, source, events, branch_depth);
+                        }
+                    } else if fn_node.kind() == "func_literal" {
+                        walk_go_expr_inner(fn_node, source, events, branch_depth);
+                    }
+                }
+            }
+            if let Some(ta) = node.child_by_field_name("type_arguments") {
+                if is_unambiguous_call_type_args(ta) || branch_depth >= MAX_BRANCH_EXPANSION_DEPTH {
+                    walk_go_type_in_expr(ta, source, events, branch_depth);
+                } else {
+                    events.push(GoBodyEvent::CallTypeArgsTypeBranchBegin {
+                        callee_expr: callee_for_type_args,
+                    });
+                    walk_go_type_in_expr(ta, source, events, branch_depth + 1);
+                    events.push(GoBodyEvent::CallTypeArgsExprBranchBegin);
+                    walk_go_expr_in_special_arg(ta, source, events, branch_depth + 1);
+                    events.push(GoBodyEvent::CallTypeArgsBranchEnd);
                 }
             }
             if let Some(args) = node.child_by_field_name("arguments") {
                 let mut ac = args.walk();
-                for arg in args.named_children(&mut ac) {
-                    walk_go_expr(arg, source, events);
+                for (arg_idx, arg) in args.named_children(&mut ac).enumerate() {
+                    if is_make_or_new && arg_idx == 0 {
+                        if is_unambiguous_go_composite_type_node(arg.kind()) {
+                            walk_go_type_in_expr(arg, source, events, branch_depth);
+                        } else if is_type_shaped_special_arg(arg, source)
+                            && branch_depth < MAX_BRANCH_EXPANSION_DEPTH
+                        {
+                            events.push(GoBodyEvent::BuiltinArgTypeBranchBegin {
+                                builtin: builtin_name.clone(),
+                            });
+                            walk_go_type_arg_expr(arg, source, events, branch_depth + 1);
+                            events.push(GoBodyEvent::BuiltinArgExprBranchBegin);
+                            walk_go_expr_in_special_arg(arg, source, events, branch_depth + 1);
+                            events.push(GoBodyEvent::BuiltinArgBranchEnd);
+                        } else if is_go_type_node_kind(arg.kind()) {
+                            walk_go_type_in_expr(arg, source, events, branch_depth);
+                        } else {
+                            walk_go_expr_inner(arg, source, events, branch_depth);
+                        }
+                    } else {
+                        walk_go_expr_inner(arg, source, events, branch_depth);
+                    }
                 }
             }
         }
         "composite_literal" => {
             if let Some(tn) = node.child_by_field_name("type") {
-                let line = (tn.start_position().row + 1) as u32;
-                for tr in extract_all_named_type_refs_from_node(tn, source) {
-                    events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
-                }
+                walk_go_type_in_expr(tn, source, events, branch_depth);
             }
             if let Some(body) = node.child_by_field_name("body") {
                 let mut bc = body.walk();
                 for ch in body.named_children(&mut bc) {
-                    walk_go_expr(ch, source, events);
+                    walk_go_expr_inner(ch, source, events, branch_depth);
                 }
             }
         }
@@ -671,7 +1049,7 @@ fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
             let mut kc = node.walk();
             let children: Vec<Node<'_>> = node.named_children(&mut kc).collect();
             if let Some(last) = children.last() {
-                walk_go_expr(*last, source, events);
+                walk_go_expr_inner(*last, source, events, branch_depth);
             }
         }
         "selector_expression" => {
@@ -683,7 +1061,7 @@ fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
                 });
             }
             if let Some(op) = node.child_by_field_name("operand") {
-                walk_go_expr(op, source, events);
+                walk_go_expr_inner(op, source, events, branch_depth);
             }
         }
         "identifier" => {
@@ -695,34 +1073,102 @@ fn walk_go_expr(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
                 });
             }
         }
-        "type_assertion_expression" | "type_conversion_expression" => {
+        "type_assertion_expression" => {
             if let Some(tn) = node.child_by_field_name("type") {
-                let line = (tn.start_position().row + 1) as u32;
-                for tr in extract_all_named_type_refs_from_node(tn, source) {
-                    events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
+                walk_go_type_in_expr(tn, source, events, branch_depth);
+            }
+            let mut tc = node.walk();
+            for ch in node.named_children(&mut tc) {
+                if Some(ch) != node.child_by_field_name("type") {
+                    walk_go_expr_inner(ch, source, events, branch_depth);
+                }
+            }
+        }
+        "type_conversion_expression" => {
+            if let Some(tn) = node.child_by_field_name("type") {
+                if tn.kind() == "generic_type" {
+                    let base_n = tn.child_by_field_name("type").unwrap_or(tn);
+                    let callee = clean_ws(node_text(base_n, source));
+                    if !callee.is_empty() {
+                        events.push(GoBodyEvent::CallSite {
+                            callee_expr: callee.clone(),
+                            line: (base_n.start_position().row + 1) as u32,
+                        });
+                    }
+                    if let Some(ta) = tn.child_by_field_name("type_arguments") {
+                        if is_unambiguous_call_type_args(ta)
+                            || branch_depth >= MAX_BRANCH_EXPANSION_DEPTH
+                        {
+                            walk_go_type_in_expr(ta, source, events, branch_depth);
+                        } else {
+                            events.push(GoBodyEvent::CallTypeArgsTypeBranchBegin {
+                                callee_expr: callee,
+                            });
+                            walk_go_type_in_expr(ta, source, events, branch_depth + 1);
+                            events.push(GoBodyEvent::CallTypeArgsExprBranchBegin);
+                            walk_go_expr_in_special_arg(ta, source, events, branch_depth + 1);
+                            events.push(GoBodyEvent::CallTypeArgsBranchEnd);
+                        }
+                    }
+                } else {
+                    walk_go_type_in_expr(tn, source, events, branch_depth);
                 }
             }
             let mut tc = node.walk();
             for ch in node.named_children(&mut tc) {
                 if Some(ch) != node.child_by_field_name("type") {
-                    walk_go_expr(ch, source, events);
+                    walk_go_expr_inner(ch, source, events, branch_depth);
                 }
             }
+        }
+        "type_instantiation_expression" => {
+            if let Some(tn) = node.child_by_field_name("type") {
+                walk_go_expr_in_special_arg(tn, source, events, branch_depth);
+            }
+            let mut tc = node.walk();
+            for ch in node.named_children(&mut tc) {
+                if Some(ch) != node.child_by_field_name("type") {
+                    walk_go_type_in_expr(ch, source, events, branch_depth);
+                }
+            }
+        }
+        "map_type"
+        | "slice_type"
+        | "channel_type"
+        | "pointer_type"
+        | "array_type"
+        | "function_type"
+        | "generic_type"
+        | "qualified_type"
+        | "type_identifier"
+        | "parenthesized_type"
+        | "negated_type" => {
+            walk_go_type_in_expr(node, source, events, branch_depth);
         }
         _ => {
             let mut cc = node.walk();
             for ch in node.named_children(&mut cc) {
-                walk_go_expr(ch, source, events);
+                walk_go_expr_inner(ch, source, events, branch_depth);
             }
         }
     }
 }
 
+#[allow(dead_code)]
 fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
+    walk_go_stmt_inner(node, source, events, 0);
+}
+
+fn walk_go_stmt_inner(
+    node: Node<'_>,
+    source: &[u8],
+    events: &mut Vec<GoBodyEvent>,
+    branch_depth: usize,
+) {
     match node.kind() {
         "block" => {
             events.push(GoBodyEvent::ScopeEnter);
-            walk_go_block(node, source, events);
+            walk_go_block_inner(node, source, events, branch_depth);
             events.push(GoBodyEvent::ScopeExit);
         }
         "short_var_declaration" => {
@@ -731,7 +1177,7 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
             if let Some(right) = node.child_by_field_name("right") {
                 let mut rc = right.walk();
                 for expr in right.named_children(&mut rc) {
-                    walk_go_expr(expr, source, events);
+                    walk_go_expr_inner(expr, source, events, branch_depth);
                     rhs_inferred.push(infer_rhs_expr_type(expr, source));
                 }
             }
@@ -758,10 +1204,7 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
             for ch in node.named_children(&mut vc) {
                 if ch.kind() == "var_spec" {
                     if let Some(t_node) = ch.child_by_field_name("type") {
-                        let line = (ch.start_position().row + 1) as u32;
-                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
-                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
-                        }
+                        walk_go_type_in_expr(t_node, source, events, branch_depth);
                     }
                     let explicit_t = ch
                         .child_by_field_name("type")
@@ -770,7 +1213,7 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
                     if let Some(val) = ch.child_by_field_name("value") {
                         let mut rc = val.walk();
                         for expr in val.named_children(&mut rc) {
-                            walk_go_expr(expr, source, events);
+                            walk_go_expr_inner(expr, source, events, branch_depth);
                             rhs_inferred.push(infer_rhs_expr_type(expr, source));
                         }
                     }
@@ -795,15 +1238,12 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
             for ch in node.named_children(&mut vc) {
                 if ch.kind() == "const_spec" {
                     if let Some(t_node) = ch.child_by_field_name("type") {
-                        let line = (ch.start_position().row + 1) as u32;
-                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
-                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
-                        }
+                        walk_go_type_in_expr(t_node, source, events, branch_depth);
                     }
                     if let Some(val) = ch.child_by_field_name("value") {
                         let mut rc = val.walk();
                         for expr in val.named_children(&mut rc) {
-                            walk_go_expr(expr, source, events);
+                            walk_go_expr_inner(expr, source, events, branch_depth);
                         }
                     }
                     let mut nc = ch.walk();
@@ -834,17 +1274,11 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
                         }
                     }
                     if let Some(t_node) = spec.child_by_field_name("type") {
-                        let line = (t_node.start_position().row + 1) as u32;
-                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
-                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
-                        }
+                        walk_go_type_in_expr(t_node, source, events, branch_depth);
                     }
                 } else if spec.kind() == "type_alias" {
                     if let Some(t_node) = spec.child_by_field_name("type") {
-                        let line = (t_node.start_position().row + 1) as u32;
-                        for tr in extract_all_named_type_refs_from_node(t_node, source) {
-                            events.push(GoBodyEvent::TypeRef { type_expr: tr, line });
-                        }
+                        walk_go_type_in_expr(t_node, source, events, branch_depth);
                     }
                     if let Some(nm) = spec.child_by_field_name("name") {
                         let name = node_text(nm, source).trim();
@@ -859,7 +1293,7 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
         }
         "range_clause" => {
             if let Some(right) = node.child_by_field_name("right") {
-                walk_go_expr(right, source, events);
+                walk_go_expr_inner(right, source, events, branch_depth);
             }
             if let Some(left) = node.child_by_field_name("left") {
                 let mut lc = left.walk();
@@ -881,10 +1315,10 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
         "type_switch_statement" => {
             events.push(GoBodyEvent::ScopeEnter);
             if let Some(init) = node.child_by_field_name("initializer") {
-                walk_go_stmt(init, source, events);
+                walk_go_stmt_inner(init, source, events, branch_depth);
             }
             if let Some(val) = node.child_by_field_name("value") {
-                walk_go_expr(val, source, events);
+                walk_go_expr_inner(val, source, events, branch_depth);
             }
             if let Some(alias) = node.child_by_field_name("alias") {
                 let name = node_text(alias, source).trim();
@@ -913,14 +1347,14 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
                                     && sub.kind() != "expression_statement"
                                 {
                                     let line = (sub.start_position().row + 1) as u32;
-                                    for tr in extract_all_named_type_refs_from_node(sub, source) {
+                                    for tr in extract_all_named_type_refs_keeping_predeclared(sub, source) {
                                         events.push(GoBodyEvent::TypeRef {
                                             type_expr: tr,
                                             line,
                                         });
                                     }
                                 }
-                                walk_go_stmt(sub, source, events);
+                                walk_go_stmt_inner(sub, source, events, branch_depth);
                             }
                             if !cc.goto_next_sibling() {
                                 break;
@@ -935,19 +1369,19 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
         "communication_case" => {
             events.push(GoBodyEvent::ScopeEnter);
             if let Some(comm) = node.child_by_field_name("communication") {
-                walk_go_stmt(comm, source, events);
+                walk_go_stmt_inner(comm, source, events, branch_depth);
             }
             let mut cc = node.walk();
             for ch in node.named_children(&mut cc) {
                 if Some(ch) != node.child_by_field_name("communication") {
-                    walk_go_stmt(ch, source, events);
+                    walk_go_stmt_inner(ch, source, events, branch_depth);
                 }
             }
             events.push(GoBodyEvent::ScopeExit);
         }
         "receive_statement" => {
             if let Some(right) = node.child_by_field_name("right") {
-                walk_go_expr(right, source, events);
+                walk_go_expr_inner(right, source, events, branch_depth);
             }
             if let Some(left) = node.child_by_field_name("left") {
                 let mut lc = left.walk();
@@ -970,32 +1404,41 @@ fn walk_go_stmt(node: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
             events.push(GoBodyEvent::ScopeEnter);
             let mut sc = node.walk();
             for ch in node.named_children(&mut sc) {
-                walk_go_stmt(ch, source, events);
+                walk_go_stmt_inner(ch, source, events, branch_depth);
             }
             events.push(GoBodyEvent::ScopeExit);
         }
         "statement_list" => {
             let mut sc = node.walk();
             for ch in node.named_children(&mut sc) {
-                walk_go_stmt(ch, source, events);
+                walk_go_stmt_inner(ch, source, events, branch_depth);
             }
         }
         _ => {
-            walk_go_expr(node, source, events);
+            walk_go_expr_inner(node, source, events, branch_depth);
         }
     }
 }
 
 fn walk_go_block(block: Node<'_>, source: &[u8], events: &mut Vec<GoBodyEvent>) {
+    walk_go_block_inner(block, source, events, 0);
+}
+
+fn walk_go_block_inner(
+    block: Node<'_>,
+    source: &[u8],
+    events: &mut Vec<GoBodyEvent>,
+    branch_depth: usize,
+) {
     let mut c = block.walk();
     for ch in block.named_children(&mut c) {
         if ch.kind() == "statement_list" {
             let mut sc = ch.walk();
             for st in ch.named_children(&mut sc) {
-                walk_go_stmt(st, source, events);
+                walk_go_stmt_inner(st, source, events, branch_depth);
             }
         } else {
-            walk_go_stmt(ch, source, events);
+            walk_go_stmt_inner(ch, source, events, branch_depth);
         }
     }
 }
@@ -1255,30 +1698,14 @@ pub fn extract_go_file_with_parser(
                 }
 
                 let mut events = Vec::new();
-                let decl_line = (ch.start_position().row + 1) as u32;
                 if let Some(tp) = ch.child_by_field_name("type_parameters") {
-                    for tr in extract_all_named_type_refs_from_node(tp, source_bytes) {
-                        events.push(GoBodyEvent::TypeRef {
-                            type_expr: tr,
-                            line: decl_line,
-                        });
-                    }
+                    walk_go_type_in_expr(tp, source_bytes, &mut events, 0);
                 }
                 if let Some(pl) = ch.child_by_field_name("parameters") {
-                    for tr in extract_all_named_type_refs_from_node(pl, source_bytes) {
-                        events.push(GoBodyEvent::TypeRef {
-                            type_expr: tr,
-                            line: decl_line,
-                        });
-                    }
+                    walk_go_type_in_expr(pl, source_bytes, &mut events, 0);
                 }
                 if let Some(rn) = ret_node {
-                    for tr in extract_all_named_type_refs_from_node(rn, source_bytes) {
-                        events.push(GoBodyEvent::TypeRef {
-                            type_expr: tr,
-                            line: decl_line,
-                        });
-                    }
+                    walk_go_type_in_expr(rn, source_bytes, &mut events, 0);
                 }
                 if let Some(body) = ch.child_by_field_name("body") {
                     walk_go_block(body, source_bytes, &mut events);
@@ -1406,22 +1833,11 @@ pub fn extract_go_file_with_parser(
                 }
 
                 let mut events = Vec::new();
-                let decl_line = (ch.start_position().row + 1) as u32;
                 if let Some(pl) = ch.child_by_field_name("parameters") {
-                    for tr in extract_all_named_type_refs_from_node(pl, source_bytes) {
-                        events.push(GoBodyEvent::TypeRef {
-                            type_expr: tr,
-                            line: decl_line,
-                        });
-                    }
+                    walk_go_type_in_expr(pl, source_bytes, &mut events, 0);
                 }
                 if let Some(rn) = ret_node {
-                    for tr in extract_all_named_type_refs_from_node(rn, source_bytes) {
-                        events.push(GoBodyEvent::TypeRef {
-                            type_expr: tr,
-                            line: decl_line,
-                        });
-                    }
+                    walk_go_type_in_expr(rn, source_bytes, &mut events, 0);
                 }
                 if let Some(body) = ch.child_by_field_name("body") {
                     walk_go_block(body, source_bytes, &mut events);
@@ -1550,6 +1966,37 @@ pub fn extract_go_file_with_parser(
                                                 embedded_type_expr: ft_str.clone(),
                                                 line,
                                             });
+                                            let mut inner_ft = ft;
+                                            while matches!(
+                                                inner_ft.kind(),
+                                                "pointer_type" | "parenthesized_type"
+                                            ) {
+                                                if let Some(sub) = inner_ft.named_child(0) {
+                                                    inner_ft = sub;
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            if inner_ft.kind() == "generic_type" {
+                                                if let Some(ta) =
+                                                    inner_ft.child_by_field_name("type_arguments")
+                                                {
+                                                    for tr in
+                                                        extract_all_named_type_refs_keeping_predeclared(
+                                                            ta,
+                                                            source_bytes,
+                                                        )
+                                                    {
+                                                        type_refs.push(GoTypeRefSite {
+                                                            enclosing_symbol: Some(
+                                                                sym_key_str.clone(),
+                                                            ),
+                                                            type_expr: tr,
+                                                            line,
+                                                        });
+                                                    }
+                                                }
+                                            }
                                         } else {
                                             for fn_node in fnames {
                                                 let fname = node_text(fn_node, source_bytes).trim();
@@ -1562,7 +2009,7 @@ pub fn extract_go_file_with_parser(
                                                     });
                                                 }
                                             }
-                                            for tr in extract_all_named_type_refs_from_node(ft, source_bytes) {
+                                            for tr in extract_all_named_type_refs_keeping_predeclared(ft, source_bytes) {
                                                 type_refs.push(GoTypeRefSite {
                                                     enclosing_symbol: Some(sym_key_str.clone()),
                                                     type_expr: tr,
@@ -1578,14 +2025,60 @@ pub fn extract_go_file_with_parser(
                             for ich in t_node.named_children(&mut ic) {
                                 match ich.kind() {
                                     "type_elem" => {
-                                        let emb = clean_ws(node_text(ich, source_bytes));
-                                        if !emb.is_empty() {
-                                            embeds.push(GoEmbedEdgeSpec {
-                                                owner_name: name.clone(),
-                                                owner_kind: "interface".to_string(),
-                                                embedded_type_expr: emb,
-                                                line: (ich.start_position().row + 1) as u32,
-                                            });
+                                        let line = (ich.start_position().row + 1) as u32;
+                                        let mut tc = ich.walk();
+                                        let terms: Vec<Node<'_>> =
+                                            ich.named_children(&mut tc).collect();
+                                        if terms.len() == 1
+                                            && matches!(
+                                                terms[0].kind(),
+                                                "type_identifier"
+                                                    | "qualified_type"
+                                                    | "generic_type"
+                                            )
+                                        {
+                                            let emb = clean_ws(node_text(terms[0], source_bytes));
+                                            if !emb.is_empty() {
+                                                embeds.push(GoEmbedEdgeSpec {
+                                                    owner_name: name.clone(),
+                                                    owner_kind: "interface".to_string(),
+                                                    embedded_type_expr: emb,
+                                                    line,
+                                                });
+                                            }
+                                            if terms[0].kind() == "generic_type" {
+                                                if let Some(ta) =
+                                                    terms[0].child_by_field_name("type_arguments")
+                                                {
+                                                    for tr in
+                                                        extract_all_named_type_refs_keeping_predeclared(
+                                                            ta,
+                                                            source_bytes,
+                                                        )
+                                                    {
+                                                        type_refs.push(GoTypeRefSite {
+                                                            enclosing_symbol: Some(
+                                                                sym_key_str.clone(),
+                                                            ),
+                                                            type_expr: tr,
+                                                            line,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            for tr in
+                                                extract_all_named_type_refs_keeping_predeclared(
+                                                    ich,
+                                                    source_bytes,
+                                                )
+                                            {
+                                                type_refs.push(GoTypeRefSite {
+                                                    enclosing_symbol: Some(sym_key_str.clone()),
+                                                    type_expr: tr,
+                                                    line,
+                                                });
+                                            }
                                         }
                                     }
                                     "method_elem" => {
@@ -1621,7 +2114,7 @@ pub fn extract_go_file_with_parser(
                                                 let m_key_str = m_key.to_canonical_string();
                                                 let m_line = (ich.start_position().row + 1) as u32;
                                                 if let Some(pl) = ich.child_by_field_name("parameters") {
-                                                    for tr in extract_all_named_type_refs_from_node(pl, source_bytes) {
+                                                    for tr in extract_all_named_type_refs_keeping_predeclared(pl, source_bytes) {
                                                         type_refs.push(GoTypeRefSite {
                                                             enclosing_symbol: Some(m_key_str.clone()),
                                                             type_expr: tr,
@@ -1630,7 +2123,7 @@ pub fn extract_go_file_with_parser(
                                                     }
                                                 }
                                                 if let Some(rn) = ich.child_by_field_name("result") {
-                                                    for tr in extract_all_named_type_refs_from_node(rn, source_bytes) {
+                                                    for tr in extract_all_named_type_refs_keeping_predeclared(rn, source_bytes) {
                                                         type_refs.push(GoTypeRefSite {
                                                             enclosing_symbol: Some(m_key_str.clone()),
                                                             type_expr: tr,
@@ -1682,7 +2175,7 @@ pub fn extract_go_file_with_parser(
                             }
                         } else {
                             let line = (t_node.start_position().row + 1) as u32;
-                            for tr in extract_all_named_type_refs_from_node(t_node, source_bytes) {
+                            for tr in extract_all_named_type_refs_keeping_predeclared(t_node, source_bytes) {
                                 type_refs.push(GoTypeRefSite {
                                     enclosing_symbol: Some(sym_key_str.clone()),
                                     type_expr: tr,
@@ -1733,13 +2226,15 @@ pub fn extract_go_file_with_parser(
                             exported: is_go_exported(&name),
                             receiver_base_type: None,
                             receiver_is_pointer: false,
-                            return_type: None,
+                            return_type: spec
+                                .child_by_field_name("type")
+                                .map(|t| extract_type_expr_clean(t, source_bytes)),
                             has_build_constraint: !build_constraints.is_empty()
                                 || !filename_tags.is_empty(),
                         });
                         if let Some(t_node) = spec.child_by_field_name("type") {
                             let line = (t_node.start_position().row + 1) as u32;
-                            for tr in extract_all_named_type_refs_from_node(t_node, source_bytes) {
+                            for tr in extract_all_named_type_refs_keeping_predeclared(t_node, source_bytes) {
                                 type_refs.push(GoTypeRefSite {
                                     enclosing_symbol: Some(sym_key_str.clone()),
                                     type_expr: tr,
@@ -1788,11 +2283,24 @@ pub fn extract_go_file_with_parser(
                     let names: Vec<Node<'_>> =
                         spec.children_by_field_name("name", &mut nc).collect();
 
-                    // Capture explicit interface assertions `var _ Store = (*MemStore)(nil)`
+                    // Capture explicit interface assertions `var _ Store = (*MemStore)(nil)` / `var _ Store = new(MemStore)`
+                    // and independent written named-type references (`enclosing_symbol: None` -> `<module>`).
                     if decl_kind == "var"
                         && names.len() == 1
                         && node_text(names[0], source_bytes).trim() == "_"
                     {
+                        let line = (spec.start_position().row + 1) as u32;
+                        if let Some(t_node) = t_node_opt {
+                            for tr in
+                                extract_all_named_type_refs_keeping_predeclared(t_node, source_bytes)
+                            {
+                                type_refs.push(GoTypeRefSite {
+                                    enclosing_symbol: None,
+                                    type_expr: tr,
+                                    line,
+                                });
+                            }
+                        }
                         if let (Some(iface_t), Some(val_list)) =
                             (explicit_t.as_ref(), spec.child_by_field_name("value"))
                         {
@@ -1802,12 +2310,15 @@ pub fn extract_go_file_with_parser(
                                 first
                             };
                             if let Some(first_val) = first_val_opt {
-                                let impl_raw = extract_impl_from_assertion(first_val, source_bytes);
-                                if let Some(impl_expr) = impl_raw {
+                                if let Some((impl_expr, impl_from_new_builtin, impl_type_refs)) =
+                                    extract_impl_from_assertion(first_val, source_bytes)
+                                {
                                     interface_assertions.push(GoExplicitIfaceAssertion {
                                         iface_expr: iface_t.clone(),
                                         impl_expr,
-                                        line: (spec.start_position().row + 1) as u32,
+                                        impl_from_new_builtin,
+                                        impl_type_refs,
+                                        line,
                                     });
                                 }
                             }
@@ -1966,21 +2477,59 @@ pub fn extract_go_file_with_parser(
     }
 }
 
-fn extract_impl_from_assertion(node: Node<'_>, source: &[u8]) -> Option<String> {
+fn extract_type_refs_from_type_shaped_node(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dummy = Vec::new();
+    walk_go_type_arg_expr(node, source, &mut dummy, MAX_BRANCH_EXPANSION_DEPTH);
+    for ev in dummy {
+        if let GoBodyEvent::TypeRef { type_expr, .. } = ev {
+            out.push(type_expr);
+        }
+    }
+    out
+}
+
+fn extract_impl_from_assertion(node: Node<'_>, source: &[u8]) -> Option<(String, bool, Vec<String>)> {
     match node.kind() {
         // (*MemStore)(nil) -> call_expression { function: parenthesized_expression(pointer_type(MemStore)) }
+        // new(MemStore) -> call_expression { function: identifier("new"), arguments: [MemStore] }
         "call_expression" => {
             let fn_n = node.child_by_field_name("function")?;
-            extract_named_type_ref(&extract_type_expr_clean(fn_n, source))
+            let fn_txt = clean_ws(node_text(fn_n, source));
+            if fn_n.kind() == "identifier" && fn_txt == "new" {
+                let args = node.child_by_field_name("arguments")?;
+                let mut ac = args.walk();
+                let arg0 = args.named_children(&mut ac).next()?;
+                if !is_go_type_node_kind(arg0.kind()) && !is_type_shaped_special_arg(arg0, source) {
+                    return None;
+                }
+                let raw = clean_ws(node_text(arg0, source));
+                let impl_expr = extract_named_type_ref_allow_predeclared(&raw)?;
+                let refs = extract_type_refs_from_type_shaped_node(arg0, source);
+                return Some((impl_expr, true, refs));
+            }
+            let refs = extract_type_refs_from_type_shaped_node(fn_n, source);
+            let impl_expr = extract_named_type_ref_allow_predeclared(&extract_type_expr_clean(fn_n, source))
                 .or_else(|| {
                     let s = clean_ws(node_text(fn_n, source));
                     let inner = s.trim_start_matches('(').trim_end_matches(')').trim();
-                    extract_named_type_ref(inner)
-                })
+                    extract_named_type_ref_allow_predeclared(inner)
+                })?;
+            Some((impl_expr, false, refs))
+        }
+        "type_conversion_expression" => {
+            let tn = node.child_by_field_name("type")?;
+            let refs = extract_type_refs_from_type_shaped_node(tn, source);
+            let s = extract_type_expr_clean(tn, source);
+            let inner = s.trim_start_matches('(').trim_end_matches(')').trim();
+            let impl_expr = extract_named_type_ref_allow_predeclared(inner)?;
+            Some((impl_expr, false, refs))
         }
         "composite_literal" => {
             let tn = node.child_by_field_name("type")?;
-            extract_named_type_ref(&extract_type_expr_clean(tn, source))
+            let refs = extract_type_refs_from_type_shaped_node(tn, source);
+            let impl_expr = extract_named_type_ref_allow_predeclared(&extract_type_expr_clean(tn, source))?;
+            Some((impl_expr, false, refs))
         }
         "unary_expression" => {
             let op = node.child_by_field_name("operand")?;
@@ -1990,6 +2539,10 @@ fn extract_impl_from_assertion(node: Node<'_>, source: &[u8]) -> Option<String> 
             let inner = node.named_child(0)?;
             extract_impl_from_assertion(inner, source)
         }
-        _ => extract_named_type_ref(&clean_ws(node_text(node, source))),
+        _ => {
+            let refs = extract_type_refs_from_type_shaped_node(node, source);
+            let impl_expr = extract_named_type_ref_allow_predeclared(&clean_ws(node_text(node, source)))?;
+            Some((impl_expr, false, refs))
+        }
     }
 }

@@ -397,14 +397,14 @@ func CallPlat() {
         "expected AmbiguousTarget for diamond embedded Dup()"
     );
 
-    // Build-variant `svc.PlatOnly()` -> AmbiguousTarget or ConservativeApproximate
+    // Build-variant `svc.PlatOnly()` -> UnsupportedBuildConfig (D01: unknown build context with multiple variants)
     assert!(
         ir.unresolved_references.iter().any(|u| {
             u.file == "app/plat_caller.go"
                 && u.raw_target.contains("PlatOnly")
-                && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+                && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
         }),
-        "expected AmbiguousTarget for multi-build-tag PlatOnly()"
+        "expected UnsupportedBuildConfig for multi-build-tag PlatOnly()"
     );
     assert!(
         ir.unresolved_references.iter().any(|u| {
@@ -2434,4 +2434,516 @@ fn ckpt2b1a_structured_unresolved_multiplicity_and_mode_schemas() {
     assert_eq!(unres.len(), 2);
     assert_ne!(unres[0]["reason_raw"], unres[1]["reason_raw"]);
     assert_ne!(unres[0]["candidates"], unres[1]["candidates"]);
+}
+
+#[test]
+fn ckpt2b1_cons_p01_type_args_builtins_and_generics() {
+    let mut manifests = BTreeMap::new();
+    manifests.insert("go.mod".to_string(), b"module example.com/p01\n\ngo 1.22\n".to_vec());
+
+    let pkg_src = br#"package pkg
+type Item struct{}
+type K struct{}
+type V struct{}
+const MyConst = 42
+func Foo[T any](x T) T { return x }
+"#;
+    let ints_src = br#"package ints
+type Dummy struct{}
+"#;
+    let main_src = br#"package main
+import (
+    "example.com/p01/pkg"
+    int "example.com/p01/ints"
+)
+
+type Item struct{}
+type Box[T any] struct{}
+type PairBox[A any, B any] struct{}
+type MySlice []Item
+type error struct{}
+
+const Capacity = 8
+
+func computeCap() int { return 4 }
+func Foo[T any](x T) T { return x }
+
+var pkgFns = []func(int){}
+const idx = 0
+
+func UseTypesAndGenerics(e error) {
+    _ = make(map[int]Item)
+    _ = make([]*pkg.Item, 0)
+    _ = make(chan pkg.Item, 1)
+    _ = make(map[pkg.K]Box[pkg.V])
+    _ = new(Item)
+    _ = new(pkg.Item)
+    _ = new(*Item)
+    _ = new(Box[Item])
+    _ = new(PairBox[pkg.K, pkg.V])
+    _ = make(MySlice, computeCap())
+    _ = Foo[Item](Item{})
+    _ = pkg.Foo[[]pkg.Item](nil)
+    pkgFns[idx](1)
+    fns := []func(int){}
+    fns[idx](2)
+    _ = new([Capacity]Item)
+    var buf [Capacity]Item
+    _ = buf
+    _ = new(error)
+    _ = new(int)
+    _ = new(string)
+    _ = new(new(new(new(new(Item)))))
+}
+"#;
+    let non_type_shadow_src = br#"package main
+func UseErrFn() {
+    _ = new(error)
+}
+"#;
+    let sources = BTreeMap::from([
+        ("pkg/pkg.go".to_string(), pkg_src.to_vec()),
+        ("ints/ints.go".to_string(), ints_src.to_vec()),
+        ("main.go".to_string(), main_src.to_vec()),
+    ]);
+
+    let builder = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+    let ir = builder.graph();
+
+    let has_edge = |src_substr: &str, dst_substr: &str, rel: RelationKind| -> bool {
+        ir.edges.iter().any(|e| {
+            e.src.contains(src_substr) && e.dst.contains(dst_substr) && e.relation == rel
+        })
+    };
+
+    // 1. make/new composite & generic type args
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::Item#struct", RelationKind::References));
+    assert!(has_edge("UseTypesAndGenerics#function", "pkg/pkg.go::Item#struct", RelationKind::References));
+    assert!(has_edge("UseTypesAndGenerics#function", "pkg/pkg.go::K#struct", RelationKind::References));
+    assert!(has_edge("UseTypesAndGenerics#function", "pkg/pkg.go::V#struct", RelationKind::References));
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::Box#struct", RelationKind::References));
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::PairBox#struct", RelationKind::References));
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::MySlice#type", RelationKind::References));
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::computeCap#function", RelationKind::Calls));
+
+    // 2. Generic calls vs index calls
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::Foo#function", RelationKind::Calls));
+    assert!(has_edge("UseTypesAndGenerics#function", "pkg/pkg.go::Foo#function", RelationKind::Calls));
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::idx#const", RelationKind::References));
+    assert!(!has_edge("UseTypesAndGenerics#function", "idx", RelationKind::Calls));
+    assert!(ir.unresolved_references.iter().any(|u| {
+        u.file == "main.go" && u.reason == UnresolvedRefReason::DynamicCallee
+    }));
+
+    // 3. Expression-bearing type position `[Capacity]Item`
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::Capacity#const", RelationKind::References));
+
+    // 4. Predeclared shadowing: user `type error struct{}` resolves, `import int` shadows `int` -> UnboundName,
+    //    unshadowed `string` produces no error.
+    assert!(has_edge("UseTypesAndGenerics#function", "main.go::error#struct", RelationKind::References));
+    assert!(ir.unresolved_references.iter().any(|u| {
+        u.file == "main.go" && u.raw_target == "int" && u.reason == UnresolvedRefReason::UnboundName
+    }));
+    assert!(!ir.unresolved_references.iter().any(|u| u.raw_target == "string"));
+
+    // 5. Dedup on References edges per (src, dst)
+    let mut ref_pairs = BTreeSet::new();
+    for e in &ir.edges {
+        if e.relation == RelationKind::References {
+            assert!(ref_pairs.insert((e.src.clone(), e.dst.clone())), "duplicate References edge: {:?}", e);
+        }
+    }
+
+    // 6. Non-type shadowing of `error` in separate package without `type error struct{}`
+    let mut s_non_type = BTreeMap::from([(
+        "nt/nt.go".to_string(),
+        b"package nt\nfunc error() {}\nfunc Run() { _ = new(error) }\n".to_vec(),
+    )]);
+    let _ = non_type_shadow_src;
+    let b_nt = GoGraphBuilder::build_full_from_map_with_manifests(&s_non_type, &manifests).unwrap();
+    assert!(!b_nt.graph().edges.iter().any(|e| e.relation == RelationKind::References && e.dst.contains("error#function")));
+    assert!(b_nt.graph().unresolved_references.iter().any(|u| u.raw_target == "error" && u.reason == UnresolvedRefReason::UnboundName));
+    s_non_type.clear();
+
+    // 7. Consistent R01 builtin shadowing + incremental add/remove + local `new := fn`
+    let mut inc_srcs = BTreeMap::from([
+        ("pkg/pkg.go".to_string(), pkg_src.to_vec()),
+        ("use/u.go".to_string(), b"package u\nimport \"example.com/p01/pkg\"\ntype Item struct{}\nvar arr = []int{1}\nconst idx = 0\nfunc Run() {\n    _ = new(Item)\n}\nfunc LocalShadow(fn func(any)) {\n    new := fn\n    new(pkg.MyConst)\n    new(arr[idx])\n}\n".to_vec()),
+    ]);
+    let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&inc_srcs, &manifests).unwrap();
+    assert!(inc.graph().edges.iter().any(|e| e.src.contains("Run#function") && e.dst.contains("Item#struct") && e.relation == RelationKind::References));
+    assert!(inc.graph().edges.iter().any(|e| e.src.contains("LocalShadow#function") && e.dst.contains("pkg/pkg.go::MyConst#const") && e.relation == RelationKind::References));
+    assert!(inc.graph().edges.iter().any(|e| e.src.contains("LocalShadow#function") && e.dst.contains("use/u.go::idx#const") && e.relation == RelationKind::References));
+
+    // Add package-level `func new` in sibling file -> Run() switches from TypeRef(Item) to Calls(new#function)
+    let sib_new = b"package u\nfunc new(v any) int { return 0 }\n".to_vec();
+    inc_srcs.insert("use/shadow.go".to_string(), sib_new.clone());
+    inc.apply_changes(&BTreeMap::from([("use/shadow.go".to_string(), sib_new)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    let cold_shadow = GoGraphBuilder::build_full_from_map_with_manifests(&inc_srcs, &manifests).unwrap();
+    assert_eq!(inc.graph(), cold_shadow.graph());
+    assert!(inc.graph().edges.iter().any(|e| e.src.contains("Run#function") && e.dst.contains("use/shadow.go::new#function") && e.relation == RelationKind::Calls));
+    assert!(!inc.graph().edges.iter().any(|e| e.src.contains("Run#function") && e.dst.contains("Item#struct") && e.relation == RelationKind::References));
+
+    // Remove `use/shadow.go` -> reverts to TypeRef(Item)
+    inc_srcs.remove("use/shadow.go");
+    inc.apply_changes(&BTreeMap::new(), &BTreeSet::from(["use/shadow.go".to_string()]), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    let cold_unshadow = GoGraphBuilder::build_full_from_map_with_manifests(&inc_srcs, &manifests).unwrap();
+    assert_eq!(inc.graph(), cold_unshadow.graph());
+    assert!(inc.graph().edges.iter().any(|e| e.src.contains("Run#function") && e.dst.contains("Item#struct") && e.relation == RelationKind::References));
+}
+
+#[test]
+fn ckpt2b1_cons_d01_to_d07_workspace_availability_and_adjacent() {
+    // D01 & D02: Workspace replace propagation, override, contradictory replaces, populated vs empty,
+    //            two populated providers -> AmbiguousTarget, standalone non-member isolation, incremental wake.
+    {
+        let mut manifests = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse (\n    ./mod_a\n    ./mod_b\n)\n".to_vec()),
+            ("mod_a/go.mod".to_string(), b"module example.com/a\n\ngo 1.22\n".to_vec()),
+            ("mod_b/go.mod".to_string(), b"module example.com/b\n\nreplace example.com/shared => ../shared_impl\n".to_vec()),
+            ("standalone/go.mod".to_string(), b"module example.com/standalone\n\ngo 1.22\n".to_vec()),
+        ]);
+        let mut sources = BTreeMap::from([
+            ("shared_impl/s.go".to_string(), b"package shared\nfunc Ping() {}\n".to_vec()),
+            ("mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared\"\nfunc Run() { shared.Ping() }\n".to_vec()),
+            ("mod_b/b.go".to_string(), b"package b\nfunc B() {}\n".to_vec()),
+            ("standalone/st.go".to_string(), b"package st\nimport \"example.com/shared\"\nfunc St() {}\n".to_vec()),
+        ]);
+        let b = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        // Sibling replace from mod_b takes effect in mod_a
+        assert!(b.graph().edges.iter().any(|e| e.src.contains("mod_a/a.go::Run") && e.dst.contains("shared_impl/s.go::Ping") && e.relation == RelationKind::Calls));
+        // Non-member standalone module does NOT see go.work or mod_b's replace
+        assert!(b.graph().unresolved_references.iter().any(|u| u.file == "standalone/st.go" && u.reason == UnresolvedRefReason::ExternalOrMissingModule));
+
+        // Contradictory replaces -> UnsupportedBuildConfig
+        manifests.insert("mod_a/go.mod".to_string(), b"module example.com/a\nreplace example.com/shared => ../other_impl\n".to_vec());
+        sources.insert("other_impl/o.go".to_string(), b"package shared\nfunc Ping() {}\n".to_vec());
+        let b_conf = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        assert!(b_conf.graph().unresolved_references.iter().any(|u| {
+            u.file == "mod_a/a.go" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+        }));
+        // Standalone remains isolated (ExternalOrMissingModule, NOT UnsupportedBuildConfig!)
+        assert!(!b_conf.graph().unresolved_references.iter().any(|u| {
+            u.file == "standalone/st.go" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+        }));
+
+        // Explicit go.work replace overrides conflicting module replaces
+        manifests.insert("go.work".to_string(), b"go 1.22\nuse (\n    ./mod_a\n    ./mod_b\n)\nreplace example.com/shared => ./shared_impl\n".to_vec());
+        let b_ovr = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        assert!(b_ovr.graph().edges.iter().any(|e| e.src.contains("mod_a/a.go::Run") && e.dst.contains("shared_impl/s.go::Ping")));
+    }
+
+    // D01: Populated provider wins over empty prefix dir, and incremental addition to competing dir -> AmbiguousTarget
+    {
+        let manifests = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse (\n    ./m1\n    ./m2\n)\n".to_vec()),
+            ("m1/go.mod".to_string(), b"module example.com/ns\n".to_vec()),
+            ("m2/go.mod".to_string(), b"module example.com/ns/sub\n".to_vec()),
+        ]);
+        let mut sources = BTreeMap::from([
+            ("m2/f.go".to_string(), b"package sub\nfunc Call() {}\n".to_vec()),
+            ("m1/app.go".to_string(), b"package app\nimport \"example.com/ns/sub\"\nfunc App() { sub.Call() }\n".to_vec()),
+        ]);
+        let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        assert!(inc.graph().edges.iter().any(|e| e.src.contains("m1/app.go::App") && e.dst.contains("m2/f.go::Call")));
+
+        // Add competing file under m1/sub/f.go (m2 is nested go.mod, m1 is parent; wait: submodule boundary excludes m1/sub? No, m2 is at m2/, m1/sub is owned by m1!)
+        let comp = b"package sub\nfunc Call() {}\n".to_vec();
+        sources.insert("m1/sub/f.go".to_string(), comp.clone());
+        inc.apply_changes(&BTreeMap::from([("m1/sub/f.go".to_string(), comp)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let cold = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        assert_eq!(inc.graph(), cold.graph());
+        assert!(inc.graph().unresolved_references.iter().any(|u| {
+            u.file == "m1/app.go" && u.kind == UnresolvedRefKind::Import && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+        }));
+        assert!(inc.graph().unresolved_references.iter().any(|u| {
+            u.file == "m1/app.go" && u.kind == UnresolvedRefKind::Call && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+        }));
+    }
+
+    // D03: Availability checks + unfiltered symbol indexing + all-constrained ImportsFrom + tag removal
+    {
+        let manifests = BTreeMap::from([("go.mod".to_string(), b"module example.com/d03\n".to_vec())]);
+        let mut sources = BTreeMap::from([
+            ("plat/p.go".to_string(), b"//go:build linux\npackage plat\ntype Svc struct{}\nfunc Run() {}\n".to_vec()),
+            ("main.go".to_string(), b"package main\nimport \"example.com/d03/plat\"\nfunc Main(s plat.Svc) { plat.Run() }\n".to_vec()),
+        ]);
+        let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        // Symbol remains indexed
+        assert!(inc.graph().nodes.contains_key("plat/p.go::Run#function"));
+        // N01 ImportsFrom retained even though all files in plat/ are build-constrained
+        assert!(inc.graph().edges.iter().any(|e| e.src == "main.go::<module>#module" && e.dst == "plat/p.go::<module>#module" && e.relation == RelationKind::ImportsFrom));
+        // Calls & References withheld with UnsupportedBuildConfig
+        assert!(!inc.graph().edges.iter().any(|e| e.dst == "plat/p.go::Run#function"));
+        assert!(inc.graph().unresolved_references.iter().any(|u| u.raw_target == "plat.Run" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
+        assert!(inc.graph().unresolved_references.iter().any(|u| u.raw_target == "plat.Svc" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
+        // forward_file_deps preserved
+        assert!(inc.graph().dependencies.forward_deps["main.go"].contains("plat/p.go"));
+
+        // Removing build tag resolves edges and matches cold build
+        let unconstrained = b"package plat\ntype Svc struct{}\nfunc Run() {}\n".to_vec();
+        sources.insert("plat/p.go".to_string(), unconstrained.clone());
+        inc.apply_changes(&BTreeMap::from([("plat/p.go".to_string(), unconstrained)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let cold = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        assert_eq!(inc.graph(), cold.graph());
+        assert!(inc.graph().edges.iter().any(|e| e.dst == "plat/p.go::Run#function" && e.relation == RelationKind::Calls));
+    }
+
+    // D04, D05, D06, D07: assertions, <module> refs, generic receiver, interface type-sets & aliases,
+    //                     promoted methods, explicit embeds, cycles, and LocalTypeState
+    {
+        let manifests = BTreeMap::from([("go.mod".to_string(), b"module example.com/d4567\n".to_vec())]);
+        let sources = BTreeMap::from([
+            ("base/base.go".to_string(), b"package base\ntype hidden struct{}\nfunc (hidden) ExportedPromoted() {}\nfunc (hidden) unexportedHidden() {}\ntype Left struct{}\nfunc (Left) Dup() {}\ntype Right struct{}\nfunc (Right) Dup() {}\n".to_vec()),
+            ("mid/mid.go".to_string(), b"package mid\nimport \"example.com/d4567/base\"\ntype Holder struct { base.hidden }\ntype Diamond struct { base.Left; base.Right }\n".to_vec()),
+            ("main.go".to_string(), br#"package main
+import (
+    "example.com/d4567/mid"
+    "example.com/ext"
+)
+
+type Store interface { Put() }
+type MemStore struct{}
+func (MemStore) Put() {}
+type Item struct{}
+type Repo[T any] interface { Get() T }
+type MemRepo[T any] struct{}
+func (MemRepo[T]) Get() T { var z T; return z }
+type StandaloneType struct{}
+
+var _ Store = new(MemStore)
+var _ Repo[Item] = (*MemRepo[Item])(nil)
+var _ StandaloneType
+
+type Reader interface { Read() }
+type IfaceAlias = Reader
+type MyInt int
+type StructAlias = MemStore
+type TypeSetIface interface {
+    Reader
+    IfaceAlias
+    StructAlias
+    ~MyInt | StandaloneType
+}
+
+type Box[T any, U any] struct{}
+func (b *Box[T, U]) Get(x T) U { var u U; return u }
+
+type CycA struct { CycB }
+type CycB struct { CycA }
+
+func UsePromotedAndD07(h mid.Holder, d mid.Diamond, c ext.Client, a CycA) {
+    h.ExportedPromoted()
+    h.unexportedHidden()
+    d.Left.Dup()
+    d.Dup()
+    c.Send()
+    ec := ext.NewClient()
+    ec.Send()
+    a.Missing()
+}
+"#.to_vec()),
+        ]);
+        let b = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        let ir = b.graph();
+
+        // D04: var _ Store = new(MemStore), var _ Repo[Item] = (*MemRepo[Item])(nil), var _ StandaloneType
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::MemStore#struct" && e.dst == "main.go::Store#interface" && e.relation == RelationKind::Inherits));
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::<module>#module" && e.dst == "main.go::MemStore#struct" && e.relation == RelationKind::References));
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::MemRepo#struct" && e.dst == "main.go::Repo#interface" && e.relation == RelationKind::Inherits));
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::<module>#module" && e.dst == "main.go::Item#struct" && e.relation == RelationKind::References));
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::<module>#module" && e.dst == "main.go::StandaloneType#struct" && e.relation == RelationKind::References));
+
+        // D05: TypeSetIface embeds Reader & IfaceAlias (Inherits), StructAlias & MyInt & StandaloneType (References)
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::TypeSetIface#interface" && e.dst == "main.go::Reader#interface" && e.relation == RelationKind::Inherits));
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::TypeSetIface#interface" && e.dst == "main.go::IfaceAlias#type_alias" && e.relation == RelationKind::Inherits));
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::TypeSetIface#interface" && e.dst == "main.go::StructAlias#type_alias" && e.relation == RelationKind::References));
+        assert!(!ir.edges.iter().any(|e| e.src == "main.go::TypeSetIface#interface" && e.dst == "main.go::StructAlias#type_alias" && e.relation == RelationKind::Inherits));
+        assert!(ir.edges.iter().any(|e| e.src == "main.go::TypeSetIface#interface" && e.dst == "main.go::MyInt#type" && e.relation == RelationKind::References));
+
+        // D06: exported method promoted through unexported embedded type resolves; unexported does not; d.Left.Dup() resolves; d.Dup() ambiguous
+        assert!(ir.edges.iter().any(|e| e.src.contains("UsePromotedAndD07") && e.dst == "base/base.go::hidden.ExportedPromoted#method" && e.relation == RelationKind::Calls));
+        assert!(!ir.edges.iter().any(|e| e.dst == "base/base.go::hidden.unexportedHidden#method"));
+        assert!(ir.edges.iter().any(|e| e.src.contains("UsePromotedAndD07") && e.dst == "base/base.go::Left.Dup#method" && e.relation == RelationKind::Calls));
+        assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "d.Dup" && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })));
+
+        // D07: written external receiver -> ExternalOrMissingModule, unknown external call return -> DynamicReceiver
+        assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "c.Send" && u.reason == UnresolvedRefReason::ExternalOrMissingModule));
+        assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "ec.Send" && u.reason == UnresolvedRefReason::DynamicReceiver));
+        assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "a.Missing" && u.reason == UnresolvedRefReason::DynamicReceiver));
+    }
+}
+
+#[test]
+fn ckpt2b1_cons_completeness_and_conservative_invalidation() {
+    let manifests = BTreeMap::from([("go.mod".to_string(), b"module example.com/comp\n".to_vec())]);
+
+    // 1. Clean //go:build linux file reports Complete (build constraints alone do NOT mark incomplete)
+    let clean_tag = BTreeMap::from([(
+        "tag.go".to_string(),
+        b"//go:build linux\npackage tag\nfunc Ok() int { return 1 }\n".to_vec(),
+    )]);
+    let b_tag = GoGraphBuilder::build_full_from_map_with_manifests(&clean_tag, &manifests).unwrap();
+    assert_eq!(b_tag.graph().files["tag.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+    assert!(b_tag.graph().unresolved_references.is_empty());
+
+    // 2. Malformed go.mod -> ConservativeApproximate even with 0 UnresolvedReference rows
+    let bad_mans = BTreeMap::from([("go.mod".to_string(), b"go 1.22\n".to_vec())]);
+    let b_bad = GoGraphBuilder::build_full_from_map_with_manifests(&clean_tag, &bad_mans).unwrap();
+    assert!(b_bad.graph().unresolved_references.is_empty());
+    assert_eq!(b_bad.graph().files["tag.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+
+    // 3. Independent invalidation coverage across Complete->Complete (negative), Complete->Approx, Approx->Approx, Approx->Complete
+    let mut srcs = BTreeMap::from([
+        ("lib/l.go".to_string(), b"package lib\nfunc Leaf() int { return 1 }\n".to_vec()),
+        ("mid/m.go".to_string(), b"package mid\nimport \"example.com/comp/lib\"\nfunc Mid() int { return lib.Leaf() }\n".to_vec()),
+        ("top/t.go".to_string(), b"package top\nimport \"example.com/comp/mid\"\nfunc Top() int { return mid.Mid() }\n".to_vec()),
+    ]);
+    let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+    // Negative control: Complete -> Complete body-only edit
+    let leaf_v2 = b"package lib\nfunc Leaf() int { return 2 }\n".to_vec();
+    srcs.insert("lib/l.go".to_string(), leaf_v2.clone());
+    let rep_neg = inc.apply_changes(&BTreeMap::from([("lib/l.go".to_string(), leaf_v2)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(!rep_neg.conservative_fallback_triggered);
+    assert!(!rep_neg.reresolved_files.contains("mid/m.go"));
+    assert!(!rep_neg.reresolved_files.contains("top/t.go"));
+    assert_eq!(inc.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
+
+    // Complete -> ConservativeApproximate body-only edit (introducing DynamicReceiver)
+    let leaf_approx = b"package lib\nfunc Leaf() int { var x any; x.Call(); return 3 }\n".to_vec();
+    srcs.insert("lib/l.go".to_string(), leaf_approx.clone());
+    let rep_ca = inc.apply_changes(&BTreeMap::from([("lib/l.go".to_string(), leaf_approx)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(rep_ca.conservative_fallback_triggered);
+    assert!(rep_ca.reresolved_files.contains("mid/m.go"));
+    assert!(rep_ca.reresolved_files.contains("top/t.go"));
+    assert_eq!(inc.graph().files["lib/l.go"].capability.parse_status, "ok");
+    assert_eq!(inc.graph().files["lib/l.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+    assert!(rep_ca.invalidations.iter().any(|r| r.file == "top/t.go" && r.reasons.contains(&InvalidationReason::ConservativeApproximateMetadata) && r.reasons.contains(&InvalidationReason::TransitiveReverseDependent)));
+    assert_eq!(inc.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
+
+    // ConservativeApproximate -> ConservativeApproximate body-only edit
+    let leaf_approx2 = b"package lib\nfunc Leaf() int { var x any; x.Call(); return 4 }\n".to_vec();
+    srcs.insert("lib/l.go".to_string(), leaf_approx2.clone());
+    let rep_aa = inc.apply_changes(&BTreeMap::from([("lib/l.go".to_string(), leaf_approx2)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(rep_aa.conservative_fallback_triggered);
+    assert!(rep_aa.reresolved_files.contains("mid/m.go"));
+    assert!(rep_aa.reresolved_files.contains("top/t.go"));
+    assert_eq!(inc.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
+
+    // ConservativeApproximate -> Complete body-only edit
+    let leaf_clean = b"package lib\nfunc Leaf() int { return 5 }\n".to_vec();
+    srcs.insert("lib/l.go".to_string(), leaf_clean.clone());
+    let rep_ac = inc.apply_changes(&BTreeMap::from([("lib/l.go".to_string(), leaf_clean)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(rep_ac.conservative_fallback_triggered);
+    assert!(rep_ac.reresolved_files.contains("mid/m.go"));
+    assert!(rep_ac.reresolved_files.contains("top/t.go"));
+    assert_eq!(inc.graph().files["lib/l.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+    assert_eq!(inc.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().graph());
+}
+
+#[test]
+fn ckpt2b1_cons_option2_direct_return_method_dispatch() {
+    let manifests = BTreeMap::from([("go.mod".to_string(), b"module example.com/opt2\n".to_vec())]);
+    let pkg_src = br#"package pkg
+type Remote struct{}
+func (r *Remote) Exported(x int) {}
+func (r *Remote) unexported() {}
+func NewRemote(v int) *Remote { return &Remote{} }
+"#;
+    let mut sources = BTreeMap::from([
+        ("pkg/r.go".to_string(), pkg_src.to_vec()),
+        ("store/s.go".to_string(), br#"package main
+type Base struct{}
+func (Base) ValBase() {}
+func (*Base) PtrBase() {}
+
+type Store struct { Base }
+func (s *Store) Load(id int) {}
+func (s Store) ValOnPtr() {}
+func NewStore() *Store { return &Store{} }
+
+type ValStoreValEmbed struct { Base }
+func (ValStoreValEmbed) ValMethod() {}
+func (*ValStoreValEmbed) PtrMethod() {}
+func NewValStoreValEmbed() ValStoreValEmbed { return ValStoreValEmbed{} }
+
+type ValStorePtrEmbed struct { *Base }
+func NewValStorePtrEmbed() ValStorePtrEmbed { return ValStorePtrEmbed{} }
+
+type Repo interface { Save() }
+func NewRepo() Repo { return nil }
+func NewWithErr() (*Store, error) { return nil, nil }
+"#.to_vec()),
+        ("store/use.go".to_string(), br#"package main
+import (
+    "example.com/opt2/pkg"
+    "example.com/ext"
+)
+
+type Arg struct { WithDot int }
+func (s *Store) Sub() *Store { return s }
+func (s *Store) Make() *Store { return s }
+
+func UseOption2(a Arg, s *Store) {
+    NewStore().Load(1)
+    NewStore().ValOnPtr()
+    NewStore().PtrBase()
+    NewValStoreValEmbed().ValMethod()
+    NewValStoreValEmbed().PtrMethod()
+    NewValStoreValEmbed().PtrBase()
+    NewValStorePtrEmbed().PtrBase()
+    pkg.NewRemote(a.WithDot).Exported(1)
+    pkg.NewRemote(a.WithDot).unexported()
+    NewStore().Sub().Load(2)
+    s.Make().Load(3)
+    NewWithErr().Load(4)
+    ext.New().Load(5)
+    NewRepo().Save()
+}
+"#.to_vec()),
+    ]);
+
+    let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+    let ir = inc.graph();
+
+    let find_edge = |src_s: &str, dst_s: &str| {
+        ir.edges.iter().find(|e| e.src.contains(src_s) && e.dst.contains(dst_s) && e.relation == RelationKind::Calls)
+    };
+
+    // Positive: *Store -> ptr method, val method, ptr method on embedded value Base (has_ptr propagation!)
+    let e_load = find_edge("UseOption2", "store/s.go::Store.Load#method").expect("NewStore().Load");
+    assert_eq!(e_load.provenance.kind, EdgeProvenanceKind::ReturnTypeMethodDispatch);
+    assert_eq!(e_load.confidence, Confidence::Inferred);
+    assert!(find_edge("UseOption2", "store/s.go::NewStore#function").is_some());
+    assert!(find_edge("UseOption2", "store/s.go::Store.ValOnPtr#method").is_some());
+    assert!(find_edge("UseOption2", "store/s.go::Base.PtrBase#method").is_some());
+
+    // Value return: ValMethod allowed, PtrMethod rejected, embedded *Base PtrBase allowed, embedded Base PtrBase rejected
+    assert!(find_edge("UseOption2", "store/s.go::ValStoreValEmbed.ValMethod#method").is_some());
+    assert!(find_edge("UseOption2", "store/s.go::ValStoreValEmbed.PtrMethod#method").is_none());
+    assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "NewValStoreValEmbed().PtrMethod" && u.reason == UnresolvedRefReason::DynamicReceiver));
+    assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "NewValStoreValEmbed().PtrBase" && u.reason == UnresolvedRefReason::DynamicReceiver));
+
+    // Cross-pkg with dotted arg: Exported allowed, unexported blocked
+    assert!(find_edge("UseOption2", "pkg/r.go::Remote.Exported#method").is_some());
+    assert!(find_edge("UseOption2", "pkg/r.go::Remote.unexported#method").is_none());
+
+    // Negative controls: chained 2nd hop, method-return receiver, tuple, external, interface
+    assert!(find_edge("UseOption2", "store/use.go::Store.Sub#method").is_some());
+    assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "s.Make().Load" && u.reason == UnresolvedRefReason::DynamicReceiver));
+    assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "NewWithErr().Load" && u.reason == UnresolvedRefReason::DynamicReceiver));
+    assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "ext.New().Load" && u.reason == UnresolvedRefReason::DynamicReceiver));
+    assert!(ir.unresolved_references.iter().any(|u| u.raw_target == "NewRepo().Save" && u.reason == UnresolvedRefReason::DynamicReceiver));
+
+    // Incremental return-type edit (*Store -> Store) invalidates caller and drops NewStore().Load()
+    let updated_s = String::from_utf8(sources["store/s.go"].clone())
+        .unwrap()
+        .replace("func NewStore() *Store", "func NewStore() Store")
+        .into_bytes();
+    sources.insert("store/s.go".to_string(), updated_s.clone());
+    inc.apply_changes(&BTreeMap::from([("store/s.go".to_string(), updated_s)]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    let cold = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+    assert_eq!(inc.graph(), cold.graph());
+    assert!(!inc.graph().edges.iter().any(|e| e.src.contains("UseOption2") && e.dst == "store/s.go::Store.Load#method"));
 }

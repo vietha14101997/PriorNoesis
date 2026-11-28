@@ -2896,5 +2896,303 @@ mod go_hydrated_observation_tests {
         let (post_b3, _) = inspect_logical_cache_snapshot(&layout, &guard).unwrap();
         assert_ne!(post_b3, prod_b3);
     }
+
+    #[test]
+    fn ckpt2b1_cons_go_v2_to_v3_checked_legacy_corrupt_cap_and_hydration_controls() {
+        use crate::go_ir::go_native_config_observation_tests::{
+            test_build_v1_unframed_parsed_payload, test_build_v2_legacy_parsed_payload,
+            test_build_v3_unbalanced_marker_parsed_payload,
+        };
+
+        let rewrite_db_with_recomputed_b3 =
+            |layout: &GraphWorktreeLayout,
+             guard: &WorktreeCacheBuildGuard<'_>,
+             mut snap: IrCacheSnapshotV2| {
+                for f in &mut snap.files {
+                    f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                        b"PARSED",
+                        &f.rel_path,
+                        &f.partition,
+                        &f.content_blake3,
+                        &f.body_fp,
+                        &f.file_resolution_fp,
+                        &f.resolution_fp,
+                        &f.parse_status,
+                        &f.resolution_completeness,
+                        &f.parsed_payload,
+                    );
+                    f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                        b"RESOLVED",
+                        &f.rel_path,
+                        &f.partition,
+                        &f.content_blake3,
+                        &f.body_fp,
+                        &f.file_resolution_fp,
+                        &f.resolution_fp,
+                        &f.parse_status,
+                        &f.resolution_completeness,
+                        &f.resolved_payload,
+                    );
+                }
+                let mut db = IrCacheDb::open_or_create(layout, IrCacheLimits::default(), guard).unwrap();
+                db.write_snapshot_v2(&snap, guard).unwrap();
+            };
+
+        let setup_v3 = |ws: &Path, graphs: &Path| {
+            fs::create_dir_all(ws.join("pkg")).unwrap();
+            fs::write(ws.join("go.mod"), b"module example.com/v2v3\n\ngo 1.22\n").unwrap();
+            fs::write(ws.join("pkg/item.go"), b"package pkg\ntype Item struct{}\n").unwrap();
+            fs::write(
+                ws.join("main.go"),
+                b"package main\nimport \"example.com/v2v3/pkg\"\nfunc main() { _ = new(pkg.Item) }\n",
+            )
+            .unwrap();
+            let scan_opts = ScanOptions {
+                enabled_langs_mask: LANG_MASK_GO,
+                ..ScanOptions::default()
+            };
+            let snap = scan_workspace_worktree_with_options(ws, &ScanHooks::default(), scan_opts).unwrap();
+            let p1 = GraphPublisher::publish_worktree_with_full_options(
+                ws,
+                graphs,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                scan_opts,
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+            let layout = GraphPublisher::layout_for_worktree(ws, graphs).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(
+                &layout.worktree_id,
+                LANG_MASK_GO,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+            (snap, layout, compat)
+        };
+
+        // 1. Valid framed (2, 2) legacy v2 -> IncompatibleReset(1) -> rebuild/persist (3, 3) -> Hit(0) + hydrated update
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+
+            for f in &mut snap.files {
+                f.parsed_payload = test_build_v2_legacy_parsed_payload(&scan.sources, &scan.manifests, &f.rel_path, None);
+                f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+            }
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst, 1);
+
+            drop(guard);
+            drop(lock);
+            // Mutate source slightly so GraphPublisher does not short-circuit on ReusedExisting
+            fs::write(ws.join("pkg/item.go"), b"package pkg\n// rebuild v3\ntype Item struct{}\n").unwrap();
+            let scan_opts = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..ScanOptions::default() };
+            let p2 = GraphPublisher::publish_worktree_with_full_options(
+                &ws,
+                &graphs,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                scan_opts,
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(p2.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            assert_eq!(p2.cache_stats.write_status, CacheWriteStatus::Written);
+
+            let mut lock2 = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard2 = lock2.acquire().unwrap();
+            let (hyd_opt, _, hit_out, hit_rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard2,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(hit_out, CacheLoadOutcome::Hit);
+            assert_eq!(hit_rst, 0);
+            let mut hyd = hyd_opt.unwrap();
+            // Hydrated incremental update: shadow `new` in main.go and compare with cold build
+            let new_main = b"package main\nimport \"example.com/v2v3/pkg\"\nfunc new(x int) int { return x }\nfunc main() { _ = new(1); _ = pkg.Item{} }\n".to_vec();
+            fs::write(ws.join("main.go"), &new_main).unwrap();
+            hyd.apply_changes(
+                &BTreeMap::from([("main.go".to_string(), new_main)]),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            let cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert_eq!(hyd.graph(), cold.graph());
+        }
+
+        // 2. Corrupt v2 rkyv body (valid (2, 2) header + recomputed SQLite BLAKE3) -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (_, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            let f = &mut snap.files[0];
+            f.parsed_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+            let last = f.parsed_payload.len() - 1;
+            f.parsed_payload[last] ^= 0xFF;
+            f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 3. Mismatched internal v2 metadata (rel_path mismatch + recomputed BLAKE3) -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            let f = &mut snap.files[0];
+            f.parsed_payload = test_build_v2_legacy_parsed_payload(
+                &scan.sources,
+                &scan.manifests,
+                &f.rel_path,
+                Some("tampered/other.go"),
+            );
+            f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 4. Mixed (2, 3) headers -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            let f = &mut snap.files[0];
+            f.parsed_payload = test_build_v2_legacy_parsed_payload(&scan.sources, &scan.manifests, &f.rel_path, None);
+            // resolved_payload stays at version 3
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 5. Valid unframed v1 legacy payload -> IncompatibleReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                f.parsed_payload = test_build_v1_unframed_parsed_payload(&scan.sources, &scan.manifests, &f.rel_path);
+                f.resolved_payload = f.resolved_payload[12..].to_vec();
+            }
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 6. Over-cap framed payload -> CapExceededBypass(0)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (_, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let tiny_limits = IrCacheLimits {
+                max_blob_bytes: 64,
+                max_total_hydrated_bytes: 128,
+                ..IrCacheLimits::default()
+            };
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, tiny_limits, CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CapExceededBypass);
+            assert_eq!(rst, 0);
+        }
+
+        // 7. Crafted valid-rkyv v3 payload with unbalanced branch markers -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                if f.rel_path == "main.go" {
+                    f.parsed_payload = test_build_v3_unbalanced_marker_parsed_payload(
+                        &scan.sources,
+                        &scan.manifests,
+                        &f.rel_path,
+                    );
+                }
+            }
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+    }
 }
 
