@@ -1834,6 +1834,10 @@ partial class Widget : BaseB { public void B() {} }
             "R08KnownAndUnresolved.cs",
             b"class BaseA {}\npartial class Widget : BaseA { public void A() {} }\npartial class Widget : UnknownB { public void B() {} }\n".as_slice(),
         ),
+        (
+            "R08SameUnresolvedSameScope.cs",
+            b"partial class Widget : ExtBase { public void A() {} }\npartial class Widget : ExtBase { public void B() {} }\n".as_slice(),
+        ),
     ] {
         let ext = extract_csharp_file(fname, code);
         for t in ext.symbols.iter().filter(|s| s.name == "Widget") {
@@ -1884,10 +1888,6 @@ partial class Widget : BaseB { public void B() {} }
         (
             "R08PartialIfaceExtIfaces.cs",
             b"partial interface I : IExtA { void A(); }\npartial interface I : IExtB { void B(); }\n".as_slice(),
-        ),
-        (
-            "R08SameUnresolvedSameScope.cs",
-            b"partial class Widget : ExtBase { public void A() {} }\npartial class Widget : ExtBase { public void B() {} }\n".as_slice(),
         ),
         (
             "R06CC1ValidReorderedIfaces.cs",
@@ -1965,6 +1965,11 @@ fn p2b3_csa_r08_residual_constructed_base_lexical_binding_compatibility() {
             b"namespace A { public class Item {} }\nnamespace B { public class Item {} }\npublic class Base<T> {}\nnamespace P { partial class Widget : Base<A.Item> { public void RunA() {} } partial class Widget : Base<B.Item> { public void RunB() {} } }\n".as_slice(),
             CsTypeDeclConflict::IncompatibleDeclarationConflict,
         ),
+        (
+            "R08Res_P1_SameUsing.cs",
+            b"namespace A { public class Item {} }\npublic class Base<T> {}\nnamespace P { using A; partial class Widget : Base<Item> { public void RunA() {} } }\nnamespace P { using A; partial class Widget : Base<Item> { public void RunB() {} } }\n".as_slice(),
+            CsTypeDeclConflict::UnresolvedPartialCompatibility,
+        ),
     ] {
         let ext = extract_csharp_file(fname, code);
         let widgets: Vec<_> = ext
@@ -2021,10 +2026,6 @@ fn p2b3_csa_r08_residual_constructed_base_lexical_binding_compatibility() {
     // 2. Demonstrably compatible companion controls -> SameFileCompatiblePartial + DurableCanonical members
     for (fname, code) in [
         (
-            "R08Res_P1_SameUsing.cs",
-            b"namespace A { public class Item {} }\npublic class Base<T> {}\nnamespace P { using A; partial class Widget : Base<Item> { public void RunA() {} } }\nnamespace P { using A; partial class Widget : Base<Item> { public void RunB() {} } }\n".as_slice(),
-        ),
-        (
             "R08Res_P2_DiffUsingExplicitQual.cs",
             b"namespace A { public class Item {} }\nnamespace B { public class Item {} }\npublic class Base<T> {}\nnamespace P { using A; partial class Widget : Base<A.Item> { public void RunA() {} } }\nnamespace P { using B; partial class Widget : Base<A.Item> { public void RunB() {} } }\n".as_slice(),
         ),
@@ -2075,6 +2076,127 @@ fn p2b3_csa_r08_residual_constructed_base_lexical_binding_compatibility() {
             widgets[0].1.type_meta.as_ref().unwrap().decl_conflict,
             run_a.identity_stability,
             run_b.identity_stability
+        );
+    }
+}
+
+#[test]
+fn p2b3_csa_r08_conservative_admission_freeze() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    for (fname, code) in [
+        (
+            "F1_GenericQualConflict.cs",
+            b"class Outer<T> { public class Base {} }\npartial class Widget : Outer<int>.Base { public void A() {} }\npartial class Widget : Outer<string>.Base { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "F2_GenericQualSame.cs",
+            b"class Outer<T> { public class Base {} }\npartial class Widget : Outer<int>.Base { public void A() {} }\npartial class Widget : Outer<int>.Base { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "F3_ContextualSystemInt32.cs",
+            b"class Base<T> {}\npartial class Widget : Base<int> { public void A() {} }\npartial class Widget : Base<System.Int32> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "F4_UsingSystemInt32.cs",
+            b"using System;\nclass Base<T> {}\npartial class Widget : Base<int> { public void A() {} }\npartial class Widget : Base<Int32> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "F5_ContextualSystemNullable.cs",
+            b"class Base<T> {}\npartial class Widget : Base<int?> { public void A() {} }\npartial class Widget : Base<System.Nullable<int>> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "F6_DynamicBoth.cs",
+            b"class Base<T> {}\npartial class Widget : Base<dynamic> { public void A() {} }\npartial class Widget : Base<dynamic> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "F7_BudgetExhausted.cs",
+            b"class B<T> {}\npartial class Widget : B<B<B<B<B<B<B<B<B<B<int>>>>>>>>>> { public void A() {} }\npartial class Widget : B<B<B<B<B<B<B<B<B<B<int>>>>>>>>>> { public void B() {} }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        let widgets: Vec<_> = ext
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.name == "Widget")
+            .collect();
+        assert_eq!(widgets.len(), 2, "expected 2 Widget parts in {fname}");
+        assert_eq!(ext.heritage.len(), 2, "expected 2 heritage records in {fname}");
+        for (i, (w_idx, w)) in widgets.iter().enumerate() {
+            assert_eq!(
+                w.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::UnresolvedPartialCompatibility,
+                "expected UnresolvedPartialCompatibility in {fname}"
+            );
+            assert_eq!(w.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(w.semantic_collision_detected);
+            assert!(w.key.has_ordinal_discriminator());
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&w.key.to_canonical_string()))
+                .is_err());
+            assert_eq!(ext.heritage[i].owner_symbol_idx, *w_idx);
+            assert_eq!(ext.heritage[i].owner_canonical_key, w.key.to_canonical_string());
+        }
+        let a = ext.symbols.iter().find(|s| s.name == "A").unwrap();
+        let b = ext.symbols.iter().find(|s| s.name == "B").unwrap();
+        assert_eq!(a.owner_type_symbol_idx, Some(widgets[0].0));
+        assert_eq!(b.owner_type_symbol_idx, Some(widgets[1].0));
+        for m in [a, b] {
+            assert_eq!(m.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+            assert!(m.semantic_collision_detected);
+            assert!(m.key.has_ordinal_discriminator());
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&m.key.to_canonical_string()))
+                .is_err());
+        }
+        println!(
+            "FINAL_FREEZE_UNRES {fname} conflict={:?} a={:?} b={:?}",
+            widgets[0].1.type_meta.as_ref().unwrap().decl_conflict,
+            a.identity_stability,
+            b.identity_stability
+        );
+    }
+
+    for (fname, code) in [
+        (
+            "FP1_GlobalSystemInt32Direct.cs",
+            b"class Base<T> {}\npartial class Widget : Base<int> { public void A() {} }\npartial class Widget : Base<global::System.Int32> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "FP2_GlobalSystemNullableDirect.cs",
+            b"class Base<T> {}\npartial class Widget : Base<int?> { public void A() {} }\npartial class Widget : Base<global::System.Nullable<int>> { public void B() {} }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        let widgets: Vec<_> = ext
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.name == "Widget")
+            .collect();
+        assert_eq!(widgets.len(), 2);
+        for (_, w) in &widgets {
+            assert_eq!(
+                w.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::SameFileCompatiblePartial
+            );
+            assert!(!w.semantic_collision_detected);
+        }
+        let a = ext.symbols.iter().find(|s| s.name == "A").unwrap();
+        let b = ext.symbols.iter().find(|s| s.name == "B").unwrap();
+        for m in [a, b] {
+            assert_eq!(m.identity_stability, IrIdentityStability::DurableCanonical);
+            assert!(!m.semantic_collision_detected);
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&m.key.to_canonical_string()))
+                .is_ok());
+        }
+        println!(
+            "FINAL_FREEZE_COMPAT {fname} conflict={:?} a={:?} b={:?}",
+            widgets[0].1.type_meta.as_ref().unwrap().decl_conflict,
+            a.identity_stability,
+            b.identity_stability
         );
     }
 }

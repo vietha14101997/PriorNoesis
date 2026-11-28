@@ -753,6 +753,7 @@ struct NormTypeAcc {
     is_predef_ref: bool,
     has_dynamic: bool,
     has_nullable: bool,
+    has_contextual_predef: bool,
     confidence: CsTypeIdentityConfidence,
     shape: CsTypeCollisionShape,
 }
@@ -851,6 +852,7 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: is_predefined_ref_keyword(&kw),
                 has_dynamic: kw == "dynamic",
                 has_nullable: false,
+                has_contextual_predef: false,
                 confidence: CsTypeIdentityConfidence::Proven,
                 shape: CsTypeCollisionShape::Predef(col.clone()),
                 src: kw,
@@ -867,6 +869,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: true,
                     has_dynamic: true,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::Proven,
                     shape: CsTypeCollisionShape::Predef("object".to_string()),
                 };
@@ -879,6 +882,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::Proven,
                     shape: CsTypeCollisionShape::Binder(b),
                 };
@@ -893,6 +897,7 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: false,
                             has_dynamic: false,
                             has_nullable: false,
+                            has_contextual_predef: false,
                             confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                             shape: CsTypeCollisionShape::UnresolvedAlias(id.to_string()),
                         };
@@ -917,6 +922,7 @@ fn normalize_csharp_type_node<'a>(
                         is_predef_ref: expanded.is_predef_ref,
                         has_dynamic: expanded.has_dynamic,
                         has_nullable: expanded.has_nullable,
+                        has_contextual_predef: expanded.has_contextual_predef,
                         confidence: if expanded.confidence == CsTypeIdentityConfidence::Proven {
                             CsTypeIdentityConfidence::Proven
                         } else {
@@ -934,6 +940,7 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: is_predefined_ref_keyword(kw),
                             has_dynamic: false,
                             has_nullable: false,
+                            has_contextual_predef: true,
                             confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                             shape: CsTypeCollisionShape::Predef(kw.to_string()),
                         };
@@ -947,6 +954,7 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: false,
                 has_dynamic: false,
                 has_nullable: false,
+                has_contextual_predef: false,
                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                 shape: CsTypeCollisionShape::Named {
                     alias: None,
@@ -968,6 +976,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                     shape: CsTypeCollisionShape::Raw(raw),
                 };
@@ -992,6 +1001,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                     shape: CsTypeCollisionShape::Named {
                         alias: None,
@@ -1023,6 +1033,8 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: false,
                             has_dynamic: base_acc.has_dynamic || name_acc.has_dynamic,
                             has_nullable: base_acc.has_nullable || name_acc.has_nullable,
+                            has_contextual_predef: base_acc.has_contextual_predef
+                                || name_acc.has_contextual_predef,
                             confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                             shape: attach_qualifier_to_shape(base_acc.shape, name_acc.shape),
                         };
@@ -1036,6 +1048,7 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: false,
                 has_dynamic: name_acc.has_dynamic,
                 has_nullable: name_acc.has_nullable,
+                has_contextual_predef: name_acc.has_contextual_predef,
                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                 shape: attach_alias_to_shape(alias_str, name_acc.shape),
             }
@@ -1053,6 +1066,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                     shape: CsTypeCollisionShape::Raw(raw),
                 };
@@ -1098,6 +1112,7 @@ fn normalize_csharp_type_node<'a>(
                                 is_predef_ref: false,
                                 has_dynamic: exp.has_dynamic,
                                 has_nullable: exp.has_nullable,
+                                has_contextual_predef: exp.has_contextual_predef,
                                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                                 shape: exp.shape,
                             }
@@ -1109,6 +1124,7 @@ fn normalize_csharp_type_node<'a>(
                                 is_predef_ref: false,
                                 has_dynamic: false,
                                 has_nullable: false,
+                                has_contextual_predef: false,
                                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                                 shape: CsTypeCollisionShape::UnresolvedAlias(v),
                             }
@@ -1121,6 +1137,7 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: false,
                             has_dynamic: false,
                             has_nullable: false,
+                            has_contextual_predef: false,
                             confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                             shape: CsTypeCollisionShape::Named {
                                 alias: None,
@@ -1137,6 +1154,7 @@ fn normalize_csharp_type_node<'a>(
                         is_predef_ref: false,
                         has_dynamic: false,
                         has_nullable: false,
+                        has_contextual_predef: false,
                         confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                         shape: CsTypeCollisionShape::Named {
                             alias: None,
@@ -1165,6 +1183,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                     shape: CsTypeCollisionShape::Named {
                         alias: None,
@@ -1186,6 +1205,7 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: is_predefined_ref_keyword(kw),
                             has_dynamic: false,
                             has_nullable: false,
+                            has_contextual_predef: false,
                             confidence: CsTypeIdentityConfidence::Proven,
                             shape: CsTypeCollisionShape::Predef(kw.to_string()),
                         };
@@ -1217,6 +1237,7 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: false,
                             has_dynamic: inner.has_dynamic,
                             has_nullable: true,
+                            has_contextual_predef: inner.has_contextual_predef,
                             confidence: inner.confidence,
                             shape,
                         };
@@ -1238,6 +1259,7 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: is_predefined_ref_keyword(kw),
                             has_dynamic: false,
                             has_nullable: false,
+                            has_contextual_predef: true,
                             confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                             shape: CsTypeCollisionShape::Predef(kw.to_string()),
                         };
@@ -1269,6 +1291,7 @@ fn normalize_csharp_type_node<'a>(
                             is_predef_ref: false,
                             has_dynamic: inner.has_dynamic,
                             has_nullable: true,
+                            has_contextual_predef: true,
                             confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                             shape,
                         };
@@ -1283,6 +1306,7 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: false,
                 has_dynamic: qual_acc.has_dynamic || name_acc.has_dynamic,
                 has_nullable: qual_acc.has_nullable || name_acc.has_nullable,
+                has_contextual_predef: qual_acc.has_contextual_predef || name_acc.has_contextual_predef,
                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                 shape: attach_qualifier_to_shape(qual_acc.shape, name_acc.shape),
             }
@@ -1294,6 +1318,7 @@ fn normalize_csharp_type_node<'a>(
             let mut arg_shapes = Vec::new();
             let mut has_dynamic = false;
             let mut has_nullable = false;
+            let mut has_contextual_predef = false;
             let mut cur = node.walk();
             for ch in node.children(&mut cur) {
                 if ch.kind() == "identifier" {
@@ -1313,6 +1338,7 @@ fn normalize_csharp_type_node<'a>(
                             );
                             has_dynamic |= nt.has_dynamic;
                             has_nullable |= nt.has_nullable;
+                            has_contextual_predef |= nt.has_contextual_predef;
                             arg_srcs.push(nt.src);
                             arg_cols.push(nt.col);
                             arg_shapes.push(nt.shape);
@@ -1327,6 +1353,7 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: false,
                 has_dynamic,
                 has_nullable,
+                has_contextual_predef,
                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                 shape: CsTypeCollisionShape::Generic {
                     alias: None,
@@ -1371,6 +1398,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: e.has_dynamic,
                     has_nullable: e.has_nullable,
+                    has_contextual_predef: e.has_contextual_predef,
                     confidence: e.confidence,
                     shape: CsTypeCollisionShape::Array {
                         elem: Box::new(e.shape),
@@ -1384,6 +1412,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                     shape: CsTypeCollisionShape::Raw(rank_suffix),
                 },
@@ -1432,6 +1461,7 @@ fn normalize_csharp_type_node<'a>(
                         is_predef_ref: false,
                         has_dynamic: i.has_dynamic,
                         has_nullable: true,
+                        has_contextual_predef: i.has_contextual_predef,
                         confidence,
                         shape,
                     }
@@ -1443,6 +1473,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: true,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                     shape: CsTypeCollisionShape::Raw("?".to_string()),
                 },
@@ -1454,6 +1485,7 @@ fn normalize_csharp_type_node<'a>(
             let mut elems_shape = Vec::new();
             let mut has_dynamic = false;
             let mut has_nullable = false;
+            let mut has_contextual_predef = false;
             let mut all_proven = true;
             let mut cur = node.walk();
             for ch in node.children(&mut cur) {
@@ -1470,6 +1502,7 @@ fn normalize_csharp_type_node<'a>(
                         );
                         has_dynamic |= nt.has_dynamic;
                         has_nullable |= nt.has_nullable;
+                        has_contextual_predef |= nt.has_contextual_predef;
                         if nt.confidence != CsTypeIdentityConfidence::Proven {
                             all_proven = false;
                         }
@@ -1486,6 +1519,7 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: false,
                 has_dynamic,
                 has_nullable,
+                has_contextual_predef,
                 confidence: if all_proven {
                     CsTypeIdentityConfidence::Proven
                 } else {
@@ -1511,6 +1545,7 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: false,
                 has_dynamic: false,
                 has_nullable: false,
+                has_contextual_predef: false,
                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                 shape: CsTypeCollisionShape::Raw(String::new()),
             },
@@ -1540,6 +1575,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: i.has_dynamic,
                     has_nullable: i.has_nullable,
+                    has_contextual_predef: i.has_contextual_predef,
                     confidence: i.confidence,
                     shape: CsTypeCollisionShape::Ref {
                         readonly: is_readonly,
@@ -1553,6 +1589,7 @@ fn normalize_csharp_type_node<'a>(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    has_contextual_predef: false,
                     confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                     shape: CsTypeCollisionShape::Raw(prefix.trim().to_string()),
                 },
@@ -1567,11 +1604,38 @@ fn normalize_csharp_type_node<'a>(
                 is_predef_ref: false,
                 has_dynamic: false,
                 has_nullable: false,
+                has_contextual_predef: false,
                 confidence: CsTypeIdentityConfidence::UnresolvedContextual,
                 shape: CsTypeCollisionShape::Raw(raw),
             }
         }
     }
+}
+
+fn build_type_spec_with_contextual_predef<'a>(
+    node: Node<'a>,
+    source: &[u8],
+    type_scopes: &[Vec<String>],
+    method_tparams: &[String],
+    scope: &CsLexicalScope<'a>,
+    index: &FileLocalTypeIndex,
+) -> (CsTypeSpec, bool) {
+    let raw_spelling = clean_text_no_comments(node, source);
+    let acc = normalize_csharp_type_node(node, source, type_scopes, method_tparams, scope, index, 0);
+    (
+        CsTypeSpec {
+            normalized_source: acc.src,
+            semantic_collision_norm: acc.col,
+            raw_spelling,
+            is_predefined_value_type: acc.is_predef_val,
+            is_predefined_ref_type: acc.is_predef_ref,
+            contains_dynamic: acc.has_dynamic,
+            contains_nullable_annotation: acc.has_nullable,
+            identity_confidence: acc.confidence,
+            collision_shape: acc.shape,
+        },
+        acc.has_contextual_predef,
+    )
 }
 
 fn build_type_spec<'a>(
@@ -1582,19 +1646,7 @@ fn build_type_spec<'a>(
     scope: &CsLexicalScope<'a>,
     index: &FileLocalTypeIndex,
 ) -> CsTypeSpec {
-    let raw_spelling = clean_text_no_comments(node, source);
-    let acc = normalize_csharp_type_node(node, source, type_scopes, method_tparams, scope, index, 0);
-    CsTypeSpec {
-        normalized_source: acc.src,
-        semantic_collision_norm: acc.col,
-        raw_spelling,
-        is_predefined_value_type: acc.is_predef_val,
-        is_predefined_ref_type: acc.is_predef_ref,
-        contains_dynamic: acc.has_dynamic,
-        contains_nullable_annotation: acc.has_nullable,
-        identity_confidence: acc.confidence,
-        collision_shape: acc.shape,
-    }
+    build_type_spec_with_contextual_predef(node, source, type_scopes, method_tparams, scope, index).0
 }
 
 fn flatten_qual_chain<'a>(
@@ -2509,6 +2561,7 @@ struct ExtractCtx<'a> {
     sig_candidates: Vec<SigCandidate>,
     heritage: Vec<CsHeritageSpec>,
     heritage_specs: Vec<CsTypeSpec>,
+    heritage_has_contextual_predef: Vec<bool>,
     scope_barriers: Vec<CsScopeBarrier>,
 }
 
@@ -2878,7 +2931,7 @@ fn walk_type_decl<'a>(
                 if let Some(tn) = target_node {
                     let t_str = clean_text_no_comments(tn, ctx.source).replace(' ', "");
                     if !t_str.is_empty() {
-                        let target_spec = build_type_spec(
+                        let (target_spec, has_ctx_predef) = build_type_spec_with_contextual_predef(
                             tn,
                             ctx.source,
                             &next_scopes,
@@ -2897,6 +2950,7 @@ fn walk_type_decl<'a>(
                             line: bch.start_position().row as u32 + 1,
                         });
                         ctx.heritage_specs.push(target_spec);
+                        ctx.heritage_has_contextual_predef.push(has_ctx_predef);
                         base_list_index += 1;
                     }
                 }
@@ -3868,6 +3922,9 @@ fn walk_namespace_block<'a>(
     }
 }
 
+const MAX_BASE_COMPAT_DEPTH: u8 = 8;
+const MAX_BASE_COMPAT_STEPS: u32 = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CsPartialBaseCompat {
     Compatible,
@@ -3890,6 +3947,22 @@ enum CsBaseTypeCompat {
     ProvenEqual,
     ProvenDistinct,
     Unresolved,
+}
+
+fn qualifier_has_generic(shape: &CsTypeCollisionShape) -> bool {
+    let mut cur = match shape {
+        CsTypeCollisionShape::Named { qualifier, .. }
+        | CsTypeCollisionShape::Generic { qualifier, .. } => qualifier.as_deref(),
+        _ => None,
+    };
+    while let Some(q) = cur {
+        match q {
+            CsTypeCollisionShape::Generic { .. } => return true,
+            CsTypeCollisionShape::Named { qualifier, .. } => cur = qualifier.as_deref(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn extract_type_fqn_chain(shape: &CsTypeCollisionShape) -> Option<(Option<&str>, Vec<String>)> {
@@ -3999,27 +4072,6 @@ fn resolve_same_file_base_resolution(
     }
 }
 
-fn shape_contains_unresolved_alias(shape: &CsTypeCollisionShape) -> bool {
-    use CsTypeCollisionShape as S;
-    match shape {
-        S::UnresolvedAlias(_) => true,
-        S::Named { qualifier, .. } => qualifier
-            .as_deref()
-            .is_some_and(shape_contains_unresolved_alias),
-        S::Generic {
-            qualifier, args, ..
-        } => {
-            qualifier
-                .as_deref()
-                .is_some_and(shape_contains_unresolved_alias)
-                || args.iter().any(shape_contains_unresolved_alias)
-        }
-        S::Array { elem, .. } | S::Ref { elem, .. } => shape_contains_unresolved_alias(elem),
-        S::Tuple(elems) => elems.iter().any(shape_contains_unresolved_alias),
-        _ => false,
-    }
-}
-
 fn is_grounded_base_shape(
     shape: &CsTypeCollisionShape,
     part_container: Option<&str>,
@@ -4035,22 +4087,32 @@ fn is_grounded_base_shape(
         S::Tuple(elems) => elems
             .iter()
             .all(|e| is_grounded_base_shape(e, part_container, part_scope_ctx, same_file_kinds)),
-        S::Named { .. } => matches!(
-            resolve_same_file_base_resolution(shape, part_container, part_scope_ctx, same_file_kinds),
-            CsSameFileResolution::Direct(_, _)
-        ),
+        S::Named { .. } => {
+            !qualifier_has_generic(shape)
+                && matches!(
+                    resolve_same_file_base_resolution(
+                        shape,
+                        part_container,
+                        part_scope_ctx,
+                        same_file_kinds
+                    ),
+                    CsSameFileResolution::Direct(_, _)
+                )
+        }
         S::Generic { args, .. } => {
-            matches!(
-                resolve_same_file_base_resolution(
-                    shape,
-                    part_container,
-                    part_scope_ctx,
-                    same_file_kinds
-                ),
-                CsSameFileResolution::Direct(_, _)
-            ) && args.iter().all(|a| {
-                is_grounded_base_shape(a, part_container, part_scope_ctx, same_file_kinds)
-            })
+            !qualifier_has_generic(shape)
+                && matches!(
+                    resolve_same_file_base_resolution(
+                        shape,
+                        part_container,
+                        part_scope_ctx,
+                        same_file_kinds
+                    ),
+                    CsSameFileResolution::Direct(_, _)
+                )
+                && args.iter().all(|a| {
+                    is_grounded_base_shape(a, part_container, part_scope_ctx, same_file_kinds)
+                })
         }
         S::UnresolvedAlias(_) | S::Raw(_) => false,
     }
@@ -4066,11 +4128,13 @@ fn compare_base_type_shapes(
     scope_b: &CsScopeCollisionCtx,
     same_file_kinds: &BTreeMap<String, BTreeSet<CsTypeKind>>,
     depth: u8,
+    steps: &mut u32,
 ) -> CsBaseTypeCompat {
     use CsTypeCollisionShape as S;
-    if depth > MAX_COLLISION_DEPTH {
+    if depth > MAX_BASE_COMPAT_DEPTH || *steps >= MAX_BASE_COMPAT_STEPS {
         return CsBaseTypeCompat::Unresolved;
     }
+    *steps += 1;
     if matches!(sa, S::UnresolvedAlias(_) | S::Raw(_))
         || matches!(sb, S::UnresolvedAlias(_) | S::Raw(_))
     {
@@ -4108,6 +4172,7 @@ fn compare_base_type_shapes(
                     scope_b,
                     same_file_kinds,
                     depth + 1,
+                    steps,
                 )
             }
         }
@@ -4126,6 +4191,7 @@ fn compare_base_type_shapes(
                     scope_b,
                     same_file_kinds,
                     depth + 1,
+                    steps,
                 ) {
                     CsBaseTypeCompat::ProvenDistinct => return CsBaseTypeCompat::ProvenDistinct,
                     CsBaseTypeCompat::Unresolved => all_equal = false,
@@ -4151,6 +4217,7 @@ fn compare_base_type_shapes(
                     scope_b,
                     same_file_kinds,
                     depth + 1,
+                    steps,
                 )
             }
         }
@@ -4168,76 +4235,38 @@ fn compare_base_type_shapes(
             let res_b =
                 resolve_same_file_base_resolution(sb, cont_b, scope_b, same_file_kinds);
 
-            let cmp_args = |allow_distinct: bool| -> CsBaseTypeCompat {
-                if args_a.len() != args_b.len() {
-                    return if allow_distinct {
-                        CsBaseTypeCompat::ProvenDistinct
-                    } else {
-                        CsBaseTypeCompat::Unresolved
-                    };
-                }
-                let mut all_equal = true;
-                for (xa, xb) in args_a.iter().zip(args_b.iter()) {
-                    match compare_base_type_shapes(
-                        xa,
-                        cont_a,
-                        scope_a,
-                        xb,
-                        cont_b,
-                        scope_b,
-                        same_file_kinds,
-                        depth + 1,
-                    ) {
-                        CsBaseTypeCompat::ProvenDistinct => {
-                            return if allow_distinct {
-                                CsBaseTypeCompat::ProvenDistinct
-                            } else {
-                                CsBaseTypeCompat::Unresolved
-                            };
-                        }
-                        CsBaseTypeCompat::Unresolved => all_equal = false,
-                        CsBaseTypeCompat::ProvenEqual => {}
-                    }
-                }
-                if all_equal {
-                    CsBaseTypeCompat::ProvenEqual
-                } else {
-                    CsBaseTypeCompat::Unresolved
-                }
-            };
-
             match (res_a, res_b) {
                 (CsSameFileResolution::Direct(fa, _), CsSameFileResolution::Direct(fb, _)) => {
                     if fa != fb {
-                        CsBaseTypeCompat::ProvenDistinct
-                    } else {
-                        cmp_args(true)
+                        return CsBaseTypeCompat::ProvenDistinct;
                     }
-                }
-                (
-                    CsSameFileResolution::ViaUsing(fa, _),
-                    CsSameFileResolution::ViaUsing(fb, _),
-                ) => {
-                    if fa == fb
-                        && cont_a == cont_b
-                        && scope_a.ns_prefixes == scope_b.ns_prefixes
-                        && sa == sb
-                        && !shape_contains_unresolved_alias(sa)
-                    {
-                        match cmp_args(false) {
-                            CsBaseTypeCompat::ProvenEqual => CsBaseTypeCompat::ProvenEqual,
-                            _ => CsBaseTypeCompat::Unresolved,
+                    if qualifier_has_generic(sa) || qualifier_has_generic(sb) {
+                        return CsBaseTypeCompat::Unresolved;
+                    }
+                    if args_a.len() != args_b.len() {
+                        return CsBaseTypeCompat::ProvenDistinct;
+                    }
+                    let mut all_equal = true;
+                    for (xa, xb) in args_a.iter().zip(args_b.iter()) {
+                        match compare_base_type_shapes(
+                            xa,
+                            cont_a,
+                            scope_a,
+                            xb,
+                            cont_b,
+                            scope_b,
+                            same_file_kinds,
+                            depth + 1,
+                            steps,
+                        ) {
+                            CsBaseTypeCompat::ProvenDistinct => {
+                                return CsBaseTypeCompat::ProvenDistinct;
+                            }
+                            CsBaseTypeCompat::Unresolved => all_equal = false,
+                            CsBaseTypeCompat::ProvenEqual => {}
                         }
-                    } else {
-                        CsBaseTypeCompat::Unresolved
                     }
-                }
-                (CsSameFileResolution::Unresolved, CsSameFileResolution::Unresolved) => {
-                    if cont_a == cont_b
-                        && scope_a.ns_prefixes == scope_b.ns_prefixes
-                        && sa == sb
-                        && !shape_contains_unresolved_alias(sa)
-                    {
+                    if all_equal {
                         CsBaseTypeCompat::ProvenEqual
                     } else {
                         CsBaseTypeCompat::Unresolved
@@ -4269,8 +4298,8 @@ fn classify_partial_base_compat(
         return CsPartialBaseCompat::Compatible;
     }
 
-    let mut known_bases: Vec<(usize, &CsTypeSpec)> = Vec::new();
-    let mut unresolved: Vec<(usize, &CsTypeSpec)> = Vec::new();
+    let mut known_bases: Vec<(usize, usize, &CsTypeSpec)> = Vec::new();
+    let mut unresolved: Vec<usize> = Vec::new();
 
     for &part_idx in indices {
         let Some(h_indices) = heritage_by_owner.get(&part_idx) else {
@@ -4288,13 +4317,13 @@ fn classify_partial_base_compat(
         let part_scope = &ctx.symbol_scope_ctxs[part_idx];
 
         if h.is_primary_ctor_base {
-            known_bases.push((part_idx, spec));
+            known_bases.push((part_idx, h_idx, spec));
             continue;
         }
 
         match &spec.collision_shape {
             CsTypeCollisionShape::Predef(_) => {
-                known_bases.push((part_idx, spec));
+                known_bases.push((part_idx, h_idx, spec));
             }
             CsTypeCollisionShape::Named { .. } | CsTypeCollisionShape::Generic { .. } => {
                 match resolve_same_file_base_resolution(
@@ -4305,21 +4334,21 @@ fn classify_partial_base_compat(
                 ) {
                     CsSameFileResolution::Direct(_, CsTypeKind::Interface) => {}
                     CsSameFileResolution::Direct(_, _) => {
-                        known_bases.push((part_idx, spec));
+                        known_bases.push((part_idx, h_idx, spec));
                     }
                     CsSameFileResolution::ViaUsing(_, CsTypeKind::Interface) => {
-                        unresolved.push((part_idx, spec));
+                        unresolved.push(part_idx);
                     }
                     CsSameFileResolution::ViaUsing(_, _) => {
-                        known_bases.push((part_idx, spec));
+                        known_bases.push((part_idx, h_idx, spec));
                     }
                     CsSameFileResolution::Unresolved => {
-                        unresolved.push((part_idx, spec));
+                        unresolved.push(part_idx);
                     }
                 }
             }
             _ => {
-                unresolved.push((part_idx, spec));
+                unresolved.push(part_idx);
             }
         }
     }
@@ -4334,8 +4363,9 @@ fn classify_partial_base_compat(
     let mut any_unresolved = !unresolved.is_empty();
     for i in 0..known_bases.len() {
         for j in (i + 1)..known_bases.len() {
-            let (ia, spec_a) = known_bases[i];
-            let (ib, spec_b) = known_bases[j];
+            let (ia, ha, spec_a) = known_bases[i];
+            let (ib, hb, spec_b) = known_bases[j];
+            let mut steps = 0u32;
             match compare_base_type_shapes(
                 &spec_a.collision_shape,
                 ctx.raw_symbols[ia].container.as_deref(),
@@ -4345,11 +4375,16 @@ fn classify_partial_base_compat(
                 &ctx.symbol_scope_ctxs[ib],
                 same_file_kinds,
                 0,
+                &mut steps,
             ) {
                 CsBaseTypeCompat::ProvenDistinct => return CsPartialBaseCompat::Conflicting,
                 CsBaseTypeCompat::Unresolved => any_unresolved = true,
                 CsBaseTypeCompat::ProvenEqual => {
-                    if spec_a.contains_dynamic != spec_b.contains_dynamic {
+                    if spec_a.contains_dynamic
+                        || spec_b.contains_dynamic
+                        || ctx.heritage_has_contextual_predef[ha]
+                        || ctx.heritage_has_contextual_predef[hb]
+                    {
                         any_unresolved = true;
                     }
                 }
@@ -4358,26 +4393,11 @@ fn classify_partial_base_compat(
     }
 
     if !known_bases.is_empty() {
-        return if any_unresolved {
+        if any_unresolved {
             CsPartialBaseCompat::Unresolved
         } else {
             CsPartialBaseCompat::Compatible
-        };
-    }
-
-    let all_same_unresolved = (0..unresolved.len()).all(|i| {
-        let (ia, spec_a) = unresolved[i];
-        !shape_contains_unresolved_alias(&spec_a.collision_shape)
-            && ((i + 1)..unresolved.len()).all(|j| {
-                let (ib, spec_b) = unresolved[j];
-                ctx.raw_symbols[ia].container == ctx.raw_symbols[ib].container
-                    && ctx.symbol_scope_ctxs[ia].ns_prefixes == ctx.symbol_scope_ctxs[ib].ns_prefixes
-                    && spec_a.collision_shape == spec_b.collision_shape
-                    && spec_a.contains_dynamic == spec_b.contains_dynamic
-            })
-    });
-    if all_same_unresolved {
-        CsPartialBaseCompat::Compatible
+        }
     } else {
         CsPartialBaseCompat::Unresolved
     }
@@ -4505,6 +4525,7 @@ pub fn extract_csharp_file_with_parser(
         sig_candidates: Vec::new(),
         heritage: Vec::new(),
         heritage_specs: Vec::new(),
+        heritage_has_contextual_predef: Vec::new(),
         scope_barriers: Vec::new(),
     };
 
