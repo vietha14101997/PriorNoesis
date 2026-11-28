@@ -1024,12 +1024,12 @@ fn ckpt2b1_go_schema_v2_cache_csr_compat_and_contextual_vendor() {
         Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
     ));
 
-    // Mutate FileKind to 11 (invalid)
-    snap.files[0].kind = 11;
+    // Mutate FileKind to 12 (invalid)
+    snap.files[0].kind = 12;
     let (bad_kind_bytes, _) = serialize_framed_snapshot(&snap).unwrap();
     assert!(matches!(
         OwnedCsrView::from_bytes(&bad_kind_bytes),
-        Err(SnapshotValidationError::InvalidFileKind(11))
+        Err(SnapshotValidationError::InvalidFileKind(12))
     ));
 }
 

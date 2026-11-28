@@ -94,6 +94,11 @@ const JAVA_EPOCH: Option<u32> = Some(crate::ast_v2::JAVA_GRAMMAR_EPOCH);
 #[cfg(not(feature = "lang-java"))]
 const JAVA_EPOCH: Option<u32> = None;
 
+#[cfg(feature = "lang-csharp")]
+const CSHARP_EPOCH: Option<u32> = Some(crate::ast_v2::CSHARP_GRAMMAR_EPOCH);
+#[cfg(not(feature = "lang-csharp"))]
+const CSHARP_EPOCH: Option<u32> = None;
+
 pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 10] = [
     LanguageDescriptor {
         id: LanguageId::Python,
@@ -154,9 +159,9 @@ pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 10] = [
         canonical_name: "csharp",
         tier: LanguageTier::Tier1B,
         mask_bit: crate::scanner::LANG_MASK_CSHARP,
-        support_status: LanguageSupportStatus::GrammarRegisteredAdapterPending,
+        support_status: LanguageSupportStatus::Implemented,
         grammar_compiled: cfg!(feature = "lang-csharp"),
-        grammar_epoch: None,
+        grammar_epoch: CSHARP_EPOCH,
     },
     LanguageDescriptor {
         id: LanguageId::C,
@@ -415,7 +420,7 @@ mod tests {
             let abi_ok = verify_compiled_grammar_abi(desc.id).expect("grammar ABI smoke check");
             assert_eq!(abi_ok, desc.grammar_compiled);
             if desc.tier == LanguageTier::Tier1B {
-                if matches!(desc.id, LanguageId::Go | LanguageId::Java) {
+                if matches!(desc.id, LanguageId::Go | LanguageId::Java | LanguageId::CSharp) {
                     assert_eq!(desc.support_status, LanguageSupportStatus::Implemented);
                     assert_eq!(desc.is_active_implemented(), desc.grammar_compiled);
                 } else {
@@ -436,6 +441,11 @@ mod tests {
             }
             | if cfg!(feature = "lang-java") {
                 crate::scanner::LANG_MASK_JAVA
+            } else {
+                0
+            }
+            | if cfg!(feature = "lang-csharp") {
+                crate::scanner::LANG_MASK_CSHARP
             } else {
                 0
             };

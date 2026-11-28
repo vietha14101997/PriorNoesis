@@ -1,3 +1,5 @@
+#[cfg(feature = "lang-csharp")]
+use crate::csharp_ir::CSharpGraphBuilder;
 #[cfg(feature = "lang-go")]
 use crate::go_ir::{is_go_manifest as is_go_manifest_file, GoGraphBuilder};
 #[cfg(feature = "lang-java")]
@@ -26,6 +28,15 @@ pub(crate) fn is_rust_manifest(rel: &str) -> bool {
     let p = normalize_ws_rel_path(rel);
     let fname = p.rsplit('/').next().unwrap_or(p.as_str());
     fname == "Cargo.toml"
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_csharp_manifest(rel: &str) -> bool {
+    let p = normalize_ws_rel_path(rel);
+    let fname = p.rsplit('/').next().unwrap_or(p.as_str());
+    fname.eq_ignore_ascii_case("Directory.Build.props")
+        || fname.eq_ignore_ascii_case("Directory.Build.targets")
+        || (fname.len() > 7 && fname[fname.len() - 7..].eq_ignore_ascii_case(".csproj"))
 }
 
 #[allow(dead_code)]
@@ -78,7 +89,7 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
-pub(crate) const PARTITION_SLOTS: usize = 5;
+pub(crate) const PARTITION_SLOTS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PartitionKind {
@@ -87,11 +98,18 @@ pub(crate) enum PartitionKind {
     Rust = 2,
     Go = 3,
     Java = 4,
+    CSharp = 5,
 }
 
 impl PartitionKind {
-    pub const ALL: [Self; PARTITION_SLOTS] =
-        [Self::Python, Self::TsJs, Self::Rust, Self::Go, Self::Java];
+    pub const ALL: [Self; PARTITION_SLOTS] = [
+        Self::Python,
+        Self::TsJs,
+        Self::Rust,
+        Self::Go,
+        Self::Java,
+        Self::CSharp,
+    ];
 
     pub const fn slot_idx(self) -> usize {
         self as usize
@@ -104,6 +122,7 @@ impl PartitionKind {
             Self::Rust => "rust",
             Self::Go => "go",
             Self::Java => "java",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -114,11 +133,12 @@ impl PartitionKind {
             Self::Rust => "rs",
             Self::Go => "go",
             Self::Java => "java",
+            Self::CSharp => "cs",
         }
     }
 
     pub const fn sets_conservative_fallback_on_initial_create(self) -> bool {
-        matches!(self, Self::TsJs | Self::Rust | Self::Go | Self::Java)
+        matches!(self, Self::TsJs | Self::Rust | Self::Go | Self::Java | Self::CSharp)
     }
 
     pub const fn is_compiled(self) -> bool {
@@ -128,6 +148,7 @@ impl PartitionKind {
             Self::Rust => cfg!(feature = "lang-rust"),
             Self::Go => cfg!(feature = "lang-go"),
             Self::Java => cfg!(feature = "lang-java"),
+            Self::CSharp => cfg!(feature = "lang-csharp"),
         }
     }
 
@@ -138,6 +159,7 @@ impl PartitionKind {
             "rust" => Some(Self::Rust),
             "go" => Some(Self::Go),
             "java" => Some(Self::Java),
+            "csharp" => Some(Self::CSharp),
             _ => None,
         }
     }
@@ -149,6 +171,8 @@ impl PartitionKind {
             Some(Self::TsJs)
         } else if is_go_manifest(norm_rel) {
             Some(Self::Go)
+        } else if is_csharp_manifest(norm_rel) {
+            Some(Self::CSharp)
         } else {
             None
         }
@@ -163,6 +187,8 @@ impl PartitionKind {
             Some(Self::Go)
         } else if norm_rel.ends_with(".java") {
             Some(Self::Java)
+        } else if norm_rel.ends_with(".cs") {
+            Some(Self::CSharp)
         } else if norm_rel.ends_with(".ts")
             || norm_rel.ends_with(".tsx")
             || norm_rel.ends_with(".mts")
@@ -187,6 +213,7 @@ impl PartitionKind {
             Self::Rust => cfg!(feature = "lang-rust"),
             Self::Go => cfg!(feature = "lang-go"),
             Self::Java => cfg!(feature = "lang-java"),
+            Self::CSharp => cfg!(feature = "lang-csharp"),
             Self::TsJs => {
                 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
                 {
@@ -470,6 +497,56 @@ impl LanguagePartition for JavaGraphBuilder {
     }
 }
 
+#[cfg(feature = "lang-csharp")]
+impl LanguagePartition for CSharpGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            check_fn,
+        )
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(
+            self,
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+        )
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PartitionInstance {
     #[cfg(feature = "lang-python")]
@@ -482,6 +559,8 @@ enum PartitionInstance {
     Go(Box<GoGraphBuilder>),
     #[cfg(feature = "lang-java")]
     Java(Box<JavaGraphBuilder>),
+    #[cfg(feature = "lang-csharp")]
+    CSharp(Box<CSharpGraphBuilder>),
 }
 
 impl LanguagePartition for PartitionInstance {
@@ -497,6 +576,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Go(b) => LanguagePartition::graph(b.as_ref()),
             #[cfg(feature = "lang-java")]
             Self::Java(b) => LanguagePartition::graph(b.as_ref()),
+            #[cfg(feature = "lang-csharp")]
+            Self::CSharp(b) => LanguagePartition::graph(b.as_ref()),
         }
     }
 
@@ -557,6 +638,15 @@ impl LanguagePartition for PartitionInstance {
                 removed_manifests,
                 check_fn,
             ),
+            #[cfg(feature = "lang-csharp")]
+            Self::CSharp(b) => LanguagePartition::apply_changes_with_staged_check(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
         }
     }
 
@@ -608,6 +698,14 @@ impl LanguagePartition for PartitionInstance {
                 updated_manifests,
                 removed_manifests,
             ),
+            #[cfg(feature = "lang-csharp")]
+            Self::CSharp(b) => LanguagePartition::apply_changes_partition(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
         }
     }
 
@@ -625,6 +723,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Go(b) => LanguagePartition::export_cache_entries(b.as_ref()),
             #[cfg(feature = "lang-java")]
             Self::Java(b) => LanguagePartition::export_cache_entries(b.as_ref()),
+            #[cfg(feature = "lang-csharp")]
+            Self::CSharp(b) => LanguagePartition::export_cache_entries(b.as_ref()),
         }
     }
 }
@@ -704,6 +804,19 @@ fn build_partition_from_sources(
                 ))))
             }
             #[cfg(not(feature = "lang-java"))]
+            {
+                let _ = all_manifests;
+                Ok(None)
+            }
+        }
+        PartitionKind::CSharp => {
+            #[cfg(feature = "lang-csharp")]
+            {
+                Ok(Some(PartitionInstance::CSharp(Box::new(
+                    CSharpGraphBuilder::build_from_sources_and_manifests(sources, all_manifests),
+                ))))
+            }
+            #[cfg(not(feature = "lang-csharp"))]
             {
                 let _ = all_manifests;
                 Ok(None)
@@ -829,6 +942,27 @@ fn hydrate_partition_from_entries(
                 let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
                 Err(crate::ir_cache::IrCacheError::Integrity(
                     "cached java entries present while lang-java is disabled".to_string(),
+                ))
+            }
+        }
+        PartitionKind::CSharp => {
+            #[cfg(feature = "lang-csharp")]
+            {
+                Ok(Some(PartitionInstance::CSharp(Box::new(
+                    CSharpGraphBuilder::from_hydrated_entries(
+                        entries,
+                        all_manifests.clone(),
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-csharp"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached csharp entries present while lang-csharp is disabled".to_string(),
                 ))
             }
         }
@@ -1649,10 +1783,23 @@ impl WorkspaceGraphBuilder {
             dir: &Path,
             suppress_go: bool,
             suppress_java: bool,
+            suppress_csharp: bool,
             sources: &mut BTreeMap<String, Vec<u8>>,
             manifests: &mut BTreeMap<String, Vec<u8>>,
         ) -> Result<(), std::io::Error> {
             let dir_has_go_mod = cfg!(feature = "lang-go") && dir.join("go.mod").is_file();
+            let dir_has_csproj = cfg!(feature = "lang-csharp")
+                && std::fs::read_dir(dir)?
+                    .filter_map(|e| e.ok())
+                    .any(|e| {
+                        let p = e.path();
+                        p.is_file()
+                            && p.file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| {
+                                    n.len() > 7 && n[n.len() - 7..].eq_ignore_ascii_case(".csproj")
+                                })
+                    });
             for ent in std::fs::read_dir(dir)? {
                 let ent = ent?;
                 let p = ent.path();
@@ -1668,7 +1815,17 @@ impl WorkspaceGraphBuilder {
                                 && nstr.as_ref() == "vendor"
                                 && p.join("modules.txt").is_file());
                         let child_suppress_java = suppress_java || nstr.as_ref() == ".gradle";
-                        walk(base, &p, child_suppress_go, child_suppress_java, sources, manifests)?;
+                        let child_suppress_csharp = suppress_csharp
+                            || (dir_has_csproj && matches!(nstr.as_ref(), "bin" | "obj"));
+                        walk(
+                            base,
+                            &p,
+                            child_suppress_go,
+                            child_suppress_java,
+                            child_suppress_csharp,
+                            sources,
+                            manifests,
+                        )?;
                     }
                 } else if p.is_file() {
                     let rel = p
@@ -1676,7 +1833,12 @@ impl WorkspaceGraphBuilder {
                         .unwrap_or(&p)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    if PartitionKind::for_manifest(&rel).is_some() {
+                    if let Some(mpk) = PartitionKind::for_manifest(&rel) {
+                        #[cfg(feature = "lang-csharp")]
+                        if suppress_csharp && mpk == PartitionKind::CSharp {
+                            continue;
+                        }
+                        let _ = mpk;
                         manifests.insert(rel, std::fs::read(&p)?);
                     } else if let Some(pk) = PartitionKind::for_source(&rel) {
                         #[cfg(feature = "lang-go")]
@@ -1687,6 +1849,10 @@ impl WorkspaceGraphBuilder {
                         if suppress_java && pk == PartitionKind::Java {
                             continue;
                         }
+                        #[cfg(feature = "lang-csharp")]
+                        if suppress_csharp && pk == PartitionKind::CSharp {
+                            continue;
+                        }
                         let _ = pk;
                         sources.insert(rel, std::fs::read(&p)?);
                     }
@@ -1694,7 +1860,7 @@ impl WorkspaceGraphBuilder {
             }
             Ok(())
         }
-        walk(root, root, false, false, &mut sources, &mut manifests)?;
+        walk(root, root, false, false, false, &mut sources, &mut manifests)?;
         Self::build_full_from_map_with_manifests(&sources, &manifests)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }

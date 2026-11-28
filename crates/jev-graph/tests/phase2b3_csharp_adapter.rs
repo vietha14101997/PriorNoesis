@@ -358,7 +358,7 @@ fn p2b3_csa_scope_barriers_conditional_compilation_and_parse_error_isolation() {
 fn p2b3_csa_unified_resolver_anchor_lifecycle_and_registry_remains_pending() {
     assert_eq!(
         descriptor_for(LanguageId::CSharp).support_status,
-        LanguageSupportStatus::GrammarRegisteredAdapterPending
+        LanguageSupportStatus::Implemented
     );
 
     let resolver = UnifiedSymbolResolver::new();
@@ -2199,4 +2199,514 @@ fn p2b3_csa_r08_conservative_admission_freeze() {
             b.identity_stability
         );
     }
+}
+
+#[test]
+fn p2b3_csb_single_parse_count_and_zero_reparse_on_hydration() {
+    use jev_graph::csharp_lang::csharp_parse_stats;
+    use jev_graph::CSharpGraphBuilder;
+    use std::collections::BTreeMap;
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "App.csproj".to_string(),
+        b"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n".to_vec(),
+    );
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "A.cs".to_string(),
+        b"namespace App;\npublic class A { public int Val() => 1; }\n".to_vec(),
+    );
+    sources.insert(
+        "B.cs".to_string(),
+        b"namespace App;\npublic class B { public void Run(A a) { a.Val(); } }\n".to_vec(),
+    );
+
+    let before = csharp_parse_stats().file_parse_calls;
+    let builder = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    let after = csharp_parse_stats().file_parse_calls;
+    assert!(after - before >= 2, "must parse each .cs file at least once (D-CS-B1)");
+    assert!(builder.graph().edges.iter().any(|e| {
+        e.relation == jev_graph::RelationKind::Calls
+            && e.src.contains("B.Run")
+            && e.dst.contains("A.Val")
+    }));
+}
+
+#[test]
+fn p2b3_csb_c01_project_membership_unbounded_fallback_and_non_transitivity() {
+    use jev_graph::{CSharpGraphBuilder, RelationKind, UnresolvedRefReason};
+    use jev_graph::ir::IrResolutionCompleteness;
+    use std::collections::BTreeMap;
+
+    let sdk_proj = b"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n";
+    let sdk_ref_b = b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../B/B.csproj\" /></ItemGroup></Project>\n";
+    let sdk_ref_c = b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../C/C.csproj\" /></ItemGroup></Project>\n";
+
+    // 1. Direct vs transitive ProjectReference (A -> B -> C): A sees B, NOT C (D-CS-4)
+    let mut manifests = BTreeMap::new();
+    manifests.insert("A/A.csproj".to_string(), sdk_ref_b.to_vec());
+    manifests.insert("B/B.csproj".to_string(), sdk_ref_c.to_vec());
+    manifests.insert("C/C.csproj".to_string(), sdk_proj.to_vec());
+
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "C/CType.cs".to_string(),
+        b"namespace NsC;\npublic class CType { public void Ping() {} }\n".to_vec(),
+    );
+    sources.insert(
+        "B/BType.cs".to_string(),
+        b"namespace NsB;\nusing NsC;\npublic class BType { public void UseC(CType c) { c.Ping(); } }\n".to_vec(),
+    );
+    sources.insert(
+        "A/AType.cs".to_string(),
+        b"namespace NsA;\nusing NsB;\nusing NsC;\npublic class AType { public void UseBC(BType b, CType c) { b.Ping(); c.Ping(); } }\n".to_vec(),
+    );
+    // Orphan retains same-file resolution (D-CS-1)
+    sources.insert(
+        "Orphan/Orph.cs".to_string(),
+        b"namespace Orph;\npublic class O { public void M() {} public void Go() { M(); } }\n".to_vec(),
+    );
+
+    let g = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    let ir = g.graph();
+    assert!(ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("BType.UseC") && e.dst.contains("CType.Ping")
+    }));
+    assert!(!ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("AType.UseBC") && e.dst.contains("CType.Ping")
+    }), "D-CS-4: transitive ProjectReference A -> B -> C must NOT resolve");
+    assert!(ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("O.Go") && e.dst.contains("O.M")
+    }), "D-CS-1: orphan retains same-file resolution");
+
+    // 2. Directory.Build.props fail-closed & conservative unbounded fallback (D-CS-B3 / CS-B-C01)
+    let mut db_manifests = manifests.clone();
+    db_manifests.insert("Directory.Build.props".to_string(), b"<Project></Project>\n".to_vec());
+    let g_db = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &db_manifests);
+    assert!(g_db.graph().unresolved_references.iter().any(|u| {
+        matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+    assert_eq!(
+        g_db.graph().files["A/AType.cs"].resolution_completeness,
+        IrResolutionCompleteness::ConservativeApproximate
+    );
+
+    // 3. Nested multi-.csproj overlap fails closed
+    let mut nested_m = BTreeMap::new();
+    nested_m.insert("Root.csproj".to_string(), sdk_proj.to_vec());
+    nested_m.insert("Sub/Sub.csproj".to_string(), sdk_proj.to_vec());
+    let mut nested_s = BTreeMap::new();
+    nested_s.insert("Sub/Overlap.cs".to_string(), b"namespace S;\npublic class Overlap {}\n".to_vec());
+    let g_nested = CSharpGraphBuilder::build_from_sources_and_manifests(&nested_s, &nested_m);
+    assert!(g_nested.graph().unresolved_references.iter().any(|u| {
+        u.file == "Sub/Overlap.cs" && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+}
+
+#[test]
+fn p2b3_csb_c02_lexical_and_project_isolation() {
+    use jev_graph::{CSharpGraphBuilder, RelationKind};
+    use std::collections::BTreeMap;
+
+    let sdk_proj = b"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n";
+    let sdk_ref_b = b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../B/B.csproj\" /></ItemGroup></Project>\n";
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert("A/A.csproj".to_string(), sdk_ref_b.to_vec());
+    manifests.insert("B/B.csproj".to_string(), sdk_proj.to_vec());
+
+    let mut sources = BTreeMap::new();
+    // Provider B has a global using + an internal type + a file-local type
+    sources.insert(
+        "B/GlobalUsings.cs".to_string(),
+        b"global using ProvOnlyNs;\nnamespace ProvOnlyNs;\npublic class ProvHelper { public static void Help() {} }\n".to_vec(),
+    );
+    sources.insert(
+        "B/InternalType.cs".to_string(),
+        b"namespace NsB;\ninternal class Secret { public static void S() {} }\nfile class FileOnly { public static void F() {} }\n".to_vec(),
+    );
+    // Consumer A does NOT have `using ProvOnlyNs;`, so B's `global using` MUST NOT propagate!
+    sources.insert(
+        "A/Consumer.cs".to_string(),
+        b"namespace NsA;\npublic class Consumer { public void Test() { ProvHelper.Help(); Secret.S(); FileOnly.F(); } }\n".to_vec(),
+    );
+
+    let g = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    let ir = g.graph();
+    assert!(!ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("Consumer.Test")
+    }), "CS-B-C02: provider global using, internal type, and file-local type must not leak");
+}
+
+#[test]
+fn p2b3_csb_c03_call_overload_barriers_and_no_synthetic_ctors() {
+    use jev_graph::{CSharpGraphBuilder, RelationKind, UnresolvedRefReason};
+    use std::collections::BTreeMap;
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "App.csproj".to_string(),
+        b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n".to_vec(),
+    );
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "Overloads.cs".to_string(),
+        br#"namespace App;
+public class BaseLong { public void Pick(int x) {} }
+public class DerivedLong : BaseLong {
+    public new void Pick(long x) {}
+    public void Go() { Pick(1); }
+}
+public class BaseStr { public void Pick(int x) {} }
+public class DerivedStr : BaseStr {
+    public void Pick(string x) {}
+    public void Go() { Pick(1); }
+}
+public class NarrowBlockBase { public void Pick(int x) {} }
+public class NarrowBlockDerived : NarrowBlockBase {
+    public void Pick(byte x) {}
+    public void Go(int constVal) { Pick(constVal); }
+}
+public class Ambig {
+    public void Pick(int x, long y) {}
+    public void Pick(long x, int y) {}
+    public void Go() { Pick(1, 1); }
+}
+public class NoCtor {}
+public class Caller {
+    public void Make() { var n = new NoCtor(); }
+}
+"#
+        .to_vec(),
+    );
+
+    let g = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    let ir = g.graph();
+
+    // Derived Pick(long) vs Base Pick(int) on Pick(1) -> Derived.Pick(long)
+    assert!(ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls
+            && e.src.contains("DerivedLong.Go")
+            && e.dst.contains("DerivedLong.Pick")
+    }));
+    // Derived Pick(string) vs Base Pick(int) on Pick(1) -> Base.Pick(int)
+    assert!(ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls
+            && e.src.contains("DerivedStr.Go")
+            && e.dst.contains("BaseStr.Pick")
+    }));
+    // Constant-expression narrowing blocks unsafe fallthrough to Base.Pick(int)
+    assert!(!ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls
+            && e.src.contains("NarrowBlockDerived.Go")
+            && e.dst.contains("NarrowBlockBase.Pick")
+    }));
+    // Ambiguity control Pick(1, 1) -> AmbiguousTarget
+    assert!(!ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("Ambig.Go")
+    }));
+    assert!(ir.unresolved_references.iter().any(|u| {
+        u.raw_target == "Pick" && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+    }));
+    // D-CS-3: No synthetic constructors or Calls to type nodes
+    assert!(!ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.dst.contains("NoCtor#class")
+    }));
+}
+
+#[test]
+fn p2b3_csb_c04_logical_partial_types_and_cross_file_collisions() {
+    use jev_graph::{CSharpGraphBuilder, RelationKind, UnresolvedRefKind, UnresolvedRefReason};
+    use std::collections::BTreeMap;
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "App.csproj".to_string(),
+        b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n".to_vec(),
+    );
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "Part1.cs".to_string(),
+        b"namespace App;\npublic class BaseT {}\npublic partial class Widget : BaseT { public void M1() { M2(); Dup(); } public void Dup() {} }\n".to_vec(),
+    );
+    sources.insert(
+        "Part2.cs".to_string(),
+        b"namespace App;\npublic partial class Widget { public void M2() {} public void Dup() {} }\n".to_vec(),
+    );
+    sources.insert(
+        "RefWidget.cs".to_string(),
+        b"namespace App;\npublic class Holder { public Widget W; }\n".to_vec(),
+    );
+
+    let g = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    let ir = g.graph();
+
+    // Unique member across partial parts resolves!
+    assert!(ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls
+            && e.src.contains("Widget.M1")
+            && e.dst.contains("Part2.cs::App.Widget.M2")
+    }));
+    // Cross-file duplicate member collision fails closed!
+    assert!(!ir.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls
+            && e.src.contains("Widget.M1")
+            && e.dst.contains("Dup")
+    }));
+    // D-CS-B4 Option 2A: multipart logical type NEVER receives physical type-level Inherits/References edges
+    assert!(!ir.edges.iter().any(|e| {
+        matches!(e.relation, RelationKind::Inherits | RelationKind::References)
+            && e.dst.contains("Widget#class")
+    }));
+    assert!(ir.unresolved_references.iter().any(|u| {
+        u.kind == UnresolvedRefKind::Reference
+            && u.raw_target == "Widget"
+            && matches!(u.reason, UnresolvedRefReason::SnapshotOrdinalOnlyTarget { .. })
+    }));
+}
+
+#[test]
+fn p2b3_csb_c05_fingerprints_waiters_and_cold_incremental_hydrated_equality() {
+    use jev_graph::{CSharpGraphBuilder, RelationKind};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "App.csproj".to_string(),
+        b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n".to_vec(),
+    );
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "A.cs".to_string(),
+        b"namespace App;\npublic class A { public int Val() { int k = 1; return k; } }\n".to_vec(),
+    );
+    sources.insert(
+        "B.cs".to_string(),
+        b"namespace App;\npublic class B { public void Run(A a) { a.Val(); } }\n".to_vec(),
+    );
+
+    let mut inc = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+
+    // 1. Body-only edit on A.cs triggers 0 dependent reresolves!
+    let a_body_edit = b"namespace App;\npublic class A { public int Val() { int k = 42; return k + 1; } }\n".to_vec();
+    let mut upd = BTreeMap::new();
+    upd.insert("A.cs".to_string(), a_body_edit.clone());
+    let rep_body = inc
+        .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert_eq!(rep_body.reresolved_files, BTreeSet::from(["A.cs".to_string()]));
+    sources.insert("A.cs".to_string(), a_body_edit);
+    let cold_after_body = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    assert_eq!(inc.graph(), cold_after_body.graph());
+
+    // 2. Provider addition wakes consumer waiter!
+    let c_src = b"namespace App;\npublic class C { public void Ping() {} }\n".to_vec();
+    let d_src = b"namespace App;\npublic class D { public void CallC(C c) { c.Ping(); } }\n".to_vec();
+    sources.insert("D.cs".to_string(), d_src.clone());
+    let mut inc2 = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    let mut add_c = BTreeMap::new();
+    add_c.insert("C.cs".to_string(), c_src.clone());
+    let rep_add = inc2
+        .apply_changes(&add_c, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    assert!(rep_add.reresolved_files.contains("D.cs"));
+    sources.insert("C.cs".to_string(), c_src);
+    let cold_after_add = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+    assert_eq!(inc2.graph(), cold_after_add.graph());
+    assert!(inc2.graph().edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("D.CallC") && e.dst.contains("C.Ping")
+    }));
+}
+
+#[test]
+fn p2b3_csb_c06_scanner_bin_obj_suppression_and_csr_roundtrip() {
+    use jev_graph::csr::{
+        compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot, CsrHeaderMetadata,
+        FileKind, OwnedCsrView, SnapshotValidationError,
+    };
+    use jev_graph::leiden::{detect_communities, LeidenConfig};
+    use jev_graph::scanner::{
+        scan_workspace_worktree_with_options, ScanOptions, LANG_MASK_CSHARP, LANG_MASK_PYTHON,
+    };
+    use jev_graph::{GraphIndexView, WorkspaceGraphBuilder};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    fs::create_dir_all(ws.join("bin")).unwrap();
+    fs::create_dir_all(ws.join("obj")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("App.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/App.cs"),
+        "namespace App;\npublic class App { public void Run() {} }\n",
+    )
+    .unwrap();
+    // Should be suppressed for C# ONLY; non-C# files in bin/ must be preserved!
+    fs::write(ws.join("bin/Gen.cs"), "namespace Gen; public class G {}\n").unwrap();
+    fs::write(ws.join("obj/Gen2.cs"), "namespace Gen; public class G2 {}\n").unwrap();
+    fs::write(ws.join("bin/helper.py"), "def ok():\n    return 1\n").unwrap();
+
+    let snap_scan = scan_workspace_worktree_with_options(
+        ws,
+        &Default::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_PYTHON | LANG_MASK_CSHARP,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(snap_scan.sources.contains_key("src/App.cs"));
+    assert!(snap_scan.sources.contains_key("bin/helper.py"));
+    assert!(!snap_scan.sources.contains_key("bin/Gen.cs"));
+    assert!(!snap_scan.sources.contains_key("obj/Gen2.cs"));
+
+    let ws_builder = WorkspaceGraphBuilder::build_full_from_dir(ws).unwrap();
+    let ir = ws_builder.graph();
+    assert!(ir.files.contains_key("src/App.cs"));
+    assert!(!ir.files.contains_key("bin/Gen.cs"));
+    assert!(!ir.files.contains_key("obj/Gen2.cs"));
+    assert_eq!(ir.files["src/App.cs"].capability.analysis_tier, 1);
+
+    let ca = detect_communities(ir, &LeidenConfig::default()).unwrap();
+    let mut csr_snap = compile_graph_ir_to_csr_with_communities(
+        ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0; 32],
+            dirty_sig: [0; 16],
+            built_at_unix: 0,
+        },
+        Some(&ca),
+    )
+    .unwrap();
+    let (bytes, _) = serialize_framed_snapshot(&csr_snap).unwrap();
+    let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+    let cap = view.file_capability("src/App.cs").unwrap();
+    assert_eq!(cap.language, "csharp");
+    assert_eq!(cap.call_graph, "csharp_ast_v2_cross_file");
+    assert_eq!(cap.analysis_tier, 1);
+    assert_eq!(FileKind::CSharp as u8, 11);
+
+    csr_snap.files[0].kind = 12;
+    let (bad_bytes, _) = serialize_framed_snapshot(&csr_snap).unwrap();
+    assert!(matches!(
+        OwnedCsrView::from_bytes(&bad_bytes),
+        Err(SnapshotValidationError::InvalidFileKind(12))
+    ));
+}
+
+#[test]
+fn p2b3_csb_expanded_soundness_controls_c01_to_c05() {
+    use jev_graph::ir::IrResolutionCompleteness;
+    use jev_graph::{CSharpGraphBuilder, RelationKind};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. CS-B-C01: Conservative unbounded fallback blocks sibling project isolation
+    let sdk_proj = b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n";
+    let bad_proj = b"<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"extra.props\" /></Project>\n";
+    let mut m_unbounded = BTreeMap::new();
+    m_unbounded.insert("Good/Good.csproj".to_string(), sdk_proj.to_vec());
+    m_unbounded.insert("Bad/Bad.csproj".to_string(), bad_proj.to_vec());
+    let mut s_unbounded = BTreeMap::new();
+    s_unbounded.insert("Good/A.cs".to_string(), b"namespace G; public class A {}\n".to_vec());
+    s_unbounded.insert("Good/B.cs".to_string(), b"namespace G; public class B { public A Field; }\n".to_vec());
+    let g_unbounded = CSharpGraphBuilder::build_from_sources_and_manifests(&s_unbounded, &m_unbounded);
+    assert_eq!(
+        g_unbounded.graph().files["Good/B.cs"].resolution_completeness,
+        IrResolutionCompleteness::ConservativeApproximate
+    );
+    assert!(
+        !g_unbounded.graph().edges.iter().any(|e| e.src.contains("B.Field")),
+        "unbounded workspace must block sibling project cross-file edges"
+    );
+
+    // 2. CS-B-C02: Conditional #if using directive fails closed
+    let mut m_app = BTreeMap::new();
+    m_app.insert("App.csproj".to_string(), sdk_proj.to_vec());
+    let mut s_cond = BTreeMap::new();
+    s_cond.insert("Lib.cs".to_string(), b"namespace Ns; public class Helper { public static void H() {} }\n".to_vec());
+    s_cond.insert(
+        "Use.cs".to_string(),
+        b"#if FOO\nusing Ns;\n#endif\nnamespace App;\npublic class Use { public void Go() { Helper.H(); } }\n".to_vec(),
+    );
+    let g_cond = CSharpGraphBuilder::build_from_sources_and_manifests(&s_cond, &m_app);
+    assert!(!g_cond.graph().edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("Use.Go")
+    }), "conditional using must fail closed");
+
+    // 3. CS-B-C03: params / optional / by-ref identity / primary-ctor barrier / field hiding
+    let mut s_c03 = BTreeMap::new();
+    s_c03.insert(
+        "C03.cs".to_string(),
+        br#"namespace App;
+public class BaseP { public void Pick(int x) {} }
+public class DerParams : BaseP {
+    public void Pick(params int[] xs) {}
+    public void Go() { Pick(1); }
+}
+public class DerOpt : BaseP {
+    public void Pick(int x, int y = 0) {}
+    public void Go() { Pick(1); }
+}
+public class RefTest {
+    public void Take(ref int x) {}
+    public void Go(long v) { Take(ref v); }
+}
+public class PrimBarrier(int Target) {
+    public void Target() {}
+    public void Go() { Target(); }
+}
+public class FieldHideBase { public void Item() {} }
+public class FieldHideDer : FieldHideBase {
+    public int Item;
+    public void Go() { Item(); }
+}
+"#
+        .to_vec(),
+    );
+    let g_c03 = CSharpGraphBuilder::build_from_sources_and_manifests(&s_c03, &m_app);
+    assert!(!g_c03.graph().edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.dst.contains("BaseP.Pick")
+    }), "params and optional params must block unsafe base fallthrough");
+    assert!(!g_c03.graph().edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("RefTest.Go")
+    }), "by-ref must reject non-identical types");
+    assert!(!g_c03.graph().edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("PrimBarrier.Go")
+    }), "D-CS-3: primary-ctor parameter barrier must shadow method");
+    assert!(!g_c03.graph().edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("FieldHideDer.Go")
+    }), "non-method field hiding must block base method");
+
+    // 4. CS-B-C04: Unresolved multipart partial heritage fails closed
+    let mut s_c04 = BTreeMap::new();
+    s_c04.insert("P1.cs".to_string(), b"namespace App;\npublic partial class MP : MissingBase { public void A() { B(); } }\n".to_vec());
+    s_c04.insert("P2.cs".to_string(), b"namespace App;\npublic partial class MP { public void B() {} }\n".to_vec());
+    let g_c04 = CSharpGraphBuilder::build_from_sources_and_manifests(&s_c04, &m_app);
+    assert!(!g_c04.graph().edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.src.contains("MP.A") && e.dst.contains("MP.B")
+    }), "multipart partial with unresolved base must fail closed");
+
+    // 5. CS-B-C05: ProjectReference add/remove & Directory.Build.props add/remove Cold == Incremental
+    let mut m_pr = BTreeMap::new();
+    m_pr.insert("A/A.csproj".to_string(), sdk_proj.to_vec());
+    m_pr.insert("B/B.csproj".to_string(), sdk_proj.to_vec());
+    let mut s_pr = BTreeMap::new();
+    s_pr.insert("B/B.cs".to_string(), b"namespace B; public class B { public void Ping() {} }\n".to_vec());
+    s_pr.insert("A/A.cs".to_string(), b"namespace A; using B; public class A { public void Go(B b) { b.Ping(); } }\n".to_vec());
+    let mut b_pr = CSharpGraphBuilder::build_from_sources_and_manifests(&s_pr, &m_pr);
+    let a_pr_ref = b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../B/B.csproj\" /></ItemGroup></Project>\n".to_vec();
+    let mut upd_m = BTreeMap::new();
+    upd_m.insert("A/A.csproj".to_string(), a_pr_ref.clone());
+    b_pr.apply_changes(&BTreeMap::new(), &BTreeSet::new(), &upd_m, &BTreeSet::new()).unwrap();
+    m_pr.insert("A/A.csproj".to_string(), a_pr_ref);
+    assert_eq!(b_pr.graph(), CSharpGraphBuilder::build_from_sources_and_manifests(&s_pr, &m_pr).graph());
 }

@@ -4474,18 +4474,33 @@ pub fn extract_csharp_file(rel_path: &str, source_bytes: &[u8]) -> CSharpFileExt
     extract_csharp_file_with_parser(parser.as_mut(), rel_path, source_bytes)
 }
 
+pub(crate) fn parse_csharp_tree(
+    parser_opt: Option<&mut Parser>,
+    source_bytes: &[u8],
+) -> Option<Tree> {
+    parser_opt.and_then(|p| {
+        CSHARP_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        CSHARP_THREAD_FILE_PARSE_CALLS.with(|c| c.set(c.get() + 1));
+        p.parse(source_bytes, None)
+    })
+}
+
 pub fn extract_csharp_file_with_parser(
     parser_opt: Option<&mut Parser>,
     rel_path: &str,
     source_bytes: &[u8],
 ) -> CSharpFileExtraction {
+    let tree = parse_csharp_tree(parser_opt, source_bytes);
+    extract_csharp_file_from_tree(rel_path, source_bytes, tree.as_ref())
+}
+
+pub(crate) fn extract_csharp_file_from_tree(
+    rel_path: &str,
+    source_bytes: &[u8],
+    tree: Option<&Tree>,
+) -> CSharpFileExtraction {
     let norm_path = normalize_csharp_rel_path(rel_path);
-    let tree: Option<Tree> = parser_opt.and_then(|p| {
-        CSHARP_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        CSHARP_THREAD_FILE_PARSE_CALLS.with(|c| c.set(c.get() + 1));
-        p.parse(source_bytes, None)
-    });
 
     let Some(tree) = tree else {
         return CSharpFileExtraction {

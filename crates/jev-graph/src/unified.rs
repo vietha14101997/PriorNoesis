@@ -207,6 +207,8 @@ impl UnifiedSymbolResolver {
             Some("go")
         } else if Self::is_java_path(rel_path) {
             Some("java")
+        } else if Self::is_csharp_path(rel_path) {
+            Some("csharp")
         } else {
             None
         }

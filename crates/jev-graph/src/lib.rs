@@ -10,6 +10,8 @@
 pub mod ast_v2;
 pub mod csr;
 #[cfg(feature = "lang-csharp")]
+pub mod csharp_ir;
+#[cfg(feature = "lang-csharp")]
 pub mod csharp_lang;
 #[cfg(feature = "lang-go")]
 pub mod go_ir;
@@ -30,7 +32,8 @@ pub mod mmap_view;
     feature = "lang-javascript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-java"
+    feature = "lang-java",
+    feature = "lang-csharp"
 ))]
 pub mod publish;
 #[cfg(feature = "lang-python")]
@@ -53,7 +56,8 @@ pub mod unified;
     feature = "lang-javascript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-java"
+    feature = "lang-java",
+    feature = "lang-csharp"
 ))]
 pub mod workspace_ir;
 
@@ -85,10 +89,13 @@ pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
     feature = "lang-javascript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-java"
+    feature = "lang-java",
+    feature = "lang-csharp"
 ))]
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
+#[cfg(feature = "lang-csharp")]
+pub use csharp_ir::CSharpGraphBuilder;
 #[cfg(feature = "lang-go")]
 pub use go_ir::GoGraphBuilder;
 #[cfg(feature = "lang-java")]
@@ -112,7 +119,8 @@ pub use unified::UnifiedSymbolResolver;
     feature = "lang-javascript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-java"
+    feature = "lang-java",
+    feature = "lang-csharp"
 ))]
 pub use workspace_ir::WorkspaceGraphBuilder;
 
