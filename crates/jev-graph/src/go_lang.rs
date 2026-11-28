@@ -248,6 +248,10 @@ pub enum GoBodyEvent {
         raw_target: String,
         line: u32,
     },
+    BranchExpansionBoundHit {
+        raw_target: String,
+        line: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,9 +998,9 @@ fn walk_go_expr_inner(
                 }
             }
             if let Some(ta) = node.child_by_field_name("type_arguments") {
-                if is_unambiguous_call_type_args(ta) || branch_depth >= MAX_BRANCH_EXPANSION_DEPTH {
+                if is_unambiguous_call_type_args(ta) {
                     walk_go_type_in_expr(ta, source, events, branch_depth);
-                } else {
+                } else if branch_depth < MAX_BRANCH_EXPANSION_DEPTH {
                     events.push(GoBodyEvent::CallTypeArgsTypeBranchBegin {
                         callee_expr: callee_for_type_args,
                     });
@@ -1004,6 +1008,11 @@ fn walk_go_expr_inner(
                     events.push(GoBodyEvent::CallTypeArgsExprBranchBegin);
                     walk_go_expr_in_special_arg(ta, source, events, branch_depth + 1);
                     events.push(GoBodyEvent::CallTypeArgsBranchEnd);
+                } else {
+                    events.push(GoBodyEvent::BranchExpansionBoundHit {
+                        raw_target: clean_ws(node_text(ta, source)),
+                        line: (ta.start_position().row + 1) as u32,
+                    });
                 }
             }
             if let Some(args) = node.child_by_field_name("arguments") {
@@ -1012,18 +1021,21 @@ fn walk_go_expr_inner(
                     if is_make_or_new && arg_idx == 0 {
                         if is_unambiguous_go_composite_type_node(arg.kind()) {
                             walk_go_type_in_expr(arg, source, events, branch_depth);
-                        } else if is_type_shaped_special_arg(arg, source)
-                            && branch_depth < MAX_BRANCH_EXPANSION_DEPTH
-                        {
-                            events.push(GoBodyEvent::BuiltinArgTypeBranchBegin {
-                                builtin: builtin_name.clone(),
-                            });
-                            walk_go_type_arg_expr(arg, source, events, branch_depth + 1);
-                            events.push(GoBodyEvent::BuiltinArgExprBranchBegin);
-                            walk_go_expr_in_special_arg(arg, source, events, branch_depth + 1);
-                            events.push(GoBodyEvent::BuiltinArgBranchEnd);
-                        } else if is_go_type_node_kind(arg.kind()) {
-                            walk_go_type_in_expr(arg, source, events, branch_depth);
+                        } else if is_type_shaped_special_arg(arg, source) {
+                            if branch_depth < MAX_BRANCH_EXPANSION_DEPTH {
+                                events.push(GoBodyEvent::BuiltinArgTypeBranchBegin {
+                                    builtin: builtin_name.clone(),
+                                });
+                                walk_go_type_arg_expr(arg, source, events, branch_depth + 1);
+                                events.push(GoBodyEvent::BuiltinArgExprBranchBegin);
+                                walk_go_expr_in_special_arg(arg, source, events, branch_depth + 1);
+                                events.push(GoBodyEvent::BuiltinArgBranchEnd);
+                            } else {
+                                events.push(GoBodyEvent::BranchExpansionBoundHit {
+                                    raw_target: clean_ws(node_text(arg, source)),
+                                    line: (arg.start_position().row + 1) as u32,
+                                });
+                            }
                         } else {
                             walk_go_expr_inner(arg, source, events, branch_depth);
                         }
@@ -1096,11 +1108,9 @@ fn walk_go_expr_inner(
                         });
                     }
                     if let Some(ta) = tn.child_by_field_name("type_arguments") {
-                        if is_unambiguous_call_type_args(ta)
-                            || branch_depth >= MAX_BRANCH_EXPANSION_DEPTH
-                        {
+                        if is_unambiguous_call_type_args(ta) {
                             walk_go_type_in_expr(ta, source, events, branch_depth);
-                        } else {
+                        } else if branch_depth < MAX_BRANCH_EXPANSION_DEPTH {
                             events.push(GoBodyEvent::CallTypeArgsTypeBranchBegin {
                                 callee_expr: callee,
                             });
@@ -1108,6 +1118,11 @@ fn walk_go_expr_inner(
                             events.push(GoBodyEvent::CallTypeArgsExprBranchBegin);
                             walk_go_expr_in_special_arg(ta, source, events, branch_depth + 1);
                             events.push(GoBodyEvent::CallTypeArgsBranchEnd);
+                        } else {
+                            events.push(GoBodyEvent::BranchExpansionBoundHit {
+                                raw_target: clean_ws(node_text(ta, source)),
+                                line: (ta.start_position().row + 1) as u32,
+                            });
                         }
                     }
                 } else {

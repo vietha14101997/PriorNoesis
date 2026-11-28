@@ -2623,6 +2623,9 @@ fn resolve_single_go_file(
                 | GoBodyEvent::CallTypeArgsTypeBranchBegin { .. }
                 | GoBodyEvent::CallTypeArgsExprBranchBegin
                 | GoBodyEvent::CallTypeArgsBranchEnd => {}
+                GoBodyEvent::BranchExpansionBoundHit { .. } => {
+                    approx = true;
+                }
                 GoBodyEvent::ScopeEnter => {
                     scopes.push(BTreeMap::new());
                     local_type_shadows.push(BTreeSet::new());
@@ -5460,6 +5463,10 @@ enum GoBodyEventDto {
         raw_target: String,
         line: u32,
     },
+    BranchExpansionBoundHit {
+        raw_target: String,
+        line: u32,
+    },
 }
 
 impl From<&GoBodyEvent> for GoBodyEventDto {
@@ -5514,6 +5521,12 @@ impl From<&GoBodyEvent> for GoBodyEventDto {
                 raw_target: raw_target.clone(),
                 line: *line,
             },
+            GoBodyEvent::BranchExpansionBoundHit { raw_target, line } => {
+                Self::BranchExpansionBoundHit {
+                    raw_target: raw_target.clone(),
+                    line: *line,
+                }
+            }
         }
     }
 }
@@ -5561,6 +5574,9 @@ impl From<GoBodyEventDto> for GoBodyEvent {
                 raw_target,
                 line,
             },
+            GoBodyEventDto::BranchExpansionBoundHit { raw_target, line } => {
+                Self::BranchExpansionBoundHit { raw_target, line }
+            }
         }
     }
 }
@@ -5871,7 +5887,9 @@ struct GoParsedFileV1LegacyDto {
     symbols: Vec<GoSymbolDto>,
     embeds: Vec<GoEmbedEdgeSpecDto>,
     struct_fields: Vec<GoStructFieldTypeDto>,
-    interface_assertions: Vec<GoExplicitIfaceAssertionDto>,
+    // Historical c65ab2f (v1) and 1cb4002 (v2) GoExplicitIfaceAssertionDto layouts are identical
+    // (3 fields: iface_expr, impl_expr, line).
+    interface_assertions: Vec<GoExplicitIfaceAssertionV2LegacyDto>,
     type_refs: Vec<GoTypeRefSiteDto>,
     body_events: Vec<GoFunctionBodyEventsV1LegacyDto>,
     capability: GoFileCapabilityDto,
@@ -6141,156 +6159,6 @@ pub(crate) mod go_native_config_observation_tests {
             .unwrap(),
         )
         .unwrap();
-    }
-
-    pub(crate) fn test_build_v2_legacy_parsed_payload(
-        sources: &BTreeMap<String, Vec<u8>>,
-        manifests: &BTreeMap<String, Vec<u8>>,
-        rel_path: &str,
-        override_rel_path: Option<&str>,
-    ) -> Vec<u8> {
-        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
-        let entry = &builder.files[rel_path];
-        let p = &entry.parsed;
-        let dto = GoParsedFileV2LegacyDto {
-            rel_path: override_rel_path.unwrap_or(&p.extraction.rel_path).to_string(),
-            package_name: p.extraction.package_name.clone(),
-            module_name: p.extraction.module_name.clone(),
-            build_meta: (&p.extraction.build_meta).into(),
-            parse_status: encode_parse_status_u8(p.extraction.parse_status),
-            parse_error_count: p.extraction.parse_error_count,
-            imports: p.extraction.imports.iter().map(Into::into).collect(),
-            symbols: p.extraction.symbols.iter().map(Into::into).collect(),
-            embeds: p.extraction.embeds.iter().map(Into::into).collect(),
-            struct_fields: p.extraction.struct_fields.iter().map(Into::into).collect(),
-            interface_assertions: p
-                .extraction
-                .interface_assertions
-                .iter()
-                .map(|a| GoExplicitIfaceAssertionV2LegacyDto {
-                    iface_expr: a.iface_expr.clone(),
-                    impl_expr: a.impl_expr.clone(),
-                    line: a.line,
-                })
-                .collect(),
-            type_refs: p.extraction.type_refs.iter().map(Into::into).collect(),
-            body_events: p
-                .extraction
-                .body_events
-                .iter()
-                .map(|b| GoFunctionBodyEventsV2LegacyDto {
-                    enclosing_key: b.enclosing_key.clone(),
-                    receiver_var: b.receiver_var.clone(),
-                    receiver_base_type: b.receiver_base_type.clone(),
-                    params: b.params.clone(),
-                    type_params: b.type_params.clone(),
-                    events: b
-                        .events
-                        .iter()
-                        .filter_map(|ev| match ev {
-                            GoBodyEvent::ScopeEnter => Some(GoBodyEventV2LegacyDto::ScopeEnter),
-                            GoBodyEvent::ScopeExit => Some(GoBodyEventV2LegacyDto::ScopeExit),
-                            GoBodyEvent::LocalBind {
-                                name,
-                                explicit_type,
-                                inferred_type,
-                                is_func_literal,
-                            } => Some(GoBodyEventV2LegacyDto::LocalBind {
-                                name: name.clone(),
-                                explicit_type: explicit_type.clone(),
-                                inferred_type: inferred_type.clone(),
-                                is_func_literal: *is_func_literal,
-                            }),
-                            GoBodyEvent::LocalTypeBind { name } => {
-                                Some(GoBodyEventV2LegacyDto::LocalTypeBind { name: name.clone() })
-                            }
-                            GoBodyEvent::CallSite { callee_expr, line } => {
-                                Some(GoBodyEventV2LegacyDto::CallSite {
-                                    callee_expr: callee_expr.clone(),
-                                    line: *line,
-                                })
-                            }
-                            GoBodyEvent::ValueRef { ident_expr, line } => {
-                                Some(GoBodyEventV2LegacyDto::ValueRef {
-                                    ident_expr: ident_expr.clone(),
-                                    line: *line,
-                                })
-                            }
-                            GoBodyEvent::TypeRef { type_expr, line } => {
-                                Some(GoBodyEventV2LegacyDto::TypeRef {
-                                    type_expr: type_expr.clone(),
-                                    line: *line,
-                                })
-                            }
-                            _ => None,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            decl_type_params: p
-                .extraction
-                .decl_type_params
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            capability: (&p.extraction.capability).into(),
-            content_blake3: p.content_blake3.clone(),
-            body_fp: p.body_fp.clone(),
-            file_resolution_fp: p.file_resolution_fp.clone(),
-            effective_manifest_fp: p.effective_manifest_fp.clone(),
-        };
-        let raw = encode_rkyv(&dto).unwrap();
-        let mut out = Vec::with_capacity(GO_IR_HEADER_LEN + raw.len());
-        out.extend_from_slice(GO_IR_BLOB_MAGIC);
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&raw);
-        out
-    }
-
-    pub(crate) fn test_build_v1_unframed_parsed_payload(
-        sources: &BTreeMap<String, Vec<u8>>,
-        manifests: &BTreeMap<String, Vec<u8>>,
-        rel_path: &str,
-    ) -> Vec<u8> {
-        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
-        let p = &builder.files[rel_path].parsed;
-        let dto = GoParsedFileV1LegacyDto {
-            rel_path: p.extraction.rel_path.clone(),
-            package_name: p.extraction.package_name.clone(),
-            module_name: p.extraction.module_name.clone(),
-            build_meta: (&p.extraction.build_meta).into(),
-            parse_status: encode_parse_status_u8(p.extraction.parse_status),
-            parse_error_count: p.extraction.parse_error_count,
-            imports: p.extraction.imports.iter().map(Into::into).collect(),
-            symbols: p.extraction.symbols.iter().map(Into::into).collect(),
-            embeds: p.extraction.embeds.iter().map(Into::into).collect(),
-            struct_fields: p.extraction.struct_fields.iter().map(Into::into).collect(),
-            interface_assertions: p
-                .extraction
-                .interface_assertions
-                .iter()
-                .map(Into::into)
-                .collect(),
-            type_refs: p.extraction.type_refs.iter().map(Into::into).collect(),
-            body_events: p
-                .extraction
-                .body_events
-                .iter()
-                .map(|b| GoFunctionBodyEventsV1LegacyDto {
-                    enclosing_key: b.enclosing_key.clone(),
-                    receiver_var: b.receiver_var.clone(),
-                    receiver_base_type: b.receiver_base_type.clone(),
-                    params: b.params.clone(),
-                    events: Vec::new(),
-                })
-                .collect(),
-            capability: (&p.extraction.capability).into(),
-            content_blake3: p.content_blake3.clone(),
-            body_fp: p.body_fp.clone(),
-            file_resolution_fp: p.file_resolution_fp.clone(),
-            effective_manifest_fp: p.effective_manifest_fp.clone(),
-        };
-        encode_rkyv(&dto).unwrap()
     }
 
     pub(crate) fn test_build_v3_unbalanced_marker_parsed_payload(

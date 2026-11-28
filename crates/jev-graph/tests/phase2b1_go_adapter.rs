@@ -2947,3 +2947,168 @@ func UseOption2(a Arg, s *Store) {
     assert_eq!(inc.graph(), cold.graph());
     assert!(!inc.graph().edges.iter().any(|e| e.src.contains("UseOption2") && e.dst == "store/s.go::Store.Load#method"));
 }
+
+#[test]
+fn ckpt2b1_cons_r07_branch_expansion_boundary_controls() {
+    let manifests = BTreeMap::from([("go.mod".to_string(), b"module example.com/r07\n\ngo 1.22\n".to_vec())]);
+
+    // 1. Ordinary indexing at boundary (depth 4) vs depth 1, and ambiguous IdxType at depth 4
+    {
+        let sources = BTreeMap::from([(
+            "idx/main.go".to_string(),
+            br#"package main
+type IdxType struct{}
+var a, b, c, d = []int{0}, []int{0}, []int{0}, []int{0}
+var fns = []func(int) int{}
+const idx = 0
+func new(v any) int { return 0 }
+
+func AtDepth1() {
+    _ = new(a[fns[idx](0)])
+}
+
+func AtDepth4Index() {
+    _ = new(a[[new(b[[new(c[[new(d[[fns[idx](0)]int])]int])]int])]int])
+    _ = new(a[[new(b[[new(c[[new(d[[fns[IdxType](0)]int])]int])]int])]int])
+}
+"#.to_vec(),
+        )]);
+        let b = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        let ir = b.graph();
+        assert!(ir.edges.iter().any(|e| {
+            e.src.contains("AtDepth1#function") && e.dst == "idx/main.go::idx#const" && e.relation == RelationKind::References
+        }));
+        assert!(!ir.edges.iter().any(|e| {
+            e.src.contains("AtDepth4Index#function") && e.dst == "idx/main.go::idx#const"
+        }));
+        assert!(!ir.edges.iter().any(|e| {
+            e.src.contains("AtDepth4Index#function") && e.dst == "idx/main.go::IdxType#struct"
+        }));
+        assert_eq!(ir.files["idx/main.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+    }
+
+    // 2. Generic type arguments at boundary (both type_conversion_expression and call_expression)
+    //    vs unambiguous multi-arg generic at depth 4
+    {
+        let sources = BTreeMap::from([(
+            "gen/main.go".to_string(),
+            br#"package main
+type Item struct{}
+type Other struct{}
+var a, b, c, d = []int{0}, []int{0}, []int{0}, []int{0}
+func new(v any) int { return 0 }
+func Foo1[T any](x int) int { return x }
+func Foo2[T any](x, y int) int { return x }
+func PairFn[A any, B any](x, y int) int { return x }
+
+func AtDepth4Generics() {
+    _ = new(a[[new(b[[new(c[[new(d[[Foo1[Item](0)]int])]int])]int])]int])
+    _ = new(a[[new(b[[new(c[[new(d[[Foo2[Item](0, 1)]int])]int])]int])]int])
+    _ = new(a[[new(b[[new(c[[new(d[[PairFn[Item, Other](0, 1)]int])]int])]int])]int])
+}
+"#.to_vec(),
+        )]);
+        let b = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        let ir = b.graph();
+        assert_eq!(ir.files["gen/main.go"].parse_error_count, 0);
+        // Direct calls resolve
+        assert!(ir.edges.iter().any(|e| e.src.contains("AtDepth4Generics") && e.dst == "gen/main.go::Foo1#function" && e.relation == RelationKind::Calls));
+        assert!(ir.edges.iter().any(|e| e.src.contains("AtDepth4Generics") && e.dst == "gen/main.go::Foo2#function" && e.relation == RelationKind::Calls));
+        // Unambiguous multi-arg generic at depth 4 STILL emits References -> Other
+        assert!(ir.edges.iter().any(|e| e.src.contains("AtDepth4Generics") && e.dst == "gen/main.go::Other#struct" && e.relation == RelationKind::References));
+        assert_eq!(ir.files["gen/main.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+
+        // Separate file with ONLY ambiguous Foo1[Item] and Foo2[Item] at depth 4 -> ZERO fabricated Item TypeRef
+        let sources_only_amb = BTreeMap::from([(
+            "gen/only_amb.go".to_string(),
+            br#"package main
+type Item struct{}
+var a, b, c, d = []int{0}, []int{0}, []int{0}, []int{0}
+func new(v any) int { return 0 }
+func Foo1[T any](x int) int { return x }
+func Foo2[T any](x, y int) int { return x }
+func OnlyAmb() {
+    _ = new(a[[new(b[[new(c[[new(d[[Foo1[Item](0)]int])]int])]int])]int])
+    _ = new(a[[new(b[[new(c[[new(d[[Foo2[Item](0, 1)]int])]int])]int])]int])
+}
+"#.to_vec(),
+        )]);
+        let b_amb = GoGraphBuilder::build_full_from_map_with_manifests(&sources_only_amb, &manifests).unwrap();
+        let ir_amb = b_amb.graph();
+        assert_eq!(ir_amb.files["gen/only_amb.go"].parse_error_count, 0);
+        assert!(!ir_amb.edges.iter().any(|e| e.dst == "gen/only_amb.go::Item#struct"));
+        assert_eq!(ir_amb.files["gen/only_amb.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+    }
+
+    // 3. Nested type-shaped make/new arguments at boundary (unshadowed & shadowed) vs unambiguous composite
+    {
+        let pkg_c = b"package pkg\nconst MyConst = 7\n".to_vec();
+        let unshadowed = BTreeMap::from([(
+            "mnew/unsh.go".to_string(),
+            br#"package main
+type Item struct{}
+var a, b, c, d = []int{0}, []int{0}, []int{0}, []int{0}
+func AtDepth4Unshadowed() {
+    _ = new(a[[new(b[[new(c[[new(d[[new(Item)]int])]int])]int])]int])
+}
+"#.to_vec(),
+        )]);
+        let b_un = GoGraphBuilder::build_full_from_map_with_manifests(&unshadowed, &manifests).unwrap();
+        assert_eq!(b_un.graph().files["mnew/unsh.go"].parse_error_count, 0);
+        assert!(!b_un.graph().edges.iter().any(|e| e.dst == "mnew/unsh.go::Item#struct"));
+        assert_eq!(b_un.graph().files["mnew/unsh.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+
+        let shadowed = BTreeMap::from([
+            ("pkg/c.go".to_string(), pkg_c),
+            ("mnew/sh.go".to_string(), br#"package main
+import "example.com/r07/pkg"
+type Item struct{}
+var a, b, c, d = []int{0}, []int{0}, []int{0}, []int{0}
+func new(v any) int { return 0 }
+func AtDepth4Shadowed() {
+    _ = new(a[[new(b[[new(c[[new(d[[new(pkg.MyConst)]int])]int])]int])]int])
+    _ = new(a[[new(b[[new(c[[new(d[[new(Item)]int])]int])]int])]int])
+    _ = make([]Item, 0)
+}
+"#.to_vec()),
+        ]);
+        let b_sh = GoGraphBuilder::build_full_from_map_with_manifests(&shadowed, &manifests).unwrap();
+        assert_eq!(b_sh.graph().files["mnew/sh.go"].parse_error_count, 0);
+        // No fabricated pkg.MyConst ValueRef from depth 4; unambiguous make([]Item, 0) still resolves Item
+        assert!(!b_sh.graph().edges.iter().any(|e| e.dst == "pkg/c.go::MyConst#const"));
+        assert!(b_sh.graph().edges.iter().any(|e| e.dst == "mnew/sh.go::Item#struct" && e.relation == RelationKind::References));
+        assert_eq!(b_sh.graph().files["mnew/sh.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+    }
+
+    // 4. Inactive branch isolation at boundary + incremental unshadowing
+    {
+        let mut sources = BTreeMap::from([
+            ("iso/shadow.go".to_string(), b"package main\nfunc new(v any) int { return 0 }\n".to_vec()),
+            ("iso/use.go".to_string(), br#"package main
+type Outer[T any] struct{}
+type Elem struct{}
+type Item struct{}
+var a, b, c = []int{0}, []int{0}, []int{0}
+func UseIso() {
+    _ = new(Outer[[1][new(a[[new(b[[new(c[[new(Item)]int])]int])]int])]Elem])
+}
+"#.to_vec()),
+        ]);
+        let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        // Type branch is INACTIVE (contains depth-4 BranchExpansionBoundHit), Expr branch is ACTIVE (`1` only) -> Complete!
+        assert!(inc.graph().unresolved_references.is_empty());
+        assert_eq!(inc.graph().files["iso/use.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+        assert!(!inc.graph().edges.iter().any(|e| e.src.contains("UseIso") && e.relation == RelationKind::References));
+
+        // Remove shadow.go -> Type branch becomes ACTIVE -> depth-4 new(Item) hits boundary
+        sources.remove("iso/shadow.go");
+        let rep = inc.apply_changes(&BTreeMap::new(), &BTreeSet::from(["iso/shadow.go".to_string()]), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert!(rep.conservative_fallback_triggered);
+        let cold = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        assert_eq!(inc.graph(), cold.graph());
+        assert_eq!(inc.graph().files["iso/use.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+        assert!(inc.graph().edges.iter().any(|e| e.src.contains("UseIso") && e.dst == "iso/use.go::Outer#struct" && e.relation == RelationKind::References));
+        assert!(inc.graph().edges.iter().any(|e| e.src.contains("UseIso") && e.dst == "iso/use.go::Elem#struct" && e.relation == RelationKind::References));
+        assert!(!inc.graph().edges.iter().any(|e| e.dst == "iso/use.go::Item#struct"));
+    }
+}

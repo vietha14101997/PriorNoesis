@@ -2899,9 +2899,377 @@ mod go_hydrated_observation_tests {
 
     #[test]
     fn ckpt2b1_cons_go_v2_to_v3_checked_legacy_corrupt_cap_and_hydration_controls() {
-        use crate::go_ir::go_native_config_observation_tests::{
-            test_build_v1_unframed_parsed_payload, test_build_v2_legacy_parsed_payload,
-            test_build_v3_unbalanced_marker_parsed_payload,
+        use crate::go_ir::go_native_config_observation_tests::test_build_v3_unbalanced_marker_parsed_payload;
+        use crate::go_lang::{extract_go_file, GoParseStatus};
+
+        // Standalone historical c65ab2f (v1) and 1cb4002 (v2) wire DTOs — independent of go_ir.rs decoder DTOs.
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistBuildMeta {
+            is_test_file: bool,
+            is_external_test_pkg: bool,
+            build_constraints: Vec<String>,
+            filename_tags: Vec<String>,
+            has_build_constraint: bool,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistImportSpec {
+            path: String,
+            alias: Option<String>,
+            is_dot: bool,
+            is_blank: bool,
+            line: u32,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistSymbol {
+            key_canonical: String,
+            name: String,
+            container: Option<String>,
+            qualified_name: String,
+            kind: String,
+            start_line: u32,
+            end_line: u32,
+            header_start_byte: u64,
+            decl_start_byte: u64,
+            decl_end_byte: u64,
+            name_start_byte: u64,
+            name_end_byte: u64,
+            identity_stability: u8,
+            has_parse_error: bool,
+            fingerprint_raw: Option<String>,
+            docstring: Option<String>,
+            exported: bool,
+            receiver_base_type: Option<String>,
+            receiver_is_pointer: bool,
+            return_type: Option<String>,
+            has_build_constraint: bool,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistEmbedSpec {
+            owner_name: String,
+            owner_kind: String,
+            embedded_type_expr: String,
+            line: u32,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistStructField {
+            struct_name: String,
+            field_name: String,
+            type_expr: String,
+            line: u32,
+        }
+        // Exact 3-field historical wire layout shared by c65ab2f (v1) and 1cb4002 (v2)
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistIfaceAssertionV1V2 {
+            iface_expr: String,
+            impl_expr: String,
+            line: u32,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistTypeRef {
+            enclosing_symbol: Option<String>,
+            type_expr: String,
+            line: u32,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistCapability {
+            language: String,
+            analysis_tier: u8,
+            parse_status: String,
+            symbol_resolution: String,
+            call_graph: String,
+            unresolved_references: u32,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        enum HistBodyEventV1 {
+            ScopeEnter,
+            ScopeExit,
+            LocalBind {
+                name: String,
+                explicit_type: Option<String>,
+                inferred_type: Option<String>,
+                is_func_literal: bool,
+            },
+            CallSite {
+                callee_expr: String,
+                line: u32,
+            },
+            ValueRef {
+                ident_expr: String,
+                line: u32,
+            },
+            TypeRef {
+                type_expr: String,
+                line: u32,
+            },
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistFnBodyEventsV1 {
+            enclosing_key: String,
+            receiver_var: Option<String>,
+            receiver_base_type: Option<String>,
+            params: Vec<(String, String)>,
+            events: Vec<HistBodyEventV1>,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistParsedFileV1 {
+            rel_path: String,
+            package_name: String,
+            module_name: String,
+            build_meta: HistBuildMeta,
+            parse_status: u8,
+            parse_error_count: u32,
+            imports: Vec<HistImportSpec>,
+            symbols: Vec<HistSymbol>,
+            embeds: Vec<HistEmbedSpec>,
+            struct_fields: Vec<HistStructField>,
+            interface_assertions: Vec<HistIfaceAssertionV1V2>,
+            type_refs: Vec<HistTypeRef>,
+            body_events: Vec<HistFnBodyEventsV1>,
+            capability: HistCapability,
+            content_blake3: String,
+            body_fp: String,
+            file_resolution_fp: String,
+            effective_manifest_fp: String,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        enum HistBodyEventV2 {
+            ScopeEnter,
+            ScopeExit,
+            LocalBind {
+                name: String,
+                explicit_type: Option<String>,
+                inferred_type: Option<String>,
+                is_func_literal: bool,
+            },
+            LocalTypeBind {
+                name: String,
+            },
+            CallSite {
+                callee_expr: String,
+                line: u32,
+            },
+            ValueRef {
+                ident_expr: String,
+                line: u32,
+            },
+            TypeRef {
+                type_expr: String,
+                line: u32,
+            },
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistFnBodyEventsV2 {
+            enclosing_key: String,
+            receiver_var: Option<String>,
+            receiver_base_type: Option<String>,
+            params: Vec<(String, String)>,
+            type_params: Vec<String>,
+            events: Vec<HistBodyEventV2>,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistParsedFileV2 {
+            rel_path: String,
+            package_name: String,
+            module_name: String,
+            build_meta: HistBuildMeta,
+            parse_status: u8,
+            parse_error_count: u32,
+            imports: Vec<HistImportSpec>,
+            symbols: Vec<HistSymbol>,
+            embeds: Vec<HistEmbedSpec>,
+            struct_fields: Vec<HistStructField>,
+            interface_assertions: Vec<HistIfaceAssertionV1V2>,
+            type_refs: Vec<HistTypeRef>,
+            body_events: Vec<HistFnBodyEventsV2>,
+            decl_type_params: Vec<(String, Vec<String>)>,
+            capability: HistCapability,
+            content_blake3: String,
+            body_fp: String,
+            file_resolution_fp: String,
+            effective_manifest_fp: String,
+        }
+
+        let to_hist_common = |f: &CachedFileRow, src_bytes: &[u8]| {
+            let ext = extract_go_file(&f.rel_path, src_bytes);
+            let ps_u8 = match ext.parse_status {
+                GoParseStatus::Ok => 0u8,
+                GoParseStatus::PartialError => 1u8,
+                GoParseStatus::Failed => 2u8,
+            };
+            let bm = HistBuildMeta {
+                is_test_file: ext.build_meta.is_test_file,
+                is_external_test_pkg: ext.build_meta.is_external_test_pkg,
+                build_constraints: ext.build_meta.build_constraints.clone(),
+                filename_tags: ext.build_meta.filename_tags.clone(),
+                has_build_constraint: ext.build_meta.has_build_constraint,
+            };
+            let imps: Vec<HistImportSpec> = ext
+                .imports
+                .iter()
+                .map(|i| HistImportSpec {
+                    path: i.path.clone(),
+                    alias: i.alias.clone(),
+                    is_dot: i.is_dot,
+                    is_blank: i.is_blank,
+                    line: i.line,
+                })
+                .collect();
+            let syms: Vec<HistSymbol> = ext
+                .symbols
+                .iter()
+                .map(|s| HistSymbol {
+                    key_canonical: s.key.to_canonical_string(),
+                    name: s.name.clone(),
+                    container: s.container.clone(),
+                    qualified_name: s.qualified_name.clone(),
+                    kind: s.kind.clone(),
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    header_start_byte: s.header_start_byte as u64,
+                    decl_start_byte: s.decl_start_byte as u64,
+                    decl_end_byte: s.decl_end_byte as u64,
+                    name_start_byte: s.name_start_byte as u64,
+                    name_end_byte: s.name_end_byte as u64,
+                    identity_stability: match s.identity_stability {
+                        IrIdentityStability::DurableCanonical => 0,
+                        IrIdentityStability::SnapshotOrdinalOnly => 1,
+                    },
+                    has_parse_error: s.has_parse_error,
+                    fingerprint_raw: s.fingerprint.as_ref().map(|fp| fp.as_storage_string()),
+                    docstring: s.docstring.clone(),
+                    exported: s.exported,
+                    receiver_base_type: s.receiver_base_type.clone(),
+                    receiver_is_pointer: s.receiver_is_pointer,
+                    return_type: s.return_type.clone(),
+                    has_build_constraint: s.has_build_constraint,
+                })
+                .collect();
+            let embs: Vec<HistEmbedSpec> = ext
+                .embeds
+                .iter()
+                .map(|e| HistEmbedSpec {
+                    owner_name: e.owner_name.clone(),
+                    owner_kind: e.owner_kind.clone(),
+                    embedded_type_expr: e.embedded_type_expr.clone(),
+                    line: e.line,
+                })
+                .collect();
+            let sfs: Vec<HistStructField> = ext
+                .struct_fields
+                .iter()
+                .map(|sf| HistStructField {
+                    struct_name: sf.struct_name.clone(),
+                    field_name: sf.field_name.clone(),
+                    type_expr: sf.type_expr.clone(),
+                    line: sf.line,
+                })
+                .collect();
+            let asrts: Vec<HistIfaceAssertionV1V2> = ext
+                .interface_assertions
+                .iter()
+                .map(|a| HistIfaceAssertionV1V2 {
+                    iface_expr: a.iface_expr.clone(),
+                    impl_expr: a.impl_expr.clone(),
+                    line: a.line,
+                })
+                .collect();
+            let trefs: Vec<HistTypeRef> = ext
+                .type_refs
+                .iter()
+                .map(|tr| HistTypeRef {
+                    enclosing_symbol: tr.enclosing_symbol.clone(),
+                    type_expr: tr.type_expr.clone(),
+                    line: tr.line,
+                })
+                .collect();
+            let cap = HistCapability {
+                language: ext.capability.language.clone(),
+                analysis_tier: ext.capability.analysis_tier,
+                parse_status: ext.capability.parse_status.clone(),
+                symbol_resolution: ext.capability.symbol_resolution.clone(),
+                call_graph: ext.capability.call_graph.clone(),
+                unresolved_references: ext.capability.unresolved_references,
+            };
+            (ext, ps_u8, bm, imps, syms, embs, sfs, asrts, trefs, cap)
+        };
+
+        let encode_hist_v1_unframed = |f: &CachedFileRow, src_bytes: &[u8]| -> (Vec<u8>, usize) {
+            let (ext, ps_u8, bm, imps, syms, embs, sfs, asrts, trefs, cap) = to_hist_common(f, src_bytes);
+            let asrt_len = asrts.len();
+            let v1 = HistParsedFileV1 {
+                rel_path: f.rel_path.clone(),
+                package_name: ext.package_name,
+                module_name: ext.module_name,
+                build_meta: bm,
+                parse_status: ps_u8,
+                parse_error_count: ext.parse_error_count,
+                imports: imps,
+                symbols: syms,
+                embeds: embs,
+                struct_fields: sfs,
+                interface_assertions: asrts,
+                type_refs: trefs,
+                body_events: ext
+                    .body_events
+                    .into_iter()
+                    .map(|b| HistFnBodyEventsV1 {
+                        enclosing_key: b.enclosing_key,
+                        receiver_var: b.receiver_var,
+                        receiver_base_type: b.receiver_base_type,
+                        params: b.params,
+                        events: Vec::new(),
+                    })
+                    .collect(),
+                capability: cap,
+                content_blake3: f.content_blake3.clone(),
+                body_fp: f.body_fp.clone(),
+                file_resolution_fp: f.file_resolution_fp.clone(),
+                effective_manifest_fp: String::new(),
+            };
+            (encode_rkyv(&v1).unwrap(), asrt_len)
+        };
+
+        let encode_hist_v2_framed = |f: &CachedFileRow, src_bytes: &[u8], override_rel: Option<&str>| -> (Vec<u8>, usize) {
+            let (ext, ps_u8, bm, imps, syms, embs, sfs, asrts, trefs, cap) = to_hist_common(f, src_bytes);
+            let asrt_len = asrts.len();
+            let v2 = HistParsedFileV2 {
+                rel_path: override_rel.unwrap_or(&f.rel_path).to_string(),
+                package_name: ext.package_name,
+                module_name: ext.module_name,
+                build_meta: bm,
+                parse_status: ps_u8,
+                parse_error_count: ext.parse_error_count,
+                imports: imps,
+                symbols: syms,
+                embeds: embs,
+                struct_fields: sfs,
+                interface_assertions: asrts,
+                type_refs: trefs,
+                body_events: ext
+                    .body_events
+                    .into_iter()
+                    .map(|b| HistFnBodyEventsV2 {
+                        enclosing_key: b.enclosing_key,
+                        receiver_var: b.receiver_var,
+                        receiver_base_type: b.receiver_base_type,
+                        params: b.params,
+                        type_params: b.type_params,
+                        events: Vec::new(),
+                    })
+                    .collect(),
+                decl_type_params: ext.decl_type_params.into_iter().collect(),
+                capability: cap,
+                content_blake3: f.content_blake3.clone(),
+                body_fp: f.body_fp.clone(),
+                file_resolution_fp: f.file_resolution_fp.clone(),
+                effective_manifest_fp: String::new(),
+            };
+            let raw = encode_rkyv(&v2).unwrap();
+            let mut framed = Vec::with_capacity(12 + raw.len());
+            framed.extend_from_slice(b"GOIRV\0\0\0");
+            framed.extend_from_slice(&2u32.to_le_bytes());
+            framed.extend_from_slice(&raw);
+            (framed, asrt_len)
         };
 
         let rewrite_db_with_recomputed_b3 =
@@ -2944,7 +3312,7 @@ mod go_hydrated_observation_tests {
             fs::write(ws.join("pkg/item.go"), b"package pkg\ntype Item struct{}\n").unwrap();
             fs::write(
                 ws.join("main.go"),
-                b"package main\nimport \"example.com/v2v3/pkg\"\nfunc main() { _ = new(pkg.Item) }\n",
+                b"package main\nimport \"example.com/v2v3/pkg\"\ntype Store interface { Put() }\ntype MemStore struct{}\nfunc (MemStore) Put() {}\nvar _ Store = (*MemStore)(nil)\nfunc main() { _ = new(pkg.Item) }\n",
             )
             .unwrap();
             let scan_opts = ScanOptions {
@@ -2974,7 +3342,35 @@ mod go_hydrated_observation_tests {
             (snap, layout, compat)
         };
 
-        // 1. Valid framed (2, 2) legacy v2 -> IncompatibleReset(1) -> rebuild/persist (3, 3) -> Hit(0) + hydrated update
+        // 1. Valid historical unframed v1 payload with non-empty interface_assertions -> IncompatibleReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            let mut total_assertions = 0usize;
+            for f in &mut snap.files {
+                let (blob, cnt) = encode_hist_v1_unframed(f, &scan.sources[&f.rel_path]);
+                total_assertions += cnt;
+                f.parsed_payload = blob;
+                f.resolved_payload = f.resolved_payload[12..].to_vec();
+            }
+            assert!(total_assertions > 0, "historical v1 fixture must carry non-empty interface_assertions");
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 2. Valid historical framed (2, 2) v2 payload with non-empty interface_assertions -> IncompatibleReset(1)
+        //    -> rebuild/persist (3, 3) -> Hit(0) + hydrated update == cold build
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
@@ -2986,57 +3382,42 @@ mod go_hydrated_observation_tests {
             let mut snap = db.load_snapshot_v2().unwrap().unwrap();
             drop(db);
 
+            let mut total_assertions = 0usize;
             for f in &mut snap.files {
-                f.parsed_payload = test_build_v2_legacy_parsed_payload(&scan.sources, &scan.manifests, &f.rel_path, None);
+                let (blob, cnt) = encode_hist_v2_framed(f, &scan.sources[&f.rel_path], None);
+                total_assertions += cnt;
+                f.parsed_payload = blob;
                 f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
             }
+            assert!(total_assertions > 0, "historical v2 fixture must carry non-empty interface_assertions");
             rewrite_db_with_recomputed_b3(&layout, &guard, snap);
 
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
-                &layout,
-                &guard,
-                &compat,
-                IrCacheLimits::default(),
-                CachePolicy::Enabled,
-            )
-            .unwrap();
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
             assert!(b_opt.is_none());
             assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
             assert_eq!(rst, 1);
 
             drop(guard);
             drop(lock);
-            // Mutate source slightly so GraphPublisher does not short-circuit on ReusedExisting
             fs::write(ws.join("pkg/item.go"), b"package pkg\n// rebuild v3\ntype Item struct{}\n").unwrap();
             let scan_opts = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..ScanOptions::default() };
             let p2 = GraphPublisher::publish_worktree_with_full_options(
-                &ws,
-                &graphs,
-                &PublishOptions::default(),
-                &mut PublishHooks::default(),
-                scan_opts,
-                CachePolicy::Enabled,
-                IrCacheLimits::default(),
-                CommunityPolicy::default(),
-            )
-            .unwrap();
+                &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+                scan_opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::default(),
+            ).unwrap();
             assert_eq!(p2.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
             assert_eq!(p2.cache_stats.write_status, CacheWriteStatus::Written);
 
             let mut lock2 = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard2 = lock2.acquire().unwrap();
             let (hyd_opt, _, hit_out, hit_rst) = IrCache::load_and_hydrate(
-                &layout,
-                &guard2,
-                &compat,
-                IrCacheLimits::default(),
-                CachePolicy::Enabled,
-            )
-            .unwrap();
+                &layout, &guard2, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
             assert_eq!(hit_out, CacheLoadOutcome::Hit);
             assert_eq!(hit_rst, 0);
             let mut hyd = hyd_opt.unwrap();
-            // Hydrated incremental update: shadow `new` in main.go and compare with cold build
             let new_main = b"package main\nimport \"example.com/v2v3/pkg\"\nfunc new(x int) int { return x }\nfunc main() { _ = new(1); _ = pkg.Item{} }\n".to_vec();
             fs::write(ws.join("main.go"), &new_main).unwrap();
             hyd.apply_changes(
@@ -3044,37 +3425,12 @@ mod go_hydrated_observation_tests {
                 &BTreeSet::new(),
                 &BTreeMap::new(),
                 &BTreeSet::new(),
-            )
-            .unwrap();
+            ).unwrap();
             let cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
             assert_eq!(hyd.graph(), cold.graph());
         }
 
-        // 2. Corrupt v2 rkyv body (valid (2, 2) header + recomputed SQLite BLAKE3) -> CorruptReset(1)
-        {
-            let tmp = TempDir::new().unwrap();
-            let ws = tmp.path().join("ws");
-            let graphs = tmp.path().join("graphs");
-            let (_, layout, compat) = setup_v3(&ws, &graphs);
-            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
-            let guard = lock.acquire().unwrap();
-            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
-            drop(db);
-            let f = &mut snap.files[0];
-            f.parsed_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
-            let last = f.parsed_payload.len() - 1;
-            f.parsed_payload[last] ^= 0xFF;
-            f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
-            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
-            let (_, _, out, rst) = IrCache::load_and_hydrate(
-                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
-            ).unwrap();
-            assert_eq!(out, CacheLoadOutcome::CorruptReset);
-            assert_eq!(rst, 1);
-        }
-
-        // 3. Mismatched internal v2 metadata (rel_path mismatch + recomputed BLAKE3) -> CorruptReset(1)
+        // 3. Corrupted v1 unframed payload -> CorruptReset(1)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
@@ -3085,68 +3441,93 @@ mod go_hydrated_observation_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
             let mut snap = db.load_snapshot_v2().unwrap().unwrap();
             drop(db);
-            let f = &mut snap.files[0];
-            f.parsed_payload = test_build_v2_legacy_parsed_payload(
-                &scan.sources,
-                &scan.manifests,
-                &f.rel_path,
-                Some("tampered/other.go"),
-            );
-            f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
-            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
-            let (_, _, out, rst) = IrCache::load_and_hydrate(
-                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
-            ).unwrap();
-            assert_eq!(out, CacheLoadOutcome::CorruptReset);
-            assert_eq!(rst, 1);
-        }
-
-        // 4. Mixed (2, 3) headers -> CorruptReset(1)
-        {
-            let tmp = TempDir::new().unwrap();
-            let ws = tmp.path().join("ws");
-            let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
-            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
-            let guard = lock.acquire().unwrap();
-            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
-            drop(db);
-            let f = &mut snap.files[0];
-            f.parsed_payload = test_build_v2_legacy_parsed_payload(&scan.sources, &scan.manifests, &f.rel_path, None);
-            // resolved_payload stays at version 3
-            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
-            let (_, _, out, rst) = IrCache::load_and_hydrate(
-                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
-            ).unwrap();
-            assert_eq!(out, CacheLoadOutcome::CorruptReset);
-            assert_eq!(rst, 1);
-        }
-
-        // 5. Valid unframed v1 legacy payload -> IncompatibleReset(1)
-        {
-            let tmp = TempDir::new().unwrap();
-            let ws = tmp.path().join("ws");
-            let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
-            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
-            let guard = lock.acquire().unwrap();
-            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
-            drop(db);
-            for f in &mut snap.files {
-                f.parsed_payload = test_build_v1_unframed_parsed_payload(&scan.sources, &scan.manifests, &f.rel_path);
+            for (idx, f) in snap.files.iter_mut().enumerate() {
+                let (mut blob, _) = encode_hist_v1_unframed(f, &scan.sources[&f.rel_path]);
+                if idx == 0 {
+                    let mid = blob.len() / 2;
+                    blob[mid] ^= 0xFF;
+                }
+                f.parsed_payload = blob;
                 f.resolved_payload = f.resolved_payload[12..].to_vec();
             }
             rewrite_db_with_recomputed_b3(&layout, &guard, snap);
             let (_, _, out, rst) = IrCache::load_and_hydrate(
                 &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
             ).unwrap();
-            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
             assert_eq!(rst, 1);
         }
 
-        // 6. Over-cap framed payload -> CapExceededBypass(0)
+        // 4. Corrupt v2 rkyv body (valid (2, 2) header + recomputed SQLite BLAKE3) -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            let f = &mut snap.files[0];
+            let (mut blob, _) = encode_hist_v2_framed(f, &scan.sources[&f.rel_path], None);
+            blob.truncate(20);
+            f.parsed_payload = blob;
+            f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 5. Mismatched internal v2 metadata (rel_path mismatch + recomputed BLAKE3) -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            let f = &mut snap.files[0];
+            let (blob, _) = encode_hist_v2_framed(f, &scan.sources[&f.rel_path], Some("tampered/other.go"));
+            f.parsed_payload = blob;
+            f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 6. Mixed (2, 3) headers -> CorruptReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            let f = &mut snap.files[0];
+            let (blob, _) = encode_hist_v2_framed(f, &scan.sources[&f.rel_path], None);
+            f.parsed_payload = blob;
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 7. Over-cap framed payload -> CapExceededBypass(0)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
@@ -3166,7 +3547,7 @@ mod go_hydrated_observation_tests {
             assert_eq!(rst, 0);
         }
 
-        // 7. Crafted valid-rkyv v3 payload with unbalanced branch markers -> CorruptReset(1)
+        // 8. Crafted valid-rkyv v3 payload with unbalanced branch markers -> CorruptReset(1)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
