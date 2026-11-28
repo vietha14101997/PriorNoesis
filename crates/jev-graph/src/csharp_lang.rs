@@ -361,6 +361,10 @@ pub struct CSharpFileExtraction {
     pub parse_status: CSharpParseStatus,
     pub parse_error_count: u32,
     pub body_fp: String,
+    /// Conservative CS-A extraction resolution fingerprint.
+    /// Future CS-B obligation: audit all resolution-relevant fields (including structured
+    /// `collision_shape` trees and CS-B cross-file consumer dependencies) before certifying
+    /// `resolution_fp` as a complete CS-B workspace cache invalidation contract.
     pub resolution_fp: String,
 }
 
@@ -572,13 +576,30 @@ struct UsingAliasEntry<'a> {
     alias_ns_scope: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct CsEnclosingTypePrefix {
+    /// Candidate qualification shapes ending at this enclosing type, e.g. for `Outer<T>.Inner<U>`:
+    /// `[Inner<^T1:0>, Outer<^T0:0>.Inner<^T1:0>]`.
+    suffix_shapes: Vec<CsTypeCollisionShape>,
+    /// Direct nested type names declared inside this enclosing type's body in this file.
+    declared_nested: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CsScopeCollisionCtx {
+    ns_prefixes: Vec<String>,
+    enclosing_types: Vec<CsEnclosingTypePrefix>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct CsLexicalScope<'a> {
     namespace_path: Option<String>,
     using_namespaces: Vec<String>,
+    using_static_types: Vec<String>,
     using_aliases: BTreeMap<String, UsingAliasEntry<'a>>,
     enclosing_type_names: Vec<String>,
     enclosing_nested_type_names: Vec<BTreeSet<String>>,
+    enclosing_type_prefixes: Vec<CsEnclosingTypePrefix>,
 }
 
 impl<'a> CsLexicalScope<'a> {
@@ -634,27 +655,37 @@ impl<'a> CsLexicalScope<'a> {
             .any(|u| u == "System" || u == "global::System")
     }
 
-    fn in_scope_namespace_prefixes(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for u in &self.using_namespaces {
+    fn collision_ctx(&self) -> CsScopeCollisionCtx {
+        let mut ns_prefixes = Vec::new();
+        for u in self.using_namespaces.iter().chain(self.using_static_types.iter()) {
             let stripped = u.strip_prefix("global::").unwrap_or(u);
-            if !stripped.is_empty() && !out.iter().any(|x| x == stripped) {
-                out.push(stripped.to_string());
+            if !stripped.is_empty() && !ns_prefixes.iter().any(|x| x == stripped) {
+                ns_prefixes.push(stripped.to_string());
             }
         }
         if let Some(ns) = &self.namespace_path {
             let parts: Vec<&str> = ns.split('.').collect();
             for end in 1..=parts.len() {
                 let p = parts[..end].join(".");
-                if !out.iter().any(|x| x == &p) {
-                    out.push(p);
+                if !ns_prefixes.iter().any(|x| x == &p) {
+                    ns_prefixes.push(p);
                 }
             }
         }
-        out
+        CsScopeCollisionCtx {
+            ns_prefixes,
+            enclosing_types: self.enclosing_type_prefixes.clone(),
+        }
     }
 
-    fn child_scope_for_type(&self, type_name: &str, type_body: Option<Node<'a>>, source: &[u8]) -> Self {
+    fn child_scope_for_type(
+        &self,
+        type_name: &str,
+        type_depth: usize,
+        generic_arity: usize,
+        type_body: Option<Node<'a>>,
+        source: &[u8],
+    ) -> Self {
         let mut next = self.clone();
         next.enclosing_type_names.push(type_name.to_string());
         let mut nested = BTreeSet::new();
@@ -679,7 +710,34 @@ impl<'a> CsLexicalScope<'a> {
                 }
             }
         }
-        next.enclosing_nested_type_names.push(nested);
+        let self_shape = if generic_arity == 0 {
+            CsTypeCollisionShape::Named {
+                alias: None,
+                qualifier: None,
+                name: type_name.to_string(),
+            }
+        } else {
+            let args = (0..generic_arity)
+                .map(|idx| CsTypeCollisionShape::Binder(format!("^T{type_depth}:{idx}")))
+                .collect();
+            CsTypeCollisionShape::Generic {
+                alias: None,
+                qualifier: None,
+                name: type_name.to_string(),
+                args,
+            }
+        };
+        let mut suffix_shapes = vec![self_shape.clone()];
+        if let Some(parent) = self.enclosing_type_prefixes.last() {
+            for p_shape in &parent.suffix_shapes {
+                suffix_shapes.push(attach_qualifier_to_shape(p_shape.clone(), self_shape.clone()));
+            }
+        }
+        next.enclosing_nested_type_names.push(nested.clone());
+        next.enclosing_type_prefixes.push(CsEnclosingTypePrefix {
+            suffix_shapes,
+            declared_nested: nested,
+        });
         next
     }
 }
@@ -1564,29 +1622,255 @@ fn flatten_qual_chain<'a>(
     Some((root_alias, parts))
 }
 
-fn split_non_generic_qualifier<'a>(
-    alias: &'a Option<String>,
-    qualifier: &'a Option<Box<CsTypeCollisionShape>>,
-) -> Option<(bool, Option<String>)> {
-    match qualifier {
-        None => {
-            let unres_alias = alias.as_deref().is_some_and(|a| a != "global");
-            Some((unres_alias, None))
+fn strip_global_root(shape: &CsTypeCollisionShape) -> CsTypeCollisionShape {
+    use CsTypeCollisionShape as S;
+    match shape {
+        S::Named {
+            alias,
+            qualifier,
+            name,
+        } => {
+            let new_alias = if alias.as_deref() == Some("global") {
+                None
+            } else {
+                alias.clone()
+            };
+            let new_q = qualifier.as_ref().map(|q| Box::new(strip_global_root(q)));
+            S::Named {
+                alias: new_alias,
+                qualifier: new_q,
+                name: name.clone(),
+            }
         }
-        Some(q) => {
-            let (root_alias, parts) = flatten_qual_chain(q)?;
-            let unres_alias = root_alias.is_some_and(|a| a != "global");
-            Some((unres_alias, Some(parts.join("."))))
+        S::Generic {
+            alias,
+            qualifier,
+            name,
+            args,
+        } => {
+            let new_alias = if alias.as_deref() == Some("global") {
+                None
+            } else {
+                alias.clone()
+            };
+            let new_q = qualifier.as_ref().map(|q| Box::new(strip_global_root(q)));
+            S::Generic {
+                alias: new_alias,
+                qualifier: new_q,
+                name: name.clone(),
+                args: args.clone(),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn strip_ns_from_chain(
+    shape: &CsTypeCollisionShape,
+    segs: &[&str],
+) -> (bool, Option<CsTypeCollisionShape>) {
+    use CsTypeCollisionShape as S;
+    match shape {
+        S::Named {
+            alias: None,
+            qualifier: None,
+            name,
+        } => {
+            if segs == [name.as_str()] {
+                (true, None)
+            } else {
+                (false, None)
+            }
+        }
+        S::Named {
+            alias: None,
+            qualifier: Some(q),
+            name,
+        } => {
+            let (matched_q, rest_q) = strip_ns_from_chain(q, segs);
+            if matched_q {
+                return (
+                    true,
+                    Some(S::Named {
+                        alias: None,
+                        qualifier: rest_q.map(Box::new),
+                        name: name.clone(),
+                    }),
+                );
+            }
+            if segs.len() > 1 && segs.last() == Some(&name.as_str()) {
+                let (matched_prefix, rest_prefix) = strip_ns_from_chain(q, &segs[..segs.len() - 1]);
+                if matched_prefix && rest_prefix.is_none() {
+                    return (true, None);
+                }
+            }
+            (false, None)
+        }
+        S::Generic {
+            alias: None,
+            qualifier: Some(q),
+            name,
+            args,
+        } => {
+            let (matched_q, rest_q) = strip_ns_from_chain(q, segs);
+            if matched_q {
+                return (
+                    true,
+                    Some(S::Generic {
+                        alias: None,
+                        qualifier: rest_q.map(Box::new),
+                        name: name.clone(),
+                        args: args.clone(),
+                    }),
+                );
+            }
+            (false, None)
+        }
+        _ => (false, None),
+    }
+}
+
+fn strip_leading_ns_prefix(shape: &CsTypeCollisionShape, ns: &str) -> Option<CsTypeCollisionShape> {
+    let segs: Vec<&str> = ns.split('.').collect();
+    if segs.is_empty() {
+        return None;
+    }
+    let (matched, rest) = strip_ns_from_chain(shape, &segs);
+    if matched {
+        rest
+    } else {
+        None
+    }
+}
+
+fn prefix_shapes_equal(
+    a: &CsTypeCollisionShape,
+    b: &CsTypeCollisionShape,
+    ctx: &CsScopeCollisionCtx,
+    depth: u8,
+) -> bool {
+    use CsTypeCollisionShape as S;
+    if depth > 8 {
+        return false;
+    }
+    match (a, b) {
+        (
+            S::Named {
+                alias: None,
+                qualifier: qa,
+                name: na,
+            },
+            S::Named {
+                alias: None,
+                qualifier: qb,
+                name: nb,
+            },
+        ) => {
+            na == nb
+                && match (qa, qb) {
+                    (None, None) => true,
+                    (Some(xa), Some(xb)) => prefix_shapes_equal(xa, xb, ctx, depth + 1),
+                    _ => false,
+                }
+        }
+        (
+            S::Generic {
+                alias: None,
+                qualifier: qa,
+                name: na,
+                args: args_a,
+            },
+            S::Generic {
+                alias: None,
+                qualifier: qb,
+                name: nb,
+                args: args_b,
+            },
+        ) => {
+            na == nb
+                && args_a.len() == args_b.len()
+                && match (qa, qb) {
+                    (None, None) => true,
+                    (Some(xa), Some(xb)) => prefix_shapes_equal(xa, xb, ctx, depth + 1),
+                    _ => false,
+                }
+                && args_a
+                    .iter()
+                    .zip(args_b.iter())
+                    .all(|(xa, xb)| shapes_may_collide_inner(xa, xb, ctx, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn qualifier_matches_in_scope(
+    q: &CsTypeCollisionShape,
+    ctx: &CsScopeCollisionCtx,
+    member_name: &str,
+    depth: u8,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let q_clean = strip_global_root(q);
+    let mut candidates = vec![q_clean.clone()];
+    for ns in &ctx.ns_prefixes {
+        if let Some(stripped) = strip_leading_ns_prefix(&q_clean, ns) {
+            candidates.push(stripped);
         }
     }
+
+    for (k, enc) in ctx.enclosing_types.iter().enumerate().rev() {
+        let shadowed_by_inner = ctx.enclosing_types[k + 1..]
+            .iter()
+            .any(|inner| inner.declared_nested.contains(member_name));
+        if shadowed_by_inner {
+            continue;
+        }
+        for cand in &candidates {
+            if enc
+                .suffix_shapes
+                .iter()
+                .any(|ps| prefix_shapes_equal(cand, ps, ctx, depth + 1))
+            {
+                return true;
+            }
+        }
+    }
+
+    let shadowed_by_enclosing = ctx
+        .enclosing_types
+        .iter()
+        .any(|t| t.declared_nested.contains(member_name));
+    if !shadowed_by_enclosing {
+        if let Some((_root_alias, parts)) = flatten_qual_chain(&q_clean) {
+            let joined = parts.join(".");
+            if ctx.ns_prefixes.iter().any(|p| p == &joined) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn shapes_may_collide(
     a: &CsTypeCollisionShape,
     b: &CsTypeCollisionShape,
-    prefixes: &[String],
+    ctx: &CsScopeCollisionCtx,
+) -> bool {
+    shapes_may_collide_inner(a, b, ctx, 0)
+}
+
+fn shapes_may_collide_inner(
+    a: &CsTypeCollisionShape,
+    b: &CsTypeCollisionShape,
+    ctx: &CsScopeCollisionCtx,
+    depth: u8,
 ) -> bool {
     use CsTypeCollisionShape as S;
+    if depth > 8 {
+        return false;
+    }
     if matches!(a, S::UnresolvedAlias(_)) || matches!(b, S::UnresolvedAlias(_)) {
         return true;
     }
@@ -1597,17 +1881,17 @@ fn shapes_may_collide(
         (S::Binder(ba), S::Binder(bb)) => ba == bb,
         (S::Binder(_), _) | (_, S::Binder(_)) => false,
         (S::Array { elem: ea, ranks: ra }, S::Array { elem: eb, ranks: rb }) => {
-            ra == rb && shapes_may_collide(ea, eb, prefixes)
+            ra == rb && shapes_may_collide_inner(ea, eb, ctx, depth + 1)
         }
         (S::Tuple(ta), S::Tuple(tb)) => {
             ta.len() == tb.len()
                 && ta
                     .iter()
                     .zip(tb.iter())
-                    .all(|(x, y)| shapes_may_collide(x, y, prefixes))
+                    .all(|(x, y)| shapes_may_collide_inner(x, y, ctx, depth + 1))
         }
         (S::Ref { elem: ea, .. }, S::Ref { elem: eb, .. }) => {
-            shapes_may_collide(ea, eb, prefixes)
+            shapes_may_collide_inner(ea, eb, ctx, depth + 1)
         }
         (S::Predef(kw), other) | (other, S::Predef(kw)) => {
             if let Some((Some(al), parts)) = flatten_qual_chain(other) {
@@ -1617,12 +1901,33 @@ fn shapes_may_collide(
             }
             false
         }
-        (S::NullablePredef(kw), S::Generic { alias: _, qualifier: Some(q), name, args })
-        | (S::Generic { alias: _, qualifier: Some(q), name, args }, S::NullablePredef(kw)) => {
+        (
+            S::NullablePredef(kw),
+            S::Generic {
+                alias: _,
+                qualifier: Some(q),
+                name,
+                args,
+            },
+        )
+        | (
+            S::Generic {
+                alias: _,
+                qualifier: Some(q),
+                name,
+                args,
+            },
+            S::NullablePredef(kw),
+        ) => {
             if name == "Nullable" && args.len() == 1 {
                 if let Some((Some(al), parts)) = flatten_qual_chain(q) {
                     if al != "global" && parts == ["System"] {
-                        return shapes_may_collide(&args[0], &S::Predef(kw.clone()), prefixes);
+                        return shapes_may_collide_inner(
+                            &args[0],
+                            &S::Predef(kw.clone()),
+                            ctx,
+                            depth + 1,
+                        );
                     }
                 }
             }
@@ -1639,7 +1944,7 @@ fn shapes_may_collide(
                 qualifier: qb,
                 name: nb,
             },
-        ) => na == nb && qualifiers_may_collide(aa, qa, ab, qb, prefixes),
+        ) => na == nb && qualifiers_may_collide(aa, qa, ab, qb, ctx, na, depth + 1),
         (
             S::Generic {
                 alias: aa,
@@ -1656,11 +1961,11 @@ fn shapes_may_collide(
         ) => {
             na == nb
                 && args_a.len() == args_b.len()
-                && qualifiers_may_collide(aa, qa, ab, qb, prefixes)
+                && qualifiers_may_collide(aa, qa, ab, qb, ctx, na, depth + 1)
                 && args_a
                     .iter()
                     .zip(args_b.iter())
-                    .all(|(xa, xb)| shapes_may_collide(xa, xb, prefixes))
+                    .all(|(xa, xb)| shapes_may_collide_inner(xa, xb, ctx, depth + 1))
         }
         (S::Raw(ra), S::Raw(rb)) => ra == rb,
         _ => false,
@@ -1668,38 +1973,54 @@ fn shapes_may_collide(
 }
 
 fn qualifiers_may_collide(
-    aa: &Option<String>,
+    _aa: &Option<String>,
     qa: &Option<Box<CsTypeCollisionShape>>,
-    ab: &Option<String>,
+    _ab: &Option<String>,
     qb: &Option<Box<CsTypeCollisionShape>>,
-    prefixes: &[String],
+    ctx: &CsScopeCollisionCtx,
+    member_name: &str,
+    depth: u8,
 ) -> bool {
-    let Some((unres_a, flat_a)) = split_non_generic_qualifier(aa, qa) else {
-        return match (qa, qb) {
-            (Some(xa), Some(xb)) => shapes_may_collide(xa, xb, prefixes),
-            _ => false,
-        };
-    };
-    let Some((unres_b, flat_b)) = split_non_generic_qualifier(ab, qb) else {
-        return match (qa, qb) {
-            (Some(xa), Some(xb)) => shapes_may_collide(xa, xb, prefixes),
-            _ => false,
-        };
-    };
-    match (flat_a, flat_b) {
+    if depth > 8 {
+        return false;
+    }
+    match (qa, qb) {
         (None, None) => true,
-        (Some(fa), Some(fb)) if fa == fb => true,
-        (Some(fq), None) => {
-            let _ = unres_a;
-            prefixes.iter().any(|p| p == &fq)
+        (Some(q), None) => qualifier_matches_in_scope(q, ctx, member_name, depth + 1),
+        (None, Some(q)) => qualifier_matches_in_scope(q, ctx, member_name, depth + 1),
+        (Some(xa), Some(xb)) => {
+            if shapes_may_collide_inner(xa, xb, ctx, depth + 1) {
+                return true;
+            }
+            let xa_clean = strip_global_root(xa);
+            let xb_clean = strip_global_root(xb);
+            for ns in &ctx.ns_prefixes {
+                if let Some(sa) = strip_leading_ns_prefix(&xa_clean, ns) {
+                    if shapes_may_collide_inner(&sa, &xb_clean, ctx, depth + 1) {
+                        return true;
+                    }
+                }
+                if let Some(sb) = strip_leading_ns_prefix(&xb_clean, ns) {
+                    if shapes_may_collide_inner(&xa_clean, &sb, ctx, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            false
         }
-        (None, Some(fq)) => {
-            let _ = unres_b;
-            prefixes.iter().any(|p| p == &fq)
+    }
+}
+
+fn merge_collision_ctxs(a: &CsScopeCollisionCtx, b: &CsScopeCollisionCtx) -> CsScopeCollisionCtx {
+    let mut ns_prefixes = a.ns_prefixes.clone();
+    for p in &b.ns_prefixes {
+        if !ns_prefixes.iter().any(|x| x == p) {
+            ns_prefixes.push(p.clone());
         }
-        (Some(fa), Some(fb)) => prefixes
-            .iter()
-            .any(|p| fa == format!("{p}.{fb}") || fb == format!("{p}.{fa}")),
+    }
+    CsScopeCollisionCtx {
+        ns_prefixes,
+        enclosing_types: a.enclosing_types.clone(),
     }
 }
 
@@ -2068,7 +2389,7 @@ struct ExtractCtx<'a> {
     has_conditional_compilation: bool,
     conditional_region_lines: Vec<u32>,
     raw_symbols: Vec<CsSymbol>,
-    symbol_scope_prefixes: Vec<Vec<String>>,
+    symbol_scope_ctxs: Vec<CsScopeCollisionCtx>,
     sig_candidates: Vec<SigCandidate>,
     heritage: Vec<CsHeritageSpec>,
     scope_barriers: Vec<CsScopeBarrier>,
@@ -2216,6 +2537,8 @@ fn collect_using_into_scope<'a>(
         }
     } else if !is_static && !raw_target.is_empty() && !scope.using_namespaces.contains(&raw_target) {
         scope.using_namespaces.push(raw_target.clone());
+    } else if is_static && !raw_target.is_empty() && !scope.using_static_types.contains(&raw_target) {
+        scope.using_static_types.push(raw_target.clone());
     }
 
     CsUsingDirective {
@@ -2309,7 +2632,8 @@ fn walk_type_decl<'a>(
     let mut next_scopes = type_scopes.to_vec();
     next_scopes.push(type_params.iter().map(|t| t.name.clone()).collect());
     let body_opt = node.child_by_field_name("body");
-    let member_scope = scope.child_scope_for_type(raw_name, body_opt, ctx.source);
+    let member_scope =
+        scope.child_scope_for_type(raw_name, next_scopes.len() - 1, arity, body_opt, ctx.source);
 
     let primary_plist = if matches!(
         type_kind,
@@ -2407,8 +2731,7 @@ fn walk_type_decl<'a>(
         member_type: None,
         semantic_collision_detected: false,
     });
-    ctx.symbol_scope_prefixes
-        .push(scope.in_scope_namespace_prefixes());
+    ctx.symbol_scope_ctxs.push(scope.collision_ctx());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             ctx.raw_symbols[type_idx].container.clone(),
@@ -2616,8 +2939,8 @@ fn walk_type_decl<'a>(
                                 member_type: None,
                                 semantic_collision_detected: false,
                             });
-                            ctx.symbol_scope_prefixes
-                                .push(member_scope.in_scope_namespace_prefixes());
+                            ctx.symbol_scope_ctxs
+                                .push(member_scope.collision_ctx());
                             ctx.sig_candidates.push(SigCandidate {
                                 group_key: (
                                     member_container.clone(),
@@ -2795,8 +3118,7 @@ fn walk_method_decl<'a>(
         member_type: None,
         semantic_collision_detected: false,
     });
-    ctx.symbol_scope_prefixes
-        .push(scope.in_scope_namespace_prefixes());
+    ctx.symbol_scope_ctxs.push(scope.collision_ctx());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             container.map(ToString::to_string),
@@ -2918,8 +3240,7 @@ fn walk_ctor_decl<'a>(
         member_type: None,
         semantic_collision_detected: false,
     });
-    ctx.symbol_scope_prefixes
-        .push(scope.in_scope_namespace_prefixes());
+    ctx.symbol_scope_ctxs.push(scope.collision_ctx());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             container.map(ToString::to_string),
@@ -3035,8 +3356,7 @@ fn walk_property_decl<'a>(
         member_type,
         semantic_collision_detected: false,
     });
-    ctx.symbol_scope_prefixes
-        .push(scope.in_scope_namespace_prefixes());
+    ctx.symbol_scope_ctxs.push(scope.collision_ctx());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             container.map(ToString::to_string),
@@ -3149,8 +3469,7 @@ fn walk_event_decl<'a>(
             member_type,
             semantic_collision_detected: false,
         });
-        ctx.symbol_scope_prefixes
-            .push(scope.in_scope_namespace_prefixes());
+        ctx.symbol_scope_ctxs.push(scope.collision_ctx());
         ctx.sig_candidates.push(SigCandidate {
             group_key: (
                 container.map(ToString::to_string),
@@ -3243,8 +3562,7 @@ fn walk_event_decl<'a>(
             member_type: member_type.clone(),
             semantic_collision_detected: false,
         });
-        ctx.symbol_scope_prefixes
-            .push(scope.in_scope_namespace_prefixes());
+        ctx.symbol_scope_ctxs.push(scope.collision_ctx());
         ctx.sig_candidates.push(SigCandidate {
             group_key: (
                 container.map(ToString::to_string),
@@ -3349,8 +3667,7 @@ fn walk_field_decl<'a>(
             member_type: member_type.clone(),
             semantic_collision_detected: false,
         });
-        ctx.symbol_scope_prefixes
-            .push(scope.in_scope_namespace_prefixes());
+        ctx.symbol_scope_ctxs.push(scope.collision_ctx());
         ctx.sig_candidates.push(SigCandidate {
             group_key: (
                 container.map(ToString::to_string),
@@ -3423,8 +3740,8 @@ fn walk_namespace_block<'a>(
 fn csharp_semantic_signatures_may_collide(
     a: &CsCallableMeta,
     b: &CsCallableMeta,
-    prefixes_a: &[String],
-    prefixes_b: &[String],
+    ctx_a: &CsScopeCollisionCtx,
+    ctx_b: &CsScopeCollisionCtx,
 ) -> bool {
     if a.params.len() != b.params.len()
         || a.method_generic_arity != b.method_generic_arity
@@ -3432,16 +3749,11 @@ fn csharp_semantic_signatures_may_collide(
     {
         return false;
     }
-    let mut prefixes = prefixes_a.to_vec();
-    for p in prefixes_b {
-        if !prefixes.iter().any(|x| x == p) {
-            prefixes.push(p.clone());
-        }
-    }
+    let merged_ctx = merge_collision_ctxs(ctx_a, ctx_b);
     let iface_match = match (&a.explicit_interface_spec, &b.explicit_interface_spec) {
         (None, None) => true,
         (Some(ia), Some(ib)) => {
-            shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &prefixes)
+            shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &merged_ctx)
         }
         _ => false,
     };
@@ -3450,7 +3762,7 @@ fn csharp_semantic_signatures_may_collide(
     }
     a.params.iter().zip(b.params.iter()).all(|(pa, pb)| {
         pa.pass_mode.is_by_ref() == pb.pass_mode.is_by_ref()
-            && shapes_may_collide(&pa.ty.collision_shape, &pb.ty.collision_shape, &prefixes)
+            && shapes_may_collide(&pa.ty.collision_shape, &pb.ty.collision_shape, &merged_ctx)
     })
 }
 
@@ -3529,7 +3841,7 @@ pub fn extract_csharp_file_with_parser(
         has_conditional_compilation: false,
         conditional_region_lines: Vec::new(),
         raw_symbols: Vec::new(),
-        symbol_scope_prefixes: Vec::new(),
+        symbol_scope_ctxs: Vec::new(),
         sig_candidates: Vec::new(),
         heritage: Vec::new(),
         scope_barriers: Vec::new(),
@@ -3628,6 +3940,8 @@ pub fn extract_csharp_file_with_parser(
         let first_kind = first_tm.type_kind;
         let first_file_local = first_tm.is_file_local;
         let first_is_ref = ctx.raw_symbols[indices[0]].modifiers.is_ref;
+        let first_is_readonly = ctx.raw_symbols[indices[0]].modifiers.is_readonly;
+        let first_tps = &ctx.raw_symbols[indices[0]].type_params;
 
         let all_partial = indices.iter().all(|&i| {
             let tm = ctx.raw_symbols[i].type_meta.as_ref().unwrap();
@@ -3648,6 +3962,11 @@ pub fn extract_csharp_file_with_parser(
             || indices
                 .iter()
                 .all(|&i| ctx.raw_symbols[i].modifiers.is_ref == first_is_ref);
+        let same_readonly_struct =
+            !matches!(first_kind, CsTypeKind::Struct | CsTypeKind::RecordStruct)
+                || indices
+                    .iter()
+                    .all(|&i| ctx.raw_symbols[i].modifiers.is_readonly == first_is_readonly);
         let explicit_vis: Vec<CsVisibility> = indices
             .iter()
             .filter(|&&i| ctx.raw_symbols[i].modifiers.has_explicit_visibility)
@@ -3655,14 +3974,70 @@ pub fn extract_csharp_file_with_parser(
             .collect();
         let no_vis_conflict = explicit_vis.windows(2).all(|w| w[0] == w[1]);
 
+        let any_static = indices.iter().any(|&i| ctx.raw_symbols[i].modifiers.is_static);
+        let any_abstract = indices.iter().any(|&i| ctx.raw_symbols[i].modifiers.is_abstract);
+        let any_sealed = indices.iter().any(|&i| ctx.raw_symbols[i].modifiers.is_sealed);
+        let primary_ctor_count = indices
+            .iter()
+            .filter(|&&i| {
+                ctx.raw_symbols[i]
+                    .type_meta
+                    .as_ref()
+                    .unwrap()
+                    .has_primary_constructor
+            })
+            .count();
+        let at_most_one_primary_ctor = primary_ctor_count <= 1;
+        let no_mod_conflict = !(any_abstract && any_sealed)
+            && !(any_static && (any_abstract || any_sealed))
+            && !(any_static && primary_ctor_count > 0);
+
+        let same_type_param_names_and_variance = indices.iter().all(|&i| {
+            let tps = &ctx.raw_symbols[i].type_params;
+            tps.len() == first_tps.len()
+                && tps
+                    .iter()
+                    .zip(first_tps.iter())
+                    .all(|(a, b)| a.name == b.name && a.variance == b.variance)
+        });
+        let compatible_constraints = same_type_param_names_and_variance
+            && (0..first_tps.len()).all(|slot| {
+                let non_empty: Vec<BTreeSet<&str>> = indices
+                    .iter()
+                    .filter_map(|&i| {
+                        let cons = &ctx.raw_symbols[i].type_params[slot].constraints;
+                        if cons.is_empty() {
+                            None
+                        } else {
+                            Some(cons.iter().map(String::as_str).collect())
+                        }
+                    })
+                    .collect();
+                non_empty.len() <= 1 || non_empty.windows(2).all(|w| w[0] == w[1])
+            });
+
         let conflict = if all_partial
             && same_kind
             && same_file_local
             && same_ref_struct
+            && same_readonly_struct
             && no_vis_conflict
+            && no_mod_conflict
+            && same_type_param_names_and_variance
+            && compatible_constraints
+            && at_most_one_primary_ctor
         {
             CsTypeDeclConflict::SameFileCompatiblePartial
-        } else if same_kind && !all_partial && same_file_local && same_ref_struct && no_vis_conflict
+        } else if same_kind
+            && !all_partial
+            && same_file_local
+            && same_ref_struct
+            && same_readonly_struct
+            && no_vis_conflict
+            && no_mod_conflict
+            && same_type_param_names_and_variance
+            && compatible_constraints
+            && at_most_one_primary_ctor
         {
             CsTypeDeclConflict::DuplicateNonPartial
         } else {
@@ -3728,8 +4103,8 @@ pub fn extract_csharp_file_with_parser(
                     if csharp_semantic_signatures_may_collide(
                         ca,
                         cb,
-                        &ctx.symbol_scope_prefixes[indices[i]],
-                        &ctx.symbol_scope_prefixes[indices[j]],
+                        &ctx.symbol_scope_ctxs[indices[i]],
+                        &ctx.symbol_scope_ctxs[indices[j]],
                     ) {
                         collides[i] = true;
                         collides[j] = true;
@@ -3773,13 +4148,11 @@ pub fn extract_csharp_file_with_parser(
                     ctx.raw_symbols[indices[i]].explicit_interface_spec.as_ref(),
                     ctx.raw_symbols[indices[j]].explicit_interface_spec.as_ref(),
                 ) {
-                    let mut prefixes = ctx.symbol_scope_prefixes[indices[i]].clone();
-                    for p in &ctx.symbol_scope_prefixes[indices[j]] {
-                        if !prefixes.iter().any(|x| x == p) {
-                            prefixes.push(p.clone());
-                        }
-                    }
-                    if shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &prefixes) {
+                    let merged_ctx = merge_collision_ctxs(
+                        &ctx.symbol_scope_ctxs[indices[i]],
+                        &ctx.symbol_scope_ctxs[indices[j]],
+                    );
+                    if shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &merged_ctx) {
                         collides[i] = true;
                         collides[j] = true;
                     }

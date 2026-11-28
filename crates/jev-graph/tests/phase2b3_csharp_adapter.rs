@@ -1281,3 +1281,305 @@ fn p2b3_csa_fingerprint_completeness_controls() {
     assert_ne!(eb.body_fp, ebar.body_fp);
     assert_ne!(eb.body_fp, eev.body_fp);
 }
+
+#[test]
+fn p2b3_csa_r05_nested_type_qualification_collisions() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    // 1. Owner Control 1: class Host { class Item {} void F(Item x) {} void F(Host.Item x) {} }
+    let src1 = b"\
+class Host {
+    class Item {}
+    void F(Item x) {}
+    void F(Host.Item x) {}
+}
+";
+    let ext1 = extract_csharp_file("R05Host.cs", src1);
+    let f1s: Vec<_> = ext1.symbols.iter().filter(|s| s.name == "F").collect();
+    assert_eq!(f1s.len(), 2);
+    assert_eq!(
+        f1s[0].callable.as_ref().unwrap().params[0].ty.normalized_source,
+        "Item"
+    );
+    assert_eq!(
+        f1s[1].callable.as_ref().unwrap().params[0].ty.normalized_source,
+        "Host.Item"
+    );
+    for s in f1s {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+        assert!(s.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("R05Host.cs", src1, Some(&s.key.to_canonical_string()))
+            .is_err());
+    }
+
+    // 2. Owner Control 2: explicit-interface method, property, and event with nested interface I vs Host.I
+    let src2 = b"\
+class Host {
+    public interface I {
+        void Run();
+        int Val { get; }
+        event System.Action Ev;
+    }
+    class Impl : I {
+        void I.Run() {}
+        void Host.I.Run() {}
+        int I.Val => 1;
+        int Host.I.Val => 2;
+        event System.Action I.Ev { add {} remove {} }
+        event System.Action Host.I.Ev { add {} remove {} }
+    }
+}
+";
+    let ext2 = extract_csharp_file("R05Iface.cs", src2);
+    let impl_members: Vec<_> = ext2
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("Host.Impl"))
+        .collect();
+    assert_eq!(impl_members.len(), 6);
+    for m in impl_members {
+        assert_eq!(
+            m.identity_stability,
+            IrIdentityStability::SnapshotOrdinalOnly,
+            "Host.Impl.{} ({}) must downgrade",
+            m.name,
+            m.kind
+        );
+        assert!(m.semantic_collision_detected);
+        assert!(m.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("R05Iface.cs", src2, Some(&m.key.to_canonical_string()))
+            .is_err());
+    }
+
+    // 3. Nested generic qualification: Outer<T>.Item vs Item (collides) vs Outer<int>.Item (distinct)
+    let src_gen = b"\
+class Outer<T> {
+    public class Item {}
+    public interface I<U> {
+        void Run();
+        int Val { get; }
+        event System.Action Ev;
+    }
+    public class Inner<U> : I<U> {
+        void F(Item x) {}
+        void F(Outer<T>.Item x) {}
+        void G(Item x) {}
+        void G(Outer<int>.Item x) {}
+        void I<U>.Run() {}
+        void Outer<T>.I<U>.Run() {}
+        int I<object>.Val => 1;
+        int Outer<T>.I<dynamic>.Val => 2;
+        event System.Action I<object>.Ev { add {} remove {} }
+        event System.Action Outer<T>.I<dynamic>.Ev { add {} remove {} }
+    }
+}
+";
+    let ext_gen = extract_csharp_file("R05Gen.cs", src_gen);
+    for s in ext_gen
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("Outer`1.Inner`1") && s.name == "F")
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+    }
+    for s in ext_gen
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("Outer`1.Inner`1") && s.name == "G")
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::DurableCanonical);
+        assert!(!s.semantic_collision_detected);
+    }
+    for s in ext_gen.symbols.iter().filter(|s| {
+        s.container.as_deref() == Some("Outer`1.Inner`1")
+            && matches!(
+                s.kind.as_str(),
+                "explicit_interface_method"
+                    | "explicit_interface_property"
+                    | "explicit_interface_event"
+            )
+    }) {
+        assert_eq!(
+            s.identity_stability,
+            IrIdentityStability::SnapshotOrdinalOnly,
+            "generic nested explicit interface {} must downgrade",
+            s.name
+        );
+        assert!(s.semantic_collision_detected);
+    }
+
+    // 4. Multi-level & namespace nested qualification
+    let ext_multi = extract_csharp_file(
+        "R05Multi.cs",
+        b"namespace Ns;\nclass Outer { class Mid { class Item {} class Sub {\n\
+          void F(Item x) {}\nvoid F(Mid.Item x) {}\nvoid F(Outer.Mid.Item x) {}\nvoid F(Ns.Outer.Mid.Item x) {}\n\
+          } } }\n",
+    );
+    let mfs: Vec<_> = ext_multi.symbols.iter().filter(|s| s.name == "F").collect();
+    assert_eq!(mfs.len(), 4);
+    for s in mfs {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+    }
+
+    // 5. Demonstrably distinct nested types remain DurableCanonical; Host.A.Item vs A.Item collides; inner shadowing isolates
+    let ext_dist = extract_csharp_file(
+        "R05Dist.cs",
+        b"class Host {\n\
+            class A { public class Item {} }\n\
+            class B { public class Item {} }\n\
+            class Item {}\n\
+            void F(A.Item x) {}\n\
+            void F(B.Item x) {}\n\
+            void G(Item x) {}\n\
+            void G(A.Item x) {}\n\
+            void H(A.Item x) {}\n\
+            void H(Host.A.Item x) {}\n\
+            class Sub {\n\
+                class Item {}\n\
+                void K(Item x) {}\n\
+                void K(Host.Item x) {}\n\
+                void L(Item x) {}\n\
+                void L(Sub.Item x) {}\n\
+            }\n\
+          }\n",
+    );
+    for name in ["F", "G", "K"] {
+        for s in ext_dist.symbols.iter().filter(|s| s.name == name) {
+            assert_eq!(
+                s.identity_stability,
+                IrIdentityStability::DurableCanonical,
+                "{name} must stay DurableCanonical"
+            );
+        }
+    }
+    for name in ["H", "L"] {
+        for s in ext_dist.symbols.iter().filter(|s| s.name == name) {
+            assert_eq!(
+                s.identity_stability,
+                IrIdentityStability::SnapshotOrdinalOnly,
+                "{name} must downgrade"
+            );
+        }
+    }
+
+    // 6. `using static` nested type qualification & mixed `global::System.Nullable<System.Int32>`
+    let ext_us = extract_csharp_file(
+        "R05UsingStatic.cs",
+        b"class Host { public class Item {} }\nusing static Host;\nclass C {\n\
+          void F(Item x) {}\nvoid F(Host.Item x) {}\n\
+          void N(int? x) {}\nvoid N(global::System.Nullable<System.Int32> x) {}\n}\n",
+    );
+    for s in ext_us.symbols.iter().filter(|s| s.name == "F" || s.name == "N") {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+    }
+}
+
+#[test]
+fn p2b3_csa_r06_partial_declaration_compatibility() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    // Incompatible partial controls (including all 3 Owner controls + variance + modifier conflicts)
+    for (fname, code) in [
+        (
+            "R06TParamRename.cs",
+            b"partial class Box<T> { public void A() {} }\npartial class Box<U> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06ConstraintConflict.cs",
+            b"partial class Box<T> where T : class { public void A() {} }\npartial class Box<T> where T : struct { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06TwoPrimaryCtors.cs",
+            b"partial class Widget(int x) { public void A() {} }\npartial class Widget(string y) { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06TwoIdenticalPrimaryCtors.cs",
+            b"partial class Widget(int x) { public void A() {} }\npartial class Widget(int x) { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06VarianceConflict.cs",
+            b"partial interface IProd<out T> { T A(); }\npartial interface IProd<in T> { void B(T x); }\n".as_slice(),
+        ),
+        (
+            "R06AbstractSealed.cs",
+            b"abstract partial class C1 { public void A() {} }\nsealed partial class C1 { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06ReadonlyStruct.cs",
+            b"readonly partial struct S1 { public void A() {} }\npartial struct S1 { public void B() {} }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        let types: Vec<_> = ext.symbols.iter().filter(|s| s.type_meta.is_some()).collect();
+        assert_eq!(types.len(), 2, "expected 2 type parts in {fname}");
+        for t in types {
+            assert_eq!(
+                t.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::IncompatibleDeclarationConflict,
+                "expected IncompatibleDeclarationConflict in {fname}"
+            );
+        }
+        for s in &ext.symbols {
+            assert_eq!(
+                s.identity_stability,
+                IrIdentityStability::SnapshotOrdinalOnly,
+                "{fname}::{} must downgrade",
+                s.name
+            );
+            assert!(s.semantic_collision_detected);
+            assert!(s.key.has_ordinal_discriminator());
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&s.key.to_canonical_string()))
+                .is_err());
+        }
+    }
+
+    // Valid compatible partial positive controls
+    for (fname, code) in [
+        (
+            "R06ValidGen.cs",
+            b"partial class Box<T> { public void A() {} }\npartial class Box<T> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06ValidOmittedWhere.cs",
+            b"partial class Box<T> where T : class { public void A() {} }\npartial class Box<T> { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06ValidReorderedWhere.cs",
+            b"partial class Box<T> where T : class, new() { public void A() {} }\npartial class Box<T> where T : new(), class { public void B() {} }\n".as_slice(),
+        ),
+        (
+            "R06ValidSinglePrimaryCtor.cs",
+            b"partial class Widget(int x) { public void A() {} }\npartial class Widget { public void B() {} }\n".as_slice(),
+        ),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        let parts: Vec<_> = ext
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.type_meta.is_some())
+            .collect();
+        assert_eq!(parts.len(), 2, "expected 2 parts in {fname}");
+        for (_, p) in &parts {
+            assert_eq!(
+                p.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::SameFileCompatiblePartial,
+                "expected SameFileCompatiblePartial in {fname}"
+            );
+            assert_eq!(p.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        }
+        let a = ext.symbols.iter().find(|s| s.name == "A").unwrap();
+        let b = ext.symbols.iter().find(|s| s.name == "B").unwrap();
+        assert_eq!(a.owner_type_symbol_idx, Some(parts[0].0));
+        assert_eq!(b.owner_type_symbol_idx, Some(parts[1].0));
+        assert_eq!(a.identity_stability, IrIdentityStability::DurableCanonical);
+        assert_eq!(b.identity_stability, IrIdentityStability::DurableCanonical);
+    }
+}
