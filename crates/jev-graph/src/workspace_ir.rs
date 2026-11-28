@@ -757,6 +757,16 @@ pub fn merge_graph_irs(parts: &[(&str, &GraphIr)]) -> Result<GraphIr, IrInvarian
             }
             merged.files.insert(rel.clone(), summary.clone());
         }
+        for (rel, meta) in &part.go_file_ownership_meta {
+            if merged.go_file_ownership_meta.contains_key(rel) {
+                return Err(IrInvariantError::DanglingEdgeSource {
+                    src: format!("duplicate Go ownership meta in workspace merge: {rel}"),
+                });
+            }
+            merged
+                .go_file_ownership_meta
+                .insert(rel.clone(), meta.clone());
+        }
         for (ck, node) in &part.nodes {
             if merged.nodes.contains_key(ck) {
                 return Err(IrInvariantError::DanglingEdgeSource {
@@ -811,6 +821,7 @@ const FAST_DELTA_MAX_TOUCHED: usize = 32;
 
 struct GraphDeltaUndoLog {
     old_files: BTreeMap<String, FileIrSummary>,
+    old_go_ownership_meta: BTreeMap<String, crate::ir::GoFileOwnershipMeta>,
     old_nodes: BTreeMap<String, IrNode>,
     old_edges: Vec<IrEdge>,
     old_forward_deps: BTreeMap<String, BTreeSet<String>>,
@@ -818,6 +829,7 @@ struct GraphDeltaUndoLog {
     old_waiters: BTreeMap<String, BTreeSet<String>>,
     touched_waiter_keys: BTreeSet<String>,
     inserted_files: Vec<String>,
+    inserted_go_ownership_meta: Vec<String>,
     inserted_node_keys: Vec<String>,
     inserted_edges: Vec<IrEdge>,
     inserted_forward_deps: Vec<String>,
@@ -828,6 +840,9 @@ impl GraphDeltaUndoLog {
     fn rollback(self, graph: &mut GraphIr) {
         for f in &self.inserted_files {
             graph.files.remove(f);
+        }
+        for f in &self.inserted_go_ownership_meta {
+            graph.go_file_ownership_meta.remove(f);
         }
         for k in &self.inserted_node_keys {
             graph.nodes.remove(k);
@@ -855,6 +870,9 @@ impl GraphDeltaUndoLog {
         }
 
         graph.files.extend(self.old_files);
+        graph
+            .go_file_ownership_meta
+            .extend(self.old_go_ownership_meta);
         graph.nodes.extend(self.old_nodes);
         graph.edges.extend(self.old_edges);
         for (f, old_fwd) in self.old_forward_deps {
@@ -886,6 +904,7 @@ fn stage_partition_delta_with_undo(
 ) -> (GraphDeltaUndoLog, bool) {
     let mut undo = GraphDeltaUndoLog {
         old_files: BTreeMap::new(),
+        old_go_ownership_meta: BTreeMap::new(),
         old_nodes: BTreeMap::new(),
         old_edges: Vec::new(),
         old_forward_deps: BTreeMap::new(),
@@ -893,6 +912,7 @@ fn stage_partition_delta_with_undo(
         old_waiters: BTreeMap::new(),
         touched_waiter_keys: BTreeSet::new(),
         inserted_files: Vec::new(),
+        inserted_go_ownership_meta: Vec::new(),
         inserted_node_keys: Vec::new(),
         inserted_edges: Vec::new(),
         inserted_forward_deps: Vec::new(),
@@ -903,6 +923,9 @@ fn stage_partition_delta_with_undo(
     for f in touched {
         if let Some(old_f) = graph.files.remove(f) {
             undo.old_files.insert(f.clone(), old_f);
+        }
+        if let Some(old_m) = graph.go_file_ownership_meta.remove(f) {
+            undo.old_go_ownership_meta.insert(f.clone(), old_m);
         }
         let prefix = format!("{f}::");
         let keys_to_remove: Vec<String> = graph
@@ -996,6 +1019,16 @@ fn stage_partition_delta_with_undo(
             } else {
                 graph.files.insert(f.clone(), summary.clone());
                 undo.inserted_files.push(f.clone());
+            }
+        }
+        if let Some(meta) = part.go_file_ownership_meta.get(f) {
+            if graph.go_file_ownership_meta.contains_key(f) {
+                ownership_ok = false;
+            } else {
+                graph
+                    .go_file_ownership_meta
+                    .insert(f.clone(), meta.clone());
+                undo.inserted_go_ownership_meta.push(f.clone());
             }
         }
         let prefix = format!("{f}::");
@@ -1102,6 +1135,9 @@ fn validate_touched_slice_invariants(
             if summary.rel_path != *f {
                 return false;
             }
+            if graph.go_file_ownership_meta.contains_key(f) && summary.capability.language != "go" {
+                return false;
+            }
             let actual_unres = unres_counts.get(f.as_str()).copied().unwrap_or(0);
             if summary.capability.unresolved_references as usize != actual_unres {
                 return false;
@@ -1161,6 +1197,9 @@ fn validate_touched_slice_invariants(
                 }
             }
         } else {
+            if graph.go_file_ownership_meta.contains_key(f) {
+                return false;
+            }
             if graph
                 .nodes
                 .range(prefix.clone()..)
@@ -1363,6 +1402,7 @@ where
     if fast_delta_preconditions_met(ws_graph, ns, next_part, report, other_parts, &touched) {
         let (undo, ownership_ok) = stage_partition_delta_with_undo(ws_graph, ns, next_part, &touched);
         let mut exp_files = 0usize;
+        let mut exp_go_meta = 0usize;
         let mut exp_nodes = 0usize;
         let mut exp_edges = 0usize;
         let mut exp_unres = 0usize;
@@ -1371,6 +1411,7 @@ where
         let mut exp_waiters = 0usize;
         for (_, g) in &all_parts {
             exp_files += g.files.len();
+            exp_go_meta += g.go_file_ownership_meta.len();
             exp_nodes += g.nodes.len();
             exp_edges += g.edges.len();
             exp_unres += g.unresolved_references.len();
@@ -1380,6 +1421,7 @@ where
         }
 
         let sums_match = ws_graph.files.len() == exp_files
+            && ws_graph.go_file_ownership_meta.len() == exp_go_meta
             && ws_graph.nodes.len() == exp_nodes
             && ws_graph.edges.len() == exp_edges
             && ws_graph.unresolved_references.len() == exp_unres

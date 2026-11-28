@@ -47,6 +47,13 @@ impl From<crate::python::ResolutionMetadataCompleteness> for IrResolutionComplet
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GoFileOwnershipMeta {
+    pub declared_package: String,
+    pub is_test_file: bool,
+    pub has_build_constraint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct IrNode {
     pub canonical_key: String,
     pub file_path: String,
@@ -542,6 +549,10 @@ pub enum IrInvariantError {
     DependencyFileMissing { file: String, target: String },
     #[error("unresolved module waiter '{waiter}' for '{module}' missing from files")]
     WaiterFileMissing { module: String, waiter: String },
+    #[error("Go ownership metadata entry '{file}' references missing file")]
+    OwnershipMetaFileMissing { file: String },
+    #[error("Go ownership metadata entry '{file}' belongs to non-Go file (language='{language}')")]
+    OwnershipMetaLanguageMismatch { file: String, language: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,6 +562,8 @@ pub struct GraphIr {
     pub edges: BTreeSet<IrEdge>,
     pub unresolved_references: BTreeSet<UnresolvedReference>,
     pub dependencies: ReverseDependencyIndex,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub go_file_ownership_meta: BTreeMap<String, GoFileOwnershipMeta>,
 }
 
 impl GraphIr {
@@ -745,6 +758,18 @@ impl GraphIr {
                         waiter: waiter.clone(),
                     });
                 }
+            }
+        }
+
+        for file in self.go_file_ownership_meta.keys() {
+            let Some(summary) = self.files.get(file) else {
+                return Err(IrInvariantError::OwnershipMetaFileMissing { file: file.clone() });
+            };
+            if summary.capability.language != "go" {
+                return Err(IrInvariantError::OwnershipMetaLanguageMismatch {
+                    file: file.clone(),
+                    language: summary.capability.language.clone(),
+                });
             }
         }
 

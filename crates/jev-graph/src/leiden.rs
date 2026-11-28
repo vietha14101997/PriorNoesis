@@ -1,5 +1,5 @@
 use crate::csr::truncate_utf8_max_bytes;
-use crate::ir::{GraphIr, NodeIdentityKind};
+use crate::ir::{GraphIr, IrIdentityStability, NodeIdentityKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -181,6 +181,7 @@ pub struct CommunityCacheState {
     pub baseline_node_keys: Vec<String>,
     pub baseline_semantic_edges: Vec<(u32, u32)>,
     pub baseline_node_communities: Vec<u32>,
+    pub baseline_struct_edges_blake3: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -975,8 +976,27 @@ pub fn enforce_connected_communities(graph: &LeidenGraph, partition: &[usize]) -
 
 pub type ProjectedLeidenGraph = (Vec<String>, LeidenGraph, Vec<(u32, u32)>);
 
-/// Project `GraphIr` into canonical CSR node order + Leiden undirected weighted graph + sorted semantic edges.
-pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenError> {
+pub fn compute_struct_edges_blake3(struct_pairs: &BTreeSet<(usize, usize)>) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"JEV_LEIDEN_STRUCT_EDGES_V1\0");
+    h.update(&(struct_pairs.len() as u64).to_le_bytes());
+    for &(u, v) in struct_pairs {
+        h.update(&(u as u32).to_le_bytes());
+        h.update(&(v as u32).to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+fn rel_dir_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+type StructuralProjectionWithIndex<'a> = (Vec<String>, BTreeMap<&'a str, usize>, BTreeSet<(usize, usize)>);
+type GoPkgTopLevelDecls<'a> = BTreeMap<(&'a str, &'a str, &'a str), Vec<(usize, bool)>>;
+
+fn project_graph_ir_structural_pairs_with_index<'a>(
+    ir: &'a GraphIr,
+) -> StructuralProjectionWithIndex<'a> {
     let mut nodes_by_file: BTreeMap<&str, Vec<&crate::ir::IrNode>> = BTreeMap::new();
     for node in ir.nodes.values() {
         nodes_by_file
@@ -986,7 +1006,7 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
     }
 
     let mut canonical_node_keys: Vec<String> = Vec::with_capacity(ir.nodes.len());
-    let mut key_to_id: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut key_to_id: BTreeMap<&'a str, usize> = BTreeMap::new();
     let mut file_node_ranges: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
 
     for rel_path in ir.files.keys() {
@@ -1002,10 +1022,50 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
         file_node_ranges.insert(rel_path.as_str(), (start, end));
     }
 
+    // Indexed Go cross-file receiver-owner lookup (built once in O(|V| log |V|) only when Go ownership metadata is present).
+    let use_go_cross_file = !ir.go_file_ownership_meta.is_empty();
+    let mut dirs_with_missing_go_meta: BTreeSet<&str> = BTreeSet::new();
+    let mut go_pkg_top_level_decls: GoPkgTopLevelDecls<'_> = BTreeMap::new();
+    if use_go_cross_file {
+        for (rel_path, summary) in &ir.files {
+            if summary.capability.language == "go"
+                && !ir.go_file_ownership_meta.contains_key(rel_path.as_str())
+            {
+                dirs_with_missing_go_meta.insert(rel_dir_of(rel_path));
+            }
+        }
+        for (rel_path, &(ns, ne)) in &file_node_ranges {
+            let Some(summary) = ir.files.get(*rel_path) else {
+                continue;
+            };
+            if summary.capability.language != "go" {
+                continue;
+            }
+            let Some(meta) = ir.go_file_ownership_meta.get(*rel_path) else {
+                continue;
+            };
+            if meta.declared_package.is_empty() {
+                continue;
+            }
+            let dir = rel_dir_of(rel_path);
+            for (nid, ck) in canonical_node_keys.iter().enumerate().take(ne).skip(ns) {
+                let Some(ir_node) = ir.nodes.get(ck) else {
+                    continue;
+                };
+                if ir_node.identity_kind == NodeIdentityKind::Symbol && ir_node.container.is_none()
+                {
+                    go_pkg_top_level_decls
+                        .entry((dir, meta.declared_package.as_str(), ir_node.name.as_str()))
+                        .or_default()
+                        .push((nid, meta.is_test_file));
+                }
+            }
+        }
+    }
+
     // Virtual AST containment edges (W_STRUCT = 1000, unique unordered pairs)
     let mut struct_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (rel_path, &(ns, ne)) in &file_node_ranges {
-        let _ = rel_path;
         let mut module_nid: Option<usize> = None;
         let mut by_qname: BTreeMap<&str, usize> = BTreeMap::new();
         let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1028,11 +1088,74 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
             if ir_node.identity_kind == NodeIdentityKind::Module {
                 continue;
             }
-            let parent_nid = ir_node
+            let same_file_parent = ir_node
                 .container
                 .as_deref()
-                .and_then(|c| by_qname.get(c).copied().or_else(|| by_name.get(c).copied()))
-                .or(module_nid);
+                .and_then(|c| by_qname.get(c).copied().or_else(|| by_name.get(c).copied()));
+            let cross_file_go_owner = if same_file_parent.is_none()
+                && use_go_cross_file
+                && ir_node.kind == "method"
+                && ir_node.identity_stability == IrIdentityStability::DurableCanonical
+                && !ir_node.has_parse_error
+            {
+                ir_node.container.as_deref().and_then(|recv_name| {
+                    let summary_m = ir.files.get(*rel_path)?;
+                    if summary_m.capability.language != "go"
+                        || summary_m.capability.parse_status != "ok"
+                        || summary_m.parse_error_count != 0
+                    {
+                        return None;
+                    }
+                    let meta_m = ir.go_file_ownership_meta.get(*rel_path)?;
+                    if meta_m.declared_package.is_empty() || meta_m.has_build_constraint {
+                        return None;
+                    }
+                    let dir_m = rel_dir_of(rel_path);
+                    if dirs_with_missing_go_meta.contains(dir_m) {
+                        return None;
+                    }
+                    let cands = go_pkg_top_level_decls.get(&(
+                        dir_m,
+                        meta_m.declared_package.as_str(),
+                        recv_name,
+                    ))?;
+                    // Check uniqueness across ALL visible top-level package-block declarations BEFORE eligibility filtering.
+                    let mut unique_owner_nid: Option<usize> = None;
+                    for &(cand_nid, cand_is_test) in cands {
+                        if cand_is_test && !meta_m.is_test_file {
+                            continue;
+                        }
+                        if unique_owner_nid.is_some() {
+                            return None;
+                        }
+                        unique_owner_nid = Some(cand_nid);
+                    }
+                    let owner_nid = unique_owner_nid?;
+                    let owner_node = ir.nodes.get(&canonical_node_keys[owner_nid])?;
+                    if owner_node.file_path == ir_node.file_path
+                        || !matches!(owner_node.kind.as_str(), "struct" | "type")
+                        || owner_node.identity_stability != IrIdentityStability::DurableCanonical
+                        || owner_node.has_parse_error
+                    {
+                        return None;
+                    }
+                    let owner_summary = ir.files.get(&owner_node.file_path)?;
+                    if owner_summary.capability.language != "go"
+                        || owner_summary.capability.parse_status != "ok"
+                        || owner_summary.parse_error_count != 0
+                    {
+                        return None;
+                    }
+                    let owner_meta = ir.go_file_ownership_meta.get(&owner_node.file_path)?;
+                    if owner_meta.has_build_constraint {
+                        return None;
+                    }
+                    Some(owner_nid)
+                })
+            } else {
+                None
+            };
+            let parent_nid = same_file_parent.or(cross_file_go_owner).or(module_nid);
             if let Some(p) = parent_nid {
                 if p != nid {
                     let pair = if p < nid { (p, nid) } else { (nid, p) };
@@ -1041,6 +1164,25 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
             }
         }
     }
+
+    (canonical_node_keys, key_to_id, struct_pairs)
+}
+
+/// Shared structural-pair projection for CSR connectivity validation (avoids Leiden graph construction).
+pub(crate) fn project_graph_ir_structural_pairs(
+    ir: &GraphIr,
+) -> (Vec<String>, BTreeSet<(usize, usize)>) {
+    let (canonical_node_keys, _, struct_pairs) = project_graph_ir_structural_pairs_with_index(ir);
+    (canonical_node_keys, struct_pairs)
+}
+
+/// Project `GraphIr` into canonical CSR node order + Leiden undirected weighted graph + sorted semantic edges,
+/// together with a deterministic BLAKE3 digest of the projected structural edges.
+pub(crate) fn project_graph_ir_with_struct_fp(
+    ir: &GraphIr,
+) -> Result<(ProjectedLeidenGraph, [u8; 32]), LeidenError> {
+    let (canonical_node_keys, key_to_id, struct_pairs) =
+        project_graph_ir_structural_pairs_with_index(ir);
 
     // Semantic edges from ir.edges (W_SEM = 1000, unique unordered pairs excluding self-loops)
     let mut semantic_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -1063,6 +1205,7 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
         }
     }
 
+    let struct_edges_blake3 = compute_struct_edges_blake3(&struct_pairs);
     let mut all_edges: Vec<(usize, usize, i128)> =
         Vec::with_capacity(struct_pairs.len() + semantic_pairs.len());
     for &(u, v) in &struct_pairs {
@@ -1079,7 +1222,12 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
         .map(|(u, v)| (u as u32, v as u32))
         .collect();
 
-    Ok((canonical_node_keys, graph, semantic_edges))
+    Ok(((canonical_node_keys, graph, semantic_edges), struct_edges_blake3))
+}
+
+/// Project `GraphIr` into canonical CSR node order + Leiden undirected weighted graph + sorted semantic edges.
+pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenError> {
+    Ok(project_graph_ir_with_struct_fp(ir)?.0)
 }
 
 /// Compute canonical `FileRecord.community_id` majority vote for every file in `ir.files`.
@@ -1278,7 +1426,8 @@ pub fn decide_or_recompute_communities(
     policy: CommunityPolicy,
     cfg: &LeidenConfig,
 ) -> Result<CommunityDecision, LeidenError> {
-    let (canonical_keys, graph, semantic_edges) = project_graph_ir(ir)?;
+    let ((canonical_keys, graph, semantic_edges), struct_edges_blake3) =
+        project_graph_ir_with_struct_fp(ir)?;
 
     if let (
         CommunityPolicy::IncrementalHysteresis { threshold_bps },
@@ -1287,6 +1436,7 @@ pub fn decide_or_recompute_communities(
     {
         if prev.baseline_node_keys == canonical_keys
             && prev.baseline_node_communities.len() == canonical_keys.len()
+            && prev.baseline_struct_edges_blake3 == struct_edges_blake3
         {
             let baseline_edges = prev.baseline_semantic_edges.len() as u64;
             let delta = symmetric_edge_delta(&prev.baseline_semantic_edges, &semantic_edges);
@@ -1322,6 +1472,7 @@ pub fn decide_or_recompute_communities(
         baseline_node_keys: canonical_keys,
         baseline_semantic_edges: semantic_edges,
         baseline_node_communities: raw_part.iter().map(|&c| c as u32).collect(),
+        baseline_struct_edges_blake3: struct_edges_blake3,
     };
     let baseline_edges = cache_state.baseline_semantic_edges.len() as u64;
     let delta = cached
@@ -1987,5 +2138,247 @@ mod tests {
                 compute_file_communities_majority_vote_reference(ws.graph(), &keys, &ca.node_communities_vec)
             );
         }
+    }
+
+    #[test]
+    fn p02_reparenting_namespace_collision_missing_meta_and_struct_binding() {
+        use crate::ir::{
+            EdgeProvenance, EdgeProvenanceKind, FileIrSummary, GoFileOwnershipMeta, IrEdge,
+            IrInvariantError, IrNode, IrResolutionCompleteness,
+        };
+        use crate::{Confidence, FileCapability, RelationKind};
+
+        let make_go_summary = |rel: &str, mod_name: &str| FileIrSummary {
+            rel_path: rel.to_string(),
+            module_name: mod_name.to_string(),
+            content_blake3: "00".to_string(),
+            body_fp: "00".to_string(),
+            resolution_fp: "00".to_string(),
+            resolution_completeness: IrResolutionCompleteness::Complete,
+            has_wildcard_import: false,
+            parse_error_count: 0,
+            capability: FileCapability {
+                language: "go".to_string(),
+                analysis_tier: 1,
+                parse_status: "ok".to_string(),
+                symbol_resolution: "ast_v2_local".to_string(),
+                call_graph: "go_ast_v2_cross_file".to_string(),
+                unresolved_references: 0,
+            },
+        };
+        let make_node = |ck: &str,
+                         fp: &str,
+                         mod_name: &str,
+                         container: Option<&str>,
+                         name: &str,
+                         qname: &str,
+                         kind: &str,
+                         id_kind: NodeIdentityKind| IrNode {
+            canonical_key: ck.to_string(),
+            file_path: fp.to_string(),
+            module_name: mod_name.to_string(),
+            container: container.map(ToString::to_string),
+            name: name.to_string(),
+            qualified_name: qname.to_string(),
+            kind: kind.to_string(),
+            start_line: 1,
+            end_line: 1,
+            identity_kind: id_kind,
+            identity_stability: IrIdentityStability::DurableCanonical,
+            has_parse_error: false,
+            ast_v2_fp: None,
+            resolution_fp: "r".to_string(),
+            docstring: None,
+        };
+
+        // 1. Invariant errors for OwnershipMetaFileMissing and OwnershipMetaLanguageMismatch
+        let mut bad_missing = GraphIr::default();
+        bad_missing.go_file_ownership_meta.insert(
+            "ghost.go".to_string(),
+            GoFileOwnershipMeta {
+                declared_package: "p".to_string(),
+                is_test_file: false,
+                has_build_constraint: false,
+            },
+        );
+        assert!(matches!(
+            bad_missing.validate_invariants(),
+            Err(IrInvariantError::OwnershipMetaFileMissing { .. })
+        ));
+
+        let mut bad_lang = GraphIr::default();
+        let mut py_sum = make_go_summary("a.py", "a");
+        py_sum.capability.language = "python".to_string();
+        bad_lang.files.insert("a.py".to_string(), py_sum);
+        bad_lang.go_file_ownership_meta.insert(
+            "a.py".to_string(),
+            GoFileOwnershipMeta {
+                declared_package: "a".to_string(),
+                is_test_file: false,
+                has_build_constraint: false,
+            },
+        );
+        assert!(matches!(
+            bad_lang.validate_invariants(),
+            Err(IrInvariantError::OwnershipMetaLanguageMismatch { .. })
+        ));
+
+        // 2. Top-level namespace collision (type Foo + func Foo) fails closed
+        let mut ir_col = GraphIr::default();
+        ir_col
+            .files
+            .insert("p/a.go".to_string(), make_go_summary("p/a.go", "p"));
+        ir_col
+            .files
+            .insert("p/b.go".to_string(), make_go_summary("p/b.go", "p"));
+        ir_col
+            .files
+            .insert("p/m.go".to_string(), make_go_summary("p/m.go", "p"));
+        for f in ["p/a.go", "p/b.go", "p/m.go"] {
+            ir_col.go_file_ownership_meta.insert(
+                f.to_string(),
+                GoFileOwnershipMeta {
+                    declared_package: "p".to_string(),
+                    is_test_file: false,
+                    has_build_constraint: false,
+                },
+            );
+            ir_col.nodes.insert(
+                format!("{f}::<module>#module"),
+                make_node(
+                    &format!("{f}::<module>#module"),
+                    f,
+                    "p",
+                    None,
+                    "<module>",
+                    "<module>",
+                    "module",
+                    NodeIdentityKind::Module,
+                ),
+            );
+        }
+        ir_col.nodes.insert(
+            "p/a.go::Foo#struct".to_string(),
+            make_node(
+                "p/a.go::Foo#struct",
+                "p/a.go",
+                "p",
+                None,
+                "Foo",
+                "Foo",
+                "struct",
+                NodeIdentityKind::Symbol,
+            ),
+        );
+        ir_col.nodes.insert(
+            "p/b.go::Foo#function".to_string(),
+            make_node(
+                "p/b.go::Foo#function",
+                "p/b.go",
+                "p",
+                None,
+                "Foo",
+                "Foo",
+                "function",
+                NodeIdentityKind::Symbol,
+            ),
+        );
+        ir_col.nodes.insert(
+            "p/m.go::Foo.Run#method".to_string(),
+            make_node(
+                "p/m.go::Foo.Run#method",
+                "p/m.go",
+                "p",
+                Some("Foo"),
+                "Run",
+                "Foo.Run",
+                "method",
+                NodeIdentityKind::Symbol,
+            ),
+        );
+        ir_col.validate_invariants().unwrap();
+        let (keys_col, g_col, _) = project_graph_ir(&ir_col).unwrap();
+        let id_col: BTreeMap<&str, usize> = keys_col
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let m_id = id_col["p/m.go::Foo.Run#method"];
+        let mod_m_id = id_col["p/m.go::<module>#module"];
+        let foo_id = id_col["p/a.go::Foo#struct"];
+        assert!(
+            g_col.edges_undirected.contains(&(m_id.min(mod_m_id), m_id.max(mod_m_id), W_STRUCT)),
+            "namespace collision must fail closed to p/m.go::<module>"
+        );
+        assert!(
+            !g_col.edges_undirected.contains(&(m_id.min(foo_id), m_id.max(foo_id), W_STRUCT)),
+            "namespace collision must NOT link Foo.Run to Foo"
+        );
+
+        // 3. Missing sibling metadata in same directory fails closed; restoring it triggers structural recompute
+        let mut ir_clean = ir_col.clone();
+        ir_clean.files.remove("p/b.go");
+        ir_clean.go_file_ownership_meta.remove("p/b.go");
+        ir_clean.nodes.remove("p/b.go::<module>#module");
+        ir_clean.nodes.remove("p/b.go::Foo#function");
+        // Add a semantic edge so baseline_semantic_edges is non-empty
+        ir_clean.edges.insert(IrEdge {
+            src: "p/m.go::Foo.Run#method".to_string(),
+            dst: "p/a.go::Foo#struct".to_string(),
+            relation: RelationKind::References,
+            confidence: Confidence::Extracted,
+            provenance: EdgeProvenance {
+                kind: EdgeProvenanceKind::TypeAnnotationReference,
+                site_file: "p/m.go".to_string(),
+                site_line: 1,
+                evidence: Vec::new(),
+            },
+        });
+        let mut ir_bc = ir_clean.clone();
+        ir_bc
+            .go_file_ownership_meta
+            .get_mut("p/m.go")
+            .unwrap()
+            .has_build_constraint = true;
+
+        let cfg = LeidenConfig::default();
+        let d_bc = decide_or_recompute_communities(&ir_bc, None, CommunityPolicy::default(), &cfg)
+            .unwrap();
+        // Removing build constraint changes ONLY structural edges (canonical_keys & semantic_edges unchanged!)
+        let d_recomp = decide_or_recompute_communities(
+            &ir_clean,
+            Some(&d_bc.cache_state),
+            CommunityPolicy::default(),
+            &cfg,
+        )
+        .unwrap();
+        assert!(d_recomp.recomputed, "structural-only change must force recompute");
+        assert_eq!(d_recomp.edge_delta, 0);
+        let d_force =
+            decide_or_recompute_communities(&ir_clean, None, CommunityPolicy::ForceRecompute, &cfg)
+                .unwrap();
+        assert_eq!(d_recomp.assignment, d_force.assignment);
+
+        // Unchanged structural projection + 0 semantic delta -> hysteresis reuse
+        let d_reuse = decide_or_recompute_communities(
+            &ir_clean,
+            Some(&d_recomp.cache_state),
+            CommunityPolicy::default(),
+            &cfg,
+        )
+        .unwrap();
+        assert!(!d_reuse.recomputed);
+
+        // Missing metadata on p/m.go -> fails closed (recomputes back to module containment)
+        let mut ir_missing_meta = ir_clean.clone();
+        ir_missing_meta.go_file_ownership_meta.remove("p/m.go");
+        let d_missing = decide_or_recompute_communities(
+            &ir_missing_meta,
+            Some(&d_recomp.cache_state),
+            CommunityPolicy::default(),
+            &cfg,
+        )
+        .unwrap();
+        assert!(d_missing.recomputed);
     }
 }

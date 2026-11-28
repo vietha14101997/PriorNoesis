@@ -286,6 +286,25 @@ pub(crate) fn compute_community_state_blake3(worktree_id: &str, payload: &[u8]) 
     hex::encode(h.finalize().as_bytes())
 }
 
+const COMM_STATE_BLOB_MAGIC: &[u8; 8] = b"JEVCMST\0";
+const COMM_STATE_BLOB_HEADER_LEN: usize = 12;
+const COMM_STATE_FORMAT_VER_V2: u32 = 2;
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct CommunityCacheStateV1LegacyDto {
+    baseline_node_keys: Vec<String>,
+    baseline_semantic_edges: Vec<(u32, u32)>,
+    baseline_node_communities: Vec<u32>,
+}
+
+fn frame_community_state_v2(raw_rkyv: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(COMM_STATE_BLOB_HEADER_LEN + raw_rkyv.len());
+    out.extend_from_slice(COMM_STATE_BLOB_MAGIC);
+    out.extend_from_slice(&COMM_STATE_FORMAT_VER_V2.to_le_bytes());
+    out.extend_from_slice(&raw_rkyv);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Shared rkyv DTOs for IR & Extraction types
 // ---------------------------------------------------------------------------
@@ -1159,25 +1178,85 @@ impl IrCache {
 
         match Self::validate_and_hydrate_snapshot(snap, limits) {
             Ok(builder) => {
-                // Validate community_state_blob independently: if corrupt, discard ONLY community
-                // state (force fresh Leiden) while keeping independently validated IR reuse intact.
+                // Validate community_state_blob independently: if corrupt or incompatible, discard ONLY
+                // community state (force fresh Leiden) while keeping independently validated IR reuse intact.
                 let cached_comm = if let (Some(blob), false) = (comm_blob, comm_b3.is_empty()) {
                     let expected = compute_community_state_blake3(&comm_wt_id, &blob);
                     if expected == comm_b3 {
-                        let mut acc = 0usize;
-                        match decode_rkyv::<crate::leiden::CommunityCacheState>(
-                            &blob,
-                            limits.max_blob_bytes,
-                            limits.max_total_hydrated_bytes,
-                            &mut acc,
-                        ) {
-                            Ok(cs)
-                                if cs.baseline_node_keys.len()
-                                    == cs.baseline_node_communities.len() =>
+                        if blob.starts_with(COMM_STATE_BLOB_MAGIC) {
+                            if blob.len() >= COMM_STATE_BLOB_HEADER_LEN
+                                && blob.len() <= limits.max_blob_bytes
+                                && COMM_STATE_BLOB_HEADER_LEN <= limits.max_total_hydrated_bytes
                             {
-                                Some(cs)
+                                let ver =
+                                    u32::from_le_bytes(blob[8..12].try_into().unwrap_or([0; 4]));
+                                if ver == COMM_STATE_FORMAT_VER_V2 {
+                                    let mut acc = COMM_STATE_BLOB_HEADER_LEN;
+                                    match decode_rkyv::<crate::leiden::CommunityCacheState>(
+                                        &blob[COMM_STATE_BLOB_HEADER_LEN..],
+                                        limits.max_blob_bytes,
+                                        limits.max_total_hydrated_bytes,
+                                        &mut acc,
+                                    ) {
+                                        Ok(cs)
+                                            if cs.baseline_node_keys.len()
+                                                == cs.baseline_node_communities.len() =>
+                                        {
+                                            Some(cs)
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
-                            _ => None,
+                        } else {
+                            // Unframed historical V1 CommunityCacheState:
+                            // - Prevent reuse on any Go-containing worktree.
+                            // - Preserve Go-free historical community-state reuse by binding current structural fingerprint.
+                            let has_go = builder
+                                .graph()
+                                .files
+                                .values()
+                                .any(|f| f.capability.language == "go")
+                                || !builder.graph().go_file_ownership_meta.is_empty();
+                            if has_go {
+                                None
+                            } else {
+                                let mut acc = 0usize;
+                                match decode_rkyv::<CommunityCacheStateV1LegacyDto>(
+                                    &blob,
+                                    limits.max_blob_bytes,
+                                    limits.max_total_hydrated_bytes,
+                                    &mut acc,
+                                ) {
+                                    Ok(v1)
+                                        if v1.baseline_node_keys.len()
+                                            == v1.baseline_node_communities.len() =>
+                                    {
+                                        match crate::leiden::project_graph_ir_with_struct_fp(
+                                            builder.graph(),
+                                        ) {
+                                            Ok(((hyd_keys, _, _), hyd_struct_fp))
+                                                if hyd_keys == v1.baseline_node_keys =>
+                                            {
+                                                Some(crate::leiden::CommunityCacheState {
+                                                    baseline_node_keys: v1.baseline_node_keys,
+                                                    baseline_semantic_edges: v1
+                                                        .baseline_semantic_edges,
+                                                    baseline_node_communities: v1
+                                                        .baseline_node_communities,
+                                                    baseline_struct_edges_blake3: hyd_struct_fp,
+                                                })
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            }
                         }
                     } else {
                         None
@@ -1441,9 +1520,14 @@ impl IrCache {
 
         let (community_state_blake3, community_state_blob) = if let Some(cs) = community_state {
             match encode_rkyv(cs) {
-                Ok(bytes) if bytes.len() <= limits.max_blob_bytes => {
-                    let b3 = compute_community_state_blake3(&compat_key.worktree_id, &bytes);
-                    (b3, Some(bytes))
+                Ok(raw_bytes) => {
+                    let bytes = frame_community_state_v2(raw_bytes);
+                    if bytes.len() <= limits.max_blob_bytes {
+                        let b3 = compute_community_state_blake3(&compat_key.worktree_id, &bytes);
+                        (b3, Some(bytes))
+                    } else {
+                        (String::new(), None)
+                    }
                 }
                 _ => (String::new(), None),
             }
@@ -2009,6 +2093,7 @@ mod go_hydrated_observation_tests {
             "baseline_node_keys": st.baseline_node_keys,
             "baseline_semantic_edges": st.baseline_semantic_edges,
             "baseline_node_communities": st.baseline_node_communities,
+            "baseline_struct_edges_blake3": hex::encode(st.baseline_struct_edges_blake3),
         })
     }
 
@@ -3971,6 +4056,293 @@ mod go_hydrated_observation_tests {
             &BTreeSet::new(),
         ).unwrap();
         assert_eq!(hyd.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap().graph());
+    }
+
+    #[test]
+    fn ckpt2b1_p02_go_v4_v5_and_community_state_compat_controls() {
+        use crate::go_ir::go_native_config_observation_tests::{
+            test_build_v5_invalid_package_span_parsed_payload,
+            test_build_v5_unbalanced_marker_parsed_payload,
+        };
+        use crate::leiden::{project_graph_ir, W_SEM, W_STRUCT};
+
+        let rewrite_db_b3 =
+            |layout: &GraphWorktreeLayout,
+             guard: &WorktreeCacheBuildLock,
+             mut snap: IrCacheSnapshotV2| {
+                let _ = guard;
+                let g = WorktreeCacheBuildLock::open(layout).unwrap();
+                drop(g);
+                for f in &mut snap.files {
+                    f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                        b"PARSED",
+                        &f.rel_path,
+                        &f.partition,
+                        &f.content_blake3,
+                        &f.body_fp,
+                        &f.file_resolution_fp,
+                        &f.resolution_fp,
+                        &f.parse_status,
+                        &f.resolution_completeness,
+                        &f.parsed_payload,
+                    );
+                    f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                        b"RESOLVED",
+                        &f.rel_path,
+                        &f.partition,
+                        &f.content_blake3,
+                        &f.body_fp,
+                        &f.file_resolution_fp,
+                        &f.resolution_fp,
+                        &f.parse_status,
+                        &f.resolution_completeness,
+                        &f.resolved_payload,
+                    );
+                }
+                let mut l2 = WorktreeCacheBuildLock::open(layout).unwrap();
+                let g2 = l2.acquire().unwrap();
+                let mut db = IrCacheDb::open_or_create(layout, IrCacheLimits::default(), &g2).unwrap();
+                db.write_snapshot_v2(&snap, &g2).unwrap();
+            };
+        let _ = rewrite_db_b3;
+
+        // 1. Valid framed Go v4 (4, 4) -> IncompatibleReset(1); corrupt v4 & v5 -> CorruptReset(1)
+        let setup_v5_go = |ws: &Path, graphs: &Path| {
+            fs::create_dir_all(ws.join("pkg")).unwrap();
+            fs::write(ws.join("go.mod"), b"module example.com/v5\n\ngo 1.22\n").unwrap();
+            fs::write(ws.join("pkg/types.go"), b"package pkg\ntype Engine struct { Id int }\n").unwrap();
+            fs::write(ws.join("pkg/methods.go"), b"package pkg\nfunc (e *Engine) Run() int { return e.Id }\n").unwrap();
+            let scan_opts = ScanOptions {
+                enabled_langs_mask: LANG_MASK_GO,
+                ..ScanOptions::default()
+            };
+            let snap = scan_workspace_worktree_with_options(ws, &ScanHooks::default(), scan_opts).unwrap();
+            let p1 = GraphPublisher::publish_worktree_with_full_options(
+                ws,
+                graphs,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                scan_opts,
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            let layout = GraphPublisher::layout_for_worktree(ws, graphs).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(
+                &layout.worktree_id,
+                LANG_MASK_GO,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+            (snap, layout, compat)
+        };
+
+        // Valid v4 (re-tagged from v5 since inner DTO layout is identical) -> IncompatibleReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (_scan, layout, compat) = setup_v5_go(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                f.parsed_payload[8..12].copy_from_slice(&4u32.to_le_bytes());
+                f.resolved_payload[8..12].copy_from_slice(&4u32.to_le_bytes());
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED", &f.rel_path, &f.partition, &f.content_blake3, &f.body_fp,
+                    &f.file_resolution_fp, &f.resolution_fp, &f.parse_status, &f.resolution_completeness, &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED", &f.rel_path, &f.partition, &f.content_blake3, &f.body_fp,
+                    &f.file_resolution_fp, &f.resolution_fp, &f.parse_status, &f.resolution_completeness, &f.resolved_payload,
+                );
+            }
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst, 1);
+        }
+
+        // Mixed (4, 5) header, v5 unbalanced marker, v5 invalid package span -> CorruptReset(1)
+        for mode in ["mixed_4_5", "v5_unbalanced", "v5_bad_span"] {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v5_go(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                if f.rel_path == "pkg/methods.go" {
+                    if mode == "mixed_4_5" {
+                        f.parsed_payload[8..12].copy_from_slice(&4u32.to_le_bytes());
+                    } else if mode == "v5_unbalanced" {
+                        f.parsed_payload = test_build_v5_unbalanced_marker_parsed_payload(
+                            &scan.sources, &scan.manifests, &f.rel_path,
+                        );
+                    } else {
+                        f.parsed_payload = test_build_v5_invalid_package_span_parsed_payload(
+                            &scan.sources, &scan.manifests, &f.rel_path, Some((0, 0)),
+                        );
+                    }
+                    f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                        b"PARSED", &f.rel_path, &f.partition, &f.content_blake3, &f.body_fp,
+                        &f.file_resolution_fp, &f.resolution_fp, &f.parse_status, &f.resolution_completeness, &f.parsed_payload,
+                    );
+                }
+            }
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset, "mode {mode}");
+            assert_eq!(rst, 1, "mode {mode}");
+        }
+
+        // 2. Genuine v5 hydration + community state version discrimination + unframed V1 rejection on Go
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (_scan, layout, compat) = setup_v5_go(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_opt, comm_opt, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::Hit);
+            assert_eq!(rst, 0);
+            let hyd = hyd_opt.unwrap();
+            let comm = comm_opt.expect("genuine v5 community state must hydrate");
+            let cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert_eq!(hyd.graph(), cold.graph());
+            assert_eq!(project_graph_ir(hyd.graph()).unwrap(), project_graph_ir(cold.graph()).unwrap());
+            assert_eq!(
+                detect_communities(hyd.graph(), &LeidenConfig::default()).unwrap(),
+                detect_communities(cold.graph(), &LeidenConfig::default()).unwrap()
+            );
+
+            // Check reparenting edge exists in hydrated graph projection
+            let (keys, g, _) = project_graph_ir(hyd.graph()).unwrap();
+            let idx: BTreeMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+            let eng = idx["pkg/types.go::Engine#struct"];
+            let run = idx["pkg/methods.go::Engine.Run#method"];
+            assert!(g.edges_undirected.contains(&(eng.min(run), eng.max(run), W_STRUCT)));
+
+            // Rewrite community_state_blob with (a) unknown framed version 99, (b) unframed V1 DTO on Go
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+
+            // (a) Unknown framed community version 99 -> IR Hit, comm None
+            let mut bad_ver_blob = snap.meta.legacy.community_state_blob.clone().unwrap();
+            bad_ver_blob[8..12].copy_from_slice(&99u32.to_le_bytes());
+            snap.meta.legacy.community_state_blake3 =
+                compute_community_state_blake3(&compat.worktree_id, &bad_ver_blob);
+            snap.meta.legacy.community_state_blob = Some(bad_ver_blob);
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (h2, c2, o2, _) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert!(h2.is_some());
+            assert_eq!(o2, CacheLoadOutcome::Hit);
+            assert!(c2.is_none(), "unknown framed community version must be discarded");
+
+            // (b) Unframed historical V1 community state on Go worktree -> IR Hit, comm None
+            let v1_go = CommunityCacheStateV1LegacyDto {
+                baseline_node_keys: comm.baseline_node_keys,
+                baseline_semantic_edges: comm.baseline_semantic_edges,
+                baseline_node_communities: comm.baseline_node_communities,
+            };
+            let v1_bytes = encode_rkyv(&v1_go).unwrap();
+            snap.meta.legacy.community_state_blake3 =
+                compute_community_state_blake3(&compat.worktree_id, &v1_bytes);
+            snap.meta.legacy.community_state_blob = Some(v1_bytes);
+            let mut db3 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db3.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db3);
+            let (h3, c3, o3, _) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert!(h3.is_some());
+            assert_eq!(o3, CacheLoadOutcome::Hit);
+            assert!(c3.is_none(), "unframed historical V1 community state must NOT be reused for Go");
+        }
+
+        // 3. Go-free historical unframed V1 community_state_blob -> Hit + valid reuse + hysteresis preserved!
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws_py");
+            let graphs = tmp.path().join("graphs_py");
+            fs::create_dir_all(&ws).unwrap();
+            fs::write(ws.join("a.py"), b"def f1():\n    return 1\ndef f2():\n    return f1()\n").unwrap();
+            fs::write(ws.join("b.py"), b"from a import f1\ndef g():\n    return f1()\n").unwrap();
+            let scan_opts = ScanOptions {
+                enabled_langs_mask: enabled_tier1a_langs_mask(),
+                ..ScanOptions::default()
+            };
+            let p1 = GraphPublisher::publish_worktree_with_full_options(
+                &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+                scan_opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::default(),
+            ).unwrap();
+            assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+
+            let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(
+                &layout.worktree_id, enabled_tier1a_langs_mask(), RESOLUTION_PROFILE_ID_V1,
+            );
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+
+            // Convert current V2 community state to unframed V1 legacy DTO
+            let (_h, cur_comm, _, _) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            let cur_comm = cur_comm.unwrap();
+            let v1_py = CommunityCacheStateV1LegacyDto {
+                baseline_node_keys: cur_comm.baseline_node_keys,
+                baseline_semantic_edges: cur_comm.baseline_semantic_edges,
+                baseline_node_communities: cur_comm.baseline_node_communities,
+            };
+            let v1_bytes = encode_rkyv(&v1_py).unwrap();
+            snap.meta.legacy.community_state_blake3 =
+                compute_community_state_blake3(&compat.worktree_id, &v1_bytes);
+            snap.meta.legacy.community_state_blob = Some(v1_bytes);
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+
+            let (hyd_py, comm_py, out_py, rst_py) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out_py, CacheLoadOutcome::Hit);
+            assert_eq!(rst_py, 0);
+            let hyd_py = hyd_py.unwrap();
+            let comm_py = comm_py.expect("Go-free unframed V1 community state must be reused");
+            let dec = decide_or_recompute_communities(
+                hyd_py.graph(), Some(&comm_py), CommunityPolicy::default(), &LeidenConfig::default(),
+            ).unwrap();
+            assert!(!dec.recomputed, "Go-free V1 community state must satisfy hysteresis reuse");
+            let _ = W_SEM;
+        }
     }
 }
 

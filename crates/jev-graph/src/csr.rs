@@ -662,9 +662,6 @@ pub fn compile_graph_ir_to_csr_with_communities(
         let start_node = checked_u32(nodes.len(), "nodes")?;
         let mut vote_module_cid: Option<u32> = None;
         let mut vote_counts: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut module_nid: Option<u32> = None;
-        let mut by_qname: BTreeMap<&str, u32> = BTreeMap::new();
-        let mut by_name: BTreeMap<&str, u32> = BTreeMap::new();
 
         if let Some(file_nodes) = nodes_by_file.get(rel_path.as_str()) {
             for ir_node in file_nodes {
@@ -709,11 +706,8 @@ pub fn compile_graph_ir_to_csr_with_communities(
                     lowered_node_cids.push(cid);
                     if is_file_node {
                         vote_module_cid = Some(cid);
-                        module_nid = Some(nid);
                     } else {
                         *vote_counts.entry(cid).or_insert(0) += 1;
-                        by_qname.insert(ir_node.qualified_name.as_str(), nid);
-                        by_name.entry(ir_node.name.as_str()).or_insert(nid);
                     }
                     cid
                 } else {
@@ -734,26 +728,6 @@ pub fn compile_graph_ir_to_csr_with_communities(
                     is_file_node,
                 });
                 key_to_node_id.insert(ir_node.canonical_key.as_str(), nid);
-            }
-
-            if communities.is_some() {
-                for (offset, ir_node) in file_nodes.iter().enumerate() {
-                    if ir_node.identity_kind == NodeIdentityKind::Module {
-                        continue;
-                    }
-                    let nid = start_node + offset as u32;
-                    let parent_nid = ir_node
-                        .container
-                        .as_deref()
-                        .and_then(|c| by_qname.get(c).copied().or_else(|| by_name.get(c).copied()))
-                        .or(module_nid);
-                    if let Some(p) = parent_nid {
-                        if p != nid {
-                            ast_adj[p as usize].push(nid);
-                            ast_adj[nid as usize].push(p);
-                        }
-                    }
-                }
             }
         }
         let end_node = checked_u32(nodes.len(), "nodes")?;
@@ -852,6 +826,30 @@ pub fn compile_graph_ir_to_csr_with_communities(
     }
 
     if communities.is_some() && !nodes.is_empty() {
+        let (struct_keys, struct_pairs) = crate::leiden::project_graph_ir_structural_pairs(ir);
+        if struct_keys.len() != node_count {
+            return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                "structural projection node count {} != CSR node count {node_count}",
+                struct_keys.len()
+            )));
+        }
+        for (expected_idx, key) in struct_keys.iter().enumerate() {
+            if key_to_node_id.get(key.as_str()) != Some(&(expected_idx as u32)) {
+                return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                    "structural projection node-order mismatch at index {expected_idx} for '{key}'"
+                )));
+            }
+        }
+        for (u, v) in struct_pairs {
+            if u >= node_count || v >= node_count {
+                return Err(CsrBuildError::InvalidCommunityAssignment(format!(
+                    "structural projection edge ({u}, {v}) out of bounds for node_count={node_count}"
+                )));
+            }
+            ast_adj[u].push(v as u32);
+            ast_adj[v].push(u as u32);
+        }
+
         let mut comm_members: Vec<Vec<u32>> = vec![Vec::new(); expected_comm_count as usize];
         for (u, &cid) in lowered_node_cids.iter().enumerate() {
             comm_members[(cid - 1) as usize].push(u as u32);

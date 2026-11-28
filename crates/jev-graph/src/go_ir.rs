@@ -4654,6 +4654,14 @@ fn assemble_go_graph_ir(
     for (rel, entry) in files {
         let r = &entry.resolved;
         ir.files.insert(rel.clone(), r.summary.clone());
+        ir.go_file_ownership_meta.insert(
+            rel.clone(),
+            crate::ir::GoFileOwnershipMeta {
+                declared_package: entry.parsed.extraction.package_name.clone(),
+                is_test_file: entry.parsed.extraction.build_meta.is_test_file,
+                has_build_constraint: entry.parsed.extraction.build_meta.has_build_constraint,
+            },
+        );
         for n in &r.nodes {
             ir.nodes.insert(n.canonical_key.clone(), n.clone());
         }
@@ -5278,6 +5286,42 @@ impl GoGraphBuilder {
                         h.rel_path
                     )));
                 }
+                if p_ver == 4 {
+                    // Checked legacy Go v4 payload recognition: v4 and v5 share identical inner DTO
+                    // layouts, so reuse GoParsedFileDto + GoResolvedFileDto for strict validation.
+                    let legacy_parsed_dto: GoParsedFileDto = decode_rkyv(
+                        &h.parsed_payload[GO_IR_HEADER_LEN..],
+                        max_blob,
+                        max_total,
+                        decoded_acc,
+                    )?;
+                    let legacy_resolved_dto: GoResolvedFileDto = decode_rkyv(
+                        &h.resolved_payload[GO_IR_HEADER_LEN..],
+                        max_blob,
+                        max_total,
+                        decoded_acc,
+                    )?;
+                    let legacy_parsed = legacy_parsed_dto.try_into_parsed()?;
+                    let legacy_resolved: GoResolvedFile = legacy_resolved_dto.into();
+                    if legacy_parsed.extraction.rel_path != h.rel_path
+                        || legacy_resolved.summary.rel_path != h.rel_path
+                        || legacy_parsed.content_blake3 != h.content_blake3
+                        || legacy_parsed.body_fp != h.body_fp
+                        || legacy_parsed.file_resolution_fp != h.file_resolution_fp
+                        || legacy_resolved.summary.resolution_fp != h.resolution_fp
+                        || legacy_resolved.forward_file_deps != h.expected_file_deps
+                        || legacy_resolved.unresolved_waiters != h.expected_waiter_keys
+                    {
+                        return Err(IrCacheError::Integrity(format!(
+                            "legacy Go v4 cache metadata mismatch for '{}'",
+                            h.rel_path
+                        )));
+                    }
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "integrity-valid legacy Go v4 cache payload for '{}' requires rebuild under GO_SEMANTICS_COMPAT_VER={GO_SEMANTICS_COMPAT_VER}",
+                        h.rel_path
+                    )));
+                }
                 if p_ver != GO_SEMANTICS_COMPAT_VER {
                     return Err(IrCacheError::IncompatiblePartition(format!(
                         "Go cache payload version ({p_ver}, {r_ver}) != {GO_SEMANTICS_COMPAT_VER} for '{}'",
@@ -5357,12 +5401,16 @@ impl GoGraphBuilder {
 const GO_IR_BLOB_MAGIC: &[u8; 8] = b"GOIRV\0\0\0";
 const GO_IR_HEADER_LEN: usize = 12;
 
-fn frame_go_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
+fn frame_go_payload_ver(ver: u32, raw_rkyv: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(GO_IR_HEADER_LEN + raw_rkyv.len());
     out.extend_from_slice(GO_IR_BLOB_MAGIC);
-    out.extend_from_slice(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
+    out.extend_from_slice(&ver.to_le_bytes());
     out.extend_from_slice(&raw_rkyv);
     out
+}
+
+fn frame_go_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
+    frame_go_payload_ver(GO_SEMANTICS_COMPAT_VER, raw_rkyv)
 }
 
 fn check_framed_budget(
@@ -6652,10 +6700,37 @@ pub(crate) mod go_native_config_observation_tests {
                 builtin: "new".to_string(),
             });
         }
-        frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+        frame_go_payload_ver(4, encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
     }
 
     pub(crate) fn test_build_v4_invalid_package_span_parsed_payload(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        rel_path: &str,
+        span: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
+        let mut p = builder.files[rel_path].parsed.clone();
+        p.extraction.package_line_span = span;
+        frame_go_payload_ver(4, encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+    }
+
+    pub(crate) fn test_build_v5_unbalanced_marker_parsed_payload(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        rel_path: &str,
+    ) -> Vec<u8> {
+        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
+        let mut p = builder.files[rel_path].parsed.clone();
+        if let Some(fbe) = p.extraction.body_events.first_mut() {
+            fbe.events.push(GoBodyEvent::BuiltinArgTypeBranchBegin {
+                builtin: "new".to_string(),
+            });
+        }
+        frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+    }
+
+    pub(crate) fn test_build_v5_invalid_package_span_parsed_payload(
         sources: &BTreeMap<String, Vec<u8>>,
         manifests: &BTreeMap<String, Vec<u8>>,
         rel_path: &str,

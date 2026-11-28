@@ -3486,3 +3486,323 @@ fn ckpt2b1_p09_final_provider_eligibility_and_manifest_transitions_controls() {
             && e.relation == RelationKind::Calls
     }));
 }
+
+#[test]
+fn ckpt2b1_p02_reparenting_exact_reproduction_and_controls() {
+    use jev_graph::leiden::{
+        decide_or_recompute_communities, detect_communities, project_graph_ir,
+        verify_connected_communities, CommunityPolicy, LeidenConfig, W_STRUCT,
+    };
+
+    let cfg = LeidenConfig::default();
+
+    // 1. Exact production reproduction of F1_e1_split_pkg (48 nodes, 52 edges, M=104000, K=10, 6 module singletons)
+    {
+        let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/e1\n\ngo 1.22\n".to_vec())]);
+        let mut srcs = BTreeMap::new();
+        for (pkg, next_pkg) in [("auth", "billing"), ("billing", "notify"), ("notify", "")] {
+            srcs.insert(
+                format!("{pkg}/types.go"),
+                format!("package {pkg}\ntype Engine struct {{ Id int }}\ntype Record struct {{ Name string }}\nfunc NewEngine() *Engine {{ return &Engine{{Id: 1}} }}\n").into_bytes(),
+            );
+            srcs.insert(
+                format!("{pkg}/methods_a.go"),
+                format!("package {pkg}\nfunc (e *Engine) Start() int {{ return e.Id }}\nfunc (e *Engine) Stop() int {{ return e.Id }}\nfunc (e *Engine) Reset() int {{ return e.Id }}\n").into_bytes(),
+            );
+            srcs.insert(
+                format!("{pkg}/methods_b.go"),
+                format!("package {pkg}\nfunc (e *Engine) Check() int {{ return Normalize(e.Id) }}\nfunc (e *Engine) Apply() int {{ return Validate(e.Id) }}\nfunc (e *Engine) Flush() int {{ return Format(e.Id) }}\n").into_bytes(),
+            );
+            let imp = if next_pkg.is_empty() { String::new() } else { format!("import \"example.com/e1/{next_pkg}\"\n") };
+            let cross = if next_pkg.is_empty() { "return x + 2".to_string() } else { format!("_ = {next_pkg}.NewEngine()\n\treturn x + 2") };
+            srcs.insert(
+                format!("{pkg}/helpers.go"),
+                format!("package {pkg}\n{imp}func Normalize(x int) int {{ return x }}\nfunc Validate(x int) int {{ return x + 1 }}\nfunc Format(x int) int {{\n\t{cross}\n}}\n").into_bytes(),
+            );
+        }
+        let b = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        let (keys, g, _) = project_graph_ir(b.graph()).unwrap();
+        assert_eq!(keys.len(), 48);
+        assert_eq!(g.edges_undirected.len(), 52);
+        assert_eq!(g.total_weight_m().unwrap(), 104_000);
+        let ca = detect_communities(b.graph(), &cfg).unwrap();
+        assert_eq!(ca.community_count, 10);
+        // All 6 methods_a.go / methods_b.go <module> nodes are degree-0 singletons
+        let deg = g.node_degrees().unwrap();
+        let iso_mods = keys
+            .iter()
+            .enumerate()
+            .filter(|&(i, k)| deg[i] == 0 && b.graph().nodes[k].identity_kind == jev_graph::NodeIdentityKind::Module)
+            .count();
+        assert_eq!(iso_mods, 6);
+        // Cross-file methods co-cluster with their Engine struct: 15/18 exact match to F1_e1_split_pkg.json
+        let mut rc_cross = 0usize;
+        for pkg in ["auth", "billing", "notify"] {
+            let eng_c = ca.node_communities[&format!("{pkg}/types.go::Engine#struct")];
+            for (f, m) in [
+                ("methods_a.go", "Start"),
+                ("methods_a.go", "Stop"),
+                ("methods_a.go", "Reset"),
+                ("methods_b.go", "Check"),
+                ("methods_b.go", "Apply"),
+                ("methods_b.go", "Flush"),
+            ] {
+                if ca.node_communities[&format!("{pkg}/{f}::Engine.{m}#method")] == eng_c {
+                    rc_cross += 1;
+                }
+            }
+        }
+        assert_eq!(rc_cross, 15, "expected exact 15/18 cross-file receiver co-clustering");
+    }
+
+    // 2. Mixed-file unrelated receivers (F3 two mixed files & F3b single mixed file -> 0 false merges!)
+    {
+        let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/mix\n\ngo 1.22\n".to_vec())]);
+        let srcs = BTreeMap::from([
+            ("pkg/mix/alpha.go".to_string(), b"package mix\ntype Alpha struct { A int }\nfunc NewAlpha() *Alpha { return &Alpha{A: 1} }\n".to_vec()),
+            ("pkg/mix/beta.go".to_string(), b"package mix\ntype Beta struct { B int }\nfunc NewBeta() *Beta { return &Beta{B: 2} }\n".to_vec()),
+            ("pkg/mix/mixed_a.go".to_string(), b"package mix\nfunc (a *Alpha) AlphaA1() int { return a.A }\nfunc (a *Alpha) AlphaA2() int { return a.A + 1 }\nfunc (b *Beta) BetaA1() int { return b.B }\nfunc (b *Beta) BetaA2() int { return b.B + 1 }\n".to_vec()),
+            ("pkg/mix/mixed_b.go".to_string(), b"package mix\nfunc (a *Alpha) AlphaB1() int { return a.A + 2 }\nfunc (a *Alpha) AlphaB2() int { return a.A + 3 }\nfunc (b *Beta) BetaB1() int { return b.B + 2 }\nfunc (b *Beta) BetaB2() int { return b.B + 3 }\n".to_vec()),
+        ]);
+        let b = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        let ca = detect_communities(b.graph(), &cfg).unwrap();
+        assert_eq!(ca.community_count, 4);
+        let c_alpha = ca.node_communities["pkg/mix/alpha.go::Alpha#struct"];
+        let c_beta = ca.node_communities["pkg/mix/beta.go::Beta#struct"];
+        assert_ne!(c_alpha, c_beta, "Alpha and Beta must NOT false-merge");
+        for m in ["mixed_a.go::Alpha.AlphaA1", "mixed_a.go::Alpha.AlphaA2", "mixed_b.go::Alpha.AlphaB1", "mixed_b.go::Alpha.AlphaB2"] {
+            assert_eq!(ca.node_communities[&format!("pkg/mix/{m}#method")], c_alpha);
+        }
+        for m in ["mixed_a.go::Beta.BetaA1", "mixed_a.go::Beta.BetaA2", "mixed_b.go::Beta.BetaB1", "mixed_b.go::Beta.BetaB2"] {
+            assert_eq!(ca.node_communities[&format!("pkg/mix/{m}#method")], c_beta);
+        }
+    }
+
+    // 3. Conservative eligibility, test visibility, metadata-only transitions, structural-only recompute, & rollback
+    {
+        let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/elig\n\ngo 1.22\n".to_vec())]);
+        let mut srcs = BTreeMap::from([
+            ("pkg/elig/svc.go".to_string(), b"package elig\ntype Svc struct { N int }\n".to_vec()),
+            ("pkg/elig/svc_test.go".to_string(), b"package elig\nfunc (s *Svc) testReset() { s.N = 0 }\n".to_vec()),
+            ("pkg/elig/svc_ext_test.go".to_string(), b"package elig_test\ntype LocalMock struct { X int }\nfunc (s *Svc) ExtNoLink() {}\n".to_vec()),
+            ("pkg/elig/svc_ext_m_test.go".to_string(), b"package elig_test\nfunc (m *LocalMock) Ping() int { return m.X }\n".to_vec()),
+            ("pkg/elig/plain_tagged.go".to_string(), b"//go:build linux\n\npackage elig\ntype PlainTagged struct { V int }\n".to_vec()),
+            ("pkg/elig/plain_methods.go".to_string(), b"package elig\nfunc (p *PlainTagged) Run() int { return p.V }\n".to_vec()),
+            ("pkg/elig/alias_iface.go".to_string(), b"package elig\ntype MyAlias = Svc\ntype MyIface interface { Do() }\n".to_vec()),
+            ("pkg/elig/alias_iface_m.go".to_string(), b"package elig\nfunc (a *MyAlias) M1() {}\nfunc (i *MyIface) M2() {}\n".to_vec()),
+            ("pkg/my_test/core.go".to_string(), b"package my_test\ntype Widget struct { K int }\n".to_vec()),
+            ("pkg/my_test/ops.go".to_string(), b"package my_test\nfunc (w *Widget) Op() int { return w.K }\n".to_vec()),
+        ]);
+
+        let mut ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        let (keys, g, _) = project_graph_ir(ws.graph()).unwrap();
+        let idx: BTreeMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+        let has_edge = |a: &str, b: &str| {
+            let (u, v) = (idx[a], idx[b]);
+            g.edges_undirected.contains(&(u.min(v), u.max(v), W_STRUCT))
+        };
+
+        // White-box internal test method links to production Svc
+        assert!(has_edge("pkg/elig/svc_test.go::Svc.testReset#method", "pkg/elig/svc.go::Svc#struct"));
+        // External test method does NOT link to production Svc, but links to same-pkg LocalMock
+        assert!(!has_edge("pkg/elig/svc_ext_test.go::Svc.ExtNoLink#method", "pkg/elig/svc.go::Svc#struct"));
+        assert!(has_edge("pkg/elig/svc_ext_m_test.go::LocalMock.Ping#method", "pkg/elig/svc_ext_test.go::LocalMock#struct"));
+        // Plain-named //go:build file fails closed
+        assert!(!has_edge("pkg/elig/plain_methods.go::PlainTagged.Run#method", "pkg/elig/plain_tagged.go::PlainTagged#struct"));
+        assert!(has_edge("pkg/elig/plain_methods.go::PlainTagged.Run#method", "pkg/elig/plain_methods.go::<module>#module"));
+        // Alias and interface do NOT link
+        assert!(!has_edge("pkg/elig/alias_iface_m.go::MyAlias.M1#method", "pkg/elig/alias_iface.go::MyAlias#type_alias"));
+        assert!(!has_edge("pkg/elig/alias_iface_m.go::MyIface.M2#method", "pkg/elig/alias_iface.go::MyIface#interface"));
+        // Literal package my_test links
+        assert!(has_edge("pkg/my_test/ops.go::Widget.Op#method", "pkg/my_test/core.go::Widget#struct"));
+
+        let d1 = decide_or_recompute_communities(ws.graph(), None, CommunityPolicy::default(), &cfg).unwrap();
+
+        // Transactional rollback preserves go_file_ownership_meta exactly
+        let untagged = b"package elig\ntype PlainTagged struct { V int }\n".to_vec();
+        let before_graph = ws.graph().clone();
+        let rb = ws.apply_changes_with_post_check(
+            &BTreeMap::from([("pkg/elig/plain_tagged.go".to_string(), untagged.clone())]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            |_| Err(IrInvariantError::InvalidLineRange {
+                canonical_key: "test".to_string(),
+                start_line: 2,
+                end_line: 1,
+            }),
+        );
+        assert!(rb.is_err());
+        assert_eq!(ws.graph(), &before_graph, "rollback must restore exact go_file_ownership_meta");
+
+        // Metadata-only transition (removing //go:build linux) -> structural-only recompute!
+        srcs.insert("pkg/elig/plain_tagged.go".to_string(), untagged.clone());
+        ws.apply_changes(
+            &BTreeMap::from([("pkg/elig/plain_tagged.go".to_string(), untagged)]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ).unwrap();
+        let cold_untagged = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        assert_eq!(ws.graph(), cold_untagged.graph());
+        let d2 = decide_or_recompute_communities(ws.graph(), Some(&d1.cache_state), CommunityPolicy::default(), &cfg).unwrap();
+        assert!(d2.recomputed, "structural-only change must invalidate cached communities");
+        assert_eq!(d2.edge_delta, 0);
+        let d2_force = decide_or_recompute_communities(ws.graph(), None, CommunityPolicy::ForceRecompute, &cfg).unwrap();
+        assert_eq!(d2.assignment, d2_force.assignment);
+
+        // Unchanged structural projection + 0 semantic delta -> reuse
+        let d3 = decide_or_recompute_communities(ws.graph(), Some(&d2.cache_state), CommunityPolicy::default(), &cfg).unwrap();
+        assert!(!d3.recomputed);
+        let (_, g_after, _) = project_graph_ir(ws.graph()).unwrap();
+        assert!(verify_connected_communities(&g_after, &d2.assignment.node_communities_vec.iter().map(|&c| c as usize).collect::<Vec<_>>()));
+
+        // File removal cleans go_file_ownership_meta cleanly
+        srcs.remove("pkg/elig/plain_methods.go");
+        ws.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::from(["pkg/elig/plain_methods.go".to_string()]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ).unwrap();
+        assert!(!ws.graph().go_file_ownership_meta.contains_key("pkg/elig/plain_methods.go"));
+        assert_eq!(
+            ws.graph(),
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap().graph()
+        );
+    }
+
+    // 4. Polyglot Tier 1A zero-diff control on go_polyglot_tier1a
+    #[cfg(all(
+        feature = "lang-python",
+        feature = "lang-typescript",
+        feature = "lang-rust"
+    ))]
+    {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/golden_fixtures/phase2b/go_polyglot_tier1a");
+        let ws = WorkspaceGraphBuilder::build_full_from_dir(&root).unwrap();
+        let ca = detect_communities(ws.graph(), &cfg).unwrap();
+        assert_eq!(ca.community_count, 4);
+        assert_eq!(
+            ca.node_communities["py/app.py::py_run#function"],
+            ca.node_communities["py/core.py::py_base#function"]
+        );
+        assert_eq!(
+            ca.node_communities["ts/app.ts::tsRun#function"],
+            ca.node_communities["ts/app.ts::tsHelper#function"]
+        );
+        assert_eq!(
+            ca.node_communities["rs/src/lib.rs::rs_run#function"],
+            ca.node_communities["rs/src/lib.rs::rs_helper#function"]
+        );
+    }
+}
+
+#[test]
+fn ckpt2b1_p02_reparenting_projection_overhead_control() {
+    use jev_graph::leiden::project_graph_ir;
+
+    let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/perf\n\ngo 1.22\n".to_vec())]);
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "pkg/perf/types.go".to_string(),
+        b"package perf\ntype S0 struct { X int }\ntype S1 struct { X int }\ntype S2 struct { X int }\ntype S3 struct { X int }\n".to_vec(),
+    );
+    for i in 0..100 {
+        let recv = format!("S{}", i % 4);
+        srcs.insert(
+            format!("pkg/perf/m_{i:03}.go"),
+            format!(
+                "package perf\nfunc (s *{recv}) M{i}_0() int {{ return s.X }}\nfunc (s *{recv}) M{i}_1() int {{ return s.X }}\nfunc (s *{recv}) M{i}_2() int {{ return s.X }}\nfunc (s *{recv}) M{i}_3() int {{ return s.X }}\n"
+            ).into_bytes(),
+        );
+    }
+    let b = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+    let ir_with_meta = b.graph();
+    let mut ir_no_meta = ir_with_meta.clone();
+    ir_no_meta.go_file_ownership_meta.clear();
+
+    let t0 = std::time::Instant::now();
+    let (_k0, g0, _) = project_graph_ir(&ir_no_meta).unwrap();
+    let d_no_meta = t0.elapsed();
+
+    let t1 = std::time::Instant::now();
+    let (k1, g1, _) = project_graph_ir(ir_with_meta).unwrap();
+    let d_with_meta = t1.elapsed();
+
+    assert_eq!(k1.len(), 505);
+    assert_eq!(g0.edges_undirected.len(), 404);
+    assert_eq!(g1.edges_undirected.len(), 404);
+    println!(
+        "P02_PROJECTION_OVERHEAD nodes=505 edges=404 baseline_us={} indexed_reparent_us={}",
+        d_no_meta.as_micros(),
+        d_with_meta.as_micros()
+    );
+}
+
+#[test]
+fn ckpt2b1_p02_csr_reparented_connectivity_acceptance_and_forged_rejection() {
+    use jev_graph::csr::{
+        compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities, CsrBuildError,
+        CsrHeaderMetadata,
+    };
+    use jev_graph::leiden::{detect_communities, CommunityAssignment, LeidenConfig};
+
+    let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/csr\n\ngo 1.22\n".to_vec())]);
+    let srcs = BTreeMap::from([
+        ("pkg/types.go".to_string(), b"package pkg\ntype Engine struct { Id int }\n".to_vec()),
+        ("pkg/methods.go".to_string(), b"package pkg\nfunc (e *Engine) Run() int { return e.Id }\n".to_vec()),
+    ]);
+    let b = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+    let ir = b.graph();
+    // Connectivity between Engine and Engine.Run depends exclusively on cross-file structural ownership.
+    assert!(ir.edges.is_empty(), "expected 0 semantic edges in ir.edges");
+
+    let meta = CsrHeaderMetadata {
+        generation_id: 1,
+        git_oid_len: 0,
+        git_head_oid: [0u8; 32],
+        dirty_sig: [0u8; 16],
+        built_at_unix: 1_700_000_000,
+    };
+
+    // Fast path without communities succeeds
+    assert!(compile_graph_ir_to_csr(ir, meta).is_ok());
+
+    // 1. Valid reparented Go community accepted by CSR connectivity validator
+    let ca = detect_communities(ir, &LeidenConfig::default()).unwrap();
+    assert_eq!(
+        ca.node_communities["pkg/types.go::Engine#struct"],
+        ca.node_communities["pkg/methods.go::Engine.Run#method"]
+    );
+    assert_ne!(
+        ca.node_communities["pkg/methods.go::<module>#module"],
+        ca.node_communities["pkg/methods.go::Engine.Run#method"]
+    );
+    compile_graph_ir_to_csr_with_communities(ir, meta, Some(&ca)).unwrap();
+
+    // 2 & 3. Forged assignment merging Engine.Run with its detached pkg/methods.go::<module>
+    // satisfies IDs 1..=2, non-zero counts, and file majority-vote, so rejection proves connectivity enforcement.
+    let mut forged_nodes = BTreeMap::new();
+    forged_nodes.insert("pkg/types.go::<module>#module".to_string(), 1u32);
+    forged_nodes.insert("pkg/types.go::Engine#struct".to_string(), 1u32);
+    forged_nodes.insert("pkg/methods.go::<module>#module".to_string(), 2u32);
+    forged_nodes.insert("pkg/methods.go::Engine.Run#method".to_string(), 2u32);
+    let mut forged_files = BTreeMap::new();
+    forged_files.insert("pkg/types.go".to_string(), 1u32);
+    forged_files.insert("pkg/methods.go".to_string(), 2u32);
+    let forged = CommunityAssignment {
+        community_count: 2,
+        community_names: vec!["c1".to_string(), "c2".to_string()],
+        node_communities: forged_nodes,
+        file_communities: forged_files,
+        node_communities_vec: Vec::new(),
+        canonical_node_keys: Vec::new(),
+    };
+    let err = compile_graph_ir_to_csr_with_communities(ir, meta, Some(&forged)).unwrap_err();
+    assert!(
+        matches!(err, CsrBuildError::InvalidCommunityAssignment(ref m) if m.contains("disconnected")),
+        "expected disconnected community error, got {err:?}"
+    );
+}
