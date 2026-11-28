@@ -5,7 +5,7 @@ use crate::ast_v2::{
 use crate::ir::IrIdentityStability;
 use jev_symbol::{Fingerprint, SymbolKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tree_sitter::{Node, Parser, Tree};
 
@@ -112,6 +112,7 @@ pub struct CsModifiers {
     pub is_unsafe: bool,
     pub is_const: bool,
     pub is_file_local: bool,
+    pub has_explicit_visibility: bool,
     pub annotations: Vec<String>,
 }
 
@@ -133,6 +134,7 @@ impl Default for CsModifiers {
             is_unsafe: false,
             is_const: false,
             is_file_local: false,
+            has_explicit_visibility: false,
             annotations: Vec::new(),
         }
     }
@@ -183,6 +185,43 @@ pub struct CsTypeParamSpec {
     pub constraints: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CsTypeIdentityConfidence {
+    Proven,
+    UnresolvedContextual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CsTypeCollisionShape {
+    Predef(String),
+    NullablePredef(String),
+    Binder(String),
+    Named {
+        alias: Option<String>,
+        qualifier: Option<Box<CsTypeCollisionShape>>,
+        name: String,
+    },
+    Generic {
+        alias: Option<String>,
+        qualifier: Option<Box<CsTypeCollisionShape>>,
+        name: String,
+        args: Vec<CsTypeCollisionShape>,
+    },
+    Array {
+        elem: Box<CsTypeCollisionShape>,
+        ranks: String,
+    },
+    Tuple(Vec<CsTypeCollisionShape>),
+    Ref {
+        readonly: bool,
+        elem: Box<CsTypeCollisionShape>,
+    },
+    UnresolvedAlias(String),
+    Raw(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CsTypeSpec {
     pub normalized_source: String,
@@ -192,6 +231,8 @@ pub struct CsTypeSpec {
     pub is_predefined_ref_type: bool,
     pub contains_dynamic: bool,
     pub contains_nullable_annotation: bool,
+    pub identity_confidence: CsTypeIdentityConfidence,
+    pub collision_shape: CsTypeCollisionShape,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -215,8 +256,18 @@ pub struct CsCallableMeta {
     pub has_body: bool,
     pub method_generic_arity: u8,
     pub explicit_interface: Option<String>,
+    pub explicit_interface_spec: Option<CsTypeSpec>,
     pub return_type: Option<CsTypeSpec>,
     pub normalized_full_sig: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CsTypeDeclConflict {
+    Unique,
+    SameFileCompatiblePartial,
+    DuplicateNonPartial,
+    IncompatibleDeclarationConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -232,6 +283,7 @@ pub struct CsTypeMeta {
     pub primary_constructor_params: Vec<CsParamSpec>,
     pub has_conditional_members: bool,
     pub has_unsupported_members: bool,
+    pub decl_conflict: CsTypeDeclConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -247,6 +299,8 @@ pub struct CsUsingDirective {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CsHeritageSpec {
+    pub owner_symbol_idx: usize,
+    pub owner_canonical_key: String,
     pub owner_qualified_name: String,
     pub owner_logical_fqn: String,
     pub target_type: String,
@@ -255,6 +309,7 @@ pub struct CsHeritageSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CsScopeBarrier {
+    pub owner_symbol_idx: Option<usize>,
     pub enclosing_symbol: Option<String>,
     pub kind: String,
     pub bound_names: Vec<String>,
@@ -264,6 +319,7 @@ pub struct CsScopeBarrier {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsSymbol {
     pub key: SymbolKey,
+    pub owner_type_symbol_idx: Option<usize>,
     pub name: String,
     pub container: Option<String>,
     pub qualified_name: String,
@@ -282,6 +338,7 @@ pub struct CsSymbol {
     pub docstring: Option<String>,
     pub namespace_name: Option<String>,
     pub explicit_interface: Option<String>,
+    pub explicit_interface_spec: Option<CsTypeSpec>,
     pub modifiers: CsModifiers,
     pub type_params: Vec<CsTypeParamSpec>,
     pub type_meta: Option<CsTypeMeta>,
@@ -446,6 +503,188 @@ fn count_array_rank(rank_node: Node<'_>) -> usize {
 }
 
 #[derive(Debug, Clone)]
+struct FileLocalTypeIndex {
+    types_by_ns: BTreeMap<Option<String>, BTreeSet<String>>,
+}
+
+impl FileLocalTypeIndex {
+    fn from_root(root: Node<'_>, source: &[u8]) -> Self {
+        let mut types_by_ns: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
+        fn walk_ns(
+            node: Node<'_>,
+            source: &[u8],
+            cur_ns: Option<&str>,
+            out: &mut BTreeMap<Option<String>, BTreeSet<String>>,
+        ) {
+            let mut active_ns = cur_ns.map(ToString::to_string);
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                match ch.kind() {
+                    "file_scoped_namespace_declaration" => {
+                        active_ns = ch
+                            .child_by_field_name("name")
+                            .map(|n| clean_text_no_comments(n, source).replace(' ', ""))
+                            .filter(|s| !s.is_empty());
+                    }
+                    "namespace_declaration" => {
+                        let seg = ch
+                            .child_by_field_name("name")
+                            .map(|n| clean_text_no_comments(n, source).replace(' ', ""))
+                            .unwrap_or_default();
+                        let next_ns = match (active_ns.as_deref(), seg.is_empty()) {
+                            (Some(o), false) if !o.is_empty() => Some(format!("{o}.{seg}")),
+                            (Some(o), _) if !o.is_empty() => Some(o.to_string()),
+                            (None, false) => Some(seg),
+                            _ => None,
+                        };
+                        if let Some(body) = ch.child_by_field_name("body") {
+                            walk_ns(body, source, next_ns.as_deref(), out);
+                        }
+                    }
+                    "class_declaration"
+                    | "struct_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+                    | "record_declaration"
+                    | "delegate_declaration" => {
+                        if let Some(nm) = ch.child_by_field_name("name") {
+                            let s = node_text(nm, source).trim();
+                            if !s.is_empty() {
+                                out.entry(active_ns.clone())
+                                    .or_default()
+                                    .insert(s.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk_ns(root, source, None, &mut types_by_ns);
+        Self { types_by_ns }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UsingAliasEntry<'a> {
+    target_node: Node<'a>,
+    raw_target: String,
+    alias_ns_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CsLexicalScope<'a> {
+    namespace_path: Option<String>,
+    using_namespaces: Vec<String>,
+    using_aliases: BTreeMap<String, UsingAliasEntry<'a>>,
+    enclosing_type_names: Vec<String>,
+    enclosing_nested_type_names: Vec<BTreeSet<String>>,
+}
+
+impl<'a> CsLexicalScope<'a> {
+    fn is_global_system_shadowed(&self, index: &FileLocalTypeIndex) -> bool {
+        index
+            .types_by_ns
+            .get(&None)
+            .is_some_and(|s| s.contains("System"))
+    }
+
+    fn is_name_declared_in_enclosing_ns(&self, name: &str, index: &FileLocalTypeIndex) -> bool {
+        if let Some(ns) = &self.namespace_path {
+            let mut parts: Vec<&str> = ns.split('.').collect();
+            while !parts.is_empty() {
+                let prefix = parts.join(".");
+                if index
+                    .types_by_ns
+                    .get(&Some(prefix))
+                    .is_some_and(|s| s.contains(name))
+                {
+                    return true;
+                }
+                parts.pop();
+            }
+        }
+        index
+            .types_by_ns
+            .get(&None)
+            .is_some_and(|s| s.contains(name))
+    }
+
+    fn is_name_shadowed_locally(&self, name: &str, index: &FileLocalTypeIndex) -> bool {
+        self.enclosing_type_names.iter().any(|t| t == name)
+            || self
+                .enclosing_nested_type_names
+                .iter()
+                .any(|set| set.contains(name))
+            || self.is_name_declared_in_enclosing_ns(name, index)
+    }
+
+    fn is_unqualified_system_shadowed(&self, index: &FileLocalTypeIndex) -> bool {
+        if self.is_name_shadowed_locally("System", index) {
+            return true;
+        }
+        self.using_aliases
+            .get("System")
+            .is_some_and(|a| a.raw_target != "System" && a.raw_target != "global::System")
+    }
+
+    fn has_using_system(&self) -> bool {
+        self.using_namespaces
+            .iter()
+            .any(|u| u == "System" || u == "global::System")
+    }
+
+    fn in_scope_namespace_prefixes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for u in &self.using_namespaces {
+            let stripped = u.strip_prefix("global::").unwrap_or(u);
+            if !stripped.is_empty() && !out.iter().any(|x| x == stripped) {
+                out.push(stripped.to_string());
+            }
+        }
+        if let Some(ns) = &self.namespace_path {
+            let parts: Vec<&str> = ns.split('.').collect();
+            for end in 1..=parts.len() {
+                let p = parts[..end].join(".");
+                if !out.iter().any(|x| x == &p) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn child_scope_for_type(&self, type_name: &str, type_body: Option<Node<'a>>, source: &[u8]) -> Self {
+        let mut next = self.clone();
+        next.enclosing_type_names.push(type_name.to_string());
+        let mut nested = BTreeSet::new();
+        if let Some(body) = type_body {
+            let mut cur = body.walk();
+            for ch in body.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "class_declaration"
+                        | "struct_declaration"
+                        | "interface_declaration"
+                        | "enum_declaration"
+                        | "record_declaration"
+                        | "delegate_declaration"
+                ) {
+                    if let Some(nm) = ch.child_by_field_name("name") {
+                        let s = node_text(nm, source).trim();
+                        if !s.is_empty() {
+                            nested.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        next.enclosing_nested_type_names.push(nested);
+        next
+    }
+}
+
+#[derive(Debug, Clone)]
 struct NormTypeAcc {
     src: String,
     col: String,
@@ -453,6 +692,53 @@ struct NormTypeAcc {
     is_predef_ref: bool,
     has_dynamic: bool,
     has_nullable: bool,
+    confidence: CsTypeIdentityConfidence,
+    shape: CsTypeCollisionShape,
+}
+
+fn attach_qualifier_to_shape(
+    qual: CsTypeCollisionShape,
+    name_shape: CsTypeCollisionShape,
+) -> CsTypeCollisionShape {
+    match name_shape {
+        CsTypeCollisionShape::Named { alias: None, qualifier: None, name } => {
+            CsTypeCollisionShape::Named {
+                alias: None,
+                qualifier: Some(Box::new(qual)),
+                name,
+            }
+        }
+        CsTypeCollisionShape::Generic { alias: None, qualifier: None, name, args } => {
+            CsTypeCollisionShape::Generic {
+                alias: None,
+                qualifier: Some(Box::new(qual)),
+                name,
+                args,
+            }
+        }
+        other => CsTypeCollisionShape::Raw(format!("{qual:?}.{other:?}")),
+    }
+}
+
+fn attach_alias_to_shape(alias_str: String, name_shape: CsTypeCollisionShape) -> CsTypeCollisionShape {
+    match name_shape {
+        CsTypeCollisionShape::Named { alias: None, qualifier: None, name } => {
+            CsTypeCollisionShape::Named {
+                alias: Some(alias_str),
+                qualifier: None,
+                name,
+            }
+        }
+        CsTypeCollisionShape::Generic { alias: None, qualifier: None, name, args } => {
+            CsTypeCollisionShape::Generic {
+                alias: Some(alias_str),
+                qualifier: None,
+                name,
+                args,
+            }
+        }
+        other => other,
+    }
 }
 
 fn extract_generic_single_type_arg<'a, 'b>(
@@ -481,12 +767,15 @@ fn extract_generic_single_type_arg<'a, 'b>(
     }
 }
 
-fn normalize_csharp_type_node(
-    node: Node<'_>,
+#[allow(clippy::too_many_arguments)]
+fn normalize_csharp_type_node<'a>(
+    node: Node<'a>,
     source: &[u8],
     type_scopes: &[Vec<String>],
     method_tparams: &[String],
-    has_local_system: bool,
+    scope: &CsLexicalScope<'a>,
+    index: &FileLocalTypeIndex,
+    depth: u8,
 ) -> NormTypeAcc {
     match node.kind() {
         "predefined_type" => {
@@ -501,6 +790,8 @@ fn normalize_csharp_type_node(
                 is_predef_ref: is_predefined_ref_keyword(&kw),
                 has_dynamic: kw == "dynamic",
                 has_nullable: false,
+                confidence: CsTypeIdentityConfidence::Proven,
+                shape: CsTypeCollisionShape::Predef(col.clone()),
                 src: kw,
                 col,
             }
@@ -515,17 +806,78 @@ fn normalize_csharp_type_node(
                     is_predef_ref: true,
                     has_dynamic: true,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::Proven,
+                    shape: CsTypeCollisionShape::Predef("object".to_string()),
                 };
             }
             if let Some(b) = resolve_binder(id, type_scopes, method_tparams) {
                 return NormTypeAcc {
                     src: b.clone(),
-                    col: b,
+                    col: b.clone(),
                     is_predef_val: false,
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::Proven,
+                    shape: CsTypeCollisionShape::Binder(b),
                 };
+            }
+            if depth < 4 && !scope.is_name_shadowed_locally(id, index) {
+                if let Some(alias_entry) = scope.using_aliases.get(id) {
+                    if alias_entry.target_node.has_error() {
+                        return NormTypeAcc {
+                            src: id.to_string(),
+                            col: id.to_string(),
+                            is_predef_val: false,
+                            is_predef_ref: false,
+                            has_dynamic: false,
+                            has_nullable: false,
+                            confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                            shape: CsTypeCollisionShape::UnresolvedAlias(id.to_string()),
+                        };
+                    }
+                    let alias_scope = CsLexicalScope {
+                        namespace_path: alias_entry.alias_ns_scope.clone(),
+                        ..Default::default()
+                    };
+                    let expanded = normalize_csharp_type_node(
+                        alias_entry.target_node,
+                        source,
+                        &[],
+                        &[],
+                        &alias_scope,
+                        index,
+                        depth + 1,
+                    );
+                    return NormTypeAcc {
+                        src: id.to_string(),
+                        col: expanded.col,
+                        is_predef_val: expanded.is_predef_val,
+                        is_predef_ref: expanded.is_predef_ref,
+                        has_dynamic: expanded.has_dynamic,
+                        has_nullable: expanded.has_nullable,
+                        confidence: if expanded.confidence == CsTypeIdentityConfidence::Proven {
+                            CsTypeIdentityConfidence::Proven
+                        } else {
+                            CsTypeIdentityConfidence::UnresolvedContextual
+                        },
+                        shape: expanded.shape,
+                    };
+                }
+                if scope.has_using_system() {
+                    if let Some(kw) = system_type_to_predefined_keyword(id) {
+                        return NormTypeAcc {
+                            src: id.to_string(),
+                            col: kw.to_string(),
+                            is_predef_val: is_predefined_value_keyword(kw),
+                            is_predef_ref: is_predefined_ref_keyword(kw),
+                            has_dynamic: false,
+                            has_nullable: false,
+                            confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                            shape: CsTypeCollisionShape::Predef(kw.to_string()),
+                        };
+                    }
+                }
             }
             NormTypeAcc {
                 src: id.to_string(),
@@ -534,51 +886,88 @@ fn normalize_csharp_type_node(
                 is_predef_ref: false,
                 has_dynamic: false,
                 has_nullable: false,
+                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                shape: CsTypeCollisionShape::Named {
+                    alias: None,
+                    qualifier: None,
+                    name: id.to_string(),
+                },
             }
         }
         "alias_qualified_name" => {
-            let Some(alias_node) = node.child_by_field_name("alias") else {
+            let (Some(alias_node), Some(name_node)) = (
+                node.child_by_field_name("alias"),
+                node.child_by_field_name("name"),
+            ) else {
                 let raw = clean_text_no_comments(node, source).replace(' ', "");
                 return NormTypeAcc {
                     src: raw.clone(),
-                    col: raw,
+                    col: raw.clone(),
                     is_predef_val: false,
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                    shape: CsTypeCollisionShape::Raw(raw),
                 };
             };
             let alias_str = clean_text_no_comments(alias_node, source).replace(' ', "");
-            let Some(name_node) = node.child_by_field_name("name") else {
-                let raw = clean_text_no_comments(node, source).replace(' ', "");
-                return NormTypeAcc {
-                    src: raw.clone(),
-                    col: raw,
-                    is_predef_val: false,
-                    is_predef_ref: false,
-                    has_dynamic: false,
-                    has_nullable: false,
-                };
-            };
             let name_acc = if name_node.kind() == "generic_name" {
                 normalize_csharp_type_node(
                     name_node,
                     source,
                     type_scopes,
                     method_tparams,
-                    has_local_system,
+                    scope,
+                    index,
+                    depth,
                 )
             } else {
                 let v = clean_text_no_comments(name_node, source).replace(' ', "");
                 NormTypeAcc {
                     src: v.clone(),
-                    col: v,
+                    col: v.clone(),
                     is_predef_val: false,
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                    shape: CsTypeCollisionShape::Named {
+                        alias: None,
+                        qualifier: None,
+                        name: v,
+                    },
                 }
             };
+            if alias_str != "global" && depth < 4 {
+                if let Some(ae) = scope.using_aliases.get(&alias_str) {
+                    if !ae.target_node.has_error() {
+                        let alias_scope = CsLexicalScope {
+                            namespace_path: ae.alias_ns_scope.clone(),
+                            ..Default::default()
+                        };
+                        let base_acc = normalize_csharp_type_node(
+                            ae.target_node,
+                            source,
+                            &[],
+                            &[],
+                            &alias_scope,
+                            index,
+                            depth + 1,
+                        );
+                        return NormTypeAcc {
+                            src: format!("{alias_str}::{}", name_acc.src),
+                            col: format!("{}.{}", base_acc.col, name_acc.col),
+                            is_predef_val: false,
+                            is_predef_ref: false,
+                            has_dynamic: base_acc.has_dynamic || name_acc.has_dynamic,
+                            has_nullable: base_acc.has_nullable || name_acc.has_nullable,
+                            confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                            shape: attach_qualifier_to_shape(base_acc.shape, name_acc.shape),
+                        };
+                    }
+                }
+            }
             NormTypeAcc {
                 src: format!("{alias_str}::{}", name_acc.src),
                 col: format!("{alias_str}::{}", name_acc.col),
@@ -586,6 +975,8 @@ fn normalize_csharp_type_node(
                 is_predef_ref: false,
                 has_dynamic: name_acc.has_dynamic,
                 has_nullable: name_acc.has_nullable,
+                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                shape: attach_alias_to_shape(alias_str, name_acc.shape),
             }
         }
         "qualified_name" => {
@@ -596,11 +987,13 @@ fn normalize_csharp_type_node(
                 let raw = clean_text_no_comments(node, source).replace(' ', "");
                 return NormTypeAcc {
                     src: raw.clone(),
-                    col: raw,
+                    col: raw.clone(),
                     is_predef_val: false,
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                    shape: CsTypeCollisionShape::Raw(raw),
                 };
             };
             let qual_acc = if matches!(
@@ -612,17 +1005,84 @@ fn normalize_csharp_type_node(
                     source,
                     type_scopes,
                     method_tparams,
-                    has_local_system,
+                    scope,
+                    index,
+                    depth,
                 )
             } else {
                 let v = clean_text_no_comments(qual_node, source).replace(' ', "");
-                NormTypeAcc {
-                    src: v.clone(),
-                    col: v,
-                    is_predef_val: false,
-                    is_predef_ref: false,
-                    has_dynamic: false,
-                    has_nullable: false,
+                if qual_node.kind() == "identifier"
+                    && depth < 4
+                    && !scope.is_name_shadowed_locally(&v, index)
+                {
+                    if let Some(ae) = scope.using_aliases.get(&v) {
+                        if !ae.target_node.has_error() {
+                            let alias_scope = CsLexicalScope {
+                                namespace_path: ae.alias_ns_scope.clone(),
+                                ..Default::default()
+                            };
+                            let exp = normalize_csharp_type_node(
+                                ae.target_node,
+                                source,
+                                &[],
+                                &[],
+                                &alias_scope,
+                                index,
+                                depth + 1,
+                            );
+                            NormTypeAcc {
+                                src: v,
+                                col: exp.col,
+                                is_predef_val: false,
+                                is_predef_ref: false,
+                                has_dynamic: exp.has_dynamic,
+                                has_nullable: exp.has_nullable,
+                                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                                shape: exp.shape,
+                            }
+                        } else {
+                            NormTypeAcc {
+                                src: v.clone(),
+                                col: v.clone(),
+                                is_predef_val: false,
+                                is_predef_ref: false,
+                                has_dynamic: false,
+                                has_nullable: false,
+                                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                                shape: CsTypeCollisionShape::UnresolvedAlias(v),
+                            }
+                        }
+                    } else {
+                        NormTypeAcc {
+                            src: v.clone(),
+                            col: v.clone(),
+                            is_predef_val: false,
+                            is_predef_ref: false,
+                            has_dynamic: false,
+                            has_nullable: false,
+                            confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                            shape: CsTypeCollisionShape::Named {
+                                alias: None,
+                                qualifier: None,
+                                name: v,
+                            },
+                        }
+                    }
+                } else {
+                    NormTypeAcc {
+                        src: v.clone(),
+                        col: v.clone(),
+                        is_predef_val: false,
+                        is_predef_ref: false,
+                        has_dynamic: false,
+                        has_nullable: false,
+                        confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                        shape: CsTypeCollisionShape::Named {
+                            alias: None,
+                            qualifier: None,
+                            name: v,
+                        },
+                    }
                 }
             };
             let name_acc = if name_node.kind() == "generic_name" {
@@ -631,22 +1091,31 @@ fn normalize_csharp_type_node(
                     source,
                     type_scopes,
                     method_tparams,
-                    has_local_system,
+                    scope,
+                    index,
+                    depth,
                 )
             } else {
                 let v = clean_text_no_comments(name_node, source).replace(' ', "");
                 NormTypeAcc {
                     src: v.clone(),
-                    col: v,
+                    col: v.clone(),
                     is_predef_val: false,
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                    shape: CsTypeCollisionShape::Named {
+                        alias: None,
+                        qualifier: None,
+                        name: v,
+                    },
                 }
             };
-            let is_established_system =
-                qual_acc.src == "global::System" || (!has_local_system && qual_acc.src == "System");
-            if is_established_system {
+
+            let is_proven_global_system =
+                qual_acc.src == "global::System" && !scope.is_global_system_shadowed(index);
+            if is_proven_global_system {
                 if name_node.kind() != "generic_name" {
                     if let Some(kw) = system_type_to_predefined_keyword(&name_acc.src) {
                         return NormTypeAcc {
@@ -656,6 +1125,8 @@ fn normalize_csharp_type_node(
                             is_predef_ref: is_predefined_ref_keyword(kw),
                             has_dynamic: false,
                             has_nullable: false,
+                            confidence: CsTypeIdentityConfidence::Proven,
+                            shape: CsTypeCollisionShape::Predef(kw.to_string()),
                         };
                     }
                 } else if let Some((gname, targ)) = extract_generic_single_type_arg(name_node, source)
@@ -666,12 +1137,17 @@ fn normalize_csharp_type_node(
                             source,
                             type_scopes,
                             method_tparams,
-                            has_local_system,
+                            scope,
+                            index,
+                            depth,
                         );
-                        let col = if inner.is_predef_val {
-                            format!("{}?", inner.col)
+                        let (col, shape) = if inner.is_predef_val {
+                            (
+                                format!("{}?", inner.col),
+                                CsTypeCollisionShape::NullablePredef(inner.col.clone()),
+                            )
                         } else {
-                            inner.col.clone()
+                            (inner.col.clone(), inner.shape.clone())
                         };
                         return NormTypeAcc {
                             src: format!("{}?", inner.src),
@@ -680,10 +1156,65 @@ fn normalize_csharp_type_node(
                             is_predef_ref: false,
                             has_dynamic: inner.has_dynamic,
                             has_nullable: true,
+                            confidence: inner.confidence,
+                            shape,
                         };
                     }
                 }
             }
+
+            let is_potential_system = (qual_acc.col == "System"
+                && !scope.is_unqualified_system_shadowed(index))
+                || (qual_acc.col == "global::System" && !scope.is_global_system_shadowed(index));
+            if is_potential_system {
+                let physical_src = format!("{}.{}", qual_acc.src, name_acc.src);
+                if name_node.kind() != "generic_name" {
+                    if let Some(kw) = system_type_to_predefined_keyword(&name_acc.src) {
+                        return NormTypeAcc {
+                            src: physical_src,
+                            col: kw.to_string(),
+                            is_predef_val: is_predefined_value_keyword(kw),
+                            is_predef_ref: is_predefined_ref_keyword(kw),
+                            has_dynamic: false,
+                            has_nullable: false,
+                            confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                            shape: CsTypeCollisionShape::Predef(kw.to_string()),
+                        };
+                    }
+                } else if let Some((gname, targ)) = extract_generic_single_type_arg(name_node, source)
+                {
+                    if gname == "Nullable" {
+                        let inner = normalize_csharp_type_node(
+                            targ,
+                            source,
+                            type_scopes,
+                            method_tparams,
+                            scope,
+                            index,
+                            depth,
+                        );
+                        let (col, shape) = if inner.is_predef_val {
+                            (
+                                format!("{}?", inner.col),
+                                CsTypeCollisionShape::NullablePredef(inner.col.clone()),
+                            )
+                        } else {
+                            (inner.col.clone(), inner.shape.clone())
+                        };
+                        return NormTypeAcc {
+                            src: format!("{}.Nullable<{}>", qual_acc.src, inner.src),
+                            col,
+                            is_predef_val: false,
+                            is_predef_ref: false,
+                            has_dynamic: inner.has_dynamic,
+                            has_nullable: true,
+                            confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                            shape,
+                        };
+                    }
+                }
+            }
+
             NormTypeAcc {
                 src: format!("{}.{}", qual_acc.src, name_acc.src),
                 col: format!("{}.{}", qual_acc.col, name_acc.col),
@@ -691,12 +1222,15 @@ fn normalize_csharp_type_node(
                 is_predef_ref: false,
                 has_dynamic: qual_acc.has_dynamic || name_acc.has_dynamic,
                 has_nullable: qual_acc.has_nullable || name_acc.has_nullable,
+                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                shape: attach_qualifier_to_shape(qual_acc.shape, name_acc.shape),
             }
         }
         "generic_name" => {
             let mut base_name = String::new();
             let mut arg_srcs = Vec::new();
             let mut arg_cols = Vec::new();
+            let mut arg_shapes = Vec::new();
             let mut has_dynamic = false;
             let mut has_nullable = false;
             let mut cur = node.walk();
@@ -712,12 +1246,15 @@ fn normalize_csharp_type_node(
                                 source,
                                 type_scopes,
                                 method_tparams,
-                                has_local_system,
+                                scope,
+                                index,
+                                depth,
                             );
                             has_dynamic |= nt.has_dynamic;
                             has_nullable |= nt.has_nullable;
                             arg_srcs.push(nt.src);
                             arg_cols.push(nt.col);
+                            arg_shapes.push(nt.shape);
                         }
                     }
                 }
@@ -729,6 +1266,13 @@ fn normalize_csharp_type_node(
                 is_predef_ref: false,
                 has_dynamic,
                 has_nullable,
+                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                shape: CsTypeCollisionShape::Generic {
+                    alias: None,
+                    qualifier: None,
+                    name: base_name,
+                    args: arg_shapes,
+                },
             }
         }
         "array_type" => {
@@ -738,7 +1282,9 @@ fn normalize_csharp_type_node(
                     source,
                     type_scopes,
                     method_tparams,
-                    has_local_system,
+                    scope,
+                    index,
+                    depth,
                 )
             });
             let mut rank_suffix = String::new();
@@ -764,14 +1310,21 @@ fn normalize_csharp_type_node(
                     is_predef_ref: false,
                     has_dynamic: e.has_dynamic,
                     has_nullable: e.has_nullable,
+                    confidence: e.confidence,
+                    shape: CsTypeCollisionShape::Array {
+                        elem: Box::new(e.shape),
+                        ranks: rank_suffix,
+                    },
                 },
                 None => NormTypeAcc {
                     src: rank_suffix.clone(),
-                    col: rank_suffix,
+                    col: rank_suffix.clone(),
                     is_predef_val: false,
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                    shape: CsTypeCollisionShape::Raw(rank_suffix),
                 },
             }
         }
@@ -791,17 +1344,25 @@ fn normalize_csharp_type_node(
                         source,
                         type_scopes,
                         method_tparams,
-                        has_local_system,
+                        scope,
+                        index,
+                        depth,
                     )
                 });
             match inner {
                 Some(i) => {
-                    let col = if i.is_predef_val {
-                        format!("{}?", i.col)
+                    let (col, shape, confidence) = if i.is_predef_val {
+                        (
+                            format!("{}?", i.col),
+                            CsTypeCollisionShape::NullablePredef(i.col.clone()),
+                            i.confidence,
+                        )
                     } else {
-                        // Reference types, arrays, type params, and unresolved spellings strip `?`
-                        // so unresolved `Foo` vs `Foo?` conservatively collide.
-                        i.col.clone()
+                        (
+                            i.col.clone(),
+                            i.shape.clone(),
+                            CsTypeIdentityConfidence::UnresolvedContextual,
+                        )
                     };
                     NormTypeAcc {
                         src: format!("{}?", i.src),
@@ -810,6 +1371,8 @@ fn normalize_csharp_type_node(
                         is_predef_ref: false,
                         has_dynamic: i.has_dynamic,
                         has_nullable: true,
+                        confidence,
+                        shape,
                     }
                 }
                 None => NormTypeAcc {
@@ -819,14 +1382,18 @@ fn normalize_csharp_type_node(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: true,
+                    confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                    shape: CsTypeCollisionShape::Raw("?".to_string()),
                 },
             }
         }
         "tuple_type" => {
             let mut elems_src = Vec::new();
             let mut elems_col = Vec::new();
+            let mut elems_shape = Vec::new();
             let mut has_dynamic = false;
             let mut has_nullable = false;
+            let mut all_proven = true;
             let mut cur = node.walk();
             for ch in node.children(&mut cur) {
                 if ch.kind() == "tuple_element" {
@@ -836,12 +1403,18 @@ fn normalize_csharp_type_node(
                             source,
                             type_scopes,
                             method_tparams,
-                            has_local_system,
+                            scope,
+                            index,
+                            depth,
                         );
                         has_dynamic |= nt.has_dynamic;
                         has_nullable |= nt.has_nullable;
+                        if nt.confidence != CsTypeIdentityConfidence::Proven {
+                            all_proven = false;
+                        }
                         elems_src.push(nt.src);
                         elems_col.push(nt.col);
+                        elems_shape.push(nt.shape);
                     }
                 }
             }
@@ -852,6 +1425,12 @@ fn normalize_csharp_type_node(
                 is_predef_ref: false,
                 has_dynamic,
                 has_nullable,
+                confidence: if all_proven {
+                    CsTypeIdentityConfidence::Proven
+                } else {
+                    CsTypeIdentityConfidence::UnresolvedContextual
+                },
+                shape: CsTypeCollisionShape::Tuple(elems_shape),
             }
         }
         "scoped_type" => match node.child_by_field_name("type") {
@@ -860,7 +1439,9 @@ fn normalize_csharp_type_node(
                 source,
                 type_scopes,
                 method_tparams,
-                has_local_system,
+                scope,
+                index,
+                depth,
             ),
             None => NormTypeAcc {
                 src: String::new(),
@@ -869,6 +1450,8 @@ fn normalize_csharp_type_node(
                 is_predef_ref: false,
                 has_dynamic: false,
                 has_nullable: false,
+                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                shape: CsTypeCollisionShape::Raw(String::new()),
             },
         },
         "ref_type" => {
@@ -883,7 +1466,9 @@ fn normalize_csharp_type_node(
                     source,
                     type_scopes,
                     method_tparams,
-                    has_local_system,
+                    scope,
+                    index,
+                    depth,
                 )
             });
             match inner {
@@ -894,6 +1479,11 @@ fn normalize_csharp_type_node(
                     is_predef_ref: false,
                     has_dynamic: i.has_dynamic,
                     has_nullable: i.has_nullable,
+                    confidence: i.confidence,
+                    shape: CsTypeCollisionShape::Ref {
+                        readonly: is_readonly,
+                        elem: Box::new(i.shape),
+                    },
                 },
                 None => NormTypeAcc {
                     src: prefix.trim().to_string(),
@@ -902,6 +1492,8 @@ fn normalize_csharp_type_node(
                     is_predef_ref: false,
                     has_dynamic: false,
                     has_nullable: false,
+                    confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                    shape: CsTypeCollisionShape::Raw(prefix.trim().to_string()),
                 },
             }
         }
@@ -909,31 +1501,28 @@ fn normalize_csharp_type_node(
             let raw = clean_text_no_comments(node, source);
             NormTypeAcc {
                 src: raw.clone(),
-                col: raw,
+                col: raw.clone(),
                 is_predef_val: false,
                 is_predef_ref: false,
                 has_dynamic: false,
                 has_nullable: false,
+                confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+                shape: CsTypeCollisionShape::Raw(raw),
             }
         }
     }
 }
 
-fn build_type_spec(
-    node: Node<'_>,
+fn build_type_spec<'a>(
+    node: Node<'a>,
     source: &[u8],
     type_scopes: &[Vec<String>],
     method_tparams: &[String],
-    has_local_system: bool,
+    scope: &CsLexicalScope<'a>,
+    index: &FileLocalTypeIndex,
 ) -> CsTypeSpec {
     let raw_spelling = clean_text_no_comments(node, source);
-    let acc = normalize_csharp_type_node(
-        node,
-        source,
-        type_scopes,
-        method_tparams,
-        has_local_system,
-    );
+    let acc = normalize_csharp_type_node(node, source, type_scopes, method_tparams, scope, index, 0);
     CsTypeSpec {
         normalized_source: acc.src,
         semantic_collision_norm: acc.col,
@@ -942,6 +1531,175 @@ fn build_type_spec(
         is_predefined_ref_type: acc.is_predef_ref,
         contains_dynamic: acc.has_dynamic,
         contains_nullable_annotation: acc.has_nullable,
+        identity_confidence: acc.confidence,
+        collision_shape: acc.shape,
+    }
+}
+
+fn flatten_qual_chain<'a>(
+    mut shape: &'a CsTypeCollisionShape,
+) -> Option<(Option<&'a str>, Vec<&'a str>)> {
+    let mut parts: Vec<&'a str> = Vec::new();
+    let mut root_alias: Option<&'a str> = None;
+    loop {
+        match shape {
+            CsTypeCollisionShape::Named {
+                alias,
+                qualifier,
+                name,
+            } => {
+                parts.push(name.as_str());
+                if alias.is_some() {
+                    root_alias = alias.as_deref();
+                }
+                match qualifier {
+                    Some(q) => shape = q,
+                    None => break,
+                }
+            }
+            _ => return None,
+        }
+    }
+    parts.reverse();
+    Some((root_alias, parts))
+}
+
+fn split_non_generic_qualifier<'a>(
+    alias: &'a Option<String>,
+    qualifier: &'a Option<Box<CsTypeCollisionShape>>,
+) -> Option<(bool, Option<String>)> {
+    match qualifier {
+        None => {
+            let unres_alias = alias.as_deref().is_some_and(|a| a != "global");
+            Some((unres_alias, None))
+        }
+        Some(q) => {
+            let (root_alias, parts) = flatten_qual_chain(q)?;
+            let unres_alias = root_alias.is_some_and(|a| a != "global");
+            Some((unres_alias, Some(parts.join("."))))
+        }
+    }
+}
+
+fn shapes_may_collide(
+    a: &CsTypeCollisionShape,
+    b: &CsTypeCollisionShape,
+    prefixes: &[String],
+) -> bool {
+    use CsTypeCollisionShape as S;
+    if matches!(a, S::UnresolvedAlias(_)) || matches!(b, S::UnresolvedAlias(_)) {
+        return true;
+    }
+    match (a, b) {
+        (S::Predef(ka), S::Predef(kb)) => ka == kb,
+        (S::NullablePredef(ka), S::NullablePredef(kb)) => ka == kb,
+        (S::Predef(_), S::NullablePredef(_)) | (S::NullablePredef(_), S::Predef(_)) => false,
+        (S::Binder(ba), S::Binder(bb)) => ba == bb,
+        (S::Binder(_), _) | (_, S::Binder(_)) => false,
+        (S::Array { elem: ea, ranks: ra }, S::Array { elem: eb, ranks: rb }) => {
+            ra == rb && shapes_may_collide(ea, eb, prefixes)
+        }
+        (S::Tuple(ta), S::Tuple(tb)) => {
+            ta.len() == tb.len()
+                && ta
+                    .iter()
+                    .zip(tb.iter())
+                    .all(|(x, y)| shapes_may_collide(x, y, prefixes))
+        }
+        (S::Ref { elem: ea, .. }, S::Ref { elem: eb, .. }) => {
+            shapes_may_collide(ea, eb, prefixes)
+        }
+        (S::Predef(kw), other) | (other, S::Predef(kw)) => {
+            if let Some((Some(al), parts)) = flatten_qual_chain(other) {
+                if al != "global" && parts.len() == 2 && parts[0] == "System" {
+                    return system_type_to_predefined_keyword(parts[1]) == Some(kw.as_str());
+                }
+            }
+            false
+        }
+        (S::NullablePredef(kw), S::Generic { alias: _, qualifier: Some(q), name, args })
+        | (S::Generic { alias: _, qualifier: Some(q), name, args }, S::NullablePredef(kw)) => {
+            if name == "Nullable" && args.len() == 1 {
+                if let Some((Some(al), parts)) = flatten_qual_chain(q) {
+                    if al != "global" && parts == ["System"] {
+                        return shapes_may_collide(&args[0], &S::Predef(kw.clone()), prefixes);
+                    }
+                }
+            }
+            false
+        }
+        (
+            S::Named {
+                alias: aa,
+                qualifier: qa,
+                name: na,
+            },
+            S::Named {
+                alias: ab,
+                qualifier: qb,
+                name: nb,
+            },
+        ) => na == nb && qualifiers_may_collide(aa, qa, ab, qb, prefixes),
+        (
+            S::Generic {
+                alias: aa,
+                qualifier: qa,
+                name: na,
+                args: args_a,
+            },
+            S::Generic {
+                alias: ab,
+                qualifier: qb,
+                name: nb,
+                args: args_b,
+            },
+        ) => {
+            na == nb
+                && args_a.len() == args_b.len()
+                && qualifiers_may_collide(aa, qa, ab, qb, prefixes)
+                && args_a
+                    .iter()
+                    .zip(args_b.iter())
+                    .all(|(xa, xb)| shapes_may_collide(xa, xb, prefixes))
+        }
+        (S::Raw(ra), S::Raw(rb)) => ra == rb,
+        _ => false,
+    }
+}
+
+fn qualifiers_may_collide(
+    aa: &Option<String>,
+    qa: &Option<Box<CsTypeCollisionShape>>,
+    ab: &Option<String>,
+    qb: &Option<Box<CsTypeCollisionShape>>,
+    prefixes: &[String],
+) -> bool {
+    let Some((unres_a, flat_a)) = split_non_generic_qualifier(aa, qa) else {
+        return match (qa, qb) {
+            (Some(xa), Some(xb)) => shapes_may_collide(xa, xb, prefixes),
+            _ => false,
+        };
+    };
+    let Some((unres_b, flat_b)) = split_non_generic_qualifier(ab, qb) else {
+        return match (qa, qb) {
+            (Some(xa), Some(xb)) => shapes_may_collide(xa, xb, prefixes),
+            _ => false,
+        };
+    };
+    match (flat_a, flat_b) {
+        (None, None) => true,
+        (Some(fa), Some(fb)) if fa == fb => true,
+        (Some(fq), None) => {
+            let _ = unres_a;
+            prefixes.iter().any(|p| p == &fq)
+        }
+        (None, Some(fq)) => {
+            let _ = unres_b;
+            prefixes.iter().any(|p| p == &fq)
+        }
+        (Some(fa), Some(fb)) => prefixes
+            .iter()
+            .any(|p| fa == format!("{p}.{fb}") || fb == format!("{p}.{fa}")),
     }
 }
 
@@ -997,18 +1755,25 @@ fn collect_modifiers<'a>(node: Node<'a>, source: &[u8], default_vis: CsVisibilit
 
     if has_file {
         mods.visibility = CsVisibility::File;
+        mods.has_explicit_visibility = true;
     } else if has_public {
         mods.visibility = CsVisibility::Public;
+        mods.has_explicit_visibility = true;
     } else if has_protected && has_internal {
         mods.visibility = CsVisibility::ProtectedInternal;
+        mods.has_explicit_visibility = true;
     } else if has_private && has_protected {
         mods.visibility = CsVisibility::PrivateProtected;
+        mods.has_explicit_visibility = true;
     } else if has_protected {
         mods.visibility = CsVisibility::Protected;
+        mods.has_explicit_visibility = true;
     } else if has_internal {
         mods.visibility = CsVisibility::Internal;
+        mods.has_explicit_visibility = true;
     } else if has_private {
         mods.visibility = CsVisibility::Private;
+        mods.has_explicit_visibility = true;
     }
 
     (mods, mod_nodes)
@@ -1089,18 +1854,33 @@ fn extract_type_params(node: Node<'_>, source: &[u8]) -> Vec<CsTypeParamSpec> {
     out
 }
 
-fn extract_parameters(
-    plist_opt: Option<Node<'_>>,
+fn empty_type_spec() -> CsTypeSpec {
+    CsTypeSpec {
+        normalized_source: String::new(),
+        semantic_collision_norm: String::new(),
+        raw_spelling: String::new(),
+        is_predefined_value_type: false,
+        is_predefined_ref_type: false,
+        contains_dynamic: false,
+        contains_nullable_annotation: false,
+        identity_confidence: CsTypeIdentityConfidence::UnresolvedContextual,
+        collision_shape: CsTypeCollisionShape::Raw(String::new()),
+    }
+}
+
+fn extract_parameters<'a>(
+    plist_opt: Option<Node<'a>>,
     source: &[u8],
     type_scopes: &[Vec<String>],
     method_tparams: &[String],
-    has_local_system: bool,
+    scope: &CsLexicalScope<'a>,
+    index: &FileLocalTypeIndex,
 ) -> Vec<CsParamSpec> {
     let Some(plist) = plist_opt else {
         return Vec::new();
     };
     let mut cur = plist.walk();
-    let children: Vec<Node<'_>> = plist.children(&mut cur).collect();
+    let children: Vec<Node<'a>> = plist.children(&mut cur).collect();
     let mut params = Vec::new();
     let mut i = 0usize;
     while i < children.len() {
@@ -1139,16 +1919,8 @@ fn extract_parameters(
             };
 
             let ty = match type_node {
-                Some(tn) => build_type_spec(tn, source, type_scopes, method_tparams, has_local_system),
-                None => CsTypeSpec {
-                    normalized_source: String::new(),
-                    semantic_collision_norm: String::new(),
-                    raw_spelling: String::new(),
-                    is_predefined_value_type: false,
-                    is_predefined_ref_type: false,
-                    contains_dynamic: false,
-                    contains_nullable_annotation: false,
-                },
+                Some(tn) => build_type_spec(tn, source, type_scopes, method_tparams, scope, index),
+                None => empty_type_spec(),
             };
 
             params.push(CsParamSpec {
@@ -1164,8 +1936,8 @@ fn extract_parameters(
         } else if !ch.is_named() && ch.kind() == "params" {
             // tree-sitter-c-sharp 0.23.5 inlines `params <type> <name>` directly on `parameter_list`
             let mut j = i + 1;
-            let mut type_node: Option<Node<'_>> = None;
-            let mut name_node: Option<Node<'_>> = None;
+            let mut type_node: Option<Node<'a>> = None;
+            let mut name_node: Option<Node<'a>> = None;
             while j < children.len() {
                 let c = children[j];
                 if !c.is_named() && matches!(c.kind(), "," | ")") {
@@ -1184,7 +1956,7 @@ fn extract_parameters(
                 let pname = name_node
                     .map(|n| node_text(n, source).trim().to_string())
                     .filter(|s| !s.is_empty());
-                let ty = build_type_spec(tn, source, type_scopes, method_tparams, has_local_system);
+                let ty = build_type_spec(tn, source, type_scopes, method_tparams, scope, index);
                 params.push(CsParamSpec {
                     name: pname,
                     ty,
@@ -1221,13 +1993,14 @@ fn build_callable_full_sig(
     )
 }
 
-fn extract_explicit_interface(
-    node: Node<'_>,
+fn extract_explicit_interface<'a>(
+    node: Node<'a>,
     source: &[u8],
     type_scopes: &[Vec<String>],
     method_tparams: &[String],
-    has_local_system: bool,
-) -> Option<String> {
+    scope: &CsLexicalScope<'a>,
+    index: &FileLocalTypeIndex,
+) -> Option<CsTypeSpec> {
     let mut cur = node.walk();
     for ch in node.children(&mut cur) {
         if ch.kind() == "explicit_interface_specifier" {
@@ -1236,15 +2009,9 @@ fn extract_explicit_interface(
                 .children(&mut sub_cur)
                 .find(|n| n.is_named() && n.kind() != "comment");
             if let Some(t_node) = t_node_opt {
-                let spec = build_type_spec(
-                    t_node,
-                    source,
-                    type_scopes,
-                    method_tparams,
-                    has_local_system,
-                );
+                let spec = build_type_spec(t_node, source, type_scopes, method_tparams, scope, index);
                 if !spec.normalized_source.is_empty() {
-                    return Some(spec.normalized_source);
+                    return Some(spec);
                 }
             }
         }
@@ -1294,69 +2061,30 @@ struct ExtractCtx<'a> {
     source: &'a [u8],
     cursor: tree_sitter::TreeCursor<'a>,
     hash_buf: Vec<u8>,
-    has_local_system: bool,
+    type_index: FileLocalTypeIndex,
     usings: Vec<CsUsingDirective>,
     has_extern_alias: bool,
     has_top_level_statements: bool,
     has_conditional_compilation: bool,
     conditional_region_lines: Vec<u32>,
     raw_symbols: Vec<CsSymbol>,
+    symbol_scope_prefixes: Vec<Vec<String>>,
     sig_candidates: Vec<SigCandidate>,
     heritage: Vec<CsHeritageSpec>,
     scope_barriers: Vec<CsScopeBarrier>,
 }
 
-fn has_local_system_decl(root: Node<'_>, source: &[u8]) -> bool {
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        match n.kind() {
-            "class_declaration"
-            | "struct_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "record_declaration"
-            | "delegate_declaration" => {
-                if let Some(nm) = n.child_by_field_name("name") {
-                    if node_text(nm, source).trim() == "System" {
-                        return true;
-                    }
-                }
-            }
-            "using_directive" => {
-                if let Some(nm) = n.child_by_field_name("name") {
-                    if node_text(nm, source).trim() == "System" {
-                        return true;
-                    }
-                } else {
-                    let mut cur = n.walk();
-                    let has_eq = n.children(&mut cur).any(|c| !c.is_named() && c.kind() == "=");
-                    if has_eq {
-                        let mut c2 = n.walk();
-                        let first_id = n.children(&mut c2).find(|c| c.kind() == "identifier");
-                        if let Some(first_id) = first_id {
-                            if node_text(first_id, source).trim() == "System" {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let mut cur = n.walk();
-        for ch in n.children(&mut cur) {
-            stack.push(ch);
-        }
-    }
-    false
-}
-
-fn record_conditional_region(ctx: &mut ExtractCtx<'_>, node: Node<'_>, enclosing_sym: Option<String>) {
+fn record_conditional_region(
+    ctx: &mut ExtractCtx<'_>,
+    node: Node<'_>,
+    owner_symbol_idx: Option<usize>,
+) {
     ctx.has_conditional_compilation = true;
     let line = node.start_position().row as u32 + 1;
     ctx.conditional_region_lines.push(line);
     ctx.scope_barriers.push(CsScopeBarrier {
-        enclosing_symbol: enclosing_sym,
+        owner_symbol_idx,
+        enclosing_symbol: None,
         kind: "preproc_conditional".to_string(),
         bound_names: Vec::new(),
         line,
@@ -1366,7 +2094,7 @@ fn record_conditional_region(ctx: &mut ExtractCtx<'_>, node: Node<'_>, enclosing
 fn scan_body_barriers(
     ctx: &mut ExtractCtx<'_>,
     node: Node<'_>,
-    enclosing_sym: &str,
+    owner_symbol_idx: usize,
 ) {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
@@ -1377,7 +2105,8 @@ fn scan_body_barriers(
                     .map(|nm| node_text(nm, ctx.source).trim().to_string())
                     .filter(|s| !s.is_empty());
                 ctx.scope_barriers.push(CsScopeBarrier {
-                    enclosing_symbol: Some(enclosing_sym.to_string()),
+                    owner_symbol_idx: Some(owner_symbol_idx),
+                    enclosing_symbol: None,
                     kind: "local_function".to_string(),
                     bound_names: bname.into_iter().collect(),
                     line: n.start_position().row as u32 + 1,
@@ -1385,7 +2114,8 @@ fn scan_body_barriers(
             }
             "lambda_expression" => {
                 ctx.scope_barriers.push(CsScopeBarrier {
-                    enclosing_symbol: Some(enclosing_sym.to_string()),
+                    owner_symbol_idx: Some(owner_symbol_idx),
+                    enclosing_symbol: None,
                     kind: "lambda_expression".to_string(),
                     bound_names: Vec::new(),
                     line: n.start_position().row as u32 + 1,
@@ -1393,7 +2123,8 @@ fn scan_body_barriers(
             }
             "anonymous_method_expression" => {
                 ctx.scope_barriers.push(CsScopeBarrier {
-                    enclosing_symbol: Some(enclosing_sym.to_string()),
+                    owner_symbol_idx: Some(owner_symbol_idx),
+                    enclosing_symbol: None,
                     kind: "anonymous_method".to_string(),
                     bound_names: Vec::new(),
                     line: n.start_position().row as u32 + 1,
@@ -1401,14 +2132,15 @@ fn scan_body_barriers(
             }
             "query_expression" => {
                 ctx.scope_barriers.push(CsScopeBarrier {
-                    enclosing_symbol: Some(enclosing_sym.to_string()),
+                    owner_symbol_idx: Some(owner_symbol_idx),
+                    enclosing_symbol: None,
                     kind: "linq_query".to_string(),
                     bound_names: Vec::new(),
                     line: n.start_position().row as u32 + 1,
                 });
             }
             "preproc_if" | "preproc_elif" | "preproc_else" => {
-                record_conditional_region(ctx, n, Some(enclosing_sym.to_string()));
+                record_conditional_region(ctx, n, Some(owner_symbol_idx));
             }
             _ => {}
         }
@@ -1419,7 +2151,12 @@ fn scan_body_barriers(
     }
 }
 
-fn parse_using_directive(node: Node<'_>, source: &[u8], ns_scope: Option<&str>) -> CsUsingDirective {
+fn collect_using_into_scope<'a>(
+    node: Node<'a>,
+    source: &[u8],
+    ns_scope: Option<&str>,
+    scope: &mut CsLexicalScope<'a>,
+) -> CsUsingDirective {
     let mut is_global = false;
     let mut is_static = false;
     let mut alias = node
@@ -1427,7 +2164,7 @@ fn parse_using_directive(node: Node<'_>, source: &[u8], ns_scope: Option<&str>) 
         .map(|n| node_text(n, source).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut target_node: Option<Node<'_>> = None;
+    let mut target_node: Option<Node<'a>> = None;
     let mut has_equals = false;
     let mut cur = node.walk();
     for ch in node.children(&mut cur) {
@@ -1464,6 +2201,23 @@ fn parse_using_directive(node: Node<'_>, source: &[u8], ns_scope: Option<&str>) 
         .map(|t| clean_text_no_comments(t, source).replace(' ', ""))
         .unwrap_or_default();
 
+    if let Some(ref alias_name) = alias {
+        if !is_unsupported_alias {
+            if let Some(tn) = target_node {
+                scope.using_aliases.insert(
+                    alias_name.clone(),
+                    UsingAliasEntry {
+                        target_node: tn,
+                        raw_target: raw_target.clone(),
+                        alias_ns_scope: ns_scope.map(ToString::to_string),
+                    },
+                );
+            }
+        }
+    } else if !is_static && !raw_target.is_empty() && !scope.using_namespaces.contains(&raw_target) {
+        scope.using_namespaces.push(raw_target.clone());
+    }
+
     CsUsingDirective {
         raw_target,
         alias,
@@ -1482,6 +2236,8 @@ fn walk_type_decl<'a>(
     ns_opt: Option<&str>,
     type_chain: &[String],
     type_scopes: &[Vec<String>],
+    scope: &CsLexicalScope<'a>,
+    owner_type_symbol_idx: Option<usize>,
     is_nested: bool,
 ) {
     let default_vis = if is_nested {
@@ -1552,6 +2308,8 @@ fn walk_type_decl<'a>(
 
     let mut next_scopes = type_scopes.to_vec();
     next_scopes.push(type_params.iter().map(|t| t.name.clone()).collect());
+    let body_opt = node.child_by_field_name("body");
+    let member_scope = scope.child_scope_for_type(raw_name, body_opt, ctx.source);
 
     let primary_plist = if matches!(
         type_kind,
@@ -1564,8 +2322,14 @@ fn walk_type_decl<'a>(
     } else {
         None
     };
-    let primary_constructor_params =
-        extract_parameters(primary_plist, ctx.source, &next_scopes, &[], ctx.has_local_system);
+    let primary_constructor_params = extract_parameters(
+        primary_plist,
+        ctx.source,
+        &next_scopes,
+        &[],
+        &member_scope,
+        &ctx.type_index,
+    );
     let has_primary_constructor = primary_plist.is_some();
 
     let ast_ctx = CSharpAstContext {
@@ -1595,56 +2359,15 @@ fn walk_type_decl<'a>(
         sig_hash: None,
     };
 
-    // Extract base_list heritage
-    let mut bl_cur = node.walk();
-    for ch in node.children(&mut bl_cur) {
-        if ch.kind() == "base_list" {
-            let mut bc = ch.walk();
-            for bch in ch.children(&mut bc) {
-                if !bch.is_named() || bch.kind() == "comment" {
-                    continue;
-                }
-                let target_node = if bch.kind() == "primary_constructor_base_type" {
-                    bch.child_by_field_name("type")
-                } else {
-                    Some(bch)
-                };
-                if let Some(tn) = target_node {
-                    let t_str = clean_text_no_comments(tn, ctx.source).replace(' ', "");
-                    if !t_str.is_empty() {
-                        ctx.heritage.push(CsHeritageSpec {
-                            owner_qualified_name: type_path_with_arity.clone(),
-                            owner_logical_fqn: logical_fqn.clone(),
-                            target_type: t_str,
-                            line: bch.start_position().row as u32 + 1,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    if has_primary_constructor {
-        let bound_names: Vec<String> = primary_constructor_params
-            .iter()
-            .filter_map(|p| p.name.clone())
-            .collect();
-        ctx.scope_barriers.push(CsScopeBarrier {
-            enclosing_symbol: Some(key.to_canonical_string()),
-            kind: "primary_constructor_params".to_string(),
-            bound_names,
-            line: primary_plist.map_or(node.start_position().row as u32 + 1, |p| {
-                p.start_position().row as u32 + 1
-            }),
-        });
-    }
-
     let type_idx = ctx.raw_symbols.len();
     let mut has_conditional_members = false;
     let mut has_unsupported_members = false;
+    let is_partial_flag = mods.is_partial;
+    let is_file_local_flag = mods.is_file_local;
 
     ctx.raw_symbols.push(CsSymbol {
         key: key.clone(),
+        owner_type_symbol_idx,
         name: name_with_arity,
         container,
         qualified_name: type_path_with_arity.clone(),
@@ -1663,6 +2386,7 @@ fn walk_type_decl<'a>(
         docstring: extract_doc_comment(node, ctx.source),
         namespace_name: ns_opt.map(ToString::to_string),
         explicit_interface: None,
+        explicit_interface_spec: None,
         modifiers: mods,
         type_params,
         type_meta: Some(CsTypeMeta {
@@ -1671,23 +2395,20 @@ fn walk_type_decl<'a>(
             type_path_with_arity: type_path_with_arity.clone(),
             logical_fqn_with_arity: logical_fqn.clone(),
             generic_arity: arity as u8,
-            is_partial: false, // updated below from modifiers
-            is_file_local: false,
+            is_partial: is_partial_flag,
+            is_file_local: is_file_local_flag,
             has_primary_constructor,
-            primary_constructor_params,
+            primary_constructor_params: primary_constructor_params.clone(),
             has_conditional_members: false,
             has_unsupported_members: false,
+            decl_conflict: CsTypeDeclConflict::Unique,
         }),
         callable: None,
         member_type: None,
         semantic_collision_detected: false,
     });
-    let is_partial = ctx.raw_symbols[type_idx].modifiers.is_partial;
-    let is_file_local = ctx.raw_symbols[type_idx].modifiers.is_file_local;
-    if let Some(tm) = ctx.raw_symbols[type_idx].type_meta.as_mut() {
-        tm.is_partial = is_partial;
-        tm.is_file_local = is_file_local;
-    }
+    ctx.symbol_scope_prefixes
+        .push(scope.in_scope_namespace_prefixes());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             ctx.raw_symbols[type_idx].container.clone(),
@@ -1698,6 +2419,53 @@ fn walk_type_decl<'a>(
         full_sig: logical_fqn.clone(),
     });
 
+    // Extract base_list heritage bound to physical type_idx
+    let mut bl_cur = node.walk();
+    for ch in node.children(&mut bl_cur) {
+        if ch.kind() == "base_list" {
+            let mut bc = ch.walk();
+            for bch in ch.children(&mut bc) {
+                if !bch.is_named() || bch.kind() == "comment" {
+                    continue;
+                }
+                let target_node = if bch.kind() == "primary_constructor_base_type" {
+                    bch.child_by_field_name("type")
+                } else {
+                    Some(bch)
+                };
+                if let Some(tn) = target_node {
+                    let t_str = clean_text_no_comments(tn, ctx.source).replace(' ', "");
+                    if !t_str.is_empty() {
+                        ctx.heritage.push(CsHeritageSpec {
+                            owner_symbol_idx: type_idx,
+                            owner_canonical_key: String::new(),
+                            owner_qualified_name: type_path_with_arity.clone(),
+                            owner_logical_fqn: logical_fqn.clone(),
+                            target_type: t_str,
+                            line: bch.start_position().row as u32 + 1,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if has_primary_constructor {
+        let bound_names: Vec<String> = primary_constructor_params
+            .iter()
+            .filter_map(|p| p.name.clone())
+            .collect();
+        ctx.scope_barriers.push(CsScopeBarrier {
+            owner_symbol_idx: Some(type_idx),
+            enclosing_symbol: None,
+            kind: "primary_constructor_params".to_string(),
+            bound_names,
+            line: primary_plist.map_or(node.start_position().row as u32 + 1, |p| {
+                p.start_position().row as u32 + 1
+            }),
+        });
+    }
+
     let member_container = Some(logical_fqn.clone());
     let member_default_vis = if matches!(type_kind, CsTypeKind::Interface | CsTypeKind::Enum) {
         CsVisibility::Public
@@ -1705,7 +2473,7 @@ fn walk_type_decl<'a>(
         CsVisibility::Private
     };
 
-    if let Some(body) = node.child_by_field_name("body") {
+    if let Some(body) = body_opt {
         let mut bcur = body.walk();
         for ch in body.children(&mut bcur) {
             match ch.kind() {
@@ -1721,6 +2489,8 @@ fn walk_type_decl<'a>(
                         ns_opt,
                         &next_type_chain,
                         &next_scopes,
+                        &member_scope,
+                        Some(type_idx),
                         true,
                     );
                 }
@@ -1733,6 +2503,8 @@ fn walk_type_decl<'a>(
                         member_container.as_deref(),
                         member_default_vis,
                         &next_scopes,
+                        &member_scope,
+                        type_idx,
                     );
                 }
                 "constructor_declaration" => {
@@ -1744,6 +2516,8 @@ fn walk_type_decl<'a>(
                         member_container.as_deref(),
                         member_default_vis,
                         &next_scopes,
+                        &member_scope,
+                        type_idx,
                     );
                 }
                 "property_declaration" => {
@@ -1755,6 +2529,8 @@ fn walk_type_decl<'a>(
                         member_container.as_deref(),
                         member_default_vis,
                         &next_scopes,
+                        &member_scope,
+                        type_idx,
                     );
                 }
                 "event_declaration" | "event_field_declaration" => {
@@ -1766,6 +2542,8 @@ fn walk_type_decl<'a>(
                         member_container.as_deref(),
                         member_default_vis,
                         &next_scopes,
+                        &member_scope,
+                        type_idx,
                     );
                 }
                 "field_declaration" => {
@@ -1777,6 +2555,8 @@ fn walk_type_decl<'a>(
                         member_container.as_deref(),
                         member_default_vis,
                         &next_scopes,
+                        &member_scope,
+                        type_idx,
                     );
                 }
                 "enum_member_declaration" => {
@@ -1805,6 +2585,7 @@ fn walk_type_decl<'a>(
                             };
                             ctx.raw_symbols.push(CsSymbol {
                                 key: ek,
+                                owner_type_symbol_idx: Some(type_idx),
                                 name: ename.clone(),
                                 container: member_container.clone(),
                                 qualified_name: format!("{type_path_with_arity}.{ename}"),
@@ -1823,6 +2604,7 @@ fn walk_type_decl<'a>(
                                 docstring: extract_doc_comment(ch, ctx.source),
                                 namespace_name: ns_opt.map(ToString::to_string),
                                 explicit_interface: None,
+                                explicit_interface_spec: None,
                                 modifiers: CsModifiers {
                                     visibility: CsVisibility::Public,
                                     is_static: true,
@@ -1834,6 +2616,8 @@ fn walk_type_decl<'a>(
                                 member_type: None,
                                 semantic_collision_detected: false,
                             });
+                            ctx.symbol_scope_prefixes
+                                .push(member_scope.in_scope_namespace_prefixes());
                             ctx.sig_candidates.push(SigCandidate {
                                 group_key: (
                                     member_container.clone(),
@@ -1852,7 +2636,8 @@ fn walk_type_decl<'a>(
                 | "destructor_declaration" => {
                     has_unsupported_members = true;
                     ctx.scope_barriers.push(CsScopeBarrier {
-                        enclosing_symbol: Some(key.to_canonical_string()),
+                        owner_symbol_idx: Some(type_idx),
+                        enclosing_symbol: None,
                         kind: ch.kind().to_string(),
                         bound_names: Vec::new(),
                         line: ch.start_position().row as u32 + 1,
@@ -1860,7 +2645,7 @@ fn walk_type_decl<'a>(
                 }
                 "preproc_if" | "preproc_elif" | "preproc_else" => {
                     has_conditional_members = true;
-                    record_conditional_region(ctx, ch, Some(key.to_canonical_string()));
+                    record_conditional_region(ctx, ch, Some(type_idx));
                 }
                 _ => {}
             }
@@ -1882,6 +2667,8 @@ fn walk_method_decl<'a>(
     container: Option<&str>,
     default_vis: CsVisibility,
     type_scopes: &[Vec<String>],
+    scope: &CsLexicalScope<'a>,
+    owner_type_symbol_idx: usize,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
@@ -1893,13 +2680,17 @@ fn walk_method_decl<'a>(
     let (mods, mod_nodes) = collect_modifiers(node, ctx.source, default_vis);
     let tparams = extract_type_params(node, ctx.source);
     let tp_names: Vec<String> = tparams.iter().map(|t| t.name.clone()).collect();
-    let explicit_iface = extract_explicit_interface(
+    let explicit_iface_spec = extract_explicit_interface(
         node,
         ctx.source,
         type_scopes,
         &tp_names,
-        ctx.has_local_system,
+        scope,
+        &ctx.type_index,
     );
+    let explicit_iface = explicit_iface_spec
+        .as_ref()
+        .map(|s| s.normalized_source.clone());
     let kind = if explicit_iface.is_some() {
         "explicit_interface_method"
     } else {
@@ -1911,7 +2702,8 @@ fn walk_method_decl<'a>(
         ctx.source,
         type_scopes,
         &tp_names,
-        ctx.has_local_system,
+        scope,
+        &ctx.type_index,
     );
     let return_type = node.child_by_field_name("returns").map(|rt| {
         build_type_spec(
@@ -1919,7 +2711,8 @@ fn walk_method_decl<'a>(
             ctx.source,
             type_scopes,
             &tp_names,
-            ctx.has_local_system,
+            scope,
+            &ctx.type_index,
         )
     });
     let is_params = params.iter().any(|p| p.is_params);
@@ -1959,12 +2752,11 @@ fn walk_method_decl<'a>(
         sig_hash: None,
     };
     let qname = format!("{owner_type_path}.{mname}");
-    if let Some(body) = node.child_by_field_name("body") {
-        scan_body_barriers(ctx, body, &key.to_canonical_string());
-    }
+    let sym_idx = ctx.raw_symbols.len();
 
     ctx.raw_symbols.push(CsSymbol {
         key,
+        owner_type_symbol_idx: Some(owner_type_symbol_idx),
         name: mname.clone(),
         container: container.map(ToString::to_string),
         qualified_name: qname,
@@ -1983,6 +2775,7 @@ fn walk_method_decl<'a>(
         docstring: extract_doc_comment(node, ctx.source),
         namespace_name: ns_opt.map(ToString::to_string),
         explicit_interface: explicit_iface.clone(),
+        explicit_interface_spec: explicit_iface_spec.clone(),
         modifiers: mods.clone(),
         type_params: tparams.clone(),
         type_meta: None,
@@ -1995,12 +2788,15 @@ fn walk_method_decl<'a>(
             has_body,
             method_generic_arity: tparams.len() as u8,
             explicit_interface: explicit_iface,
+            explicit_interface_spec: explicit_iface_spec,
             return_type,
             normalized_full_sig: full_sig.clone(),
         }),
         member_type: None,
         semantic_collision_detected: false,
     });
+    ctx.symbol_scope_prefixes
+        .push(scope.in_scope_namespace_prefixes());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             container.map(ToString::to_string),
@@ -2010,6 +2806,9 @@ fn walk_method_decl<'a>(
         always_hash: true,
         full_sig,
     });
+    if let Some(body) = node.child_by_field_name("body") {
+        scan_body_barriers(ctx, body, sym_idx);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2021,6 +2820,8 @@ fn walk_ctor_decl<'a>(
     container: Option<&str>,
     default_vis: CsVisibility,
     type_scopes: &[Vec<String>],
+    scope: &CsLexicalScope<'a>,
+    owner_type_symbol_idx: usize,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
@@ -2041,7 +2842,8 @@ fn walk_ctor_decl<'a>(
         ctx.source,
         type_scopes,
         &[],
-        ctx.has_local_system,
+        scope,
+        &ctx.type_index,
     );
     let is_params = params.iter().any(|p| p.is_params);
     let has_body = node.child_by_field_name("body").is_some();
@@ -2073,12 +2875,11 @@ fn walk_ctor_decl<'a>(
         kind: kind.to_string(),
         sig_hash: None,
     };
-    if let Some(body) = node.child_by_field_name("body") {
-        scan_body_barriers(ctx, body, &key.to_canonical_string());
-    }
+    let sym_idx = ctx.raw_symbols.len();
 
     ctx.raw_symbols.push(CsSymbol {
         key,
+        owner_type_symbol_idx: Some(owner_type_symbol_idx),
         name: cname.clone(),
         container: container.map(ToString::to_string),
         qualified_name: format!("{owner_type_path}.{cname}"),
@@ -2097,6 +2898,7 @@ fn walk_ctor_decl<'a>(
         docstring: extract_doc_comment(node, ctx.source),
         namespace_name: ns_opt.map(ToString::to_string),
         explicit_interface: None,
+        explicit_interface_spec: None,
         modifiers: mods.clone(),
         type_params: Vec::new(),
         type_meta: None,
@@ -2109,12 +2911,15 @@ fn walk_ctor_decl<'a>(
             has_body,
             method_generic_arity: 0,
             explicit_interface: None,
+            explicit_interface_spec: None,
             return_type: None,
             normalized_full_sig: full_sig.clone(),
         }),
         member_type: None,
         semantic_collision_detected: false,
     });
+    ctx.symbol_scope_prefixes
+        .push(scope.in_scope_namespace_prefixes());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             container.map(ToString::to_string),
@@ -2124,6 +2929,9 @@ fn walk_ctor_decl<'a>(
         always_hash: true,
         full_sig,
     });
+    if let Some(body) = node.child_by_field_name("body") {
+        scan_body_barriers(ctx, body, sym_idx);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2135,6 +2943,8 @@ fn walk_property_decl<'a>(
     container: Option<&str>,
     default_vis: CsVisibility,
     type_scopes: &[Vec<String>],
+    scope: &CsLexicalScope<'a>,
+    owner_type_symbol_idx: usize,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
@@ -2144,13 +2954,17 @@ fn walk_property_decl<'a>(
         return;
     }
     let (mods, mod_nodes) = collect_modifiers(node, ctx.source, default_vis);
-    let explicit_iface = extract_explicit_interface(
+    let explicit_iface_spec = extract_explicit_interface(
         node,
         ctx.source,
         type_scopes,
         &[],
-        ctx.has_local_system,
+        scope,
+        &ctx.type_index,
     );
+    let explicit_iface = explicit_iface_spec
+        .as_ref()
+        .map(|s| s.normalized_source.clone());
     let kind = if explicit_iface.is_some() {
         "explicit_interface_property"
     } else {
@@ -2158,7 +2972,7 @@ fn walk_property_decl<'a>(
     };
     let member_type = node
         .child_by_field_name("type")
-        .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], ctx.has_local_system));
+        .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], scope, &ctx.type_index));
 
     let has_err = has_csharp_parse_error_in_subtree_or_scope(node, &mod_nodes);
     let fp = if has_err {
@@ -2186,14 +3000,15 @@ fn walk_property_decl<'a>(
         kind: kind.to_string(),
         sig_hash: None,
     };
-    scan_body_barriers(ctx, node, &key.to_canonical_string());
     let full_sig = explicit_iface
         .as_ref()
         .map(|i| format!("iface:{i}"))
         .unwrap_or_else(|| pname.clone());
+    let sym_idx = ctx.raw_symbols.len();
 
     ctx.raw_symbols.push(CsSymbol {
         key,
+        owner_type_symbol_idx: Some(owner_type_symbol_idx),
         name: pname.clone(),
         container: container.map(ToString::to_string),
         qualified_name: format!("{owner_type_path}.{pname}"),
@@ -2212,6 +3027,7 @@ fn walk_property_decl<'a>(
         docstring: extract_doc_comment(node, ctx.source),
         namespace_name: ns_opt.map(ToString::to_string),
         explicit_interface: explicit_iface.clone(),
+        explicit_interface_spec: explicit_iface_spec,
         modifiers: mods,
         type_params: Vec::new(),
         type_meta: None,
@@ -2219,6 +3035,8 @@ fn walk_property_decl<'a>(
         member_type,
         semantic_collision_detected: false,
     });
+    ctx.symbol_scope_prefixes
+        .push(scope.in_scope_namespace_prefixes());
     ctx.sig_candidates.push(SigCandidate {
         group_key: (
             container.map(ToString::to_string),
@@ -2228,6 +3046,7 @@ fn walk_property_decl<'a>(
         always_hash: explicit_iface.is_some(),
         full_sig,
     });
+    scan_body_barriers(ctx, node, sym_idx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2239,15 +3058,21 @@ fn walk_event_decl<'a>(
     container: Option<&str>,
     default_vis: CsVisibility,
     type_scopes: &[Vec<String>],
+    scope: &CsLexicalScope<'a>,
+    owner_type_symbol_idx: usize,
 ) {
     let (mods, mod_nodes) = collect_modifiers(node, ctx.source, default_vis);
-    let explicit_iface = extract_explicit_interface(
+    let explicit_iface_spec = extract_explicit_interface(
         node,
         ctx.source,
         type_scopes,
         &[],
-        ctx.has_local_system,
+        scope,
+        &ctx.type_index,
     );
+    let explicit_iface = explicit_iface_spec
+        .as_ref()
+        .map(|s| s.normalized_source.clone());
     let kind = if explicit_iface.is_some() {
         "explicit_interface_event"
     } else {
@@ -2264,7 +3089,7 @@ fn walk_event_decl<'a>(
         }
         let member_type = node
             .child_by_field_name("type")
-            .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], ctx.has_local_system));
+            .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], scope, &ctx.type_index));
         let has_err = has_csharp_parse_error_in_subtree_or_scope(node, &mod_nodes);
         let fp = if has_err {
             None
@@ -2294,8 +3119,10 @@ fn walk_event_decl<'a>(
             .as_ref()
             .map(|i| format!("iface:{i}"))
             .unwrap_or_else(|| ename.clone());
+        let sym_idx = ctx.raw_symbols.len();
         ctx.raw_symbols.push(CsSymbol {
             key,
+            owner_type_symbol_idx: Some(owner_type_symbol_idx),
             name: ename.clone(),
             container: container.map(ToString::to_string),
             qualified_name: format!("{owner_type_path}.{ename}"),
@@ -2314,6 +3141,7 @@ fn walk_event_decl<'a>(
             docstring: extract_doc_comment(node, ctx.source),
             namespace_name: ns_opt.map(ToString::to_string),
             explicit_interface: explicit_iface.clone(),
+            explicit_interface_spec: explicit_iface_spec,
             modifiers: mods,
             type_params: Vec::new(),
             type_meta: None,
@@ -2321,6 +3149,8 @@ fn walk_event_decl<'a>(
             member_type,
             semantic_collision_detected: false,
         });
+        ctx.symbol_scope_prefixes
+            .push(scope.in_scope_namespace_prefixes());
         ctx.sig_candidates.push(SigCandidate {
             group_key: (
                 container.map(ToString::to_string),
@@ -2330,6 +3160,7 @@ fn walk_event_decl<'a>(
             always_hash: explicit_iface.is_some(),
             full_sig,
         });
+        scan_body_barriers(ctx, node, sym_idx);
         return;
     }
 
@@ -2340,7 +3171,7 @@ fn walk_event_decl<'a>(
     };
     let ftype_node = vdecl.child_by_field_name("type");
     let member_type = ftype_node
-        .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], ctx.has_local_system));
+        .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], scope, &ctx.type_index));
     let mut vc = vdecl.walk();
     for declor in vdecl.children(&mut vc) {
         if declor.kind() != "variable_declarator" {
@@ -2376,6 +3207,7 @@ fn walk_event_decl<'a>(
             )
             .ok()
         };
+        let sym_idx = ctx.raw_symbols.len();
         ctx.raw_symbols.push(CsSymbol {
             key: SymbolKey {
                 rel_path: ctx.rel_path.to_string(),
@@ -2384,6 +3216,7 @@ fn walk_event_decl<'a>(
                 kind: kind.to_string(),
                 sig_hash: None,
             },
+            owner_type_symbol_idx: Some(owner_type_symbol_idx),
             name: ename.clone(),
             container: container.map(ToString::to_string),
             qualified_name: format!("{owner_type_path}.{ename}"),
@@ -2402,6 +3235,7 @@ fn walk_event_decl<'a>(
             docstring: extract_doc_comment(node, ctx.source),
             namespace_name: ns_opt.map(ToString::to_string),
             explicit_interface: None,
+            explicit_interface_spec: None,
             modifiers: mods.clone(),
             type_params: Vec::new(),
             type_meta: None,
@@ -2409,6 +3243,8 @@ fn walk_event_decl<'a>(
             member_type: member_type.clone(),
             semantic_collision_detected: false,
         });
+        ctx.symbol_scope_prefixes
+            .push(scope.in_scope_namespace_prefixes());
         ctx.sig_candidates.push(SigCandidate {
             group_key: (
                 container.map(ToString::to_string),
@@ -2418,6 +3254,7 @@ fn walk_event_decl<'a>(
             always_hash: false,
             full_sig: ename,
         });
+        scan_body_barriers(ctx, declor, sym_idx);
     }
 }
 
@@ -2430,6 +3267,8 @@ fn walk_field_decl<'a>(
     container: Option<&str>,
     default_vis: CsVisibility,
     type_scopes: &[Vec<String>],
+    scope: &CsLexicalScope<'a>,
+    owner_type_symbol_idx: usize,
 ) {
     let (mods, mod_nodes) = collect_modifiers(node, ctx.source, default_vis);
     let mut cur = node.walk();
@@ -2438,7 +3277,7 @@ fn walk_field_decl<'a>(
     };
     let ftype_node = vdecl.child_by_field_name("type");
     let member_type = ftype_node
-        .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], ctx.has_local_system));
+        .map(|t| build_type_spec(t, ctx.source, type_scopes, &[], scope, &ctx.type_index));
     let mut vc = vdecl.walk();
     for declor in vdecl.children(&mut vc) {
         if declor.kind() != "variable_declarator" {
@@ -2474,6 +3313,7 @@ fn walk_field_decl<'a>(
             )
             .ok()
         };
+        let sym_idx = ctx.raw_symbols.len();
         ctx.raw_symbols.push(CsSymbol {
             key: SymbolKey {
                 rel_path: ctx.rel_path.to_string(),
@@ -2482,6 +3322,7 @@ fn walk_field_decl<'a>(
                 kind: "field".to_string(),
                 sig_hash: None,
             },
+            owner_type_symbol_idx: Some(owner_type_symbol_idx),
             name: fname.clone(),
             container: container.map(ToString::to_string),
             qualified_name: format!("{owner_type_path}.{fname}"),
@@ -2500,6 +3341,7 @@ fn walk_field_decl<'a>(
             docstring: extract_doc_comment(node, ctx.source),
             namespace_name: ns_opt.map(ToString::to_string),
             explicit_interface: None,
+            explicit_interface_spec: None,
             modifiers: mods.clone(),
             type_params: Vec::new(),
             type_meta: None,
@@ -2507,6 +3349,8 @@ fn walk_field_decl<'a>(
             member_type: member_type.clone(),
             semantic_collision_detected: false,
         });
+        ctx.symbol_scope_prefixes
+            .push(scope.in_scope_namespace_prefixes());
         ctx.sig_candidates.push(SigCandidate {
             group_key: (
                 container.map(ToString::to_string),
@@ -2516,10 +3360,16 @@ fn walk_field_decl<'a>(
             always_hash: false,
             full_sig: fname,
         });
+        scan_body_barriers(ctx, declor, sym_idx);
     }
 }
 
-fn walk_namespace_block<'a>(ctx: &mut ExtractCtx<'a>, node: Node<'a>, outer_ns: Option<&str>) {
+fn walk_namespace_block<'a>(
+    ctx: &mut ExtractCtx<'a>,
+    node: Node<'a>,
+    outer_ns: Option<&str>,
+    outer_scope: &CsLexicalScope<'a>,
+) {
     let seg = node
         .child_by_field_name("name")
         .map(|n| clean_text_no_comments(n, ctx.source).replace(' ', ""))
@@ -2538,17 +3388,21 @@ fn walk_namespace_block<'a>(ctx: &mut ExtractCtx<'a>, node: Node<'a>, outer_ns: 
     let Some(body) = node.child_by_field_name("body") else {
         return;
     };
+    let mut ns_scope = outer_scope.clone();
+    ns_scope.namespace_path = ns_arg.map(ToString::to_string);
+
     let mut cur = body.walk();
     for ch in body.children(&mut cur) {
         match ch.kind() {
             "using_directive" => {
-                ctx.usings.push(parse_using_directive(ch, ctx.source, ns_arg));
+                let u = collect_using_into_scope(ch, ctx.source, ns_arg, &mut ns_scope);
+                ctx.usings.push(u);
             }
             "extern_alias_directive" => {
                 ctx.has_extern_alias = true;
             }
             "namespace_declaration" => {
-                walk_namespace_block(ctx, ch, ns_arg);
+                walk_namespace_block(ctx, ch, ns_arg, &ns_scope);
             }
             "class_declaration"
             | "struct_declaration"
@@ -2556,7 +3410,7 @@ fn walk_namespace_block<'a>(ctx: &mut ExtractCtx<'a>, node: Node<'a>, outer_ns: 
             | "enum_declaration"
             | "record_declaration"
             | "delegate_declaration" => {
-                walk_type_decl(ctx, ch, ns_arg, &[], &[], false);
+                walk_type_decl(ctx, ch, ns_arg, &[], &[], &ns_scope, None, false);
             }
             "preproc_if" | "preproc_elif" | "preproc_else" => {
                 record_conditional_region(ctx, ch, None);
@@ -2566,20 +3420,61 @@ fn walk_namespace_block<'a>(ctx: &mut ExtractCtx<'a>, node: Node<'a>, outer_ns: 
     }
 }
 
-fn csharp_semantic_signatures_may_collide(a: &CsCallableMeta, b: &CsCallableMeta) -> bool {
-    if a.params.len() != b.params.len() {
-        return false;
-    }
-    if a.explicit_interface != b.explicit_interface
+fn csharp_semantic_signatures_may_collide(
+    a: &CsCallableMeta,
+    b: &CsCallableMeta,
+    prefixes_a: &[String],
+    prefixes_b: &[String],
+) -> bool {
+    if a.params.len() != b.params.len()
         || a.method_generic_arity != b.method_generic_arity
         || a.is_static_constructor != b.is_static_constructor
     {
         return false;
     }
+    let mut prefixes = prefixes_a.to_vec();
+    for p in prefixes_b {
+        if !prefixes.iter().any(|x| x == p) {
+            prefixes.push(p.clone());
+        }
+    }
+    let iface_match = match (&a.explicit_interface_spec, &b.explicit_interface_spec) {
+        (None, None) => true,
+        (Some(ia), Some(ib)) => {
+            shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &prefixes)
+        }
+        _ => false,
+    };
+    if !iface_match {
+        return false;
+    }
     a.params.iter().zip(b.params.iter()).all(|(pa, pb)| {
         pa.pass_mode.is_by_ref() == pb.pass_mode.is_by_ref()
-            && pa.ty.semantic_collision_norm == pb.ty.semantic_collision_norm
+            && shapes_may_collide(&pa.ty.collision_shape, &pb.ty.collision_shape, &prefixes)
     })
+}
+
+fn ensure_ordinal_sig_hash(
+    sym: &mut CsSymbol,
+    full_sig: &str,
+    ord_counts: &mut BTreeMap<(Option<String>, String, String, String), usize>,
+) {
+    if sym.key.has_ordinal_discriminator() {
+        return;
+    }
+    let base = sym.key.sig_hash.clone().unwrap_or_else(|| {
+        let h = blake3::hash(full_sig.as_bytes());
+        hex::encode(&h.as_bytes()[..8])
+    });
+    let map_key = (
+        sym.key.container.clone(),
+        sym.key.name.clone(),
+        sym.key.kind.clone(),
+        base.clone(),
+    );
+    let ord = ord_counts.entry(map_key).or_insert(0);
+    *ord += 1;
+    sym.key.sig_hash = Some(format!("{base}_{ord}"));
 }
 
 pub fn extract_csharp_file(rel_path: &str, source_bytes: &[u8]) -> CSharpFileExtraction {
@@ -2620,32 +3515,39 @@ pub fn extract_csharp_file_with_parser(
 
     let root = tree.root_node();
     let parse_error_count = count_parse_errors(root);
-    let has_local_system = has_local_system_decl(root, source_bytes);
+    let type_index = FileLocalTypeIndex::from_root(root, source_bytes);
 
     let mut ctx = ExtractCtx {
         rel_path: &norm_path,
         source: source_bytes,
         cursor: root.walk(),
         hash_buf: Vec::with_capacity(BOUNDED_HASH_BUF_CAP),
-        has_local_system,
+        type_index,
         usings: Vec::new(),
         has_extern_alias: false,
         has_top_level_statements: false,
         has_conditional_compilation: false,
         conditional_region_lines: Vec::new(),
         raw_symbols: Vec::new(),
+        symbol_scope_prefixes: Vec::new(),
         sig_candidates: Vec::new(),
         heritage: Vec::new(),
         scope_barriers: Vec::new(),
     };
 
+    let mut root_scope = CsLexicalScope::default();
     let mut file_ns: Option<String> = None;
     let mut rcur = root.walk();
     for ch in root.children(&mut rcur) {
         match ch.kind() {
             "using_directive" => {
-                ctx.usings
-                    .push(parse_using_directive(ch, source_bytes, file_ns.as_deref()));
+                let u = collect_using_into_scope(
+                    ch,
+                    source_bytes,
+                    file_ns.as_deref(),
+                    &mut root_scope,
+                );
+                ctx.usings.push(u);
             }
             "extern_alias_directive" => {
                 ctx.has_extern_alias = true;
@@ -2655,10 +3557,11 @@ pub fn extract_csharp_file_with_parser(
                     .child_by_field_name("name")
                     .map(|n| clean_text_no_comments(n, source_bytes).replace(' ', ""))
                     .filter(|s| !s.is_empty());
-                file_ns = ns;
+                file_ns = ns.clone();
+                root_scope.namespace_path = ns;
             }
             "namespace_declaration" => {
-                walk_namespace_block(&mut ctx, ch, file_ns.as_deref());
+                walk_namespace_block(&mut ctx, ch, file_ns.as_deref(), &root_scope);
             }
             "class_declaration"
             | "struct_declaration"
@@ -2666,11 +3569,21 @@ pub fn extract_csharp_file_with_parser(
             | "enum_declaration"
             | "record_declaration"
             | "delegate_declaration" => {
-                walk_type_decl(&mut ctx, ch, file_ns.as_deref(), &[], &[], false);
+                walk_type_decl(
+                    &mut ctx,
+                    ch,
+                    file_ns.as_deref(),
+                    &[],
+                    &[],
+                    &root_scope,
+                    None,
+                    false,
+                );
             }
             "global_statement" => {
                 ctx.has_top_level_statements = true;
                 ctx.scope_barriers.push(CsScopeBarrier {
+                    owner_symbol_idx: None,
                     enclosing_symbol: None,
                     kind: "global_statement".to_string(),
                     bound_names: Vec::new(),
@@ -2693,7 +3606,105 @@ pub fn extract_csharp_file_with_parser(
         }
     }
 
-    // 2. Conservative C# semantic signature-collision detection per (container, name, kind)
+    let mut ord_counts: BTreeMap<(Option<String>, String, String, String), usize> =
+        BTreeMap::new();
+
+    // 2. R04: Physical type declaration conflict classification & transitive member downgrade
+    let mut type_groups: BTreeMap<(Option<String>, String), Vec<usize>> = BTreeMap::new();
+    for (idx, sym) in ctx.raw_symbols.iter().enumerate() {
+        if sym.type_meta.is_some() {
+            type_groups
+                .entry((sym.container.clone(), sym.name.clone()))
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut conflicting_type_indices = BTreeSet::new();
+    for indices in type_groups.values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let first_tm = ctx.raw_symbols[indices[0]].type_meta.as_ref().unwrap();
+        let first_kind = first_tm.type_kind;
+        let first_file_local = first_tm.is_file_local;
+        let first_is_ref = ctx.raw_symbols[indices[0]].modifiers.is_ref;
+
+        let all_partial = indices.iter().all(|&i| {
+            let tm = ctx.raw_symbols[i].type_meta.as_ref().unwrap();
+            tm.is_partial && !matches!(tm.type_kind, CsTypeKind::Enum | CsTypeKind::Delegate)
+        });
+        let same_kind = indices
+            .iter()
+            .all(|&i| ctx.raw_symbols[i].type_meta.as_ref().unwrap().type_kind == first_kind);
+        let same_file_local = indices.iter().all(|&i| {
+            ctx.raw_symbols[i]
+                .type_meta
+                .as_ref()
+                .unwrap()
+                .is_file_local
+                == first_file_local
+        });
+        let same_ref_struct = !matches!(first_kind, CsTypeKind::Struct | CsTypeKind::RecordStruct)
+            || indices
+                .iter()
+                .all(|&i| ctx.raw_symbols[i].modifiers.is_ref == first_is_ref);
+        let explicit_vis: Vec<CsVisibility> = indices
+            .iter()
+            .filter(|&&i| ctx.raw_symbols[i].modifiers.has_explicit_visibility)
+            .map(|&i| ctx.raw_symbols[i].modifiers.visibility)
+            .collect();
+        let no_vis_conflict = explicit_vis.windows(2).all(|w| w[0] == w[1]);
+
+        let conflict = if all_partial
+            && same_kind
+            && same_file_local
+            && same_ref_struct
+            && no_vis_conflict
+        {
+            CsTypeDeclConflict::SameFileCompatiblePartial
+        } else if same_kind && !all_partial && same_file_local && same_ref_struct && no_vis_conflict
+        {
+            CsTypeDeclConflict::DuplicateNonPartial
+        } else {
+            CsTypeDeclConflict::IncompatibleDeclarationConflict
+        };
+
+        for &idx in indices {
+            if let Some(tm) = ctx.raw_symbols[idx].type_meta.as_mut() {
+                tm.decl_conflict = conflict;
+            }
+            ctx.raw_symbols[idx].identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
+            if conflict != CsTypeDeclConflict::SameFileCompatiblePartial {
+                ctx.raw_symbols[idx].semantic_collision_detected = true;
+                conflicting_type_indices.insert(idx);
+            }
+            let full_sig = ctx.sig_candidates[idx].full_sig.clone();
+            ensure_ordinal_sig_hash(&mut ctx.raw_symbols[idx], &full_sig, &mut ord_counts);
+        }
+    }
+
+    if !conflicting_type_indices.is_empty() {
+        let len = ctx.raw_symbols.len();
+        for idx in 0..len {
+            let mut cur_owner = ctx.raw_symbols[idx].owner_type_symbol_idx;
+            let mut has_conflicting_owner = false;
+            while let Some(o_idx) = cur_owner {
+                if conflicting_type_indices.contains(&o_idx) {
+                    has_conflicting_owner = true;
+                    break;
+                }
+                cur_owner = ctx.raw_symbols[o_idx].owner_type_symbol_idx;
+            }
+            if has_conflicting_owner {
+                ctx.raw_symbols[idx].semantic_collision_detected = true;
+                ctx.raw_symbols[idx].identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
+                let full_sig = ctx.sig_candidates[idx].full_sig.clone();
+                ensure_ordinal_sig_hash(&mut ctx.raw_symbols[idx], &full_sig, &mut ord_counts);
+            }
+        }
+    }
+
+    // 3. R02 + R03: Conservative C# semantic signature-collision detection for callables
     let mut callable_groups: BTreeMap<(Option<String>, String, String), Vec<usize>> =
         BTreeMap::new();
     for (idx, sym) in ctx.raw_symbols.iter().enumerate() {
@@ -2714,28 +3725,88 @@ pub fn extract_csharp_file_with_parser(
                 let ca = ctx.raw_symbols[indices[i]].callable.as_ref();
                 let cb = ctx.raw_symbols[indices[j]].callable.as_ref();
                 if let (Some(ca), Some(cb)) = (ca, cb) {
-                    if csharp_semantic_signatures_may_collide(ca, cb) {
+                    if csharp_semantic_signatures_may_collide(
+                        ca,
+                        cb,
+                        &ctx.symbol_scope_prefixes[indices[i]],
+                        &ctx.symbol_scope_prefixes[indices[j]],
+                    ) {
                         collides[i] = true;
                         collides[j] = true;
                     }
                 }
             }
         }
-        let mut base_counts: BTreeMap<String, usize> = BTreeMap::new();
         for (pos, &idx) in indices.iter().enumerate() {
             if !collides[pos] {
                 continue;
             }
             ctx.raw_symbols[idx].semantic_collision_detected = true;
             ctx.raw_symbols[idx].identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
-            if !ctx.raw_symbols[idx].key.has_ordinal_discriminator() {
-                if let Some(base) = ctx.raw_symbols[idx].key.sig_hash.clone() {
-                    let ord = base_counts.entry(base.clone()).or_insert(0);
-                    *ord += 1;
-                    ctx.raw_symbols[idx].key.sig_hash = Some(format!("{base}_{ord}"));
+            let full_sig = ctx.sig_candidates[idx].full_sig.clone();
+            ensure_ordinal_sig_hash(&mut ctx.raw_symbols[idx], &full_sig, &mut ord_counts);
+        }
+    }
+
+    // 4. R03: Explicit-interface property and event semantic collision detection
+    let mut exp_noncall_groups: BTreeMap<(Option<String>, String, String), Vec<usize>> =
+        BTreeMap::new();
+    for (idx, sym) in ctx.raw_symbols.iter().enumerate() {
+        if matches!(
+            sym.kind.as_str(),
+            "explicit_interface_property" | "explicit_interface_event"
+        ) {
+            exp_noncall_groups
+                .entry((sym.container.clone(), sym.name.clone(), sym.kind.clone()))
+                .or_default()
+                .push(idx);
+        }
+    }
+    for indices in exp_noncall_groups.values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let mut collides = vec![false; indices.len()];
+        for i in 0..indices.len() {
+            for j in (i + 1)..indices.len() {
+                if let (Some(ia), Some(ib)) = (
+                    ctx.raw_symbols[indices[i]].explicit_interface_spec.as_ref(),
+                    ctx.raw_symbols[indices[j]].explicit_interface_spec.as_ref(),
+                ) {
+                    let mut prefixes = ctx.symbol_scope_prefixes[indices[i]].clone();
+                    for p in &ctx.symbol_scope_prefixes[indices[j]] {
+                        if !prefixes.iter().any(|x| x == p) {
+                            prefixes.push(p.clone());
+                        }
+                    }
+                    if shapes_may_collide(&ia.collision_shape, &ib.collision_shape, &prefixes) {
+                        collides[i] = true;
+                        collides[j] = true;
+                    }
                 }
             }
         }
+        for (pos, &idx) in indices.iter().enumerate() {
+            if !collides[pos] {
+                continue;
+            }
+            ctx.raw_symbols[idx].semantic_collision_detected = true;
+            ctx.raw_symbols[idx].identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
+            let full_sig = ctx.sig_candidates[idx].full_sig.clone();
+            ensure_ordinal_sig_hash(&mut ctx.raw_symbols[idx], &full_sig, &mut ord_counts);
+        }
+    }
+
+    // 5. R01 & R04: Finalize physical barrier and heritage canonical owner keys AFTER all identity passes
+    for b in &mut ctx.scope_barriers {
+        b.enclosing_symbol = b
+            .owner_symbol_idx
+            .map(|i| ctx.raw_symbols[i].key.to_canonical_string());
+    }
+    for h in &mut ctx.heritage {
+        h.owner_canonical_key = ctx.raw_symbols[h.owner_symbol_idx]
+            .key
+            .to_canonical_string();
     }
 
     let parse_status = if parse_error_count == 0 {
@@ -2749,11 +3820,29 @@ pub fn extract_csharp_file_with_parser(
     let mut body_hasher = blake3::Hasher::new();
     body_hasher.update(norm_path.as_bytes());
     body_hasher.update(parse_status.as_str().as_bytes());
+    body_hasher.update(&parse_error_count.to_le_bytes());
     for sym in &ctx.raw_symbols {
         body_hasher.update(sym.key.to_canonical_string().as_bytes());
-        body_hasher.update(&[sym.has_parse_error as u8]);
+        body_hasher.update(&[
+            sym.owner_type_symbol_idx.is_some() as u8,
+            (sym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly) as u8,
+            sym.has_parse_error as u8,
+        ]);
+        if let Some(o_idx) = sym.owner_type_symbol_idx {
+            body_hasher.update(&(o_idx as u64).to_le_bytes());
+        }
         if let Some(fp) = &sym.fingerprint {
             body_hasher.update(fp.as_storage_string().as_bytes());
+        }
+    }
+    for b in &ctx.scope_barriers {
+        body_hasher.update(b.kind.as_bytes());
+        body_hasher.update(b.enclosing_symbol.as_deref().unwrap_or("").as_bytes());
+        if let Some(o_idx) = b.owner_symbol_idx {
+            body_hasher.update(&(o_idx as u64).to_le_bytes());
+        }
+        for bn in &b.bound_names {
+            body_hasher.update(bn.as_bytes());
         }
     }
     let body_fp = hex::encode(&body_hasher.finalize().as_bytes()[..16]);
@@ -2777,6 +3866,7 @@ pub fn extract_csharp_file_with_parser(
                 ts.is_predefined_ref_type as u8,
                 ts.contains_dynamic as u8,
                 ts.contains_nullable_annotation as u8,
+                (ts.identity_confidence == CsTypeIdentityConfidence::Proven) as u8,
             ],
         );
     };
@@ -2816,11 +3906,36 @@ pub fn extract_csharp_file_with_parser(
         );
     }
     for h in &ctx.heritage {
+        hash_frame(&mut res_hasher, b"her_oidx", &(h.owner_symbol_idx as u64).to_le_bytes());
+        hash_frame(&mut res_hasher, b"her_ckey", h.owner_canonical_key.as_bytes());
         hash_frame(&mut res_hasher, b"her_own", h.owner_logical_fqn.as_bytes());
         hash_frame(&mut res_hasher, b"her_tgt", h.target_type.as_bytes());
     }
+    for b in &ctx.scope_barriers {
+        hash_frame(&mut res_hasher, b"bar_kind", b.kind.as_bytes());
+        hash_frame(
+            &mut res_hasher,
+            b"bar_own",
+            b.enclosing_symbol.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(
+            &mut res_hasher,
+            b"bar_oidx",
+            &b.owner_symbol_idx.map_or(u64::MAX, |i| i as u64).to_le_bytes(),
+        );
+        for bn in &b.bound_names {
+            hash_frame(&mut res_hasher, b"bar_bn", bn.as_bytes());
+        }
+    }
     for sym in &ctx.raw_symbols {
         hash_frame(&mut res_hasher, b"sym_key", sym.key.to_canonical_string().as_bytes());
+        hash_frame(
+            &mut res_hasher,
+            b"sym_oidx",
+            &sym.owner_type_symbol_idx
+                .map_or(u64::MAX, |i| i as u64)
+                .to_le_bytes(),
+        );
         hash_frame(&mut res_hasher, b"sym_qname", sym.qualified_name.as_bytes());
         hash_frame(&mut res_hasher, b"sym_kind", sym.kind.as_bytes());
         hash_frame(
@@ -2839,6 +3954,7 @@ pub fn extract_csharp_file_with_parser(
                     CsVisibility::Private => 5,
                     CsVisibility::File => 6,
                 },
+                sym.modifiers.has_explicit_visibility as u8,
                 sym.modifiers.is_static as u8,
                 sym.modifiers.is_partial as u8,
                 sym.modifiers.is_abstract as u8,
@@ -2855,8 +3971,14 @@ pub fn extract_csharp_file_with_parser(
                 sym.modifiers.is_file_local as u8,
             ],
         );
+        for ann in &sym.modifiers.annotations {
+            hash_frame(&mut res_hasher, b"sym_ann", ann.as_bytes());
+        }
         if let Some(iface) = &sym.explicit_interface {
             hash_frame(&mut res_hasher, b"sym_iface", iface.as_bytes());
+        }
+        if let Some(ispec) = &sym.explicit_interface_spec {
+            hash_type_spec(&mut res_hasher, b"sym_ispec", ispec);
         }
         for tp in &sym.type_params {
             hash_frame(&mut res_hasher, b"tp_name", tp.name.as_bytes());
@@ -2875,15 +3997,33 @@ pub fn extract_csharp_file_with_parser(
                 &mut res_hasher,
                 b"tm_flags",
                 &[
+                    tm.type_kind as u8,
                     tm.generic_arity,
                     tm.is_partial as u8,
                     tm.is_file_local as u8,
                     tm.has_primary_constructor as u8,
                     tm.has_conditional_members as u8,
                     tm.has_unsupported_members as u8,
+                    tm.decl_conflict as u8,
                 ],
             );
             for p in &tm.primary_constructor_params {
+                hash_frame(
+                    &mut res_hasher,
+                    b"pc_pname",
+                    p.name.as_deref().unwrap_or("").as_bytes(),
+                );
+                hash_frame(
+                    &mut res_hasher,
+                    b"pc_pf",
+                    &[
+                        p.pass_mode as u8,
+                        p.is_params as u8,
+                        p.is_this_extension as u8,
+                        p.is_scoped as u8,
+                        p.has_default_value as u8,
+                    ],
+                );
                 hash_type_spec(&mut res_hasher, b"pc_p", &p.ty);
             }
         }
@@ -2902,6 +4042,11 @@ pub fn extract_csharp_file_with_parser(
                 ],
             );
             for p in &c.params {
+                hash_frame(
+                    &mut res_hasher,
+                    b"p_name",
+                    p.name.as_deref().unwrap_or("").as_bytes(),
+                );
                 hash_frame(
                     &mut res_hasher,
                     b"p_f",

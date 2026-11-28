@@ -1,7 +1,8 @@
 #![cfg(feature = "lang-csharp")]
 
 use jev_graph::csharp_lang::{
-    extract_csharp_file, CSharpParseStatus, CsPassMode, CsTypeKind, CsVisibility,
+    extract_csharp_file, CSharpParseStatus, CsPassMode, CsTypeDeclConflict,
+    CsTypeIdentityConfidence, CsTypeKind, CsVisibility,
 };
 use jev_graph::ir::IrIdentityStability;
 use jev_graph::lang_registry::{descriptor_for, LanguageId, LanguageSupportStatus};
@@ -491,16 +492,31 @@ fn p2b3_csa_plan_review_remediation_controls() {
         .collect();
     assert_eq!(host2_fs.len(), 2);
     for s in host2_fs {
+        // Top-level `public class System` shadows `global::System` too!
+        assert_eq!(s.identity_stability, IrIdentityStability::DurableCanonical);
+        assert!(!s.semantic_collision_detected);
+    }
+    let ns_glob = extract_csharp_file(
+        "NsGlob.cs",
+        b"namespace A { public class System { public class Int32 {} } public class Host3 { public void F(int x) {} public void F(global::System.Int32 x) {} } }\n",
+    );
+    let host3_fs: Vec<_> = ns_glob
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("A.Host3") && s.name == "F")
+        .collect();
+    assert_eq!(host3_fs.len(), 2);
+    for s in host3_fs {
         assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
         assert!(s.semantic_collision_detected);
     }
 
-    // 3. System.Nullable<int> & cross-namespace struct isolation
+    // 3. global::System.Nullable<int> proven equivalence & System.Nullable<int> physical preservation
     let n1 = extract_csharp_file("N1.cs", b"public class N { public void F(int? x) {} }\n");
-    let n2 = extract_csharp_file("N1.cs", b"public class N { public void F(System.Nullable<int> x) {} }\n");
+    let n2 = extract_csharp_file("N1.cs", b"public class N { public void F(global::System.Nullable<int> x) {} }\n");
     let n3 = extract_csharp_file(
         "N1.cs",
-        b"public class N { public void F(global::System.Nullable<System.Int32> x) {} }\n",
+        b"public class N { public void F(global::System.Nullable<global::System.Int32> x) {} }\n",
     );
     let nf1 = n1.symbols.iter().find(|s| s.name == "F").unwrap();
     let nf2 = n2.symbols.iter().find(|s| s.name == "F").unwrap();
@@ -515,6 +531,21 @@ fn p2b3_csa_plan_review_remediation_controls() {
     );
     assert_eq!(nf1.key, nf2.key);
     assert_eq!(nf2.key, nf3.key);
+
+    let n_unqual = extract_csharp_file(
+        "NU.cs",
+        b"public class NU { public void F(int? x) {} public void F(System.Nullable<int> x) {} }\n",
+    );
+    let nufs: Vec<_> = n_unqual.symbols.iter().filter(|s| s.name == "F").collect();
+    assert_eq!(nufs.len(), 2);
+    assert_eq!(
+        nufs[1].callable.as_ref().unwrap().params[0].ty.normalized_source,
+        "System.Nullable<int>"
+    );
+    for s in nufs {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+    }
 
     let n_distinct = extract_csharp_file(
         "ND.cs",
@@ -635,4 +666,618 @@ fn p2b3_csa_plan_review_remediation_controls() {
         assert_eq!(sym.identity_stability, IrIdentityStability::DurableCanonical);
         assert_eq!(sym.explicit_interface.as_deref(), Some(iface));
     }
+}
+
+#[test]
+fn p2b3_csa_r01_barrier_owner_finalized_identity() {
+    let src = b"\
+namespace Acme.R01;
+public interface IFoo { int Prop { get; } event System.Action Ev; }
+public class Host(int p0) : IFoo {
+    public Host(int x) {
+        int CtorLocal(int v) => v + x;
+        _ = CtorLocal(1);
+    }
+    public void M(int a) {
+        int L1() => a;
+        _ = L1();
+    }
+    public void M(string a) {
+        int L2() => a.Length;
+        _ = L2();
+    }
+    public void Collide(ref int x) {
+        int C1() => x;
+        _ = C1();
+    }
+    public void Collide(out int x) {
+        x = 0;
+        int C2() => 1;
+        _ = C2();
+    }
+    int IFoo.Prop {
+        get {
+            int PLocal() => 7;
+            return PLocal();
+        }
+    }
+    public event System.Action? EvField;
+    event System.Action IFoo.Ev {
+        add {
+            void OnAdd() {}
+            OnAdd();
+        }
+        remove {
+            System.Action lam = () => {};
+            lam();
+        }
+    }
+}
+public partial class Part(int a) {}
+public partial class Part(int b) {}
+";
+    let ext = extract_csharp_file("R01.cs", src);
+
+    // Every non-null barrier owner must resolve to its EXACT finalized physical symbol
+    for b in &ext.scope_barriers {
+        match b.owner_symbol_idx {
+            Some(idx) => {
+                let sym = &ext.symbols[idx];
+                assert_eq!(
+                    b.enclosing_symbol.as_deref(),
+                    Some(sym.key.to_canonical_string().as_str()),
+                    "barrier {:?} owner_symbol_idx={idx} must match finalized key",
+                    b.kind
+                );
+                assert!(
+                    sym.key.sig_hash.is_some()
+                        || !matches!(
+                            sym.kind.as_str(),
+                            "method"
+                                | "constructor"
+                                | "explicit_interface_method"
+                                | "explicit_interface_property"
+                                | "explicit_interface_event"
+                        ),
+                    "hashed symbol must already carry sig_hash in barrier enclosing_symbol"
+                );
+            }
+            None => assert!(b.enclosing_symbol.is_none()),
+        }
+    }
+
+    // Two overloads with independent local-function barriers L1 and L2
+    let ms: Vec<_> = ext.symbols.iter().enumerate().filter(|(_, s)| s.name == "M").collect();
+    assert_eq!(ms.len(), 2);
+    assert_ne!(ms[0].1.key, ms[1].1.key);
+    let b_l1 = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["L1".to_string()])
+        .unwrap();
+    let b_l2 = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["L2".to_string()])
+        .unwrap();
+    assert_eq!(b_l1.owner_symbol_idx, Some(ms[0].0));
+    assert_eq!(b_l2.owner_symbol_idx, Some(ms[1].0));
+
+    // Constructor requiring sig_hash
+    let (ctor_idx, ctor_sym) = ext
+        .symbols
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.kind == "constructor")
+        .unwrap();
+    assert!(ctor_sym.key.sig_hash.is_some());
+    let b_ctor = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["CtorLocal".to_string()])
+        .unwrap();
+    assert_eq!(b_ctor.owner_symbol_idx, Some(ctor_idx));
+
+    // Explicit-interface property requiring sig_hash
+    let (prop_idx, prop_sym) = ext
+        .symbols
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.kind == "explicit_interface_property")
+        .unwrap();
+    assert!(prop_sym.key.sig_hash.is_some());
+    let b_prop = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["PLocal".to_string()])
+        .unwrap();
+    assert_eq!(b_prop.owner_symbol_idx, Some(prop_idx));
+
+    // Custom event accessor barriers (OnAdd local function + remove lambda)
+    let (ev_idx, ev_sym) = ext
+        .symbols
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.kind == "explicit_interface_event")
+        .unwrap();
+    assert!(ev_sym.key.sig_hash.is_some());
+    let b_ev_add = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["OnAdd".to_string()])
+        .unwrap();
+    assert_eq!(b_ev_add.owner_symbol_idx, Some(ev_idx));
+    assert!(ext
+        .scope_barriers
+        .iter()
+        .any(|b| b.kind == "lambda_expression" && b.owner_symbol_idx == Some(ev_idx)));
+
+    // Collision-ordinalized callables (ref vs out)
+    let colls: Vec<_> = ext
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name == "Collide")
+        .collect();
+    assert_eq!(colls.len(), 2);
+    assert!(colls[0].1.key.has_ordinal_discriminator());
+    assert!(colls[1].1.key.has_ordinal_discriminator());
+    let b_c1 = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["C1".to_string()])
+        .unwrap();
+    let b_c2 = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["C2".to_string()])
+        .unwrap();
+    assert_eq!(b_c1.owner_symbol_idx, Some(colls[0].0));
+    assert_eq!(b_c2.owner_symbol_idx, Some(colls[1].0));
+
+    // Primary-constructor parameter barriers on ordinalized partial parts
+    let parts: Vec<_> = ext
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name == "Part")
+        .collect();
+    assert_eq!(parts.len(), 2);
+    assert!(parts[0].1.key.has_ordinal_discriminator());
+    assert!(parts[1].1.key.has_ordinal_discriminator());
+    let b_pa = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.kind == "primary_constructor_params" && b.bound_names == vec!["a".to_string()])
+        .unwrap();
+    let b_pb = ext
+        .scope_barriers
+        .iter()
+        .find(|b| b.kind == "primary_constructor_params" && b.bound_names == vec!["b".to_string()])
+        .unwrap();
+    assert_eq!(b_pa.owner_symbol_idx, Some(parts[0].0));
+    assert_eq!(b_pb.owner_symbol_idx, Some(parts[1].0));
+
+    // Ownerless top-level barriers remain None
+    let top_ext = extract_csharp_file("TopLevel.cs", &fixture_bytes("TopLevel.cs"));
+    assert!(top_ext
+        .scope_barriers
+        .iter()
+        .any(|b| b.kind == "global_statement" && b.owner_symbol_idx.is_none() && b.enclosing_symbol.is_none()));
+}
+
+#[test]
+fn p2b3_csa_r02_bounded_semantic_type_identity_and_conflicts() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    // 1. Owner's exact control: using Number = System.Int32;
+    let alias_coll = b"using Number = System.Int32;\nclass C {\n    void F(Number x) {}\n    void F(int x) {}\n}\n";
+    let ext_ac = extract_csharp_file("AliasColl.cs", alias_coll);
+    let ac_fs: Vec<_> = ext_ac.symbols.iter().filter(|s| s.name == "F").collect();
+    assert_eq!(ac_fs.len(), 2);
+    assert_eq!(
+        ac_fs[0].callable.as_ref().unwrap().params[0].ty.normalized_source,
+        "Number"
+    );
+    for s in ac_fs {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+        assert!(s.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("AliasColl.cs", alias_coll, Some(&s.key.to_canonical_string()))
+            .is_err());
+    }
+
+    // 2. Positive non-conflicting alias control
+    let ext_ok = extract_csharp_file(
+        "AliasOk.cs",
+        b"using Number = System.Int32;\nclass C { void F(Number x) {} void F(string x) {} }\n",
+    );
+    for s in ext_ok.symbols.iter().filter(|s| s.name == "F") {
+        assert_eq!(s.identity_stability, IrIdentityStability::DurableCanonical);
+        assert!(!s.semantic_collision_detected);
+    }
+
+    // 3. `using System;` makes bare `Int32` vs `int` an unresolved potential conflict
+    let ext_usys = extract_csharp_file(
+        "UsingSys.cs",
+        b"using System;\nclass C { void F(int x) {} void F(Int32 x) {} }\n",
+    );
+    let usys_fs: Vec<_> = ext_usys.symbols.iter().filter(|s| s.name == "F").collect();
+    assert_eq!(usys_fs.len(), 2);
+    assert_eq!(
+        usys_fs[0].callable.as_ref().unwrap().params[0].ty.identity_confidence,
+        CsTypeIdentityConfidence::Proven
+    );
+    assert_eq!(
+        usys_fs[1].callable.as_ref().unwrap().params[0].ty.identity_confidence,
+        CsTypeIdentityConfidence::UnresolvedContextual
+    );
+    for s in usys_fs {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+    }
+
+    // 4. Cross-namespace System shadowing isolation
+    let ext_ns = extract_csharp_file(
+        "NsShadow.cs",
+        b"namespace A { public class System { public class Int32 {} } public class HA { public void F(int x) {} public void F(System.Int32 x) {} } }\n\
+          namespace B { public class HB { public void F(int x) {} public void F(System.Int32 x) {} } }\n",
+    );
+    for s in ext_ns
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("A.HA") && s.name == "F")
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::DurableCanonical);
+    }
+    for s in ext_ns
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("B.HB") && s.name == "F")
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+    }
+
+    // 5. Proven global::System.Int32 vs unresolved System.Int32
+    let ext_gs = extract_csharp_file(
+        "GlobSys.cs",
+        b"class C { public void G(global::System.Int32 x) {} public void U(System.Int32 x) {} }\n",
+    );
+    let g_ty = &ext_gs
+        .symbols
+        .iter()
+        .find(|s| s.name == "G")
+        .unwrap()
+        .callable
+        .as_ref()
+        .unwrap()
+        .params[0]
+        .ty;
+    let u_ty = &ext_gs
+        .symbols
+        .iter()
+        .find(|s| s.name == "U")
+        .unwrap()
+        .callable
+        .as_ref()
+        .unwrap()
+        .params[0]
+        .ty;
+    assert_eq!(g_ty.normalized_source, "int");
+    assert_eq!(g_ty.identity_confidence, CsTypeIdentityConfidence::Proven);
+    assert_eq!(u_ty.normalized_source, "System.Int32");
+    assert_eq!(u_ty.identity_confidence, CsTypeIdentityConfidence::UnresolvedContextual);
+
+    // 6. In-scope namespace qualification conflicts vs distinct namespaces
+    let ext_nq = extract_csharp_file(
+        "NsQual.cs",
+        b"using Acme;\n\
+          class C1 { void F(Acme.Foo x) {} void F(Foo x) {} }\n\
+          class C2 { void F(global::Acme.Foo x) {} void F(Acme.Foo x) {} }\n\
+          class C3 { void F(NsA.Foo x) {} void F(NsB.Foo x) {} }\n",
+    );
+    for (c, exp_stab) in [
+        ("C1", IrIdentityStability::SnapshotOrdinalOnly),
+        ("C2", IrIdentityStability::SnapshotOrdinalOnly),
+        ("C3", IrIdentityStability::DurableCanonical),
+    ] {
+        for s in ext_nq
+            .symbols
+            .iter()
+            .filter(|s| s.container.as_deref() == Some(c) && s.name == "F")
+        {
+            assert_eq!(s.identity_stability, exp_stab, "failed for {c}");
+        }
+    }
+
+    // 7. Extern alias conflict vs distinct extern-aliased types
+    let ext_ea = extract_csharp_file(
+        "ExtAlias.cs",
+        b"extern alias ExtA;\n\
+          class C1 { void F(ExtA::Foo x) {} void F(Foo x) {} }\n\
+          class C2 { void F(ExtA::Foo x) {} void F(ExtA::Bar x) {} }\n",
+    );
+    assert!(ext_ea.has_extern_alias);
+    for s in ext_ea
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("C1") && s.name == "F")
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+    }
+    for s in ext_ea
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("C2") && s.name == "F")
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::DurableCanonical);
+    }
+
+    // 8. Scoped using alias does not leak across sibling namespaces
+    let ext_sib = extract_csharp_file(
+        "SibAlias.cs",
+        b"namespace N1 { using Num = int; }\nnamespace N2 { class C { void F(Num x) {} void F(int x) {} } }\n",
+    );
+    for s in ext_sib
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("N2.C") && s.name == "F")
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::DurableCanonical);
+    }
+}
+
+#[test]
+fn p2b3_csa_r03_explicit_interface_qualifier_collisions() {
+    let resolver = UnifiedSymbolResolver::new();
+    let src = b"\
+extern alias ExtA;
+extern alias ExtB;
+using Number = System.Int32;
+public class DistinctImpl : IA, IB, IRead<int>, IRead<string> {
+    void IA.Bar() {}
+    void IB.Bar() {}
+    int IA.Count => 1;
+    int IB.Count => 2;
+    event System.Action IA.Changed { add {} remove {} }
+    event System.Action IB.Changed { add {} remove {} }
+    void IRead<int>.Get(int x) {}
+    void IRead<string>.Get(string x) {}
+}
+public class DynIfaceImpl {
+    void IRead<object>.Get(int x) {}
+    void IRead<dynamic>.Get(int x) {}
+    int IRead<object>.Val => 1;
+    int IRead<dynamic>.Val => 2;
+    event System.Action IRead<object>.Ev { add {} remove {} }
+    event System.Action IRead<dynamic>.Ev { add {} remove {} }
+}
+public class AliasIfaceImpl {
+    void IRead<int>.Get(int x) {}
+    void IRead<global::System.Int32>.Get(int x) {}
+    int IRead<Number>.Val => 1;
+    int IRead<int>.Val => 2;
+    event System.Action IRead<System.Int32>.Ev { add {} remove {} }
+    event System.Action IRead<int>.Ev { add {} remove {} }
+}
+public class ExtAliasIfaceImpl {
+    void ExtA::IA.Bar() {}
+    void IA.Bar() {}
+    int ExtA::IA.Count => 1;
+    int ExtB::IA.Count => 2;
+    event System.Action ExtA::IA.Ev { add {} remove {} }
+    event System.Action IA.Ev { add {} remove {} }
+}
+";
+    let ext = extract_csharp_file("R03.cs", src);
+
+    // Distinct interfaces stay DurableCanonical
+    for s in ext
+        .symbols
+        .iter()
+        .filter(|s| s.container.as_deref() == Some("DistinctImpl"))
+    {
+        assert_eq!(s.identity_stability, IrIdentityStability::DurableCanonical);
+        assert!(!s.semantic_collision_detected);
+    }
+
+    // All colliding explicit-interface methods, properties, and events must downgrade and reject anchors
+    for cont in ["DynIfaceImpl", "AliasIfaceImpl", "ExtAliasIfaceImpl"] {
+        let members: Vec<_> = ext
+            .symbols
+            .iter()
+            .filter(|s| s.container.as_deref() == Some(cont))
+            .collect();
+        assert_eq!(members.len(), 6, "expected 6 members in {cont}");
+        for m in members {
+            assert_eq!(
+                m.identity_stability,
+                IrIdentityStability::SnapshotOrdinalOnly,
+                "{cont}.{} ({}) must downgrade",
+                m.name,
+                m.kind
+            );
+            assert!(m.semantic_collision_detected);
+            assert!(m.key.has_ordinal_discriminator());
+            assert!(resolver
+                .build_anchor_from_bytes("R03.cs", src, Some(&m.key.to_canonical_string()))
+                .is_err());
+        }
+    }
+
+    // Physical qualifier spelling preserved separately from semantic_collision_norm
+    let num_val = ext
+        .symbols
+        .iter()
+        .find(|s| {
+            s.container.as_deref() == Some("AliasIfaceImpl")
+                && s.name == "Val"
+                && s.explicit_interface.as_deref() == Some("IRead<Number>")
+        })
+        .unwrap();
+    assert_eq!(
+        num_val
+            .explicit_interface_spec
+            .as_ref()
+            .unwrap()
+            .semantic_collision_norm,
+        "IRead<int>"
+    );
+}
+
+#[test]
+fn p2b3_csa_r04_physical_declaration_ownership_and_conflicts() {
+    let resolver = UnifiedSymbolResolver::new();
+
+    // 1. Two compatible same-file partial declarations
+    let partial_src = b"\
+namespace P;
+public partial class W : IA {
+    public void A() { int L1() => 1; _ = L1(); }
+    public void Dup() {}
+}
+partial class W : IB {
+    public void B() { int L2() => 2; _ = L2(); }
+    public void Dup() {}
+}
+";
+    let pext = extract_csharp_file("Partial.cs", partial_src);
+    let w_parts: Vec<_> = pext
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name == "W")
+        .collect();
+    assert_eq!(w_parts.len(), 2);
+    let (p1_idx, p1) = w_parts[0];
+    let (p2_idx, p2) = w_parts[1];
+    assert_eq!(
+        p1.type_meta.as_ref().unwrap().decl_conflict,
+        CsTypeDeclConflict::SameFileCompatiblePartial
+    );
+    assert_eq!(
+        p2.type_meta.as_ref().unwrap().decl_conflict,
+        CsTypeDeclConflict::SameFileCompatiblePartial
+    );
+    assert_eq!(p1.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+    assert_eq!(p2.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+    assert_ne!(p1.key, p2.key);
+    assert!(resolver
+        .build_anchor_from_bytes("Partial.cs", partial_src, Some(&p1.key.to_canonical_string()))
+        .is_err());
+
+    let (a_idx, a_sym) = pext.symbols.iter().enumerate().find(|(_, s)| s.name == "A").unwrap();
+    let (b_idx, b_sym) = pext.symbols.iter().enumerate().find(|(_, s)| s.name == "B").unwrap();
+    assert_eq!(a_sym.owner_type_symbol_idx, Some(p1_idx));
+    assert_eq!(b_sym.owner_type_symbol_idx, Some(p2_idx));
+    assert_eq!(a_sym.identity_stability, IrIdentityStability::DurableCanonical);
+    assert_eq!(b_sym.identity_stability, IrIdentityStability::DurableCanonical);
+    assert!(p1.decl_start_byte <= a_sym.decl_start_byte && a_sym.decl_end_byte <= p1.decl_end_byte);
+    assert!(p2.decl_start_byte <= b_sym.decl_start_byte && b_sym.decl_end_byte <= p2.decl_end_byte);
+
+    let dups: Vec<_> = pext.symbols.iter().filter(|s| s.name == "Dup").collect();
+    assert_eq!(dups.len(), 2);
+    assert_eq!(dups[0].owner_type_symbol_idx, Some(p1_idx));
+    assert_eq!(dups[1].owner_type_symbol_idx, Some(p2_idx));
+    assert_eq!(dups[0].identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+    assert_eq!(dups[1].identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+
+    assert_eq!(pext.heritage[0].owner_symbol_idx, p1_idx);
+    assert_eq!(pext.heritage[0].owner_canonical_key, p1.key.to_canonical_string());
+    assert_eq!(pext.heritage[1].owner_symbol_idx, p2_idx);
+    assert_eq!(pext.heritage[1].owner_canonical_key, p2.key.to_canonical_string());
+
+    let bl1 = pext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["L1".to_string()])
+        .unwrap();
+    let bl2 = pext
+        .scope_barriers
+        .iter()
+        .find(|b| b.bound_names == vec!["L2".to_string()])
+        .unwrap();
+    assert_eq!(bl1.owner_symbol_idx, Some(a_idx));
+    assert_eq!(bl2.owner_symbol_idx, Some(b_idx));
+
+    // 2. Duplicate non-partial declarations downgrade both types AND their members
+    let dup_non_partial = b"namespace P; public class W { public void A() {} } public class W { public void B() {} }\n";
+    let dnp = extract_csharp_file("DupNP.cs", dup_non_partial);
+    for s in &dnp.symbols {
+        assert_eq!(s.identity_stability, IrIdentityStability::SnapshotOrdinalOnly);
+        assert!(s.semantic_collision_detected);
+        assert!(s.key.has_ordinal_discriminator());
+        assert!(resolver
+            .build_anchor_from_bytes("DupNP.cs", dup_non_partial, Some(&s.key.to_canonical_string()))
+            .is_err());
+    }
+    for s in dnp.symbols.iter().filter(|s| s.name == "W") {
+        assert_eq!(
+            s.type_meta.as_ref().unwrap().decl_conflict,
+            CsTypeDeclConflict::DuplicateNonPartial
+        );
+    }
+
+    // 3. Incompatible declaration kinds and conflicting type metadata
+    for (fname, code) in [
+        ("KindMismatch.cs", b"public class W { public void A() {} } public struct W { public void B() {} }\n".as_slice()),
+        ("RecMismatch.cs", b"public partial record class W { public void A() {} } public partial record struct W { public void B() {} }\n".as_slice()),
+        ("FileMismatch.cs", b"file partial class W { public void A() {} } public partial class W { public void B() {} }\n".as_slice()),
+        ("VisMismatch.cs", b"public partial class W { public void A() {} } internal partial class W { public void B() {} }\n".as_slice()),
+    ] {
+        let ext = extract_csharp_file(fname, code);
+        for w in ext.symbols.iter().filter(|s| s.name == "W") {
+            assert_eq!(
+                w.type_meta.as_ref().unwrap().decl_conflict,
+                CsTypeDeclConflict::IncompatibleDeclarationConflict,
+                "expected IncompatibleDeclarationConflict in {fname}"
+            );
+        }
+        for s in &ext.symbols {
+            assert_eq!(
+                s.identity_stability,
+                IrIdentityStability::SnapshotOrdinalOnly,
+                "{fname}::{} must downgrade",
+                s.name
+            );
+            assert!(s.semantic_collision_detected);
+            assert!(s.key.has_ordinal_discriminator());
+            assert!(resolver
+                .build_anchor_from_bytes(fname, code, Some(&s.key.to_canonical_string()))
+                .is_err());
+        }
+    }
+}
+
+#[test]
+fn p2b3_csa_fingerprint_completeness_controls() {
+    let base = b"namespace P;\npublic class Svc(int alpha) {\n    public void Run(int x) {\n        int LocalA() => x;\n        _ = LocalA();\n    }\n    public event System.Action Ev { add { void OnA() {} OnA(); } remove {} }\n}\n";
+    let with_comments = b"// leading comment\nnamespace P;\n\npublic class Svc(int alpha) {\n    // inside comment\n    public void Run(int x) {\n        int LocalA() => x;\n        _ = LocalA();\n    }\n    public event System.Action Ev { add { void OnA() {} OnA(); } remove {} }\n}\n";
+    let pctor_renamed = b"namespace P;\npublic class Svc(int beta) {\n    public void Run(int x) {\n        int LocalA() => x;\n        _ = LocalA();\n    }\n    public event System.Action Ev { add { void OnA() {} OnA(); } remove {} }\n}\n";
+    let param_renamed = b"namespace P;\npublic class Svc(int alpha) {\n    public void Run(int y) {\n        int LocalA() => y;\n        _ = LocalA();\n    }\n    public event System.Action Ev { add { void OnA() {} OnA(); } remove {} }\n}\n";
+    let barrier_renamed = b"namespace P;\npublic class Svc(int alpha) {\n    public void Run(int x) {\n        int LocalB() => x;\n        _ = LocalB();\n    }\n    public event System.Action Ev { add { void OnA() {} OnA(); } remove {} }\n}\n";
+    let event_barrier_renamed = b"namespace P;\npublic class Svc(int alpha) {\n    public void Run(int x) {\n        int LocalA() => x;\n        _ = LocalA();\n    }\n    public event System.Action Ev { add { void OnB() {} OnB(); } remove {} }\n}\n";
+
+    let eb = extract_csharp_file("Svc.cs", base);
+    let ec = extract_csharp_file("Svc.cs", with_comments);
+    let ep = extract_csharp_file("Svc.cs", pctor_renamed);
+    let em = extract_csharp_file("Svc.cs", param_renamed);
+    let ebar = extract_csharp_file("Svc.cs", barrier_renamed);
+    let eev = extract_csharp_file("Svc.cs", event_barrier_renamed);
+
+    // Pure comment/blank-line edits keep both body_fp and resolution_fp invariant
+    assert_eq!(eb.body_fp, ec.body_fp);
+    assert_eq!(eb.resolution_fp, ec.resolution_fp);
+
+    // Metadata changes invalidate resolution_fp
+    assert_ne!(eb.resolution_fp, ep.resolution_fp);
+    assert_ne!(eb.resolution_fp, em.resolution_fp);
+    assert_ne!(eb.resolution_fp, ebar.resolution_fp);
+    assert_ne!(eb.resolution_fp, eev.resolution_fp);
+
+    // Barrier changes also invalidate body_fp
+    assert_ne!(eb.body_fp, ebar.body_fp);
+    assert_ne!(eb.body_fp, eev.body_fp);
 }
