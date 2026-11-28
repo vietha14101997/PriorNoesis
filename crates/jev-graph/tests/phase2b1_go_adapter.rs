@@ -3112,3 +3112,316 @@ func UseIso() {
         assert!(!inc.graph().edges.iter().any(|e| e.dst == "iso/use.go::Item#struct"));
     }
 }
+
+#[test]
+fn ckpt2b1_p07_file_module_source_attribution_and_invalidation_controls() {
+    let manifests = BTreeMap::from([(
+        "go.mod".to_string(),
+        b"module example.com/p07\n\ngo 1.22\n".to_vec(),
+    )]);
+    let mut sources = BTreeMap::from([
+        (
+            "lib/lib.go".to_string(),
+            b"// Copyright header\n//go:build linux || !linux\n\npackage lib\n\nfunc Helper() int { return 1 }\n".to_vec(),
+        ),
+        (
+            "app/app.go".to_string(),
+            b"package /* multiline */\napp\n\nimport \"example.com/p07/lib\"\n\nfunc Run() int { return lib.Helper() }\n".to_vec(),
+        ),
+        (
+            "partial/p.go".to_string(),
+            b"// leading\n\n// comment\npackage partial\n\nfunc Broken( {\n".to_vec(),
+        ),
+        (
+            "bad/fail.go".to_string(),
+            b"{{{{ invalid go syntax".to_vec(),
+        ),
+        (
+            "approx/a.go".to_string(),
+            b"// leading\npackage approx\nimport \"example.com/p07/missing\"\nfunc ApproxFn() {}\n".to_vec(),
+        ),
+        (
+            "approx_use/u.go".to_string(),
+            b"package approx_use\nimport \"example.com/p07/approx\"\nfunc Use() { approx.ApproxFn() }\n".to_vec(),
+        ),
+    ]);
+
+    let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+    let g = inc.graph();
+    let node = |k: &str| g.nodes.get(k).unwrap();
+
+    assert_eq!(node("lib/lib.go::<module>#module").start_line, 4);
+    assert_eq!(node("lib/lib.go::<module>#module").end_line, 4);
+    assert_eq!(node("lib/lib.go::<module>#module").module_name, "lib");
+    assert!(node("lib/lib.go::<module>#module").ast_v2_fp.is_none());
+
+    assert_eq!(node("app/app.go::<module>#module").start_line, 1);
+    assert_eq!(node("app/app.go::<module>#module").end_line, 2);
+
+    assert_eq!(node("partial/p.go::<module>#module").start_line, 4);
+    assert_eq!(node("partial/p.go::<module>#module").end_line, 4);
+
+    assert_eq!(node("bad/fail.go::<module>#module").start_line, 1);
+    assert_eq!(node("bad/fail.go::<module>#module").end_line, 1);
+
+    // Complete-file negative control: shifting package line in Complete lib/lib.go does NOT re-resolve app/app.go
+    let updated_lib = b"// Copyright header\n// extra comment\n\n//go:build linux || !linux\n\npackage lib\n\nfunc Helper() int { return 1 }\n".to_vec();
+    sources.insert("lib/lib.go".to_string(), updated_lib.clone());
+    let rep_complete = inc
+        .apply_changes(
+            &BTreeMap::from([("lib/lib.go".to_string(), updated_lib)]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(!rep_complete.reresolved_files.contains("app/app.go"));
+    assert_eq!(
+        inc.graph()
+            .nodes
+            .get("lib/lib.go::<module>#module")
+            .unwrap()
+            .start_line,
+        6
+    );
+    assert_eq!(
+        inc.graph(),
+        GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests)
+            .unwrap()
+            .graph()
+    );
+
+    // P06 approximate-file preservation: shifting package line in ConservativeApproximate approx/a.go DOES invalidate approx_use/u.go
+    let updated_approx = b"// leading\n// shifted\n\npackage approx\nimport \"example.com/p07/missing\"\nfunc ApproxFn() {}\n".to_vec();
+    sources.insert("approx/a.go".to_string(), updated_approx.clone());
+    let rep_approx = inc
+        .apply_changes(
+            &BTreeMap::from([("approx/a.go".to_string(), updated_approx)]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(rep_approx.conservative_fallback_triggered);
+    assert!(rep_approx.reresolved_files.contains("approx_use/u.go"));
+    assert_eq!(
+        inc.graph(),
+        GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests)
+            .unwrap()
+            .graph()
+    );
+}
+
+#[test]
+fn ckpt2b1_p08_go_provenance_classification_controls() {
+    let manifests = BTreeMap::from([(
+        "go.mod".to_string(),
+        b"module example.com/p08\n\ngo 1.22\n".to_vec(),
+    )]);
+    let sources = BTreeMap::from([
+        ("dot/dot.go".to_string(), b"package dot\nfunc DotFn() {}\n".to_vec()),
+        (
+            "app/app.go".to_string(),
+            br#"package app
+import . "example.com/p08/dot"
+
+type Base struct{}
+func (Base) Promoted() {}
+
+type Other struct{}
+func (Other) OtherMethod() {}
+
+type Svc struct { Base }
+func NewSvc() Svc { return Svc{} }
+func (Svc) Direct() {}
+
+func (s Svc) Run() {
+    DotFn()
+    s.Direct()
+    s.Promoted()
+    NewSvc().Direct()
+    if true {
+        s := Other{}
+        s.OtherMethod()
+    }
+}
+"#.to_vec(),
+        ),
+    ]);
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    for (rel, bytes) in &sources {
+        let p = ws.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, bytes).unwrap();
+    }
+    for (rel, bytes) in &manifests {
+        fs::write(ws.join(rel), bytes).unwrap();
+    }
+
+    let cold = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+    let g = cold.graph();
+
+    // Dot-import ImportsFrom has ExplicitImportModule (Extracted)
+    assert!(g.edges.iter().any(|e| {
+        e.src == "app/app.go::<module>#module"
+            && e.dst == "dot/dot.go::<module>#module"
+            && e.relation == RelationKind::ImportsFrom
+            && e.confidence == Confidence::Extracted
+            && e.provenance.kind == EdgeProvenanceKind::ExplicitImportModule
+    }));
+    // Dot-imported symbol call keeps WildcardImportResolution (Inferred) & file stays approximate
+    assert!(g.edges.iter().any(|e| {
+        e.src == "app/app.go::Svc.Run#method"
+            && e.dst == "dot/dot.go::DotFn#function"
+            && e.relation == RelationKind::Calls
+            && e.confidence == Confidence::Inferred
+            && e.provenance.kind == EdgeProvenanceKind::WildcardImportResolution
+    }));
+    assert!(g.files["app/app.go"].has_wildcard_import);
+    assert_eq!(g.files["app/app.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+
+    // Self-receiver direct call & shadowed local receiver call -> TypeAnnotationMethodDispatch (Inferred)
+    for dst in ["app/app.go::Svc.Direct#method", "app/app.go::Other.OtherMethod#method"] {
+        assert!(g.edges.iter().any(|e| {
+            e.src == "app/app.go::Svc.Run#method"
+                && e.dst == dst
+                && e.relation == RelationKind::Calls
+                && e.confidence == Confidence::Inferred
+                && e.provenance.kind == EdgeProvenanceKind::TypeAnnotationMethodDispatch
+        }));
+    }
+    // Promoted & direct-return dispatch preserved
+    assert!(g.edges.iter().any(|e| {
+        e.src == "app/app.go::Svc.Run#method"
+            && e.dst == "app/app.go::Base.Promoted#method"
+            && e.provenance.kind == EdgeProvenanceKind::InheritedMethodDispatch
+            && e.confidence == Confidence::Inferred
+    }));
+    assert!(g.edges.iter().any(|e| {
+        e.src == "app/app.go::Svc.Run#method"
+            && e.dst == "app/app.go::Svc.Direct#method"
+            && e.provenance.kind == EdgeProvenanceKind::ReturnTypeMethodDispatch
+            && e.confidence == Confidence::Inferred
+    }));
+    assert!(!g.edges.iter().any(|e| e.provenance.kind == EdgeProvenanceKind::SelfDirectMethodCall));
+
+    // Hydrated publish + CSR view equivalence
+    let scan_opts = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..ScanOptions::default() };
+    let pub1 = GraphPublisher::publish_worktree_with_full_options(
+        &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+        scan_opts, CachePolicy::Enabled, jev_storage::IrCacheLimits::default(), CommunityPolicy::default(),
+    ).unwrap();
+    assert_eq!(pub1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+    assert_eq!(pub1.cache_stats.write_status, CacheWriteStatus::Written);
+    fs::write(ws.join("dot/dot.go"), b"package dot\n// trigger incremental cache hit\nfunc DotFn() {}\n").unwrap();
+    let pub2 = GraphPublisher::publish_worktree_with_full_options(
+        &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+        scan_opts, CachePolicy::Enabled, jev_storage::IrCacheLimits::default(), CommunityPolicy::default(),
+    ).unwrap();
+    assert_eq!(pub2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let m2 = match &pub2.outcome {
+        PublishOutcome::Published { manifest, .. } => manifest,
+        _ => panic!("expected Published"),
+    };
+    let view = OwnedCsrView::open_for_manifest(&layout, m2).unwrap();
+    let run_n = view.lookup_symbol("app/app.go::Svc.Run#method").unwrap();
+    let direct_n = view.lookup_symbol("app/app.go::Svc.Direct#method").unwrap();
+    assert!(view
+        .outgoing_edges(run_n.id)
+        .iter()
+        .any(|e| e.dst == direct_n.id && e.relation == RelationKind::Calls));
+}
+
+#[test]
+fn ckpt2b1_p09_workspace_config_completeness_and_isolation_controls() {
+    // 1. Duplicate enrolled main-module roots + standalone & unrelated workspace isolation
+    let manifests = BTreeMap::from([
+        ("ws/go.work".to_string(), b"go 1.22\nuse ./dup_a\nuse ./dup_b\nuse ./member_c\n".to_vec()),
+        ("ws/dup_a/go.mod".to_string(), b"module example.com/dup\n".to_vec()),
+        ("ws/dup_b/go.mod".to_string(), b"module example.com/dup\n".to_vec()),
+        ("ws/member_c/go.mod".to_string(), b"module example.com/member_c\n".to_vec()),
+        ("standalone/go.mod".to_string(), b"module example.com/standalone\n".to_vec()),
+        ("ws2/go.work".to_string(), b"go 1.22\nuse ./ok\n".to_vec()),
+        ("ws2/ok/go.mod".to_string(), b"module example.com/ok\n".to_vec()),
+    ]);
+    let sources = BTreeMap::from([
+        ("ws/dup_a/pkg/a.go".to_string(), b"package pkg\nfunc A() {}\n".to_vec()),
+        ("ws/dup_b/pkg/b.go".to_string(), b"package pkg\nfunc B() {}\n".to_vec()),
+        // Non-importing enrolled member must still be ConservativeApproximate
+        ("ws/member_c/c.go".to_string(), b"package member_c\nimport \"example.com/dup/pkg\"\nfunc C() { pkg.A() }\n".to_vec()),
+        ("ws/dup_a/noimp.go".to_string(), b"package dup_a\nfunc NoImp() {}\n".to_vec()),
+        ("standalone/st.go".to_string(), b"package standalone\nfunc St() {}\n".to_vec()),
+        ("ws2/ok/ok.go".to_string(), b"package ok\nfunc Ok() {}\n".to_vec()),
+    ]);
+    let b = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+    let g = b.graph();
+    assert_eq!(g.files["ws/dup_a/noimp.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+    assert_eq!(g.files["ws/dup_b/pkg/b.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+    assert_eq!(g.files["ws/member_c/c.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+    assert_eq!(g.files["standalone/st.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+    assert_eq!(g.files["ws2/ok/ok.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "ws/member_c/c.go"
+            && u.raw_target == "example.com/dup/pkg"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+    assert!(!g.unresolved_references.iter().any(|u| {
+        u.file == "ws/member_c/c.go"
+            && u.raw_target == "example.com/dup/pkg"
+            && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+    }));
+
+    // 2. Publish cache hit + go.work override resolving contradictory replace conflict
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_cfg");
+    let graphs = tmp.path().join("graphs");
+    let cfg_mans = BTreeMap::from([
+        ("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./mod_b\n".to_vec()),
+        ("mod_a/go.mod".to_string(), b"module example.com/mod_a\nreplace example.com/shared => ../shared_a\n".to_vec()),
+        ("mod_b/go.mod".to_string(), b"module example.com/mod_b\nreplace example.com/shared => ../shared_b\n".to_vec()),
+        ("shared_a/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+        ("shared_b/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+    ]);
+    let cfg_srcs = BTreeMap::from([
+        ("mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared\"\nfunc A() { _ = shared.Val }\n".to_vec()),
+        ("mod_b/b.go".to_string(), b"package b\nfunc B() {}\n".to_vec()),
+        ("shared_a/s.go".to_string(), b"package shared\nconst Val = 1\n".to_vec()),
+        ("shared_b/s.go".to_string(), b"package shared\nconst Val = 2\n".to_vec()),
+    ]);
+    for (rel, bytes) in cfg_srcs.iter().chain(cfg_mans.iter()) {
+        let p = ws.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, bytes).unwrap();
+    }
+    let scan_opts = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..ScanOptions::default() };
+    let p1 = GraphPublisher::publish_worktree_with_full_options(
+        &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+        scan_opts, CachePolicy::Enabled, jev_storage::IrCacheLimits::default(), CommunityPolicy::default(),
+    ).unwrap();
+    assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+    assert_eq!(p1.cache_stats.write_status, CacheWriteStatus::Written);
+
+    let resolved_work = b"go 1.22\nuse ./mod_a\nuse ./mod_b\nreplace example.com/shared => ./shared_a\n".to_vec();
+    fs::write(ws.join("go.work"), &resolved_work).unwrap();
+    let p3 = GraphPublisher::publish_worktree_with_full_options(
+        &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+        scan_opts, CachePolicy::Enabled, jev_storage::IrCacheLimits::default(), CommunityPolicy::default(),
+    ).unwrap();
+    assert_eq!(p3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let m3 = match &p3.outcome {
+        PublishOutcome::Published { manifest, .. } => manifest,
+        _ => panic!("expected Published"),
+    };
+    let view = OwnedCsrView::open_for_manifest(&layout, m3).unwrap();
+    let a_n = view.lookup_symbol("mod_a/a.go::A#function").unwrap();
+    let val_n = view.lookup_symbol("shared_a/s.go::Val#const").unwrap();
+    assert!(view
+        .outgoing_edges(a_n.id)
+        .iter()
+        .any(|e| e.dst == val_n.id && e.relation == RelationKind::References));
+}

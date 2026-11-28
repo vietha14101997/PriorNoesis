@@ -2899,8 +2899,11 @@ mod go_hydrated_observation_tests {
 
     #[test]
     fn ckpt2b1_cons_go_v2_to_v3_checked_legacy_corrupt_cap_and_hydration_controls() {
-        use crate::go_ir::go_native_config_observation_tests::test_build_v3_unbalanced_marker_parsed_payload;
-        use crate::go_lang::{extract_go_file, GoParseStatus};
+        use crate::go_ir::go_native_config_observation_tests::{
+            test_build_v4_invalid_package_span_parsed_payload,
+            test_build_v4_unbalanced_marker_parsed_payload,
+        };
+        use crate::go_lang::{extract_go_file, GoBodyEvent, GoParseStatus};
 
         // Standalone historical c65ab2f (v1) and 1cb4002 (v2) wire DTOs — independent of go_ir.rs decoder DTOs.
         #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -3065,6 +3068,91 @@ mod go_hydrated_observation_tests {
             params: Vec<(String, String)>,
             type_params: Vec<String>,
             events: Vec<HistBodyEventV2>,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistIfaceAssertionV3 {
+            iface_expr: String,
+            impl_expr: String,
+            impl_from_new_builtin: bool,
+            impl_type_refs: Vec<String>,
+            line: u32,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        enum HistBodyEventV3 {
+            ScopeEnter,
+            ScopeExit,
+            LocalBind {
+                name: String,
+                explicit_type: Option<String>,
+                inferred_type: Option<String>,
+                is_func_literal: bool,
+            },
+            LocalTypeBind {
+                name: String,
+            },
+            CallSite {
+                callee_expr: String,
+                line: u32,
+            },
+            ValueRef {
+                ident_expr: String,
+                line: u32,
+            },
+            TypeRef {
+                type_expr: String,
+                line: u32,
+            },
+            BuiltinArgTypeBranchBegin {
+                builtin: String,
+            },
+            BuiltinArgExprBranchBegin,
+            BuiltinArgBranchEnd,
+            CallTypeArgsTypeBranchBegin {
+                callee_expr: String,
+            },
+            CallTypeArgsExprBranchBegin,
+            CallTypeArgsBranchEnd,
+            DirectReturnMethodCall {
+                callee_fn_expr: String,
+                method_name: String,
+                raw_target: String,
+                line: u32,
+            },
+            BranchExpansionBoundHit {
+                raw_target: String,
+                line: u32,
+            },
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistFnBodyEventsV3 {
+            enclosing_key: String,
+            receiver_var: Option<String>,
+            receiver_base_type: Option<String>,
+            params: Vec<(String, String)>,
+            type_params: Vec<String>,
+            events: Vec<HistBodyEventV3>,
+        }
+        #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct HistParsedFileV3 {
+            rel_path: String,
+            package_name: String,
+            module_name: String,
+            build_meta: HistBuildMeta,
+            parse_status: u8,
+            parse_error_count: u32,
+            imports: Vec<HistImportSpec>,
+            symbols: Vec<HistSymbol>,
+            embeds: Vec<HistEmbedSpec>,
+            struct_fields: Vec<HistStructField>,
+            interface_assertions: Vec<HistIfaceAssertionV3>,
+            type_refs: Vec<HistTypeRef>,
+            body_events: Vec<HistFnBodyEventsV3>,
+            decl_type_params: Vec<(String, Vec<String>)>,
+            capability: HistCapability,
+            content_blake3: String,
+            body_fp: String,
+            file_resolution_fp: String,
+            effective_manifest_fp: String,
         }
         #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
         struct HistParsedFileV2 {
@@ -3272,6 +3360,140 @@ mod go_hydrated_observation_tests {
             (framed, asrt_len)
         };
 
+        let encode_hist_v3_framed = |f: &CachedFileRow,
+                                     src_bytes: &[u8],
+                                     override_rel: Option<&str>,
+                                     unbalanced_marker: bool|
+         -> (Vec<u8>, usize, usize) {
+            let (ext, ps_u8, bm, imps, syms, embs, sfs, _asrts_v1v2, trefs, cap) =
+                to_hist_common(f, src_bytes);
+            let asrts_v3: Vec<HistIfaceAssertionV3> = ext
+                .interface_assertions
+                .iter()
+                .map(|a| HistIfaceAssertionV3 {
+                    iface_expr: a.iface_expr.clone(),
+                    impl_expr: a.impl_expr.clone(),
+                    impl_from_new_builtin: a.impl_from_new_builtin,
+                    impl_type_refs: a.impl_type_refs.clone(),
+                    line: a.line,
+                })
+                .collect();
+            let asrt_len = asrts_v3.len();
+            let mut bound_hit_cnt = 0usize;
+            let mut body_events_v3: Vec<HistFnBodyEventsV3> = ext
+                .body_events
+                .into_iter()
+                .map(|b| {
+                    let events = b
+                        .events
+                        .into_iter()
+                        .map(|ev| match ev {
+                            GoBodyEvent::ScopeEnter => HistBodyEventV3::ScopeEnter,
+                            GoBodyEvent::ScopeExit => HistBodyEventV3::ScopeExit,
+                            GoBodyEvent::LocalBind {
+                                name,
+                                explicit_type,
+                                inferred_type,
+                                is_func_literal,
+                            } => HistBodyEventV3::LocalBind {
+                                name,
+                                explicit_type,
+                                inferred_type,
+                                is_func_literal,
+                            },
+                            GoBodyEvent::LocalTypeBind { name } => {
+                                HistBodyEventV3::LocalTypeBind { name }
+                            }
+                            GoBodyEvent::CallSite { callee_expr, line } => {
+                                HistBodyEventV3::CallSite { callee_expr, line }
+                            }
+                            GoBodyEvent::ValueRef { ident_expr, line } => {
+                                HistBodyEventV3::ValueRef { ident_expr, line }
+                            }
+                            GoBodyEvent::TypeRef { type_expr, line } => {
+                                HistBodyEventV3::TypeRef { type_expr, line }
+                            }
+                            GoBodyEvent::BuiltinArgTypeBranchBegin { builtin } => {
+                                HistBodyEventV3::BuiltinArgTypeBranchBegin { builtin }
+                            }
+                            GoBodyEvent::BuiltinArgExprBranchBegin => {
+                                HistBodyEventV3::BuiltinArgExprBranchBegin
+                            }
+                            GoBodyEvent::BuiltinArgBranchEnd => {
+                                HistBodyEventV3::BuiltinArgBranchEnd
+                            }
+                            GoBodyEvent::CallTypeArgsTypeBranchBegin { callee_expr } => {
+                                HistBodyEventV3::CallTypeArgsTypeBranchBegin { callee_expr }
+                            }
+                            GoBodyEvent::CallTypeArgsExprBranchBegin => {
+                                HistBodyEventV3::CallTypeArgsExprBranchBegin
+                            }
+                            GoBodyEvent::CallTypeArgsBranchEnd => {
+                                HistBodyEventV3::CallTypeArgsBranchEnd
+                            }
+                            GoBodyEvent::DirectReturnMethodCall {
+                                callee_fn_expr,
+                                method_name,
+                                raw_target,
+                                line,
+                            } => HistBodyEventV3::DirectReturnMethodCall {
+                                callee_fn_expr,
+                                method_name,
+                                raw_target,
+                                line,
+                            },
+                            GoBodyEvent::BranchExpansionBoundHit { raw_target, line } => {
+                                bound_hit_cnt += 1;
+                                HistBodyEventV3::BranchExpansionBoundHit { raw_target, line }
+                            }
+                        })
+                        .collect();
+                    HistFnBodyEventsV3 {
+                        enclosing_key: b.enclosing_key,
+                        receiver_var: b.receiver_var,
+                        receiver_base_type: b.receiver_base_type,
+                        params: b.params,
+                        type_params: b.type_params,
+                        events,
+                    }
+                })
+                .collect();
+            if unbalanced_marker {
+                if let Some(fbe) = body_events_v3.first_mut() {
+                    fbe.events.push(HistBodyEventV3::BuiltinArgTypeBranchBegin {
+                        builtin: "new".to_string(),
+                    });
+                }
+            }
+            let v3 = HistParsedFileV3 {
+                rel_path: override_rel.unwrap_or(&f.rel_path).to_string(),
+                package_name: ext.package_name,
+                module_name: ext.module_name,
+                build_meta: bm,
+                parse_status: ps_u8,
+                parse_error_count: ext.parse_error_count,
+                imports: imps,
+                symbols: syms,
+                embeds: embs,
+                struct_fields: sfs,
+                interface_assertions: asrts_v3,
+                type_refs: trefs,
+                body_events: body_events_v3,
+                decl_type_params: ext.decl_type_params.into_iter().collect(),
+                capability: cap,
+                content_blake3: f.content_blake3.clone(),
+                body_fp: f.body_fp.clone(),
+                file_resolution_fp: f.file_resolution_fp.clone(),
+                effective_manifest_fp: String::new(),
+            };
+            let raw = encode_rkyv(&v3).unwrap();
+            let mut framed = Vec::with_capacity(12 + raw.len());
+            framed.extend_from_slice(b"GOIRV\0\0\0");
+            framed.extend_from_slice(&3u32.to_le_bytes());
+            framed.extend_from_slice(&raw);
+            (framed, asrt_len, bound_hit_cnt)
+        };
+
         let rewrite_db_with_recomputed_b3 =
             |layout: &GraphWorktreeLayout,
              guard: &WorktreeCacheBuildGuard<'_>,
@@ -3306,13 +3528,13 @@ mod go_hydrated_observation_tests {
                 db.write_snapshot_v2(&snap, guard).unwrap();
             };
 
-        let setup_v3 = |ws: &Path, graphs: &Path| {
+        let setup_v4 = |ws: &Path, graphs: &Path| {
             fs::create_dir_all(ws.join("pkg")).unwrap();
             fs::write(ws.join("go.mod"), b"module example.com/v2v3\n\ngo 1.22\n").unwrap();
             fs::write(ws.join("pkg/item.go"), b"package pkg\ntype Item struct{}\n").unwrap();
             fs::write(
                 ws.join("main.go"),
-                b"package main\nimport \"example.com/v2v3/pkg\"\ntype Store interface { Put() }\ntype MemStore struct{}\nfunc (MemStore) Put() {}\nvar _ Store = (*MemStore)(nil)\nfunc main() { _ = new(pkg.Item) }\n",
+                b"// leading comment\n// another comment\n\npackage main\nimport \"example.com/v2v3/pkg\"\ntype Store interface { Put() }\ntype MemStore struct{}\nfunc (MemStore) Put() {}\nvar _ Store = new(MemStore)\nvar a, b, c, d = []int{0}, []int{0}, []int{0}, []int{0}\nfunc main() {\n\t_ = new(pkg.Item)\n\t_ = new(a[[new(b[[new(c[[new(d[[new(pkg.Item)]int])]int])]int])]int])\n}\n",
             )
             .unwrap();
             let scan_opts = ScanOptions {
@@ -3347,7 +3569,7 @@ mod go_hydrated_observation_tests {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
@@ -3370,12 +3592,12 @@ mod go_hydrated_observation_tests {
         }
 
         // 2. Valid historical framed (2, 2) v2 payload with non-empty interface_assertions -> IncompatibleReset(1)
-        //    -> rebuild/persist (3, 3) -> Hit(0) + hydrated update == cold build
+        //    -> rebuild/persist (4, 4) -> Hit(0) + P07 span + hydrated update == cold build
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
@@ -3401,7 +3623,7 @@ mod go_hydrated_observation_tests {
 
             drop(guard);
             drop(lock);
-            fs::write(ws.join("pkg/item.go"), b"package pkg\n// rebuild v3\ntype Item struct{}\n").unwrap();
+            fs::write(ws.join("pkg/item.go"), b"package pkg\n// rebuild v4\ntype Item struct{}\n").unwrap();
             let scan_opts = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..ScanOptions::default() };
             let p2 = GraphPublisher::publish_worktree_with_full_options(
                 &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
@@ -3418,6 +3640,13 @@ mod go_hydrated_observation_tests {
             assert_eq!(hit_out, CacheLoadOutcome::Hit);
             assert_eq!(hit_rst, 0);
             let mut hyd = hyd_opt.unwrap();
+            let main_mod = hyd
+                .graph()
+                .nodes
+                .get("main.go::<module>#module")
+                .unwrap();
+            assert_eq!(main_mod.start_line, 4);
+            assert_eq!(main_mod.end_line, 4);
             let new_main = b"package main\nimport \"example.com/v2v3/pkg\"\nfunc new(x int) int { return x }\nfunc main() { _ = new(1); _ = pkg.Item{} }\n".to_vec();
             fs::write(ws.join("main.go"), &new_main).unwrap();
             hyd.apply_changes(
@@ -3430,12 +3659,45 @@ mod go_hydrated_observation_tests {
             assert_eq!(hyd.graph(), cold.graph());
         }
 
+        // 2b. Valid historical framed (3, 3) v3 payload (with 5-field assertions & BranchExpansionBoundHit) -> IncompatibleReset(1)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+
+            let mut total_assertions = 0usize;
+            let mut total_bound_hits = 0usize;
+            for f in &mut snap.files {
+                let (blob, cnt, hits) = encode_hist_v3_framed(f, &scan.sources[&f.rel_path], None, false);
+                total_assertions += cnt;
+                total_bound_hits += hits;
+                f.parsed_payload = blob;
+                f.resolved_payload[8..12].copy_from_slice(&3u32.to_le_bytes());
+            }
+            assert!(total_assertions > 0, "historical v3 fixture must carry non-empty interface_assertions");
+            assert!(total_bound_hits > 0, "historical v3 fixture must carry BranchExpansionBoundHit");
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst, 1);
+        }
+
         // 3. Corrupted v1 unframed payload -> CorruptReset(1)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
@@ -3444,8 +3706,7 @@ mod go_hydrated_observation_tests {
             for (idx, f) in snap.files.iter_mut().enumerate() {
                 let (mut blob, _) = encode_hist_v1_unframed(f, &scan.sources[&f.rel_path]);
                 if idx == 0 {
-                    let mid = blob.len() / 2;
-                    blob[mid] ^= 0xFF;
+                    blob.truncate(20);
                 }
                 f.parsed_payload = blob;
                 f.resolved_payload = f.resolved_payload[12..].to_vec();
@@ -3463,7 +3724,7 @@ mod go_hydrated_observation_tests {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
@@ -3487,7 +3748,7 @@ mod go_hydrated_observation_tests {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
@@ -3505,12 +3766,48 @@ mod go_hydrated_observation_tests {
             assert_eq!(rst, 1);
         }
 
-        // 6. Mixed (2, 3) headers -> CorruptReset(1)
+        // 5b. Corrupt v3 rkyv body, mismatched v3 metadata, and unbalanced v3 markers -> CorruptReset(1)
+        for mode in ["corrupt_body", "mismatch_rel", "unbalanced_marker", "mixed_3_4"] {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                if f.rel_path == "main.go" {
+                    let (mut blob, _, _) = encode_hist_v3_framed(
+                        f,
+                        &scan.sources[&f.rel_path],
+                        if mode == "mismatch_rel" { Some("tampered/other.go") } else { None },
+                        mode == "unbalanced_marker",
+                    );
+                    if mode == "corrupt_body" {
+                        blob.truncate(20);
+                    }
+                    f.parsed_payload = blob;
+                    if mode != "mixed_3_4" {
+                        f.resolved_payload[8..12].copy_from_slice(&3u32.to_le_bytes());
+                    }
+                }
+            }
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset, "v3 mode {mode}");
+            assert_eq!(rst, 1, "v3 mode {mode}");
+        }
+
+        // 6. Mixed (2, 4) headers -> CorruptReset(1)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
@@ -3532,7 +3829,7 @@ mod go_hydrated_observation_tests {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (_, layout, compat) = setup_v3(&ws, &graphs);
+            let (_, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let tiny_limits = IrCacheLimits {
@@ -3547,12 +3844,12 @@ mod go_hydrated_observation_tests {
             assert_eq!(rst, 0);
         }
 
-        // 8. Crafted valid-rkyv v3 payload with unbalanced branch markers -> CorruptReset(1)
+        // 8. Crafted valid-rkyv v4 payload with unbalanced branch markers -> CorruptReset(1)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws");
             let graphs = tmp.path().join("graphs");
-            let (scan, layout, compat) = setup_v3(&ws, &graphs);
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
@@ -3560,10 +3857,39 @@ mod go_hydrated_observation_tests {
             drop(db);
             for f in &mut snap.files {
                 if f.rel_path == "main.go" {
-                    f.parsed_payload = test_build_v3_unbalanced_marker_parsed_payload(
+                    f.parsed_payload = test_build_v4_unbalanced_marker_parsed_payload(
                         &scan.sources,
                         &scan.manifests,
                         &f.rel_path,
+                    );
+                }
+            }
+            rewrite_db_with_recomputed_b3(&layout, &guard, snap);
+            let (_, _, out, rst) = IrCache::load_and_hydrate(
+                &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            ).unwrap();
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 9. Crafted valid-rkyv v4 payload with invalid package_line_span -> CorruptReset(1)
+        for bad_span in [Some((0, 0)), Some((5, 2))] {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (scan, layout, compat) = setup_v4(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                if f.rel_path == "main.go" {
+                    f.parsed_payload = test_build_v4_invalid_package_span_parsed_payload(
+                        &scan.sources,
+                        &scan.manifests,
+                        &f.rel_path,
+                        bad_span,
                     );
                 }
             }

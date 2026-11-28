@@ -292,11 +292,27 @@ fn parse_go_work(rel_path: &str, bytes: &[u8]) -> GoWorkManifest {
     }
 }
 
+type ReplaceRuleMap = BTreeMap<String, Vec<GoReplaceRule>>;
+
+#[derive(Debug, Clone)]
+struct GoWorkPrecomputed {
+    use_dirs: BTreeSet<String>,
+    enrolled_mod_dirs: Vec<String>,
+    work_manifest_error: Option<String>,
+    work_member_error: Option<String>,
+    effective_replaces: ReplaceRuleMap,
+    replace_limitation_error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct GoWorkspaceModel {
     mods_by_dir: BTreeMap<String, GoModManifest>,
     works: Vec<GoWorkManifest>,
     global_manifest_fp: String,
+    work_precomputed: BTreeMap<String, GoWorkPrecomputed>,
+    standalone_replaces: BTreeMap<String, ReplaceRuleMap>,
+    standalone_mod_limitation: BTreeMap<String, String>,
+    contradictory_replace_target_errors: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -340,10 +356,164 @@ impl GoWorkspaceModel {
                 works.push(parse_go_work(&norm, bytes));
             }
         }
+        works.sort_by(|a, b| a.dir.cmp(&b.dir).then_with(|| a.rel_path.cmp(&b.rel_path)));
+        let mut standalone_replaces: BTreeMap<String, BTreeMap<String, Vec<GoReplaceRule>>> =
+            BTreeMap::new();
+        let mut standalone_mod_limitation: BTreeMap<String, String> = BTreeMap::new();
+        for (mdir, m) in &mods_by_dir {
+            if m.malformed {
+                standalone_mod_limitation.insert(mdir.clone(), format!("malformed {}", m.rel_path));
+                continue;
+            }
+            let mut by_old: BTreeMap<String, Vec<GoReplaceRule>> = BTreeMap::new();
+            for r in &m.replaces {
+                by_old.entry(r.old_module.clone()).or_default().push(r.clone());
+            }
+            for (old_m, rules) in &by_old {
+                let refs: Vec<&GoReplaceRule> = rules.iter().collect();
+                if let Err(detail) = Self::validate_replace_rules(old_m, &refs) {
+                    standalone_mod_limitation.insert(mdir.clone(), detail);
+                    break;
+                }
+            }
+            standalone_replaces.insert(mdir.clone(), by_old);
+        }
+
+        let mut work_precomputed: BTreeMap<String, GoWorkPrecomputed> = BTreeMap::new();
+        let mut contradictory_replace_target_errors: BTreeMap<String, String> = BTreeMap::new();
+        for w in &works {
+            let mut use_dirs: BTreeSet<String> = BTreeSet::new();
+            for (udir, esc) in &w.uses {
+                if !*esc {
+                    use_dirs.insert(udir.clone());
+                }
+            }
+            let work_manifest_error = if w.malformed {
+                Some(format!("malformed {}", w.rel_path))
+            } else {
+                w.uses
+                    .iter()
+                    .find(|(_, esc)| *esc)
+                    .map(|(udir, _)| format!("go.work use '{udir}' escapes worktree root"))
+            };
+
+            let mut enrolled_mod_dirs: Vec<String> = Vec::new();
+            let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+            let mut work_member_error: Option<String> = None;
+            for (udir, esc) in &w.uses {
+                if *esc {
+                    continue;
+                }
+                if let Some(m) = mods_by_dir.get(udir) {
+                    if m.malformed {
+                        work_member_error
+                            .get_or_insert_with(|| format!("malformed {}", m.rel_path));
+                    } else if seen_dirs.insert(m.dir.clone()) {
+                        enrolled_mod_dirs.push(m.dir.clone());
+                    }
+                }
+            }
+
+            if work_member_error.is_none() {
+                let mut by_mod_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+                for mdir in &enrolled_mod_dirs {
+                    if let Some(m) = mods_by_dir.get(mdir) {
+                        if !m.module_path.is_empty() {
+                            by_mod_path
+                                .entry(m.module_path.as_str())
+                                .or_default()
+                                .insert(m.dir.as_str());
+                        }
+                    }
+                }
+                for (mp, dirs) in by_mod_path {
+                    if dirs.len() > 1 {
+                        let list: Vec<&str> = dirs.into_iter().collect();
+                        work_member_error = Some(format!(
+                            "duplicate enrolled module path '{mp}' across workspace roots: {}",
+                            list.join(", ")
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let mut effective_replaces: BTreeMap<String, Vec<GoReplaceRule>> = BTreeMap::new();
+            for mdir in &enrolled_mod_dirs {
+                if let Some(m) = mods_by_dir.get(mdir) {
+                    for r in &m.replaces {
+                        effective_replaces
+                            .entry(r.old_module.clone())
+                            .or_default()
+                            .push(r.clone());
+                    }
+                }
+            }
+            if !w.malformed {
+                let mut work_by_old: BTreeMap<String, Vec<GoReplaceRule>> = BTreeMap::new();
+                for r in &w.replaces {
+                    work_by_old
+                        .entry(r.old_module.clone())
+                        .or_default()
+                        .push(r.clone());
+                }
+                for (old_m, rules) in work_by_old {
+                    // Explicit go.work replace overrides module-level replaces for that old_module.
+                    effective_replaces.insert(old_m, rules);
+                }
+            }
+
+            let mut replace_limitation_error: Option<String> = None;
+            for (old_m, rules) in &effective_replaces {
+                let refs: Vec<&GoReplaceRule> = rules.iter().collect();
+                if let Err(detail) = Self::validate_replace_rules(old_m, &refs) {
+                    if replace_limitation_error.is_none() {
+                        replace_limitation_error = Some(detail);
+                    }
+                }
+                if !w.malformed {
+                    let mut local_targets: BTreeSet<&str> = BTreeSet::new();
+                    for r in rules {
+                        if !r.unsafe_escape && is_local_replace_target(&r.raw_target) {
+                            local_targets.insert(r.target_rel.as_str());
+                        }
+                    }
+                    if local_targets.len() > 1 {
+                        let list: Vec<&str> = local_targets.iter().copied().collect();
+                        let detail = format!(
+                            "contradictory workspace replace directives for '{old_m}': {}",
+                            list.join(", ")
+                        );
+                        for t in local_targets {
+                            contradictory_replace_target_errors
+                                .entry(t.to_string())
+                                .or_insert_with(|| detail.clone());
+                        }
+                    }
+                }
+            }
+
+            work_precomputed.insert(
+                w.dir.clone(),
+                GoWorkPrecomputed {
+                    use_dirs,
+                    enrolled_mod_dirs,
+                    work_manifest_error,
+                    work_member_error,
+                    effective_replaces,
+                    replace_limitation_error,
+                },
+            );
+        }
+
         Self {
             mods_by_dir,
             works,
             global_manifest_fp: hex::encode(&h.finalize().as_bytes()[..16]),
+            work_precomputed,
+            standalone_replaces,
+            standalone_mod_limitation,
+            contradictory_replace_target_errors,
         }
     }
 
@@ -381,102 +551,103 @@ impl GoWorkspaceModel {
         None
     }
 
-    /// Returns `(active_work, active_modules)` for `caller_dir`, enforcing D02 workspace
-    /// membership: a module is part of an enclosing `go.work` iff it is listed in `w.uses`.
-    fn effective_scope<'a>(
+    fn join_replace_dir(target_rel: &str, suffix: &str) -> String {
+        if target_rel.is_empty() {
+            suffix.to_string()
+        } else if suffix.is_empty() {
+            target_rel.to_string()
+        } else {
+            format!("{target_rel}/{suffix}")
+        }
+    }
+
+    fn contradictory_replace_target_for_dir(
+        &self,
+        caller_dir: &str,
+        caller_mod: Option<&GoModManifest>,
+    ) -> Option<String> {
+        if self.contradictory_replace_target_errors.is_empty() {
+            return None;
+        }
+        // Walk ancestors of `caller_dir`, stopping at `caller_mod.dir` so a nested
+        // standalone module never inherits a parent replacement target's error.
+        let stop_dir = caller_mod.map(|m| m.dir.as_str());
+        let mut cur = caller_dir.to_string();
+        loop {
+            if let Some(detail) = self.contradictory_replace_target_errors.get(&cur) {
+                return Some(detail.clone());
+            }
+            if stop_dir == Some(cur.as_str()) || cur.is_empty() {
+                break;
+            }
+            cur = match cur.rsplit_once('/') {
+                Some((parent, _)) => parent.to_string(),
+                None => String::new(),
+            };
+        }
+        None
+    }
+
+    /// Returns `(effective_replaces, active_modules, scope_error)` for `caller_dir`
+    /// using precomputed workspace/module metadata while enforcing D02 workspace membership.
+    fn resolve_scope_for_dir<'a>(
         &'a self,
         caller_dir: &str,
-    ) -> (Option<&'a GoWorkManifest>, Vec<&'a GoModManifest>, Option<String>) {
+    ) -> (
+        Option<&'a ReplaceRuleMap>,
+        Vec<&'a GoModManifest>,
+        Option<String>,
+    ) {
         let caller_mod = self.nearest_mod_for_dir(caller_dir);
         let enclosing_work = self.nearest_enclosing_work(caller_dir);
 
         if let Some(w) = enclosing_work {
-            let is_member = caller_mod.is_some_and(|cm| {
-                w.uses.iter().any(|(udir, esc)| !esc && udir == &cm.dir)
-            });
-            let check_work_validity = is_member
-                || caller_mod.is_none()
-                || caller_mod.is_some_and(|cm| cm.dir == w.dir);
-            if check_work_validity {
-                if w.malformed {
-                    return (
-                        Some(w),
-                        caller_mod.into_iter().collect(),
-                        Some(format!("malformed {}", w.rel_path)),
-                    );
+            if let Some(wp) = self.work_precomputed.get(&w.dir) {
+                let is_member = caller_mod.is_some_and(|cm| wp.use_dirs.contains(&cm.dir));
+                let check_work_validity = is_member
+                    || caller_mod.is_none()
+                    || caller_mod.is_some_and(|cm| cm.dir == w.dir);
+                if is_member {
+                    let active_mods: Vec<&GoModManifest> = wp
+                        .enrolled_mod_dirs
+                        .iter()
+                        .filter_map(|d| self.mods_by_dir.get(d))
+                        .collect();
+                    let scope_err = wp
+                        .work_manifest_error
+                        .clone()
+                        .or_else(|| {
+                            caller_mod
+                                .filter(|cm| cm.malformed)
+                                .map(|cm| format!("malformed {}", cm.rel_path))
+                        })
+                        .or_else(|| wp.work_member_error.clone());
+                    return (Some(&wp.effective_replaces), active_mods, scope_err);
                 }
-                for (udir, esc) in &w.uses {
-                    if *esc {
-                        return (
-                            Some(w),
-                            caller_mod.into_iter().collect(),
-                            Some(format!("go.work use '{udir}' escapes worktree root")),
-                        );
+                if check_work_validity {
+                    if let Some(err) = &wp.work_manifest_error {
+                        let active_mods: Vec<&GoModManifest> =
+                            caller_mod.into_iter().filter(|cm| !cm.malformed).collect();
+                        let replaces = caller_mod
+                            .filter(|cm| !cm.malformed)
+                            .and_then(|cm| self.standalone_replaces.get(&cm.dir));
+                        return (replaces, active_mods, Some(err.clone()));
                     }
                 }
-            }
-            if is_member {
-                let mut active_mods: Vec<&GoModManifest> = Vec::new();
-                if let Some(cm) = caller_mod {
-                    if cm.malformed {
-                        return (
-                            Some(w),
-                            vec![cm],
-                            Some(format!("malformed {}", cm.rel_path)),
-                        );
-                    }
-                    active_mods.push(cm);
-                }
-                for (udir, esc) in &w.uses {
-                    if !esc {
-                        if let Some(m) = self.mods_by_dir.get(udir) {
-                            if m.malformed {
-                                return (
-                                    Some(w),
-                                    active_mods,
-                                    Some(format!("malformed {}", m.rel_path)),
-                                );
-                            }
-                            if !active_mods.iter().any(|x| x.dir == m.dir) {
-                                active_mods.push(m);
-                            }
-                        }
-                    }
-                }
-                return (Some(w), active_mods, None);
             }
         }
 
         if let Some(cm) = caller_mod {
             if cm.malformed {
-                return (None, vec![cm], Some(format!("malformed {}", cm.rel_path)));
+                return (None, Vec::new(), Some(format!("malformed {}", cm.rel_path)));
             }
-            return (None, vec![cm], None);
+            return (
+                self.standalone_replaces.get(&cm.dir),
+                vec![cm],
+                None,
+            );
         }
         (None, Vec::new(), None)
-    }
-
-    fn effective_replaces_by_old_mod<'a>(
-        active_work: Option<&'a GoWorkManifest>,
-        active_mods: &[&'a GoModManifest],
-    ) -> BTreeMap<&'a str, Vec<&'a GoReplaceRule>> {
-        let mut by_old: BTreeMap<&'a str, Vec<&'a GoReplaceRule>> = BTreeMap::new();
-        for m in active_mods {
-            for r in &m.replaces {
-                by_old.entry(r.old_module.as_str()).or_default().push(r);
-            }
-        }
-        if let Some(w) = active_work {
-            let mut work_by_old: BTreeMap<&'a str, Vec<&'a GoReplaceRule>> = BTreeMap::new();
-            for r in &w.replaces {
-                work_by_old.entry(r.old_module.as_str()).or_default().push(r);
-            }
-            for (old_m, rules) in work_by_old {
-                // Explicit go.work replace overrides module-level replaces for that old_module.
-                by_old.insert(old_m, rules);
-            }
-        }
-        by_old
     }
 
     fn validate_replace_rules(
@@ -513,17 +684,84 @@ impl GoWorkspaceModel {
     }
 
     fn effective_config_limitation(&self, caller_dir: &str) -> Option<String> {
-        let (active_work, active_mods, scope_err) = self.effective_scope(caller_dir);
-        if scope_err.is_some() {
-            return scope_err;
-        }
-        let by_old = Self::effective_replaces_by_old_mod(active_work, &active_mods);
-        for (old_m, rules) in by_old {
-            if let Err(detail) = Self::validate_replace_rules(old_m, &rules) {
-                return Some(detail);
+        let caller_mod = self.nearest_mod_for_dir(caller_dir);
+        if let Some(w) = self.nearest_enclosing_work(caller_dir) {
+            if let Some(wp) = self.work_precomputed.get(&w.dir) {
+                let is_member = caller_mod.is_some_and(|cm| wp.use_dirs.contains(&cm.dir));
+                let check_work_validity = is_member
+                    || caller_mod.is_none()
+                    || caller_mod.is_some_and(|cm| cm.dir == w.dir);
+                if is_member {
+                    return wp
+                        .work_manifest_error
+                        .clone()
+                        .or_else(|| {
+                            caller_mod
+                                .filter(|cm| cm.malformed)
+                                .map(|cm| format!("malformed {}", cm.rel_path))
+                        })
+                        .or_else(|| wp.work_member_error.clone())
+                        .or_else(|| wp.replace_limitation_error.clone())
+                        .or_else(|| self.contradictory_replace_target_for_dir(caller_dir, caller_mod));
+                }
+                if check_work_validity {
+                    if let Some(err) = &wp.work_manifest_error {
+                        return Some(err.clone());
+                    }
+                }
             }
         }
-        None
+
+        if let Some(cm) = caller_mod {
+            if let Some(err) = self.standalone_mod_limitation.get(&cm.dir) {
+                return Some(err.clone());
+            }
+        }
+        self.contradictory_replace_target_for_dir(caller_dir, caller_mod)
+    }
+
+    fn collect_potential_dirs_for_import(
+        &self,
+        import_path: &str,
+        effective_replaces: Option<&ReplaceRuleMap>,
+        active_mods: &[&GoModManifest],
+    ) -> Vec<String> {
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        if let Some(by_old) = effective_replaces {
+            for (old_m, rules) in by_old {
+                if import_path == old_m || import_path.starts_with(&format!("{old_m}/")) {
+                    let suffix = import_path
+                        .strip_prefix(old_m.as_str())
+                        .unwrap_or("")
+                        .trim_start_matches('/');
+                    for r in rules {
+                        if !r.unsafe_escape && is_local_replace_target(&r.raw_target) {
+                            dirs.insert(Self::join_replace_dir(&r.target_rel, suffix));
+                        }
+                    }
+                }
+            }
+        }
+        for m in active_mods {
+            if m.malformed || m.module_path.is_empty() {
+                continue;
+            }
+            if import_path == m.module_path
+                || import_path.starts_with(&format!("{}/", m.module_path))
+            {
+                let suffix = import_path
+                    .strip_prefix(&m.module_path)
+                    .unwrap_or("")
+                    .trim_start_matches('/');
+                let dir = Self::join_replace_dir(&m.dir, suffix);
+                if self.nearest_mod_for_dir(&dir).map(|nm| nm.dir.as_str())
+                    == Some(m.dir.as_str())
+                {
+                    dirs.insert(dir);
+                }
+            }
+        }
+        dirs.into_iter().collect()
     }
 
     /// Resolve an import path for a file in `caller_dir` using active workspace membership,
@@ -534,41 +772,45 @@ impl GoWorkspaceModel {
         import_path: &str,
         catalog: &GoPackageCatalog,
     ) -> ImportPackageResolution {
-        let (active_work, active_mods, scope_err) = self.effective_scope(caller_dir);
+        let (effective_replaces, active_mods, scope_err) = self.resolve_scope_for_dir(caller_dir);
         if let Some(detail) = scope_err {
             return ImportPackageResolution::UnsupportedConfig {
                 detail,
-                potential_dirs: Vec::new(),
+                potential_dirs: self.collect_potential_dirs_for_import(
+                    import_path,
+                    effective_replaces,
+                    &active_mods,
+                ),
             };
         }
 
-        let by_old = Self::effective_replaces_by_old_mod(active_work, &active_mods);
         let mut candidates: Vec<(usize, String, bool)> = Vec::new();
         let mut replaced_prefixes: BTreeSet<&str> = BTreeSet::new();
 
-        for (old_m, rules) in &by_old {
-            if import_path == *old_m || import_path.starts_with(&format!("{old_m}/")) {
-                match Self::validate_replace_rules(old_m, rules) {
-                    Ok(target_rel) => {
-                        replaced_prefixes.insert(*old_m);
-                        let suffix = import_path
-                            .strip_prefix(old_m)
-                            .unwrap_or("")
-                            .trim_start_matches('/');
-                        let dir = if target_rel.is_empty() {
-                            suffix.to_string()
-                        } else if suffix.is_empty() {
-                            target_rel
-                        } else {
-                            format!("{target_rel}/{suffix}")
-                        };
-                        candidates.push((old_m.len(), dir, true));
-                    }
-                    Err(detail) => {
-                        return ImportPackageResolution::UnsupportedConfig {
-                            detail,
-                            potential_dirs: Vec::new(),
-                        };
+        if let Some(by_old) = effective_replaces {
+            for (old_m, rules) in by_old {
+                if import_path == old_m || import_path.starts_with(&format!("{old_m}/")) {
+                    let refs: Vec<&GoReplaceRule> = rules.iter().collect();
+                    match Self::validate_replace_rules(old_m, &refs) {
+                        Ok(target_rel) => {
+                            replaced_prefixes.insert(old_m.as_str());
+                            let suffix = import_path
+                                .strip_prefix(old_m.as_str())
+                                .unwrap_or("")
+                                .trim_start_matches('/');
+                            let dir = Self::join_replace_dir(&target_rel, suffix);
+                            candidates.push((old_m.len(), dir, true));
+                        }
+                        Err(detail) => {
+                            return ImportPackageResolution::UnsupportedConfig {
+                                detail,
+                                potential_dirs: self.collect_potential_dirs_for_import(
+                                    import_path,
+                                    effective_replaces,
+                                    &active_mods,
+                                ),
+                            };
+                        }
                     }
                 }
             }
@@ -1499,6 +1741,7 @@ fn resolve_single_go_file(
 
     // 1. Canonical module node `<rel_path>::<module>#module`
     let mod_key = format!("{rel}::<module>#module");
+    let (pkg_start_line, pkg_end_line) = ext.package_line_span.unwrap_or((1, 1));
     nodes.push(IrNode {
         canonical_key: mod_key.clone(),
         file_path: rel.clone(),
@@ -1507,8 +1750,8 @@ fn resolve_single_go_file(
         name: "<module>".to_string(),
         qualified_name: "<module>".to_string(),
         kind: "module".to_string(),
-        start_line: 1,
-        end_line: 1,
+        start_line: pkg_start_line,
+        end_line: pkg_end_line,
         identity_kind: NodeIdentityKind::Module,
         identity_stability: IrIdentityStability::DurableCanonical,
         has_parse_error: ext.parse_status != GoParseStatus::Ok,
@@ -1608,9 +1851,18 @@ fn resolve_single_go_file(
                 approx = true;
                 for pd in &potential_dirs {
                     unresolved_waiters.insert(format!("go:pkg_dir:{pd}"));
-                    for (_, tf) in catalog.imported_package_files(pd) {
-                        if tf != *rel {
-                            forward_file_deps.insert(tf);
+                    let pkg_files = catalog.imported_package_files(pd);
+                    let mut seen_pkg_rep: BTreeSet<&str> = BTreeSet::new();
+                    for (pkg, tf) in &pkg_files {
+                        if tf != rel {
+                            forward_file_deps.insert(tf.clone());
+                        }
+                        if seen_pkg_rep.insert(pkg.as_str()) {
+                            probed_targets.push(ProbedTarget {
+                                specifier: imp.path.clone(),
+                                probed_rel_path: tf.clone(),
+                                outcome: ProbeOutcome::Rejected,
+                            });
                         }
                     }
                 }
@@ -1757,16 +2009,11 @@ fn resolve_single_go_file(
                     }
                 }
                 if let Some((_, rep_tf)) = pkg_files.first() {
-                    let prov_kind = if imp.is_dot {
-                        EdgeProvenanceKind::WildcardImportResolution
-                    } else {
-                        EdgeProvenanceKind::ExplicitImportModule
-                    };
                     edges.push(IrEdge::new(
                         mod_key.clone(),
                         format!("{rep_tf}::<module>#module"),
                         RelationKind::ImportsFrom,
-                        prov_kind,
+                        EdgeProvenanceKind::ExplicitImportModule,
                         rel.clone(),
                         imp.line,
                         vec![format!("go_import:{}", imp.path)],
@@ -3850,12 +4097,8 @@ fn resolve_single_go_file(
                                     if tgt.key.rel_path != *rel {
                                         forward_file_deps.insert(tgt.key.rel_path.clone());
                                     }
-                                    let is_self = fbe.receiver_var.as_deref() == Some(root_ident)
-                                        && parts.len() == 2;
                                     let prov = if tgt.container.as_deref() != Some(&t_name) {
                                         EdgeProvenanceKind::InheritedMethodDispatch
-                                    } else if is_self {
-                                        EdgeProvenanceKind::SelfDirectMethodCall
                                     } else {
                                         EdgeProvenanceKind::TypeAnnotationMethodDispatch
                                     };
@@ -4955,6 +5198,44 @@ impl GoGraphBuilder {
                         h.rel_path
                     )));
                 }
+                if p_ver == 3 {
+                    // Checked legacy Go v3 payload recognition: only classify as IncompatiblePartition
+                    // if checked rkyv decoding under exact v3 DTOs, marker validation, and all 8 metadata checks succeed.
+                    let legacy_parsed: GoParsedFileV3LegacyDto = decode_rkyv(
+                        &h.parsed_payload[GO_IR_HEADER_LEN..],
+                        max_blob,
+                        max_total,
+                        decoded_acc,
+                    )?;
+                    let legacy_resolved_dto: GoResolvedFileDto = decode_rkyv(
+                        &h.resolved_payload[GO_IR_HEADER_LEN..],
+                        max_blob,
+                        max_total,
+                        decoded_acc,
+                    )?;
+                    for fbe in &legacy_parsed.body_events {
+                        validate_v3_legacy_body_event_markers(&fbe.events)?;
+                    }
+                    let legacy_resolved: GoResolvedFile = legacy_resolved_dto.into();
+                    if legacy_parsed.rel_path != h.rel_path
+                        || legacy_resolved.summary.rel_path != h.rel_path
+                        || legacy_parsed.content_blake3 != h.content_blake3
+                        || legacy_parsed.body_fp != h.body_fp
+                        || legacy_parsed.file_resolution_fp != h.file_resolution_fp
+                        || legacy_resolved.summary.resolution_fp != h.resolution_fp
+                        || legacy_resolved.forward_file_deps != h.expected_file_deps
+                        || legacy_resolved.unresolved_waiters != h.expected_waiter_keys
+                    {
+                        return Err(IrCacheError::Integrity(format!(
+                            "legacy Go v3 cache metadata mismatch for '{}'",
+                            h.rel_path
+                        )));
+                    }
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "integrity-valid legacy Go v3 cache payload for '{}' requires rebuild under GO_SEMANTICS_COMPAT_VER={GO_SEMANTICS_COMPAT_VER}",
+                        h.rel_path
+                    )));
+                }
                 if p_ver != GO_SEMANTICS_COMPAT_VER {
                     return Err(IrCacheError::IncompatiblePartition(format!(
                         "Go cache payload version ({p_ver}, {r_ver}) != {GO_SEMANTICS_COMPAT_VER} for '{}'",
@@ -5621,6 +5902,7 @@ impl From<GoFunctionBodyEventsDto> for GoFunctionBodyEvents {
 struct GoParsedFileDto {
     rel_path: String,
     package_name: String,
+    package_line_span: Option<(u32, u32)>,
     module_name: String,
     build_meta: GoFileBuildMetaDto,
     parse_status: u8,
@@ -5645,6 +5927,7 @@ impl From<&GoParsedFile> for GoParsedFileDto {
         Self {
             rel_path: p.extraction.rel_path.clone(),
             package_name: p.extraction.package_name.clone(),
+            package_line_span: p.extraction.package_line_span,
             module_name: p.extraction.module_name.clone(),
             build_meta: (&p.extraction.build_meta).into(),
             parse_status: encode_parse_status_u8(p.extraction.parse_status),
@@ -5731,6 +6014,14 @@ impl GoParsedFileDto {
     }
 
     fn try_into_parsed(self) -> Result<GoParsedFile, IrCacheError> {
+        if let Some((s, e)) = self.package_line_span {
+            if s == 0 || e < s {
+                return Err(IrCacheError::Codec(format!(
+                    "invalid cached Go package_line_span ({s}, {e}) for '{}'",
+                    self.rel_path
+                )));
+            }
+        }
         let mut symbols = Vec::with_capacity(self.symbols.len());
         for s in self.symbols {
             symbols.push(s.try_into_symbol()?);
@@ -5744,6 +6035,7 @@ impl GoParsedFileDto {
             extraction: GoFileExtraction {
                 rel_path: self.rel_path,
                 package_name: self.package_name,
+                package_line_span: self.package_line_span,
                 module_name: self.module_name,
                 build_meta: self.build_meta.into(),
                 parse_status: decode_parse_status_u8(self.parse_status),
@@ -5768,6 +6060,151 @@ impl GoParsedFileDto {
             effective_manifest_fp: self.effective_manifest_fp,
         })
     }
+}
+
+// Exact frozen GO_SEMANTICS_COMPAT_VER=3 DTOs (base candidate 0f8ef16f) for strict legacy v3 payload verification
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct GoExplicitIfaceAssertionV3LegacyDto {
+    iface_expr: String,
+    impl_expr: String,
+    impl_from_new_builtin: bool,
+    impl_type_refs: Vec<String>,
+    line: u32,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+enum GoBodyEventV3LegacyDto {
+    ScopeEnter,
+    ScopeExit,
+    LocalBind {
+        name: String,
+        explicit_type: Option<String>,
+        inferred_type: Option<String>,
+        is_func_literal: bool,
+    },
+    LocalTypeBind {
+        name: String,
+    },
+    CallSite {
+        callee_expr: String,
+        line: u32,
+    },
+    ValueRef {
+        ident_expr: String,
+        line: u32,
+    },
+    TypeRef {
+        type_expr: String,
+        line: u32,
+    },
+    BuiltinArgTypeBranchBegin {
+        builtin: String,
+    },
+    BuiltinArgExprBranchBegin,
+    BuiltinArgBranchEnd,
+    CallTypeArgsTypeBranchBegin {
+        callee_expr: String,
+    },
+    CallTypeArgsExprBranchBegin,
+    CallTypeArgsBranchEnd,
+    DirectReturnMethodCall {
+        callee_fn_expr: String,
+        method_name: String,
+        raw_target: String,
+        line: u32,
+    },
+    BranchExpansionBoundHit {
+        raw_target: String,
+        line: u32,
+    },
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct GoFunctionBodyEventsV3LegacyDto {
+    enclosing_key: String,
+    receiver_var: Option<String>,
+    receiver_base_type: Option<String>,
+    params: Vec<(String, String)>,
+    type_params: Vec<String>,
+    events: Vec<GoBodyEventV3LegacyDto>,
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct GoParsedFileV3LegacyDto {
+    rel_path: String,
+    package_name: String,
+    module_name: String,
+    build_meta: GoFileBuildMetaDto,
+    parse_status: u8,
+    parse_error_count: u32,
+    imports: Vec<GoImportSpecDto>,
+    symbols: Vec<GoSymbolDto>,
+    embeds: Vec<GoEmbedEdgeSpecDto>,
+    struct_fields: Vec<GoStructFieldTypeDto>,
+    interface_assertions: Vec<GoExplicitIfaceAssertionV3LegacyDto>,
+    type_refs: Vec<GoTypeRefSiteDto>,
+    body_events: Vec<GoFunctionBodyEventsV3LegacyDto>,
+    decl_type_params: Vec<(String, Vec<String>)>,
+    capability: GoFileCapabilityDto,
+    content_blake3: String,
+    body_fp: String,
+    file_resolution_fp: String,
+    effective_manifest_fp: String,
+}
+
+fn validate_v3_legacy_body_event_markers(
+    events: &[GoBodyEventV3LegacyDto],
+) -> Result<(), IrCacheError> {
+    let mut stack: Vec<(u8, bool)> = Vec::new();
+    for ev in events {
+        match ev {
+            GoBodyEventV3LegacyDto::BuiltinArgTypeBranchBegin { .. } => stack.push((0, false)),
+            GoBodyEventV3LegacyDto::BuiltinArgExprBranchBegin => match stack.last_mut() {
+                Some((0, in_expr)) if !*in_expr => *in_expr = true,
+                _ => {
+                    return Err(IrCacheError::Codec(
+                        "unbalanced BuiltinArgExprBranchBegin in cached Go v3 body event stream"
+                            .to_string(),
+                    ))
+                }
+            },
+            GoBodyEventV3LegacyDto::BuiltinArgBranchEnd => match stack.pop() {
+                Some((0, true)) => {}
+                _ => {
+                    return Err(IrCacheError::Codec(
+                        "unbalanced BuiltinArgBranchEnd in cached Go v3 body event stream"
+                            .to_string(),
+                    ))
+                }
+            },
+            GoBodyEventV3LegacyDto::CallTypeArgsTypeBranchBegin { .. } => stack.push((1, false)),
+            GoBodyEventV3LegacyDto::CallTypeArgsExprBranchBegin => match stack.last_mut() {
+                Some((1, in_expr)) if !*in_expr => *in_expr = true,
+                _ => {
+                    return Err(IrCacheError::Codec(
+                        "unbalanced CallTypeArgsExprBranchBegin in cached Go v3 body event stream"
+                            .to_string(),
+                    ))
+                }
+            },
+            GoBodyEventV3LegacyDto::CallTypeArgsBranchEnd => match stack.pop() {
+                Some((1, true)) => {}
+                _ => {
+                    return Err(IrCacheError::Codec(
+                        "unbalanced CallTypeArgsBranchEnd in cached Go v3 body event stream"
+                            .to_string(),
+                    ))
+                }
+            },
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err(IrCacheError::Codec(
+            "unclosed branch marker in cached Go v3 body event stream".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 // Exact frozen GO_SEMANTICS_COMPAT_VER=2 DTOs for strict legacy v2 payload verification
@@ -6161,7 +6598,7 @@ pub(crate) mod go_native_config_observation_tests {
         .unwrap();
     }
 
-    pub(crate) fn test_build_v3_unbalanced_marker_parsed_payload(
+    pub(crate) fn test_build_v4_unbalanced_marker_parsed_payload(
         sources: &BTreeMap<String, Vec<u8>>,
         manifests: &BTreeMap<String, Vec<u8>>,
         rel_path: &str,
@@ -6173,6 +6610,18 @@ pub(crate) mod go_native_config_observation_tests {
                 builtin: "new".to_string(),
             });
         }
+        frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+    }
+
+    pub(crate) fn test_build_v4_invalid_package_span_parsed_payload(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        rel_path: &str,
+        span: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
+        let mut p = builder.files[rel_path].parsed.clone();
+        p.extraction.package_line_span = span;
         frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
     }
 
@@ -6235,5 +6684,129 @@ pub(crate) mod go_native_config_observation_tests {
         srcs_amb.insert("main.go".to_string(), b"package main\nimport \"example.com/x\"\nfunc main() {}\n".to_vec());
         let b_amb = GoGraphBuilder::build_full_from_map_with_manifests(&srcs_amb, &mans_amb).unwrap();
         assert!(b_amb.graph().unresolved_references.iter().any(|u| matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
+    }
+
+    #[test]
+    fn ckpt2b1_p09_precomputed_config_and_rejected_probe_controls() {
+        // 1. Contradictory active workspace replaces (nested ws/go.work targeting sibling ../../shared_a & ../../shared_b)
+        let mut mans = BTreeMap::from([
+            ("ws/go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./mod_b\n".to_vec()),
+            ("ws/mod_a/go.mod".to_string(), b"module example.com/mod_a\nreplace example.com/shared => ../../shared_a\n".to_vec()),
+            ("ws/mod_b/go.mod".to_string(), b"module example.com/mod_b\nreplace example.com/shared => ../../shared_b\n".to_vec()),
+            ("shared_a/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+            ("shared_a/nested_sub/go.mod".to_string(), b"module example.com/nested\n".to_vec()),
+            ("shared_b/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+            ("standalone/go.mod".to_string(), b"module example.com/standalone\n".to_vec()),
+        ]);
+        let srcs = BTreeMap::from([
+            ("ws/mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared\"\nfunc A() { _ = shared.Val }\n".to_vec()),
+            ("ws/mod_b/b.go".to_string(), b"package b\nfunc B() {}\n".to_vec()),
+            ("shared_a/s.go".to_string(), b"package shared\nconst Val = 1\n".to_vec()),
+            ("shared_a/nested_sub/n.go".to_string(), b"package nested\nfunc N() {}\n".to_vec()),
+            ("shared_b/s.go".to_string(), b"package shared\nconst Val = 2\n".to_vec()),
+            ("standalone/st.go".to_string(), b"package standalone\nfunc St() {}\n".to_vec()),
+        ]);
+        let b1 = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        assert!(b1.ws_model.contradictory_replace_target_errors.contains_key("shared_a"));
+        assert!(b1.ws_model.contradictory_replace_target_errors.contains_key("shared_b"));
+        assert_eq!(b1.graph().files["ws/mod_a/a.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+        assert_eq!(b1.graph().files["ws/mod_b/b.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+        assert_eq!(b1.graph().files["shared_a/s.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+        assert_eq!(b1.graph().files["shared_b/s.go"].resolution_completeness, IrResolutionCompleteness::ConservativeApproximate);
+        // Nested standalone submodule and unrelated standalone module stay Complete
+        assert_eq!(b1.graph().files["shared_a/nested_sub/n.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+        assert_eq!(b1.graph().files["standalone/st.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+        // Rejected probes & deps & waiters recorded for actual populated targets
+        let entry_a = &b1.files["ws/mod_a/a.go"];
+        assert!(entry_a.resolved.probed_targets.contains(&ProbedTarget {
+            specifier: "example.com/shared".to_string(),
+            probed_rel_path: "shared_a/s.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }));
+        assert!(entry_a.resolved.probed_targets.contains(&ProbedTarget {
+            specifier: "example.com/shared".to_string(),
+            probed_rel_path: "shared_b/s.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }));
+        assert!(entry_a.resolved.forward_file_deps.contains("shared_a/s.go"));
+        assert!(entry_a.resolved.forward_file_deps.contains("shared_b/s.go"));
+        assert!(entry_a.resolved.unresolved_waiters.contains("go:pkg_dir:shared_a"));
+        assert!(entry_a.resolved.unresolved_waiters.contains("go:pkg_dir:shared_b"));
+
+        // Explicit go.work override resolves contradiction -> Complete + Positive
+        mans.insert("ws/go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./mod_b\nreplace example.com/shared => ../shared_a\n".to_vec());
+        let b1_ok = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        assert!(b1_ok.ws_model.contradictory_replace_target_errors.is_empty());
+        assert_eq!(b1_ok.graph().files["shared_a/s.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+        assert_eq!(b1_ok.graph().files["shared_b/s.go"].resolution_completeness, IrResolutionCompleteness::Complete);
+        assert!(b1_ok.files["ws/mod_a/a.go"].resolved.probed_targets.contains(&ProbedTarget {
+            specifier: "example.com/shared".to_string(),
+            probed_rel_path: "shared_a/s.go".to_string(),
+            outcome: ProbeOutcome::Positive,
+        }));
+
+        // 2. Duplicate enrolled roots (one populated, one unpopulated) + incremental add/delete wakeups + non-fabrication
+        let dup_mans = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse ./dup_a\nuse ./dup_b\nuse ./app\n".to_vec()),
+            ("dup_a/go.mod".to_string(), b"module example.com/dup\n".to_vec()),
+            ("dup_b/go.mod".to_string(), b"module example.com/dup\n".to_vec()),
+            ("app/go.mod".to_string(), b"module example.com/app\n".to_vec()),
+        ]);
+        let mut dup_srcs = BTreeMap::from([
+            ("dup_a/pkg/a.go".to_string(), b"package pkg\nfunc A() {}\n".to_vec()),
+            ("app/main.go".to_string(), b"package main\nimport \"example.com/dup/pkg\"\nfunc main() { pkg.A() }\n".to_vec()),
+        ]);
+        let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&dup_srcs, &dup_mans).unwrap();
+        let app_e = &inc.files["app/main.go"];
+        assert!(app_e.resolved.probed_targets.contains(&ProbedTarget {
+            specifier: "example.com/dup/pkg".to_string(),
+            probed_rel_path: "dup_a/pkg/a.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }));
+        assert_eq!(app_e.resolved.probed_targets.len(), 1, "must NOT fabricate Rejected probe for unpopulated dup_b/pkg");
+        assert!(app_e.resolved.unresolved_waiters.contains("go:pkg_dir:dup_a/pkg"));
+        assert!(app_e.resolved.unresolved_waiters.contains("go:pkg_dir:dup_b/pkg"));
+
+        // Incremental add of dup_b/pkg/b.go wakes app/main.go
+        let b_bytes = b"package pkg\nfunc B() {}\n".to_vec();
+        dup_srcs.insert("dup_b/pkg/b.go".to_string(), b_bytes.clone());
+        inc.apply_changes(
+            &BTreeMap::from([("dup_b/pkg/b.go".to_string(), b_bytes)]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ).unwrap();
+        let cold2 = GoGraphBuilder::build_full_from_map_with_manifests(&dup_srcs, &dup_mans).unwrap();
+        assert_eq!(inc.graph(), cold2.graph());
+        assert_eq!(inc.files["app/main.go"].resolved.probed_targets.len(), 2);
+
+        // Incremental delete of dup_a/pkg/a.go wakes app/main.go
+        dup_srcs.remove("dup_a/pkg/a.go");
+        inc.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::from(["dup_a/pkg/a.go".to_string()]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ).unwrap();
+        let cold3 = GoGraphBuilder::build_full_from_map_with_manifests(&dup_srcs, &dup_mans).unwrap();
+        assert_eq!(inc.graph(), cold3.graph());
+        assert_eq!(inc.files["app/main.go"].resolved.probed_targets, vec![ProbedTarget {
+            specifier: "example.com/dup/pkg".to_string(),
+            probed_rel_path: "dup_b/pkg/b.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }]);
+
+        // 3. Non-fabrication negative controls: escaping replace, remote version-qualified replace, fmt under broken go.work
+        let nf_mans = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse .\nuse ../escape\nreplace example.com/vq v1.0.0 => ./vq_unpop\nreplace example.com/rem v1.0.0 => example.com/other\n".to_vec()),
+            ("go.mod".to_string(), b"module example.com/root\n".to_vec()),
+        ]);
+        let nf_srcs = BTreeMap::from([(
+            "main.go".to_string(),
+            b"package main\nimport (\n\t\"fmt\"\n\t\"example.com/vq\"\n\t\"example.com/rem\"\n)\nfunc main() {}\n".to_vec(),
+        )]);
+        let b_nf = GoGraphBuilder::build_full_from_map_with_manifests(&nf_srcs, &nf_mans).unwrap();
+        assert!(b_nf.files["main.go"].resolved.probed_targets.is_empty(), "must not fabricate Rejected probes");
+        assert!(b_nf.files["main.go"].resolved.unresolved_waiters.contains("go:pkg_dir:vq_unpop"));
     }
 }

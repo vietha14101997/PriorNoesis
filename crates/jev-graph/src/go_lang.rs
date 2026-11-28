@@ -268,6 +268,7 @@ pub struct GoFunctionBodyEvents {
 pub struct GoFileExtraction {
     pub rel_path: String,
     pub package_name: String,
+    pub package_line_span: Option<(u32, u32)>,
     pub module_name: String,
     pub build_meta: GoFileBuildMeta,
     pub parse_status: GoParseStatus,
@@ -1519,6 +1520,7 @@ pub fn extract_go_file_with_parser(
         return GoFileExtraction {
             rel_path: norm_rel,
             package_name: String::new(),
+            package_line_span: None,
             module_name: "unknown".to_string(),
             build_meta: GoFileBuildMeta {
                 is_test_file,
@@ -1552,6 +1554,7 @@ pub fn extract_go_file_with_parser(
     let parse_error_count = count_syntax_errors(root);
 
     let mut package_name = String::new();
+    let mut package_line_span: Option<(u32, u32)> = None;
     let mut build_constraints = Vec::new();
     let mut seen_pkg = false;
     let mut imports = Vec::new();
@@ -1581,11 +1584,23 @@ pub fn extract_go_file_with_parser(
             }
             "package_clause" => {
                 seen_pkg = true;
+                let mut valid_ident = false;
                 let mut pc = ch.walk();
                 for pchild in ch.named_children(&mut pc) {
                     if pchild.kind() == "package_identifier" {
-                        package_name = node_text(pchild, source_bytes).trim().to_string();
+                        let ident = node_text(pchild, source_bytes).trim();
+                        if package_name.is_empty() && !ident.is_empty() {
+                            package_name = ident.to_string();
+                        }
+                        if !pchild.is_missing() && !pchild.has_error() && !ident.is_empty() {
+                            valid_ident = true;
+                        }
                     }
+                }
+                if package_line_span.is_none() && valid_ident && !ch.has_error() && !ch.is_missing() {
+                    let s = (ch.start_position().row + 1) as u32;
+                    let e = ((ch.end_position().row + 1) as u32).max(s);
+                    package_line_span = Some((s, e));
                 }
             }
             "import_declaration" => {
@@ -2463,6 +2478,7 @@ pub fn extract_go_file_with_parser(
     GoFileExtraction {
         rel_path: norm_rel,
         package_name,
+        package_line_span,
         module_name,
         build_meta: GoFileBuildMeta {
             is_test_file,

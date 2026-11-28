@@ -57,7 +57,7 @@ pub struct WorktreeSourceSnapshot {
 
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const RESOLUTION_PROFILE_ID_V1: u32 = 1;
-pub const GO_SEMANTICS_COMPAT_VER: u32 = 3;
+pub const GO_SEMANTICS_COMPAT_VER: u32 = 4;
 
 pub const LANG_MASK_PYTHON: u32 = 1 << 0;
 pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
