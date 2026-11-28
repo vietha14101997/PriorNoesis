@@ -1428,6 +1428,11 @@ pub fn decide_or_recompute_communities(
 ) -> Result<CommunityDecision, LeidenError> {
     let ((canonical_keys, graph, semantic_edges), struct_edges_blake3) =
         project_graph_ir_with_struct_fp(ir)?;
+    let has_go = ir
+        .files
+        .values()
+        .any(|f| f.capability.language == "go")
+        || !ir.go_file_ownership_meta.is_empty();
 
     if let (
         CommunityPolicy::IncrementalHysteresis { threshold_bps },
@@ -1436,7 +1441,7 @@ pub fn decide_or_recompute_communities(
     {
         if prev.baseline_node_keys == canonical_keys
             && prev.baseline_node_communities.len() == canonical_keys.len()
-            && prev.baseline_struct_edges_blake3 == struct_edges_blake3
+            && (!has_go || prev.baseline_struct_edges_blake3 == struct_edges_blake3)
         {
             let baseline_edges = prev.baseline_semantic_edges.len() as u64;
             let delta = symmetric_edge_delta(&prev.baseline_semantic_edges, &semantic_edges);
@@ -2380,5 +2385,98 @@ mod tests {
         )
         .unwrap();
         assert!(d_missing.recomputed);
+    }
+
+    #[test]
+    fn r08_non_go_preserves_historical_reuse_while_go_recomputes_on_struct_change() {
+        use crate::ir::{
+            EdgeProvenance, EdgeProvenanceKind, FileIrSummary, IrEdge, IrNode,
+            IrResolutionCompleteness,
+        };
+        use crate::{Confidence, FileCapability, RelationKind};
+
+        let make_ir = |lang: &str, rel: &str, mod_name: &str, f_container: Option<&str>| {
+            let mut ir = GraphIr::default();
+            ir.files.insert(
+                rel.to_string(),
+                FileIrSummary {
+                    rel_path: rel.to_string(),
+                    module_name: mod_name.to_string(),
+                    content_blake3: "00".to_string(),
+                    body_fp: "00".to_string(),
+                    resolution_fp: "00".to_string(),
+                    resolution_completeness: IrResolutionCompleteness::Complete,
+                    has_wildcard_import: false,
+                    parse_error_count: 0,
+                    capability: FileCapability {
+                        language: lang.to_string(),
+                        analysis_tier: 1,
+                        parse_status: "ok".to_string(),
+                        symbol_resolution: "ok".to_string(),
+                        call_graph: "ok".to_string(),
+                        unresolved_references: 0,
+                    },
+                },
+            );
+            let mk_node = |ck: &str, container: Option<&str>, name: &str, qname: &str, kind: &str, id_kind: NodeIdentityKind| IrNode {
+                canonical_key: ck.to_string(),
+                file_path: rel.to_string(),
+                module_name: mod_name.to_string(),
+                container: container.map(ToString::to_string),
+                name: name.to_string(),
+                qualified_name: qname.to_string(),
+                kind: kind.to_string(),
+                start_line: 1,
+                end_line: 1,
+                identity_kind: id_kind,
+                identity_stability: IrIdentityStability::DurableCanonical,
+                has_parse_error: false,
+                ast_v2_fp: None,
+                resolution_fp: "r".to_string(),
+                docstring: None,
+            };
+            let mod_ck = format!("{rel}::<module>");
+            let cls_ck = format!("{rel}::C#class");
+            let fn_ck = format!("{rel}::f#function");
+            ir.nodes.insert(mod_ck.clone(), mk_node(&mod_ck, None, "<module>", "<module>", "module", NodeIdentityKind::Module));
+            ir.nodes.insert(cls_ck.clone(), mk_node(&cls_ck, None, "C", "C", "class", NodeIdentityKind::Symbol));
+            ir.nodes.insert(fn_ck.clone(), mk_node(&fn_ck, f_container, "f", "f", "function", NodeIdentityKind::Symbol));
+            ir.edges.insert(IrEdge {
+                src: fn_ck,
+                dst: cls_ck,
+                relation: RelationKind::References,
+                confidence: Confidence::Extracted,
+                provenance: EdgeProvenance {
+                    kind: EdgeProvenanceKind::LexicalSymbolReference,
+                    site_file: rel.to_string(),
+                    site_line: 1,
+                    evidence: Vec::new(),
+                },
+            });
+            ir.validate_invariants().unwrap();
+            ir
+        };
+
+        let cfg = LeidenConfig::default();
+
+        // 1. Go-free (python): structural-only change with identical keys, 0 semantic delta, and connected partition REUSES cached communities
+        let py1 = make_ir("python", "a.py", "a", None);
+        let py2 = make_ir("python", "a.py", "a", Some("C"));
+        let (_, fp_py1) = project_graph_ir_with_struct_fp(&py1).unwrap();
+        let (_, fp_py2) = project_graph_ir_with_struct_fp(&py2).unwrap();
+        assert_ne!(fp_py1, fp_py2, "structural projection fingerprint must differ");
+        let d_py1 = decide_or_recompute_communities(&py1, None, CommunityPolicy::default(), &cfg).unwrap();
+        let d_py2 = decide_or_recompute_communities(&py2, Some(&d_py1.cache_state), CommunityPolicy::default(), &cfg).unwrap();
+        assert!(!d_py2.recomputed, "Go-free graph must preserve historical reuse when keys/sem-edges unchanged and partition connected");
+        assert_eq!(d_py2.edge_delta, 0);
+        let d_py_force = decide_or_recompute_communities(&py2, Some(&d_py1.cache_state), CommunityPolicy::ForceRecompute, &cfg).unwrap();
+        assert!(d_py_force.recomputed);
+
+        // 2. Equivalent Go-containing graph: structural-only change MUST recompute
+        let go1 = make_ir("go", "a.go", "a", None);
+        let go2 = make_ir("go", "a.go", "a", Some("C"));
+        let d_go1 = decide_or_recompute_communities(&go1, None, CommunityPolicy::default(), &cfg).unwrap();
+        let d_go2 = decide_or_recompute_communities(&go2, Some(&d_go1.cache_state), CommunityPolicy::default(), &cfg).unwrap();
+        assert!(d_go2.recomputed, "Go-containing graph must recompute on structural-only change");
     }
 }

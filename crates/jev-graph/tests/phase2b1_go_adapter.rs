@@ -3490,13 +3490,43 @@ fn ckpt2b1_p09_final_provider_eligibility_and_manifest_transitions_controls() {
 #[test]
 fn ckpt2b1_p02_reparenting_exact_reproduction_and_controls() {
     use jev_graph::leiden::{
-        decide_or_recompute_communities, detect_communities, project_graph_ir,
-        verify_connected_communities, CommunityPolicy, LeidenConfig, W_STRUCT,
+        compute_modularity_num_i128, decide_or_recompute_communities, detect_communities,
+        project_graph_ir, run_leiden_core, verify_connected_communities, CommunityAssignment,
+        CommunityPolicy, LeidenConfig, LeidenGraph, W_SEM, W_STRUCT,
     };
 
     let cfg = LeidenConfig::default();
 
-    // 1. Exact production reproduction of F1_e1_split_pkg (48 nodes, 52 edges, M=104000, K=10, 6 module singletons)
+    let weighted_key_edges = |keys: &[String], g: &LeidenGraph| -> BTreeSet<(String, String, i128)> {
+        g.edges_undirected
+            .iter()
+            .map(|&(u, v, w)| {
+                let a = &keys[u];
+                let b = &keys[v];
+                if a <= b {
+                    (a.clone(), b.clone(), w)
+                } else {
+                    (b.clone(), a.clone(), w)
+                }
+            })
+            .collect()
+    };
+    let canonical_partition_sets = |ca: &CommunityAssignment| -> BTreeSet<BTreeSet<String>> {
+        let mut by_cid: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        for (k, &cid) in &ca.node_communities {
+            by_cid.entry(cid).or_default().insert(k.clone());
+        }
+        by_cid.into_values().collect()
+    };
+    let edge_pair = |a: &str, b: &str, w: i128| -> (String, String, i128) {
+        if a <= b {
+            (a.to_string(), b.to_string(), w)
+        } else {
+            (b.to_string(), a.to_string(), w)
+        }
+    };
+
+    // 1. Exact production reproduction of F1_e1_split_pkg (48 nodes, exact 52 weighted edges, M=104000, Q_num=6400000000, exact 10 partition sets)
     {
         let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/e1\n\ngo 1.22\n".to_vec())]);
         let mut srcs = BTreeMap::new();
@@ -3525,37 +3555,119 @@ fn ckpt2b1_p02_reparenting_exact_reproduction_and_controls() {
         assert_eq!(keys.len(), 48);
         assert_eq!(g.edges_undirected.len(), 52);
         assert_eq!(g.total_weight_m().unwrap(), 104_000);
-        let ca = detect_communities(b.graph(), &cfg).unwrap();
-        assert_eq!(ca.community_count, 10);
-        // All 6 methods_a.go / methods_b.go <module> nodes are degree-0 singletons
-        let deg = g.node_degrees().unwrap();
-        let iso_mods = keys
-            .iter()
-            .enumerate()
-            .filter(|&(i, k)| deg[i] == 0 && b.graph().nodes[k].identity_kind == jev_graph::NodeIdentityKind::Module)
-            .count();
-        assert_eq!(iso_mods, 6);
-        // Cross-file methods co-cluster with their Engine struct: 15/18 exact match to F1_e1_split_pkg.json
-        let mut rc_cross = 0usize;
+
+        let mut expected_f1_edges: BTreeSet<(String, String, i128)> = BTreeSet::new();
         for pkg in ["auth", "billing", "notify"] {
-            let eng_c = ca.node_communities[&format!("{pkg}/types.go::Engine#struct")];
-            for (f, m) in [
-                ("methods_a.go", "Start"),
-                ("methods_a.go", "Stop"),
-                ("methods_a.go", "Reset"),
-                ("methods_b.go", "Check"),
-                ("methods_b.go", "Apply"),
-                ("methods_b.go", "Flush"),
-            ] {
-                if ca.node_communities[&format!("{pkg}/{f}::Engine.{m}#method")] == eng_c {
-                    rc_cross += 1;
-                }
+            let eng = format!("{pkg}/types.go::Engine#struct");
+            let rec = format!("{pkg}/types.go::Record#struct");
+            let new_eng = format!("{pkg}/types.go::NewEngine#function");
+            let t_mod = format!("{pkg}/types.go::<module>#module");
+            let h_mod = format!("{pkg}/helpers.go::<module>#module");
+            let norm = format!("{pkg}/helpers.go::Normalize#function");
+            let val = format!("{pkg}/helpers.go::Validate#function");
+            let fmt_fn = format!("{pkg}/helpers.go::Format#function");
+            // Same-file structural
+            for s in [&eng, &rec, &new_eng] {
+                expected_f1_edges.insert(edge_pair(&t_mod, s, W_STRUCT));
+            }
+            for s in [&norm, &val, &fmt_fn] {
+                expected_f1_edges.insert(edge_pair(&h_mod, s, W_STRUCT));
+            }
+            // Semantic within pkg
+            expected_f1_edges.insert(edge_pair(&new_eng, &eng, W_SEM));
+            // Reparented cross-file structural + semantic calls
+            for m in ["Start", "Stop", "Reset"] {
+                expected_f1_edges.insert(edge_pair(&eng, &format!("{pkg}/methods_a.go::Engine.{m}#method"), W_STRUCT));
+            }
+            for (m, callee) in [("Check", &norm), ("Apply", &val), ("Flush", &fmt_fn)] {
+                let mk = format!("{pkg}/methods_b.go::Engine.{m}#method");
+                expected_f1_edges.insert(edge_pair(&eng, &mk, W_STRUCT));
+                expected_f1_edges.insert(edge_pair(&mk, callee, W_SEM));
             }
         }
-        assert_eq!(rc_cross, 15, "expected exact 15/18 cross-file receiver co-clustering");
+        // Cross-package semantic edges (imports_from targets lexicographically first file helpers.go::<module>)
+        for (src_pkg, dst_pkg) in [("auth", "billing"), ("billing", "notify")] {
+            expected_f1_edges.insert(edge_pair(
+                &format!("{src_pkg}/helpers.go::<module>#module"),
+                &format!("{dst_pkg}/helpers.go::<module>#module"),
+                W_SEM,
+            ));
+            expected_f1_edges.insert(edge_pair(
+                &format!("{src_pkg}/helpers.go::Format#function"),
+                &format!("{dst_pkg}/types.go::NewEngine#function"),
+                W_SEM,
+            ));
+        }
+        assert_eq!(weighted_key_edges(&keys, &g), expected_f1_edges);
+
+        let raw_part = run_leiden_core(&g, &cfg).unwrap();
+        assert_eq!(
+            compute_modularity_num_i128(&g, &raw_part, cfg.gamma_num, cfg.gamma_den).unwrap(),
+            6_400_000_000
+        );
+        let ca = detect_communities(b.graph(), &cfg).unwrap();
+        assert_eq!(ca.community_count, 10);
+
+        let mut expected_f1_parts: BTreeSet<BTreeSet<String>> = BTreeSet::new();
+        for pkg in ["auth", "notify"] {
+            let mut s = BTreeSet::new();
+            for item in [
+                "helpers.go::<module>#module",
+                "helpers.go::Format#function",
+                "helpers.go::Normalize#function",
+                "helpers.go::Validate#function",
+                "methods_a.go::Engine.Reset#method",
+                "methods_a.go::Engine.Start#method",
+                "methods_a.go::Engine.Stop#method",
+                "methods_b.go::Engine.Apply#method",
+                "methods_b.go::Engine.Check#method",
+                "methods_b.go::Engine.Flush#method",
+                "types.go::<module>#module",
+                "types.go::Engine#struct",
+                "types.go::NewEngine#function",
+                "types.go::Record#struct",
+            ] {
+                s.insert(format!("{pkg}/{item}"));
+            }
+            expected_f1_parts.insert(s);
+        }
+        expected_f1_parts.insert(
+            [
+                "billing/helpers.go::<module>#module",
+                "billing/helpers.go::Format#function",
+                "billing/helpers.go::Normalize#function",
+                "billing/helpers.go::Validate#function",
+                "billing/methods_b.go::Engine.Apply#method",
+                "billing/methods_b.go::Engine.Check#method",
+                "billing/methods_b.go::Engine.Flush#method",
+            ]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect(),
+        );
+        expected_f1_parts.insert(
+            [
+                "billing/methods_a.go::Engine.Reset#method",
+                "billing/methods_a.go::Engine.Start#method",
+                "billing/methods_a.go::Engine.Stop#method",
+                "billing/types.go::<module>#module",
+                "billing/types.go::Engine#struct",
+                "billing/types.go::NewEngine#function",
+                "billing/types.go::Record#struct",
+            ]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect(),
+        );
+        for pkg in ["auth", "billing", "notify"] {
+            for f in ["methods_a.go", "methods_b.go"] {
+                expected_f1_parts.insert(BTreeSet::from([format!("{pkg}/{f}::<module>#module")]));
+            }
+        }
+        assert_eq!(canonical_partition_sets(&ca), expected_f1_parts);
     }
 
-    // 2. Mixed-file unrelated receivers (F3 two mixed files & F3b single mixed file -> 0 false merges!)
+    // 2. Mixed-file unrelated receivers: exact F3 (two mixed files) and F3b (single mixed file)
     {
         let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/mix\n\ngo 1.22\n".to_vec())]);
         let srcs = BTreeMap::from([
@@ -3565,17 +3677,114 @@ fn ckpt2b1_p02_reparenting_exact_reproduction_and_controls() {
             ("pkg/mix/mixed_b.go".to_string(), b"package mix\nfunc (a *Alpha) AlphaB1() int { return a.A + 2 }\nfunc (a *Alpha) AlphaB2() int { return a.A + 3 }\nfunc (b *Beta) BetaB1() int { return b.B + 2 }\nfunc (b *Beta) BetaB2() int { return b.B + 3 }\n".to_vec()),
         ]);
         let b = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        let (keys, g, _) = project_graph_ir(b.graph()).unwrap();
+        assert_eq!(keys.len(), 16);
+        assert_eq!(g.edges_undirected.len(), 14);
+        assert_eq!(g.total_weight_m().unwrap(), 28_000);
+        let expected_f3_edges: BTreeSet<(String, String, i128)> = [
+            edge_pair("pkg/mix/alpha.go::<module>#module", "pkg/mix/alpha.go::Alpha#struct", W_STRUCT),
+            edge_pair("pkg/mix/alpha.go::<module>#module", "pkg/mix/alpha.go::NewAlpha#function", W_STRUCT),
+            edge_pair("pkg/mix/alpha.go::NewAlpha#function", "pkg/mix/alpha.go::Alpha#struct", W_SEM),
+            edge_pair("pkg/mix/beta.go::<module>#module", "pkg/mix/beta.go::Beta#struct", W_STRUCT),
+            edge_pair("pkg/mix/beta.go::<module>#module", "pkg/mix/beta.go::NewBeta#function", W_STRUCT),
+            edge_pair("pkg/mix/beta.go::NewBeta#function", "pkg/mix/beta.go::Beta#struct", W_SEM),
+            edge_pair("pkg/mix/alpha.go::Alpha#struct", "pkg/mix/mixed_a.go::Alpha.AlphaA1#method", W_STRUCT),
+            edge_pair("pkg/mix/alpha.go::Alpha#struct", "pkg/mix/mixed_a.go::Alpha.AlphaA2#method", W_STRUCT),
+            edge_pair("pkg/mix/alpha.go::Alpha#struct", "pkg/mix/mixed_b.go::Alpha.AlphaB1#method", W_STRUCT),
+            edge_pair("pkg/mix/alpha.go::Alpha#struct", "pkg/mix/mixed_b.go::Alpha.AlphaB2#method", W_STRUCT),
+            edge_pair("pkg/mix/beta.go::Beta#struct", "pkg/mix/mixed_a.go::Beta.BetaA1#method", W_STRUCT),
+            edge_pair("pkg/mix/beta.go::Beta#struct", "pkg/mix/mixed_a.go::Beta.BetaA2#method", W_STRUCT),
+            edge_pair("pkg/mix/beta.go::Beta#struct", "pkg/mix/mixed_b.go::Beta.BetaB1#method", W_STRUCT),
+            edge_pair("pkg/mix/beta.go::Beta#struct", "pkg/mix/mixed_b.go::Beta.BetaB2#method", W_STRUCT),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(weighted_key_edges(&keys, &g), expected_f3_edges);
+        let raw = run_leiden_core(&g, &cfg).unwrap();
+        assert_eq!(compute_modularity_num_i128(&g, &raw, cfg.gamma_num, cfg.gamma_den).unwrap(), 392_000_000);
         let ca = detect_communities(b.graph(), &cfg).unwrap();
-        assert_eq!(ca.community_count, 4);
-        let c_alpha = ca.node_communities["pkg/mix/alpha.go::Alpha#struct"];
-        let c_beta = ca.node_communities["pkg/mix/beta.go::Beta#struct"];
-        assert_ne!(c_alpha, c_beta, "Alpha and Beta must NOT false-merge");
-        for m in ["mixed_a.go::Alpha.AlphaA1", "mixed_a.go::Alpha.AlphaA2", "mixed_b.go::Alpha.AlphaB1", "mixed_b.go::Alpha.AlphaB2"] {
-            assert_eq!(ca.node_communities[&format!("pkg/mix/{m}#method")], c_alpha);
-        }
-        for m in ["mixed_a.go::Beta.BetaA1", "mixed_a.go::Beta.BetaA2", "mixed_b.go::Beta.BetaB1", "mixed_b.go::Beta.BetaB2"] {
-            assert_eq!(ca.node_communities[&format!("pkg/mix/{m}#method")], c_beta);
-        }
+        let expected_f3_parts: BTreeSet<BTreeSet<String>> = [
+            [
+                "pkg/mix/alpha.go::<module>#module",
+                "pkg/mix/alpha.go::Alpha#struct",
+                "pkg/mix/alpha.go::NewAlpha#function",
+                "pkg/mix/mixed_a.go::Alpha.AlphaA1#method",
+                "pkg/mix/mixed_a.go::Alpha.AlphaA2#method",
+                "pkg/mix/mixed_b.go::Alpha.AlphaB1#method",
+                "pkg/mix/mixed_b.go::Alpha.AlphaB2#method",
+            ].into_iter().map(ToString::to_string).collect(),
+            [
+                "pkg/mix/beta.go::<module>#module",
+                "pkg/mix/beta.go::Beta#struct",
+                "pkg/mix/beta.go::NewBeta#function",
+                "pkg/mix/mixed_a.go::Beta.BetaA1#method",
+                "pkg/mix/mixed_a.go::Beta.BetaA2#method",
+                "pkg/mix/mixed_b.go::Beta.BetaB1#method",
+                "pkg/mix/mixed_b.go::Beta.BetaB2#method",
+            ].into_iter().map(ToString::to_string).collect(),
+            BTreeSet::from(["pkg/mix/mixed_a.go::<module>#module".to_string()]),
+            BTreeSet::from(["pkg/mix/mixed_b.go::<module>#module".to_string()]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(canonical_partition_sets(&ca), expected_f3_parts);
+    }
+
+    // 2b. F3b_unrelated_mixed_single_file (13 nodes, 12 edges, M=24000, Q_num=288000000, 3 partition sets)
+    {
+        let mans = BTreeMap::from([("go.mod".to_string(), b"module example.com/mix1\n\ngo 1.22\n".to_vec())]);
+        let srcs = BTreeMap::from([
+            ("pkg/mix1/alpha.go".to_string(), b"package mix1\ntype Alpha struct { A int }\nfunc NewAlpha() *Alpha { return &Alpha{A: 1} }\n".to_vec()),
+            ("pkg/mix1/beta.go".to_string(), b"package mix1\ntype Beta struct { B int }\nfunc NewBeta() *Beta { return &Beta{B: 2} }\n".to_vec()),
+            ("pkg/mix1/mixed.go".to_string(), b"package mix1\nfunc (a *Alpha) A1() int { return a.A }\nfunc (a *Alpha) A2() int { return a.A + 1 }\nfunc (a *Alpha) A3() int { return a.A + 2 }\nfunc (b *Beta) B1() int { return b.B }\nfunc (b *Beta) B2() int { return b.B + 1 }\nfunc (b *Beta) B3() int { return b.B + 2 }\n".to_vec()),
+        ]);
+        let b = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+        let (keys, g, _) = project_graph_ir(b.graph()).unwrap();
+        assert_eq!(keys.len(), 13);
+        assert_eq!(g.edges_undirected.len(), 12);
+        assert_eq!(g.total_weight_m().unwrap(), 24_000);
+        let expected_f3b_edges: BTreeSet<(String, String, i128)> = [
+            edge_pair("pkg/mix1/alpha.go::<module>#module", "pkg/mix1/alpha.go::Alpha#struct", W_STRUCT),
+            edge_pair("pkg/mix1/alpha.go::<module>#module", "pkg/mix1/alpha.go::NewAlpha#function", W_STRUCT),
+            edge_pair("pkg/mix1/alpha.go::NewAlpha#function", "pkg/mix1/alpha.go::Alpha#struct", W_SEM),
+            edge_pair("pkg/mix1/beta.go::<module>#module", "pkg/mix1/beta.go::Beta#struct", W_STRUCT),
+            edge_pair("pkg/mix1/beta.go::<module>#module", "pkg/mix1/beta.go::NewBeta#function", W_STRUCT),
+            edge_pair("pkg/mix1/beta.go::NewBeta#function", "pkg/mix1/beta.go::Beta#struct", W_SEM),
+            edge_pair("pkg/mix1/alpha.go::Alpha#struct", "pkg/mix1/mixed.go::Alpha.A1#method", W_STRUCT),
+            edge_pair("pkg/mix1/alpha.go::Alpha#struct", "pkg/mix1/mixed.go::Alpha.A2#method", W_STRUCT),
+            edge_pair("pkg/mix1/alpha.go::Alpha#struct", "pkg/mix1/mixed.go::Alpha.A3#method", W_STRUCT),
+            edge_pair("pkg/mix1/beta.go::Beta#struct", "pkg/mix1/mixed.go::Beta.B1#method", W_STRUCT),
+            edge_pair("pkg/mix1/beta.go::Beta#struct", "pkg/mix1/mixed.go::Beta.B2#method", W_STRUCT),
+            edge_pair("pkg/mix1/beta.go::Beta#struct", "pkg/mix1/mixed.go::Beta.B3#method", W_STRUCT),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(weighted_key_edges(&keys, &g), expected_f3b_edges);
+        let raw = run_leiden_core(&g, &cfg).unwrap();
+        assert_eq!(compute_modularity_num_i128(&g, &raw, cfg.gamma_num, cfg.gamma_den).unwrap(), 288_000_000);
+        let ca = detect_communities(b.graph(), &cfg).unwrap();
+        let expected_f3b_parts: BTreeSet<BTreeSet<String>> = [
+            [
+                "pkg/mix1/alpha.go::<module>#module",
+                "pkg/mix1/alpha.go::Alpha#struct",
+                "pkg/mix1/alpha.go::NewAlpha#function",
+                "pkg/mix1/mixed.go::Alpha.A1#method",
+                "pkg/mix1/mixed.go::Alpha.A2#method",
+                "pkg/mix1/mixed.go::Alpha.A3#method",
+            ].into_iter().map(ToString::to_string).collect(),
+            [
+                "pkg/mix1/beta.go::<module>#module",
+                "pkg/mix1/beta.go::Beta#struct",
+                "pkg/mix1/beta.go::NewBeta#function",
+                "pkg/mix1/mixed.go::Beta.B1#method",
+                "pkg/mix1/mixed.go::Beta.B2#method",
+                "pkg/mix1/mixed.go::Beta.B3#method",
+            ].into_iter().map(ToString::to_string).collect(),
+            BTreeSet::from(["pkg/mix1/mixed.go::<module>#module".to_string()]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(canonical_partition_sets(&ca), expected_f3b_parts);
     }
 
     // 3. Conservative eligibility, test visibility, metadata-only transitions, structural-only recompute, & rollback
