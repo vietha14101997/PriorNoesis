@@ -3901,5 +3901,76 @@ mod go_hydrated_observation_tests {
             assert_eq!(rst, 1);
         }
     }
+
+    #[test]
+    fn ckpt2b1_p09_final_hydrated_manifest_and_provider_transitions() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        let mut mans = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./shared_orig\nreplace example.com/shared => ./shared_a\n".to_vec()),
+            ("mod_a/go.mod".to_string(), b"module example.com/mod_a\n".to_vec()),
+            ("shared_orig/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+            ("shared_a/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+            ("shared_a/nested_sub/go.mod".to_string(), b"module example.com/nested\n".to_vec()),
+        ]);
+        let mut srcs = BTreeMap::from([
+            ("mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared/nested_sub\"\nfunc A() { nested_sub.N() }\n".to_vec()),
+            ("shared_orig/nested_sub/o.go".to_string(), b"package nested_sub\nfunc N() {}\n".to_vec()),
+            ("shared_a/nested_sub/n.go".to_string(), b"package nested_sub\nfunc N() {}\n".to_vec()),
+        ]);
+        for (rel, bytes) in srcs.iter().chain(mans.iter()) {
+            let p = ws.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+        }
+        let scan_opts = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..ScanOptions::default() };
+        let p1 = GraphPublisher::publish_worktree_with_full_options(
+            &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+            scan_opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(&layout.worktree_id, LANG_MASK_GO, RESOLUTION_PROFILE_ID_V1);
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let (hyd_opt, _, out, _) = IrCache::load_and_hydrate(
+            &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+        ).unwrap();
+        assert_eq!(out, CacheLoadOutcome::Hit);
+        let mut hyd = hyd_opt.unwrap();
+
+        // 1. Delete nested go.mod on hydrated builder -> shared_a/nested_sub/n.go becomes owned & resolves
+        mans.remove("shared_a/nested_sub/go.mod");
+        hyd.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::from(["shared_a/nested_sub/go.mod".to_string()]),
+        ).unwrap();
+        assert_eq!(hyd.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap().graph());
+
+        // 2. Remove replace in go.work -> resolves to shared_orig/nested_sub/o.go
+        let next_work = b"go 1.22\nuse ./mod_a\nuse ./shared_orig\n".to_vec();
+        mans.insert("go.work".to_string(), next_work.clone());
+        hyd.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::from([("go.work".to_string(), next_work)]),
+            &BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(hyd.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap().graph());
+
+        // 3. Remove provider shared_orig/nested_sub/o.go -> ExternalOrMissing
+        srcs.remove("shared_orig/nested_sub/o.go");
+        hyd.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::from(["shared_orig/nested_sub/o.go".to_string()]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(hyd.graph(), WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap().graph());
+    }
 }
 

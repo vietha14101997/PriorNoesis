@@ -327,6 +327,7 @@ enum ImportPackageResolution {
     },
     UnsupportedConfig {
         detail: String,
+        rejected_provider_dirs: Vec<String>,
         potential_dirs: Vec<String>,
     },
     ExternalOrMissing {
@@ -561,6 +562,13 @@ impl GoWorkspaceModel {
         }
     }
 
+    /// Returns true iff `dir` (which is `target_rel` or a descendant of `target_rel`)
+    /// has not crossed into a deeper nested `go.mod` boundary below `target_rel`.
+    fn replace_target_owns_dir(&self, target_rel: &str, dir: &str) -> bool {
+        self.nearest_mod_for_dir(dir).map(|nm| nm.dir.as_str())
+            == self.nearest_mod_for_dir(target_rel).map(|nm| nm.dir.as_str())
+    }
+
     fn contradictory_replace_target_for_dir(
         &self,
         caller_dir: &str,
@@ -720,30 +728,42 @@ impl GoWorkspaceModel {
         self.contradictory_replace_target_for_dir(caller_dir, caller_mod)
     }
 
-    fn collect_potential_dirs_for_import(
+    fn collect_unsupported_config_dirs(
         &self,
         import_path: &str,
         effective_replaces: Option<&ReplaceRuleMap>,
         active_mods: &[&GoModManifest],
-    ) -> Vec<String> {
-        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        catalog: &GoPackageCatalog,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut eligible_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut superseded_mod_prefixes: BTreeSet<&str> = BTreeSet::new();
+
         if let Some(by_old) = effective_replaces {
             for (old_m, rules) in by_old {
                 if import_path == old_m || import_path.starts_with(&format!("{old_m}/")) {
+                    if rules.iter().any(|r| !r.version_qualified) {
+                        superseded_mod_prefixes.insert(old_m.as_str());
+                    }
                     let suffix = import_path
                         .strip_prefix(old_m.as_str())
                         .unwrap_or("")
                         .trim_start_matches('/');
                     for r in rules {
                         if !r.unsafe_escape && is_local_replace_target(&r.raw_target) {
-                            dirs.insert(Self::join_replace_dir(&r.target_rel, suffix));
+                            let dir = Self::join_replace_dir(&r.target_rel, suffix);
+                            if self.replace_target_owns_dir(&r.target_rel, &dir) {
+                                eligible_dirs.insert(dir);
+                            }
                         }
                     }
                 }
             }
         }
         for m in active_mods {
-            if m.malformed || m.module_path.is_empty() {
+            if m.malformed
+                || m.module_path.is_empty()
+                || superseded_mod_prefixes.contains(m.module_path.as_str())
+            {
                 continue;
             }
             if import_path == m.module_path
@@ -757,11 +777,20 @@ impl GoWorkspaceModel {
                 if self.nearest_mod_for_dir(&dir).map(|nm| nm.dir.as_str())
                     == Some(m.dir.as_str())
                 {
-                    dirs.insert(dir);
+                    eligible_dirs.insert(dir);
                 }
             }
         }
-        dirs.into_iter().collect()
+
+        let mut rejected_provider_dirs: Vec<String> = Vec::new();
+        let mut potential_dirs: Vec<String> = Vec::new();
+        for d in eligible_dirs {
+            if !catalog.imported_package_files(&d).is_empty() {
+                rejected_provider_dirs.push(d.clone());
+            }
+            potential_dirs.push(d);
+        }
+        (rejected_provider_dirs, potential_dirs)
     }
 
     /// Resolve an import path for a file in `caller_dir` using active workspace membership,
@@ -774,13 +803,16 @@ impl GoWorkspaceModel {
     ) -> ImportPackageResolution {
         let (effective_replaces, active_mods, scope_err) = self.resolve_scope_for_dir(caller_dir);
         if let Some(detail) = scope_err {
+            let (rejected_provider_dirs, potential_dirs) = self.collect_unsupported_config_dirs(
+                import_path,
+                effective_replaces,
+                &active_mods,
+                catalog,
+            );
             return ImportPackageResolution::UnsupportedConfig {
                 detail,
-                potential_dirs: self.collect_potential_dirs_for_import(
-                    import_path,
-                    effective_replaces,
-                    &active_mods,
-                ),
+                rejected_provider_dirs,
+                potential_dirs,
             };
         }
 
@@ -799,16 +831,22 @@ impl GoWorkspaceModel {
                                 .unwrap_or("")
                                 .trim_start_matches('/');
                             let dir = Self::join_replace_dir(&target_rel, suffix);
-                            candidates.push((old_m.len(), dir, true));
+                            if self.replace_target_owns_dir(&target_rel, &dir) {
+                                candidates.push((old_m.len(), dir, true));
+                            }
                         }
                         Err(detail) => {
-                            return ImportPackageResolution::UnsupportedConfig {
-                                detail,
-                                potential_dirs: self.collect_potential_dirs_for_import(
+                            let (rejected_provider_dirs, potential_dirs) = self
+                                .collect_unsupported_config_dirs(
                                     import_path,
                                     effective_replaces,
                                     &active_mods,
-                                ),
+                                    catalog,
+                                );
+                            return ImportPackageResolution::UnsupportedConfig {
+                                detail,
+                                rejected_provider_dirs,
+                                potential_dirs,
                             };
                         }
                     }
@@ -1846,12 +1884,16 @@ fn resolve_single_go_file(
         match ws_model.resolve_import_package(&caller_dir, &imp.path, catalog) {
             ImportPackageResolution::UnsupportedConfig {
                 detail,
+                rejected_provider_dirs,
                 potential_dirs,
             } => {
                 approx = true;
                 for pd in &potential_dirs {
                     unresolved_waiters.insert(format!("go:pkg_dir:{pd}"));
-                    let pkg_files = catalog.imported_package_files(pd);
+                }
+                for rpd in &rejected_provider_dirs {
+                    unresolved_waiters.insert(format!("go:pkg_dir:{rpd}"));
+                    let pkg_files = catalog.imported_package_files(rpd);
                     let mut seen_pkg_rep: BTreeSet<&str> = BTreeSet::new();
                     for (pkg, tf) in &pkg_files {
                         if tf != rel {
@@ -6808,5 +6850,162 @@ pub(crate) mod go_native_config_observation_tests {
         let b_nf = GoGraphBuilder::build_full_from_map_with_manifests(&nf_srcs, &nf_mans).unwrap();
         assert!(b_nf.files["main.go"].resolved.probed_targets.is_empty(), "must not fabricate Rejected probes");
         assert!(b_nf.files["main.go"].resolved.unresolved_waiters.contains("go:pkg_dir:vq_unpop"));
+    }
+
+    #[test]
+    fn ckpt2b1_p09_final_superseded_and_nested_replace_eligibility_controls() {
+        // Control 1: Superseded active module under contradictory replaces + unrelated scope_err
+        let mut mans1 = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./mod_b\nuse ./shared_orig\n".to_vec()),
+            ("mod_a/go.mod".to_string(), b"module example.com/mod_a\nreplace example.com/shared => ../shared_a\n".to_vec()),
+            ("mod_b/go.mod".to_string(), b"module example.com/mod_b\nreplace example.com/shared => ../shared_b\n".to_vec()),
+            ("shared_orig/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+            ("shared_a/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+            ("shared_b/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+        ]);
+        let srcs1 = BTreeMap::from([
+            ("mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared/pkg\"\nfunc A() { pkg.Run() }\n".to_vec()),
+            ("mod_b/b.go".to_string(), b"package b\nfunc B() {}\n".to_vec()),
+            ("shared_orig/pkg/orig.go".to_string(), b"package pkg\nfunc Run() {}\n".to_vec()),
+            ("shared_a/pkg/a.go".to_string(), b"package pkg\nfunc Run() {}\n".to_vec()),
+            ("shared_b/pkg/b.go".to_string(), b"package pkg\nfunc Run() {}\n".to_vec()),
+        ]);
+        let mut inc1 = GoGraphBuilder::build_full_from_map_with_manifests(&srcs1, &mans1).unwrap();
+        let entry_a1 = &inc1.files["mod_a/a.go"];
+        assert!(entry_a1.resolved.probed_targets.contains(&ProbedTarget {
+            specifier: "example.com/shared/pkg".to_string(),
+            probed_rel_path: "shared_a/pkg/a.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }));
+        assert!(entry_a1.resolved.probed_targets.contains(&ProbedTarget {
+            specifier: "example.com/shared/pkg".to_string(),
+            probed_rel_path: "shared_b/pkg/b.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }));
+        assert!(!entry_a1.resolved.probed_targets.iter().any(|p| p.probed_rel_path.starts_with("shared_orig/")));
+        assert!(!entry_a1.resolved.forward_file_deps.contains("shared_orig/pkg/orig.go"));
+
+        // Valid replace under unrelated scope_err (use ../escape) -> still excludes superseded shared_orig
+        let mut mans1_esc = mans1.clone();
+        mans1_esc.insert("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./shared_orig\nuse ../escape\n".to_vec());
+        let b1_esc = GoGraphBuilder::build_full_from_map_with_manifests(&srcs1, &mans1_esc).unwrap();
+        let entry_esc = &b1_esc.files["mod_a/a.go"];
+        assert_eq!(entry_esc.resolved.probed_targets, vec![ProbedTarget {
+            specifier: "example.com/shared/pkg".to_string(),
+            probed_rel_path: "shared_a/pkg/a.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }]);
+        assert!(!entry_esc.resolved.forward_file_deps.contains("shared_orig/pkg/orig.go"));
+
+        // Manifest transition: removing replaces restores Positive resolution to shared_orig
+        let mod_a_clean = b"module example.com/mod_a\n".to_vec();
+        let mod_b_clean = b"module example.com/mod_b\n".to_vec();
+        mans1.insert("mod_a/go.mod".to_string(), mod_a_clean.clone());
+        mans1.insert("mod_b/go.mod".to_string(), mod_b_clean.clone());
+        inc1.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::from([
+                ("mod_a/go.mod".to_string(), mod_a_clean),
+                ("mod_b/go.mod".to_string(), mod_b_clean),
+            ]),
+            &BTreeSet::new(),
+        ).unwrap();
+        let cold1 = GoGraphBuilder::build_full_from_map_with_manifests(&srcs1, &mans1).unwrap();
+        assert_eq!(inc1.graph(), cold1.graph());
+        assert_eq!(inc1.files["mod_a/a.go"].resolved.probed_targets, vec![ProbedTarget {
+            specifier: "example.com/shared/pkg".to_string(),
+            probed_rel_path: "shared_orig/pkg/orig.go".to_string(),
+            outcome: ProbeOutcome::Positive,
+        }]);
+
+        // Control 2: Replacement-derived dir crossing nested go.mod boundary (rejected & valid paths)
+        let mut mans2 = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./mod_b\n".to_vec()),
+            ("mod_a/go.mod".to_string(), b"module example.com/mod_a\nreplace example.com/shared => ../shared_a\n".to_vec()),
+            ("mod_b/go.mod".to_string(), b"module example.com/mod_b\nreplace example.com/shared => ../shared_b\n".to_vec()),
+            ("shared_a/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+            ("shared_a/nested_sub/go.mod".to_string(), b"module example.com/nested\n".to_vec()),
+            ("shared_b/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+        ]);
+        let srcs2 = BTreeMap::from([
+            ("mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared/nested_sub\"\nfunc A() { nested_sub.N() }\n".to_vec()),
+            ("mod_b/b.go".to_string(), b"package b\nfunc B() {}\n".to_vec()),
+            ("shared_a/nested_sub/n.go".to_string(), b"package nested_sub\nfunc N() {}\n".to_vec()),
+            ("shared_b/nested_sub/b.go".to_string(), b"package nested_sub\nfunc N() {}\n".to_vec()),
+        ]);
+        let b2 = GoGraphBuilder::build_full_from_map_with_manifests(&srcs2, &mans2).unwrap();
+        let e2 = &b2.files["mod_a/a.go"];
+        assert_eq!(e2.resolved.probed_targets, vec![ProbedTarget {
+            specifier: "example.com/shared/nested_sub".to_string(),
+            probed_rel_path: "shared_b/nested_sub/b.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }]);
+        assert!(!e2.resolved.forward_file_deps.contains("shared_a/nested_sub/n.go"));
+        assert!(!e2.resolved.unresolved_waiters.contains("go:pkg_dir:shared_a/nested_sub"));
+
+        // Valid single replace => ../shared_a still cannot cross shared_a/nested_sub/go.mod
+        mans2.insert("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./mod_b\nreplace example.com/shared => ./shared_a\n".to_vec());
+        let mut inc2 = GoGraphBuilder::build_full_from_map_with_manifests(&srcs2, &mans2).unwrap();
+        assert!(inc2.graph().unresolved_references.iter().any(|u| {
+            u.file == "mod_a/a.go"
+                && u.raw_target == "example.com/shared/nested_sub"
+                && u.reason == UnresolvedRefReason::ExternalOrMissingModule
+        }));
+        // Deleting shared_a/nested_sub/go.mod transitions ownership to shared_a -> Unique Positive
+        mans2.remove("shared_a/nested_sub/go.mod");
+        inc2.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::from(["shared_a/nested_sub/go.mod".to_string()]),
+        ).unwrap();
+        let cold2 = GoGraphBuilder::build_full_from_map_with_manifests(&srcs2, &mans2).unwrap();
+        assert_eq!(inc2.graph(), cold2.graph());
+        assert_eq!(inc2.files["mod_a/a.go"].resolved.probed_targets, vec![ProbedTarget {
+            specifier: "example.com/shared/nested_sub".to_string(),
+            probed_rel_path: "shared_a/nested_sub/n.go".to_string(),
+            outcome: ProbeOutcome::Positive,
+        }]);
+
+        // Control 3: Version-qualified-only replace alongside enrolled main module + unpopulated waiter + provider add/remove
+        let mans3 = BTreeMap::from([
+            ("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./shared_orig\n".to_vec()),
+            ("mod_a/go.mod".to_string(), b"module example.com/mod_a\nreplace example.com/shared v1.0.0 => ../alt_vq\n".to_vec()),
+            ("shared_orig/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+        ]);
+        let mut srcs3 = BTreeMap::from([
+            ("mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared/pkg\"\nfunc A() {}\n".to_vec()),
+            ("shared_orig/pkg/orig.go".to_string(), b"package pkg\nfunc Orig() {}\n".to_vec()),
+        ]);
+        let mut inc3 = GoGraphBuilder::build_full_from_map_with_manifests(&srcs3, &mans3).unwrap();
+        assert_eq!(inc3.files["mod_a/a.go"].resolved.probed_targets, vec![ProbedTarget {
+            specifier: "example.com/shared/pkg".to_string(),
+            probed_rel_path: "shared_orig/pkg/orig.go".to_string(),
+            outcome: ProbeOutcome::Rejected,
+        }]);
+        assert!(inc3.files["mod_a/a.go"].resolved.unresolved_waiters.contains("go:pkg_dir:alt_vq/pkg"));
+
+        let v_bytes = b"package pkg\nfunc Alt() {}\n".to_vec();
+        srcs3.insert("alt_vq/pkg/v.go".to_string(), v_bytes.clone());
+        inc3.apply_changes(
+            &BTreeMap::from([("alt_vq/pkg/v.go".to_string(), v_bytes)]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(inc3.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs3, &mans3).unwrap().graph());
+        assert_eq!(inc3.files["mod_a/a.go"].resolved.probed_targets.len(), 2);
+
+        srcs3.remove("alt_vq/pkg/v.go");
+        inc3.apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::from(["alt_vq/pkg/v.go".to_string()]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(inc3.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs3, &mans3).unwrap().graph());
+        assert_eq!(inc3.files["mod_a/a.go"].resolved.probed_targets.len(), 1);
+        assert!(inc3.files["mod_a/a.go"].resolved.unresolved_waiters.contains("go:pkg_dir:alt_vq/pkg"));
     }
 }

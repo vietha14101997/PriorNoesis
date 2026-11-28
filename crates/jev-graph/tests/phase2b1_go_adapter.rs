@@ -3425,3 +3425,64 @@ fn ckpt2b1_p09_workspace_config_completeness_and_isolation_controls() {
         .iter()
         .any(|e| e.dst == val_n.id && e.relation == RelationKind::References));
 }
+
+#[test]
+fn ckpt2b1_p09_final_provider_eligibility_and_manifest_transitions_controls() {
+    let mut mans = BTreeMap::from([
+        ("go.work".to_string(), b"go 1.22\nuse ./mod_a\nuse ./shared_orig\nreplace example.com/shared => ./shared_a\n".to_vec()),
+        ("mod_a/go.mod".to_string(), b"module example.com/mod_a\n".to_vec()),
+        ("shared_orig/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+        ("shared_a/go.mod".to_string(), b"module example.com/shared\n".to_vec()),
+        ("shared_a/nested_sub/go.mod".to_string(), b"module example.com/nested\n".to_vec()),
+    ]);
+    let srcs = BTreeMap::from([
+        ("mod_a/a.go".to_string(), b"package a\nimport \"example.com/shared/nested_sub\"\nfunc A() { nested_sub.N() }\n".to_vec()),
+        ("shared_orig/nested_sub/o.go".to_string(), b"package nested_sub\nfunc N() {}\n".to_vec()),
+        ("shared_a/nested_sub/n.go".to_string(), b"package nested_sub\nfunc N() {}\n".to_vec()),
+    ]);
+
+    let mut inc = GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap();
+    // Valid replace => ./shared_a must NOT cross shared_a/nested_sub/go.mod
+    assert!(inc.graph().unresolved_references.iter().any(|u| {
+        u.file == "mod_a/a.go"
+            && u.raw_target == "example.com/shared/nested_sub"
+            && u.reason == UnresolvedRefReason::ExternalOrMissingModule
+    }));
+
+    // Delete shared_a/nested_sub/go.mod -> invalidates mod_a/a.go and resolves to shared_a/nested_sub/n.go
+    mans.remove("shared_a/nested_sub/go.mod");
+    let rep1 = inc
+        .apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::from(["shared_a/nested_sub/go.mod".to_string()]),
+        )
+        .unwrap();
+    assert!(rep1.reresolved_files.contains("mod_a/a.go"));
+    assert_eq!(inc.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap().graph());
+    assert!(inc.graph().edges.iter().any(|e| {
+        e.src == "mod_a/a.go::A#function"
+            && e.dst == "shared_a/nested_sub/n.go::N#function"
+            && e.relation == RelationKind::Calls
+    }));
+
+    // Remove replace from go.work -> resolves to previously superseded shared_orig/nested_sub/o.go
+    let clean_work = b"go 1.22\nuse ./mod_a\nuse ./shared_orig\n".to_vec();
+    mans.insert("go.work".to_string(), clean_work.clone());
+    let rep2 = inc
+        .apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::from([("go.work".to_string(), clean_work)]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(rep2.reresolved_files.contains("mod_a/a.go"));
+    assert_eq!(inc.graph(), GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &mans).unwrap().graph());
+    assert!(inc.graph().edges.iter().any(|e| {
+        e.src == "mod_a/a.go::A#function"
+            && e.dst == "shared_orig/nested_sub/o.go::N#function"
+            && e.relation == RelationKind::Calls
+    }));
+}
