@@ -10,6 +10,9 @@ use crate::csharp_ir::CSharpGraphBuilder;
 use crate::go_ir::{is_go_manifest as is_go_manifest_file, GoGraphBuilder};
 #[cfg(feature = "lang-java")]
 use crate::java_ir::JavaGraphBuilder;
+#[cfg(feature = "lang-kotlin")]
+use crate::kotlin_ir::KotlinGraphBuilder;
+use crate::scanner::KotlinPhysicalInventory;
 use crate::ir::{
     FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
     IrEdge, IrInvariantError, IrNode, UnresolvedReference,
@@ -102,7 +105,7 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
-pub(crate) const PARTITION_SLOTS: usize = 9;
+pub(crate) const PARTITION_SLOTS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PartitionKind {
@@ -115,6 +118,7 @@ pub(crate) enum PartitionKind {
     Bash = 6,
     C = 7,
     Cpp = 8,
+    Kotlin = 9,
 }
 
 impl PartitionKind {
@@ -128,6 +132,7 @@ impl PartitionKind {
         Self::Bash,
         Self::C,
         Self::Cpp,
+        Self::Kotlin,
     ];
 
     pub const fn slot_idx(self) -> usize {
@@ -145,6 +150,7 @@ impl PartitionKind {
             Self::Bash => "bash",
             Self::C => "c",
             Self::Cpp => "cpp",
+            Self::Kotlin => "kotlin",
         }
     }
 
@@ -159,6 +165,7 @@ impl PartitionKind {
             Self::Bash => "bash",
             Self::C => "c",
             Self::Cpp => "cpp",
+            Self::Kotlin => "kt",
         }
     }
 
@@ -173,6 +180,7 @@ impl PartitionKind {
                 | Self::Bash
                 | Self::C
                 | Self::Cpp
+                | Self::Kotlin
         )
     }
 
@@ -187,6 +195,7 @@ impl PartitionKind {
             Self::Bash => cfg!(feature = "lang-bash"),
             Self::C => cfg!(feature = "lang-c"),
             Self::Cpp => cfg!(feature = "lang-cpp"),
+            Self::Kotlin => cfg!(feature = "lang-kotlin"),
         }
     }
 
@@ -201,6 +210,7 @@ impl PartitionKind {
             "bash" => Some(Self::Bash),
             "c" => Some(Self::C),
             "cpp" => Some(Self::Cpp),
+            "kotlin" => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -236,6 +246,8 @@ impl PartitionKind {
             Some(Self::C)
         } else if crate::scanner::is_cpp_candidate_path(norm_rel) {
             Some(Self::Cpp)
+        } else if crate::scanner::is_kotlin_candidate_path(norm_rel) {
+            Some(Self::Kotlin)
         } else if norm_rel.ends_with(".ts")
             || norm_rel.ends_with(".tsx")
             || norm_rel.ends_with(".mts")
@@ -264,6 +276,7 @@ impl PartitionKind {
             Self::Bash => cfg!(feature = "lang-bash"),
             Self::C => cfg!(feature = "lang-c"),
             Self::Cpp => cfg!(feature = "lang-cpp"),
+            Self::Kotlin => cfg!(feature = "lang-kotlin"),
             Self::TsJs => {
                 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
                 {
@@ -728,6 +741,8 @@ enum PartitionInstance {
     C(Box<CGraphBuilder>),
     #[cfg(feature = "lang-cpp")]
     Cpp(Box<CppGraphBuilder>),
+    #[cfg(feature = "lang-kotlin")]
+    Kotlin(Box<KotlinGraphBuilder>),
 }
 
 impl LanguagePartition for PartitionInstance {
@@ -751,6 +766,8 @@ impl LanguagePartition for PartitionInstance {
             Self::C(b) => LanguagePartition::graph(b.as_ref()),
             #[cfg(feature = "lang-cpp")]
             Self::Cpp(b) => LanguagePartition::graph(b.as_ref()),
+            #[cfg(feature = "lang-kotlin")]
+            Self::Kotlin(b) => LanguagePartition::graph(b.as_ref()),
         }
     }
 
@@ -847,6 +864,15 @@ impl LanguagePartition for PartitionInstance {
                 removed_manifests,
                 check_fn,
             ),
+            #[cfg(feature = "lang-kotlin")]
+            Self::Kotlin(b) => LanguagePartition::apply_changes_with_staged_check(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
         }
     }
 
@@ -930,6 +956,14 @@ impl LanguagePartition for PartitionInstance {
                 updated_manifests,
                 removed_manifests,
             ),
+            #[cfg(feature = "lang-kotlin")]
+            Self::Kotlin(b) => LanguagePartition::apply_changes_partition(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
         }
     }
 
@@ -955,16 +989,19 @@ impl LanguagePartition for PartitionInstance {
             Self::C(b) => LanguagePartition::export_cache_entries(b.as_ref()),
             #[cfg(feature = "lang-cpp")]
             Self::Cpp(b) => LanguagePartition::export_cache_entries(b.as_ref()),
+            #[cfg(feature = "lang-kotlin")]
+            Self::Kotlin(b) => LanguagePartition::export_cache_entries(b.as_ref()),
         }
     }
 }
 
-fn build_partition_from_sources_with_cc_rejected(
+fn build_partition_from_sources_with_inventories(
     kind: PartitionKind,
     sources: &BTreeMap<String, Vec<u8>>,
     all_manifests: &BTreeMap<String, Vec<u8>>,
     c_rejected_header_paths: &BTreeSet<String>,
     cpp_rejected_header_paths: &BTreeSet<String>,
+    kotlin_inventory: &KotlinPhysicalInventory,
 ) -> Result<Option<PartitionInstance>, IrInvariantError> {
     if sources.is_empty() {
         return Ok(None);
@@ -1108,6 +1145,24 @@ fn build_partition_from_sources_with_cc_rejected(
             #[cfg(not(feature = "lang-cpp"))]
             {
                 let _ = (all_manifests, cpp_rejected_header_paths);
+                Ok(None)
+            }
+        }
+        PartitionKind::Kotlin => {
+            #[cfg(feature = "lang-kotlin")]
+            {
+                let _ = all_manifests;
+                let builder =
+                    KotlinGraphBuilder::build_from_sources_with_inventory(sources, kotlin_inventory);
+                if builder.graph().files.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PartitionInstance::Kotlin(Box::new(builder))))
+                }
+            }
+            #[cfg(not(feature = "lang-kotlin"))]
+            {
+                let _ = (all_manifests, kotlin_inventory);
                 Ok(None)
             }
         }
@@ -1318,6 +1373,27 @@ fn hydrate_partition_from_entries(
                 ))
             }
         }
+        PartitionKind::Kotlin => {
+            #[cfg(feature = "lang-kotlin")]
+            {
+                let _ = all_manifests;
+                Ok(Some(PartitionInstance::Kotlin(Box::new(
+                    KotlinGraphBuilder::from_hydrated_entries(
+                        entries,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-kotlin"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached kotlin entries present while lang-kotlin is disabled".to_string(),
+                ))
+            }
+        }
     }
 }
 
@@ -1330,6 +1406,8 @@ pub struct WorkspaceGraphBuilder {
     c_rejected_inventory_known: bool,
     cpp_rejected_header_paths: BTreeSet<String>,
     cpp_rejected_inventory_known: bool,
+    kotlin_inventory: KotlinPhysicalInventory,
+    kotlin_inventory_known: bool,
     last_apply_fast_delta_outcome: FastDeltaOutcome,
 }
 
@@ -2122,6 +2200,22 @@ impl WorkspaceGraphBuilder {
         c_rejected_header_paths: &BTreeSet<String>,
         cpp_rejected_header_paths: &BTreeSet<String>,
     ) -> Result<Self, IrInvariantError> {
+        Self::build_full_from_map_with_manifests_and_inventories(
+            sources,
+            manifests,
+            c_rejected_header_paths,
+            cpp_rejected_header_paths,
+            &KotlinPhysicalInventory::default(),
+        )
+    }
+
+    pub(crate) fn build_full_from_map_with_manifests_and_inventories(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        c_rejected_header_paths: &BTreeSet<String>,
+        cpp_rejected_header_paths: &BTreeSet<String>,
+        kotlin_inventory: &KotlinPhysicalInventory,
+    ) -> Result<Self, IrInvariantError> {
         let mut norm_manifests = BTreeMap::new();
         for (rel, bytes) in manifests {
             norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
@@ -2185,15 +2279,52 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-cpp"))]
         let _ = cpp_rejected_header_paths;
 
+        #[allow(unused_mut)]
+        let mut norm_kotlin_inventory = KotlinPhysicalInventory::default();
+        #[cfg(feature = "lang-kotlin")]
+        {
+            for raw_rej in &kotlin_inventory.rejected_kt_paths {
+                let rel = normalize_ws_rel_path(raw_rej);
+                if crate::scanner::is_kotlin_candidate_path(&rel)
+                    && !per_part_sources[PartitionKind::Kotlin.slot_idx()]
+                        .get(&rel)
+                        .is_some_and(|b| crate::scanner::is_kotlin_source_admitted(&rel, b))
+                {
+                    norm_kotlin_inventory.rejected_kt_paths.insert(rel);
+                }
+            }
+            for (rel, bytes) in &per_part_sources[PartitionKind::Kotlin.slot_idx()] {
+                if crate::scanner::is_kotlin_candidate_path(rel)
+                    && !crate::scanner::is_kotlin_source_admitted(rel, bytes)
+                {
+                    norm_kotlin_inventory.rejected_kt_paths.insert(rel.clone());
+                }
+            }
+            for raw_java in &kotlin_inventory.colocated_java_paths {
+                let rel = normalize_ws_rel_path(raw_java);
+                if rel.ends_with(".java") {
+                    norm_kotlin_inventory.colocated_java_paths.insert(rel);
+                }
+            }
+            for rel in per_part_sources[PartitionKind::Java.slot_idx()].keys() {
+                if rel.ends_with(".java") {
+                    norm_kotlin_inventory.colocated_java_paths.insert(rel.clone());
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-kotlin"))]
+        let _ = kotlin_inventory;
+
         let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
-            slots[idx] = build_partition_from_sources_with_cc_rejected(
+            slots[idx] = build_partition_from_sources_with_inventories(
                 kind,
                 &per_part_sources[idx],
                 &norm_manifests,
                 &norm_c_rejected,
                 &norm_cpp_rejected,
+                &norm_kotlin_inventory,
             )?;
         }
 
@@ -2213,6 +2344,8 @@ impl WorkspaceGraphBuilder {
             c_rejected_inventory_known: true,
             cpp_rejected_header_paths: norm_cpp_rejected,
             cpp_rejected_inventory_known: true,
+            kotlin_inventory: norm_kotlin_inventory,
+            kotlin_inventory_known: true,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -2222,6 +2355,7 @@ impl WorkspaceGraphBuilder {
         let mut manifests = BTreeMap::new();
         let mut c_rejected_header_paths = BTreeSet::new();
         let mut cpp_rejected_header_paths = BTreeSet::new();
+        let mut kotlin_inventory = KotlinPhysicalInventory::default();
         #[allow(clippy::too_many_arguments)]
         fn walk(
             base: &Path,
@@ -2231,10 +2365,12 @@ impl WorkspaceGraphBuilder {
             suppress_csharp: bool,
             suppress_c: bool,
             suppress_cpp: bool,
+            suppress_kotlin: bool,
             sources: &mut BTreeMap<String, Vec<u8>>,
             manifests: &mut BTreeMap<String, Vec<u8>>,
             c_rejected_header_paths: &mut BTreeSet<String>,
             cpp_rejected_header_paths: &mut BTreeSet<String>,
+            kotlin_inventory: &mut KotlinPhysicalInventory,
         ) -> Result<(), std::io::Error> {
             let dir_has_go_mod = cfg!(feature = "lang-go") && dir.join("go.mod").is_file();
             let dir_has_csproj = cfg!(feature = "lang-csharp")
@@ -2266,6 +2402,7 @@ impl WorkspaceGraphBuilder {
                             || (dir_has_csproj && matches!(nstr.as_ref(), "bin" | "obj"));
                         let child_suppress_c = suppress_c || nstr.starts_with("cmake-build-");
                         let child_suppress_cpp = suppress_cpp || nstr.starts_with("cmake-build-");
+                        let child_suppress_kotlin = suppress_kotlin || nstr.as_ref() == ".gradle";
                         walk(
                             base,
                             &p,
@@ -2274,10 +2411,12 @@ impl WorkspaceGraphBuilder {
                             child_suppress_csharp,
                             child_suppress_c,
                             child_suppress_cpp,
+                            child_suppress_kotlin,
                             sources,
                             manifests,
                             c_rejected_header_paths,
                             cpp_rejected_header_paths,
+                            kotlin_inventory,
                         )?;
                     }
                 } else if p.is_file() {
@@ -2314,6 +2453,14 @@ impl WorkspaceGraphBuilder {
                         if suppress_cpp && pk == PartitionKind::Cpp {
                             continue;
                         }
+                        #[cfg(feature = "lang-kotlin")]
+                        if !suppress_kotlin && rel.ends_with(".java") {
+                            kotlin_inventory.colocated_java_paths.insert(rel.clone());
+                        }
+                        #[cfg(feature = "lang-kotlin")]
+                        if suppress_kotlin && pk == PartitionKind::Kotlin {
+                            continue;
+                        }
                         let bytes = std::fs::read(&p)?;
                         if pk == PartitionKind::Bash
                             && !crate::scanner::is_bash_source_admitted(&rel, &bytes)
@@ -2336,6 +2483,12 @@ impl WorkspaceGraphBuilder {
                             }
                             continue;
                         }
+                        if pk == PartitionKind::Kotlin
+                            && !crate::scanner::is_kotlin_source_admitted(&rel, &bytes)
+                        {
+                            kotlin_inventory.rejected_kt_paths.insert(rel);
+                            continue;
+                        }
                         let _ = pk;
                         sources.insert(rel, bytes);
                     }
@@ -2351,16 +2504,19 @@ impl WorkspaceGraphBuilder {
             false,
             false,
             false,
+            false,
             &mut sources,
             &mut manifests,
             &mut c_rejected_header_paths,
             &mut cpp_rejected_header_paths,
+            &mut kotlin_inventory,
         )?;
-        Self::build_full_from_map_with_manifests_and_cc_rejected_headers(
+        Self::build_full_from_map_with_manifests_and_inventories(
             &sources,
             &manifests,
             &c_rejected_header_paths,
             &cpp_rejected_header_paths,
+            &kotlin_inventory,
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
@@ -2379,10 +2535,12 @@ impl WorkspaceGraphBuilder {
             removed_manifests,
             None,
             None,
+            None,
             |_| Ok(()),
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn apply_changes_with_cc_rejected_headers(
         &mut self,
         updated_sources: &BTreeMap<String, Vec<u8>>,
@@ -2399,6 +2557,30 @@ impl WorkspaceGraphBuilder {
             removed_manifests,
             next_c_rejected_headers,
             next_cpp_rejected_headers,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_changes_with_inventories(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        next_c_rejected_headers: Option<&BTreeSet<String>>,
+        next_cpp_rejected_headers: Option<&BTreeSet<String>>,
+        next_kotlin_inventory: Option<&KotlinPhysicalInventory>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            next_c_rejected_headers,
+            next_cpp_rejected_headers,
+            next_kotlin_inventory,
             |_| Ok(()),
         )
     }
@@ -2422,6 +2604,7 @@ impl WorkspaceGraphBuilder {
             removed_manifests,
             None,
             None,
+            None,
             post_check,
         )
     }
@@ -2435,6 +2618,7 @@ impl WorkspaceGraphBuilder {
         removed_manifests: &BTreeSet<String>,
         next_c_rejected_headers: Option<&BTreeSet<String>>,
         next_cpp_rejected_headers: Option<&BTreeSet<String>>,
+        next_kotlin_inventory: Option<&KotlinPhysicalInventory>,
         post_merge_check: F,
     ) -> Result<IncrementalUpdateReport, IrInvariantError>
     where
@@ -2569,6 +2753,58 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-cpp"))]
         let _ = next_cpp_rejected_headers;
 
+        #[allow(unused_mut)]
+        let mut next_kt_inv = self.kotlin_inventory.clone();
+        #[allow(unused_mut)]
+        let mut next_kt_inv_known = self.kotlin_inventory_known;
+        #[cfg(feature = "lang-kotlin")]
+        {
+            let kt_idx = PartitionKind::Kotlin.slot_idx();
+            let java_idx = PartitionKind::Java.slot_idx();
+            if let Some(explicit) = next_kotlin_inventory {
+                next_kt_inv.rejected_kt_paths.clear();
+                for raw_r in &explicit.rejected_kt_paths {
+                    let r = normalize_ws_rel_path(raw_r);
+                    if crate::scanner::is_kotlin_candidate_path(&r)
+                        && !upd_sources[kt_idx]
+                            .get(&r)
+                            .is_some_and(|b| crate::scanner::is_kotlin_source_admitted(&r, b))
+                    {
+                        next_kt_inv.rejected_kt_paths.insert(r);
+                    }
+                }
+                next_kt_inv.colocated_java_paths.clear();
+                for raw_j in &explicit.colocated_java_paths {
+                    let j = normalize_ws_rel_path(raw_j);
+                    if j.ends_with(".java") {
+                        next_kt_inv.colocated_java_paths.insert(j);
+                    }
+                }
+                next_kt_inv_known = true;
+            } else {
+                for rem_p in &rem_sources[kt_idx] {
+                    next_kt_inv.rejected_kt_paths.remove(rem_p);
+                }
+                for (upd_p, bytes) in &upd_sources[kt_idx] {
+                    if crate::scanner::is_kotlin_source_admitted(upd_p, bytes) {
+                        next_kt_inv.rejected_kt_paths.remove(upd_p);
+                    } else if crate::scanner::is_kotlin_candidate_path(upd_p) {
+                        next_kt_inv.rejected_kt_paths.insert(upd_p.clone());
+                    }
+                }
+                for rem_j in &rem_sources[java_idx] {
+                    next_kt_inv.colocated_java_paths.remove(rem_j);
+                }
+                for upd_j in upd_sources[java_idx].keys() {
+                    if upd_j.ends_with(".java") {
+                        next_kt_inv.colocated_java_paths.insert(upd_j.clone());
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-kotlin"))]
+        let _ = next_kotlin_inventory;
+
         let mut changed = [false; PARTITION_SLOTS];
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
@@ -2612,6 +2848,25 @@ impl WorkspaceGraphBuilder {
             if let Some(PartitionInstance::Cpp(ref cpp_builder)) = self.slots[cpp_idx] {
                 if cpp_builder.known_rejected_headers() != &next_cpp_rej {
                     changed[cpp_idx] = true;
+                }
+            }
+        }
+        #[cfg(feature = "lang-kotlin")]
+        {
+            let kt_idx = PartitionKind::Kotlin.slot_idx();
+            if !next_kt_inv_known
+                && self.slots[kt_idx].is_none()
+                && upd_sources[kt_idx]
+                    .iter()
+                    .any(|(r, b)| crate::scanner::is_kotlin_source_admitted(r, b))
+            {
+                return Err(IrInvariantError::DanglingEdgeSource {
+                    src: "cannot create Kotlin partition via delta-only apply_changes on hydrated workspace with unknown Kotlin inventory".to_string(),
+                });
+            }
+            if let Some(PartitionInstance::Kotlin(ref kt_builder)) = self.slots[kt_idx] {
+                if kt_builder.known_kotlin_inventory() != &next_kt_inv {
+                    changed[kt_idx] = true;
                 }
             }
         }
@@ -2707,6 +2962,25 @@ impl WorkspaceGraphBuilder {
                                 },
                             )?
                         }
+                        #[cfg(feature = "lang-kotlin")]
+                        (PartitionKind::Kotlin, PartitionInstance::Kotlin(ref mut ktb)) => {
+                            ktb.apply_changes_with_inventory(
+                                &upd_sources[target_idx],
+                                &rem_sources[target_idx],
+                                Some(&next_kt_inv),
+                                |g, rep| {
+                                    stage_and_verify_single_partition_delta(
+                                        ws_graph,
+                                        target_kind.waiter_ns(),
+                                        g,
+                                        rep,
+                                        &other_parts,
+                                        post_merge_check,
+                                        outcome_slot,
+                                    )
+                                },
+                            )?
+                        }
                         (_, other_b) => other_b.apply_changes_with_staged_check(
                             &upd_sources[target_idx],
                             &rem_sources[target_idx],
@@ -2743,6 +3017,8 @@ impl WorkspaceGraphBuilder {
                 self.c_rejected_inventory_known = next_c_rej_known;
                 self.cpp_rejected_header_paths = next_cpp_rej;
                 self.cpp_rejected_inventory_known = next_cpp_rej_known;
+                self.kotlin_inventory = next_kt_inv;
+                self.kotlin_inventory_known = next_kt_inv_known;
                 return Ok(combined);
             }
         }
@@ -2773,6 +3049,15 @@ impl WorkspaceGraphBuilder {
                                 |_, _| Ok(()),
                             )?
                         }
+                        #[cfg(feature = "lang-kotlin")]
+                        (PartitionKind::Kotlin, PartitionInstance::Kotlin(ref mut ktb)) => {
+                            ktb.apply_changes_with_inventory(
+                                &upd_sources[idx],
+                                &rem_sources[idx],
+                                Some(&next_kt_inv),
+                                |_, _| Ok(()),
+                            )?
+                        }
                         (_, other_b) => other_b.apply_changes_partition(
                             &upd_sources[idx],
                             &rem_sources[idx],
@@ -2785,12 +3070,13 @@ impl WorkspaceGraphBuilder {
                         next_slots[idx] = Some(b);
                     }
                 } else if has_enabled_upd[idx] {
-                    if let Some(b) = build_partition_from_sources_with_cc_rejected(
+                    if let Some(b) = build_partition_from_sources_with_inventories(
                         kind,
                         &upd_sources[idx],
                         next_manifests_ref,
                         &next_c_rej,
                         &next_cpp_rej,
+                        &next_kt_inv,
                     )? {
                         let n = b.graph().files.len() as u64;
                         combined.parsed_file_count += n;
@@ -2848,6 +3134,8 @@ impl WorkspaceGraphBuilder {
         self.c_rejected_inventory_known = next_c_rej_known;
         self.cpp_rejected_header_paths = next_cpp_rej;
         self.cpp_rejected_inventory_known = next_cpp_rej_known;
+        self.kotlin_inventory = next_kt_inv;
+        self.kotlin_inventory_known = next_kt_inv_known;
         for (idx, next) in next_slots.into_iter().enumerate() {
             if changed[idx] {
                 self.slots[idx] = next;
@@ -2955,6 +3243,23 @@ impl WorkspaceGraphBuilder {
                 (BTreeSet::new(), true)
             }
         };
+
+        let (kotlin_inventory, kotlin_inventory_known) = {
+            #[cfg(feature = "lang-kotlin")]
+            {
+                if let Some(PartitionInstance::Kotlin(ref ktb)) =
+                    slots[PartitionKind::Kotlin.slot_idx()]
+                {
+                    (ktb.known_kotlin_inventory().clone(), true)
+                } else {
+                    (KotlinPhysicalInventory::default(), false)
+                }
+            }
+            #[cfg(not(feature = "lang-kotlin"))]
+            {
+                (KotlinPhysicalInventory::default(), true)
+            }
+        };
         Ok(Self {
             graph,
             manifests: norm_manifests,
@@ -2963,6 +3268,8 @@ impl WorkspaceGraphBuilder {
             c_rejected_inventory_known,
             cpp_rejected_header_paths,
             cpp_rejected_inventory_known,
+            kotlin_inventory,
+            kotlin_inventory_known,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -3020,6 +3327,7 @@ mod tests {
                 &BTreeSet::new(),
                 &upd_manifests,
                 &BTreeSet::new(),
+                None,
                 None,
                 None,
                 |_| {

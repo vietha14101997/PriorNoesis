@@ -429,6 +429,9 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
         if cfg!(feature = "lang-java") {
             expected_map.insert("java", 1u32);
         }
+        if cfg!(feature = "lang-kotlin") {
+            expected_map.insert("kotlin", 1u32);
+        }
         let expected_epochs = format!(
             "{{{}}}",
             expected_map
@@ -814,22 +817,32 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         | jev_graph::scanner::LANG_MASK_CSHARP
         | jev_graph::scanner::LANG_MASK_C
         | jev_graph::scanner::LANG_MASK_CPP
-        | jev_graph::scanner::LANG_MASK_BASH;
+        | jev_graph::scanner::LANG_MASK_BASH
+        | if cfg!(feature = "lang-kotlin") {
+            jev_graph::scanner::LANG_MASK_KOTLIN
+        } else {
+            0
+        };
     assert_eq!(enabled_implemented_langs_mask(), expected_impl_mask);
+    let mut expected_epochs = vec![
+        "bash",
+        "c",
+        "cpp",
+        "csharp",
+        "go",
+        "java",
+        "javascript",
+        "python",
+        "rust",
+        "typescript",
+    ];
+    if cfg!(feature = "lang-kotlin") {
+        expected_epochs.push("kotlin");
+        expected_epochs.sort();
+    }
     assert_eq!(
         implemented_grammar_epochs().keys().cloned().collect::<Vec<_>>(),
-        vec![
-            "bash",
-            "c",
-            "cpp",
-            "csharp",
-            "go",
-            "java",
-            "javascript",
-            "python",
-            "rust",
-            "typescript"
-        ]
+        expected_epochs
     );
 
     // Mixed workspace with C++ sources under Tier 1A-only scan mask must produce identical Tier 1A snapshot
@@ -842,7 +855,7 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     seed_tier1a_worktree(&ws_unimpl);
 
     fs::write(ws_b.join("lib.hpp"), "int cpp_fn();\n").unwrap();
-    fs::write(ws_unimpl.join("lib.kt"), "fun ktFn(): Int = 1\n").unwrap();
+    fs::write(ws_unimpl.join("lib.swift"), "func swiftFn() -> Int { return 1 }\n").unwrap();
 
     let tier1a_only_opts = ScanOptions {
         enabled_langs_mask: enabled_tier1a_langs_mask(),
@@ -882,5 +895,9 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     assert_eq!(
         UnifiedSymbolResolver::expected_ast_v2_lang_for_path("lib.hpp"),
         Some("cpp")
+    );
+    assert_eq!(
+        UnifiedSymbolResolver::expected_ast_v2_lang_for_path("App.kt"),
+        Some("kotlin")
     );
 }

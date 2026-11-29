@@ -693,11 +693,11 @@ fn cpp_c17_c19_c20_csr_unified_and_registry() {
         Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
     ));
 
-    snap.files[0].kind = 17;
+    snap.files[0].kind = 18;
     let (bad_bytes, _) = serialize_framed_snapshot(&snap).unwrap();
     assert!(matches!(
         OwnedCsrView::from_bytes(&bad_bytes),
-        Err(SnapshotValidationError::InvalidFileKind(17))
+        Err(SnapshotValidationError::InvalidFileKind(18))
     ));
 
     // Unified AST-v2 symbol verification & relocation on shifted C++ function

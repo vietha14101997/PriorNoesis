@@ -8,7 +8,8 @@
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 pub mod ast_v2;
 #[cfg(feature = "lang-bash")]
@@ -39,6 +40,10 @@ pub mod ir_cache;
 pub mod java_ir;
 #[cfg(feature = "lang-java")]
 pub mod java_lang;
+#[cfg(feature = "lang-kotlin")]
+pub mod kotlin_ir;
+#[cfg(feature = "lang-kotlin")]
+pub mod kotlin_lang;
 pub mod lang_registry;
 pub mod leiden;
 pub mod mmap_view;
@@ -52,7 +57,8 @@ pub mod mmap_view;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 pub mod publish;
 #[cfg(feature = "lang-python")]
@@ -79,7 +85,8 @@ pub mod unified;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 pub mod workspace_ir;
 
@@ -115,7 +122,8 @@ pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
@@ -131,6 +139,8 @@ pub use csharp_ir::CSharpGraphBuilder;
 pub use go_ir::GoGraphBuilder;
 #[cfg(feature = "lang-java")]
 pub use java_ir::JavaGraphBuilder;
+#[cfg(feature = "lang-kotlin")]
+pub use kotlin_ir::KotlinGraphBuilder;
 pub use ir::{
     EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr,
     IncrementalUpdateReport, InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError,
@@ -154,7 +164,8 @@ pub use unified::UnifiedSymbolResolver;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 pub use workspace_ir::WorkspaceGraphBuilder;
 

@@ -8,6 +8,7 @@ license.workspace = true
 default = ["lang-python"]
 tier1a-langs = ["lang-python", "lang-typescript", "lang-javascript", "lang-rust"]
 tier1b-langs = ["lang-go", "lang-java", "lang-csharp", "lang-c", "lang-cpp", "lang-bash"]
+tier2-langs = ["lang-kotlin"]
 lang-python = ["dep:tree-sitter", "dep:tree-sitter-python"]
 lang-typescript = ["dep:tree-sitter", "dep:tree-sitter-typescript"]
 lang-javascript = ["dep:tree-sitter", "dep:tree-sitter-javascript"]
@@ -18,6 +19,7 @@ lang-csharp = ["dep:tree-sitter", "dep:tree-sitter-c-sharp"]
 lang-c = ["dep:tree-sitter", "dep:tree-sitter-c"]
 lang-cpp = ["dep:tree-sitter", "dep:tree-sitter-cpp"]
 lang-bash = ["dep:tree-sitter", "dep:tree-sitter-bash"]
+lang-kotlin = ["dep:tree-sitter", "dep:tree-sitter-kotlin-ng"]
 
 [dependencies]
 blake3.workspace = true
@@ -40,6 +42,7 @@ tree-sitter-c-sharp = { workspace = true, optional = true }
 tree-sitter-c = { workspace = true, optional = true }
 tree-sitter-cpp = { workspace = true, optional = true }
 tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-kotlin-ng = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

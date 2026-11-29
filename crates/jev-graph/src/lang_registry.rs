@@ -13,6 +13,7 @@ pub enum LanguageId {
     C,
     Cpp,
     Bash,
+    Kotlin,
 }
 
 impl LanguageId {
@@ -28,6 +29,7 @@ impl LanguageId {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Bash => "bash",
+            Self::Kotlin => "kotlin",
         }
     }
 }
@@ -37,6 +39,7 @@ impl LanguageId {
 pub enum LanguageTier {
     Tier1A,
     Tier1B,
+    Tier2,
 }
 
 /// Explicit distinction between grammar compilation and implemented adapter capability.
@@ -114,7 +117,12 @@ const BASH_EPOCH: Option<u32> = Some(crate::ast_v2::BASH_GRAMMAR_EPOCH);
 #[cfg(not(feature = "lang-bash"))]
 const BASH_EPOCH: Option<u32> = None;
 
-pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 10] = [
+#[cfg(feature = "lang-kotlin")]
+const KOTLIN_EPOCH: Option<u32> = Some(crate::ast_v2::KOTLIN_GRAMMAR_EPOCH);
+#[cfg(not(feature = "lang-kotlin"))]
+const KOTLIN_EPOCH: Option<u32> = None;
+
+pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 11] = [
     LanguageDescriptor {
         id: LanguageId::Python,
         canonical_name: "python",
@@ -205,6 +213,15 @@ pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 10] = [
         grammar_compiled: cfg!(feature = "lang-bash"),
         grammar_epoch: BASH_EPOCH,
     },
+    LanguageDescriptor {
+        id: LanguageId::Kotlin,
+        canonical_name: "kotlin",
+        tier: LanguageTier::Tier2,
+        mask_bit: crate::scanner::LANG_MASK_KOTLIN,
+        support_status: LanguageSupportStatus::Implemented,
+        grammar_compiled: cfg!(feature = "lang-kotlin"),
+        grammar_epoch: KOTLIN_EPOCH,
+    },
 ];
 
 pub fn all_registered_languages() -> &'static [LanguageDescriptor] {
@@ -267,7 +284,8 @@ pub fn verify_compiled_grammar_abi(lang: LanguageId) -> Result<bool, String> {
         feature = "lang-csharp",
         feature = "lang-c",
         feature = "lang-cpp",
-        feature = "lang-bash"
+        feature = "lang-bash",
+        feature = "lang-kotlin"
     )))]
     {
         let _ = lang;
@@ -284,7 +302,8 @@ pub fn verify_compiled_grammar_abi(lang: LanguageId) -> Result<bool, String> {
         feature = "lang-csharp",
         feature = "lang-c",
         feature = "lang-cpp",
-        feature = "lang-bash"
+        feature = "lang-bash",
+        feature = "lang-kotlin"
     ))]
     {
         let pair: Option<(tree_sitter::Language, &'static str)> = match lang {
@@ -403,6 +422,16 @@ pub fn verify_compiled_grammar_abi(lang: LanguageId) -> Result<bool, String> {
                     None
                 }
             }
+            LanguageId::Kotlin => {
+                #[cfg(feature = "lang-kotlin")]
+                {
+                    Some((tree_sitter_kotlin_ng::LANGUAGE.into(), "fun ok(): Int = 1\n"))
+                }
+                #[cfg(not(feature = "lang-kotlin"))]
+                {
+                    None
+                }
+            }
         };
 
         let Some((ts_lang, snippet)) = pair else {
@@ -434,7 +463,7 @@ mod tests {
         for desc in all_registered_languages() {
             let abi_ok = verify_compiled_grammar_abi(desc.id).expect("grammar ABI smoke check");
             assert_eq!(abi_ok, desc.grammar_compiled);
-            if desc.tier == LanguageTier::Tier1B {
+            if desc.tier == LanguageTier::Tier1B || desc.tier == LanguageTier::Tier2 {
                 if matches!(
                     desc.id,
                     LanguageId::Go
@@ -443,6 +472,7 @@ mod tests {
                         | LanguageId::C
                         | LanguageId::Cpp
                         | LanguageId::Bash
+                        | LanguageId::Kotlin
                 ) {
                     assert_eq!(desc.support_status, LanguageSupportStatus::Implemented);
                     assert_eq!(desc.is_active_implemented(), desc.grammar_compiled);
@@ -484,6 +514,11 @@ mod tests {
             }
             | if cfg!(feature = "lang-bash") {
                 crate::scanner::LANG_MASK_BASH
+            } else {
+                0
+            }
+            | if cfg!(feature = "lang-kotlin") {
+                crate::scanner::LANG_MASK_KOTLIN
             } else {
                 0
             };

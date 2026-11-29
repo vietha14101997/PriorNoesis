@@ -325,6 +325,14 @@ impl GraphPublisher {
                 } else {
                     BTreeSet::new()
                 };
+                let enabled_kotlin_inventory: crate::scanner::KotlinPhysicalInventory =
+                    if cfg!(feature = "lang-kotlin")
+                        && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_KOTLIN) != 0
+                    {
+                        pre_snap.kotlin_inventory.clone()
+                    } else {
+                        crate::scanner::KotlinPhysicalInventory::default()
+                    };
 
                 let mut cache_stats = PublishCacheStats::default();
                 let mut effective_cached_comm = None;
@@ -378,13 +386,14 @@ impl GraphPublisher {
                             }
                         }
 
-                        match hydrated.apply_changes_with_cc_rejected_headers(
+                        match hydrated.apply_changes_with_inventories(
                             &upd_src,
                             &rem_src,
                             &upd_man,
                             &rem_man,
                             Some(&enabled_c_rejected_headers),
                             Some(&enabled_cpp_rejected_headers),
+                            Some(&enabled_kotlin_inventory),
                         ) {
                             Ok(rep) => {
                                 cache_stats.cache_hits = hits;
@@ -395,11 +404,12 @@ impl GraphPublisher {
                                 hydrated
                             }
                             Err(_) => {
-                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_cc_rejected_headers(
+                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_inventories(
                                     &pre_snap.sources,
                                     &pre_snap.manifests,
                                     &enabled_c_rejected_headers,
                                     &enabled_cpp_rejected_headers,
+                                    &enabled_kotlin_inventory,
                                 )?;
                                 let n = b.graph().files.len() as u64;
                                 cache_stats.load_outcome = CacheLoadOutcome::CorruptReset;
@@ -411,11 +421,12 @@ impl GraphPublisher {
                             }
                         }
                     } else {
-                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_cc_rejected_headers(
+                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_inventories(
                             &pre_snap.sources,
                             &pre_snap.manifests,
                             &enabled_c_rejected_headers,
                             &enabled_cpp_rejected_headers,
+                            &enabled_kotlin_inventory,
                         )?;
                         let n = b.graph().files.len() as u64;
                         cache_stats.cache_hits = 0;
@@ -425,11 +436,12 @@ impl GraphPublisher {
                         b
                     }
                 } else {
-                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_cc_rejected_headers(
+                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_inventories(
                         &pre_snap.sources,
                         &pre_snap.manifests,
                         &enabled_c_rejected_headers,
                         &enabled_cpp_rejected_headers,
+                        &enabled_kotlin_inventory,
                     )?;
                     let n = b.graph().files.len() as u64;
                     cache_stats.load_outcome = CacheLoadOutcome::Bypassed;
@@ -744,6 +756,9 @@ fn filter_enabled_sources(
             || (cfg!(feature = "lang-bash")
                 && (enabled_langs_mask & crate::scanner::LANG_MASK_BASH) != 0
                 && crate::scanner::is_bash_source_admitted(rel, bytes))
+            || (cfg!(feature = "lang-kotlin")
+                && (enabled_langs_mask & crate::scanner::LANG_MASK_KOTLIN) != 0
+                && crate::scanner::is_kotlin_source_admitted(rel, bytes))
             || (is_ts_js
                 && ((enabled_langs_mask
                     & (crate::scanner::LANG_MASK_TYPESCRIPT | crate::scanner::LANG_MASK_JAVASCRIPT))

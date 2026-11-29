@@ -14,6 +14,7 @@ pub const CSHARP_GRAMMAR_EPOCH: u32 = 1;
 pub const C_GRAMMAR_EPOCH: u32 = 1;
 pub const CPP_GRAMMAR_EPOCH: u32 = 1;
 pub const BASH_GRAMMAR_EPOCH: u32 = 1;
+pub const KOTLIN_GRAMMAR_EPOCH: u32 = 1;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AstV2Error {
@@ -762,7 +763,8 @@ pub fn compute_ts_js_ast_v2(
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 pub(crate) const BOUNDED_HASH_BUF_CAP: usize = 16 * 1024;
 
@@ -773,7 +775,8 @@ pub(crate) const BOUNDED_HASH_BUF_CAP: usize = 16 * 1024;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 pub(crate) struct BoundedBufHasher<'a> {
     hasher: &'a mut Hasher,
@@ -787,7 +790,8 @@ pub(crate) struct BoundedBufHasher<'a> {
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 impl<'a> BoundedBufHasher<'a> {
     pub(crate) fn new(hasher: &'a mut Hasher, buf: &'a mut Vec<u8>) -> Self {
@@ -920,7 +924,8 @@ pub fn has_rust_parse_error_in_subtree_or_scope(
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 trait AstFrameSink {
     #[allow(dead_code)]
@@ -953,7 +958,8 @@ impl AstFrameSink for Hasher {
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 impl<'a> AstFrameSink for BoundedBufHasher<'a> {
     #[inline]
@@ -1957,6 +1963,140 @@ pub fn compute_bash_ast_v2(walk_root: Node<'_>, source: &[u8]) -> Result<Fingerp
     let mut cursor = walk_root.walk();
     let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
     compute_bash_ast_v2_reusing(walk_root, source, &mut cursor, &mut buf)
+}
+
+#[cfg(feature = "lang-kotlin")]
+fn serialize_kotlin_node_cursor<'a>(
+    root: Node<'a>,
+    source: &[u8],
+    sink: &mut BoundedBufHasher<'_>,
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+) {
+    cursor.reset(root);
+    let mut depth = 0usize;
+    loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        let is_trivia = matches!(kind, "line_comment" | "multiline_comment");
+        let descended = if is_trivia {
+            false
+        } else {
+            sink.write_raw(b"(N");
+            sink.write_ast_frame(b"K", kind.as_bytes());
+            if let Some(fn_str) = cursor.field_name() {
+                sink.write_ast_frame(b"F", fn_str.as_bytes());
+            } else {
+                sink.write_raw(b"f");
+            }
+            if node.named_child_count() == 0 && node.child_count() == 0 {
+                let text = std::str::from_utf8(&source[node.start_byte()..node.end_byte()])
+                    .unwrap_or("")
+                    .trim();
+                sink.write_ast_frame(b"L", text.as_bytes());
+            } else {
+                sink.write_raw(b"I");
+            }
+            if cursor.goto_first_child() {
+                depth += 1;
+                true
+            } else {
+                sink.write_raw(b")N");
+                false
+            }
+        };
+        if descended {
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+            sink.write_raw(b")N");
+        }
+    }
+}
+
+#[cfg(feature = "lang-kotlin")]
+fn has_kotlin_parse_error_in_subtree_or_scope(target: Node<'_>) -> bool {
+    if target.has_error() || target.is_error() || target.is_missing() {
+        return true;
+    }
+    let t_start = target.start_byte();
+    let t_end = target.end_byte();
+    let mut cur_opt = target.parent();
+    while let Some(cur) = cur_opt {
+        if cur.is_error() || cur.is_missing() {
+            return true;
+        }
+        if cur.kind() == "source_file" {
+            let mut cursor = cur.walk();
+            for child in cur.children(&mut cursor) {
+                if (child.is_error() || child.is_missing())
+                    && child.start_byte() < t_end
+                    && child.end_byte() > t_start
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+        if cur.has_error() {
+            return true;
+        }
+        cur_opt = cur.parent();
+    }
+    false
+}
+
+#[cfg(feature = "lang-kotlin")]
+pub(crate) fn compute_kotlin_ast_v2_reusing<'a>(
+    walk_root: Node<'a>,
+    source: &[u8],
+    cursor: &mut tree_sitter::TreeCursor<'a>,
+    buf: &mut Vec<u8>,
+) -> Result<Fingerprint, AstV2Error> {
+    if has_kotlin_parse_error_in_subtree_or_scope(walk_root) {
+        return Err(AstV2Error::ParseError(format!(
+            "syntax error or missing token in '{}' at L{}",
+            walk_root.kind(),
+            walk_root.start_position().row + 1
+        )));
+    }
+    if walk_root.end_byte().saturating_sub(walk_root.start_byte()) > BOUNDED_HASH_BUF_CAP {
+        return Err(AstV2Error::ParseError(format!(
+            "kotlin ast_v2 exceeds {BOUNDED_HASH_BUF_CAP}-byte cap in '{}'",
+            walk_root.kind()
+        )));
+    }
+    let mut hasher = Hasher::new();
+    let hdr = format!("kotlin:v{AST_V2_NORMALIZER_VER}:e{KOTLIN_GRAMMAR_EPOCH}");
+    {
+        let mut bhash = BoundedBufHasher::new(&mut hasher, buf);
+        bhash.write_ast_frame(b"HDR", hdr.as_bytes());
+        serialize_kotlin_node_cursor(walk_root, source, &mut bhash, cursor);
+        bhash.finish();
+    }
+    let digest = hasher.finalize();
+    let mut blake3_128 = [0u8; 16];
+    blake3_128.copy_from_slice(&digest.as_bytes()[..16]);
+    Ok(Fingerprint::AstV2 {
+        lang: "kotlin".to_string(),
+        normalizer_ver: AST_V2_NORMALIZER_VER,
+        grammar_epoch: KOTLIN_GRAMMAR_EPOCH,
+        blake3_128,
+    })
+}
+
+#[cfg(feature = "lang-kotlin")]
+pub fn compute_kotlin_ast_v2(walk_root: Node<'_>, source: &[u8]) -> Result<Fingerprint, AstV2Error> {
+    let mut cursor = walk_root.walk();
+    let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+    compute_kotlin_ast_v2_reusing(walk_root, source, &mut cursor, &mut buf)
 }
 
 #[cfg(feature = "lang-c")]

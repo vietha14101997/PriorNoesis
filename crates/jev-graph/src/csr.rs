@@ -49,6 +49,7 @@ pub enum FileKind {
     CHeader = 14,
     Cpp = 15,
     CppHeader = 16,
+    Kotlin = 17,
 }
 
 impl FileKind {
@@ -94,6 +95,8 @@ impl FileKind {
             Self::CppHeader
         } else if crate::scanner::is_cpp_candidate_path(rel_path) {
             Self::Cpp
+        } else if crate::scanner::is_kotlin_candidate_path(rel_path) {
+            Self::Kotlin
         } else {
             Self::Unknown
         }
@@ -112,6 +115,7 @@ impl FileKind {
             Self::Bash => 8,
             Self::C | Self::CHeader => 9,
             Self::Cpp | Self::CppHeader => 10,
+            Self::Kotlin => 11,
         }
     }
 
@@ -134,6 +138,7 @@ impl FileKind {
             Self::Bash => matches!(call_graph, 0 | 9),
             Self::C | Self::CHeader => matches!(call_graph, 0 | 10),
             Self::Cpp | Self::CppHeader => matches!(call_graph, 0 | 11),
+            Self::Kotlin => matches!(call_graph, 0 | 12),
         }
     }
 }
@@ -221,6 +226,7 @@ impl CompactFileCapability {
             "bash" => 8,
             "c" => 9,
             "cpp" => 10,
+            "kotlin" => 11,
             other => {
                 return Err(CsrBuildError::UnsupportedCapabilityValue {
                     field: "language",
@@ -268,6 +274,7 @@ impl CompactFileCapability {
             "bash_ast_v2_cross_file" => 9,
             "c_ast_v2_cross_file" => 10,
             "cpp_ast_v2_cross_file" => 11,
+            "kotlin_ast_v2_cross_file" => 12,
             other => {
                 return Err(CsrBuildError::UnsupportedCapabilityValue {
                     field: "call_graph",
@@ -298,6 +305,7 @@ impl CompactFileCapability {
             8 => "bash",
             9 => "c",
             10 => "cpp",
+            11 => "kotlin",
             v => {
                 return Err(SnapshotValidationError::InvalidCapabilityCode {
                     field: "language",
@@ -345,6 +353,7 @@ impl CompactFileCapability {
             9 => "bash_ast_v2_cross_file",
             10 => "c_ast_v2_cross_file",
             11 => "cpp_ast_v2_cross_file",
+            12 => "kotlin_ast_v2_cross_file",
             v => {
                 return Err(SnapshotValidationError::InvalidCapabilityCode {
                     field: "call_graph",
@@ -1368,7 +1377,7 @@ pub fn validate_framed_snapshot<'a>(
         prev_path = Some(path_str);
         file_paths.push(path_str);
 
-        if f.kind > 16 {
+        if f.kind > 17 {
             return Err(SnapshotValidationError::InvalidFileKind(f.kind));
         }
         let cid = f.community_id.to_native();

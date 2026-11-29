@@ -13,7 +13,7 @@ default = ["online", "tier1a-langs", "tier1b-langs"]
 online = ["dep:jev-client"]
 tier1a-langs = ["jev-graph/tier1a-langs"]
 tier1b-langs = ["jev-graph/tier1b-langs"]
-tier2-langs = []
+tier2-langs = ["jev-graph/tier2-langs"]
 daemon-experimental = []
 
 [dependencies]

@@ -16,11 +16,14 @@ use std::path::Path;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 use crate::ast_v2::{ast_v2_metadata_compatible, AST_V2_NORMALIZER_VER};
 #[cfg(feature = "lang-bash")]
 use crate::ast_v2::BASH_GRAMMAR_EPOCH;
+#[cfg(feature = "lang-kotlin")]
+use crate::ast_v2::KOTLIN_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-c")]
 use crate::ast_v2::C_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-cpp")]
@@ -48,11 +51,14 @@ use crate::ast_v2::TYPESCRIPT_GRAMMAR_EPOCH;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 use crate::ir::IrIdentityStability;
 #[cfg(feature = "lang-bash")]
 use crate::bash_lang::{BashFileExtraction, BashParseStatus};
+#[cfg(feature = "lang-kotlin")]
+use crate::kotlin_lang::{KotlinFileExtraction, KotlinParseStatus};
 #[cfg(feature = "lang-c")]
 use crate::c_lang::{CFileExtraction, CParseStatus};
 #[cfg(feature = "lang-cpp")]
@@ -81,7 +87,8 @@ use crate::ts_js::{extract_ts_js_file, TsJsFileExtraction, TsJsParseStatus};
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 use std::collections::HashMap;
 #[cfg(any(
@@ -94,7 +101,8 @@ use std::collections::HashMap;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 use std::sync::{Arc, RwLock};
 
@@ -116,6 +124,8 @@ type CExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<CFileExtraction>>
 type CppExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<CppFileExtraction>>>;
 #[cfg(feature = "lang-bash")]
 type BashExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<BashFileExtraction>>>;
+#[cfg(feature = "lang-kotlin")]
+type KotlinExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<KotlinFileExtraction>>>;
 
 /// Unified Symbol & Anchor Resolver (Phase 2A.2 + Phase 2A.5):
 /// - Routes Python `.py`/`.pyi`, TS/TSX `.ts`/`.tsx`/`.mts`/`.cts`/`.d.ts`, JS/JSX `.js`/`.jsx`/`.mjs`/`.cjs`,
@@ -145,6 +155,8 @@ pub struct UnifiedSymbolResolver {
     cpp_cache: CppExtractionCache,
     #[cfg(feature = "lang-bash")]
     bash_cache: BashExtractionCache,
+    #[cfg(feature = "lang-kotlin")]
+    kotlin_cache: KotlinExtractionCache,
 }
 
 impl Default for UnifiedSymbolResolver {
@@ -175,6 +187,8 @@ impl UnifiedSymbolResolver {
             cpp_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-bash")]
             bash_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-kotlin")]
+            kotlin_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -199,6 +213,8 @@ impl UnifiedSymbolResolver {
             cpp_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-bash")]
             bash_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-kotlin")]
+            kotlin_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -254,6 +270,10 @@ impl UnifiedSymbolResolver {
         crate::scanner::is_cpp_candidate_path(rel_path.trim())
     }
 
+    pub fn is_kotlin_path(rel_path: &str) -> bool {
+        crate::scanner::is_kotlin_candidate_path(rel_path.trim())
+    }
+
     pub fn expected_ast_v2_lang_for_path(rel_path: &str) -> Option<&'static str> {
         if Self::is_python_path(rel_path) {
             Some("python")
@@ -275,6 +295,8 @@ impl UnifiedSymbolResolver {
             Some("cpp")
         } else if Self::is_bash_path(rel_path) {
             Some("bash")
+        } else if Self::is_kotlin_path(rel_path) {
+            Some("kotlin")
         } else {
             None
         }
@@ -290,7 +312,8 @@ impl UnifiedSymbolResolver {
         feature = "lang-csharp",
         feature = "lang-c",
         feature = "lang-cpp",
-        feature = "lang-bash"
+        feature = "lang-bash",
+        feature = "lang-kotlin"
     ))]
     fn resolver_ast_v2_lang_for_path(rel_path: &str) -> Option<&'static str> {
         if Self::is_java_path(rel_path) {
@@ -303,6 +326,8 @@ impl UnifiedSymbolResolver {
             Some("cpp")
         } else if Self::is_bash_path(rel_path) {
             Some("bash")
+        } else if Self::is_kotlin_path(rel_path) {
+            Some("kotlin")
         } else {
             Self::expected_ast_v2_lang_for_path(rel_path)
         }
@@ -441,6 +466,32 @@ impl UnifiedSymbolResolver {
         ext
     }
 
+    #[cfg(feature = "lang-kotlin")]
+    fn extract_kotlin_cached(
+        &self,
+        rel_path: &str,
+        source_bytes: &[u8],
+    ) -> Arc<KotlinFileExtraction> {
+        let digest: [u8; 32] = *blake3::hash(source_bytes).as_bytes();
+        let key = (rel_path.to_string(), digest);
+        if let Ok(guard) = self.kotlin_cache.read() {
+            if let Some(hit) = guard.get(&key) {
+                return Arc::clone(hit);
+            }
+        }
+        let ext = Arc::new(crate::kotlin_lang::extract_kotlin_file(
+            rel_path,
+            source_bytes,
+        ));
+        if let Ok(mut guard) = self.kotlin_cache.write() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&ext));
+        }
+        ext
+    }
+
     #[cfg(feature = "lang-c")]
     fn extract_c_cached(&self, rel_path: &str, source_bytes: &[u8]) -> Arc<CFileExtraction> {
         let digest: [u8; 32] = *blake3::hash(source_bytes).as_bytes();
@@ -500,7 +551,8 @@ enum PythonMatch<'a> {
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 fn normalize_rel_path(p: &str) -> String {
     p.trim()
@@ -518,7 +570,8 @@ fn normalize_rel_path(p: &str) -> String {
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -549,7 +602,8 @@ struct NonPySymbolRef<'a> {
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 enum NonPyMatch<'a> {
     UniqueDurable(NonPySymbolRef<'a>),
@@ -569,7 +623,8 @@ enum NonPyMatch<'a> {
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 fn finalize_nonpy_matches<'a>(
     parse_ok: bool,
@@ -608,7 +663,8 @@ fn finalize_nonpy_matches<'a>(
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 fn match_nonpy_by_canonical_key<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -677,7 +733,8 @@ fn match_nonpy_by_canonical_key<'a>(
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 fn match_nonpy_by_hint<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -1336,7 +1393,8 @@ impl UnifiedSymbolResolver {
         feature = "lang-csharp",
         feature = "lang-c",
         feature = "lang-cpp",
-        feature = "lang-bash"
+        feature = "lang-bash",
+        feature = "lang-kotlin"
     ))]
     fn with_nonpy_symbols<R>(
         &self,
@@ -1526,6 +1584,34 @@ impl UnifiedSymbolResolver {
                 .collect();
             return Some(f(ext.parse_status == BashParseStatus::Ok, &refs));
         }
+        #[cfg(feature = "lang-kotlin")]
+        if Self::is_kotlin_path(rel_path)
+            && crate::scanner::is_kotlin_source_admitted(rel_path, source_bytes)
+        {
+            let ext = self.extract_kotlin_cached(rel_path, source_bytes);
+            let refs: Vec<NonPySymbolRef<'_>> = ext
+                .symbols
+                .iter()
+                .map(|s| NonPySymbolRef {
+                    key: &s.symbol_key,
+                    name: &s.name,
+                    container: s.container.as_deref(),
+                    qualified_name: &s.qualified_name,
+                    kind: &s.kind,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    header_start_byte: s.header_start_byte,
+                    decl_end_byte: s.decl_end_byte,
+                    stmt_end_byte: s.stmt_end_byte,
+                    name_start_byte: s.name_start_byte,
+                    name_end_byte: s.name_end_byte,
+                    identity_stability: s.identity_stability,
+                    has_parse_error: s.has_parse_error,
+                    fingerprint: s.fingerprint.as_ref(),
+                })
+                .collect();
+            return Some(f(ext.parse_status == KotlinParseStatus::Ok, &refs));
+        }
         #[cfg(feature = "lang-c")]
         if Self::is_c_path(rel_path) && crate::scanner::is_c_source_admitted(rel_path, source_bytes) {
             let ext = self.extract_c_cached(rel_path, source_bytes);
@@ -1635,7 +1721,8 @@ impl SymbolResolver for UnifiedSymbolResolver {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
@@ -1646,6 +1733,7 @@ impl SymbolResolver for UnifiedSymbolResolver {
             || Self::is_c_path(&key.rel_path)
             || Self::is_cpp_path(&key.rel_path)
             || Self::is_bash_path(&key.rel_path)
+            || Self::is_kotlin_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1736,7 +1824,8 @@ impl SymbolResolver for UnifiedSymbolResolver {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
@@ -1747,6 +1836,7 @@ impl SymbolResolver for UnifiedSymbolResolver {
             || Self::is_c_path(&key.rel_path)
             || Self::is_cpp_path(&key.rel_path)
             || Self::is_bash_path(&key.rel_path)
+            || Self::is_kotlin_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1870,7 +1960,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         ))]
         if let Some(res) = self.with_nonpy_symbols(rel_path, source_bytes, |parse_ok, syms| {
             let matched = if cleaned.contains("::")
@@ -1970,7 +2061,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 feature = "lang-csharp",
                 feature = "lang-c",
                 feature = "lang-cpp",
-                feature = "lang-bash"
+                feature = "lang-bash",
+                feature = "lang-kotlin"
             ))]
             let lang_matches_path = Self::resolver_ast_v2_lang_for_path(input.rel_path)
                 .is_some_and(|exp| saved_v2.starts_with(&format!("ast-v2:{exp}:")));
@@ -1984,7 +2076,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 feature = "lang-csharp",
                 feature = "lang-c",
                 feature = "lang-cpp",
-                feature = "lang-bash"
+                feature = "lang-bash",
+                feature = "lang-kotlin"
             )))]
             let lang_matches_path = Self::expected_ast_v2_lang_for_path(input.rel_path)
                 .is_some_and(|exp| saved_v2.starts_with(&format!("ast-v2:{exp}:")));
@@ -2053,7 +2146,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 feature = "lang-csharp",
                 feature = "lang-c",
                 feature = "lang-cpp",
-                feature = "lang-bash"
+                feature = "lang-bash",
+                feature = "lang-kotlin"
             ))]
             if let Some(res) =
                 self.with_nonpy_symbols(input.rel_path, source_bytes, |parse_ok, syms| {
@@ -2360,7 +2454,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         ))]
         {
             #[cfg(feature = "lang-python")]
@@ -2435,6 +2530,15 @@ impl AnchorResolver for UnifiedSymbolResolver {
             ) {
                 return true;
             }
+            #[cfg(feature = "lang-kotlin")]
+            if ast_v2_metadata_compatible(
+                raw_fp_v2,
+                "kotlin",
+                AST_V2_NORMALIZER_VER,
+                KOTLIN_GRAMMAR_EPOCH,
+            ) {
+                return true;
+            }
             #[cfg(feature = "lang-c")]
             if ast_v2_metadata_compatible(
                 raw_fp_v2,
@@ -2466,7 +2570,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         )))]
         {
             let _ = raw_fp_v2;
@@ -2558,7 +2663,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         ))]
         if !Self::is_python_path(candidate_rel_path) {
             if let Some(saved_v2) = input.fp_v2_ast.map(str::trim).filter(|s| !s.is_empty()) {

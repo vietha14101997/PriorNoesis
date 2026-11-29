@@ -674,11 +674,11 @@ fn c_c12_c_c13_c_c14_csr_mmap_registry_combined_cpp_pending_and_non_interference
         Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
     ));
 
-    snap.files[0].kind = 17;
+    snap.files[0].kind = 18;
     let (bad_kind_bytes, _) = serialize_framed_snapshot(&snap).unwrap();
     assert!(matches!(
         OwnedCsrView::from_bytes(&bad_kind_bytes),
-        Err(SnapshotValidationError::InvalidFileKind(17))
+        Err(SnapshotValidationError::InvalidFileKind(18))
     ));
 
     // C-C14 Non-interference: non-C workspace with H1-excluded .h (and .hpp under LANG_MASK_C)

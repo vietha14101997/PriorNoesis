@@ -16,7 +16,8 @@ use crate::{Confidence, FileCapability, RelationKind};
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 use jev_storage::{
     CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
@@ -112,7 +113,8 @@ impl IrCacheCompatKey {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         ))]
         let (norm, py, ts, js, rs) = (
             crate::ast_v2::AST_V2_NORMALIZER_VER,
@@ -131,7 +133,8 @@ impl IrCacheCompatKey {
             feature = "lang-csharp",
             feature = "lang-c",
             feature = "lang-cpp",
-            feature = "lang-bash"
+            feature = "lang-bash",
+            feature = "lang-kotlin"
         )))]
         let (norm, py, ts, js, rs) = (1u16, 1u32, 1u32, 1u32, 1u32);
 
@@ -301,10 +304,14 @@ pub(crate) fn compute_community_state_blake3(worktree_id: &str, payload: &[u8]) 
     hex::encode(h.finalize().as_bytes())
 }
 
+#[allow(dead_code)]
 const COMM_STATE_BLOB_MAGIC: &[u8; 8] = b"JEVCMST\0";
+#[allow(dead_code)]
 const COMM_STATE_BLOB_HEADER_LEN: usize = 12;
+#[allow(dead_code)]
 const COMM_STATE_FORMAT_VER_V2: u32 = 2;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct CommunityCacheStateV1LegacyDto {
     baseline_node_keys: Vec<String>,
@@ -312,6 +319,7 @@ struct CommunityCacheStateV1LegacyDto {
     baseline_node_communities: Vec<u32>,
 }
 
+#[allow(dead_code)]
 fn frame_community_state_v2(raw_rkyv: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(COMM_STATE_BLOB_HEADER_LEN + raw_rkyv.len());
     out.extend_from_slice(COMM_STATE_BLOB_MAGIC);
@@ -1087,7 +1095,8 @@ pub struct IrCache;
     feature = "lang-csharp",
     feature = "lang-c",
     feature = "lang-cpp",
-    feature = "lang-bash"
+    feature = "lang-bash",
+    feature = "lang-kotlin"
 ))]
 impl IrCache {
     #[allow(clippy::type_complexity)]
