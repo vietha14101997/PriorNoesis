@@ -558,18 +558,20 @@ fn c_c09_c_c10_c_c20_five_way_lifecycle_and_meaningful_transitions() {
 
 #[test]
 fn c_c12_c_c13_c_c14_csr_mmap_registry_combined_cpp_pending_and_non_interference() {
-    // Registry status: C Implemented, Cpp strictly pending
+    // Registry status: C Implemented, Cpp Implemented (epoch Some(1) when lang-cpp compiled)
     let c_desc = descriptor_for(LanguageId::C);
     assert_eq!(c_desc.support_status, LanguageSupportStatus::Implemented);
     assert_eq!(c_desc.grammar_epoch, Some(1));
     let cpp_desc = descriptor_for(LanguageId::Cpp);
-    assert_eq!(
-        cpp_desc.support_status,
-        LanguageSupportStatus::GrammarRegisteredAdapterPending
-    );
-    assert_eq!(cpp_desc.grammar_epoch, None);
+    assert_eq!(cpp_desc.support_status, LanguageSupportStatus::Implemented);
+    if cfg!(feature = "lang-cpp") {
+        assert_eq!(cpp_desc.grammar_epoch, Some(1));
+        assert_ne!(enabled_implemented_langs_mask() & LANG_MASK_CPP, 0);
+    } else {
+        assert_eq!(cpp_desc.grammar_epoch, None);
+        assert_eq!(enabled_implemented_langs_mask() & LANG_MASK_CPP, 0);
+    }
     assert_ne!(enabled_implemented_langs_mask() & LANG_MASK_C, 0);
-    assert_eq!(enabled_implemented_langs_mask() & LANG_MASK_CPP, 0);
 
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("ws");
@@ -580,14 +582,14 @@ fn c_c12_c_c13_c_c14_csr_mmap_registry_combined_cpp_pending_and_non_interference
     fs::write(ws.join("ignored.cpp"), "int cpp_only() { return 1; }\n").unwrap();
     fs::write(ws.join("ignored.hpp"), "class CppOnly {};\n").unwrap();
 
-    // Publish with anchored MmapCsrView + OwnedCsrView verification
+    // Publish with LANG_MASK_C isolation: C++ files are excluded when only LANG_MASK_C is enabled
     let pub_res = GraphPublisher::publish_worktree_with_scan_options(
         &ws,
         &graphs,
         &PublishOptions::default(),
         &mut Default::default(),
         ScanOptions {
-            enabled_langs_mask: LANG_MASK_C | LANG_MASK_CPP,
+            enabled_langs_mask: LANG_MASK_C,
             ..ScanOptions::default()
         },
     )
@@ -605,6 +607,29 @@ fn c_c12_c_c13_c_c14_csr_mmap_registry_combined_cpp_pending_and_non_interference
         .expect("compute_ok in MmapCsrView");
     assert_eq!(view.incoming_edges(sym.id).len(), 1);
     assert!(!view.symbols_in_file("main.c").is_empty());
+
+    #[cfg(feature = "lang-cpp")]
+    {
+        let graphs_combined = tmp.path().join("graphs_combined");
+        let pub_comb = GraphPublisher::publish_worktree_with_scan_options(
+            &ws,
+            &graphs_combined,
+            &PublishOptions::default(),
+            &mut Default::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_C | LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(pub_comb.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+        let layout_comb = GraphPublisher::layout_for_worktree(&ws, &graphs_combined).unwrap();
+        let view_comb = unsafe { MmapCsrView::open_latest(&layout_comb) }.unwrap();
+        assert_eq!(view_comb.file_capability("api.h").unwrap().language, "c");
+        assert_eq!(view_comb.file_capability("main.c").unwrap().language, "c");
+        assert_eq!(view_comb.file_capability("ignored.cpp").unwrap().language, "cpp");
+        assert_eq!(view_comb.file_capability("ignored.hpp").unwrap().language, "cpp");
+    }
 
     // Single-parse invariant (1 .c + 1 admitted .h = 2 parses; rejected C++ .h = 0 parses)
     reset_c_thread_parse_stats();
@@ -649,22 +674,21 @@ fn c_c12_c_c13_c_c14_csr_mmap_registry_combined_cpp_pending_and_non_interference
         Err(SnapshotValidationError::FileKindCapabilityMismatch { .. })
     ));
 
-    snap.files[0].kind = 15;
+    snap.files[0].kind = 17;
     let (bad_kind_bytes, _) = serialize_framed_snapshot(&snap).unwrap();
     assert!(matches!(
         OwnedCsrView::from_bytes(&bad_kind_bytes),
-        Err(SnapshotValidationError::InvalidFileKind(15))
+        Err(SnapshotValidationError::InvalidFileKind(17))
     ));
 
-    // C-C14 Non-interference: non-C workspace with pending .hpp / H1-excluded .h yields
-    // identical dirty_sig, sources, and GraphIr under ScanOptions::default()
+    // C-C14 Non-interference: non-C workspace with H1-excluded .h (and .hpp under LANG_MASK_C)
+    // yields identical dirty_sig, sources, and GraphIr
     let ws_non_c_a = tmp.path().join("non_c_a");
     let ws_non_c_b = tmp.path().join("non_c_b");
     fs::create_dir_all(&ws_non_c_a).unwrap();
     fs::create_dir_all(&ws_non_c_b).unwrap();
     fs::write(ws_non_c_a.join("app.py"), "def f():\n    return 1\n").unwrap();
     fs::write(ws_non_c_b.join("app.py"), "def f():\n    return 1\n").unwrap();
-    fs::write(ws_non_c_b.join("ignored.hpp"), "class CppOnly {};\n").unwrap();
     fs::write(ws_non_c_b.join("poly.h"), "#ifdef __cplusplus\nextern \"C\" {}\n#endif\n").unwrap();
     let s1 = scan_workspace_worktree_with_options(
         &ws_non_c_a,
@@ -684,6 +708,19 @@ fn c_c12_c_c13_c_c14_csr_mmap_registry_combined_cpp_pending_and_non_interference
         WorkspaceGraphBuilder::build_full_from_dir(&ws_non_c_a).unwrap().graph(),
         WorkspaceGraphBuilder::build_full_from_dir(&ws_non_c_b).unwrap().graph(),
     );
+    fs::write(ws_non_c_b.join("ignored.hpp"), "class CppOnly {};\n").unwrap();
+    let c_only_opts = ScanOptions {
+        enabled_langs_mask: LANG_MASK_C | jev_graph::scanner::enabled_tier1a_langs_mask(),
+        ..ScanOptions::default()
+    };
+    let s1_c_only =
+        scan_workspace_worktree_with_options(&ws_non_c_a, &ScanHooks::default(), c_only_opts)
+            .unwrap();
+    let s2_c_only =
+        scan_workspace_worktree_with_options(&ws_non_c_b, &ScanHooks::default(), c_only_opts)
+            .unwrap();
+    assert_eq!(s1_c_only.digest.dirty_sig, s2_c_only.digest.dirty_sig);
+    assert_eq!(s1_c_only.sources, s2_c_only.sources);
 }
 
 #[test]
@@ -988,7 +1025,6 @@ fn c_d_cache_published_v1_invalidation_v2_warm_reuse_and_non_c_preservation() {
     fs::write(ws_non_c.join("app.py"), b"def f():\n    return 1\n").unwrap();
     fs::write(ws_non_c_clean.join("app.py"), b"def f():\n    return 1\n").unwrap();
     fs::write(ws_non_c.join("poly.h"), b"#ifdef __cplusplus\nextern \"C\" {}\n#endif\n").unwrap();
-    fs::write(ws_non_c.join("ignored.hpp"), b"class CppOnly {};\n").unwrap();
     let s_non_c_c_only = scan_workspace_worktree_with_options(
         &ws_non_c,
         &ScanHooks::default(),

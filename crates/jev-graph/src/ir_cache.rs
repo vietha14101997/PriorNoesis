@@ -15,6 +15,7 @@ use crate::{Confidence, FileCapability, RelationKind};
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-c",
+    feature = "lang-cpp",
     feature = "lang-bash"
 ))]
 use jev_storage::{
@@ -110,6 +111,7 @@ impl IrCacheCompatKey {
             feature = "lang-java",
             feature = "lang-csharp",
             feature = "lang-c",
+            feature = "lang-cpp",
             feature = "lang-bash"
         ))]
         let (norm, py, ts, js, rs) = (
@@ -128,6 +130,7 @@ impl IrCacheCompatKey {
             feature = "lang-java",
             feature = "lang-csharp",
             feature = "lang-c",
+            feature = "lang-cpp",
             feature = "lang-bash"
         )))]
         let (norm, py, ts, js, rs) = (1u16, 1u32, 1u32, 1u32, 1u32);
@@ -1083,6 +1086,7 @@ pub struct IrCache;
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-c",
+    feature = "lang-cpp",
     feature = "lang-bash"
 ))]
 impl IrCache {
@@ -7128,6 +7132,573 @@ mod c_cache_tests {
         assert!(cold_uniq.graph().edges.iter().any(|e| {
             e.src == "main.c::run#function" && e.dst == "main.c::svc#function" && e.relation == RelationKind::Calls
         }));
+    }
+}
+
+#[cfg(all(test, feature = "lang-cpp"))]
+mod cpp_cache_tests {
+    use super::*;
+    use crate::cpp_lang::{cpp_thread_parse_stats, reset_cpp_thread_parse_stats};
+    use crate::csr::OwnedCsrView;
+    use crate::publish::{GraphPublisher, PublishHooks, PublishOptions};
+    use crate::scanner::{ScanOptions, LANG_MASK_CPP};
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+    use crate::{CommunityPolicy, GraphIndexView, MmapCsrView, RelationKind};
+    use jev_storage::{CachedFileRow, WorktreeCacheBuildLock};
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn rehash_cpp_file_entry(f: &mut CachedFileRow) {
+        f.parsed_payload_blake3 = compute_framed_blob_blake3(
+            b"PARSED",
+            &f.rel_path,
+            &f.partition,
+            &f.content_blake3,
+            &f.body_fp,
+            &f.file_resolution_fp,
+            &f.resolution_fp,
+            &f.parse_status,
+            &f.resolution_completeness,
+            &f.parsed_payload,
+        );
+        f.resolved_payload_blake3 = compute_framed_blob_blake3(
+            b"RESOLVED",
+            &f.rel_path,
+            &f.partition,
+            &f.content_blake3,
+            &f.body_fp,
+            &f.file_resolution_fp,
+            &f.resolution_fp,
+            &f.parse_status,
+            &f.resolution_completeness,
+            &f.resolved_payload,
+        );
+    }
+
+    fn assert_owned_and_mmap_csr_match(
+        layout: &jev_storage::GraphWorktreeLayout,
+        expected_gen: u64,
+        expected_dirty_sig: &str,
+        expected_graph: &crate::ir::GraphIr,
+        expect_calls: bool,
+    ) {
+        let anchored = layout.ensure_dirs_anchored().unwrap();
+        let manifest = anchored.read_manifest().unwrap().unwrap();
+        assert_eq!(manifest.generation_id, expected_gen);
+        assert_eq!(manifest.dirty_sig_hex, expected_dirty_sig);
+        assert!(!manifest.payload_blake3.is_empty());
+        assert_eq!(manifest.file_count, expected_graph.files.len() as u32);
+        assert_eq!(manifest.node_count, expected_graph.nodes.len() as u32);
+        assert_eq!(manifest.edge_count, expected_graph.edges.len() as u32);
+
+        let owned = OwnedCsrView::open_for_manifest_anchored(&anchored, &manifest).unwrap();
+        let mmap = unsafe { MmapCsrView::open_latest(layout) }.unwrap();
+        assert_eq!(owned.file_capability("main.cpp"), mmap.file_capability("main.cpp"));
+        assert_eq!(owned.file_capability("api.hpp"), mmap.file_capability("api.hpp"));
+
+        let has_call = owned
+            .lookup_symbol("main.cpp::svc#function")
+            .is_some_and(|s| !owned.incoming_edges(s.id).is_empty());
+        let mmap_call = mmap
+            .lookup_symbol("main.cpp::svc#function")
+            .is_some_and(|s| !mmap.incoming_edges(s.id).is_empty());
+        assert_eq!(has_call, expect_calls);
+        assert_eq!(mmap_call, expect_calls);
+    }
+
+    #[test]
+    fn cpp_c15_cppirv_v1_cache_integrity_zero_parse_and_resets() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("api.hpp"), b"int svc(int x);\n").unwrap();
+        fs::write(
+            ws.join("main.cpp"),
+            b"#include \"api.hpp\"\nint svc(int x) { return x + 1; }\nint run() { return svc(1); }\n",
+        )
+        .unwrap();
+
+        let p1 = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            layout.worktree_id.clone(),
+            LANG_MASK_CPP,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+
+        let cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        reset_cpp_thread_parse_stats();
+        let orig_snap = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd, _, out, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out, CacheLoadOutcome::Hit);
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+            assert_eq!(hyd.unwrap().graph(), cold.graph());
+
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let snap = db.load_snapshot_v2().unwrap().unwrap();
+            assert_eq!(snap.files.len(), 2);
+            let mut dto = crate::cpp_ir::CppGraphBuilder::decode_cpp_parsed_dto_for_test(
+                &snap.files[0].parsed_payload,
+            );
+            dto.rel_path = snap.files[0].rel_path.clone();
+            let reencoded = crate::cpp_ir::CppGraphBuilder::encode_cpp_parsed_dto_for_test(&dto);
+            assert_eq!(reencoded, snap.files[0].parsed_payload);
+            snap
+        };
+
+        // 1. Corrupt parsed_payload digest -> CorruptReset with 0 C++ parses
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let mut bad_corrupt = orig_snap.clone();
+            bad_corrupt.files[0].parsed_payload[12] ^= 0xFF;
+            db.write_snapshot_v2(&bad_corrupt, &guard).unwrap();
+        }
+        reset_cpp_thread_parse_stats();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_corrupt, _, out_corrupt, rst_corrupt) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_corrupt, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst_corrupt, 1);
+            assert!(hyd_corrupt.is_none());
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+        }
+
+        // 2. Old (0) and future (99) CPPIRV format_ver -> IncompatibleReset with 0 C++ parses
+        for bad_ver in [0u32, 99u32] {
+            {
+                let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+                let guard = lock.acquire().unwrap();
+                let mut db =
+                    IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+                let mut bad = orig_snap.clone();
+                for f in &mut bad.files {
+                    f.parsed_payload[8..12].copy_from_slice(&bad_ver.to_le_bytes());
+                    f.resolved_payload[8..12].copy_from_slice(&bad_ver.to_le_bytes());
+                    rehash_cpp_file_entry(f);
+                }
+                db.write_snapshot_v2(&bad, &guard).unwrap();
+            }
+            reset_cpp_thread_parse_stats();
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_bad, _, out_bad, rst_bad) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_bad, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst_bad, 1);
+            assert!(hyd_bad.is_none());
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+        }
+
+        // 3. Mixed CPPIRV version rows (v1 + v99) -> CorruptReset with 0 C++ parses
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let mut mixed = orig_snap.clone();
+            mixed.files[0].parsed_payload[8..12].copy_from_slice(&99u32.to_le_bytes());
+            mixed.files[0].resolved_payload[8..12].copy_from_slice(&99u32.to_le_bytes());
+            rehash_cpp_file_entry(&mut mixed.files[0]);
+            db.write_snapshot_v2(&mixed, &guard).unwrap();
+        }
+        reset_cpp_thread_parse_stats();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_mix, _, out_mix, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(matches!(
+                out_mix,
+                CacheLoadOutcome::CorruptReset | CacheLoadOutcome::IncompatibleReset
+            ));
+            assert!(hyd_mix.is_none());
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+        }
+
+        #[cfg(feature = "lang-c")]
+        {
+            let ws_mix = tmp.path().join("ws_mix");
+            let graphs_mix = tmp.path().join("graphs_mix");
+            fs::create_dir_all(&ws_mix).unwrap();
+            fs::write(ws_mix.join("c_api.h"), b"int c_fn(int x);\n").unwrap();
+            fs::write(
+                ws_mix.join("c_main.c"),
+                b"#include \"c_api.h\"\nint c_fn(int x) { return x; }\nint c_run(void) { return c_fn(1); }\n",
+            )
+            .unwrap();
+            fs::write(ws_mix.join("cpp_api.hpp"), b"int cpp_fn(int x);\n").unwrap();
+            fs::write(
+                ws_mix.join("cpp_main.cpp"),
+                b"#include \"cpp_api.hpp\"\nint cpp_fn(int x) { return x; }\nint cpp_run() { return cpp_fn(1); }\n",
+            )
+            .unwrap();
+            let pm1 = GraphPublisher::publish_worktree_with_full_options(
+                &ws_mix,
+                &graphs_mix,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions {
+                    enabled_langs_mask: crate::scanner::LANG_MASK_C | LANG_MASK_CPP,
+                    ..ScanOptions::default()
+                },
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(pm1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            let layout_mix = GraphPublisher::layout_for_worktree(&ws_mix, &graphs_mix).unwrap();
+            let compat_mix = IrCacheCompatKey::current_for_worktree(
+                layout_mix.worktree_id.clone(),
+                crate::scanner::LANG_MASK_C | LANG_MASK_CPP,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+            let mut lock = WorktreeCacheBuildLock::open(&layout_mix).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_mix, _, out_mix, _) = IrCache::load_and_hydrate(
+                &layout_mix,
+                &guard,
+                &compat_mix,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_mix, CacheLoadOutcome::Hit);
+            let db_mix = IrCacheDb::open_existing(&layout_mix, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let snap_mix = db_mix.load_snapshot_v2().unwrap().unwrap();
+            assert_eq!(snap_mix.files.iter().filter(|f| f.partition == "c").count(), 2);
+            assert_eq!(snap_mix.files.iter().filter(|f| f.partition == "cpp").count(), 2);
+            let cold_mix = WorkspaceGraphBuilder::build_full_from_dir(&ws_mix).unwrap();
+            assert_eq!(hyd_mix.unwrap().graph(), cold_mix.graph());
+        }
+    }
+
+    #[test]
+    fn cpp_c16_publisher_abcd_cache_hydration_csr_equality_and_empty_fail_closed() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_abcd");
+        let graphs = tmp.path().join("graphs_abcd");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+
+        let api_hpp = b"int svc(int x);\n";
+        let sub_api_bom = b"\xEF\xBB\xBFint other(int x);\n";
+        let main_cpp =
+            b"#include \"api.hpp\"\nint svc(int x) { return x; }\nint run() { return svc(1); }\n";
+
+        // State A: main.cpp + api.hpp + rejected competing sub/api.hpp
+        fs::write(ws.join("api.hpp"), api_hpp).unwrap();
+        fs::write(ws.join("sub/api.hpp"), sub_api_bom).unwrap();
+        fs::write(ws.join("main.cpp"), main_cpp).unwrap();
+
+        let p_a = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p_a.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+        let gen_a = match p_a.outcome {
+            crate::publish::PublishOutcome::Published { generation_id, .. } => generation_id,
+            other => panic!("expected Published in State A, got {other:?}"),
+        };
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            layout.worktree_id.clone(),
+            LANG_MASK_CPP,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let cold_a = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert!(!cold_a.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+        assert!(cold_a.graph().unresolved_references.iter().any(|u| {
+            u.file == "main.cpp"
+                && matches!(
+                    u.reason,
+                    crate::ir::UnresolvedRefReason::AmbiguousTarget { ref candidates }
+                        if candidates == &vec!["api.hpp".to_string(), "sub/api.hpp".to_string()]
+                )
+        }));
+        reset_cpp_thread_parse_stats();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_a, _, out_a, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_a, CacheLoadOutcome::Hit);
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+            assert_eq!(hyd_a.unwrap().graph(), cold_a.graph());
+        }
+        let scan_a = crate::scanner::scan_workspace_worktree_with_options(
+            &ws,
+            &Default::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_owned_and_mmap_csr_match(
+            &layout,
+            gen_a,
+            &hex::encode(scan_a.digest.dirty_sig),
+            cold_a.graph(),
+            false,
+        );
+
+        // State B: Remove main.cpp and api.hpp while rejected sub/api.hpp remains -> empty partition + 0 cache rows + fail-closed apply_changes
+        fs::remove_file(ws.join("main.cpp")).unwrap();
+        fs::remove_file(ws.join("api.hpp")).unwrap();
+        let p_b = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p_b.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        let gen_b = match p_b.outcome {
+            crate::publish::PublishOutcome::Published { generation_id, .. } => generation_id,
+            other => panic!("expected Published in State B, got {other:?}"),
+        };
+        let cold_b = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert!(cold_b.graph().files.is_empty());
+        let scan_b = crate::scanner::scan_workspace_worktree_with_options(
+            &ws,
+            &Default::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_owned_and_mmap_csr_match(
+            &layout,
+            gen_b,
+            &hex::encode(scan_b.digest.dirty_sig),
+            cold_b.graph(),
+            false,
+        );
+        let mut hyd_b = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (b, _, out_b, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_b, CacheLoadOutcome::Hit);
+            let b = b.unwrap();
+            assert!(b.graph().files.is_empty());
+            assert!(b.graph().nodes.is_empty());
+            assert!(b.graph().edges.is_empty());
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            assert!(db.load_snapshot_v2().unwrap().unwrap().files.is_empty());
+            b
+        };
+        let err = hyd_b
+            .apply_changes(
+                &BTreeMap::from([("main.cpp".to_string(), main_cpp.to_vec())]),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::ir::IrInvariantError::DanglingEdgeSource { .. }));
+
+        // State C: Recreate main.cpp & api.hpp with rejected sub/api.hpp still present -> ambiguity restored
+        fs::write(ws.join("api.hpp"), api_hpp).unwrap();
+        fs::write(ws.join("main.cpp"), main_cpp).unwrap();
+        let p_c = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p_c.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        let gen_c = match p_c.outcome {
+            crate::publish::PublishOutcome::Published { generation_id, .. } => generation_id,
+            other => panic!("expected Published in State C, got {other:?}"),
+        };
+        let cold_c = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(cold_c.graph(), cold_a.graph());
+        reset_cpp_thread_parse_stats();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_c, _, out_c, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_c, CacheLoadOutcome::Hit);
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+            assert_eq!(hyd_c.unwrap().graph(), cold_c.graph());
+        }
+        let scan_c = crate::scanner::scan_workspace_worktree_with_options(
+            &ws,
+            &Default::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_owned_and_mmap_csr_match(
+            &layout,
+            gen_c,
+            &hex::encode(scan_c.digest.dirty_sig),
+            cold_c.graph(),
+            false,
+        );
+
+        // State D: Delete sub/api.hpp -> ImportsFrom & Calls resolve, dirty_sig changes
+        fs::remove_file(ws.join("sub/api.hpp")).unwrap();
+        let p_d = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p_d.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        let gen_d = match p_d.outcome {
+            crate::publish::PublishOutcome::Published { generation_id, .. } => generation_id,
+            other => panic!("expected Published in State D, got {other:?}"),
+        };
+        let cold_d = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert!(cold_d.graph().edges.iter().any(|e| {
+            e.src == "main.cpp::run#function"
+                && e.dst == "main.cpp::svc#function"
+                && e.relation == RelationKind::Calls
+        }));
+        reset_cpp_thread_parse_stats();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_d, _, out_d, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_d, CacheLoadOutcome::Hit);
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+            assert_eq!(hyd_d.unwrap().graph(), cold_d.graph());
+        }
+        let scan_d = crate::scanner::scan_workspace_worktree_with_options(
+            &ws,
+            &Default::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(scan_d.digest.dirty_sig, scan_c.digest.dirty_sig);
+        assert_owned_and_mmap_csr_match(
+            &layout,
+            gen_d,
+            &hex::encode(scan_d.digest.dirty_sig),
+            cold_d.graph(),
+            true,
+        );
     }
 }
 

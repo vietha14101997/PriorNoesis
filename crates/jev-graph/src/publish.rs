@@ -318,6 +318,13 @@ impl GraphPublisher {
                 } else {
                     BTreeSet::new()
                 };
+                let enabled_cpp_rejected_headers: BTreeSet<String> = if cfg!(feature = "lang-cpp")
+                    && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_CPP) != 0
+                {
+                    pre_snap.cpp_rejected_header_paths.clone()
+                } else {
+                    BTreeSet::new()
+                };
 
                 let mut cache_stats = PublishCacheStats::default();
                 let mut effective_cached_comm = None;
@@ -371,12 +378,13 @@ impl GraphPublisher {
                             }
                         }
 
-                        match hydrated.apply_changes_with_c_rejected_headers(
+                        match hydrated.apply_changes_with_cc_rejected_headers(
                             &upd_src,
                             &rem_src,
                             &upd_man,
                             &rem_man,
                             Some(&enabled_c_rejected_headers),
+                            Some(&enabled_cpp_rejected_headers),
                         ) {
                             Ok(rep) => {
                                 cache_stats.cache_hits = hits;
@@ -387,10 +395,11 @@ impl GraphPublisher {
                                 hydrated
                             }
                             Err(_) => {
-                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_c_rejected_headers(
+                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_cc_rejected_headers(
                                     &pre_snap.sources,
                                     &pre_snap.manifests,
                                     &enabled_c_rejected_headers,
+                                    &enabled_cpp_rejected_headers,
                                 )?;
                                 let n = b.graph().files.len() as u64;
                                 cache_stats.load_outcome = CacheLoadOutcome::CorruptReset;
@@ -402,10 +411,11 @@ impl GraphPublisher {
                             }
                         }
                     } else {
-                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_c_rejected_headers(
+                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_cc_rejected_headers(
                             &pre_snap.sources,
                             &pre_snap.manifests,
                             &enabled_c_rejected_headers,
+                            &enabled_cpp_rejected_headers,
                         )?;
                         let n = b.graph().files.len() as u64;
                         cache_stats.cache_hits = 0;
@@ -415,10 +425,11 @@ impl GraphPublisher {
                         b
                     }
                 } else {
-                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_c_rejected_headers(
+                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_cc_rejected_headers(
                         &pre_snap.sources,
                         &pre_snap.manifests,
                         &enabled_c_rejected_headers,
+                        &enabled_cpp_rejected_headers,
                     )?;
                     let n = b.graph().files.len() as u64;
                     cache_stats.load_outcome = CacheLoadOutcome::Bypassed;
@@ -727,6 +738,9 @@ fn filter_enabled_sources(
             || (cfg!(feature = "lang-c")
                 && (enabled_langs_mask & crate::scanner::LANG_MASK_C) != 0
                 && crate::scanner::is_c_source_admitted(rel, bytes))
+            || (cfg!(feature = "lang-cpp")
+                && (enabled_langs_mask & crate::scanner::LANG_MASK_CPP) != 0
+                && crate::scanner::is_cpp_source_admitted(rel, bytes))
             || (cfg!(feature = "lang-bash")
                 && (enabled_langs_mask & crate::scanner::LANG_MASK_BASH) != 0
                 && crate::scanner::is_bash_source_admitted(rel, bytes))

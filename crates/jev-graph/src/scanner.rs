@@ -61,9 +61,13 @@ pub const GO_SEMANTICS_COMPAT_VER: u32 = 5;
 pub const JAVA_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const CSHARP_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const C_SEMANTICS_COMPAT_VER: u32 = 3;
+pub const CPP_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const BASH_SEMANTICS_COMPAT_VER: u32 = 1;
 
-pub use crate::cc_preproc::{is_c_candidate_path, is_c_header_path, is_c_source_admitted};
+pub use crate::cc_preproc::{
+    is_c_candidate_path, is_c_header_path, is_c_source_admitted, is_cpp_candidate_path,
+    is_cpp_header_path, is_cpp_source_admitted,
+};
 
 pub const LANG_MASK_PYTHON: u32 = 1 << 0;
 pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
@@ -151,6 +155,7 @@ pub struct WorkspaceSourceSnapshot {
     pub sources: BTreeMap<String, Vec<u8>>,
     pub manifests: BTreeMap<String, Vec<u8>>,
     pub c_rejected_header_paths: BTreeSet<String>,
+    pub cpp_rejected_header_paths: BTreeSet<String>,
     pub skipped_symlinks: Vec<String>,
     pub skipped_special_files: Vec<String>,
 }
@@ -228,6 +233,7 @@ pub fn scan_workspace_worktree_with_options(
     let mut sources = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     let mut c_rejected_header_paths = BTreeSet::new();
+    let mut cpp_rejected_header_paths = BTreeSet::new();
     let mut skipped_symlinks = Vec::new();
     let mut skipped_special_files = Vec::new();
 
@@ -238,6 +244,7 @@ pub fn scan_workspace_worktree_with_options(
         &mut sources,
         &mut manifests,
         &mut c_rejected_header_paths,
+        &mut cpp_rejected_header_paths,
         &mut skipped_symlinks,
         &mut skipped_special_files,
     )?;
@@ -253,6 +260,7 @@ pub fn scan_workspace_worktree_with_options(
         &manifests,
         &sources,
         &c_rejected_header_paths,
+        &cpp_rejected_header_paths,
     );
     let digest = WorktreeSnapshotDigest {
         git_oid_len,
@@ -266,6 +274,7 @@ pub fn scan_workspace_worktree_with_options(
         sources,
         manifests,
         c_rejected_header_paths,
+        cpp_rejected_header_paths,
         skipped_symlinks,
         skipped_special_files,
     })
@@ -393,12 +402,16 @@ fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
     if (mask & LANG_MASK_C) != 0 && is_c_candidate_path(rel_path) {
         return true;
     }
+    if (mask & LANG_MASK_CPP) != 0 && is_cpp_candidate_path(rel_path) {
+        return true;
+    }
     if (mask & LANG_MASK_BASH) != 0 && is_bash_candidate_path(rel_path) {
         return true;
     }
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_dirty_sig_v2(
     enabled_langs_mask: u32,
     resolution_profile_id: u32,
@@ -407,6 +420,7 @@ fn compute_dirty_sig_v2(
     manifests: &BTreeMap<String, Vec<u8>>,
     sources: &BTreeMap<String, Vec<u8>>,
     c_rejected_header_paths: &BTreeSet<String>,
+    cpp_rejected_header_paths: &BTreeSet<String>,
 ) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(b"jev-dirty-sig-v2\0");
@@ -463,6 +477,19 @@ fn compute_dirty_sig_v2(
             h.update(b"c-rej-hdrs\0");
             h.update(&(c_rejected_header_paths.len() as u64).to_le_bytes());
             for rej in c_rejected_header_paths {
+                h.update(&(rej.len() as u32).to_le_bytes());
+                h.update(rej.as_bytes());
+            }
+        }
+    }
+    let has_cpp_inputs = sources.iter().any(|(p, b)| is_cpp_source_admitted(p, b));
+    if (enabled_langs_mask & LANG_MASK_CPP) != 0 && has_cpp_inputs {
+        h.update(b"cpp-sem-compat\0");
+        h.update(&CPP_SEMANTICS_COMPAT_VER.to_le_bytes());
+        if !cpp_rejected_header_paths.is_empty() {
+            h.update(b"cpp-rej-hdrs\0");
+            h.update(&(cpp_rejected_header_paths.len() as u64).to_le_bytes());
+            for rej in cpp_rejected_header_paths {
                 h.update(&(rej.len() as u32).to_le_bytes());
                 h.update(rej.as_bytes());
             }
@@ -866,6 +893,7 @@ fn scan_platform_workspace(
     sources: &mut BTreeMap<String, Vec<u8>>,
     manifests: &mut BTreeMap<String, Vec<u8>>,
     c_rejected_header_paths: &mut BTreeSet<String>,
+    cpp_rejected_header_paths: &mut BTreeSet<String>,
     skipped_symlinks: &mut Vec<String>,
     skipped_special_files: &mut Vec<String>,
 ) -> Result<PathBuf, SnapshotScanError> {
@@ -954,6 +982,7 @@ fn scan_platform_workspace(
         sources: &mut BTreeMap<String, Vec<u8>>,
         manifests: &mut BTreeMap<String, Vec<u8>>,
         c_rejected_header_paths: &mut BTreeSet<String>,
+        cpp_rejected_header_paths: &mut BTreeSet<String>,
         skipped_symlinks: &mut Vec<String>,
         skipped_special_files: &mut Vec<String>,
     ) -> Result<(), SnapshotScanError> {
@@ -1099,6 +1128,7 @@ fn scan_platform_workspace(
                     sources,
                     manifests,
                     c_rejected_header_paths,
+                    cpp_rejected_header_paths,
                     skipped_symlinks,
                     skipped_special_files,
                 )?;
@@ -1176,6 +1206,22 @@ fn scan_platform_workspace(
                         }
                         continue;
                     }
+                    if is_cpp_candidate_path(&rel_path) && !is_cpp_source_admitted(&rel_path, &bytes)
+                    {
+                        if is_cpp_header_path(&rel_path) {
+                            let norm_path = normalize_rel_path_str(&rel_path);
+                            if norm_path != rel_path
+                                || cpp_rejected_header_paths.contains(&norm_path)
+                            {
+                                return Err(SnapshotScanError::PathNormalizationCollision {
+                                    raw: rel_path,
+                                    normalized: norm_path,
+                                });
+                            }
+                            cpp_rejected_header_paths.insert(norm_path);
+                        }
+                        continue;
+                    }
                     if is_bash_candidate_path(&rel_path)
                         && !is_bash_source_admitted(&rel_path, &bytes)
                     {
@@ -1210,6 +1256,7 @@ fn scan_platform_workspace(
         sources,
         manifests,
         c_rejected_header_paths,
+        cpp_rejected_header_paths,
         skipped_symlinks,
         skipped_special_files,
     )?;
@@ -1225,6 +1272,7 @@ fn scan_platform_workspace(
     _sources: &mut BTreeMap<String, Vec<u8>>,
     _manifests: &mut BTreeMap<String, Vec<u8>>,
     _c_rejected_header_paths: &mut BTreeSet<String>,
+    _cpp_rejected_header_paths: &mut BTreeSet<String>,
     _skipped_symlinks: &mut Vec<String>,
     _skipped_special_files: &mut Vec<String>,
 ) -> Result<PathBuf, SnapshotScanError> {

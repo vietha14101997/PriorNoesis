@@ -1,0 +1,4110 @@
+//! Bounded Phase 2B.5-CPP: C++ TU/namespace/class/linkage resolver, incremental builder,
+//! and lossless `CPPIRV` v1 cache codec.
+//! Independent of `c_ir.rs` and `c_lang.rs`.
+
+use crate::cc_preproc::{
+    is_cpp_candidate_path, is_cpp_header_path, is_cpp_source_admitted, normalize_cc_rel_path,
+    resolve_relative_include_path, CPP_ADMISSION_RULE_VER,
+};
+use crate::cpp_lang::{
+    cpp_module_canonical_key, extract_cpp_file_with_parser, new_cpp_parser,
+    parse_qualified_parts, recompute_cpp_provider_fp, recompute_cpp_resolution_fp, CppAccess,
+    CppBaseSpec, CppCallArg, CppCallKind, CppCallSite, CppClassInfo, CppFileExtraction,
+    CppFuncDeclInfo, CppFuncDefInfo, CppIncludeKind, CppIncludeSite, CppNonFuncDeclInfo,
+    CppNsAliasInfo, CppParseStatus, CppScalarType, CppSigStatus, CppSymbol, CppTopLevelItem,
+    CppType, CppTypeAliasInfo, CppUsingDeclInfo, CppUsingDirectiveInfo,
+};
+use crate::ir::{
+    EdgeProvenanceKind, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
+    IrEdge, IrIdentityStability, IrInvariantError, IrNode, IrResolutionCompleteness,
+    NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind, UnresolvedRefReason,
+    UnresolvedReference,
+};
+use crate::ir_cache::{ExportedPartitionFile, HydratedPartitionFile, IrCacheError};
+use crate::{Confidence, FileCapability, RelationKind};
+use jev_symbol::{Fingerprint, SymbolKey};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const CPP_IR_CACHE_MAGIC: &[u8; 8] = b"CPPIRV\0\0";
+pub const CPP_IR_CACHE_FORMAT_VER: u32 = 1;
+pub const CPP_IR_CACHE_HEADER_LEN: usize = 12;
+
+fn cpp_capability(parse_status: CppParseStatus, unresolved_references: u32) -> FileCapability {
+    FileCapability {
+        language: "cpp".to_string(),
+        analysis_tier: 1,
+        parse_status: parse_status.as_str().to_string(),
+        symbol_resolution: "ast_v2_local".to_string(),
+        call_graph: "cpp_ast_v2_cross_file".to_string(),
+        unresolved_references,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PerFileResolution {
+    file_summary: Option<FileIrSummary>,
+    nodes: Vec<IrNode>,
+    edges: Vec<IrEdge>,
+    unresolved: Vec<UnresolvedReference>,
+    deps: BTreeSet<String>,
+    waiters: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CppGraphBuilder {
+    raw_sources: BTreeMap<String, Vec<u8>>,
+    extractions: BTreeMap<String, CppFileExtraction>,
+    known_rejected_headers: BTreeSet<String>,
+    per_file: BTreeMap<String, PerFileResolution>,
+    graph: GraphIr,
+    rdeps: ReverseDependencyIndex,
+}
+
+impl CppGraphBuilder {
+    pub fn build_from_sources(sources: &BTreeMap<String, Vec<u8>>) -> Self {
+        Self::build_from_sources_with_rejected_headers(sources, &BTreeSet::new())
+    }
+
+    pub(crate) fn build_from_sources_with_rejected_headers(
+        sources: &BTreeMap<String, Vec<u8>>,
+        rejected_headers: &BTreeSet<String>,
+    ) -> Self {
+        let mut raw_sources = BTreeMap::new();
+        let mut extractions = BTreeMap::new();
+        let mut known_rejected_headers = BTreeSet::new();
+
+        for raw_rej in rejected_headers {
+            let norm = normalize_cc_rel_path(raw_rej);
+            if is_cpp_header_path(&norm) {
+                known_rejected_headers.insert(norm);
+            }
+        }
+
+        let mut parser = new_cpp_parser();
+        for (raw_rel, bytes) in sources {
+            let rel = normalize_cc_rel_path(raw_rel);
+            if !is_cpp_candidate_path(&rel) {
+                continue;
+            }
+            if !is_cpp_source_admitted(&rel, bytes) {
+                if is_cpp_header_path(&rel) {
+                    known_rejected_headers.insert(rel);
+                }
+                continue;
+            }
+            known_rejected_headers.remove(&rel);
+            raw_sources.insert(rel.clone(), bytes.clone());
+            extractions.insert(
+                rel.clone(),
+                extract_cpp_file_with_parser(parser.as_mut(), &rel, bytes),
+            );
+        }
+
+        let mut builder = Self {
+            raw_sources,
+            extractions,
+            known_rejected_headers,
+            per_file: BTreeMap::new(),
+            graph: GraphIr::default(),
+            rdeps: ReverseDependencyIndex::default(),
+        };
+        builder.resolve_all_files();
+        builder.rebuild_graph_ir();
+        builder
+    }
+
+    pub(crate) fn known_rejected_headers(&self) -> &BTreeSet<String> {
+        &self.known_rejected_headers
+    }
+
+    pub fn graph(&self) -> &GraphIr {
+        &self.graph
+    }
+
+    pub fn into_graph(self) -> GraphIr {
+        self.graph
+    }
+
+    pub fn apply_changes(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_with_rejected_headers(updated_sources, removed_sources, None, |_, _| {
+            Ok(())
+        })
+    }
+
+    pub(crate) fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        staged_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        self.apply_changes_with_rejected_headers(updated_sources, removed_sources, None, staged_check)
+    }
+
+    pub(crate) fn apply_changes_with_rejected_headers<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        explicit_rejected_headers: Option<&BTreeSet<String>>,
+        staged_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        let prev_extractions = self.extractions.clone();
+        let prev_raw_sources = self.raw_sources.clone();
+        let prev_rejected = self.known_rejected_headers.clone();
+        let prev_per_file = self.per_file.clone();
+        let prev_graph = self.graph.clone();
+        let prev_rdeps = self.rdeps.clone();
+
+        let mut report = IncrementalUpdateReport::default();
+        let mut removed_set = BTreeSet::new();
+        let mut updated_map = BTreeMap::new();
+
+        for raw_r in removed_sources {
+            let norm = normalize_cc_rel_path(raw_r);
+            if is_cpp_candidate_path(&norm) {
+                removed_set.insert(norm);
+            }
+        }
+        for (raw_u, bytes) in updated_sources {
+            let norm = normalize_cc_rel_path(raw_u);
+            if is_cpp_candidate_path(&norm) {
+                updated_map.insert(norm, bytes.clone());
+            }
+        }
+
+        if let Some(explicit) = explicit_rejected_headers {
+            self.known_rejected_headers.clear();
+            for raw_r in explicit {
+                let norm = normalize_cc_rel_path(raw_r);
+                if is_cpp_header_path(&norm) {
+                    self.known_rejected_headers.insert(norm);
+                }
+            }
+        } else {
+            for r in &removed_set {
+                self.known_rejected_headers.remove(r);
+            }
+        }
+
+        let mut parser_opt = None;
+        for r in &removed_set {
+            if !updated_map.contains_key(r) && self.extractions.remove(r).is_some() {
+                self.raw_sources.remove(r);
+                self.per_file.remove(r);
+                report.removed_files.insert(r.clone());
+                report.invalidations.push(crate::ir::FileInvalidationRecord {
+                    file: r.clone(),
+                    reasons: [InvalidationReason::FileDeleted].into_iter().collect(),
+                });
+            }
+        }
+
+        for (rel, bytes) in &updated_map {
+            let admitted = is_cpp_source_admitted(rel, bytes);
+            if !admitted {
+                if explicit_rejected_headers.is_none() && is_cpp_header_path(rel) {
+                    self.known_rejected_headers.insert(rel.clone());
+                }
+                if self.extractions.remove(rel).is_some() {
+                    self.raw_sources.remove(rel);
+                    self.per_file.remove(rel);
+                    report.removed_files.insert(rel.clone());
+                    report.invalidations.push(crate::ir::FileInvalidationRecord {
+                        file: rel.clone(),
+                        reasons: [InvalidationReason::FileDeleted].into_iter().collect(),
+                    });
+                }
+                continue;
+            }
+            self.known_rejected_headers.remove(rel);
+            let new_b3 = hex::encode(blake3::hash(bytes).as_bytes());
+            if let Some(existing) = self.extractions.get(rel) {
+                if existing.content_blake3 == new_b3 {
+                    self.raw_sources.insert(rel.clone(), bytes.clone());
+                    continue;
+                }
+            }
+            if parser_opt.is_none() {
+                parser_opt = new_cpp_parser();
+                if parser_opt.is_some() {
+                    report.parser_init_count += 1;
+                }
+            }
+            let was_existing = self.extractions.contains_key(rel);
+            let ext = extract_cpp_file_with_parser(parser_opt.as_mut(), rel, bytes);
+            self.raw_sources.insert(rel.clone(), bytes.clone());
+            self.extractions.insert(rel.clone(), ext);
+            report.parsed_file_count += 1;
+            report.parse_call_count += 1;
+            report.reparsed_files.insert(rel.clone());
+            report.invalidations.push(crate::ir::FileInvalidationRecord {
+                file: rel.clone(),
+                reasons: [if was_existing {
+                    InvalidationReason::FileContentChanged
+                } else {
+                    InvalidationReason::FileAdded
+                }]
+                .into_iter()
+                .collect(),
+            });
+        }
+
+        let rej_changed = self.known_rejected_headers != prev_rejected;
+        if report.reparsed_files.is_empty() && report.removed_files.is_empty() && !rej_changed {
+            let n = self.extractions.len() as u64;
+            report.parse_reused_file_count = n;
+            report.fully_reused_file_count = n;
+            report.unchanged_reused_files = self.extractions.keys().cloned().collect();
+            return Ok(report);
+        }
+
+        // Conservative full-partition re-resolution guarantees exact Cold == Incremental == Hydrated equality.
+        report.conservative_fallback_triggered = true;
+        self.resolve_all_files();
+        self.rebuild_graph_ir();
+
+        for rel in self.extractions.keys() {
+            report.resolved_file_count += 1;
+            report.reresolved_files.insert(rel.clone());
+            if !report.reparsed_files.contains(rel) {
+                report.parse_reused_file_count += 1;
+            }
+        }
+
+        if let Err(err) = self
+            .graph
+            .validate_invariants()
+            .and_then(|()| staged_check(&self.graph, &report))
+        {
+            self.extractions = prev_extractions;
+            self.raw_sources = prev_raw_sources;
+            self.known_rejected_headers = prev_rejected;
+            self.per_file = prev_per_file;
+            self.graph = prev_graph;
+            self.rdeps = prev_rdeps;
+            return Err(err);
+        }
+
+        Ok(report)
+    }
+
+    fn resolve_all_files(&mut self) {
+        self.per_file.clear();
+        if self.extractions.is_empty() {
+            return;
+        }
+
+        let ctx = GlobalCppContext::build(&self.extractions, &self.known_rejected_headers);
+
+        // Pass 1: resolve every file individually
+        let mut raw_resolutions: BTreeMap<String, PerFileResolution> = BTreeMap::new();
+        for (rel_path, ext) in &self.extractions {
+            raw_resolutions.insert(rel_path.clone(), resolve_single_file(rel_path, ext, &ctx));
+        }
+
+        // Pass 2 (CPP-C24): Context-independence check for header-originating Calls & Inherits.
+        // If a header participates in >= 1 root TU, any Call/Inherits edge originating inside that
+        // header is retained ONLY if every includer TU resolves that exact call/base identically
+        // and cleanly; otherwise the edge is suppressed conservatively.
+        let mut header_to_tus: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (rel_path, ext) in &self.extractions {
+            if !ext.is_header {
+                let tu = collect_tu_closure(rel_path, &self.extractions, &ctx);
+                for h in tu.included_headers_order {
+                    header_to_tus.entry(h).or_default().push(rel_path.clone());
+                }
+            }
+        }
+
+        for (hdr_path, tus) in &header_to_tus {
+            if tus.is_empty() {
+                continue;
+            }
+            let Some(hdr_ext) = self.extractions.get(hdr_path) else {
+                continue;
+            };
+            let Some(hdr_res) = raw_resolutions.get_mut(hdr_path) else {
+                continue;
+            };
+            // Evaluate header calls under each includer TU context; if any TU disagrees or taints,
+            // drop the header-originating Call edge and record conservative MacroOrCfgUnsupported.
+            let mut keep_edges = Vec::with_capacity(hdr_res.edges.len());
+            let mut added_unres = Vec::new();
+            for edge in hdr_res.edges.drain(..) {
+                if edge.relation == RelationKind::ImportsFrom {
+                    keep_edges.push(edge);
+                    continue;
+                }
+                if edge.relation == RelationKind::Calls {
+                    let mut all_agree = true;
+                    for tu_root in tus {
+                        if !tu_agrees_on_header_call(tu_root, hdr_ext, &edge, &self.extractions, &ctx)
+                        {
+                            all_agree = false;
+                            break;
+                        }
+                    }
+                    if all_agree {
+                        keep_edges.push(edge);
+                    } else {
+                        added_unres.push(UnresolvedReference {
+                            file: hdr_path.clone(),
+                            enclosing_symbol: Some(edge.src.clone()),
+                            line: edge.provenance.site_line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: edge
+                                .provenance
+                                .evidence
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| edge.dst.clone()),
+                            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                        });
+                    }
+                    continue;
+                }
+                keep_edges.push(edge);
+            }
+            hdr_res.edges = keep_edges;
+            for u in added_unres {
+                hdr_res.unresolved.push(u);
+            }
+            if let Some(ref mut sum) = hdr_res.file_summary {
+                sum.capability.unresolved_references = hdr_res.unresolved.len() as u32;
+            }
+        }
+
+        self.per_file = raw_resolutions;
+    }
+
+    fn rebuild_graph_ir(&mut self) {
+        let mut graph = GraphIr::default();
+        for (rel, res) in &self.per_file {
+            if let Some(ref sum) = res.file_summary {
+                graph.files.insert(rel.clone(), sum.clone());
+            }
+            for node in &res.nodes {
+                graph.nodes.insert(node.canonical_key.clone(), node.clone());
+            }
+            for edge in &res.edges {
+                graph.edges.insert(edge.clone());
+            }
+            for unres in &res.unresolved {
+                graph.unresolved_references.insert(unres.clone());
+            }
+            if !res.deps.is_empty() {
+                graph
+                    .dependencies
+                    .forward_deps
+                    .insert(rel.clone(), res.deps.clone());
+            }
+            for wk in &res.waiters {
+                graph
+                    .dependencies
+                    .unresolved_module_waiters
+                    .entry(wk.clone())
+                    .or_default()
+                    .insert(rel.clone());
+            }
+        }
+        graph.dependencies.rebuild_from_forward();
+        self.rdeps = graph.dependencies.clone();
+        self.graph = graph;
+    }
+
+    pub(crate) fn export_cache_entries(&self) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
+        let mut out = Vec::with_capacity(self.extractions.len());
+        for (rel_path, ext) in &self.extractions {
+            let res = self.per_file.get(rel_path).ok_or_else(|| {
+                IrCacheError::Integrity(format!("missing PerFileResolution for '{rel_path}'"))
+            })?;
+            let summary = res.file_summary.as_ref().ok_or_else(|| {
+                IrCacheError::Integrity(format!("missing FileIrSummary for '{rel_path}'"))
+            })?;
+            let parsed_payload = encode_cpp_parsed_v1(ext)?;
+            let resolved_payload = encode_cpp_resolved_v1(res, &self.known_rejected_headers)?;
+            out.push(ExportedPartitionFile {
+                rel_path: rel_path.clone(),
+                partition: "cpp",
+                content_blake3: summary.content_blake3.clone(),
+                body_fp: ext.body_fp.clone(),
+                file_resolution_fp: ext.provider_fp.clone(),
+                resolution_fp: ext.resolution_fp.clone(),
+                resolution_completeness: match summary.resolution_completeness {
+                    IrResolutionCompleteness::Complete => "complete",
+                    IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+                },
+                parse_status: summary.capability.parse_status.clone(),
+                parse_error_count: summary.parse_error_count,
+                has_wildcard_import: summary.has_wildcard_import,
+                parsed_payload,
+                resolved_payload,
+                forward_file_deps: res.deps.iter().cloned().collect(),
+                unresolved_waiter_keys: res.waiters.iter().cloned().collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn from_hydrated_entries(
+        entries: &[&HydratedPartitionFile],
+        max_blob_bytes: usize,
+        max_total_bytes: usize,
+        decoded_acc: &mut usize,
+    ) -> Result<Self, IrCacheError> {
+        let mut extractions = BTreeMap::new();
+        let mut per_file = BTreeMap::new();
+
+        let mut seen_ver: Option<u32> = None;
+        for entry in entries {
+            if entry.partition != "cpp" {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "expected partition 'cpp', got '{}'",
+                    entry.partition
+                )));
+            }
+            if !is_cpp_candidate_path(&entry.rel_path) {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "non-C++ path '{}' in C++ cache partition",
+                    entry.rel_path
+                )));
+            }
+            let (p_ver, _) = inspect_cpp_header(&entry.parsed_payload)?;
+            let (r_ver, _) = inspect_cpp_header(&entry.resolved_payload)?;
+            if p_ver != r_ver {
+                return Err(IrCacheError::Codec(format!(
+                    "mixed CPPIRV framing between parsed ({p_ver}) and resolved ({r_ver}) for '{}'",
+                    entry.rel_path
+                )));
+            }
+            if let Some(prev_ver) = seen_ver {
+                if prev_ver != p_ver {
+                    return Err(IrCacheError::Codec(format!(
+                        "mixed CPPIRV framing across C++ partition entries ({prev_ver} vs {p_ver})"
+                    )));
+                }
+            } else {
+                seen_ver = Some(p_ver);
+            }
+        }
+        if let Some(ver) = seen_ver {
+            if ver != CPP_IR_CACHE_FORMAT_VER {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "C++ cache payload version {ver} != expected {CPP_IR_CACHE_FORMAT_VER}"
+                )));
+            }
+        }
+
+        let mut expected_rejected_headers: Option<BTreeSet<String>> = None;
+
+        for entry in entries {
+            let ext = decode_cpp_parsed_v1(
+                &entry.parsed_payload,
+                max_blob_bytes,
+                max_total_bytes,
+                decoded_acc,
+            )?;
+            if ext.rel_path != entry.rel_path
+                || ext.admission_rule_ver != CPP_ADMISSION_RULE_VER
+                || !ext.is_admitted
+                || ext.is_header != is_cpp_header_path(&entry.rel_path)
+            {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "invalid or incompatible C++ admission metadata for '{}'",
+                    entry.rel_path
+                )));
+            }
+            if ext.body_fp != entry.content_blake3
+                || ext.body_fp != entry.body_fp
+                || recompute_cpp_provider_fp(&ext) != entry.file_resolution_fp
+                || recompute_cpp_resolution_fp(&ext) != entry.resolution_fp
+            {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "stale or mismatched C++ cache metadata for '{}'",
+                    entry.rel_path
+                )));
+            }
+
+            let (res, entry_rejected) = decode_cpp_resolved_v1(
+                &entry.resolved_payload,
+                max_blob_bytes,
+                max_total_bytes,
+                decoded_acc,
+            )?;
+            let entry_rej_set: BTreeSet<String> = entry_rejected.into_iter().collect();
+            if let Some(prev_rej) = &expected_rejected_headers {
+                if prev_rej != &entry_rej_set {
+                    return Err(IrCacheError::Integrity(format!(
+                        "mismatched rejected-header inventory in hydrated C++ entry '{}'",
+                        entry.rel_path
+                    )));
+                }
+            } else {
+                expected_rejected_headers = Some(entry_rej_set);
+            }
+
+            let summary = res.file_summary.as_ref().ok_or_else(|| {
+                IrCacheError::Integrity(format!(
+                    "missing FileIrSummary in hydrated C++ entry '{}'",
+                    entry.rel_path
+                ))
+            })?;
+            if summary.rel_path != entry.rel_path
+                || summary.content_blake3 != entry.content_blake3
+                || summary.body_fp != ext.body_fp
+                || summary.resolution_fp != ext.resolution_fp
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "summary mismatch during C++ hydration for '{}'",
+                    entry.rel_path
+                )));
+            }
+            if res.deps != entry.expected_file_deps || res.waiters != entry.expected_waiter_keys {
+                return Err(IrCacheError::Integrity(format!(
+                    "dependency/waiter mismatch during C++ hydration for '{}'",
+                    entry.rel_path
+                )));
+            }
+            extractions.insert(entry.rel_path.clone(), ext);
+            per_file.insert(entry.rel_path.clone(), res);
+        }
+
+        let mut builder = Self {
+            raw_sources: BTreeMap::new(),
+            extractions,
+            known_rejected_headers: expected_rejected_headers.unwrap_or_default(),
+            per_file,
+            graph: GraphIr::default(),
+            rdeps: ReverseDependencyIndex::default(),
+        };
+        builder.rebuild_graph_ir();
+        builder.graph.validate_invariants()?;
+        Ok(builder)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_cpp_parsed_dto_for_test(bytes: &[u8]) -> CppFileExtractDto {
+        let (_, payload) = inspect_cpp_header(bytes).unwrap();
+        decode_rkyv::<CppFileExtractDto>(payload).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_cpp_parsed_dto_for_test(dto: &CppFileExtractDto) -> Vec<u8> {
+        let body = encode_rkyv(dto).unwrap();
+        let mut out = Vec::with_capacity(CPP_IR_CACHE_HEADER_LEN + body.len());
+        out.extend_from_slice(CPP_IR_CACHE_MAGIC);
+        out.extend_from_slice(&CPP_IR_CACHE_FORMAT_VER.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global workspace index & TU resolution
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::type_complexity)]
+struct GlobalCppContext<'a> {
+    extractions: &'a BTreeMap<String, CppFileExtraction>,
+    admitted_headers: BTreeSet<String>,
+    rejected_headers: &'a BTreeSet<String>,
+    /// External-linkage physical free function definitions keyed by `(ns_scope, name)`.
+    ext_free_defs: BTreeMap<(Vec<String>, String), Vec<(&'a str, &'a CppFuncDefInfo)>>,
+    /// External-linkage physical member definitions keyed by `(ns_scope, class_chain, name)`.
+    ext_member_defs: BTreeMap<(Vec<String>, Vec<String>, String), Vec<(&'a str, &'a CppFuncDefInfo)>>,
+    /// All body-defined classes keyed by `(ns_scope, owner_class_chain, name)`.
+    #[allow(dead_code)]
+    all_classes: BTreeMap<(Vec<String>, Vec<String>, String), Vec<(&'a str, &'a CppClassInfo)>>,
+}
+
+impl<'a> GlobalCppContext<'a> {
+    #[allow(clippy::type_complexity)]
+    fn build(
+        extractions: &'a BTreeMap<String, CppFileExtraction>,
+        rejected_headers: &'a BTreeSet<String>,
+    ) -> Self {
+        let mut admitted_headers = BTreeSet::new();
+        let mut ext_free_defs: BTreeMap<(Vec<String>, String), Vec<(&'a str, &'a CppFuncDefInfo)>> =
+            BTreeMap::new();
+        let mut ext_member_defs: BTreeMap<
+            (Vec<String>, Vec<String>, String),
+            Vec<(&'a str, &'a CppFuncDefInfo)>,
+        > = BTreeMap::new();
+        let mut all_classes: BTreeMap<
+            (Vec<String>, Vec<String>, String),
+            Vec<(&'a str, &'a CppClassInfo)>,
+        > = BTreeMap::new();
+
+        for (rel, ext) in extractions {
+            if ext.is_header {
+                admitted_headers.insert(rel.clone());
+            }
+            for item in &ext.items {
+                match item {
+                    CppTopLevelItem::Class(ci) => {
+                        all_classes
+                            .entry((
+                                ci.ns_scope.clone(),
+                                ci.owner_class_chain.clone(),
+                                ci.name.clone(),
+                            ))
+                            .or_default()
+                            .push((rel.as_str(), ci));
+                    }
+                    CppTopLevelItem::FuncDef(fd) => {
+                        if fd.is_internal_linkage {
+                            continue;
+                        }
+                        if fd.is_method {
+                            ext_member_defs
+                                .entry((
+                                    fd.ns_scope.clone(),
+                                    fd.owner_class_chain.clone(),
+                                    fd.name.clone(),
+                                ))
+                                .or_default()
+                                .push((rel.as_str(), fd));
+                        } else if !ext.is_header || fd.is_inline {
+                            ext_free_defs
+                                .entry((fd.ns_scope.clone(), fd.name.clone()))
+                                .or_default()
+                                .push((rel.as_str(), fd));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Self {
+            extractions,
+            admitted_headers,
+            rejected_headers,
+            ext_free_defs,
+            ext_member_defs,
+            all_classes,
+        }
+    }
+
+    fn competing_header_candidates(&self, raw_inc: &str) -> Vec<String> {
+        let fname = raw_inc.rsplit(['/', '\\']).next().unwrap_or(raw_inc);
+        let mut out = BTreeSet::new();
+        for h in &self.admitted_headers {
+            if h.rsplit('/').next().unwrap_or(h) == fname {
+                out.insert(h.clone());
+            }
+        }
+        for h in self.rejected_headers {
+            if h.rsplit('/').next().unwrap_or(h) == fname {
+                out.insert(h.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+enum IncludeResolve {
+    Admitted(String),
+    Rejected(String),
+    Ambiguous(Vec<String>),
+    Missing(String),
+    Unsupported,
+}
+
+fn resolve_include_target(from_file: &str, inc: &CppIncludeSite, ctx: &GlobalCppContext<'_>) -> IncludeResolve {
+    if inc.kind != CppIncludeKind::Quoted {
+        return match inc.kind {
+            CppIncludeKind::Angle => IncludeResolve::Missing(inc.raw_text.clone()),
+            _ => IncludeResolve::Unsupported,
+        };
+    }
+    let Some(rel_cand) = resolve_relative_include_path(from_file, &inc.raw_text) else {
+        return IncludeResolve::Unsupported;
+    };
+    if !is_cpp_header_path(&rel_cand) {
+        return IncludeResolve::Missing(inc.raw_text.clone());
+    }
+    let cands = ctx.competing_header_candidates(&inc.raw_text);
+    if cands.len() > 1 {
+        return IncludeResolve::Ambiguous(cands);
+    }
+    if ctx.admitted_headers.contains(&rel_cand) {
+        IncludeResolve::Admitted(rel_cand)
+    } else if ctx.rejected_headers.contains(&rel_cand) {
+        IncludeResolve::Rejected(rel_cand)
+    } else {
+        IncludeResolve::Missing(rel_cand)
+    }
+}
+
+#[derive(Default)]
+struct TuClosure {
+    included_headers_order: Vec<String>,
+    earliest_unavailable_byte: Option<usize>,
+    visible_macros: BTreeSet<String>,
+    active_guards: BTreeMap<String, Vec<String>>,
+    tainted_tous_wide: bool,
+}
+
+fn collect_tu_closure(
+    root_path: &str,
+    extractions: &BTreeMap<String, CppFileExtraction>,
+    ctx: &GlobalCppContext<'_>,
+) -> TuClosure {
+    let mut out = TuClosure::default();
+    let mut visited = BTreeSet::new();
+    let mut stack = BTreeSet::new();
+    visited.insert(root_path.to_string());
+    stack.insert(root_path.to_string());
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        cur_path: &str,
+        is_root: bool,
+        root_inc_byte: Option<usize>,
+        extractions: &BTreeMap<String, CppFileExtraction>,
+        ctx: &GlobalCppContext<'_>,
+        visited: &mut BTreeSet<String>,
+        stack: &mut BTreeSet<String>,
+        out: &mut TuClosure,
+    ) {
+        let Some(ext) = extractions.get(cur_path) else {
+            return;
+        };
+        if ext.has_parse_errors || ext.has_unsupported_preproc {
+            out.tainted_tous_wide = true;
+            if let Some(rb) = root_inc_byte {
+                out.earliest_unavailable_byte = Some(
+                    out.earliest_unavailable_byte
+                        .map_or(rb, |prev| prev.min(rb)),
+                );
+            }
+        }
+        for m in &ext.defined_macros {
+            out.visible_macros.insert(m.clone());
+        }
+        for m in &ext.undefd_macros {
+            out.visible_macros.insert(m.clone());
+        }
+        for c in &ext.conditional_idents {
+            out.visible_macros.insert(c.clone());
+        }
+        if let Some(ref g) = ext.canonical_guard_macro {
+            if out.visible_macros.contains(g) {
+                out.tainted_tous_wide = true;
+            }
+            out.active_guards
+                .entry(g.clone())
+                .or_default()
+                .push(cur_path.to_string());
+        }
+
+        for inc in &ext.includes {
+            let eff_byte = if is_root { Some(inc.start_byte) } else { root_inc_byte };
+            if inc.is_conditional {
+                if let Some(eb) = eff_byte {
+                    out.earliest_unavailable_byte =
+                        Some(out.earliest_unavailable_byte.map_or(eb, |p| p.min(eb)));
+                }
+                continue;
+            }
+            match resolve_include_target(cur_path, inc, ctx) {
+                IncludeResolve::Admitted(target) => {
+                    if stack.contains(&target) {
+                        out.tainted_tous_wide = true;
+                        if let Some(eb) = eff_byte {
+                            out.earliest_unavailable_byte =
+                                Some(out.earliest_unavailable_byte.map_or(eb, |p| p.min(eb)));
+                        }
+                        continue;
+                    }
+                    if visited.insert(target.clone()) {
+                        stack.insert(target.clone());
+                        out.included_headers_order.push(target.clone());
+                        dfs(
+                            &target,
+                            false,
+                            eff_byte,
+                            extractions,
+                            ctx,
+                            visited,
+                            stack,
+                            out,
+                        );
+                        stack.remove(&target);
+                    }
+                }
+                _ => {
+                    if let Some(eb) = eff_byte {
+                        out.earliest_unavailable_byte =
+                            Some(out.earliest_unavailable_byte.map_or(eb, |p| p.min(eb)));
+                    }
+                }
+            }
+        }
+    }
+
+    dfs(
+        root_path,
+        true,
+        None,
+        extractions,
+        ctx,
+        &mut visited,
+        &mut stack,
+        &mut out,
+    );
+    out
+}
+
+fn canonical_params_match(a: &[CppType], b: &[CppType]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| x.strip_top_level_param_cv() == y.strip_top_level_param_cv())
+}
+
+fn sigs_compatible(a: &CppSigStatus, b: &CppSigStatus) -> bool {
+    match (a, b) {
+        (
+            CppSigStatus::Supported {
+                return_type: ra,
+                params: pa,
+                is_variadic: false,
+                has_default_arg: false,
+                is_const_method: ca,
+                is_volatile_method: false,
+                ref_qualifier: None,
+            },
+            CppSigStatus::Supported {
+                return_type: rb,
+                params: pb,
+                is_variadic: false,
+                has_default_arg: false,
+                is_const_method: cb,
+                is_volatile_method: false,
+                ref_qualifier: None,
+            },
+        ) => ra == rb && ca == cb && canonical_params_match(pa, pb),
+        _ => false,
+    }
+}
+
+fn args_positively_match_params(args: &[CppCallArg], params: &[CppType]) -> bool {
+    if args.len() != params.len() {
+        return false;
+    }
+    for (arg, param) in args.iter().zip(params.iter()) {
+        let CppType::Scalar { base: p_base, .. } = param.strip_top_level_param_cv() else {
+            return false;
+        };
+        match arg {
+            CppCallArg::ScalarLiteral(lit_base) => {
+                if *lit_base != p_base {
+                    return false;
+                }
+            }
+            CppCallArg::ScalarIdent { ty, .. } => {
+                let CppType::Scalar { base: a_base, .. } = ty.strip_top_level_param_cv() else {
+                    return false;
+                };
+                if a_base != p_base {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn args_are_adl_free(args: &[CppCallArg]) -> bool {
+    args.iter().all(|a| {
+        matches!(
+            a,
+            CppCallArg::ScalarLiteral(_) | CppCallArg::ScalarIdent { .. }
+        )
+    })
+}
+
+fn check_guard_collision(
+    call: &CppCallSite,
+    tu: &TuClosure,
+    ctx: &GlobalCppContext<'_>,
+) -> bool {
+    let mut tokens = Vec::new();
+    if let Some(ref cn) = call.callee_name {
+        tokens.push(cn.as_str());
+    }
+    for seg in &call.scope_segments {
+        tokens.push(seg.as_str());
+    }
+    for arg in &call.args {
+        if let CppCallArg::ScalarIdent { name, .. } | CppCallArg::NonScalarIdent { name, .. } = arg
+        {
+            tokens.push(name.as_str());
+        }
+    }
+    for tok in tokens {
+        if tu.visible_macros.contains(tok) || tu.active_guards.contains_key(tok) {
+            return true;
+        }
+        for hdr in &tu.included_headers_order {
+            if let Some(hext) = ctx.extractions.get(hdr) {
+                if let Some(ref g) = hext.canonical_guard_macro {
+                    if g == tok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+enum CandItem<'a> {
+    Decl(&'a str, &'a CppFuncDeclInfo),
+    Def(&'a str, &'a CppFuncDefInfo),
+}
+
+impl<'a> CandItem<'a> {
+    fn sig(&self) -> &'a CppSigStatus {
+        match self {
+            Self::Decl(_, d) => &d.sig,
+            Self::Def(_, d) => &d.sig,
+        }
+    }
+    fn is_blocked_spec(&self) -> bool {
+        match self {
+            Self::Decl(_, d) => {
+                d.is_template
+                    || d.is_conditional
+                    || d.has_parse_error
+                    || d.is_deleted
+                    || d.is_defaulted
+                    || d.is_pure_virtual
+                    || d.has_unsupported_attr
+                    || d.is_operator_or_special
+            }
+            Self::Def(_, d) => {
+                d.is_template
+                    || d.is_conditional
+                    || d.has_parse_error
+                    || d.has_unsupported_attr
+                    || d.is_operator_or_special
+                    || d.is_duplicate_in_file
+            }
+        }
+    }
+}
+
+fn resolve_single_file(
+    rel_path: &str,
+    ext: &CppFileExtraction,
+    ctx: &GlobalCppContext<'_>,
+) -> PerFileResolution {
+    let mut res = PerFileResolution::default();
+    let mod_ck = cpp_module_canonical_key(rel_path);
+    let tu = collect_tu_closure(rel_path, ctx.extractions, ctx);
+
+    // Module node
+    res.nodes.push(IrNode {
+        canonical_key: mod_ck.clone(),
+        file_path: rel_path.to_string(),
+        module_name: ext.module_name.clone(),
+        container: None,
+        name: "<module>".to_string(),
+        qualified_name: ext.module_name.clone(),
+        kind: "module".to_string(),
+        start_line: 1,
+        end_line: 1,
+        identity_kind: NodeIdentityKind::Module,
+        identity_stability: IrIdentityStability::DurableCanonical,
+        has_parse_error: ext.has_parse_errors,
+        ast_v2_fp: None,
+        resolution_fp: ext.resolution_fp.clone(),
+        docstring: None,
+    });
+
+    for sym in &ext.symbols {
+        res.nodes.push(IrNode {
+            canonical_key: sym.key.to_canonical_string(),
+            file_path: rel_path.to_string(),
+            module_name: ext.module_name.clone(),
+            container: sym.container.clone(),
+            name: sym.name.clone(),
+            qualified_name: sym.qualified_name.clone(),
+            kind: sym.kind.clone(),
+            start_line: sym.start_line,
+            end_line: sym.end_line,
+            identity_kind: sym.identity_kind,
+            identity_stability: sym.identity_stability,
+            has_parse_error: sym.has_parse_error,
+            ast_v2_fp: sym.fingerprint.as_ref().map(Fingerprint::as_storage_string),
+            resolution_fp: ext.resolution_fp.clone(),
+            docstring: None,
+        });
+    }
+
+    let mut is_complete = !ext.has_parse_errors && !ext.has_unsupported_preproc && !tu.tainted_tous_wide;
+
+    // Resolve includes
+    for inc in &ext.includes {
+        if inc.is_conditional {
+            is_complete = false;
+            res.unresolved.push(UnresolvedReference {
+                file: rel_path.to_string(),
+                enclosing_symbol: None,
+                line: inc.line,
+                kind: UnresolvedRefKind::Import,
+                raw_target: inc.raw_text.clone(),
+                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+            });
+            continue;
+        }
+        match resolve_include_target(rel_path, inc, ctx) {
+            IncludeResolve::Admitted(target) => {
+                res.deps.insert(target.clone());
+                res.edges.push(IrEdge::new(
+                    mod_ck.clone(),
+                    cpp_module_canonical_key(&target),
+                    RelationKind::ImportsFrom,
+                    EdgeProvenanceKind::RelativeImportModule,
+                    rel_path,
+                    inc.line,
+                    vec![format!("#include \"{}\"", inc.raw_text)],
+                ));
+            }
+            IncludeResolve::Rejected(target) => {
+                is_complete = false;
+                res.waiters.insert(format!("inc:{target}"));
+                res.unresolved.push(UnresolvedReference {
+                    file: rel_path.to_string(),
+                    enclosing_symbol: None,
+                    line: inc.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: inc.raw_text.clone(),
+                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                        detail: "included C++ header failed admission".to_string(),
+                    },
+                });
+            }
+            IncludeResolve::Ambiguous(cands) => {
+                is_complete = false;
+                for c in &cands {
+                    if ctx.admitted_headers.contains(c) {
+                        res.deps.insert(c.clone());
+                    } else {
+                        res.waiters.insert(format!("inc:{c}"));
+                    }
+                }
+                res.unresolved.push(UnresolvedReference {
+                    file: rel_path.to_string(),
+                    enclosing_symbol: None,
+                    line: inc.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: inc.raw_text.clone(),
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                });
+            }
+            IncludeResolve::Missing(target) => {
+                is_complete = false;
+                res.waiters.insert(format!("inc:{target}"));
+                res.unresolved.push(UnresolvedReference {
+                    file: rel_path.to_string(),
+                    enclosing_symbol: None,
+                    line: inc.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: inc.raw_text.clone(),
+                    reason: UnresolvedRefReason::ExternalOrMissingModule,
+                });
+            }
+            IncludeResolve::Unsupported => {
+                is_complete = false;
+                res.unresolved.push(UnresolvedReference {
+                    file: rel_path.to_string(),
+                    enclosing_symbol: None,
+                    line: inc.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: inc.raw_text.clone(),
+                    reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                });
+            }
+        }
+    }
+
+    // Check include cycles explicitly
+    let mut seen_cycle = BTreeSet::new();
+    let mut stack_cycle = BTreeSet::new();
+    seen_cycle.insert(rel_path.to_string());
+    stack_cycle.insert(rel_path.to_string());
+    for inc in &ext.includes {
+        if let IncludeResolve::Admitted(t) = resolve_include_target(rel_path, inc, ctx) {
+            if header_reaches_target(&t, rel_path, ctx, &mut BTreeSet::new()) {
+                is_complete = false;
+                res.unresolved.push(UnresolvedReference {
+                    file: rel_path.to_string(),
+                    enclosing_symbol: None,
+                    line: inc.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: inc.raw_text.clone(),
+                    reason: UnresolvedRefReason::ReExportCycle,
+                });
+            }
+        }
+    }
+
+    // Build ordered visible items for this TU (headers before current file items after their include line)
+    let ordered_items = collect_tu_ordered_items(rel_path, ext, ctx);
+
+    // Resolve CPP-4 explicit single/direct inheritance
+    for item in &ext.items {
+        if let CppTopLevelItem::Class(ci) = item {
+            if ci.is_template || ci.is_conditional || ci.has_parse_error || ci.has_unsupported_base {
+                continue;
+            }
+            for base in &ci.bases {
+                match resolve_class_in_tu(
+                    &base.raw_name,
+                    &ci.ns_scope,
+                    ci.start_byte,
+                    &ordered_items,
+                    ctx,
+                ) {
+                    ClassLookup::Unique(target_file, target_ci) => {
+                        if target_ci.canonical_key != ci.canonical_key {
+                            if target_file != rel_path {
+                                res.deps.insert(target_file.to_string());
+                            }
+                            res.edges.push(IrEdge::new(
+                                ci.canonical_key.clone(),
+                                target_ci.canonical_key.clone(),
+                                RelationKind::Inherits,
+                                EdgeProvenanceKind::ExplicitClassBase,
+                                rel_path,
+                                ci.line,
+                                vec![format!("{} : {}", ci.name, base.raw_name)],
+                            ));
+                        }
+                    }
+                    ClassLookup::Ambiguous(cands) => {
+                        is_complete = false;
+                        res.unresolved.push(UnresolvedReference {
+                            file: rel_path.to_string(),
+                            enclosing_symbol: Some(ci.canonical_key.clone()),
+                            line: ci.line,
+                            kind: UnresolvedRefKind::Inheritance,
+                            raw_target: base.raw_name.clone(),
+                            reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                        });
+                    }
+                    ClassLookup::NotFound => {
+                        is_complete = false;
+                        res.waiters.insert(format!("sym:{}", base.raw_name));
+                        res.unresolved.push(UnresolvedReference {
+                            file: rel_path.to_string(),
+                            enclosing_symbol: Some(ci.canonical_key.clone()),
+                            line: ci.line,
+                            kind: UnresolvedRefKind::Inheritance,
+                            raw_target: base.raw_name.clone(),
+                            reason: UnresolvedRefReason::UnboundName,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve calls
+    for call in &ext.calls {
+        resolve_call_site(rel_path, ext, call, &tu, &ordered_items, ctx, &mut res, &mut is_complete);
+    }
+
+    let summary = FileIrSummary {
+        rel_path: rel_path.to_string(),
+        module_name: ext.module_name.clone(),
+        content_blake3: ext.content_blake3.clone(),
+        body_fp: ext.body_fp.clone(),
+        resolution_fp: ext.resolution_fp.clone(),
+        resolution_completeness: if is_complete {
+            IrResolutionCompleteness::Complete
+        } else {
+            IrResolutionCompleteness::ConservativeApproximate
+        },
+        has_wildcard_import: false,
+        parse_error_count: ext.parse_error_count,
+        capability: cpp_capability(ext.parse_status, res.unresolved.len() as u32),
+    };
+    res.file_summary = Some(summary);
+    res
+}
+
+fn header_reaches_target(
+    cur: &str,
+    target: &str,
+    ctx: &GlobalCppContext<'_>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    if cur == target {
+        return true;
+    }
+    if !visited.insert(cur.to_string()) {
+        return false;
+    }
+    let Some(ext) = ctx.extractions.get(cur) else {
+        return false;
+    };
+    for inc in &ext.includes {
+        if let IncludeResolve::Admitted(next) = resolve_include_target(cur, inc, ctx) {
+            if header_reaches_target(&next, target, ctx, visited) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct OrderedTuItem<'a> {
+    file: &'a str,
+    root_order_byte: usize,
+    item: &'a CppTopLevelItem,
+}
+
+fn collect_tu_ordered_items<'a>(
+    root_path: &'a str,
+    root_ext: &'a CppFileExtraction,
+    ctx: &'a GlobalCppContext<'a>,
+) -> Vec<OrderedTuItem<'a>> {
+    let mut out = Vec::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(root_path.to_string());
+
+    fn expand_header<'a>(
+        hdr_path: &'a str,
+        root_byte: usize,
+        ctx: &'a GlobalCppContext<'a>,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<OrderedTuItem<'a>>,
+    ) {
+        let Some(ext) = ctx.extractions.get(hdr_path) else {
+            return;
+        };
+        for it in &ext.items {
+            if let CppTopLevelItem::Include(inc) = it {
+                if !inc.is_conditional {
+                    if let IncludeResolve::Admitted(sub) = resolve_include_target(hdr_path, inc, ctx) {
+                        if visited.insert(sub.clone()) {
+                            let sub_key = ctx.extractions.get_key_value(&sub).map(|(k, _)| k.as_str());
+                            if let Some(sk) = sub_key {
+                                expand_header(sk, root_byte, ctx, visited, out);
+                            }
+                        }
+                    }
+                }
+            } else {
+                out.push(OrderedTuItem {
+                    file: hdr_path,
+                    root_order_byte: root_byte,
+                    item: it,
+                });
+            }
+        }
+    }
+
+    for it in &root_ext.items {
+        if let CppTopLevelItem::Include(inc) = it {
+            if !inc.is_conditional {
+                if let IncludeResolve::Admitted(sub) = resolve_include_target(root_path, inc, ctx) {
+                    if visited.insert(sub.clone()) {
+                        if let Some((sk, _)) = ctx.extractions.get_key_value(&sub) {
+                            expand_header(sk.as_str(), inc.start_byte, ctx, &mut visited, &mut out);
+                        }
+                    }
+                }
+            }
+        } else {
+            let b = match it {
+                CppTopLevelItem::Class(c) => c.start_byte,
+                CppTopLevelItem::TypeAlias(a) => a.start_byte,
+                CppTopLevelItem::FuncDecl(d) => d.start_byte,
+                CppTopLevelItem::FuncDef(d) => d.start_byte,
+                CppTopLevelItem::UsingDirective(u) => u.start_byte,
+                CppTopLevelItem::UsingDecl(u) => u.start_byte,
+                CppTopLevelItem::NsAlias(a) => a.start_byte,
+                CppTopLevelItem::NonFuncDecl(v) => v.start_byte,
+                CppTopLevelItem::InlineNamespace { start_byte, .. } => *start_byte,
+                CppTopLevelItem::UnsupportedPreprocOrStmt { start_byte, .. } => *start_byte,
+                CppTopLevelItem::Include(i) => i.start_byte,
+            };
+            out.push(OrderedTuItem {
+                file: root_path,
+                root_order_byte: b,
+                item: it,
+            });
+        }
+    }
+    out
+}
+
+enum ClassLookup<'a> {
+    Unique(&'a str, &'a CppClassInfo),
+    Ambiguous(Vec<String>),
+    NotFound,
+}
+
+fn resolve_class_in_tu<'a>(
+    raw_name: &str,
+    enclosing_ns: &[String],
+    at_byte: usize,
+    ordered_items: &[OrderedTuItem<'a>],
+    ctx: &'a GlobalCppContext<'a>,
+) -> ClassLookup<'a> {
+    let (is_global, qual_segs, base_name) = parse_qualified_parts(raw_name);
+    if base_name.is_empty() {
+        return ClassLookup::NotFound;
+    }
+
+    let mut search_nss: Vec<Vec<String>> = Vec::new();
+    if is_global {
+        search_nss.push(qual_segs);
+    } else if !qual_segs.is_empty() {
+        for depth in (0..=enclosing_ns.len()).rev() {
+            let mut candidate_ns = enclosing_ns[..depth].to_vec();
+            candidate_ns.extend(qual_segs.iter().cloned());
+            search_nss.push(candidate_ns);
+        }
+    } else {
+        for depth in (0..=enclosing_ns.len()).rev() {
+            search_nss.push(enclosing_ns[..depth].to_vec());
+        }
+    }
+
+    for target_ns in search_nss {
+        // Also collect visible classes declared before `at_byte` in TU
+        let mut visible: Vec<(&'a str, &'a CppClassInfo)> = Vec::new();
+        for oi in ordered_items {
+            if oi.root_order_byte > at_byte {
+                continue;
+            }
+            if let CppTopLevelItem::Class(ci) = oi.item {
+                if ci.owner_class_chain.is_empty()
+                    && ci.ns_scope == target_ns
+                    && ci.name == base_name
+                    && !ci.is_template
+                    && !ci.is_conditional
+                    && !ci.has_parse_error
+                {
+                    visible.push((oi.file, ci));
+                }
+            }
+        }
+        if visible.len() == 1 {
+            return ClassLookup::Unique(visible[0].0, visible[0].1);
+        }
+        if visible.len() > 1 {
+            let mut cands: Vec<String> = visible.iter().map(|(_, c)| c.canonical_key.clone()).collect();
+            cands.sort();
+            cands.dedup();
+            if cands.len() == 1 {
+                return ClassLookup::Unique(visible[0].0, visible[0].1);
+            }
+            return ClassLookup::Ambiguous(cands);
+        }
+    }
+    let _ = ctx;
+    ClassLookup::NotFound
+}
+
+fn resolve_ns_alias<'a>(
+    segs: &[String],
+    enclosing_ns: &[String],
+    at_byte: usize,
+    ordered_items: &[OrderedTuItem<'a>],
+) -> Option<Vec<String>> {
+    if segs.is_empty() {
+        return None;
+    }
+    for oi in ordered_items {
+        if oi.root_order_byte > at_byte {
+            continue;
+        }
+        if let CppTopLevelItem::NsAlias(na) = oi.item {
+            if !na.is_conditional
+                && na.alias_name == segs[0]
+                && enclosing_ns.starts_with(&na.enclosing_ns)
+            {
+                let (_, mut resolved, last) = parse_qualified_parts(&na.target_ns);
+                if !last.is_empty() {
+                    resolved.push(last);
+                }
+                resolved.extend(segs[1..].iter().cloned());
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+fn namespace_has_using_directive_or_inline<'a>(
+    target_ns: &[String],
+    at_byte: usize,
+    ordered_items: &[OrderedTuItem<'a>],
+) -> bool {
+    for oi in ordered_items {
+        if oi.root_order_byte > at_byte {
+            continue;
+        }
+        match oi.item {
+            CppTopLevelItem::UsingDirective(ud) if ud.enclosing_ns == target_ns => return true,
+            CppTopLevelItem::InlineNamespace { ns_scope, .. }
+                if ns_scope.len() > target_ns.len() && ns_scope.starts_with(target_ns) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_call_site(
+    rel_path: &str,
+    ext: &CppFileExtraction,
+    call: &CppCallSite,
+    tu: &TuClosure,
+    ordered_items: &[OrderedTuItem<'_>],
+    ctx: &GlobalCppContext<'_>,
+    res: &mut PerFileResolution,
+    is_complete: &mut bool,
+) {
+    let caller_ck = call
+        .enclosing_func_ck
+        .clone()
+        .unwrap_or_else(|| cpp_module_canonical_key(rel_path));
+
+    let push_unres = |res: &mut PerFileResolution,
+                      is_complete: &mut bool,
+                      reason: UnresolvedRefReason| {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason,
+        });
+    };
+
+    if call.has_parse_error || call.enclosing_has_parse_error || ext.has_parse_errors {
+        push_unres(res, is_complete, UnresolvedRefReason::ParseErrorInSite);
+        return;
+    }
+
+    if call.in_conditional
+        || call.enclosing_is_conditional
+        || ext.has_unsupported_preproc
+        || tu.tainted_tous_wide
+        || tu
+            .earliest_unavailable_byte
+            .is_some_and(|eb| eb <= call.start_byte)
+    {
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+        return;
+    }
+
+    if check_guard_collision(call, tu, ctx) {
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+        return;
+    }
+
+    if call.shadowed_by_local || call.shadowed_by_param || call.shadowed_as_non_func_local {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+        return;
+    }
+
+    match call.kind {
+        CppCallKind::UnsupportedCallee => {
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+        }
+        CppCallKind::FieldMember => {
+            // CPP-3b concrete object receivers & ptr->m() / ref.m() are explicitly deferred
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        }
+        CppCallKind::ThisArrowMember => {
+            let Some(ref mname) = call.callee_name else {
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+                return;
+            };
+            resolve_same_class_member_call(
+                rel_path,
+                &caller_ck,
+                call,
+                mname,
+                ordered_items,
+                ctx,
+                res,
+                is_complete,
+            );
+        }
+        CppCallKind::UnqualifiedIdent => {
+            let Some(ref cname) = call.callee_name else {
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+                return;
+            };
+            // Inside a non-static member function body, unqualified `m(...)` checks class/base scope first!
+            if !call.enclosing_class_chain.is_empty() && !call.enclosing_is_static_method {
+                if let Some(handled) = try_resolve_class_member_if_declared(
+                    rel_path,
+                    &caller_ck,
+                    call,
+                    cname,
+                    ordered_items,
+                    ctx,
+                    res,
+                    is_complete,
+                ) {
+                    if handled {
+                        return;
+                    }
+                }
+            }
+
+            // ADL-free restriction (CPP-C23): unqualified call with non-scalar arg may invoke ADL -> block!
+            if !args_are_adl_free(&call.args) {
+                push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
+                return;
+            }
+
+            // Check `using namespace ...;` taint in enclosing scopes
+            for oi in ordered_items {
+                if oi.root_order_byte <= call.start_byte {
+                    if let CppTopLevelItem::UsingDirective(ud) = oi.item {
+                        if call.enclosing_ns.starts_with(&ud.enclosing_ns) {
+                            push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // Search enclosing namespaces + explicit `using ns::f;`
+            let mut target_ns_opt = None;
+            let mut explicit_using_matches: Vec<&CppUsingDeclInfo> = Vec::new();
+            for oi in ordered_items {
+                if oi.root_order_byte <= call.start_byte {
+                    if let CppTopLevelItem::UsingDecl(ud) = oi.item {
+                        if ud.local_name == *cname && call.enclosing_ns.starts_with(&ud.enclosing_ns) {
+                            explicit_using_matches.push(ud);
+                        }
+                    }
+                }
+            }
+            if explicit_using_matches.len() > 1 {
+                push_unres(
+                    res,
+                    is_complete,
+                    UnresolvedRefReason::AmbiguousTarget {
+                        candidates: explicit_using_matches
+                            .iter()
+                            .map(|u| u.target_qualified.clone())
+                            .collect(),
+                    },
+                );
+                return;
+            }
+            if let Some(ud) = explicit_using_matches.first() {
+                let (glob, segs, name) = parse_qualified_parts(&ud.target_qualified);
+                let ns = if glob {
+                    segs
+                } else {
+                    resolve_ns_alias(&segs, &ud.enclosing_ns, call.start_byte, ordered_items)
+                        .unwrap_or(segs)
+                };
+                resolve_free_call_in_ns(
+                    rel_path,
+                    &caller_ck,
+                    call,
+                    &ns,
+                    &name,
+                    EdgeProvenanceKind::ImportedDirectCall,
+                    ordered_items,
+                    ctx,
+                    res,
+                    is_complete,
+                );
+                return;
+            }
+
+            // Walk enclosing namespace scopes innermost-first
+            for depth in (0..=call.enclosing_ns.len()).rev() {
+                let ns = call.enclosing_ns[..depth].to_vec();
+                // Check non-func variable shadowing in this namespace
+                let has_non_func = ordered_items.iter().any(|oi| {
+                    oi.root_order_byte <= call.start_byte
+                        && matches!(oi.item, CppTopLevelItem::NonFuncDecl(v) if v.ns_scope == ns && v.name == *cname)
+                });
+                if has_non_func {
+                    push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+                    return;
+                }
+                let has_any = ordered_items.iter().any(|oi| {
+                    oi.root_order_byte <= call.start_byte
+                        && match oi.item {
+                            CppTopLevelItem::FuncDecl(d) => {
+                                !d.is_method
+                                    && ns_visible_match(oi.file, &d.ns_scope, rel_path, &ns)
+                                    && d.name == *cname
+                            }
+                            CppTopLevelItem::FuncDef(d) => {
+                                !d.is_method
+                                    && ns_visible_match(oi.file, &d.ns_scope, rel_path, &ns)
+                                    && d.name == *cname
+                            }
+                            _ => false,
+                        }
+                });
+                if has_any {
+                    target_ns_opt = Some(ns);
+                    break;
+                }
+            }
+
+            let Some(target_ns) = target_ns_opt else {
+                res.waiters.insert(format!("sym:{cname}"));
+                push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
+                return;
+            };
+
+            let prov = if ordered_items.iter().any(|oi| {
+                oi.file == rel_path
+                    && oi.root_order_byte <= call.start_byte
+                    && matches!(
+                        oi.item,
+                        CppTopLevelItem::FuncDef(d)
+                            if !d.is_method
+                                && ns_visible_match(oi.file, &d.ns_scope, rel_path, &target_ns)
+                                && d.name == *cname
+                    )
+            }) {
+                EdgeProvenanceKind::LexicalDirectCall
+            } else {
+                EdgeProvenanceKind::ImportedDirectCall
+            };
+
+            resolve_free_call_in_ns(
+                rel_path,
+                &caller_ck,
+                call,
+                &target_ns,
+                cname,
+                prov,
+                ordered_items,
+                ctx,
+                res,
+                is_complete,
+            );
+        }
+        CppCallKind::QualifiedIdent => {
+            let Some(ref cname) = call.callee_name else {
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+                return;
+            };
+            let resolved_segs = if call.is_global_qualified {
+                call.scope_segments.clone()
+            } else {
+                resolve_ns_alias(
+                    &call.scope_segments,
+                    &call.enclosing_ns,
+                    call.start_byte,
+                    ordered_items,
+                )
+                .unwrap_or_else(|| call.scope_segments.clone())
+            };
+
+            // Check if qualified target is a static member call `Ns::Cls::fn(...)` (CPP-2)
+            if let Some(cls_name) = resolved_segs.last() {
+                let ns_part = resolved_segs[..resolved_segs.len() - 1].to_vec();
+                let cls_cands: Vec<(&str, &CppClassInfo)> = ordered_items
+                    .iter()
+                    .filter(|oi| oi.root_order_byte <= call.start_byte)
+                    .filter_map(|oi| match oi.item {
+                        CppTopLevelItem::Class(ci)
+                            if ci.owner_class_chain.is_empty()
+                                && ci.ns_scope == ns_part
+                                && ci.name == *cls_name =>
+                        {
+                            Some((oi.file, ci))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if cls_cands.len() == 1 {
+                    let (cls_file, ci) = cls_cands[0];
+                    resolve_static_member_call(
+                        rel_path,
+                        &caller_ck,
+                        call,
+                        cls_file,
+                        ci,
+                        cname,
+                        ordered_items,
+                        ctx,
+                        res,
+                        is_complete,
+                    );
+                    return;
+                }
+            }
+
+            // Otherwise qualified namespace free call `ns::f(...)` (CPP-1)
+            let target_ns = if call.is_global_qualified || resolved_segs.is_empty() {
+                resolved_segs
+            } else {
+                let mut found = None;
+                for depth in (0..=call.enclosing_ns.len()).rev() {
+                    let mut cand = call.enclosing_ns[..depth].to_vec();
+                    cand.extend(resolved_segs.iter().cloned());
+                    if ordered_items.iter().any(|oi| {
+                        oi.root_order_byte <= call.start_byte
+                            && match oi.item {
+                                CppTopLevelItem::FuncDecl(d) => {
+                                    !d.is_method && d.ns_scope == cand && d.name == *cname
+                                }
+                                CppTopLevelItem::FuncDef(d) => {
+                                    !d.is_method && d.ns_scope == cand && d.name == *cname
+                                }
+                                _ => false,
+                            }
+                    }) {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                found.unwrap_or(resolved_segs)
+            };
+
+            if namespace_has_using_directive_or_inline(&target_ns, call.start_byte, ordered_items) {
+                push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+                return;
+            }
+
+            resolve_free_call_in_ns(
+                rel_path,
+                &caller_ck,
+                call,
+                &target_ns,
+                cname,
+                EdgeProvenanceKind::ModuleQualifiedCall,
+                ordered_items,
+                ctx,
+                res,
+                is_complete,
+            );
+        }
+    }
+}
+
+fn ns_visible_match(
+    item_file: &str,
+    item_ns: &[String],
+    call_file: &str,
+    target_ns: &[String],
+) -> bool {
+    if item_ns == target_ns {
+        return true;
+    }
+    item_file == call_file
+        && item_ns.len() > target_ns.len()
+        && item_ns.starts_with(target_ns)
+        && item_ns[target_ns.len()..].iter().all(|s| s.starts_with("<anon"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_free_call_in_ns(
+    rel_path: &str,
+    caller_ck: &str,
+    call: &CppCallSite,
+    target_ns: &[String],
+    cname: &str,
+    prov: EdgeProvenanceKind,
+    ordered_items: &[OrderedTuItem<'_>],
+    ctx: &GlobalCppContext<'_>,
+    res: &mut PerFileResolution,
+    is_complete: &mut bool,
+) {
+    let mut cands: Vec<CandItem<'_>> = Vec::new();
+    for oi in ordered_items {
+        if oi.root_order_byte > call.start_byte {
+            continue;
+        }
+        match oi.item {
+            CppTopLevelItem::FuncDecl(d)
+                if !d.is_method
+                    && ns_visible_match(oi.file, &d.ns_scope, rel_path, target_ns)
+                    && d.name == cname =>
+            {
+                cands.push(CandItem::Decl(oi.file, d));
+            }
+            CppTopLevelItem::FuncDef(d)
+                if !d.is_method
+                    && ns_visible_match(oi.file, &d.ns_scope, rel_path, target_ns)
+                    && d.name == cname =>
+            {
+                cands.push(CandItem::Def(oi.file, d));
+            }
+            _ => {}
+        }
+    }
+
+    if cands.is_empty() {
+        res.waiters.insert(format!("sym:{cname}"));
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::UnboundName,
+        });
+        return;
+    }
+
+    // O2 overload / template / deleted / defaulted competition across >= 2 candidates -> AmbiguousTarget
+    if cands.len() >= 2
+        && cands.iter().any(|c| match c {
+            CandItem::Decl(_, d) => {
+                d.is_template || d.is_deleted || d.is_defaulted || d.is_pure_virtual
+            }
+            CandItem::Def(_, d) => d.is_template || d.is_duplicate_in_file,
+        })
+    {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::AmbiguousTarget {
+                candidates: vec![cname.to_string()],
+            },
+        });
+        return;
+    }
+
+    // Any unsupported / template / conditional / error / deleted / extern_c conflict blocks!
+    if cands.iter().any(CandItem::is_blocked_spec) {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+        });
+        return;
+    }
+
+    // Check `extern "C"` consistency among visible declarations/definitions
+    let any_ext_c = cands.iter().any(|c| match c {
+        CandItem::Decl(_, d) => d.is_extern_c,
+        CandItem::Def(_, d) => d.is_extern_c,
+    });
+    let all_ext_c = cands.iter().all(|c| match c {
+        CandItem::Decl(_, d) => d.is_extern_c,
+        CandItem::Def(_, d) => d.is_extern_c,
+    });
+    if any_ext_c && !all_ext_c {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: "conflicting extern \"C\" linkage".to_string(),
+            },
+        });
+        return;
+    }
+
+    // CPP-C21: Deduplicate positively compatible redeclarations; any >= 2 incompatible signatures -> AmbiguousTarget (O2!)
+    let first_sig = cands[0].sig();
+    for other in &cands[1..] {
+        if !sigs_compatible(first_sig, other.sig()) {
+            *is_complete = false;
+            res.unresolved.push(UnresolvedReference {
+                file: rel_path.to_string(),
+                enclosing_symbol: call.enclosing_func_ck.clone(),
+                line: call.line,
+                kind: UnresolvedRefKind::Call,
+                raw_target: call.raw_callee.clone(),
+                reason: UnresolvedRefReason::AmbiguousTarget {
+                    candidates: vec![cname.to_string()],
+                },
+            });
+            return;
+        }
+    }
+
+    let CppSigStatus::Supported { params, .. } = first_sig else {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+        });
+        return;
+    };
+
+    if !args_positively_match_params(&call.args, params) {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::DynamicCallee,
+        });
+        return;
+    }
+
+    // Locate eligible physical definitions (same-TU internal OR unique external/inline)
+    let mut local_defs: Vec<(&str, &CppFuncDefInfo)> = Vec::new();
+    for oi in ordered_items {
+        if let CppTopLevelItem::FuncDef(d) = oi.item {
+            if !d.is_method
+                && ns_visible_match(oi.file, &d.ns_scope, rel_path, target_ns)
+                && d.name == cname
+                && d.is_internal_linkage
+                && (oi.file == rel_path || d.is_inline)
+            {
+                local_defs.push((oi.file, d));
+            }
+        }
+    }
+
+    let mut ext_defs: Vec<(&str, &CppFuncDefInfo)> = ctx
+        .ext_free_defs
+        .get(&(target_ns.to_vec(), cname.to_string()))
+        .cloned()
+        .unwrap_or_default();
+
+    // If a local internal-linkage definition exists, check no conflicting external decls
+    let candidates: Vec<(&str, &CppFuncDefInfo)> = if !local_defs.is_empty() {
+        let mut all = local_defs;
+        all.extend(ext_defs);
+        all
+    } else {
+        ext_defs.retain(|(f, d)| {
+            !ctx.extractions.get(*f).is_some_and(|fe| fe.is_header) || d.is_inline
+        });
+        ext_defs
+    };
+
+    if candidates.is_empty() {
+        res.waiters.insert(format!("sym:{cname}"));
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::SymbolNotFoundInModule,
+        });
+        return;
+    }
+
+    if candidates.len() > 1 {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::AmbiguousTarget {
+                candidates: candidates
+                    .iter()
+                    .filter_map(|(_, d)| d.canonical_key.clone())
+                    .collect(),
+            },
+        });
+        return;
+    }
+
+    let (target_file, target_def) = candidates[0];
+    if target_def.is_template
+        || target_def.is_conditional
+        || target_def.has_parse_error
+        || target_def.is_duplicate_in_file
+        || target_def.has_unsupported_attr
+        || !sigs_compatible(first_sig, &target_def.sig)
+    {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+        });
+        return;
+    }
+
+    let Some(ref target_ck) = target_def.canonical_key else {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::UnrepresentableSymbolName,
+        });
+        return;
+    };
+
+    if target_file != rel_path {
+        res.deps.insert(target_file.to_string());
+    }
+    res.edges.push(IrEdge::new(
+        caller_ck.to_string(),
+        target_ck.clone(),
+        RelationKind::Calls,
+        prov,
+        rel_path,
+        call.line,
+        vec![format!("{}()", call.raw_callee)],
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_static_member_call(
+    rel_path: &str,
+    caller_ck: &str,
+    call: &CppCallSite,
+    cls_file: &str,
+    ci: &CppClassInfo,
+    mname: &str,
+    ordered_items: &[OrderedTuItem<'_>],
+    ctx: &GlobalCppContext<'_>,
+    res: &mut PerFileResolution,
+    is_complete: &mut bool,
+) {
+    let push_unres = |res: &mut PerFileResolution,
+                      is_complete: &mut bool,
+                      reason: UnresolvedRefReason| {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason,
+        });
+    };
+
+    if ci.is_template
+        || ci.is_conditional
+        || ci.has_parse_error
+        || ci.has_unsupported_base
+        || ci.has_friend_decl
+        || ci.has_using_member_decl
+        || ci.data_member_names.contains(mname)
+        || ci.nested_type_names.contains(mname)
+    {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    }
+
+    let mut target_chain = ci.owner_class_chain.clone();
+    target_chain.push(ci.name.clone());
+
+    let mut decls: Vec<(&str, &CppFuncDeclInfo)> = Vec::new();
+    let mut in_cls_defs: Vec<(&str, &CppFuncDefInfo)> = Vec::new();
+    for oi in ordered_items {
+        match oi.item {
+            CppTopLevelItem::FuncDecl(d)
+                if d.is_method
+                    && d.ns_scope == ci.ns_scope
+                    && d.owner_class_chain == target_chain
+                    && d.name == mname =>
+            {
+                decls.push((oi.file, d));
+            }
+            CppTopLevelItem::FuncDef(d)
+                if d.is_method
+                    && !d.is_out_of_class_def
+                    && d.ns_scope == ci.ns_scope
+                    && d.owner_class_chain == target_chain
+                    && d.name == mname =>
+            {
+                in_cls_defs.push((oi.file, d));
+            }
+            _ => {}
+        }
+    }
+
+    let total_members = decls.len() + in_cls_defs.len();
+    if total_members == 0 {
+        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
+        return;
+    }
+    if total_members > 1 {
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::AmbiguousTarget {
+                candidates: vec![format!("{}::{mname}", ci.name)],
+            },
+        );
+        return;
+    }
+
+    let (is_static, access, sig, blocked) = if let Some((_, d)) = decls.first() {
+        (
+            d.is_static,
+            d.access,
+            &d.sig,
+            d.is_template || d.is_deleted || d.is_defaulted || d.is_pure_virtual || d.is_conditional || d.has_parse_error,
+        )
+    } else {
+        let (_, d) = in_cls_defs[0];
+        (
+            d.is_static,
+            d.access,
+            &d.sig,
+            d.is_template || d.is_conditional || d.has_parse_error || d.is_duplicate_in_file,
+        )
+    };
+
+    if !is_static || blocked {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    }
+
+    let inside_same_class =
+        call.enclosing_ns == ci.ns_scope && call.enclosing_class_chain == target_chain;
+    if !inside_same_class && access != CppAccess::Public {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    }
+
+    let CppSigStatus::Supported { params, .. } = sig else {
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+        return;
+    };
+    if !args_positively_match_params(&call.args, params) {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+        return;
+    }
+
+    let defs = ctx
+        .ext_member_defs
+        .get(&(ci.ns_scope.clone(), target_chain, mname.to_string()))
+        .cloned()
+        .unwrap_or_default();
+    if defs.len() != 1 {
+        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
+        return;
+    }
+    let (target_file, target_def) = defs[0];
+    if !sigs_compatible(sig, &target_def.sig) || target_def.is_conditional || target_def.has_parse_error {
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+        return;
+    }
+    let Some(ref target_ck) = target_def.canonical_key else {
+        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName);
+        return;
+    };
+    if cls_file != rel_path {
+        res.deps.insert(cls_file.to_string());
+    }
+    if target_file != rel_path {
+        res.deps.insert(target_file.to_string());
+    }
+    res.edges.push(IrEdge::new(
+        caller_ck.to_string(),
+        target_ck.clone(),
+        RelationKind::Calls,
+        EdgeProvenanceKind::ModuleQualifiedCall,
+        rel_path,
+        call.line,
+        vec![format!("{}()", call.raw_callee)],
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_class_member_if_declared(
+    rel_path: &str,
+    caller_ck: &str,
+    call: &CppCallSite,
+    mname: &str,
+    ordered_items: &[OrderedTuItem<'_>],
+    ctx: &GlobalCppContext<'_>,
+    res: &mut PerFileResolution,
+    is_complete: &mut bool,
+) -> Option<bool> {
+    let cls_name = call.enclosing_class_chain.last()?;
+    let owner_chain = call.enclosing_class_chain[..call.enclosing_class_chain.len() - 1].to_vec();
+    let cls_list: Vec<(&str, &CppClassInfo)> = ordered_items
+        .iter()
+        .filter_map(|oi| match oi.item {
+            CppTopLevelItem::Class(ci)
+                if ci.ns_scope == call.enclosing_ns
+                    && ci.owner_class_chain == owner_chain
+                    && ci.name == *cls_name =>
+            {
+                Some((oi.file, ci))
+            }
+            _ => None,
+        })
+        .collect();
+    if cls_list.len() != 1 {
+        return None;
+    }
+    let (_, ci) = cls_list[0];
+    if ci.data_member_names.contains(mname) {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::DynamicCallee,
+        });
+        return Some(true);
+    }
+
+    // Check if declared in class or single-inheritance ancestor
+    if class_or_base_declares_name(ci, mname, ordered_items, ctx) {
+        resolve_same_class_member_call(
+            rel_path,
+            caller_ck,
+            call,
+            mname,
+            ordered_items,
+            ctx,
+            res,
+            is_complete,
+        );
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn class_or_base_declares_name(
+    ci: &CppClassInfo,
+    mname: &str,
+    ordered_items: &[OrderedTuItem<'_>],
+    ctx: &GlobalCppContext<'_>,
+) -> bool {
+    let mut chain = ci.owner_class_chain.clone();
+    chain.push(ci.name.clone());
+    if ci.data_member_names.contains(mname) || ci.nested_type_names.contains(mname) {
+        return true;
+    }
+    for oi in ordered_items {
+        match oi.item {
+            CppTopLevelItem::FuncDecl(d)
+                if d.is_method && d.ns_scope == ci.ns_scope && d.owner_class_chain == chain && d.name == mname =>
+            {
+                return true;
+            }
+            CppTopLevelItem::FuncDef(d)
+                if d.is_method && d.ns_scope == ci.ns_scope && d.owner_class_chain == chain && d.name == mname =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if ci.bases.len() == 1 {
+        if let ClassLookup::Unique(_, base_ci) =
+            resolve_class_in_tu(&ci.bases[0].raw_name, &ci.ns_scope, usize::MAX, ordered_items, ctx)
+        {
+            if base_ci.canonical_key != ci.canonical_key {
+                return class_or_base_declares_name(base_ci, mname, ordered_items, ctx);
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_same_class_member_call(
+    rel_path: &str,
+    caller_ck: &str,
+    call: &CppCallSite,
+    mname: &str,
+    ordered_items: &[OrderedTuItem<'_>],
+    ctx: &GlobalCppContext<'_>,
+    res: &mut PerFileResolution,
+    is_complete: &mut bool,
+) {
+    let push_unres = |res: &mut PerFileResolution,
+                      is_complete: &mut bool,
+                      reason: UnresolvedRefReason| {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason,
+        });
+    };
+
+    if call.enclosing_class_chain.is_empty() || call.enclosing_is_static_method {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    }
+
+    let cls_name = call.enclosing_class_chain.last().unwrap();
+    let owner_chain = call.enclosing_class_chain[..call.enclosing_class_chain.len() - 1].to_vec();
+    let cls_cands: Vec<(&str, &CppClassInfo)> = ordered_items
+        .iter()
+        .filter_map(|oi| match oi.item {
+            CppTopLevelItem::Class(ci)
+                if ci.ns_scope == call.enclosing_ns
+                    && ci.owner_class_chain == owner_chain
+                    && ci.name == *cls_name =>
+            {
+                Some((oi.file, ci))
+            }
+            _ => None,
+        })
+        .collect();
+    if cls_cands.len() != 1 {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    }
+    let (_, start_ci) = cls_cands[0];
+
+    // Walk complete single-inheritance chain; collect ancestor classes (for inherited virtuality check)
+    let mut hierarchy: Vec<(&str, &CppClassInfo, bool)> = Vec::new();
+    let mut visited_keys = BTreeSet::new();
+    let mut cur_opt = Some((cls_cands[0].0, start_ci, true));
+    while let Some((cf, ci, is_self)) = cur_opt {
+        if !visited_keys.insert(ci.canonical_key.clone())
+            || ci.is_template
+            || ci.is_conditional
+            || ci.has_parse_error
+            || ci.has_unsupported_base
+            || ci.has_friend_decl
+            || ci.has_using_member_decl
+            || ci.bases.len() > 1
+        {
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+            return;
+        }
+        hierarchy.push((cf, ci, is_self));
+        if ci.bases.is_empty() {
+            cur_opt = None;
+        } else {
+            let bspec = &ci.bases[0];
+            if bspec.is_virtual || bspec.access == CppAccess::Private {
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+                return;
+            }
+            match resolve_class_in_tu(&bspec.raw_name, &ci.ns_scope, usize::MAX, ordered_items, ctx)
+            {
+                ClassLookup::Unique(bf, bci) => {
+                    cur_opt = Some((bf, bci, false));
+                }
+                _ => {
+                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Check inherited virtuality across the ENTIRE hierarchy (CPP-C25)!
+    for (_, hci, _) in &hierarchy {
+        let mut hchain = hci.owner_class_chain.clone();
+        hchain.push(hci.name.clone());
+        let has_virt = ordered_items.iter().any(|oi| match oi.item {
+            CppTopLevelItem::FuncDecl(d) => {
+                d.is_method
+                    && d.ns_scope == hci.ns_scope
+                    && d.owner_class_chain == hchain
+                    && d.name == mname
+                    && (d.is_virtual || d.is_override || d.is_pure_virtual)
+            }
+            CppTopLevelItem::FuncDef(d) => {
+                d.is_method
+                    && d.ns_scope == hci.ns_scope
+                    && d.owner_class_chain == hchain
+                    && d.name == mname
+                    && (d.is_virtual || d.is_override)
+            }
+            _ => false,
+        });
+        if has_virt {
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+            return;
+        }
+    }
+
+    // Find winning scope via C++ name hiding (first class in hierarchy declaring `mname`)
+    let mut winning: Option<(&str, &CppClassInfo, bool)> = None;
+    for &(hf, hci, is_self) in &hierarchy {
+        if hci.data_member_names.contains(mname) || hci.nested_type_names.contains(mname) {
+            // CPP-C22: derived data member / nested type hides base functions -> never fall through!
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+            return;
+        }
+        let mut hchain = hci.owner_class_chain.clone();
+        hchain.push(hci.name.clone());
+        let has_m = ordered_items.iter().any(|oi| match oi.item {
+            CppTopLevelItem::FuncDecl(d) => {
+                d.is_method && d.ns_scope == hci.ns_scope && d.owner_class_chain == hchain && d.name == mname
+            }
+            CppTopLevelItem::FuncDef(d) => {
+                d.is_method && d.ns_scope == hci.ns_scope && d.owner_class_chain == hchain && d.name == mname
+            }
+            _ => false,
+        });
+        if has_m {
+            winning = Some((hf, hci, is_self));
+            break;
+        }
+    }
+
+    let Some((win_file, win_ci, is_self)) = winning else {
+        push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
+        return;
+    };
+
+    let mut win_chain = win_ci.owner_class_chain.clone();
+    win_chain.push(win_ci.name.clone());
+
+    let mut decls: Vec<&CppFuncDeclInfo> = Vec::new();
+    let mut in_cls_defs: Vec<&CppFuncDefInfo> = Vec::new();
+    for oi in ordered_items {
+        match oi.item {
+            CppTopLevelItem::FuncDecl(d)
+                if d.is_method
+                    && d.ns_scope == win_ci.ns_scope
+                    && d.owner_class_chain == win_chain
+                    && d.name == mname =>
+            {
+                decls.push(d);
+            }
+            CppTopLevelItem::FuncDef(d)
+                if d.is_method
+                    && !d.is_out_of_class_def
+                    && d.ns_scope == win_ci.ns_scope
+                    && d.owner_class_chain == win_chain
+                    && d.name == mname =>
+            {
+                in_cls_defs.push(d);
+            }
+            _ => {}
+        }
+    }
+
+    if decls.len() + in_cls_defs.len() != 1 {
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::AmbiguousTarget {
+                candidates: vec![format!("{}::{mname}", win_ci.name)],
+            },
+        );
+        return;
+    }
+
+    let (access, sig, blocked) = if let Some(d) = decls.first() {
+        (
+            d.access,
+            &d.sig,
+            d.is_template || d.is_deleted || d.is_defaulted || d.is_pure_virtual || d.is_conditional || d.has_parse_error,
+        )
+    } else {
+        let d = in_cls_defs[0];
+        (
+            d.access,
+            &d.sig,
+            d.is_template || d.is_conditional || d.has_parse_error || d.is_duplicate_in_file,
+        )
+    };
+
+    if blocked || (!is_self && access == CppAccess::Private) {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    }
+
+    let CppSigStatus::Supported {
+        params,
+        is_const_method,
+        is_volatile_method: false,
+        ref_qualifier: None,
+        is_variadic: false,
+        has_default_arg: false,
+        ..
+    } = sig
+    else {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    };
+
+    if call.enclosing_is_const_method && !*is_const_method {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+        return;
+    }
+
+    if !args_positively_match_params(&call.args, params) {
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+        return;
+    }
+
+    let defs = ctx
+        .ext_member_defs
+        .get(&(win_ci.ns_scope.clone(), win_chain, mname.to_string()))
+        .cloned()
+        .unwrap_or_default();
+    if defs.len() != 1 {
+        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
+        return;
+    }
+    let (target_file, target_def) = defs[0];
+    if !sigs_compatible(sig, &target_def.sig) || target_def.is_conditional || target_def.has_parse_error {
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+        return;
+    }
+    let Some(ref target_ck) = target_def.canonical_key else {
+        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName);
+        return;
+    };
+
+    if win_file != rel_path {
+        res.deps.insert(win_file.to_string());
+    }
+    if target_file != rel_path {
+        res.deps.insert(target_file.to_string());
+    }
+    res.edges.push(IrEdge::new(
+        caller_ck.to_string(),
+        target_ck.clone(),
+        RelationKind::Calls,
+        EdgeProvenanceKind::SelfDirectMethodCall,
+        rel_path,
+        call.line,
+        vec![format!("{}()", call.raw_callee)],
+    ));
+}
+
+fn tu_agrees_on_header_call(
+    tu_root: &str,
+    hdr_ext: &CppFileExtraction,
+    edge: &IrEdge,
+    extractions: &BTreeMap<String, CppFileExtraction>,
+    ctx: &GlobalCppContext<'_>,
+) -> bool {
+    let tu = collect_tu_closure(tu_root, extractions, ctx);
+    if tu.tainted_tous_wide || tu.earliest_unavailable_byte.is_some() {
+        return false;
+    }
+    let Some(call) = hdr_ext
+        .calls
+        .iter()
+        .find(|c| c.line == edge.provenance.site_line && c.enclosing_func_ck.as_deref() == Some(&edge.src))
+    else {
+        return false;
+    };
+    !check_guard_collision(call, &tu, ctx)
+}
+
+// ---------------------------------------------------------------------------
+// CPPIRV v1 Cache Serialization (checked rkyv 0.8.18)
+// ---------------------------------------------------------------------------
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppFileExtractDto {
+    pub rel_path: String,
+    pub module_name: String,
+    pub admission_rule_ver: u32,
+    pub is_admitted: bool,
+    pub is_header: bool,
+    pub content_blake3: String,
+    pub body_fp: String,
+    pub provider_fp: String,
+    pub resolution_fp: String,
+    pub parse_status: u8,
+    pub parse_error_count: u32,
+    pub has_parse_errors: bool,
+    pub canonical_guard_macro: Option<String>,
+    pub has_pragma_once: bool,
+    pub has_unsupported_preproc: bool,
+    pub defined_macros: Vec<String>,
+    pub undefd_macros: Vec<String>,
+    pub referenced_idents: Vec<String>,
+    pub conditional_idents: Vec<String>,
+    pub includes: Vec<CppIncludeDto>,
+    pub items: Vec<CppItemDto>,
+    pub calls: Vec<CppCallDto>,
+    pub symbols: Vec<CppSymDto>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppIncludeDto {
+    pub kind: u8,
+    pub raw_text: String,
+    pub line: u32,
+    pub start_byte: u64,
+    pub is_conditional: bool,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppBaseDto {
+    pub raw_name: String,
+    pub access: u8,
+    pub is_virtual: bool,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppSigDto {
+    pub supported: bool,
+    pub return_type: Vec<u8>,
+    pub params: Vec<Vec<u8>>,
+    pub is_variadic: bool,
+    pub has_default_arg: bool,
+    pub is_const_method: bool,
+    pub is_volatile_method: bool,
+    pub ref_qualifier: Option<String>,
+    pub reason: String,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppItemDto {
+    pub tag: u8,
+    pub ns_scope: Vec<String>,
+    pub class_chain: Vec<String>,
+    pub name: String,
+    pub container_str: Option<String>,
+    pub canonical_key: Option<String>,
+    pub str_a: String,
+    pub flags: u32,
+    pub access: u8,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub line: u32,
+    pub sig: Option<CppSigDto>,
+    pub bases: Vec<CppBaseDto>,
+    pub names_a: Vec<String>,
+    pub names_b: Vec<String>,
+    pub names_c: Vec<String>,
+    pub ty: Vec<u8>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppCallArgDto {
+    pub tag: u8,
+    pub scalar: u8,
+    pub name: String,
+    pub ty: Vec<u8>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppCallDto {
+    pub enclosing_func_ck: Option<String>,
+    pub enclosing_ns: Vec<String>,
+    pub enclosing_class_chain: Vec<String>,
+    pub flags: u16,
+    pub kind: u8,
+    pub raw_callee: String,
+    pub scope_segments: Vec<String>,
+    pub callee_name: Option<String>,
+    pub args: Vec<CppCallArgDto>,
+    pub line: u32,
+    pub start_byte: u64,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppSymDto {
+    pub canonical_key: String,
+    pub name: String,
+    pub container: Option<String>,
+    pub qualified_name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub is_module: bool,
+    pub is_type: bool,
+    pub is_durable: bool,
+    pub has_parse_error: bool,
+    pub ast_v2_fp: Option<String>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+struct CppNodeDto {
+    canonical_key: String,
+    file_path: String,
+    module_name: String,
+    container: Option<String>,
+    name: String,
+    qualified_name: String,
+    kind: String,
+    start_line: u32,
+    end_line: u32,
+    is_module: bool,
+    is_type: bool,
+    is_durable: bool,
+    has_parse_error: bool,
+    ast_v2_fp: Option<String>,
+    resolution_fp: String,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+struct CppEdgeDto {
+    src: String,
+    dst: String,
+    relation: u8,
+    confidence: u8,
+    prov_kind: u8,
+    site_file: String,
+    site_line: u32,
+    evidence: Vec<String>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+struct CppUnresDto {
+    file: String,
+    enclosing_symbol: Option<String>,
+    line: u32,
+    kind: u8,
+    raw_target: String,
+    reason_tag: u8,
+    reason_text: String,
+    candidates: Vec<String>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+struct CppResolvedDto {
+    nodes: Vec<CppNodeDto>,
+    edges: Vec<CppEdgeDto>,
+    unresolved: Vec<CppUnresDto>,
+    rel_path: String,
+    module_name: String,
+    content_blake3: String,
+    body_fp: String,
+    resolution_fp: String,
+    complete: bool,
+    parse_status: String,
+    parse_error_count: u32,
+    unresolved_count: u32,
+    module_deps: Vec<String>,
+    waiters: Vec<String>,
+    known_rejected_headers: Vec<String>,
+}
+
+fn encode_scalar(s: CppScalarType) -> u8 {
+    match s {
+        CppScalarType::Bool => 0,
+        CppScalarType::Char => 1,
+        CppScalarType::SignedChar => 2,
+        CppScalarType::UnsignedChar => 3,
+        CppScalarType::Short => 4,
+        CppScalarType::UnsignedShort => 5,
+        CppScalarType::Int => 6,
+        CppScalarType::UnsignedInt => 7,
+        CppScalarType::Long => 8,
+        CppScalarType::UnsignedLong => 9,
+        CppScalarType::LongLong => 10,
+        CppScalarType::UnsignedLongLong => 11,
+        CppScalarType::Float => 12,
+        CppScalarType::Double => 13,
+        CppScalarType::LongDouble => 14,
+    }
+}
+
+fn decode_scalar(v: u8) -> Result<CppScalarType, IrCacheError> {
+    match v {
+        0 => Ok(CppScalarType::Bool),
+        1 => Ok(CppScalarType::Char),
+        2 => Ok(CppScalarType::SignedChar),
+        3 => Ok(CppScalarType::UnsignedChar),
+        4 => Ok(CppScalarType::Short),
+        5 => Ok(CppScalarType::UnsignedShort),
+        6 => Ok(CppScalarType::Int),
+        7 => Ok(CppScalarType::UnsignedInt),
+        8 => Ok(CppScalarType::Long),
+        9 => Ok(CppScalarType::UnsignedLong),
+        10 => Ok(CppScalarType::LongLong),
+        11 => Ok(CppScalarType::UnsignedLongLong),
+        12 => Ok(CppScalarType::Float),
+        13 => Ok(CppScalarType::Double),
+        14 => Ok(CppScalarType::LongDouble),
+        _ => Err(IrCacheError::Codec(format!("invalid CppScalarType {v}"))),
+    }
+}
+
+fn encode_cpp_type(ty: &CppType, out: &mut Vec<u8>) {
+    match ty {
+        CppType::Void => out.push(0),
+        CppType::Scalar {
+            base,
+            is_const,
+            is_volatile,
+        } => {
+            out.push(1);
+            out.push(encode_scalar(*base));
+            out.push(u8::from(*is_const) | (u8::from(*is_volatile) << 1));
+        }
+        CppType::Pointer {
+            pointee,
+            is_const,
+            is_volatile,
+        } => {
+            out.push(2);
+            out.push(u8::from(*is_const) | (u8::from(*is_volatile) << 1));
+            encode_cpp_type(pointee, out);
+        }
+        CppType::LValueRef { target } => {
+            out.push(3);
+            encode_cpp_type(target, out);
+        }
+        CppType::RValueRef { target } => {
+            out.push(4);
+            encode_cpp_type(target, out);
+        }
+        CppType::Named {
+            raw_qualified,
+            is_const,
+            is_volatile,
+        } => {
+            out.push(5);
+            out.push(u8::from(*is_const) | (u8::from(*is_volatile) << 1));
+            let b = raw_qualified.as_bytes();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        CppType::Unsupported => out.push(6),
+    }
+}
+
+fn decode_cpp_type(bytes: &[u8], pos: &mut usize) -> Result<CppType, IrCacheError> {
+    let tag = *bytes
+        .get(*pos)
+        .ok_or_else(|| IrCacheError::Codec("truncated CppType".to_string()))?;
+    *pos += 1;
+    match tag {
+        0 => Ok(CppType::Void),
+        1 => {
+            let sc = decode_scalar(
+                *bytes
+                    .get(*pos)
+                    .ok_or_else(|| IrCacheError::Codec("truncated scalar".to_string()))?,
+            )?;
+            let fl = *bytes
+                .get(*pos + 1)
+                .ok_or_else(|| IrCacheError::Codec("truncated scalar flags".to_string()))?;
+            *pos += 2;
+            Ok(CppType::Scalar {
+                base: sc,
+                is_const: (fl & 1) != 0,
+                is_volatile: (fl & 2) != 0,
+            })
+        }
+        2 => {
+            let fl = *bytes
+                .get(*pos)
+                .ok_or_else(|| IrCacheError::Codec("truncated ptr flags".to_string()))?;
+            *pos += 1;
+            let pointee = decode_cpp_type(bytes, pos)?;
+            Ok(CppType::Pointer {
+                pointee: Box::new(pointee),
+                is_const: (fl & 1) != 0,
+                is_volatile: (fl & 2) != 0,
+            })
+        }
+        3 => Ok(CppType::LValueRef {
+            target: Box::new(decode_cpp_type(bytes, pos)?),
+        }),
+        4 => Ok(CppType::RValueRef {
+            target: Box::new(decode_cpp_type(bytes, pos)?),
+        }),
+        5 => {
+            let fl = *bytes
+                .get(*pos)
+                .ok_or_else(|| IrCacheError::Codec("truncated named flags".to_string()))?;
+            *pos += 1;
+            if *pos + 4 > bytes.len() {
+                return Err(IrCacheError::Codec("truncated named len".to_string()));
+            }
+            let len = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
+            *pos += 4;
+            if *pos + len > bytes.len() {
+                return Err(IrCacheError::Codec("truncated named str".to_string()));
+            }
+            let raw = std::str::from_utf8(&bytes[*pos..*pos + len])
+                .map_err(|_| IrCacheError::Codec("invalid utf8 in CppType::Named".to_string()))?
+                .to_string();
+            *pos += len;
+            Ok(CppType::Named {
+                raw_qualified: raw,
+                is_const: (fl & 1) != 0,
+                is_volatile: (fl & 2) != 0,
+            })
+        }
+        6 => Ok(CppType::Unsupported),
+        _ => Err(IrCacheError::Codec(format!("invalid CppType tag {tag}"))),
+    }
+}
+
+fn encode_type_vec(ty: &CppType) -> Vec<u8> {
+    let mut v = Vec::new();
+    encode_cpp_type(ty, &mut v);
+    v
+}
+
+fn decode_type_vec(v: &[u8]) -> Result<CppType, IrCacheError> {
+    let mut pos = 0usize;
+    let ty = decode_cpp_type(v, &mut pos)?;
+    if pos != v.len() {
+        return Err(IrCacheError::Codec("trailing bytes in CppType".to_string()));
+    }
+    Ok(ty)
+}
+
+fn encode_sig(sig: &CppSigStatus) -> CppSigDto {
+    match sig {
+        CppSigStatus::Supported {
+            return_type,
+            params,
+            is_variadic,
+            has_default_arg,
+            is_const_method,
+            is_volatile_method,
+            ref_qualifier,
+        } => CppSigDto {
+            supported: true,
+            return_type: encode_type_vec(return_type),
+            params: params.iter().map(encode_type_vec).collect(),
+            is_variadic: *is_variadic,
+            has_default_arg: *has_default_arg,
+            is_const_method: *is_const_method,
+            is_volatile_method: *is_volatile_method,
+            ref_qualifier: ref_qualifier.clone(),
+            reason: String::new(),
+        },
+        CppSigStatus::Unsupported {
+            is_variadic,
+            has_default_arg,
+            is_const_method,
+            is_volatile_method,
+            ref_qualifier,
+            reason,
+        } => CppSigDto {
+            supported: false,
+            return_type: Vec::new(),
+            params: Vec::new(),
+            is_variadic: *is_variadic,
+            has_default_arg: *has_default_arg,
+            is_const_method: *is_const_method,
+            is_volatile_method: *is_volatile_method,
+            ref_qualifier: ref_qualifier.clone(),
+            reason: reason.clone(),
+        },
+    }
+}
+
+fn decode_sig(dto: CppSigDto) -> Result<CppSigStatus, IrCacheError> {
+    if dto.supported {
+        let return_type = decode_type_vec(&dto.return_type)?;
+        let mut params = Vec::with_capacity(dto.params.len());
+        for p in &dto.params {
+            params.push(decode_type_vec(p)?);
+        }
+        Ok(CppSigStatus::Supported {
+            return_type,
+            params,
+            is_variadic: dto.is_variadic,
+            has_default_arg: dto.has_default_arg,
+            is_const_method: dto.is_const_method,
+            is_volatile_method: dto.is_volatile_method,
+            ref_qualifier: dto.ref_qualifier,
+        })
+    } else {
+        Ok(CppSigStatus::Unsupported {
+            is_variadic: dto.is_variadic,
+            has_default_arg: dto.has_default_arg,
+            is_const_method: dto.is_const_method,
+            is_volatile_method: dto.is_volatile_method,
+            ref_qualifier: dto.ref_qualifier,
+            reason: dto.reason,
+        })
+    }
+}
+
+fn encode_rkyv<T>(val: &T) -> Result<Vec<u8>, IrCacheError>
+where
+    T: for<'a> rkyv::Serialize<
+        rkyv::api::high::HighSerializer<
+            rkyv::util::AlignedVec,
+            rkyv::ser::allocator::ArenaHandle<'a>,
+            rkyv::rancor::Error,
+        >,
+    >,
+{
+    let aligned = rkyv::to_bytes::<rkyv::rancor::Error>(val)
+        .map_err(|e| IrCacheError::Codec(format!("rkyv serialize failed: {e}")))?;
+    Ok(aligned.to_vec())
+}
+
+fn decode_rkyv<T>(bytes: &[u8]) -> Result<T, IrCacheError>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)
+        .map_err(|e| IrCacheError::Codec(format!("rkyv deserialize failed: {e}")))
+}
+
+fn inspect_cpp_header(bytes: &[u8]) -> Result<(u32, &[u8]), IrCacheError> {
+    if bytes.len() < CPP_IR_CACHE_HEADER_LEN || &bytes[..8] != CPP_IR_CACHE_MAGIC {
+        return Err(IrCacheError::Codec("invalid CPPIRV magic/header".to_string()));
+    }
+    let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    Ok((ver, &bytes[CPP_IR_CACHE_HEADER_LEN..]))
+}
+
+fn encode_cpp_parsed_v1(ext: &CppFileExtraction) -> Result<Vec<u8>, IrCacheError> {
+    let dto = CppFileExtractDto {
+        rel_path: ext.rel_path.clone(),
+        module_name: ext.module_name.clone(),
+        admission_rule_ver: ext.admission_rule_ver,
+        is_admitted: ext.is_admitted,
+        is_header: ext.is_header,
+        content_blake3: ext.content_blake3.clone(),
+        body_fp: ext.body_fp.clone(),
+        provider_fp: ext.provider_fp.clone(),
+        resolution_fp: ext.resolution_fp.clone(),
+        parse_status: match ext.parse_status {
+            CppParseStatus::Ok => 0,
+            CppParseStatus::PartialError => 1,
+            CppParseStatus::Error => 2,
+            CppParseStatus::Unavailable => 3,
+        },
+        parse_error_count: ext.parse_error_count,
+        has_parse_errors: ext.has_parse_errors,
+        canonical_guard_macro: ext.canonical_guard_macro.clone(),
+        has_pragma_once: ext.has_pragma_once,
+        has_unsupported_preproc: ext.has_unsupported_preproc,
+        defined_macros: ext.defined_macros.iter().cloned().collect(),
+        undefd_macros: ext.undefd_macros.iter().cloned().collect(),
+        referenced_idents: ext.referenced_idents.iter().cloned().collect(),
+        conditional_idents: ext.conditional_idents.iter().cloned().collect(),
+        includes: ext
+            .includes
+            .iter()
+            .map(|i| CppIncludeDto {
+                kind: i.kind as u8,
+                raw_text: i.raw_text.clone(),
+                line: i.line,
+                start_byte: i.start_byte as u64,
+                is_conditional: i.is_conditional,
+            })
+            .collect(),
+        items: ext.items.iter().map(encode_item_dto).collect(),
+        calls: ext
+            .calls
+            .iter()
+            .map(|c| {
+                let flags = u16::from(c.enclosing_is_const_method)
+                    | (u16::from(c.enclosing_is_static_method) << 1)
+                    | (u16::from(c.enclosing_is_internal_linkage) << 2)
+                    | (u16::from(c.enclosing_has_parse_error) << 3)
+                    | (u16::from(c.enclosing_is_conditional) << 4)
+                    | (u16::from(c.is_global_qualified) << 5)
+                    | (u16::from(c.shadowed_by_local) << 6)
+                    | (u16::from(c.shadowed_by_param) << 7)
+                    | (u16::from(c.shadowed_as_non_func_local) << 8)
+                    | (u16::from(c.in_conditional) << 9)
+                    | (u16::from(c.has_parse_error) << 10);
+                CppCallDto {
+                    enclosing_func_ck: c.enclosing_func_ck.clone(),
+                    enclosing_ns: c.enclosing_ns.clone(),
+                    enclosing_class_chain: c.enclosing_class_chain.clone(),
+                    flags,
+                    kind: c.kind as u8,
+                    raw_callee: c.raw_callee.clone(),
+                    scope_segments: c.scope_segments.clone(),
+                    callee_name: c.callee_name.clone(),
+                    args: c
+                        .args
+                        .iter()
+                        .map(|a| match a {
+                            CppCallArg::ScalarLiteral(s) => CppCallArgDto {
+                                tag: 0,
+                                scalar: encode_scalar(*s),
+                                name: String::new(),
+                                ty: Vec::new(),
+                            },
+                            CppCallArg::ScalarIdent { name, ty } => CppCallArgDto {
+                                tag: 1,
+                                scalar: 0,
+                                name: name.clone(),
+                                ty: encode_type_vec(ty),
+                            },
+                            CppCallArg::NonScalarIdent { name, ty } => CppCallArgDto {
+                                tag: 2,
+                                scalar: 0,
+                                name: name.clone(),
+                                ty: encode_type_vec(ty),
+                            },
+                            CppCallArg::Unsupported => CppCallArgDto {
+                                tag: 3,
+                                scalar: 0,
+                                name: String::new(),
+                                ty: Vec::new(),
+                            },
+                        })
+                        .collect(),
+                    line: c.line,
+                    start_byte: c.start_byte as u64,
+                }
+            })
+            .collect(),
+        symbols: ext
+            .symbols
+            .iter()
+            .map(|s| CppSymDto {
+                canonical_key: s.key.to_canonical_string(),
+                name: s.name.clone(),
+                container: s.container.clone(),
+                qualified_name: s.qualified_name.clone(),
+                kind: s.kind.clone(),
+                start_line: s.start_line,
+                end_line: s.end_line,
+                is_module: s.identity_kind == NodeIdentityKind::Module,
+                is_type: false,
+                is_durable: s.identity_stability == IrIdentityStability::DurableCanonical,
+                has_parse_error: s.has_parse_error,
+                ast_v2_fp: s.fingerprint.as_ref().map(Fingerprint::as_storage_string),
+            })
+            .collect(),
+    };
+    let body = encode_rkyv(&dto)?;
+    let mut out = Vec::with_capacity(CPP_IR_CACHE_HEADER_LEN + body.len());
+    out.extend_from_slice(CPP_IR_CACHE_MAGIC);
+    out.extend_from_slice(&CPP_IR_CACHE_FORMAT_VER.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn encode_item_dto(it: &CppTopLevelItem) -> CppItemDto {
+    match it {
+        CppTopLevelItem::Include(inc) => CppItemDto {
+            tag: 0,
+            ns_scope: Vec::new(),
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: inc.raw_text.clone(),
+            flags: u32::from(inc.is_conditional) | ((inc.kind as u32) << 1),
+            access: 0,
+            start_byte: inc.start_byte as u64,
+            end_byte: 0,
+            line: inc.line,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::Class(c) => CppItemDto {
+            tag: 1,
+            ns_scope: c.ns_scope.clone(),
+            class_chain: c.owner_class_chain.clone(),
+            name: c.name.clone(),
+            container_str: c.container_str.clone(),
+            canonical_key: Some(c.canonical_key.clone()),
+            str_a: String::new(),
+            flags: u32::from(c.is_struct)
+                | (u32::from(c.is_union) << 1)
+                | (u32::from(c.has_body) << 2)
+                | (u32::from(c.is_template) << 3)
+                | (u32::from(c.is_internal_linkage) << 4)
+                | (u32::from(c.is_conditional) << 5)
+                | (u32::from(c.has_parse_error) << 6)
+                | (u32::from(c.has_unsupported_base) << 7)
+                | (u32::from(c.has_friend_decl) << 8)
+                | (u32::from(c.has_using_member_decl) << 9),
+            access: 0,
+            start_byte: c.start_byte as u64,
+            end_byte: 0,
+            line: c.line,
+            sig: None,
+            bases: c
+                .bases
+                .iter()
+                .map(|b| CppBaseDto {
+                    raw_name: b.raw_name.clone(),
+                    access: b.access as u8,
+                    is_virtual: b.is_virtual,
+                })
+                .collect(),
+            names_a: c.data_member_names.iter().cloned().collect(),
+            names_b: c.nested_type_names.iter().cloned().collect(),
+            names_c: c.operator_names.iter().cloned().collect(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::TypeAlias(a) => CppItemDto {
+            tag: 2,
+            ns_scope: a.ns_scope.clone(),
+            class_chain: a.owner_class_chain.clone(),
+            name: a.name.clone(),
+            container_str: None,
+            canonical_key: a.canonical_key.clone(),
+            str_a: a.target_raw.clone(),
+            flags: u32::from(a.is_template)
+                | (u32::from(a.is_conditional) << 1)
+                | (u32::from(a.has_parse_error) << 2),
+            access: 0,
+            start_byte: a.start_byte as u64,
+            end_byte: 0,
+            line: a.line,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::FuncDecl(d) => CppItemDto {
+            tag: 3,
+            ns_scope: d.ns_scope.clone(),
+            class_chain: d.owner_class_chain.clone(),
+            name: d.name.clone(),
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: u32::from(d.is_method)
+                | (u32::from(d.is_static) << 1)
+                | (u32::from(d.is_inline) << 2)
+                | (u32::from(d.is_extern_c) << 3)
+                | (u32::from(d.is_virtual) << 4)
+                | (u32::from(d.is_override) << 5)
+                | (u32::from(d.is_final) << 6)
+                | (u32::from(d.is_pure_virtual) << 7)
+                | (u32::from(d.is_defaulted) << 8)
+                | (u32::from(d.is_deleted) << 9)
+                | (u32::from(d.is_template) << 10)
+                | (u32::from(d.is_internal_linkage) << 11)
+                | (u32::from(d.is_operator_or_special) << 12)
+                | (u32::from(d.has_unsupported_attr) << 13)
+                | (u32::from(d.is_conditional) << 14)
+                | (u32::from(d.has_parse_error) << 15),
+            access: d.access as u8,
+            start_byte: d.start_byte as u64,
+            end_byte: 0,
+            line: d.line,
+            sig: Some(encode_sig(&d.sig)),
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::FuncDef(d) => CppItemDto {
+            tag: 4,
+            ns_scope: d.ns_scope.clone(),
+            class_chain: d.owner_class_chain.clone(),
+            name: d.name.clone(),
+            container_str: None,
+            canonical_key: d.canonical_key.clone(),
+            str_a: String::new(),
+            flags: u32::from(d.is_method)
+                | (u32::from(d.is_out_of_class_def) << 1)
+                | (u32::from(d.is_static) << 2)
+                | (u32::from(d.is_inline) << 3)
+                | (u32::from(d.is_extern_c) << 4)
+                | (u32::from(d.is_virtual) << 5)
+                | (u32::from(d.is_override) << 6)
+                | (u32::from(d.is_final) << 7)
+                | (u32::from(d.is_template) << 8)
+                | (u32::from(d.is_internal_linkage) << 9)
+                | (u32::from(d.is_operator_or_special) << 10)
+                | (u32::from(d.has_unsupported_attr) << 11)
+                | (u32::from(d.is_conditional) << 12)
+                | (u32::from(d.has_parse_error) << 13)
+                | (u32::from(d.is_duplicate_in_file) << 14),
+            access: d.access as u8,
+            start_byte: d.start_byte as u64,
+            end_byte: d.end_byte as u64,
+            line: d.line,
+            sig: Some(encode_sig(&d.sig)),
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::UsingDirective(u) => CppItemDto {
+            tag: 5,
+            ns_scope: u.enclosing_ns.clone(),
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: u.target_ns.clone(),
+            flags: u32::from(u.is_conditional),
+            access: 0,
+            start_byte: u.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::UsingDecl(u) => CppItemDto {
+            tag: 6,
+            ns_scope: u.enclosing_ns.clone(),
+            class_chain: Vec::new(),
+            name: u.local_name.clone(),
+            container_str: None,
+            canonical_key: None,
+            str_a: u.target_qualified.clone(),
+            flags: u32::from(u.is_conditional),
+            access: 0,
+            start_byte: u.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::NsAlias(a) => CppItemDto {
+            tag: 7,
+            ns_scope: a.enclosing_ns.clone(),
+            class_chain: Vec::new(),
+            name: a.alias_name.clone(),
+            container_str: None,
+            canonical_key: None,
+            str_a: a.target_ns.clone(),
+            flags: u32::from(a.is_conditional),
+            access: 0,
+            start_byte: a.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::NonFuncDecl(v) => CppItemDto {
+            tag: 8,
+            ns_scope: v.ns_scope.clone(),
+            class_chain: Vec::new(),
+            name: v.name.clone(),
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: u32::from(v.is_conditional),
+            access: 0,
+            start_byte: v.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: encode_type_vec(&v.var_type),
+        },
+        CppTopLevelItem::InlineNamespace { ns_scope, start_byte } => CppItemDto {
+            tag: 9,
+            ns_scope: ns_scope.clone(),
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: 0,
+            access: 0,
+            start_byte: *start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+        CppTopLevelItem::UnsupportedPreprocOrStmt { start_byte, kind } => CppItemDto {
+            tag: 10,
+            ns_scope: Vec::new(),
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: kind.clone(),
+            flags: 0,
+            access: 0,
+            start_byte: *start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
+    }
+}
+
+fn decode_access(v: u8) -> Result<CppAccess, IrCacheError> {
+    match v {
+        0 => Ok(CppAccess::Public),
+        1 => Ok(CppAccess::Protected),
+        2 => Ok(CppAccess::Private),
+        _ => Err(IrCacheError::Codec(format!("invalid CppAccess {v}"))),
+    }
+}
+
+fn decode_item_dto(d: CppItemDto) -> Result<CppTopLevelItem, IrCacheError> {
+    match d.tag {
+        0 => Ok(CppTopLevelItem::Include(CppIncludeSite {
+            kind: match (d.flags >> 1) & 3 {
+                0 => CppIncludeKind::Quoted,
+                1 => CppIncludeKind::Angle,
+                2 => CppIncludeKind::Unsupported,
+                other => return Err(IrCacheError::Codec(format!("invalid include kind {other}"))),
+            },
+            raw_text: d.str_a,
+            line: d.line,
+            start_byte: d.start_byte as usize,
+            is_conditional: (d.flags & 1) != 0,
+        })),
+        1 => {
+            let mut bases = Vec::with_capacity(d.bases.len());
+            for b in d.bases {
+                bases.push(CppBaseSpec {
+                    raw_name: b.raw_name,
+                    access: decode_access(b.access)?,
+                    is_virtual: b.is_virtual,
+                });
+            }
+            Ok(CppTopLevelItem::Class(CppClassInfo {
+                ns_scope: d.ns_scope,
+                owner_class_chain: d.class_chain,
+                name: d.name,
+                container_str: d.container_str,
+                canonical_key: d.canonical_key.unwrap_or_default(),
+                is_struct: (d.flags & 1) != 0,
+                is_union: (d.flags & (1 << 1)) != 0,
+                has_body: (d.flags & (1 << 2)) != 0,
+                is_template: (d.flags & (1 << 3)) != 0,
+                is_internal_linkage: (d.flags & (1 << 4)) != 0,
+                is_conditional: (d.flags & (1 << 5)) != 0,
+                has_parse_error: (d.flags & (1 << 6)) != 0,
+                has_unsupported_base: (d.flags & (1 << 7)) != 0,
+                has_friend_decl: (d.flags & (1 << 8)) != 0,
+                has_using_member_decl: (d.flags & (1 << 9)) != 0,
+                start_byte: d.start_byte as usize,
+                line: d.line,
+                bases,
+                data_member_names: d.names_a.into_iter().collect(),
+                nested_type_names: d.names_b.into_iter().collect(),
+                operator_names: d.names_c.into_iter().collect(),
+            }))
+        }
+        2 => Ok(CppTopLevelItem::TypeAlias(CppTypeAliasInfo {
+            ns_scope: d.ns_scope,
+            owner_class_chain: d.class_chain,
+            name: d.name,
+            canonical_key: d.canonical_key,
+            target_raw: d.str_a,
+            is_template: (d.flags & 1) != 0,
+            is_conditional: (d.flags & (1 << 1)) != 0,
+            has_parse_error: (d.flags & (1 << 2)) != 0,
+            start_byte: d.start_byte as usize,
+            line: d.line,
+        })),
+        3 => Ok(CppTopLevelItem::FuncDecl(CppFuncDeclInfo {
+            ns_scope: d.ns_scope,
+            owner_class_chain: d.class_chain,
+            name: d.name,
+            is_method: (d.flags & 1) != 0,
+            is_static: (d.flags & (1 << 1)) != 0,
+            is_inline: (d.flags & (1 << 2)) != 0,
+            is_extern_c: (d.flags & (1 << 3)) != 0,
+            is_virtual: (d.flags & (1 << 4)) != 0,
+            is_override: (d.flags & (1 << 5)) != 0,
+            is_final: (d.flags & (1 << 6)) != 0,
+            is_pure_virtual: (d.flags & (1 << 7)) != 0,
+            is_defaulted: (d.flags & (1 << 8)) != 0,
+            is_deleted: (d.flags & (1 << 9)) != 0,
+            is_template: (d.flags & (1 << 10)) != 0,
+            is_internal_linkage: (d.flags & (1 << 11)) != 0,
+            is_operator_or_special: (d.flags & (1 << 12)) != 0,
+            has_unsupported_attr: (d.flags & (1 << 13)) != 0,
+            is_conditional: (d.flags & (1 << 14)) != 0,
+            has_parse_error: (d.flags & (1 << 15)) != 0,
+            access: decode_access(d.access)?,
+            sig: decode_sig(
+                d.sig
+                    .ok_or_else(|| IrCacheError::Codec("missing FuncDecl sig".to_string()))?,
+            )?,
+            start_byte: d.start_byte as usize,
+            line: d.line,
+        })),
+        4 => Ok(CppTopLevelItem::FuncDef(CppFuncDefInfo {
+            ns_scope: d.ns_scope,
+            owner_class_chain: d.class_chain,
+            name: d.name,
+            canonical_key: d.canonical_key,
+            is_method: (d.flags & 1) != 0,
+            is_out_of_class_def: (d.flags & (1 << 1)) != 0,
+            is_static: (d.flags & (1 << 2)) != 0,
+            is_inline: (d.flags & (1 << 3)) != 0,
+            is_extern_c: (d.flags & (1 << 4)) != 0,
+            is_virtual: (d.flags & (1 << 5)) != 0,
+            is_override: (d.flags & (1 << 6)) != 0,
+            is_final: (d.flags & (1 << 7)) != 0,
+            is_template: (d.flags & (1 << 8)) != 0,
+            is_internal_linkage: (d.flags & (1 << 9)) != 0,
+            is_operator_or_special: (d.flags & (1 << 10)) != 0,
+            has_unsupported_attr: (d.flags & (1 << 11)) != 0,
+            is_conditional: (d.flags & (1 << 12)) != 0,
+            has_parse_error: (d.flags & (1 << 13)) != 0,
+            is_duplicate_in_file: (d.flags & (1 << 14)) != 0,
+            access: decode_access(d.access)?,
+            sig: decode_sig(
+                d.sig
+                    .ok_or_else(|| IrCacheError::Codec("missing FuncDef sig".to_string()))?,
+            )?,
+            start_byte: d.start_byte as usize,
+            end_byte: d.end_byte as usize,
+            line: d.line,
+        })),
+        5 => Ok(CppTopLevelItem::UsingDirective(CppUsingDirectiveInfo {
+            enclosing_ns: d.ns_scope,
+            target_ns: d.str_a,
+            start_byte: d.start_byte as usize,
+            is_conditional: (d.flags & 1) != 0,
+        })),
+        6 => Ok(CppTopLevelItem::UsingDecl(CppUsingDeclInfo {
+            enclosing_ns: d.ns_scope,
+            target_qualified: d.str_a,
+            local_name: d.name,
+            start_byte: d.start_byte as usize,
+            is_conditional: (d.flags & 1) != 0,
+        })),
+        7 => Ok(CppTopLevelItem::NsAlias(CppNsAliasInfo {
+            enclosing_ns: d.ns_scope,
+            alias_name: d.name,
+            target_ns: d.str_a,
+            start_byte: d.start_byte as usize,
+            is_conditional: (d.flags & 1) != 0,
+        })),
+        8 => Ok(CppTopLevelItem::NonFuncDecl(CppNonFuncDeclInfo {
+            ns_scope: d.ns_scope,
+            name: d.name,
+            var_type: decode_type_vec(&d.ty)?,
+            start_byte: d.start_byte as usize,
+            is_conditional: (d.flags & 1) != 0,
+        })),
+        9 => Ok(CppTopLevelItem::InlineNamespace {
+            ns_scope: d.ns_scope,
+            start_byte: d.start_byte as usize,
+        }),
+        10 => Ok(CppTopLevelItem::UnsupportedPreprocOrStmt {
+            start_byte: d.start_byte as usize,
+            kind: d.str_a,
+        }),
+        _ => Err(IrCacheError::Codec(format!("invalid CppItemDto tag {}", d.tag))),
+    }
+}
+
+fn decode_cpp_parsed_v1(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<CppFileExtraction, IrCacheError> {
+    if bytes.len() > max_blob_bytes {
+        return Err(IrCacheError::Codec("CPPIRV parsed blob exceeds max_blob_bytes".to_string()));
+    }
+    *decoded_acc = decoded_acc.saturating_add(bytes.len());
+    if *decoded_acc > max_total_bytes {
+        return Err(IrCacheError::Codec("CPPIRV total bytes exceed max_total_bytes".to_string()));
+    }
+    let (ver, body) = inspect_cpp_header(bytes)?;
+    if ver != CPP_IR_CACHE_FORMAT_VER {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "CPPIRV parsed version {ver} != {CPP_IR_CACHE_FORMAT_VER}"
+        )));
+    }
+    let dto = decode_rkyv::<CppFileExtractDto>(body)?;
+    let parse_status = match dto.parse_status {
+        0 => CppParseStatus::Ok,
+        1 => CppParseStatus::PartialError,
+        2 => CppParseStatus::Error,
+        3 => CppParseStatus::Unavailable,
+        v => return Err(IrCacheError::Codec(format!("invalid parse_status {v}"))),
+    };
+    let mut includes = Vec::with_capacity(dto.includes.len());
+    for i in dto.includes {
+        includes.push(CppIncludeSite {
+            kind: match i.kind {
+                0 => CppIncludeKind::Quoted,
+                1 => CppIncludeKind::Angle,
+                2 => CppIncludeKind::Unsupported,
+                v => return Err(IrCacheError::Codec(format!("invalid include kind {v}"))),
+            },
+            raw_text: i.raw_text,
+            line: i.line,
+            start_byte: i.start_byte as usize,
+            is_conditional: i.is_conditional,
+        });
+    }
+    let mut items = Vec::with_capacity(dto.items.len());
+    for it in dto.items {
+        items.push(decode_item_dto(it)?);
+    }
+    let mut calls = Vec::with_capacity(dto.calls.len());
+    for c in dto.calls {
+        let mut args = Vec::with_capacity(c.args.len());
+        for a in c.args {
+            args.push(match a.tag {
+                0 => CppCallArg::ScalarLiteral(decode_scalar(a.scalar)?),
+                1 => CppCallArg::ScalarIdent {
+                    name: a.name,
+                    ty: decode_type_vec(&a.ty)?,
+                },
+                2 => CppCallArg::NonScalarIdent {
+                    name: a.name,
+                    ty: decode_type_vec(&a.ty)?,
+                },
+                3 => CppCallArg::Unsupported,
+                v => return Err(IrCacheError::Codec(format!("invalid call arg tag {v}"))),
+            });
+        }
+        calls.push(CppCallSite {
+            enclosing_func_ck: c.enclosing_func_ck,
+            enclosing_ns: c.enclosing_ns,
+            enclosing_class_chain: c.enclosing_class_chain,
+            enclosing_is_const_method: (c.flags & 1) != 0,
+            enclosing_is_static_method: (c.flags & (1 << 1)) != 0,
+            enclosing_is_internal_linkage: (c.flags & (1 << 2)) != 0,
+            enclosing_has_parse_error: (c.flags & (1 << 3)) != 0,
+            enclosing_is_conditional: (c.flags & (1 << 4)) != 0,
+            is_global_qualified: (c.flags & (1 << 5)) != 0,
+            shadowed_by_local: (c.flags & (1 << 6)) != 0,
+            shadowed_by_param: (c.flags & (1 << 7)) != 0,
+            shadowed_as_non_func_local: (c.flags & (1 << 8)) != 0,
+            in_conditional: (c.flags & (1 << 9)) != 0,
+            has_parse_error: (c.flags & (1 << 10)) != 0,
+            kind: match c.kind {
+                0 => CppCallKind::UnqualifiedIdent,
+                1 => CppCallKind::QualifiedIdent,
+                2 => CppCallKind::ThisArrowMember,
+                3 => CppCallKind::FieldMember,
+                4 => CppCallKind::UnsupportedCallee,
+                v => return Err(IrCacheError::Codec(format!("invalid CppCallKind {v}"))),
+            },
+            raw_callee: c.raw_callee,
+            scope_segments: c.scope_segments,
+            callee_name: c.callee_name,
+            args,
+            line: c.line,
+            start_byte: c.start_byte as usize,
+        });
+    }
+    let mut symbols = Vec::with_capacity(dto.symbols.len());
+    for s in dto.symbols {
+        let key = SymbolKey::from_canonical_string(&s.canonical_key)
+            .ok_or_else(|| IrCacheError::Codec(format!("invalid SymbolKey {}", s.canonical_key)))?;
+        let fingerprint = s.ast_v2_fp.as_deref().map(|raw| {
+            if let Some(m) = Fingerprint::parse_ast_v2(raw) {
+                if let Ok(bytes) = hex::decode(&m.hash_hex) {
+                    if bytes.len() == 16 {
+                        let mut arr = [0u8; 16];
+                        arr.copy_from_slice(&bytes);
+                        return Fingerprint::AstV2 {
+                            lang: m.lang,
+                            normalizer_ver: m.normalizer_ver,
+                            grammar_epoch: m.grammar_epoch,
+                            blake3_128: arr,
+                        };
+                    }
+                }
+            }
+            Fingerprint::LegacyV1(raw.to_string())
+        });
+        symbols.push(CppSymbol {
+            key,
+            name: s.name,
+            container: s.container,
+            qualified_name: s.qualified_name,
+            kind: s.kind,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            identity_kind: if s.is_module {
+                NodeIdentityKind::Module
+            } else {
+                NodeIdentityKind::Symbol
+            },
+            identity_stability: if s.is_durable {
+                IrIdentityStability::DurableCanonical
+            } else {
+                IrIdentityStability::SnapshotOrdinalOnly
+            },
+            has_parse_error: s.has_parse_error,
+            fingerprint,
+        });
+    }
+
+    Ok(CppFileExtraction {
+        rel_path: dto.rel_path,
+        module_name: dto.module_name,
+        admission_rule_ver: dto.admission_rule_ver,
+        is_admitted: dto.is_admitted,
+        is_header: dto.is_header,
+        content_blake3: dto.content_blake3,
+        body_fp: dto.body_fp,
+        provider_fp: dto.provider_fp,
+        resolution_fp: dto.resolution_fp,
+        parse_status,
+        parse_error_count: dto.parse_error_count,
+        has_parse_errors: dto.has_parse_errors,
+        canonical_guard_macro: dto.canonical_guard_macro,
+        has_pragma_once: dto.has_pragma_once,
+        has_unsupported_preproc: dto.has_unsupported_preproc,
+        defined_macros: dto.defined_macros.into_iter().collect(),
+        undefd_macros: dto.undefd_macros.into_iter().collect(),
+        referenced_idents: dto.referenced_idents.into_iter().collect(),
+        conditional_idents: dto.conditional_idents.into_iter().collect(),
+        includes,
+        items,
+        calls,
+        symbols,
+    })
+}
+
+fn encode_cpp_resolved_v1(
+    res: &PerFileResolution,
+    known_rejected_headers: &BTreeSet<String>,
+) -> Result<Vec<u8>, IrCacheError> {
+    let summary = res
+        .file_summary
+        .as_ref()
+        .ok_or_else(|| IrCacheError::Integrity("missing FileIrSummary".to_string()))?;
+    let dto = CppResolvedDto {
+        nodes: res
+            .nodes
+            .iter()
+            .map(|n| CppNodeDto {
+                canonical_key: n.canonical_key.clone(),
+                file_path: n.file_path.clone(),
+                module_name: n.module_name.clone(),
+                container: n.container.clone(),
+                name: n.name.clone(),
+                qualified_name: n.qualified_name.clone(),
+                kind: n.kind.clone(),
+                start_line: n.start_line,
+                end_line: n.end_line,
+                is_module: n.identity_kind == NodeIdentityKind::Module,
+                is_type: false,
+                is_durable: n.identity_stability == IrIdentityStability::DurableCanonical,
+                has_parse_error: n.has_parse_error,
+                ast_v2_fp: n.ast_v2_fp.clone(),
+                resolution_fp: n.resolution_fp.clone(),
+            })
+            .collect(),
+        edges: res
+            .edges
+            .iter()
+            .map(|e| CppEdgeDto {
+                src: e.src.clone(),
+                dst: e.dst.clone(),
+                relation: match e.relation {
+                    RelationKind::Calls => 0,
+                    RelationKind::ImportsFrom => 1,
+                    RelationKind::Inherits => 2,
+                    _ => 255,
+                },
+                confidence: e.confidence as u8,
+                prov_kind: match e.provenance.kind {
+                    EdgeProvenanceKind::RelativeImportModule => 0,
+                    EdgeProvenanceKind::LexicalDirectCall => 1,
+                    EdgeProvenanceKind::ImportedDirectCall => 2,
+                    EdgeProvenanceKind::ModuleQualifiedCall => 3,
+                    EdgeProvenanceKind::SelfDirectMethodCall => 4,
+                    EdgeProvenanceKind::ExplicitClassBase => 5,
+                    _ => 255,
+                },
+                site_file: e.provenance.site_file.clone(),
+                site_line: e.provenance.site_line,
+                evidence: e.provenance.evidence.clone(),
+            })
+            .collect(),
+        unresolved: res
+            .unresolved
+            .iter()
+            .map(|u| {
+                let (reason_tag, reason_text, candidates) = match &u.reason {
+                    UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+                    UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+                    UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
+                    UnresolvedRefReason::DynamicCallee => (3, String::new(), Vec::new()),
+                    UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                        (4, String::new(), candidates.clone())
+                    }
+                    UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                        (5, String::new(), candidates.clone())
+                    }
+                    UnresolvedRefReason::ParseErrorInSite => (6, String::new(), Vec::new()),
+                    UnresolvedRefReason::ReExportCycle => (7, String::new(), Vec::new()),
+                    UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                        (8, detail.clone(), Vec::new())
+                    }
+                    UnresolvedRefReason::MacroOrCfgUnsupported => (9, String::new(), Vec::new()),
+                    UnresolvedRefReason::DynamicReceiver => (10, String::new(), Vec::new()),
+                    _ => (11, String::new(), Vec::new()),
+                };
+                CppUnresDto {
+                    file: u.file.clone(),
+                    enclosing_symbol: u.enclosing_symbol.clone(),
+                    line: u.line,
+                    kind: match u.kind {
+                        UnresolvedRefKind::Import => 0,
+                        UnresolvedRefKind::Call => 1,
+                        UnresolvedRefKind::Inheritance => 2,
+                        UnresolvedRefKind::Reference => 3,
+                    },
+                    raw_target: u.raw_target.clone(),
+                    reason_tag,
+                    reason_text,
+                    candidates,
+                }
+            })
+            .collect(),
+        rel_path: summary.rel_path.clone(),
+        module_name: summary.module_name.clone(),
+        content_blake3: summary.content_blake3.clone(),
+        body_fp: summary.body_fp.clone(),
+        resolution_fp: summary.resolution_fp.clone(),
+        complete: summary.resolution_completeness == IrResolutionCompleteness::Complete,
+        parse_status: summary.capability.parse_status.clone(),
+        parse_error_count: summary.parse_error_count,
+        unresolved_count: summary.capability.unresolved_references,
+        module_deps: res.deps.iter().cloned().collect(),
+        waiters: res.waiters.iter().cloned().collect(),
+        known_rejected_headers: known_rejected_headers.iter().cloned().collect(),
+    };
+    let body = encode_rkyv(&dto)?;
+    let mut out = Vec::with_capacity(CPP_IR_CACHE_HEADER_LEN + body.len());
+    out.extend_from_slice(CPP_IR_CACHE_MAGIC);
+    out.extend_from_slice(&CPP_IR_CACHE_FORMAT_VER.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn decode_cpp_resolved_v1(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<(PerFileResolution, Vec<String>), IrCacheError> {
+    if bytes.len() > max_blob_bytes {
+        return Err(IrCacheError::Codec("CPPIRV resolved blob exceeds max_blob_bytes".to_string()));
+    }
+    *decoded_acc = decoded_acc.saturating_add(bytes.len());
+    if *decoded_acc > max_total_bytes {
+        return Err(IrCacheError::Codec("CPPIRV total bytes exceed max_total_bytes".to_string()));
+    }
+    let (ver, body) = inspect_cpp_header(bytes)?;
+    if ver != CPP_IR_CACHE_FORMAT_VER {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "CPPIRV resolved version {ver} != {CPP_IR_CACHE_FORMAT_VER}"
+        )));
+    }
+    let dto = decode_rkyv::<CppResolvedDto>(body)?;
+
+    let mut nodes = Vec::with_capacity(dto.nodes.len());
+    for n in dto.nodes {
+        nodes.push(IrNode {
+            canonical_key: n.canonical_key,
+            file_path: n.file_path,
+            module_name: n.module_name,
+            container: n.container,
+            name: n.name,
+            qualified_name: n.qualified_name,
+            kind: n.kind,
+            start_line: n.start_line,
+            end_line: n.end_line,
+            identity_kind: if n.is_module {
+                NodeIdentityKind::Module
+            } else {
+                NodeIdentityKind::Symbol
+            },
+            identity_stability: if n.is_durable {
+                IrIdentityStability::DurableCanonical
+            } else {
+                IrIdentityStability::SnapshotOrdinalOnly
+            },
+            has_parse_error: n.has_parse_error,
+            ast_v2_fp: n.ast_v2_fp,
+            resolution_fp: n.resolution_fp,
+            docstring: None,
+        });
+    }
+
+    let mut edges = Vec::with_capacity(dto.edges.len());
+    for e in dto.edges {
+        let relation = match e.relation {
+            0 => RelationKind::Calls,
+            1 => RelationKind::ImportsFrom,
+            2 => RelationKind::Inherits,
+            v => return Err(IrCacheError::Codec(format!("invalid relation {v}"))),
+        };
+        let prov_kind = match e.prov_kind {
+            0 => EdgeProvenanceKind::RelativeImportModule,
+            1 => EdgeProvenanceKind::LexicalDirectCall,
+            2 => EdgeProvenanceKind::ImportedDirectCall,
+            3 => EdgeProvenanceKind::ModuleQualifiedCall,
+            4 => EdgeProvenanceKind::SelfDirectMethodCall,
+            5 => EdgeProvenanceKind::ExplicitClassBase,
+            v => return Err(IrCacheError::Codec(format!("invalid prov_kind {v}"))),
+        };
+        let confidence = match e.confidence {
+            0 => Confidence::Extracted,
+            1 => Confidence::Inferred,
+            v => return Err(IrCacheError::Codec(format!("invalid confidence {v}"))),
+        };
+        edges.push(IrEdge {
+            src: e.src,
+            dst: e.dst,
+            relation,
+            confidence,
+            provenance: crate::ir::EdgeProvenance {
+                kind: prov_kind,
+                site_file: e.site_file,
+                site_line: e.site_line,
+                evidence: e.evidence,
+            },
+        });
+    }
+
+    let mut unresolved = Vec::with_capacity(dto.unresolved.len());
+    for u in dto.unresolved {
+        let reason = match u.reason_tag {
+            0 => UnresolvedRefReason::ExternalOrMissingModule,
+            1 => UnresolvedRefReason::SymbolNotFoundInModule,
+            2 => UnresolvedRefReason::UnboundName,
+            3 => UnresolvedRefReason::DynamicCallee,
+            4 => UnresolvedRefReason::AmbiguousTarget {
+                candidates: u.candidates,
+            },
+            5 => UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                candidates: u.candidates,
+            },
+            6 => UnresolvedRefReason::ParseErrorInSite,
+            7 => UnresolvedRefReason::ReExportCycle,
+            8 => UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: u.reason_text,
+            },
+            9 => UnresolvedRefReason::MacroOrCfgUnsupported,
+            10 => UnresolvedRefReason::DynamicReceiver,
+            _ => UnresolvedRefReason::UnrepresentableSymbolName,
+        };
+        let kind = match u.kind {
+            0 => UnresolvedRefKind::Import,
+            1 => UnresolvedRefKind::Call,
+            2 => UnresolvedRefKind::Inheritance,
+            3 => UnresolvedRefKind::Reference,
+            v => return Err(IrCacheError::Codec(format!("invalid UnresolvedRefKind {v}"))),
+        };
+        unresolved.push(UnresolvedReference {
+            file: u.file,
+            enclosing_symbol: u.enclosing_symbol,
+            line: u.line,
+            kind,
+            raw_target: u.raw_target,
+            reason,
+        });
+    }
+
+    let summary = FileIrSummary {
+        rel_path: dto.rel_path,
+        module_name: dto.module_name,
+        content_blake3: dto.content_blake3,
+        body_fp: dto.body_fp,
+        resolution_fp: dto.resolution_fp,
+        resolution_completeness: if dto.complete {
+            IrResolutionCompleteness::Complete
+        } else {
+            IrResolutionCompleteness::ConservativeApproximate
+        },
+        has_wildcard_import: false,
+        parse_error_count: dto.parse_error_count,
+        capability: FileCapability {
+            language: "cpp".to_string(),
+            analysis_tier: 1,
+            parse_status: dto.parse_status,
+            symbol_resolution: "ast_v2_local".to_string(),
+            call_graph: "cpp_ast_v2_cross_file".to_string(),
+            unresolved_references: dto.unresolved_count,
+        },
+    };
+    Ok((
+        PerFileResolution {
+            file_summary: Some(summary),
+            nodes,
+            edges,
+            unresolved,
+            deps: dto.module_deps.into_iter().collect(),
+            waiters: dto.waiters.into_iter().collect(),
+        },
+        dto.known_rejected_headers,
+    ))
+}

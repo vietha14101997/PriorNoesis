@@ -2,6 +2,8 @@
 use crate::bash_ir::BashGraphBuilder;
 #[cfg(feature = "lang-c")]
 use crate::c_ir::CGraphBuilder;
+#[cfg(feature = "lang-cpp")]
+use crate::cpp_ir::CppGraphBuilder;
 #[cfg(feature = "lang-csharp")]
 use crate::csharp_ir::CSharpGraphBuilder;
 #[cfg(feature = "lang-go")]
@@ -100,7 +102,7 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
-pub(crate) const PARTITION_SLOTS: usize = 8;
+pub(crate) const PARTITION_SLOTS: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PartitionKind {
@@ -112,6 +114,7 @@ pub(crate) enum PartitionKind {
     CSharp = 5,
     Bash = 6,
     C = 7,
+    Cpp = 8,
 }
 
 impl PartitionKind {
@@ -124,6 +127,7 @@ impl PartitionKind {
         Self::CSharp,
         Self::Bash,
         Self::C,
+        Self::Cpp,
     ];
 
     pub const fn slot_idx(self) -> usize {
@@ -140,6 +144,7 @@ impl PartitionKind {
             Self::CSharp => "csharp",
             Self::Bash => "bash",
             Self::C => "c",
+            Self::Cpp => "cpp",
         }
     }
 
@@ -153,13 +158,21 @@ impl PartitionKind {
             Self::CSharp => "cs",
             Self::Bash => "bash",
             Self::C => "c",
+            Self::Cpp => "cpp",
         }
     }
 
     pub const fn sets_conservative_fallback_on_initial_create(self) -> bool {
         matches!(
             self,
-            Self::TsJs | Self::Rust | Self::Go | Self::Java | Self::CSharp | Self::Bash | Self::C
+            Self::TsJs
+                | Self::Rust
+                | Self::Go
+                | Self::Java
+                | Self::CSharp
+                | Self::Bash
+                | Self::C
+                | Self::Cpp
         )
     }
 
@@ -173,6 +186,7 @@ impl PartitionKind {
             Self::CSharp => cfg!(feature = "lang-csharp"),
             Self::Bash => cfg!(feature = "lang-bash"),
             Self::C => cfg!(feature = "lang-c"),
+            Self::Cpp => cfg!(feature = "lang-cpp"),
         }
     }
 
@@ -186,6 +200,7 @@ impl PartitionKind {
             "csharp" => Some(Self::CSharp),
             "bash" => Some(Self::Bash),
             "c" => Some(Self::C),
+            "cpp" => Some(Self::Cpp),
             _ => None,
         }
     }
@@ -219,6 +234,8 @@ impl PartitionKind {
             Some(Self::Bash)
         } else if crate::scanner::is_c_candidate_path(norm_rel) {
             Some(Self::C)
+        } else if crate::scanner::is_cpp_candidate_path(norm_rel) {
+            Some(Self::Cpp)
         } else if norm_rel.ends_with(".ts")
             || norm_rel.ends_with(".tsx")
             || norm_rel.ends_with(".mts")
@@ -246,6 +263,7 @@ impl PartitionKind {
             Self::CSharp => cfg!(feature = "lang-csharp"),
             Self::Bash => cfg!(feature = "lang-bash"),
             Self::C => cfg!(feature = "lang-c"),
+            Self::Cpp => cfg!(feature = "lang-cpp"),
             Self::TsJs => {
                 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
                 {
@@ -653,6 +671,43 @@ impl LanguagePartition for CGraphBuilder {
     }
 }
 
+#[cfg(feature = "lang-cpp")]
+impl LanguagePartition for CppGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(self, updated_sources, removed_sources, check_fn)
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(self, updated_sources, removed_sources)
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PartitionInstance {
     #[cfg(feature = "lang-python")]
@@ -671,6 +726,8 @@ enum PartitionInstance {
     Bash(Box<BashGraphBuilder>),
     #[cfg(feature = "lang-c")]
     C(Box<CGraphBuilder>),
+    #[cfg(feature = "lang-cpp")]
+    Cpp(Box<CppGraphBuilder>),
 }
 
 impl LanguagePartition for PartitionInstance {
@@ -692,6 +749,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Bash(b) => LanguagePartition::graph(b.as_ref()),
             #[cfg(feature = "lang-c")]
             Self::C(b) => LanguagePartition::graph(b.as_ref()),
+            #[cfg(feature = "lang-cpp")]
+            Self::Cpp(b) => LanguagePartition::graph(b.as_ref()),
         }
     }
 
@@ -779,6 +838,15 @@ impl LanguagePartition for PartitionInstance {
                 removed_manifests,
                 check_fn,
             ),
+            #[cfg(feature = "lang-cpp")]
+            Self::Cpp(b) => LanguagePartition::apply_changes_with_staged_check(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
         }
     }
 
@@ -854,6 +922,14 @@ impl LanguagePartition for PartitionInstance {
                 updated_manifests,
                 removed_manifests,
             ),
+            #[cfg(feature = "lang-cpp")]
+            Self::Cpp(b) => LanguagePartition::apply_changes_partition(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
         }
     }
 
@@ -877,15 +953,18 @@ impl LanguagePartition for PartitionInstance {
             Self::Bash(b) => LanguagePartition::export_cache_entries(b.as_ref()),
             #[cfg(feature = "lang-c")]
             Self::C(b) => LanguagePartition::export_cache_entries(b.as_ref()),
+            #[cfg(feature = "lang-cpp")]
+            Self::Cpp(b) => LanguagePartition::export_cache_entries(b.as_ref()),
         }
     }
 }
 
-fn build_partition_from_sources_with_c_rejected(
+fn build_partition_from_sources_with_cc_rejected(
     kind: PartitionKind,
     sources: &BTreeMap<String, Vec<u8>>,
     all_manifests: &BTreeMap<String, Vec<u8>>,
     c_rejected_header_paths: &BTreeSet<String>,
+    cpp_rejected_header_paths: &BTreeSet<String>,
 ) -> Result<Option<PartitionInstance>, IrInvariantError> {
     if sources.is_empty() {
         return Ok(None);
@@ -1009,6 +1088,26 @@ fn build_partition_from_sources_with_c_rejected(
             #[cfg(not(feature = "lang-c"))]
             {
                 let _ = (all_manifests, c_rejected_header_paths);
+                Ok(None)
+            }
+        }
+        PartitionKind::Cpp => {
+            #[cfg(feature = "lang-cpp")]
+            {
+                let _ = all_manifests;
+                let builder = CppGraphBuilder::build_from_sources_with_rejected_headers(
+                    sources,
+                    cpp_rejected_header_paths,
+                );
+                if builder.graph().files.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PartitionInstance::Cpp(Box::new(builder))))
+                }
+            }
+            #[cfg(not(feature = "lang-cpp"))]
+            {
+                let _ = (all_manifests, cpp_rejected_header_paths);
                 Ok(None)
             }
         }
@@ -1198,6 +1297,27 @@ fn hydrate_partition_from_entries(
                 ))
             }
         }
+        PartitionKind::Cpp => {
+            #[cfg(feature = "lang-cpp")]
+            {
+                let _ = all_manifests;
+                Ok(Some(PartitionInstance::Cpp(Box::new(
+                    CppGraphBuilder::from_hydrated_entries(
+                        entries,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-cpp"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached cpp entries present while lang-cpp is disabled".to_string(),
+                ))
+            }
+        }
     }
 }
 
@@ -1208,6 +1328,8 @@ pub struct WorkspaceGraphBuilder {
     slots: [Option<PartitionInstance>; PARTITION_SLOTS],
     c_rejected_header_paths: BTreeSet<String>,
     c_rejected_inventory_known: bool,
+    cpp_rejected_header_paths: BTreeSet<String>,
+    cpp_rejected_inventory_known: bool,
     last_apply_fast_delta_outcome: FastDeltaOutcome,
 }
 
@@ -1986,6 +2108,20 @@ impl WorkspaceGraphBuilder {
         manifests: &BTreeMap<String, Vec<u8>>,
         c_rejected_header_paths: &BTreeSet<String>,
     ) -> Result<Self, IrInvariantError> {
+        Self::build_full_from_map_with_manifests_and_cc_rejected_headers(
+            sources,
+            manifests,
+            c_rejected_header_paths,
+            &BTreeSet::new(),
+        )
+    }
+
+    pub(crate) fn build_full_from_map_with_manifests_and_cc_rejected_headers(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        c_rejected_header_paths: &BTreeSet<String>,
+        cpp_rejected_header_paths: &BTreeSet<String>,
+    ) -> Result<Self, IrInvariantError> {
         let mut norm_manifests = BTreeMap::new();
         for (rel, bytes) in manifests {
             norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
@@ -1999,6 +2135,7 @@ impl WorkspaceGraphBuilder {
             }
         }
 
+        #[allow(unused_mut)]
         let mut norm_c_rejected = BTreeSet::new();
         #[cfg(feature = "lang-c")]
         {
@@ -2023,14 +2160,40 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-c"))]
         let _ = c_rejected_header_paths;
 
+        #[allow(unused_mut)]
+        let mut norm_cpp_rejected = BTreeSet::new();
+        #[cfg(feature = "lang-cpp")]
+        {
+            for raw_rej in cpp_rejected_header_paths {
+                let rel = normalize_ws_rel_path(raw_rej);
+                if crate::scanner::is_cpp_header_path(&rel)
+                    && !per_part_sources[PartitionKind::Cpp.slot_idx()]
+                        .get(&rel)
+                        .is_some_and(|b| crate::scanner::is_cpp_source_admitted(&rel, b))
+                {
+                    norm_cpp_rejected.insert(rel);
+                }
+            }
+            for (rel, bytes) in &per_part_sources[PartitionKind::Cpp.slot_idx()] {
+                if crate::scanner::is_cpp_header_path(rel)
+                    && !crate::scanner::is_cpp_source_admitted(rel, bytes)
+                {
+                    norm_cpp_rejected.insert(rel.clone());
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-cpp"))]
+        let _ = cpp_rejected_header_paths;
+
         let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
-            slots[idx] = build_partition_from_sources_with_c_rejected(
+            slots[idx] = build_partition_from_sources_with_cc_rejected(
                 kind,
                 &per_part_sources[idx],
                 &norm_manifests,
                 &norm_c_rejected,
+                &norm_cpp_rejected,
             )?;
         }
 
@@ -2048,6 +2211,8 @@ impl WorkspaceGraphBuilder {
             slots,
             c_rejected_header_paths: norm_c_rejected,
             c_rejected_inventory_known: true,
+            cpp_rejected_header_paths: norm_cpp_rejected,
+            cpp_rejected_inventory_known: true,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -2056,6 +2221,7 @@ impl WorkspaceGraphBuilder {
         let mut sources = BTreeMap::new();
         let mut manifests = BTreeMap::new();
         let mut c_rejected_header_paths = BTreeSet::new();
+        let mut cpp_rejected_header_paths = BTreeSet::new();
         #[allow(clippy::too_many_arguments)]
         fn walk(
             base: &Path,
@@ -2064,9 +2230,11 @@ impl WorkspaceGraphBuilder {
             suppress_java: bool,
             suppress_csharp: bool,
             suppress_c: bool,
+            suppress_cpp: bool,
             sources: &mut BTreeMap<String, Vec<u8>>,
             manifests: &mut BTreeMap<String, Vec<u8>>,
             c_rejected_header_paths: &mut BTreeSet<String>,
+            cpp_rejected_header_paths: &mut BTreeSet<String>,
         ) -> Result<(), std::io::Error> {
             let dir_has_go_mod = cfg!(feature = "lang-go") && dir.join("go.mod").is_file();
             let dir_has_csproj = cfg!(feature = "lang-csharp")
@@ -2097,6 +2265,7 @@ impl WorkspaceGraphBuilder {
                         let child_suppress_csharp = suppress_csharp
                             || (dir_has_csproj && matches!(nstr.as_ref(), "bin" | "obj"));
                         let child_suppress_c = suppress_c || nstr.starts_with("cmake-build-");
+                        let child_suppress_cpp = suppress_cpp || nstr.starts_with("cmake-build-");
                         walk(
                             base,
                             &p,
@@ -2104,9 +2273,11 @@ impl WorkspaceGraphBuilder {
                             child_suppress_java,
                             child_suppress_csharp,
                             child_suppress_c,
+                            child_suppress_cpp,
                             sources,
                             manifests,
                             c_rejected_header_paths,
+                            cpp_rejected_header_paths,
                         )?;
                     }
                 } else if p.is_file() {
@@ -2139,6 +2310,10 @@ impl WorkspaceGraphBuilder {
                         if suppress_c && pk == PartitionKind::C {
                             continue;
                         }
+                        #[cfg(feature = "lang-cpp")]
+                        if suppress_cpp && pk == PartitionKind::Cpp {
+                            continue;
+                        }
                         let bytes = std::fs::read(&p)?;
                         if pk == PartitionKind::Bash
                             && !crate::scanner::is_bash_source_admitted(&rel, &bytes)
@@ -2150,6 +2325,14 @@ impl WorkspaceGraphBuilder {
                         {
                             if crate::scanner::is_c_header_path(&rel) {
                                 c_rejected_header_paths.insert(rel);
+                            }
+                            continue;
+                        }
+                        if pk == PartitionKind::Cpp
+                            && !crate::scanner::is_cpp_source_admitted(&rel, &bytes)
+                        {
+                            if crate::scanner::is_cpp_header_path(&rel) {
+                                cpp_rejected_header_paths.insert(rel);
                             }
                             continue;
                         }
@@ -2167,14 +2350,17 @@ impl WorkspaceGraphBuilder {
             false,
             false,
             false,
+            false,
             &mut sources,
             &mut manifests,
             &mut c_rejected_header_paths,
+            &mut cpp_rejected_header_paths,
         )?;
-        Self::build_full_from_map_with_manifests_and_c_rejected_headers(
+        Self::build_full_from_map_with_manifests_and_cc_rejected_headers(
             &sources,
             &manifests,
             &c_rejected_header_paths,
+            &cpp_rejected_header_paths,
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
@@ -2192,17 +2378,19 @@ impl WorkspaceGraphBuilder {
             updated_manifests,
             removed_manifests,
             None,
+            None,
             |_| Ok(()),
         )
     }
 
-    pub(crate) fn apply_changes_with_c_rejected_headers(
+    pub(crate) fn apply_changes_with_cc_rejected_headers(
         &mut self,
         updated_sources: &BTreeMap<String, Vec<u8>>,
         removed_sources: &BTreeSet<String>,
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
         next_c_rejected_headers: Option<&BTreeSet<String>>,
+        next_cpp_rejected_headers: Option<&BTreeSet<String>>,
     ) -> Result<IncrementalUpdateReport, IrInvariantError> {
         self.apply_changes_internal(
             updated_sources,
@@ -2210,6 +2398,7 @@ impl WorkspaceGraphBuilder {
             updated_manifests,
             removed_manifests,
             next_c_rejected_headers,
+            next_cpp_rejected_headers,
             |_| Ok(()),
         )
     }
@@ -2232,6 +2421,7 @@ impl WorkspaceGraphBuilder {
             updated_manifests,
             removed_manifests,
             None,
+            None,
             post_check,
         )
     }
@@ -2244,6 +2434,7 @@ impl WorkspaceGraphBuilder {
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
         next_c_rejected_headers: Option<&BTreeSet<String>>,
+        next_cpp_rejected_headers: Option<&BTreeSet<String>>,
         post_merge_check: F,
     ) -> Result<IncrementalUpdateReport, IrInvariantError>
     where
@@ -2306,7 +2497,9 @@ impl WorkspaceGraphBuilder {
             }
         }
 
+        #[allow(unused_mut)]
         let mut next_c_rej = self.c_rejected_header_paths.clone();
+        #[allow(unused_mut)]
         let mut next_c_rej_known = self.c_rejected_inventory_known;
         #[cfg(feature = "lang-c")]
         {
@@ -2340,6 +2533,42 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-c"))]
         let _ = next_c_rejected_headers;
 
+        #[allow(unused_mut)]
+        let mut next_cpp_rej = self.cpp_rejected_header_paths.clone();
+        #[allow(unused_mut)]
+        let mut next_cpp_rej_known = self.cpp_rejected_inventory_known;
+        #[cfg(feature = "lang-cpp")]
+        {
+            let cpp_idx = PartitionKind::Cpp.slot_idx();
+            if let Some(explicit) = next_cpp_rejected_headers {
+                next_cpp_rej.clear();
+                for raw_r in explicit {
+                    let r = normalize_ws_rel_path(raw_r);
+                    if crate::scanner::is_cpp_header_path(&r)
+                        && !upd_sources[cpp_idx]
+                            .get(&r)
+                            .is_some_and(|b| crate::scanner::is_cpp_source_admitted(&r, b))
+                    {
+                        next_cpp_rej.insert(r);
+                    }
+                }
+                next_cpp_rej_known = true;
+            } else {
+                for rem_p in &rem_sources[cpp_idx] {
+                    next_cpp_rej.remove(rem_p);
+                }
+                for (upd_p, bytes) in &upd_sources[cpp_idx] {
+                    if crate::scanner::is_cpp_source_admitted(upd_p, bytes) {
+                        next_cpp_rej.remove(upd_p);
+                    } else if crate::scanner::is_cpp_header_path(upd_p) {
+                        next_cpp_rej.insert(upd_p.clone());
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-cpp"))]
+        let _ = next_cpp_rejected_headers;
+
         let mut changed = [false; PARTITION_SLOTS];
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
@@ -2364,6 +2593,25 @@ impl WorkspaceGraphBuilder {
             if let Some(PartitionInstance::C(ref c_builder)) = self.slots[c_idx] {
                 if c_builder.known_rejected_headers() != &next_c_rej {
                     changed[c_idx] = true;
+                }
+            }
+        }
+        #[cfg(feature = "lang-cpp")]
+        {
+            let cpp_idx = PartitionKind::Cpp.slot_idx();
+            if !next_cpp_rej_known
+                && self.slots[cpp_idx].is_none()
+                && upd_sources[cpp_idx]
+                    .iter()
+                    .any(|(r, b)| crate::scanner::is_cpp_source_admitted(r, b))
+            {
+                return Err(IrInvariantError::DanglingEdgeSource {
+                    src: "cannot create C++ partition via delta-only apply_changes on hydrated workspace with unknown C++ rejected-header inventory".to_string(),
+                });
+            }
+            if let Some(PartitionInstance::Cpp(ref cpp_builder)) = self.slots[cpp_idx] {
+                if cpp_builder.known_rejected_headers() != &next_cpp_rej {
+                    changed[cpp_idx] = true;
                 }
             }
         }
@@ -2440,6 +2688,25 @@ impl WorkspaceGraphBuilder {
                                 },
                             )?
                         }
+                        #[cfg(feature = "lang-cpp")]
+                        (PartitionKind::Cpp, PartitionInstance::Cpp(ref mut cppb)) => {
+                            cppb.apply_changes_with_rejected_headers(
+                                &upd_sources[target_idx],
+                                &rem_sources[target_idx],
+                                Some(&next_cpp_rej),
+                                |g, rep| {
+                                    stage_and_verify_single_partition_delta(
+                                        ws_graph,
+                                        target_kind.waiter_ns(),
+                                        g,
+                                        rep,
+                                        &other_parts,
+                                        post_merge_check,
+                                        outcome_slot,
+                                    )
+                                },
+                            )?
+                        }
                         (_, other_b) => other_b.apply_changes_with_staged_check(
                             &upd_sources[target_idx],
                             &rem_sources[target_idx],
@@ -2474,6 +2741,8 @@ impl WorkspaceGraphBuilder {
                 }
                 self.c_rejected_header_paths = next_c_rej;
                 self.c_rejected_inventory_known = next_c_rej_known;
+                self.cpp_rejected_header_paths = next_cpp_rej;
+                self.cpp_rejected_inventory_known = next_cpp_rej_known;
                 return Ok(combined);
             }
         }
@@ -2495,6 +2764,15 @@ impl WorkspaceGraphBuilder {
                                 |_, _| Ok(()),
                             )?
                         }
+                        #[cfg(feature = "lang-cpp")]
+                        (PartitionKind::Cpp, PartitionInstance::Cpp(ref mut cppb)) => {
+                            cppb.apply_changes_with_rejected_headers(
+                                &upd_sources[idx],
+                                &rem_sources[idx],
+                                Some(&next_cpp_rej),
+                                |_, _| Ok(()),
+                            )?
+                        }
                         (_, other_b) => other_b.apply_changes_partition(
                             &upd_sources[idx],
                             &rem_sources[idx],
@@ -2507,11 +2785,12 @@ impl WorkspaceGraphBuilder {
                         next_slots[idx] = Some(b);
                     }
                 } else if has_enabled_upd[idx] {
-                    if let Some(b) = build_partition_from_sources_with_c_rejected(
+                    if let Some(b) = build_partition_from_sources_with_cc_rejected(
                         kind,
                         &upd_sources[idx],
                         next_manifests_ref,
                         &next_c_rej,
+                        &next_cpp_rej,
                     )? {
                         let n = b.graph().files.len() as u64;
                         combined.parsed_file_count += n;
@@ -2567,6 +2846,8 @@ impl WorkspaceGraphBuilder {
         }
         self.c_rejected_header_paths = next_c_rej;
         self.c_rejected_inventory_known = next_c_rej_known;
+        self.cpp_rejected_header_paths = next_cpp_rej;
+        self.cpp_rejected_inventory_known = next_cpp_rej_known;
         for (idx, next) in next_slots.into_iter().enumerate() {
             if changed[idx] {
                 self.slots[idx] = next;
@@ -2659,12 +2940,29 @@ impl WorkspaceGraphBuilder {
             }
         };
 
+        let (cpp_rejected_header_paths, cpp_rejected_inventory_known) = {
+            #[cfg(feature = "lang-cpp")]
+            {
+                if let Some(PartitionInstance::Cpp(ref cppb)) = slots[PartitionKind::Cpp.slot_idx()]
+                {
+                    (cppb.known_rejected_headers().clone(), true)
+                } else {
+                    (BTreeSet::new(), false)
+                }
+            }
+            #[cfg(not(feature = "lang-cpp"))]
+            {
+                (BTreeSet::new(), true)
+            }
+        };
         Ok(Self {
             graph,
             manifests: norm_manifests,
             slots,
             c_rejected_header_paths,
             c_rejected_inventory_known,
+            cpp_rejected_header_paths,
+            cpp_rejected_inventory_known,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -2722,6 +3020,7 @@ mod tests {
                 &BTreeSet::new(),
                 &upd_manifests,
                 &BTreeSet::new(),
+                None,
                 None,
                 |_| {
                     Err(IrInvariantError::DanglingEdgeSource {

@@ -7,6 +7,7 @@
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-c",
+    feature = "lang-cpp",
     feature = "lang-bash"
 ))]
 pub mod ast_v2;
@@ -19,6 +20,10 @@ pub mod c_ir;
 #[cfg(feature = "lang-c")]
 pub mod c_lang;
 pub mod cc_preproc;
+#[cfg(feature = "lang-cpp")]
+pub mod cpp_ir;
+#[cfg(feature = "lang-cpp")]
+pub mod cpp_lang;
 pub mod csr;
 #[cfg(feature = "lang-csharp")]
 pub mod csharp_ir;
@@ -46,6 +51,7 @@ pub mod mmap_view;
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-c",
+    feature = "lang-cpp",
     feature = "lang-bash"
 ))]
 pub mod publish;
@@ -72,6 +78,7 @@ pub mod unified;
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-c",
+    feature = "lang-cpp",
     feature = "lang-bash"
 ))]
 pub mod workspace_ir;
@@ -107,6 +114,7 @@ pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-c",
+    feature = "lang-cpp",
     feature = "lang-bash"
 ))]
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
@@ -115,6 +123,8 @@ pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, 
 pub use bash_ir::BashGraphBuilder;
 #[cfg(feature = "lang-c")]
 pub use c_ir::CGraphBuilder;
+#[cfg(feature = "lang-cpp")]
+pub use cpp_ir::CppGraphBuilder;
 #[cfg(feature = "lang-csharp")]
 pub use csharp_ir::CSharpGraphBuilder;
 #[cfg(feature = "lang-go")]
@@ -143,6 +153,7 @@ pub use unified::UnifiedSymbolResolver;
     feature = "lang-java",
     feature = "lang-csharp",
     feature = "lang-c",
+    feature = "lang-cpp",
     feature = "lang-bash"
 ))]
 pub use workspace_ir::WorkspaceGraphBuilder;

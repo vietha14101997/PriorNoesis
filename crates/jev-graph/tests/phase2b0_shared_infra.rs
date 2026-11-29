@@ -417,6 +417,9 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
         if cfg!(feature = "lang-c") {
             expected_map.insert("c", 1u32);
         }
+        if cfg!(feature = "lang-cpp") {
+            expected_map.insert("cpp", 1u32);
+        }
         if cfg!(feature = "lang-csharp") {
             expected_map.insert("csharp", 1u32);
         }
@@ -787,9 +790,10 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
                 | LanguageId::Java
                 | LanguageId::CSharp
                 | LanguageId::C
+                | LanguageId::Cpp
                 | LanguageId::Bash
         ) {
-            // Checkpoint 2B.1 promoted Go, Phase 2B.2 promoted Java, Phase 2B.3 CS-B promoted C#, Phase 2B.4 promoted Bash, and Phase 2B.5-C promoted C to Implemented while keeping C++ pending.
+            // Checkpoint 2B.1 promoted Go, Phase 2B.2 promoted Java, Phase 2B.3 CS-B promoted C#, Phase 2B.4 promoted Bash, Phase 2B.5-C promoted C, and Phase 2B.5-CPP promoted C++ to Implemented.
             assert_eq!(d.support_status, LanguageSupportStatus::Implemented);
             assert!(d.is_active_implemented());
             assert_eq!(d.grammar_epoch, Some(1));
@@ -803,12 +807,13 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         }
     }
 
-    assert_ne!(compiled_grammars_mask(), enabled_implemented_langs_mask());
+    assert_eq!(compiled_grammars_mask(), enabled_implemented_langs_mask());
     let expected_impl_mask = enabled_tier1a_langs_mask()
         | jev_graph::scanner::LANG_MASK_GO
         | jev_graph::scanner::LANG_MASK_JAVA
         | jev_graph::scanner::LANG_MASK_CSHARP
         | jev_graph::scanner::LANG_MASK_C
+        | jev_graph::scanner::LANG_MASK_CPP
         | jev_graph::scanner::LANG_MASK_BASH;
     assert_eq!(enabled_implemented_langs_mask(), expected_impl_mask);
     assert_eq!(
@@ -816,6 +821,7 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         vec![
             "bash",
             "c",
+            "cpp",
             "csharp",
             "go",
             "java",
@@ -826,14 +832,17 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         ]
     );
 
-    // Mixed workspace with pending Tier 1B sources & manifests must produce identical Tier 1A snapshot, GraphIr & CSR
+    // Mixed workspace with C++ sources under Tier 1A-only scan mask must produce identical Tier 1A snapshot
     let tmp = TempDir::new().unwrap();
     let ws_a = tmp.path().join("ws_a");
     let ws_b = tmp.path().join("ws_b");
+    let ws_unimpl = tmp.path().join("ws_unimpl");
     seed_tier1a_worktree(&ws_a);
     seed_tier1a_worktree(&ws_b);
+    seed_tier1a_worktree(&ws_unimpl);
 
     fs::write(ws_b.join("lib.hpp"), "int cpp_fn();\n").unwrap();
+    fs::write(ws_unimpl.join("lib.kt"), "fun ktFn(): Int = 1\n").unwrap();
 
     let tier1a_only_opts = ScanOptions {
         enabled_langs_mask: enabled_tier1a_langs_mask(),
@@ -846,8 +855,8 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     assert_eq!(snap_a.digest.dirty_sig, snap_b.digest.dirty_sig);
 
     let g_a = WorkspaceGraphBuilder::build_full_from_dir(&ws_a).unwrap().into_graph();
-    let g_b = WorkspaceGraphBuilder::build_full_from_dir(&ws_b).unwrap().into_graph();
-    assert_eq!(g_a, g_b);
+    let g_unimpl = WorkspaceGraphBuilder::build_full_from_dir(&ws_unimpl).unwrap().into_graph();
+    assert_eq!(g_a, g_unimpl);
 
     assert_eq!(ScanOptions::default().enabled_langs_mask, expected_impl_mask);
     assert_eq!(
@@ -872,6 +881,6 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     );
     assert_eq!(
         UnifiedSymbolResolver::expected_ast_v2_lang_for_path("lib.hpp"),
-        None
+        Some("cpp")
     );
 }

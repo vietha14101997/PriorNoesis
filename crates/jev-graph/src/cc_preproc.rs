@@ -362,7 +362,7 @@ pub fn is_pragma_once(directive_text: &str, arg_text: &str) -> bool {
 /// Returns `None` if `#ifdef` is used, if `#else`/`#elif`/`#elifdef` is present, if other top-level
 /// non-comment items exist, if `#define GUARD` has a non-empty value or parameters, or if `GUARD`
 /// is referenced anywhere else inside the guard body.
-#[cfg(feature = "lang-c")]
+#[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
 pub fn detect_canonical_include_guard(root: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
     let mut cursor = root.walk();
     let mut top_non_comments = Vec::new();
@@ -444,7 +444,7 @@ pub fn detect_canonical_include_guard(root: tree_sitter::Node<'_>, source: &[u8]
     Some(guard_name)
 }
 
-#[cfg(feature = "lang-c")]
+#[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
 fn subtree_references_ident(root: tree_sitter::Node<'_>, source: &[u8], target: &str) -> bool {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
@@ -464,4 +464,291 @@ fn subtree_references_ident(root: tree_sitter::Node<'_>, source: &[u8], target: 
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Phase 2B.5-CPP: C++-specific path admission & lexical screening.
+// Kept strictly independent of `screen_c_lexical` / `is_c_source_admitted`.
+// ---------------------------------------------------------------------------
+
+pub const CPP_ADMISSION_RULE_VER: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CppLexicalScreenResult {
+    pub admitted_ok: bool,
+    pub has_line_continuation: bool,
+    pub has_trigraph_or_digraph: bool,
+    pub has_unterminated_or_malformed_literal: bool,
+}
+
+#[inline]
+pub fn is_cpp_header_path(rel_path: &str) -> bool {
+    let fname = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    (fname.len() > 4 && fname.ends_with(".hpp"))
+        || (fname.len() > 3 && fname.ends_with(".hh"))
+        || (fname.len() > 4 && fname.ends_with(".hxx"))
+}
+
+#[inline]
+pub fn is_cpp_source_path(rel_path: &str) -> bool {
+    let fname = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    (fname.len() > 4 && fname.ends_with(".cpp"))
+        || (fname.len() > 3 && fname.ends_with(".cc"))
+        || (fname.len() > 4 && fname.ends_with(".cxx"))
+}
+
+#[inline]
+pub fn is_cpp_candidate_path(rel_path: &str) -> bool {
+    is_cpp_source_path(rel_path) || is_cpp_header_path(rel_path)
+}
+
+#[inline]
+fn is_valid_cpp_raw_delim_char(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b) && !matches!(b, b'(' | b')' | b'\\')
+}
+
+/// Deterministic C++ lexical screen for `.cpp`/`.cc`/`.cxx`/`.hpp`/`.hh`/`.hxx` sources.
+/// Returns `None` if bytes contain UTF-8 BOM, NUL bytes, or invalid UTF-8.
+/// Recognizes C++14 numeric digit separators and raw string literals (`D-CPP-LEX`)
+/// without interpreting literal contents as directives or tokens; fails closed on malformed boundaries.
+pub fn screen_cpp_lexical(bytes: &[u8]) -> Option<CppLexicalScreenResult> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.contains(&0u8) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let raw = text.as_bytes();
+
+    let mut has_line_continuation = false;
+    let mut has_trigraph_or_digraph = false;
+    let mut has_malformed = false;
+    let mut admitted_ok = true;
+
+    // Phase 1/2: trigraphs & physical line continuations (`\` + optional ws + `\r?\n`).
+    let mut spliced = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if i + 2 < raw.len()
+            && raw[i] == b'?'
+            && raw[i + 1] == b'?'
+            && matches!(
+                raw[i + 2],
+                b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-'
+            )
+        {
+            has_trigraph_or_digraph = true;
+            admitted_ok = false;
+        }
+        if raw[i] == b'\\' {
+            let mut j = i + 1;
+            let mut ws_after_slash = false;
+            while j < raw.len() && matches!(raw[j], b' ' | b'\t') {
+                ws_after_slash = true;
+                j += 1;
+            }
+            if j < raw.len() && raw[j] == b'\r' && j + 1 < raw.len() && raw[j + 1] == b'\n' {
+                has_line_continuation = true;
+                if ws_after_slash {
+                    admitted_ok = false;
+                }
+                i = j + 2;
+                continue;
+            } else if j < raw.len() && raw[j] == b'\n' {
+                has_line_continuation = true;
+                if ws_after_slash {
+                    admitted_ok = false;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        spliced.push(raw[i]);
+        i += 1;
+    }
+
+    // Phase 3: comments, raw strings, normal/char literals, numeric digit separators, digraphs.
+    let s = &spliced;
+    let mut k = 0usize;
+    while k < s.len() {
+        let b = s[k];
+        if b.is_ascii_whitespace() {
+            k += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'/' && k + 1 < s.len() && s[k + 1] == b'/' {
+            k += 2;
+            while k < s.len() && s[k] != b'\n' {
+                k += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if b == b'/' && k + 1 < s.len() && s[k + 1] == b'*' {
+            k += 2;
+            let mut closed = false;
+            while k + 1 < s.len() {
+                if s[k] == b'*' && s[k + 1] == b'/' {
+                    k += 2;
+                    closed = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !closed {
+                has_malformed = true;
+                admitted_ok = false;
+                break;
+            }
+            continue;
+        }
+        // Numeric literal with optional C++14 `'` digit separators
+        if b.is_ascii_digit() || (b == b'.' && k + 1 < s.len() && s[k + 1].is_ascii_digit()) {
+            let mut prev_digit = b.is_ascii_alphanumeric();
+            k += 1;
+            while k < s.len() {
+                let c = s[k];
+                if c == b'\'' {
+                    if !prev_digit || k + 1 >= s.len() || !s[k + 1].is_ascii_alphanumeric() {
+                        has_malformed = true;
+                        admitted_ok = false;
+                        break;
+                    }
+                    prev_digit = false;
+                    k += 1;
+                    continue;
+                }
+                if c.is_ascii_alphanumeric() || c == b'.' {
+                    prev_digit = c.is_ascii_alphanumeric();
+                    k += 1;
+                    continue;
+                }
+                if matches!(c, b'+' | b'-')
+                    && k > 0
+                    && matches!(s[k - 1], b'e' | b'E' | b'p' | b'P')
+                {
+                    prev_digit = false;
+                    k += 1;
+                    continue;
+                }
+                break;
+            }
+            if !admitted_ok {
+                break;
+            }
+            continue;
+        }
+        // Identifiers & raw string literal prefixes (`R"d(...)d"`, `u8R"..."`, `uR"..."`, `UR"..."`, `LR"..."`)
+        if is_ident_start(b) {
+            let start = k;
+            k += 1;
+            while k < s.len() && is_ident_continue(s[k]) {
+                k += 1;
+            }
+            let ident = std::str::from_utf8(&s[start..k]).unwrap_or("");
+            if k < s.len()
+                && s[k] == b'"'
+                && matches!(ident, "R" | "u8R" | "uR" | "UR" | "LR")
+            {
+                // Scan delimiter `d-char-seq` up to `(` (max 16 bytes)
+                k += 1;
+                let delim_start = k;
+                let mut found_open_paren = false;
+                while k < s.len() {
+                    if s[k] == b'(' {
+                        found_open_paren = true;
+                        break;
+                    }
+                    if !is_valid_cpp_raw_delim_char(s[k]) || (k - delim_start) >= 16 {
+                        break;
+                    }
+                    k += 1;
+                }
+                if !found_open_paren {
+                    has_malformed = true;
+                    admitted_ok = false;
+                    break;
+                }
+                let delim = &s[delim_start..k];
+                k += 1; // consume '('
+                let mut closed = false;
+                while k < s.len() {
+                    if s[k] == b')'
+                        && k + 1 + delim.len() < s.len()
+                        && &s[k + 1..k + 1 + delim.len()] == delim
+                        && s[k + 1 + delim.len()] == b'"'
+                    {
+                        k = k + 1 + delim.len() + 1;
+                        closed = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !closed {
+                    has_malformed = true;
+                    admitted_ok = false;
+                    break;
+                }
+            }
+            continue;
+        }
+        // String or char literal
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            k += 1;
+            let mut closed = false;
+            while k < s.len() {
+                if s[k] == b'\\' {
+                    if k + 1 >= s.len() {
+                        break;
+                    }
+                    k += 2;
+                    continue;
+                }
+                if s[k] == b'\n' || s[k] == b'\r' {
+                    break;
+                }
+                if s[k] == quote {
+                    k += 1;
+                    closed = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !closed {
+                has_malformed = true;
+                admitted_ok = false;
+                break;
+            }
+            continue;
+        }
+        // Digraphs outside comments/strings
+        if k + 1 < s.len()
+            && ((s[k] == b'<' && (s[k + 1] == b':' || s[k + 1] == b'%'))
+                || (s[k] == b':' && s[k + 1] == b'>')
+                || (s[k] == b'%' && (s[k + 1] == b'>' || s[k + 1] == b':')))
+        {
+            has_trigraph_or_digraph = true;
+            admitted_ok = false;
+            k += 2;
+            continue;
+        }
+        k += 1;
+    }
+
+    Some(CppLexicalScreenResult {
+        admitted_ok,
+        has_line_continuation,
+        has_trigraph_or_digraph,
+        has_unterminated_or_malformed_literal: has_malformed,
+    })
+}
+
+/// Deterministic C++ source admission predicate (`D-CC-1` H1-strict):
+/// - Lowercase `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` admitted iff `screen_cpp_lexical` passes.
+/// - Never admits `.c` or `.h`.
+pub fn is_cpp_source_admitted(rel_path: &str, bytes: &[u8]) -> bool {
+    if !is_cpp_candidate_path(rel_path) {
+        return false;
+    }
+    screen_cpp_lexical(bytes).is_some_and(|r| r.admitted_ok)
 }
