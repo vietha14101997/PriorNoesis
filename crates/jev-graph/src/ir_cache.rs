@@ -4961,5 +4961,185 @@ public partial class Coll { public void M(out int x) { x = 0; } }
             assert_eq!(rst, 1);
         }
     }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_residual_r02_r03_post_hydration_five_way_equality() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        fs::create_dir_all(ws.join("A")).unwrap();
+        fs::create_dir_all(ws.join("B")).unwrap();
+        fs::create_dir_all(ws.join("C")).unwrap();
+
+        fs::write(
+            ws.join("A/A.csproj"),
+            b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../B/B.csproj\" /><ProjectReference Include=\"../C/C.csproj\" /></ItemGroup></Project>\n",
+        )
+        .unwrap();
+        fs::write(ws.join("B/B.csproj"), b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n").unwrap();
+        fs::write(ws.join("C/C.csproj"), b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n").unwrap();
+
+        fs::write(
+            ws.join("B/B.cs"),
+            b"namespace N { public class Helper { public static void Go() {} } }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("C/C.cs"),
+            b"namespace Other { public class Dummy {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("A/A.cs"),
+            br#"using N;
+namespace App;
+public class BaseConv {
+    public void PickC(char x) {}
+    public void PickU(ulong x) {}
+    public void LongU(long x) {}
+    public void Neg(long x) {}
+}
+public class DerConv : BaseConv {
+    public void PickC(int x) {}
+    public void PickU(long x) {}
+    public void LongU(ulong x) {}
+    public void Neg(int x) {}
+    public void Run(char ch, long lv) {
+        Helper.Go();
+        PickC(ch);
+        PickU(4294967296U);
+        LongU(lv);
+        Neg(-2147483648);
+        Neg(-1U);
+    }
+}
+public class RelBlocked {
+    public void Run() { MissingRel(); }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("A/RelNs.cs"),
+            b"namespace P {\n    using N;\n    public class Rel { public void Run() { Helper.Go(); } }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("A/RelFs.cs"),
+            b"namespace P;\nusing N;\npublic class RelFs { public void Run() { Helper.Go(); } }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("A/GlobFs.cs"),
+            b"namespace P;\nusing global::N;\npublic class GlobFs { public void Run() { Helper.Go(); } }\n",
+        )
+        .unwrap();
+
+        let p1 = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: crate::scanner::LANG_MASK_CSHARP,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+
+        let cold_before = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            &layout.worktree_id,
+            crate::scanner::LANG_MASK_CSHARP,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        crate::csharp_lang::reset_csharp_thread_parse_stats();
+        let (hyd_opt, _, out, rst) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert_eq!(out, CacheLoadOutcome::Hit);
+        assert_eq!(rst, 0);
+        assert_eq!(crate::csharp_lang::csharp_thread_parse_stats().file_parse_calls, 0);
+        let mut hyd = hyd_opt.unwrap();
+        assert_eq!(hyd.graph(), cold_before.graph(), "Cold == Cache-Hydrated");
+
+        // Verify post-hydration R02 & R03 residual controls with exact physical canonical keys
+        let ir0 = hyd.graph();
+        let b_go = ir0.nodes.keys().find(|k| k.starts_with("B/B.cs::N.Helper.Go#method#")).unwrap().clone();
+        let der_run = ir0.nodes.keys().find(|k| k.starts_with("A/A.cs::App.DerConv.Run#method#")).unwrap().clone();
+        let der_pick_c = ir0.nodes.keys().find(|k| k.starts_with("A/A.cs::App.DerConv.PickC#method#")).unwrap().clone();
+        let base_pick_u = ir0.nodes.keys().find(|k| k.starts_with("A/A.cs::App.BaseConv.PickU#method#")).unwrap().clone();
+        let der_neg = ir0.nodes.keys().find(|k| k.starts_with("A/A.cs::App.DerConv.Neg#method#")).unwrap().clone();
+        let base_long_u = ir0.nodes.keys().find(|k| k.starts_with("A/A.cs::App.BaseConv.LongU#method#")).unwrap().clone();
+        let glob_run = ir0.nodes.keys().find(|k| k.starts_with("A/GlobFs.cs::P.GlobFs.Run#method#")).unwrap().clone();
+        let rel_ns_run = ir0.nodes.keys().find(|k| k.starts_with("A/RelNs.cs::P.Rel.Run#method#")).unwrap().clone();
+        let rel_fs_run = ir0.nodes.keys().find(|k| k.starts_with("A/RelFs.cs::P.RelFs.Run#method#")).unwrap().clone();
+
+        assert!(ir0.edges.iter().any(|e| {
+            e.relation == crate::RelationKind::Calls
+                && e.src == der_run
+                && e.dst == b_go
+                && e.confidence == crate::Confidence::Extracted
+                && e.provenance.site_line == 15
+        }));
+        assert!(ir0.edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == der_run && e.dst == der_pick_c));
+        assert!(ir0.edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == der_run && e.dst == base_pick_u));
+        assert!(ir0.edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == der_run && e.dst == der_neg));
+        assert!(!ir0.edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == der_run && e.dst == base_long_u));
+        assert!(ir0.edges.iter().any(|e| {
+            e.relation == crate::RelationKind::Calls
+                && e.src == glob_run
+                && e.dst == b_go
+                && e.confidence == crate::Confidence::Extracted
+                && e.provenance.site_line == 3
+        }));
+        assert!(!ir0.edges.iter().any(|e| e.relation == crate::RelationKind::Calls && (e.src == rel_ns_run || e.src == rel_fs_run)));
+
+        // Mutation 1: C adds competing N.Helper -> AmbiguousTarget, edge removed, 5-way equality
+        let mut inc = cold_before;
+        let c_competing = b"namespace N { public class Helper { public static void Go() {} } }\n";
+        fs::write(ws.join("C/C.cs"), c_competing).unwrap();
+        let upd1 = BTreeMap::from([("C/C.cs".to_string(), c_competing.to_vec())]);
+        hyd.apply_changes(&upd1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        inc.apply_changes(&upd1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let fresh1 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh1.graph(), "Hydrated+Mutation1 == Fresh Cold1");
+        assert_eq!(inc.graph(), fresh1.graph(), "Incremental1 == Fresh Cold1");
+        assert!(!hyd.graph().edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.dst == b_go));
+        for uf in ["A/A.cs", "A/GlobFs.cs"] {
+            assert!(hyd.graph().unresolved_references.iter().any(|u| {
+                u.file == uf
+                    && matches!(&u.reason, crate::ir::UnresolvedRefReason::AmbiguousTarget { candidates }
+                        if candidates.len() == 2
+                            && candidates.iter().any(|c| c.starts_with("B/B.cs::N.Helper#class"))
+                            && candidates.iter().any(|c| c.starts_with("C/C.cs::N.Helper#class")))
+            }), "expected AmbiguousTarget with B and C candidates on {uf}");
+        }
+
+        // Mutation 2: C removes competing N.Helper -> exact B.Helper.Go restored, 5-way equality
+        let c_orig = b"namespace Other { public class Dummy {} }\n";
+        fs::write(ws.join("C/C.cs"), c_orig).unwrap();
+        let upd2 = BTreeMap::from([("C/C.cs".to_string(), c_orig.to_vec())]);
+        hyd.apply_changes(&upd2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        inc.apply_changes(&upd2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let fresh2 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh2.graph(), "Hydrated+Restore == Fresh Cold2");
+        assert_eq!(inc.graph(), fresh2.graph(), "Incremental+Restore == Fresh Cold2");
+        assert!(hyd.graph().edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == der_run && e.dst == b_go));
+        assert!(hyd.graph().edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == glob_run && e.dst == b_go));
+    }
 }
 

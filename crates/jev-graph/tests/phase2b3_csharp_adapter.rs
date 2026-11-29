@@ -2289,15 +2289,89 @@ fn p2b3_csb_c01_project_membership_unbounded_fallback_and_non_transitivity() {
 
     let g = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
     let ir = g.graph();
-    assert!(ir.edges.iter().any(|e| {
-        e.relation == RelationKind::Calls && e.src.contains("BType.UseC") && e.dst.contains("CType.Ping")
-    }));
+    // Owner Adjudication R02-ADJ-2: original B/BType.cs (`namespace NsB;\nusing NsC;`) has a relative
+    // using inside a file-scoped namespace body, so under R02 Option 2 + Option A1 it is
+    // conservatively unresolved (IncompleteScope).
+    let b_use_c = ir
+        .nodes
+        .keys()
+        .find(|k| k.starts_with("B/BType.cs::NsB.BType.UseC#method#"))
+        .unwrap()
+        .clone();
+    let c_ping = ir
+        .nodes
+        .keys()
+        .find(|k| k.starts_with("C/CType.cs::NsC.CType.Ping#method#"))
+        .unwrap()
+        .clone();
+    assert!(
+        !ir.edges
+            .iter()
+            .any(|e| e.relation == RelationKind::Calls && e.src == b_use_c && e.dst == c_ping),
+        "R02-ADJ-2: relative using inside file-scoped namespace NsB must remain conservatively unresolved"
+    );
+    assert!(
+        ir.unresolved_references.iter().any(|u| {
+            u.file == "B/BType.cs"
+                && u.enclosing_symbol.as_deref() == Some(b_use_c.as_str())
+                && matches!(u.reason, UnresolvedRefReason::UnboundName)
+        }),
+        "R02-ADJ-2: BType.UseC must record IncompleteScope"
+    );
     assert!(!ir.edges.iter().any(|e| {
         e.relation == RelationKind::Calls && e.src.contains("AType.UseBC") && e.dst.contains("CType.Ping")
     }), "D-CS-4: transitive ProjectReference A -> B -> C must NOT resolve");
     assert!(ir.edges.iter().any(|e| {
         e.relation == RelationKind::Calls && e.src.contains("O.Go") && e.dst.contains("O.M")
     }), "D-CS-1: orphan retains same-file resolution");
+
+    // R02-ADJ-2 Positive Companions (both compilation-unit using and explicit global:: using):
+    // B -> C resolves to exact CType.Ping canonical key while A -> B -> C remains non-transitive.
+    for (label, b_src, a_src) in [
+        (
+            "compilation_unit_using",
+            b"using NsC;\nnamespace NsB;\npublic class BType { public void UseC(CType c) { c.Ping(); } }\n".to_vec(),
+            b"using NsB;\nusing NsC;\nnamespace NsA;\npublic class AType { public void UseBC(BType b, CType c) { b.Ping(); c.Ping(); } }\n".to_vec(),
+        ),
+        (
+            "explicit_global_using",
+            b"namespace NsB;\nusing global::NsC;\npublic class BType { public void UseC(CType c) { c.Ping(); } }\n".to_vec(),
+            b"namespace NsA;\nusing global::NsB;\nusing global::NsC;\npublic class AType { public void UseBC(BType b, CType c) { b.Ping(); c.Ping(); } }\n".to_vec(),
+        ),
+    ] {
+        let mut comp_sources = sources.clone();
+        comp_sources.insert("B/BType.cs".to_string(), b_src);
+        comp_sources.insert("A/AType.cs".to_string(), a_src);
+        let g_comp = CSharpGraphBuilder::build_from_sources_and_manifests(&comp_sources, &manifests);
+        let ir_comp = g_comp.graph();
+        let comp_b_use_c = ir_comp
+            .nodes
+            .keys()
+            .find(|k| k.starts_with("B/BType.cs::NsB.BType.UseC#method#"))
+            .unwrap();
+        let comp_c_ping = ir_comp
+            .nodes
+            .keys()
+            .find(|k| k.starts_with("C/CType.cs::NsC.CType.Ping#method#"))
+            .unwrap();
+        let comp_a_use_bc = ir_comp
+            .nodes
+            .keys()
+            .find(|k| k.starts_with("A/AType.cs::NsA.AType.UseBC#method#"))
+            .unwrap();
+        assert!(
+            ir_comp.edges.iter().any(|e| {
+                e.relation == RelationKind::Calls && e.src == *comp_b_use_c && e.dst == *comp_c_ping
+            }),
+            "R02-ADJ-2 companion ({label}) must resolve BType.UseC -> exact CType.Ping"
+        );
+        assert!(
+            !ir_comp.edges.iter().any(|e| {
+                e.relation == RelationKind::Calls && e.src == *comp_a_use_bc && e.dst == *comp_c_ping
+            }),
+            "R02-ADJ-2 companion ({label}) D-CS-4: A -> B -> C must NOT gain transitive visibility of C"
+        );
+    }
 
     // 2. Directory.Build.props fail-closed & conservative unbounded fallback (D-CS-B3 / CS-B-C01)
     let mut db_manifests = manifests.clone();
@@ -2756,6 +2830,36 @@ public class FieldHideDer : FieldHideBase {
     b_pr.apply_changes(&BTreeMap::new(), &BTreeSet::new(), &upd_m, &BTreeSet::new()).unwrap();
     m_pr.insert("A/A.csproj".to_string(), a_pr_ref);
     assert_eq!(b_pr.graph(), CSharpGraphBuilder::build_from_sources_and_manifests(&s_pr, &m_pr).graph());
+
+    // R02-COMP-4: Positive compilation-unit companion for ProjectReference add/remove transition
+    {
+        let mut m_comp = BTreeMap::new();
+        m_comp.insert("A/A.csproj".to_string(), sdk_proj.to_vec());
+        m_comp.insert("B/B.csproj".to_string(), sdk_proj.to_vec());
+        let mut s_comp = BTreeMap::new();
+        s_comp.insert("B/B.cs".to_string(), b"namespace B; public class B { public void Ping() {} }\n".to_vec());
+        s_comp.insert("A/A.cs".to_string(), b"using B;\nnamespace A; public class A { public void Go(B b) { b.Ping(); } }\n".to_vec());
+        let mut inc_comp = CSharpGraphBuilder::build_from_sources_and_manifests(&s_comp, &m_comp);
+        assert!(!inc_comp.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+        let a_ref_bytes = b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../B/B.csproj\" /></ItemGroup></Project>\n".to_vec();
+        m_comp.insert("A/A.csproj".to_string(), a_ref_bytes.clone());
+        inc_comp
+            .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::from([("A/A.csproj".to_string(), a_ref_bytes)]), &BTreeSet::new())
+            .unwrap();
+        let cold_with_ref = CSharpGraphBuilder::build_from_sources_and_manifests(&s_comp, &m_comp);
+        assert_eq!(inc_comp.graph(), cold_with_ref.graph());
+        let a_go = inc_comp.graph().nodes.keys().find(|k| k.starts_with("A/A.cs::A.A.Go#method#")).unwrap().clone();
+        let b_ping = inc_comp.graph().nodes.keys().find(|k| k.starts_with("B/B.cs::B.B.Ping#method#")).unwrap().clone();
+        assert!(inc_comp.graph().edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == a_go && e.dst == b_ping));
+
+        m_comp.insert("A/A.csproj".to_string(), sdk_proj.to_vec());
+        inc_comp
+            .apply_changes(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::from([("A/A.csproj".to_string(), sdk_proj.to_vec())]), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(inc_comp.graph(), CSharpGraphBuilder::build_from_sources_and_manifests(&s_comp, &m_comp).graph());
+        assert!(!inc_comp.graph().edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == a_go && e.dst == b_ping));
+    }
 }
 
 #[test]
@@ -2806,6 +2910,22 @@ fn p2b3_csb_r01_strict_project_admission_and_utf8_safety() {
             }),
             "R01 negative control `{label}` must record UnsupportedBuildConfig on A/A.cs"
         );
+    }
+
+    // R02-COMP-5: Positive compilation-unit companion proving valid manifest admits exact A -> B edge
+    // so negative manifest controls above do not pass vacuously.
+    {
+        let mut m_ok = BTreeMap::new();
+        m_ok.insert("A/A.csproj".to_string(), b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../B/B.csproj\" /></ItemGroup></Project>\n".to_vec());
+        m_ok.insert("B/B.csproj".to_string(), sdk_ok.to_vec());
+        let mut s_ok = BTreeMap::new();
+        s_ok.insert("A/A.cs".to_string(), b"using B;\nnamespace A; public class App { public void Run() { Lib.Go(); } }\n".to_vec());
+        s_ok.insert("B/B.cs".to_string(), b_src.clone());
+        let g_ok = CSharpGraphBuilder::build_from_sources_and_manifests(&s_ok, &m_ok);
+        let ir_ok = g_ok.graph();
+        let app_run = ir_ok.nodes.keys().find(|k| k.starts_with("A/A.cs::A.App.Run#method#")).unwrap();
+        let lib_go = ir_ok.nodes.keys().find(|k| k.starts_with("B/B.cs::B.Lib.Go#method#")).unwrap();
+        assert!(ir_ok.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *app_run && e.dst == *lib_go));
     }
 
     // 2. Mode 1 (<Compile Remove>) & Mode 2 (<EnableDefaultCompileItems>false</EnableDefaultCompileItems> + <Compile Include>)
@@ -2932,15 +3052,40 @@ fn p2b3_csb_r02_type_lookup_uniqueness_and_precedence() {
         }));
     }
 
-    // 3. Enclosing namespace using B; takes precedence over outer using A;
+    // 3. Owner Adjudication R02-ADJ-1: Original relative `namespace App { using B; ... }` preserved
+    // byte-identically and reclassified to conservative unresolved (IncompleteScope); companion with
+    // `using global::B;` resolves uniquely to exact Types.cs::B.Helper.Execute canonical key.
     {
+        let types_cs = b"namespace A { public class Helper { public static void Execute() {} } }\nnamespace B { public class Helper { public static void Execute() {} } }\n".to_vec();
         let mut s = BTreeMap::new();
-        s.insert("Types.cs".to_string(), b"namespace A { public class Helper { public static void Execute() {} } }\nnamespace B { public class Helper { public static void Execute() {} } }\n".to_vec());
+        s.insert("Types.cs".to_string(), types_cs.clone());
         s.insert("Consumer.cs".to_string(), b"using A;\nnamespace App {\n    using B;\n    public class Consumer { public void Run() { Helper.Execute(); } }\n}\n".to_vec());
         let g = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m);
         let ir = g.graph();
-        assert!(ir.edges.iter().any(|e| {
-            e.relation == RelationKind::Calls && e.dst.starts_with("Types.cs::B.Helper.Execute#method#")
+        let cons_run = ir.nodes.keys().find(|k| k.starts_with("Consumer.cs::App.Consumer.Run#method#")).unwrap();
+        assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls));
+        assert!(ir.unresolved_references.iter().any(|u| {
+            u.file == "Consumer.cs"
+                && u.line == 4
+                && u.enclosing_symbol.as_deref() == Some(cons_run.as_str())
+                && u.raw_target == "Helper.Execute"
+                && matches!(u.reason, UnresolvedRefReason::UnboundName)
+        }));
+
+        // Positive companion with explicit `using global::B;`
+        let mut s_comp = BTreeMap::new();
+        s_comp.insert("Types.cs".to_string(), types_cs);
+        s_comp.insert("Consumer.cs".to_string(), b"using A;\nnamespace App {\n    using global::B;\n    public class Consumer { public void Run() { Helper.Execute(); } }\n}\n".to_vec());
+        let g_comp = CSharpGraphBuilder::build_from_sources_and_manifests(&s_comp, &m);
+        let ir_comp = g_comp.graph();
+        let comp_run = ir_comp.nodes.keys().find(|k| k.starts_with("Consumer.cs::App.Consumer.Run#method#")).unwrap();
+        let comp_b_exec = ir_comp.nodes.keys().find(|k| k.starts_with("Types.cs::B.Helper.Execute#method#")).unwrap();
+        let comp_a_exec = ir_comp.nodes.keys().find(|k| k.starts_with("Types.cs::A.Helper.Execute#method#")).unwrap();
+        assert!(ir_comp.edges.iter().any(|e| {
+            e.relation == RelationKind::Calls && e.src == *comp_run && e.dst == *comp_b_exec
+        }));
+        assert!(!ir_comp.edges.iter().any(|e| {
+            e.relation == RelationKind::Calls && e.dst == *comp_a_exec
         }));
     }
 
@@ -3243,7 +3388,10 @@ fn p2b3_csb_r05_incremental_invalidation_and_completeness() {
 
     let sdk = b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n".to_vec();
 
-    // 1. A -> B, C competing N.Helper addition: Incremental == Cold
+    // 1. Owner Adjudication R02-ADJ-3: Original A/A.cs (`namespace App; using N;`) preserved
+    // byte-identically as conservatively unresolved (IncompleteScope) with Incremental == Cold;
+    // plus separate positive companions (compilation-unit `using N;` and explicit `using global::N;`)
+    // verifying the 3-step lifecycle (B.Helper.Go -> AmbiguousTarget -> B.Helper.Go restored).
     {
         let mut m = BTreeMap::new();
         m.insert("A/A.csproj".to_string(), b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../B/B.csproj\" /><ProjectReference Include=\"../C/C.csproj\" /></ItemGroup></Project>".to_vec());
@@ -3254,18 +3402,65 @@ fn p2b3_csb_r05_incremental_invalidation_and_completeness() {
         s.insert("C/C.cs".to_string(), b"namespace Other; public class Dummy {}\n".to_vec());
         s.insert("A/A.cs".to_string(), b"namespace App; using N; public class A { public void Run() { Helper.Go(); } }\n".to_vec());
         let mut inc = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m);
-        assert!(inc.graph().edges.iter().any(|e| e.relation == RelationKind::Calls && e.dst.starts_with("B/B.cs::N.Helper.Go#method#")));
+        let a_run = inc.graph().nodes.keys().find(|k| k.starts_with("A/A.cs::App.A.Run#method#")).unwrap().clone();
+        assert!(!inc.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+        assert!(inc.graph().unresolved_references.iter().any(|u| {
+            u.file == "A/A.cs"
+                && u.enclosing_symbol.as_deref() == Some(a_run.as_str())
+                && matches!(u.reason, UnresolvedRefReason::UnboundName)
+        }));
 
         let c_new = b"namespace N; public class Helper { public static void Go() {} }\n".to_vec();
         let mut upd = BTreeMap::new();
         upd.insert("C/C.cs".to_string(), c_new.clone());
         inc.apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
-        s.insert("C/C.cs".to_string(), c_new);
+        s.insert("C/C.cs".to_string(), c_new.clone());
         let cold = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m);
         assert_eq!(inc.graph(), cold.graph());
-        assert!(inc.graph().unresolved_references.iter().any(|u| {
-            u.file == "A/A.cs" && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
-        }));
+        assert!(!inc.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+        // Positive companions: compilation-unit `using N;` and explicit `using global::N;`
+        for (label, a_src) in [
+            (
+                "compilation_unit_using",
+                b"using N;\nnamespace App; public class A { public void Run() { Helper.Go(); } }\n".to_vec(),
+            ),
+            (
+                "explicit_global_using",
+                b"namespace App; using global::N; public class A { public void Run() { Helper.Go(); } }\n".to_vec(),
+            ),
+        ] {
+            let mut cs = BTreeMap::new();
+            let c_orig = b"namespace Other; public class Dummy {}\n".to_vec();
+            cs.insert("B/B.cs".to_string(), b"namespace N; public class Helper { public static void Go() {} }\n".to_vec());
+            cs.insert("C/C.cs".to_string(), c_orig.clone());
+            cs.insert("A/A.cs".to_string(), a_src);
+            let mut inc_c = CSharpGraphBuilder::build_from_sources_and_manifests(&cs, &m);
+            let c_a_run = inc_c.graph().nodes.keys().find(|k| k.starts_with("A/A.cs::App.A.Run#method#")).unwrap().clone();
+            let c_b_go = inc_c.graph().nodes.keys().find(|k| k.starts_with("B/B.cs::N.Helper.Go#method#")).unwrap().clone();
+            assert!(
+                inc_c.graph().edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == c_a_run && e.dst == c_b_go),
+                "R02-ADJ-3 ({label}) initial must resolve A.Run -> exact B.Helper.Go"
+            );
+
+            // Step 2: C adds competing N.Helper -> AmbiguousTarget & edge removed
+            inc_c.apply_changes(&BTreeMap::from([("C/C.cs".to_string(), c_new.clone())]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            cs.insert("C/C.cs".to_string(), c_new.clone());
+            assert_eq!(inc_c.graph(), CSharpGraphBuilder::build_from_sources_and_manifests(&cs, &m).graph());
+            assert!(!inc_c.graph().edges.iter().any(|e| e.relation == RelationKind::Calls && e.dst == c_b_go));
+            assert!(inc_c.graph().unresolved_references.iter().any(|u| {
+                u.file == "A/A.cs" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)
+            }));
+
+            // Step 3: C removes competing N.Helper -> B.Helper.Go restored
+            inc_c.apply_changes(&BTreeMap::from([("C/C.cs".to_string(), c_orig.clone())]), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+            cs.insert("C/C.cs".to_string(), c_orig);
+            assert_eq!(inc_c.graph(), CSharpGraphBuilder::build_from_sources_and_manifests(&cs, &m).graph());
+            assert!(
+                inc_c.graph().edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == c_a_run && e.dst == c_b_go),
+                "R02-ADJ-3 ({label}) restoration must restore A.Run -> exact B.Helper.Go"
+            );
+        }
     }
 
     // 2. GlobalUsings.cs add & delete; partial-part add & delete; ProjectReference add & remove; Directory.Build.props add & remove
@@ -3323,5 +3518,312 @@ fn p2b3_csb_r05_incremental_invalidation_and_completeness() {
         s.remove("A/P2.cs");
         inc.apply_changes(&BTreeMap::new(), &BTreeSet::from(["A/P2.cs".to_string()]), &BTreeMap::new(), &BTreeSet::new()).unwrap();
         assert_eq!(inc.graph(), CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m).graph());
+    }
+}
+
+#[test]
+fn p2b3_csb_r02_residual_ultra_conservative_using_admission() {
+    use jev_graph::{CSharpGraphBuilder, RelationKind, UnresolvedRefReason};
+    use std::collections::BTreeMap;
+
+    let mut m = BTreeMap::new();
+    m.insert("App.csproj".to_string(), b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n".to_vec());
+
+    // R02-RES-1: namespace A + namespace P { using A; namespace A { ... } } -> IncompleteScope (0 Calls edges)
+    {
+        let mut s = BTreeMap::new();
+        s.insert("Types.cs".to_string(), b"namespace A { public class Helper { public static void Execute() {} } }\n".to_vec());
+        s.insert("Consumer.cs".to_string(), b"namespace P {\n    using A;\n    namespace A { public class Helper { public static void Execute() {} } }\n    public class Consumer { public void Run() { Helper.Execute(); } }\n}\n".to_vec());
+        let g = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m);
+        let ir = g.graph();
+        let cons_run = ir.nodes.keys().find(|k| k.starts_with("Consumer.cs::P.Consumer.Run#method#")).unwrap();
+        assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls));
+        assert!(ir.unresolved_references.iter().any(|u| {
+            u.file == "Consumer.cs"
+                && u.line == 4
+                && u.enclosing_symbol.as_deref() == Some(cons_run.as_str())
+                && u.raw_target == "Helper.Execute"
+                && matches!(u.reason, UnresolvedRefReason::UnboundName)
+        }));
+    }
+
+    // R02-RES-2: Relative alias inside block & file-scoped namespace fails closed; global:: alias resolves uniquely
+    {
+        let types = b"namespace A { public class Helper { public static void Execute() {} } }\n".to_vec();
+        for (label, cons) in [
+            ("block_rel_alias", b"namespace P {\n    using H = A.Helper;\n    public class Consumer { public void Run() { H.Execute(); } }\n}\n".to_vec()),
+            ("file_scoped_rel_alias", b"namespace P;\nusing H = A.Helper;\npublic class Consumer { public void Run() { H.Execute(); } }\n".to_vec()),
+        ] {
+            let mut s = BTreeMap::new();
+            s.insert("Types.cs".to_string(), types.clone());
+            s.insert("Consumer.cs".to_string(), cons);
+            let ir = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m).graph().clone();
+            let cons_run = ir.nodes.keys().find(|k| k.starts_with("Consumer.cs::P.Consumer.Run#method#")).unwrap();
+            assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls), "{label} must emit 0 Calls edges");
+            assert!(ir.unresolved_references.iter().any(|u| {
+                u.file == "Consumer.cs"
+                    && u.enclosing_symbol.as_deref() == Some(cons_run.as_str())
+                    && u.raw_target == "H.Execute"
+                    && matches!(u.reason, UnresolvedRefReason::UnboundName)
+            }), "{label} must record IncompleteScope");
+        }
+        for (label, cons) in [
+            ("block_global_alias", b"namespace P {\n    using H = global::A.Helper;\n    public class Consumer { public void Run() { H.Execute(); } }\n}\n".to_vec()),
+            ("file_scoped_global_alias", b"namespace P;\nusing H = global::A.Helper;\npublic class Consumer { public void Run() { H.Execute(); } }\n".to_vec()),
+        ] {
+            let mut s = BTreeMap::new();
+            s.insert("Types.cs".to_string(), types.clone());
+            s.insert("Consumer.cs".to_string(), cons);
+            let ir = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m).graph().clone();
+            let cons_run = ir.nodes.keys().find(|k| k.starts_with("Consumer.cs::P.Consumer.Run#method#")).unwrap();
+            let a_exec = ir.nodes.keys().find(|k| k.starts_with("Types.cs::A.Helper.Execute#method#")).unwrap();
+            assert!(ir.edges.iter().any(|e| {
+                e.relation == RelationKind::Calls && e.src == *cons_run && e.dst == *a_exec
+            }), "{label} must resolve to exact A.Helper.Execute key");
+        }
+    }
+
+    // R02-RES-3: Unsupported relative using inside namespace blocks competing using global::B;
+    {
+        let types = b"namespace A {}\nnamespace B { public class Helper { public static void Execute() {} } }\n".to_vec();
+        for (label, cons) in [
+            ("block_mixed_rel_and_global", b"namespace P {\n    using A;\n    using global::B;\n    public class Consumer { public void Run() { Helper.Execute(); } }\n}\n".to_vec()),
+            ("file_scoped_mixed_rel_and_global", b"namespace P;\nusing A;\nusing global::B;\npublic class Consumer { public void Run() { Helper.Execute(); } }\n".to_vec()),
+        ] {
+            let mut s = BTreeMap::new();
+            s.insert("Types.cs".to_string(), types.clone());
+            s.insert("Consumer.cs".to_string(), cons);
+            let ir = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m).graph().clone();
+            let cons_run = ir.nodes.keys().find(|k| k.starts_with("Consumer.cs::P.Consumer.Run#method#")).unwrap();
+            assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls), "{label} must not ignore unsupported relative using to admit competing global::B");
+            assert!(ir.unresolved_references.iter().any(|u| {
+                u.file == "Consumer.cs"
+                    && u.enclosing_symbol.as_deref() == Some(cons_run.as_str())
+                    && matches!(u.reason, UnresolvedRefReason::UnboundName)
+            }), "{label} must record IncompleteScope");
+        }
+    }
+
+    // R02-RES-4: Uniform file-scoped namespace lexical position controls (byte 0, comments/whitespace, BOM,
+    // compilation-unit using before namespace, relative vs global:: after namespace, nested & sibling blocks)
+    {
+        let types = b"namespace A { public class Helper { public static void Execute() {} } }\nnamespace B { public class OnlyB { public static void Go() {} } }\n".to_vec();
+
+        // Negative file-scoped cases: all must fail closed (IncompleteScope, 0 Calls edges)
+        let neg_cases: &[(&str, &[u8])] = &[
+            ("fs_byte0_rel", b"namespace P;\nusing A;\npublic class C { public void Run() { Helper.Execute(); } }\n"),
+            ("fs_comment_ws_rel", b"// header comment\n   \nnamespace P;\nusing A;\npublic class C { public void Run() { Helper.Execute(); } }\n"),
+            ("fs_bom_rel", "\u{FEFF}namespace P;\nusing A;\npublic class C { public void Run() { Helper.Execute(); } }\n".as_bytes()),
+            ("fs_top_using_then_rel_after_ns", b"using A;\nnamespace P;\nusing B;\npublic class C { public void Run() { Helper.Execute(); } }\n"),
+            ("nested_block_outer_global_inner_rel", b"namespace Outer {\n    using global::A;\n    namespace Inner {\n        using B;\n        public class C { public void Run() { Helper.Execute(); } }\n    }\n}\n"),
+            ("sibling_block_isolation", b"namespace P1 { using global::A; }\nnamespace P2 { public class C { public void Run() { Helper.Execute(); } } }\n"),
+        ];
+        for (label, src) in neg_cases {
+            let mut s = BTreeMap::new();
+            s.insert("Types.cs".to_string(), types.clone());
+            s.insert("C.cs".to_string(), src.to_vec());
+            let ir = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m).graph().clone();
+            assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls), "{label} must emit 0 Calls edges");
+        }
+
+        // Positive cases: compilation-unit using before namespace (with/without BOM/comments) and global:: after namespace
+        let pos_cases: &[(&str, &[u8], &str, u32)] = &[
+            ("cu_using_before_fs", b"using A;\nnamespace P;\npublic class C { public void Run() { Helper.Execute(); } }\n", "Types.cs::A.Helper.Execute#method#", 3),
+            ("cu_bom_using_before_fs", "\u{FEFF}// header\nusing A;\nnamespace P;\npublic class C { public void Run() { Helper.Execute(); } }\n".as_bytes(), "Types.cs::A.Helper.Execute#method#", 4),
+            ("fs_bom_global_after_ns", "\u{FEFF}namespace P;\nusing global::A;\npublic class C { public void Run() { Helper.Execute(); } }\n".as_bytes(), "Types.cs::A.Helper.Execute#method#", 3),
+            ("cu_top_a_and_fs_global_b", b"using A;\nnamespace P;\nusing global::B;\npublic class C { public void Run() { OnlyB.Go(); } }\n", "Types.cs::B.OnlyB.Go#method#", 4),
+            ("project_local_global_using_global_b", b"global using global::B;\nnamespace P;\npublic class C { public void Run() { OnlyB.Go(); } }\n", "Types.cs::B.OnlyB.Go#method#", 3),
+        ];
+        for &(label, src, dst_prefix, site_line) in pos_cases {
+            let mut s = BTreeMap::new();
+            s.insert("Types.cs".to_string(), types.clone());
+            s.insert("C.cs".to_string(), src.to_vec());
+            let ir = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m).graph().clone();
+            let c_run = ir.nodes.keys().find(|k| k.starts_with("C.cs::") && k.contains(".C.Run#method#")).unwrap();
+            let dst = ir.nodes.keys().find(|k| k.starts_with(dst_prefix)).unwrap();
+            assert!(ir.edges.iter().any(|e| {
+                e.relation == RelationKind::Calls
+                    && e.src == *c_run
+                    && e.dst == *dst
+                    && e.confidence == jev_graph::Confidence::Extracted
+                    && e.provenance.site_file == "C.cs"
+                    && e.provenance.site_line == site_line
+            }), "{label} must resolve exact {dst} at C.cs:{site_line}");
+        }
+    }
+}
+
+#[test]
+fn p2b3_csb_r03_residual_closed_numeric_and_conversion_admission() {
+    use jev_graph::{CSharpGraphBuilder, RelationKind};
+    use std::collections::BTreeMap;
+
+    let mut m = BTreeMap::new();
+    m.insert("App.csproj".to_string(), b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n".to_vec());
+
+    // R03-RES-1: char -> int widening & full 8-target char widening set vs non-widenings
+    {
+        let mut s = BTreeMap::new();
+        s.insert("CharWiden.cs".to_string(), br#"
+public class Base {
+    public void Pick(char x) {}
+    public void W1(char x) {}
+    public void W2(char x) {}
+    public void W3(char x) {}
+    public void W4(char x) {}
+    public void W5(char x) {}
+    public void W6(char x) {}
+    public void W7(char x) {}
+    public void NonW(char x) {}
+    public void NonWSB(char x) {}
+    public void NonWB(char x) {}
+}
+public class Derived : Base {
+    public void Pick(int x) {}
+    public void W1(ushort x) {}
+    public void W2(uint x) {}
+    public void W3(long x) {}
+    public void W4(ulong x) {}
+    public void W5(float x) {}
+    public void W6(double x) {}
+    public void W7(decimal x) {}
+    public void NonW(short x) {}
+    public void NonWSB(sbyte x) {}
+    public void NonWB(byte x) {}
+    public void Run(char x) {
+        Pick(x);
+        W1(x); W2(x); W3(x); W4(x); W5(x); W6(x); W7(x);
+        NonW(x); NonWSB(x); NonWB(x);
+    }
+}
+"#.to_vec());
+        let g = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m);
+        let ir = g.graph();
+        let run = ir.nodes.keys().find(|k| k.starts_with("CharWiden.cs::Derived.Run#method#")).unwrap();
+        let base_pick = ir.nodes.keys().find(|k| k.starts_with("CharWiden.cs::Base.Pick#method#")).unwrap();
+        let der_pick = ir.nodes.keys().find(|k| k.starts_with("CharWiden.cs::Derived.Pick#method#")).unwrap();
+        assert!(ir.edges.iter().any(|e| {
+            e.relation == RelationKind::Calls
+                && e.src == *run
+                && e.dst == *der_pick
+                && e.confidence == jev_graph::Confidence::Extracted
+                && e.provenance.site_file == "CharWiden.cs"
+        }));
+        assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_pick));
+        for w in ["W1", "W2", "W3", "W4", "W5", "W6", "W7"] {
+            let der_w = ir.nodes.keys().find(|k| k.starts_with(&format!("CharWiden.cs::Derived.{w}#method#"))).unwrap();
+            let base_w = ir.nodes.keys().find(|k| k.starts_with(&format!("CharWiden.cs::Base.{w}#method#"))).unwrap();
+            assert!(ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *der_w), "char -> {w} must hit Derived");
+            assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_w), "char -> {w} must not hit Base");
+        }
+        for nw in ["NonW", "NonWSB", "NonWB"] {
+            let base_nonw = ir.nodes.keys().find(|k| k.starts_with(&format!("CharWiden.cs::Base.{nw}#method#"))).unwrap();
+            let der_nonw = ir.nodes.keys().find(|k| k.starts_with(&format!("CharWiden.cs::Derived.{nw}#method#"))).unwrap();
+            assert!(ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_nonw), "char does not widen to {nw}, so Base.{nw}(char) must win");
+            assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *der_nonw));
+        }
+    }
+
+    // R03-RES-2, R03-RES-3, R03-RES-4: Range-based integer literals, unary minus, overflow, const long->ulong, enum
+    {
+        let mut s = BTreeMap::new();
+        s.insert("Ranges.cs".to_string(), br#"
+public enum E { A = 0 }
+public class Base {
+    public void PickU(ulong x) {}
+    public void BInt(int x) {}
+    public void BUInt(uint x) {}
+    public void BLong(long x) {}
+    public void BULong(ulong x) {}
+    public void NegInt(long x) {}
+    public void NegLong(long x) {}
+    public void NegBlock(int x) {}
+    public void LongU(long x) {}
+    public void EnumB(int x) {}
+}
+public class Derived : Base {
+    public void PickU(long x) {}
+    public void BInt(short x) {}
+    public void BUInt(int x) {}
+    public void BLong(uint x) {}
+    public void BULong(long x) {}
+    public void NegInt(int x) {}
+    public void NegLong(int x) {}
+    public void NegBlock(long x) {}
+    public void LongU(ulong x) {}
+    public void EnumB(E x) {}
+    public void Run(long v) {
+        PickU(4294967296U);
+        BInt(2147483647);
+        BUInt(2147483648);
+        BUInt(4294967295);
+        BLong(4294967296);
+        BLong(9223372036854775807);
+        BULong(9223372036854775808);
+        BULong(9223372036854775808L);
+        BULong(18446744073709551615);
+        NegInt(-2147483648);
+        NegLong(-2147483649);
+        NegLong(-9223372036854775808);
+        NegLong(-9223372036854775808L);
+        NegBlock(-1U);
+        NegBlock(-4294967296U);
+        NegBlock(-1UL);
+        NegBlock(-9223372036854775809);
+        NegBlock(-(1));
+        NegBlock(--1);
+        NegBlock(+1);
+        BULong(18446744073709551616);
+        LongU(v);
+        EnumB(0);
+    }
+}
+"#.to_vec());
+        let g = CSharpGraphBuilder::build_from_sources_and_manifests(&s, &m);
+        let ir = g.graph();
+        let run = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Derived.Run#method#")).unwrap();
+
+        let base_pick_u = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Base.PickU#method#")).unwrap();
+        let der_pick_u = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Derived.PickU#method#")).unwrap();
+        assert!(ir.edges.iter().any(|e| {
+            e.relation == RelationKind::Calls
+                && e.src == *run
+                && e.dst == *base_pick_u
+                && e.confidence == jev_graph::Confidence::Extracted
+                && e.provenance.site_file == "Ranges.cs"
+        }), "4294967296U must resolve to Base.PickU(ulong)");
+        assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *der_pick_u), "4294967296U must NOT resolve to Derived.PickU(long)");
+
+        let base_bint = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Base.BInt#method#")).unwrap();
+        let base_buint = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Base.BUInt#method#")).unwrap();
+        let base_blong = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Base.BLong#method#")).unwrap();
+        let base_bulong = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Base.BULong#method#")).unwrap();
+        let der_neg_int = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Derived.NegInt#method#")).unwrap();
+        let base_neg_long = ir.nodes.keys().find(|k| k.starts_with("Ranges.cs::Base.NegLong#method#")).unwrap();
+        assert!(ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_bint));
+        assert_eq!(ir.edges.iter().filter(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_buint).count(), 2);
+        assert_eq!(ir.edges.iter().filter(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_blong).count(), 2);
+        // 3 valid ulong calls (9223372036854775808, 9223372036854775808L, 18446744073709551615); overflow 18446744073709551616 blocked!
+        assert_eq!(ir.edges.iter().filter(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_bulong).count(), 3);
+        assert!(ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *der_neg_int));
+        assert_eq!(ir.edges.iter().filter(|e| e.relation == RelationKind::Calls && e.src == *run && e.dst == *base_neg_long).count(), 3);
+
+        // Blocked controls must have ZERO Calls edges (no unsafe Base fallthrough!) and UnresolvedReference recorded
+        assert_eq!(ir.unresolved_references.iter().filter(|u| u.file == "Ranges.cs" && u.raw_target == "NegBlock").count(), 7);
+        assert!(ir.unresolved_references.iter().any(|u| u.file == "Ranges.cs" && u.raw_target == "LongU"));
+        assert!(ir.unresolved_references.iter().any(|u| u.file == "Ranges.cs" && u.raw_target == "EnumB"));
+
+        // Blocked controls must have ZERO Calls edges (no unsafe Base fallthrough!)
+        for blocked_prefix in [
+            "Ranges.cs::Base.NegBlock#method#",
+            "Ranges.cs::Derived.NegBlock#method#",
+            "Ranges.cs::Base.LongU#method#",
+            "Ranges.cs::Derived.LongU#method#",
+            "Ranges.cs::Base.EnumB#method#",
+            "Ranges.cs::Derived.EnumB#method#",
+        ] {
+            let k = ir.nodes.keys().find(|n| n.starts_with(blocked_prefix)).unwrap();
+            assert!(!ir.edges.iter().any(|e| e.relation == RelationKind::Calls && e.dst == *k), "blocked control {blocked_prefix} must have 0 Calls edges");
+        }
     }
 }

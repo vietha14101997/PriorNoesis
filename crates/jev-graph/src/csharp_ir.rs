@@ -181,6 +181,7 @@ fn parse_csharp_file_for_ir_with_parser(
 fn node_text(node: Node<'_>, src: &[u8]) -> String {
     std::str::from_utf8(&src[node.start_byte()..node.end_byte()])
         .unwrap_or("")
+        .trim_start_matches('\u{FEFF}')
         .trim()
         .to_string()
 }
@@ -364,49 +365,114 @@ fn parse_receiver_chain(node: Node<'_>, src: &[u8]) -> CsIrReceiverKind {
     }
 }
 
-fn parse_decimal_int_literal(raw: &str) -> Option<(i128, bool, bool)> {
+fn parse_decimal_int_literal(raw: &str) -> Option<(u128, bool, bool)> {
     let s = raw.trim();
     if s.starts_with("0x") || s.starts_with("0X") || s.starts_with("0b") || s.starts_with("0B") {
         return None;
     }
     let lower = s.to_ascii_lowercase();
-    let (digits, has_u, has_l) = if let Some(d) = lower.strip_suffix("ul").or_else(|| lower.strip_suffix("lu")) {
-        (d, true, true)
-    } else if let Some(d) = lower.strip_suffix('u') {
-        (d, true, false)
-    } else if let Some(d) = lower.strip_suffix('l') {
-        (d, false, true)
-    } else {
-        (lower.as_str(), false, false)
-    };
+    let (digits, has_u, has_l) =
+        if let Some(d) = lower.strip_suffix("ul").or_else(|| lower.strip_suffix("lu")) {
+            (d, true, true)
+        } else if let Some(d) = lower.strip_suffix('u') {
+            (d, true, false)
+        } else if let Some(d) = lower.strip_suffix('l') {
+            (d, false, true)
+        } else {
+            (lower.as_str(), false, false)
+        };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+        return None;
+    }
     let clean = digits.replace('_', "");
     if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let val = clean.parse::<i128>().ok()?;
+    let val = clean.parse::<u128>().ok()?;
     Some((val, has_u, has_l))
 }
 
 fn classify_arg_expr(node: Node<'_>, src: &[u8]) -> CsIrArgKind {
+    if node.has_error() || node.is_missing() {
+        return CsIrArgKind::Unknown;
+    }
     let k = node.kind();
     let txt = node_text(node, src);
     match k {
         "integer_literal" => match parse_decimal_int_literal(&txt) {
-            Some((v, true, true)) => u64::try_from(v).map(CsIrArgKind::ULongLit).unwrap_or(CsIrArgKind::Unknown),
-            Some((v, true, false)) => u64::try_from(v).map(CsIrArgKind::UIntLit).unwrap_or(CsIrArgKind::Unknown),
-            Some((v, false, true)) => CsIrArgKind::LongLit(v),
-            Some((v, false, false)) => CsIrArgKind::IntLitDecimal(v),
+            Some((v, false, false)) => {
+                if v <= i32::MAX as u128 {
+                    CsIrArgKind::IntLitDecimal(v as i128)
+                } else if v <= u32::MAX as u128 {
+                    CsIrArgKind::UIntLit(v as u64)
+                } else if v <= i64::MAX as u128 {
+                    CsIrArgKind::LongLit(v as i128)
+                } else if v <= u64::MAX as u128 {
+                    CsIrArgKind::ULongLit(v as u64)
+                } else {
+                    CsIrArgKind::Unknown
+                }
+            }
+            Some((v, true, false)) => {
+                if v <= u32::MAX as u128 {
+                    CsIrArgKind::UIntLit(v as u64)
+                } else if v <= u64::MAX as u128 {
+                    CsIrArgKind::ULongLit(v as u64)
+                } else {
+                    CsIrArgKind::Unknown
+                }
+            }
+            Some((v, false, true)) => {
+                if v <= i64::MAX as u128 {
+                    CsIrArgKind::LongLit(v as i128)
+                } else if v <= u64::MAX as u128 {
+                    CsIrArgKind::ULongLit(v as u64)
+                } else {
+                    CsIrArgKind::Unknown
+                }
+            }
+            Some((v, true, true)) => {
+                if v <= u64::MAX as u128 {
+                    CsIrArgKind::ULongLit(v as u64)
+                } else {
+                    CsIrArgKind::Unknown
+                }
+            }
             None => CsIrArgKind::Unknown,
         },
         "prefix_unary_expression" => {
-            if let Some(stripped) = txt.strip_prefix('-') {
-                match parse_decimal_int_literal(stripped) {
-                    Some((v, false, true)) => CsIrArgKind::LongLit(-v),
-                    Some((v, false, false)) => CsIrArgKind::IntLitDecimal(-v),
-                    _ => CsIrArgKind::Unknown,
-                }
+            // Inspect AST operator '-' and direct integer_literal child rather than raw text slicing.
+            let is_minus = node.child(0).is_some_and(|op| op.kind() == "-");
+            let operand = if is_minus && node.named_child_count() == 1 {
+                node.named_child(0)
             } else {
-                CsIrArgKind::Unknown
+                None
+            };
+            let Some(op_node) = operand else {
+                return CsIrArgKind::Unknown;
+            };
+            if op_node.kind() != "integer_literal" || op_node.has_error() || op_node.is_missing() {
+                return CsIrArgKind::Unknown;
+            }
+            let op_txt = node_text(op_node, src);
+            match parse_decimal_int_literal(&op_txt) {
+                Some((v, false, false)) => {
+                    if v <= i32::MIN.unsigned_abs() as u128 {
+                        CsIrArgKind::IntLitDecimal(-(v as i128))
+                    } else if v <= i64::MIN.unsigned_abs() as u128 {
+                        CsIrArgKind::LongLit(-(v as i128))
+                    } else {
+                        CsIrArgKind::Unknown
+                    }
+                }
+                Some((v, false, true)) => {
+                    if v <= i64::MIN.unsigned_abs() as u128 {
+                        CsIrArgKind::LongLit(-(v as i128))
+                    } else {
+                        CsIrArgKind::Unknown
+                    }
+                }
+                _ => CsIrArgKind::Unknown,
             }
         }
         "real_literal" => {
@@ -479,6 +545,7 @@ fn walk_aux(
     extract: &CSharpFileExtraction,
     isolated_ranges: &[(usize, usize)],
     ns_stack: &mut Vec<String>,
+    active_file_scoped_ns_start: &mut Option<usize>,
     aux: &mut CsIrAuxExtraction,
 ) {
     let kind = node.kind();
@@ -488,8 +555,20 @@ fn walk_aux(
 
     match kind {
         "namespace_declaration" | "file_scoped_namespace_declaration" => {
-            if isolated {
+            if isolated || node.has_error() {
                 aux.has_conditional_or_malformed_types = true;
+                aux.incomplete_using_context = true;
+            }
+            if kind == "file_scoped_namespace_declaration" {
+                if active_file_scoped_ns_start.is_some() {
+                    aux.has_conditional_or_malformed_types = true;
+                    aux.incomplete_using_context = true;
+                } else {
+                    *active_file_scoped_ns_start = Some(start_b);
+                }
+            } else if active_file_scoped_ns_start.is_some() {
+                aux.has_conditional_or_malformed_types = true;
+                aux.incomplete_using_context = true;
             }
             let name = node
                 .child_by_field_name("name")
@@ -515,9 +594,17 @@ fn walk_aux(
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                walk_aux(child, src, extract, isolated_ranges, ns_stack, aux);
+                walk_aux(
+                    child,
+                    src,
+                    extract,
+                    isolated_ranges,
+                    ns_stack,
+                    active_file_scoped_ns_start,
+                    aux,
+                );
             }
-            if !fqn.is_empty() {
+            if !fqn.is_empty() && kind != "file_scoped_namespace_declaration" {
                 ns_stack.pop();
             }
             return;
@@ -540,31 +627,61 @@ fn walk_aux(
                     aux.has_incomplete_global_using = true;
                 }
             } else {
-                let text = node_text(node, src);
-                let is_global = text.starts_with("global ");
-                let is_static = text.contains(" static ");
-                let alias = node.child_by_field_name("name").and_then(|n| {
-                    if text.contains('=') {
-                        Some(node_text(n, src))
-                    } else {
-                        None
+                let mut is_global = false;
+                let mut is_static = false;
+                let mut is_unsafe = false;
+                let mut has_equals = false;
+                let mut alias = node.child_by_field_name("name").map(|n| node_text(n, src));
+                let mut target_node: Option<Node<'_>> = None;
+                let mut ucur = node.walk();
+                for ch in node.children(&mut ucur) {
+                    let ck = ch.kind();
+                    if !ch.is_named() {
+                        match ck {
+                            "global" => is_global = true,
+                            "static" => is_static = true,
+                            "unsafe" => is_unsafe = true,
+                            "=" => has_equals = true,
+                            _ => {}
+                        }
+                    } else if ck != "comment"
+                        && Some(ch.id()) != node.child_by_field_name("name").map(|n| n.id())
+                    {
+                        target_node = Some(ch);
                     }
-                });
-                let raw_target = if let Some(eq_idx) = text.find('=') {
-                    text[eq_idx + 1..].trim().trim_end_matches(';').trim().to_string()
-                } else {
-                    text.trim_start_matches("global")
-                        .trim()
-                        .trim_start_matches("using")
-                        .trim()
-                        .trim_start_matches("static")
-                        .trim()
-                        .trim_end_matches(';')
-                        .trim()
-                        .to_string()
-                };
+                }
+                if has_equals && alias.is_none() {
+                    let mut c2 = node.walk();
+                    alias = node
+                        .children(&mut c2)
+                        .find(|c| c.kind() == "identifier")
+                        .map(|c| node_text(c, src));
+                } else if !has_equals {
+                    alias = None;
+                }
+                if is_unsafe
+                    || (is_global && (!ns_stack.is_empty() || active_file_scoped_ns_start.is_some()))
+                {
+                    aux.incomplete_using_context = true;
+                    if is_global {
+                        aux.has_incomplete_global_using = true;
+                    }
+                }
+                let raw_target = target_node
+                    .map(|t| node_text(t, src))
+                    .unwrap_or_default();
                 let (scope_start_byte, scope_end_byte) = if is_global {
                     (0, src.len())
+                } else if node.parent().is_some_and(|p| p.kind() == "compilation_unit") {
+                    if let Some(fs_start) = *active_file_scoped_ns_start {
+                        if start_b >= fs_start {
+                            (fs_start, src.len())
+                        } else {
+                            (0, src.len())
+                        }
+                    } else {
+                        (0, src.len())
+                    }
                 } else if let Some(p) = node.parent() {
                     (p.start_byte(), p.end_byte())
                 } else {
@@ -972,7 +1089,15 @@ fn walk_aux(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_aux(child, src, extract, isolated_ranges, ns_stack, aux);
+        walk_aux(
+            child,
+            src,
+            extract,
+            isolated_ranges,
+            ns_stack,
+            active_file_scoped_ns_start,
+            aux,
+        );
     }
 }
 
@@ -987,12 +1112,14 @@ fn extract_csb_aux(
         let root = t.root_node();
         collect_isolated_ranges(root, &mut isolated_ranges);
         let mut ns_stack = Vec::new();
+        let mut active_file_scoped_ns_start = None;
         walk_aux(
             root,
             source_bytes,
             extract,
             &isolated_ranges,
             &mut ns_stack,
+            &mut active_file_scoped_ns_start,
             &mut aux,
         );
     }
@@ -1048,6 +1175,8 @@ fn extract_csb_aux(
     for u in &aux.usings {
         hasher.update(u.raw_target.as_bytes());
         hasher.update(&[u.is_static as u8, u.is_global as u8]);
+        hasher.update(&u.scope_start_byte.to_le_bytes());
+        hasher.update(&u.scope_end_byte.to_le_bytes());
         if let Some(a) = &u.alias {
             hasher.update(a.as_bytes());
         }
@@ -2173,6 +2302,47 @@ fn probe_fqn_tier(
     }
 }
 
+fn owning_namespace_block_idx(
+    u: &CsIrUsingEntry,
+    namespace_blocks: &[CsIrNamespaceBlock],
+) -> Option<usize> {
+    if u.is_global {
+        return None;
+    }
+    namespace_blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, nb)| u.scope_start_byte >= nb.start_byte && u.scope_end_byte <= nb.end_byte)
+        .min_by_key(|(_, nb)| nb.end_byte.saturating_sub(nb.start_byte))
+        .map(|(idx, _)| idx)
+}
+
+fn parse_using_target(raw_target: &str) -> Option<(&str, bool)> {
+    let trimmed = raw_target.trim();
+    let (body, is_explicit_global) = if let Some(rest) = trimmed.strip_prefix("global::") {
+        (rest.trim(), true)
+    } else {
+        (trimmed, false)
+    };
+    if body.is_empty()
+        || body.contains("::")
+        || body.contains('<')
+        || body.contains('>')
+        || body.contains('[')
+        || body.contains(']')
+        || body.contains('(')
+        || body.contains(')')
+        || body.contains('?')
+        || body.contains('*')
+        || body.contains(',')
+        || body.chars().any(char::is_whitespace)
+        || body.split('.').any(str::is_empty)
+    {
+        return None;
+    }
+    Some((body, is_explicit_global))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_type_name(
     file: &str,
@@ -2288,15 +2458,16 @@ fn resolve_type_name(
     };
 
     // 2. Enclosing namespace blocks (innermost to outermost)
-    let mut ns_blocks: Vec<(&CsIrNamespaceBlock, usize)> = aux
+    let mut ns_blocks: Vec<(usize, &CsIrNamespaceBlock, usize)> = aux
         .namespace_blocks
         .iter()
-        .filter(|nb| byte_pos >= nb.start_byte && byte_pos <= nb.end_byte)
-        .map(|nb| (nb, nb.end_byte.saturating_sub(nb.start_byte)))
+        .enumerate()
+        .filter(|(_, nb)| byte_pos >= nb.start_byte && byte_pos <= nb.end_byte)
+        .map(|(idx, nb)| (idx, nb, nb.end_byte.saturating_sub(nb.start_byte)))
         .collect();
-    ns_blocks.sort_by_key(|(_, span)| *span);
+    ns_blocks.sort_by_key(|(_, _, span)| *span);
 
-    for (nb, _) in &ns_blocks {
+    for &(nb_idx, nb, _) in &ns_blocks {
         // 2a. Direct member of enclosing namespace
         let mut direct_tier = BTreeSet::new();
         direct_tier.insert(with_arity(&format!("{}.{full_rel}", nb.fqn)));
@@ -2307,26 +2478,30 @@ fn resolve_type_name(
             TierLookup::None => {}
         }
 
-        // 2b. Aliases declared inside this namespace block
+        // 2b. Aliases declared inside this namespace block (R02 Option 2: only explicit global:: admitted)
         let mut alias_targets = BTreeSet::new();
         let mut matched_alias = false;
         let mut alias_invalid = false;
         for u in &aux.usings {
-            if !u.is_global
-                && u.scope_start_byte >= nb.start_byte
-                && u.scope_end_byte <= nb.end_byte
+            if owning_namespace_block_idx(u, &aux.namespace_blocks) == Some(nb_idx)
                 && byte_pos >= u.scope_start_byte
                 && byte_pos <= u.scope_end_byte
             {
                 if let Some(alias) = &u.alias {
                     if alias == first_seg {
                         matched_alias = true;
-                        if u.raw_target.contains('<') || u.raw_target.is_empty() {
-                            alias_invalid = true;
-                        } else if let Some(rest) = &alias_rest {
-                            alias_targets.insert(with_arity(&format!("{}.{rest}", u.raw_target)));
-                        } else {
-                            alias_targets.insert(with_arity(&u.raw_target));
+                        match parse_using_target(&u.raw_target) {
+                            Some((target_clean, true)) => {
+                                if let Some(rest) = &alias_rest {
+                                    alias_targets
+                                        .insert(with_arity(&format!("{target_clean}.{rest}")));
+                                } else {
+                                    alias_targets.insert(with_arity(target_clean));
+                                }
+                            }
+                            Some((_, false)) | None => {
+                                alias_invalid = true;
+                            }
                         }
                     }
                 }
@@ -2336,26 +2511,41 @@ fn resolve_type_name(
             if alias_invalid || alias_targets.len() != 1 {
                 return TypeLookupResult::BlockedIncomplete;
             }
-            return match probe_fqn_tier(&alias_targets, file, &visible_projs, extractions, logical_types) {
+            return match probe_fqn_tier(
+                &alias_targets,
+                file,
+                &visible_projs,
+                extractions,
+                logical_types,
+            ) {
                 TierLookup::Unique(k) => TypeLookupResult::Unique(k),
                 TierLookup::Ambiguous(c) => TypeLookupResult::Ambiguous(c),
                 TierLookup::Blocked | TierLookup::None => TypeLookupResult::BlockedIncomplete,
             };
         }
 
-        // 2c. Non-alias usings declared inside this namespace block (all together!)
+        // 2c. Non-alias usings declared inside this namespace block (R02 Option 2: any relative using fails closed)
         let mut using_tier = BTreeSet::new();
+        let mut has_unsupported_ns_using = false;
         for u in &aux.usings {
-            if !u.is_global
-                && u.alias.is_none()
+            if u.alias.is_none()
                 && !u.is_static
-                && u.scope_start_byte >= nb.start_byte
-                && u.scope_end_byte <= nb.end_byte
+                && owning_namespace_block_idx(u, &aux.namespace_blocks) == Some(nb_idx)
                 && byte_pos >= u.scope_start_byte
                 && byte_pos <= u.scope_end_byte
             {
-                using_tier.insert(with_arity(&format!("{}.{full_rel}", u.raw_target)));
+                match parse_using_target(&u.raw_target) {
+                    Some((target_clean, true)) => {
+                        using_tier.insert(with_arity(&format!("{target_clean}.{full_rel}")));
+                    }
+                    Some((_, false)) | None => {
+                        has_unsupported_ns_using = true;
+                    }
+                }
             }
+        }
+        if has_unsupported_ns_using {
+            return TypeLookupResult::BlockedIncomplete;
         }
         if !using_tier.is_empty() {
             match probe_fqn_tier(&using_tier, file, &visible_projs, extractions, logical_types) {
@@ -2382,20 +2572,25 @@ fn resolve_type_name(
     let mut top_alias_targets = BTreeSet::new();
     let mut top_matched_alias = false;
     let mut top_alias_invalid = false;
-    let outermost_ns = ns_blocks.last().map(|(nb, _)| (nb.start_byte, nb.end_byte));
     for u in &aux.usings {
         let is_top_file = !u.is_global
-            && outermost_ns.is_none_or(|(s, e)| u.scope_start_byte < s || u.scope_end_byte > e);
+            && owning_namespace_block_idx(u, &aux.namespace_blocks).is_none();
         if is_top_file && byte_pos >= u.scope_start_byte && byte_pos <= u.scope_end_byte {
             if let Some(alias) = &u.alias {
                 if alias == first_seg {
                     top_matched_alias = true;
-                    if u.raw_target.contains('<') || u.raw_target.is_empty() {
-                        top_alias_invalid = true;
-                    } else if let Some(rest) = &alias_rest {
-                        top_alias_targets.insert(with_arity(&format!("{}.{rest}", u.raw_target)));
-                    } else {
-                        top_alias_targets.insert(with_arity(&u.raw_target));
+                    match parse_using_target(&u.raw_target) {
+                        Some((target_clean, _)) => {
+                            if let Some(rest) = &alias_rest {
+                                top_alias_targets
+                                    .insert(with_arity(&format!("{target_clean}.{rest}")));
+                            } else {
+                                top_alias_targets.insert(with_arity(target_clean));
+                            }
+                        }
+                        None => {
+                            top_alias_invalid = true;
+                        }
                     }
                 }
             }
@@ -2407,12 +2602,18 @@ fn resolve_type_name(
                 if let Some(alias) = &u.alias {
                     if alias == first_seg {
                         top_matched_alias = true;
-                        if u.raw_target.contains('<') || u.raw_target.is_empty() {
-                            top_alias_invalid = true;
-                        } else if let Some(rest) = &alias_rest {
-                            top_alias_targets.insert(with_arity(&format!("{}.{rest}", u.raw_target)));
-                        } else {
-                            top_alias_targets.insert(with_arity(&u.raw_target));
+                        match parse_using_target(&u.raw_target) {
+                            Some((target_clean, _)) => {
+                                if let Some(rest) = &alias_rest {
+                                    top_alias_targets
+                                        .insert(with_arity(&format!("{target_clean}.{rest}")));
+                                } else {
+                                    top_alias_targets.insert(with_arity(target_clean));
+                                }
+                            }
+                            None => {
+                                top_alias_invalid = true;
+                            }
                         }
                     }
                 }
@@ -2423,36 +2624,56 @@ fn resolve_type_name(
         if top_alias_invalid || top_alias_targets.len() != 1 {
             return TypeLookupResult::BlockedIncomplete;
         }
-        return match probe_fqn_tier(&top_alias_targets, file, &visible_projs, extractions, logical_types) {
+        return match probe_fqn_tier(
+            &top_alias_targets,
+            file,
+            &visible_projs,
+            extractions,
+            logical_types,
+        ) {
             TierLookup::Unique(k) => TypeLookupResult::Unique(k),
             TierLookup::Ambiguous(c) => TypeLookupResult::Ambiguous(c),
             TierLookup::Blocked | TierLookup::None => TypeLookupResult::BlockedIncomplete,
         };
     }
 
-    // 3c. Top-level file usings + own-project global usings evaluated TOGETHER
+    // 3c. Top-level file usings + own-project global usings evaluated TOGETHER (namespace-nested usings excluded!)
     let mut top_using_tier = BTreeSet::new();
     for u in &aux.usings {
-        if !u.is_global
+        let is_top_file = !u.is_global
+            && owning_namespace_block_idx(u, &aux.namespace_blocks).is_none();
+        if is_top_file
             && u.alias.is_none()
             && !u.is_static
             && byte_pos >= u.scope_start_byte
             && byte_pos <= u.scope_end_byte
         {
-            top_using_tier.insert(with_arity(&format!("{}.{full_rel}", u.raw_target)));
+            let Some((target_clean, _)) = parse_using_target(&u.raw_target) else {
+                return TypeLookupResult::BlockedIncomplete;
+            };
+            top_using_tier.insert(with_arity(&format!("{target_clean}.{full_rel}")));
         }
     }
     if let Some(cproj) = caller_proj {
         if let Some(g_usings) = project_global_usings.get(cproj) {
             for u in g_usings {
                 if u.alias.is_none() && !u.is_static {
-                    top_using_tier.insert(with_arity(&format!("{}.{full_rel}", u.raw_target)));
+                    let Some((target_clean, _)) = parse_using_target(&u.raw_target) else {
+                        return TypeLookupResult::BlockedIncomplete;
+                    };
+                    top_using_tier.insert(with_arity(&format!("{target_clean}.{full_rel}")));
                 }
             }
         }
     }
     if !top_using_tier.is_empty() {
-        return match probe_fqn_tier(&top_using_tier, file, &visible_projs, extractions, logical_types) {
+        return match probe_fqn_tier(
+            &top_using_tier,
+            file,
+            &visible_projs,
+            extractions,
+            logical_types,
+        ) {
             TierLookup::Unique(k) => TypeLookupResult::Unique(k),
             TierLookup::Ambiguous(c) => TypeLookupResult::Ambiguous(c),
             TierLookup::Blocked => TypeLookupResult::BlockedIncomplete,
@@ -3038,6 +3259,27 @@ enum ArgMatch {
     Exact,
 }
 
+fn is_closed_predef_type(kw: &str) -> bool {
+    matches!(
+        kw,
+        "sbyte"
+            | "byte"
+            | "short"
+            | "ushort"
+            | "int"
+            | "uint"
+            | "long"
+            | "ulong"
+            | "char"
+            | "float"
+            | "double"
+            | "decimal"
+            | "bool"
+            | "string"
+            | "object"
+    )
+}
+
 fn eval_arg_applicability(
     param_ty: &CsResolvedValueType,
     param_is_nullable_predef: bool,
@@ -3047,7 +3289,9 @@ fn eval_arg_applicability(
     arg_ident_ty: &CsResolvedValueType,
 ) -> ArgMatch {
     if param_mode != CsPassMode::Value || arg_mode != CsPassMode::Value {
-        if param_mode == CsPassMode::In && arg_mode == CsPassMode::Value {
+        if (param_mode == CsPassMode::In && arg_mode == CsPassMode::Value)
+            || (param_mode == CsPassMode::RefReadonly && arg_mode != CsPassMode::Out)
+        {
             return ArgMatch::PotentiallyApplicable;
         }
         if param_mode != arg_mode {
@@ -3055,7 +3299,12 @@ fn eval_arg_applicability(
         }
         return match (arg_ident_ty, param_ty) {
             (CsResolvedValueType::ProvenPredef(a), CsResolvedValueType::ProvenPredef(p)) => {
-                if a == p && !param_is_nullable_predef {
+                if !is_closed_predef_type(a)
+                    || !is_closed_predef_type(p)
+                    || param_is_nullable_predef
+                {
+                    ArgMatch::PotentiallyApplicable
+                } else if a == p {
                     ArgMatch::Exact
                 } else {
                     ArgMatch::NotApplicable
@@ -3068,9 +3317,13 @@ fn eval_arg_applicability(
                     ArgMatch::NotApplicable
                 }
             }
-            (CsResolvedValueType::ProvenPredef(_), CsResolvedValueType::ProvenNominal(_))
-            | (CsResolvedValueType::ProvenNominal(_), CsResolvedValueType::ProvenPredef(_)) => {
-                ArgMatch::NotApplicable
+            (CsResolvedValueType::ProvenPredef(a), CsResolvedValueType::ProvenNominal(_))
+            | (CsResolvedValueType::ProvenNominal(_), CsResolvedValueType::ProvenPredef(a)) => {
+                if is_closed_predef_type(a) {
+                    ArgMatch::NotApplicable
+                } else {
+                    ArgMatch::PotentiallyApplicable
+                }
             }
             _ => ArgMatch::PotentiallyApplicable,
         };
@@ -3081,81 +3334,90 @@ fn eval_arg_applicability(
     }
 
     let p_kw = match param_ty {
-        CsResolvedValueType::ProvenPredef(kw) => Some(*kw),
+        CsResolvedValueType::ProvenPredef(kw) if is_closed_predef_type(kw) => Some(*kw),
         _ => None,
     };
 
     match arg_kind {
-        CsIrArgKind::IntLitDecimal(v) => match p_kw {
-            Some("int") => {
-                if *v >= i32::MIN as i128 && *v <= i32::MAX as i128 {
-                    ArgMatch::Exact
-                } else {
-                    ArgMatch::NotApplicable
-                }
+        CsIrArgKind::IntLitDecimal(v) => {
+            if *v < i32::MIN as i128 || *v > i32::MAX as i128 {
+                return ArgMatch::PotentiallyApplicable;
             }
-            Some("long" | "float" | "double" | "decimal") => ArgMatch::ImplicitConversion,
-            Some("short") => {
-                if *v >= i16::MIN as i128 && *v <= i16::MAX as i128 {
+            match p_kw {
+                Some("int") => ArgMatch::Exact,
+                Some("long" | "float" | "double" | "decimal") => ArgMatch::ImplicitConversion,
+                Some("short") => {
+                    if *v >= i16::MIN as i128 && *v <= i16::MAX as i128 {
+                        ArgMatch::ImplicitConversion
+                    } else {
+                        ArgMatch::NotApplicable
+                    }
+                }
+                Some("sbyte") => {
+                    if *v >= i8::MIN as i128 && *v <= i8::MAX as i128 {
+                        ArgMatch::ImplicitConversion
+                    } else {
+                        ArgMatch::NotApplicable
+                    }
+                }
+                Some("byte") => {
+                    if *v >= 0 && *v <= u8::MAX as i128 {
+                        ArgMatch::ImplicitConversion
+                    } else {
+                        ArgMatch::NotApplicable
+                    }
+                }
+                Some("ushort") => {
+                    if *v >= 0 && *v <= u16::MAX as i128 {
+                        ArgMatch::ImplicitConversion
+                    } else {
+                        ArgMatch::NotApplicable
+                    }
+                }
+                Some("uint") => {
+                    if *v >= 0 && *v <= u32::MAX as i128 {
+                        ArgMatch::ImplicitConversion
+                    } else {
+                        ArgMatch::NotApplicable
+                    }
+                }
+                Some("ulong") => {
+                    if *v >= 0 && *v <= u64::MAX as i128 {
+                        ArgMatch::ImplicitConversion
+                    } else {
+                        ArgMatch::NotApplicable
+                    }
+                }
+                Some("object") => ArgMatch::ImplicitConversion,
+                Some(_) => ArgMatch::NotApplicable,
+                None => ArgMatch::PotentiallyApplicable,
+            }
+        }
+        CsIrArgKind::LongLit(v) => {
+            if *v < i64::MIN as i128 || *v > i64::MAX as i128 {
+                return ArgMatch::PotentiallyApplicable;
+            }
+            match p_kw {
+                Some("long") => ArgMatch::Exact,
+                Some("ulong") if *v >= 0 => ArgMatch::ImplicitConversion,
+                Some("float" | "double" | "decimal" | "object") => ArgMatch::ImplicitConversion,
+                Some(_) => ArgMatch::NotApplicable,
+                None => ArgMatch::PotentiallyApplicable,
+            }
+        }
+        CsIrArgKind::UIntLit(v) => {
+            if *v > u32::MAX as u64 {
+                return ArgMatch::PotentiallyApplicable;
+            }
+            match p_kw {
+                Some("uint") => ArgMatch::Exact,
+                Some("long" | "ulong" | "float" | "double" | "decimal" | "object") => {
                     ArgMatch::ImplicitConversion
-                } else {
-                    ArgMatch::NotApplicable
                 }
+                Some(_) => ArgMatch::NotApplicable,
+                None => ArgMatch::PotentiallyApplicable,
             }
-            Some("sbyte") => {
-                if *v >= i8::MIN as i128 && *v <= i8::MAX as i128 {
-                    ArgMatch::ImplicitConversion
-                } else {
-                    ArgMatch::NotApplicable
-                }
-            }
-            Some("byte") => {
-                if *v >= 0 && *v <= u8::MAX as i128 {
-                    ArgMatch::ImplicitConversion
-                } else {
-                    ArgMatch::NotApplicable
-                }
-            }
-            Some("ushort") => {
-                if *v >= 0 && *v <= u16::MAX as i128 {
-                    ArgMatch::ImplicitConversion
-                } else {
-                    ArgMatch::NotApplicable
-                }
-            }
-            Some("uint") => {
-                if *v >= 0 && *v <= u32::MAX as i128 {
-                    ArgMatch::ImplicitConversion
-                } else {
-                    ArgMatch::NotApplicable
-                }
-            }
-            Some("ulong") => {
-                if *v >= 0 && *v <= u64::MAX as i128 {
-                    ArgMatch::ImplicitConversion
-                } else {
-                    ArgMatch::NotApplicable
-                }
-            }
-            Some("object") => ArgMatch::ImplicitConversion,
-            Some(_) => ArgMatch::NotApplicable,
-            None => ArgMatch::PotentiallyApplicable,
-        },
-        CsIrArgKind::LongLit(v) => match p_kw {
-            Some("long") => ArgMatch::Exact,
-            Some("ulong") if *v >= 0 => ArgMatch::ImplicitConversion,
-            Some("float" | "double" | "decimal" | "object") => ArgMatch::ImplicitConversion,
-            Some(_) => ArgMatch::NotApplicable,
-            None => ArgMatch::PotentiallyApplicable,
-        },
-        CsIrArgKind::UIntLit(v) => match p_kw {
-            Some("uint") if *v <= u32::MAX as u64 => ArgMatch::Exact,
-            Some("long" | "ulong" | "float" | "double" | "decimal" | "object") => {
-                ArgMatch::ImplicitConversion
-            }
-            Some(_) => ArgMatch::NotApplicable,
-            None => ArgMatch::PotentiallyApplicable,
-        },
+        }
         CsIrArgKind::ULongLit(_) => match p_kw {
             Some("ulong") => ArgMatch::Exact,
             Some("float" | "double" | "decimal" | "object") => ArgMatch::ImplicitConversion,
@@ -3215,6 +3477,9 @@ fn eval_arg_applicability(
                 }
             }
             (CsResolvedValueType::ProvenPredef(a), CsResolvedValueType::ProvenPredef(p)) => {
+                if !is_closed_predef_type(a) || !is_closed_predef_type(p) {
+                    return ArgMatch::PotentiallyApplicable;
+                }
                 if a == p {
                     return ArgMatch::Exact;
                 }
@@ -3242,14 +3507,26 @@ fn eval_arg_applicability(
                         | ("uint", "long" | "ulong" | "float" | "double" | "decimal")
                         | ("long", "float" | "double" | "decimal")
                         | ("ulong", "float" | "double" | "decimal")
+                        | (
+                            "char",
+                            "ushort"
+                                | "int"
+                                | "uint"
+                                | "long"
+                                | "ulong"
+                                | "float"
+                                | "double"
+                                | "decimal"
+                        )
                         | ("float", "double")
                         | (_, "object")
                 );
                 if widens {
                     return ArgMatch::ImplicitConversion;
                 }
-                if *a == "int"
-                    && matches!(*p, "byte" | "sbyte" | "short" | "ushort" | "uint" | "ulong")
+                if (*a == "int"
+                    && matches!(*p, "sbyte" | "byte" | "short" | "ushort" | "uint" | "ulong"))
+                    || (*a == "long" && *p == "ulong")
                 {
                     return ArgMatch::PotentiallyApplicable;
                 }
