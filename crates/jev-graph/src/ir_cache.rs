@@ -6179,11 +6179,8 @@ mod c_cache_tests {
         fs::write(ws.join("prov.c"), &prov_c).unwrap();
         fs::write(ws.join("main.c"), &main_c).unwrap();
 
-        let transitions: Vec<(
-            &str,
-            BTreeMap<String, Vec<u8>>,
-            BTreeSet<String>,
-        )> = vec![
+        type CTransition<'a> = (&'a str, BTreeMap<String, Vec<u8>>, BTreeSet<String>);
+        let transitions: Vec<CTransition<'_>> = vec![
             // 1. Header removal -> unresolved, then 2. Header addition -> resolved
             ("remove_header", BTreeMap::new(), BTreeSet::from(["api.h".to_string()])),
             ("add_header", BTreeMap::from([("api.h".to_string(), api_h.clone())]), BTreeSet::new()),
