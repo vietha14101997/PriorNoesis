@@ -722,6 +722,7 @@ impl LanguagePartition for CppGraphBuilder {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 enum PartitionInstance {
     #[cfg(feature = "lang-python")]
     Python(PythonGraphBuilder),
@@ -1426,6 +1427,13 @@ fn workspace_waiter_key(ns: &str, raw_key: &str) -> String {
                 raw_key.to_string()
             } else {
                 format!("rs:{raw_key}")
+            }
+        }
+        "kt" => {
+            if raw_key.starts_with("kt:") {
+                raw_key.to_string()
+            } else {
+                format!("kt:{raw_key}")
             }
         }
         _ => format!("{ns}:{raw_key}"),
@@ -2207,6 +2215,105 @@ impl WorkspaceGraphBuilder {
             cpp_rejected_header_paths,
             &KotlinPhysicalInventory::default(),
         )
+    }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.1 Level 1
+    /// map-based authoritative Kotlin inventory construction (`build_full_from_map_with_manifests_and_inventories`).
+    /// Only exposes existing `pub(crate)` authoritative construction to integration tests in `tests/`.
+    #[doc(hidden)]
+    pub fn build_full_from_map_with_kotlin_inventory_for_test(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        kotlin_inventory: &KotlinPhysicalInventory,
+    ) -> Result<Self, IrInvariantError> {
+        Self::build_full_from_map_with_manifests_and_inventories(
+            sources,
+            manifests,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            kotlin_inventory,
+        )
+    }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.1 Level 1
+    /// incremental updates carrying an explicit `Option<&KotlinPhysicalInventory>` delta (`apply_changes_with_inventories`).
+    #[doc(hidden)]
+    pub fn apply_changes_with_kotlin_inventory_for_test(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_files: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        next_kotlin_inventory: Option<&KotlinPhysicalInventory>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_with_inventories(
+            updated_sources,
+            removed_files,
+            updated_manifests,
+            removed_manifests,
+            None,
+            None,
+            next_kotlin_inventory,
+        )
+    }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.1 Level 1
+    /// M10a/M10b transactional rollback tests (`apply_changes_internal` with explicit `next_kotlin_inventory` and `post_merge_check`).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_changes_with_kotlin_inventory_and_post_check_for_test<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_files: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        next_kotlin_inventory: Option<&KotlinPhysicalInventory>,
+        post_merge_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_files,
+            updated_manifests,
+            removed_manifests,
+            None,
+            None,
+            next_kotlin_inventory,
+            post_merge_check,
+        )
+    }
+
+    /// Documented test-harness accessor (`#[doc(hidden)]`) returning
+    /// `(kotlin_inventory, kotlin_inventory_known, has_kotlin_partition)` for M9/M10 assertions.
+    #[doc(hidden)]
+    pub fn kotlin_inventory_state_for_test(&self) -> (&KotlinPhysicalInventory, bool, bool) {
+        (
+            &self.kotlin_inventory,
+            self.kotlin_inventory_known,
+            self.slots[PartitionKind::Kotlin.slot_idx()].is_some(),
+        )
+    }
+
+    /// Documented test-harness accessor (`#[doc(hidden)]`) indicating whether the most recent
+    /// `apply_changes_*` call entered the fast-delta path and rolled back in `post_merge_check` (M10a).
+    #[doc(hidden)]
+    pub fn last_fast_delta_post_check_rollback_for_test(&self) -> bool {
+        self.last_apply_fast_delta_outcome == FastDeltaOutcome::PostCheckRollback
+    }
+
+    /// Documented test-harness accessor (`#[doc(hidden)]`) returning the live retained manifests map
+    /// for rollback verification (M10a/M10b).
+    #[doc(hidden)]
+    pub fn manifests_for_test(&self) -> &BTreeMap<String, Vec<u8>> {
+        self.cached_manifests()
+    }
+
+    /// Documented test-harness accessor (`#[doc(hidden)]`) returning the cached content BLAKE3 digest map.
+    #[doc(hidden)]
+    pub fn cached_file_digests_for_test(&self) -> BTreeMap<String, String> {
+        self.cached_file_digests()
     }
 
     pub(crate) fn build_full_from_map_with_manifests_and_inventories(

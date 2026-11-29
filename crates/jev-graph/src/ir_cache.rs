@@ -1637,6 +1637,59 @@ impl IrCache {
             }),
         }
     }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.1 Level 1
+    /// Mode 3/Mode 4 SQLite persistence verification. Calls `layout.ensure_dirs_anchored()`,
+    /// acquires `WorktreeCacheBuildLock::open(layout)`, and delegates directly to
+    /// production `IrCache::persist_snapshot(...)` without bypassing any production path.
+    #[doc(hidden)]
+    pub fn persist_workspace_snapshot_for_test(
+        layout: &GraphWorktreeLayout,
+        compat_key: &IrCacheCompatKey,
+        builder: &crate::workspace_ir::WorkspaceGraphBuilder,
+        generation_id: u64,
+        dirty_sig_hex: &str,
+        limits: IrCacheLimits,
+    ) -> Result<CacheWriteStatus, StorageError> {
+        let _anchored = layout.ensure_dirs_anchored()?;
+        let mut lock = jev_storage::WorktreeCacheBuildLock::open(layout)?;
+        let guard = lock.acquire()?;
+        Self::persist_snapshot(
+            layout,
+            &guard,
+            compat_key,
+            builder,
+            generation_id,
+            dirty_sig_hex,
+            None,
+            limits,
+            CachePolicy::Enabled,
+            false,
+        )
+    }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.1 Level 1
+    /// Mode 3/Mode 4 SQLite rehydration verification. Acquires `WorktreeCacheBuildLock::open(layout)`
+    /// and delegates directly to production `IrCache::load_and_hydrate(...)` with `CachePolicy::Enabled`.
+    #[doc(hidden)]
+    pub fn load_and_hydrate_workspace_for_test(
+        layout: &GraphWorktreeLayout,
+        compat_key: &IrCacheCompatKey,
+        limits: IrCacheLimits,
+    ) -> Result<
+        (
+            Option<crate::workspace_ir::WorkspaceGraphBuilder>,
+            CacheLoadOutcome,
+            u64,
+        ),
+        StorageError,
+    > {
+        let mut lock = jev_storage::WorktreeCacheBuildLock::open(layout)?;
+        let guard = lock.acquire()?;
+        let (builder_opt, _comm_opt, outcome, reset_cnt) =
+            Self::load_and_hydrate(layout, &guard, compat_key, limits, CachePolicy::Enabled)?;
+        Ok((builder_opt, outcome, reset_cnt))
+    }
 }
 
 #[cfg(all(

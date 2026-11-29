@@ -186,66 +186,168 @@ impl KotlinGraphBuilder {
             inv
         };
 
-        let inv_changed = next_inv != self.inventory;
-        let kmp_or_expect_changed = removed_or_changed.iter().any(|p| {
-            self.extractions
-                .get(p)
-                .is_some_and(|e| !e.source_root.is_clean() || e.has_kmp_expect_actual)
-                || next_extractions
-                    .get(p)
-                    .is_some_and(|e| !e.source_root.is_clean() || e.has_kmp_expect_actual)
-        });
+        let mut changed_rej_roots = BTreeSet::new();
+        let mut changed_java_roots = BTreeSet::new();
+        let mut changed_kmp_mods = BTreeSet::new();
+        let mut changed_expect_mods = BTreeSet::new();
+        let mut global_expect_changed = false;
 
-        let mut dirty_files = BTreeSet::new();
-        if inv_changed || kmp_or_expect_changed {
-            for p in next_extractions.keys() {
-                dirty_files.insert(p.clone());
+        for rej in self
+            .inventory
+            .rejected_kt_paths
+            .symmetric_difference(&next_inv.rejected_kt_paths)
+        {
+            match KotlinSourceRoot::classify(rej) {
+                KotlinSourceRoot::Clean {
+                    module_prefix,
+                    source_set,
+                } => {
+                    changed_rej_roots.insert(RootKey {
+                        module_prefix,
+                        source_set,
+                    });
+                }
+                KotlinSourceRoot::Kmp { module_prefix, .. } => {
+                    changed_kmp_mods.insert(module_prefix);
+                }
+                KotlinSourceRoot::Unclassified => {}
             }
-        } else {
-            for p in &removed_or_changed {
-                if next_extractions.contains_key(p) {
-                    dirty_files.insert(p.clone());
+        }
+        for jp in self
+            .inventory
+            .colocated_java_paths
+            .symmetric_difference(&next_inv.colocated_java_paths)
+        {
+            if let Some(rk) = classify_java_root(jp) {
+                changed_java_roots.insert(rk);
+            }
+        }
+        for p in &removed_or_changed {
+            for e in [self.extractions.get(p), next_extractions.get(p)]
+                .into_iter()
+                .flatten()
+            {
+                if let KotlinSourceRoot::Kmp { module_prefix, .. } = &e.source_root {
+                    changed_kmp_mods.insert(module_prefix.clone());
                 }
             }
-            // Reverse dependencies from old graph
-            for p in &removed_or_changed {
-                if let Some(rev) = self.graph.dependencies.reverse_deps.get(p) {
-                    for dep in rev {
-                        if next_extractions.contains_key(dep) {
-                            dirty_files.insert(dep.clone());
+            let prev_exp = self.extractions.get(p).is_some_and(|e| e.has_kmp_expect_actual);
+            let next_exp = next_extractions
+                .get(p)
+                .is_some_and(|e| e.has_kmp_expect_actual);
+            if prev_exp || next_exp {
+                for e in [self.extractions.get(p), next_extractions.get(p)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if e.has_kmp_expect_actual {
+                        match &e.source_root {
+                            KotlinSourceRoot::Clean { module_prefix, .. }
+                            | KotlinSourceRoot::Kmp { module_prefix, .. } => {
+                                changed_expect_mods.insert(module_prefix.clone());
+                            }
+                            KotlinSourceRoot::Unclassified => {
+                                global_expect_changed = true;
+                            }
                         }
                     }
                 }
             }
-            // Same-package peers & waiter wakeup
-            let mut changed_pkgs = BTreeSet::new();
-            for p in &removed_or_changed {
-                if let Some(e) = self.extractions.get(p) {
-                    changed_pkgs.insert(e.package_name.clone());
-                }
-                if let Some(e) = next_extractions.get(p) {
-                    changed_pkgs.insert(e.package_name.clone());
+        }
+
+        let mut changed_taint_waiters = BTreeSet::new();
+        for rk in &changed_rej_roots {
+            changed_taint_waiters.insert(format!("kt:root_rej:{}", root_waiter_id(rk)));
+        }
+        for rk in &changed_java_roots {
+            changed_taint_waiters.insert(format!("kt:root_java:{}", root_waiter_id(rk)));
+        }
+        for m in changed_kmp_mods.union(&changed_expect_mods) {
+            changed_taint_waiters.insert(format!("kt:mod_taint:{}", mod_waiter_id(m)));
+        }
+        if global_expect_changed {
+            changed_taint_waiters.insert(format!("kt:mod_taint:{}", mod_waiter_id("")));
+        }
+
+        let mut dirty_files = BTreeSet::new();
+        for p in &removed_or_changed {
+            if next_extractions.contains_key(p) {
+                dirty_files.insert(p.clone());
+            }
+        }
+        // Reverse dependencies from old graph
+        for p in &removed_or_changed {
+            if let Some(rev) = self.graph.dependencies.reverse_deps.get(p) {
+                for dep in rev {
+                    if next_extractions.contains_key(dep) {
+                        dirty_files.insert(dep.clone());
+                    }
                 }
             }
-            for (p, ext) in &next_extractions {
-                if changed_pkgs.contains(&ext.package_name) {
-                    dirty_files.insert(p.clone());
+        }
+        // Scoped same-package peers, taint root/module sensitivity & waiter wakeup
+        let mut changed_pkg_roots: BTreeSet<(Option<RootKey>, String)> = BTreeSet::new();
+        let mut changed_pkgs = BTreeSet::new();
+        let mut changed_fqns = BTreeSet::new();
+        for p in &removed_or_changed {
+            let old_opt = self.extractions.get(p);
+            let new_opt = next_extractions.get(p);
+            let decl_changed = match (old_opt, new_opt) {
+                (Some(o), Some(n)) => decl_surface_fp(o) != decl_surface_fp(n),
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if decl_changed {
+                for e in [old_opt, new_opt].into_iter().flatten() {
+                    changed_pkg_roots
+                        .insert((WorkspaceIndex::root_key(e), e.package_name.clone()));
+                    changed_pkgs.insert(e.package_name.clone());
+                    for sym in &e.symbols {
+                        if sym.kind != "module" {
+                            changed_fqns.insert(fq_join(&e.package_name, &sym.name));
+                            if !sym.qualified_name.is_empty() {
+                                changed_fqns.insert(sym.qualified_name.clone());
+                            }
+                        }
+                    }
                 }
             }
-            for (waiter_key, waiters) in &self.graph.dependencies.unresolved_module_waiters {
-                let pkg_match = waiter_key
-                    .strip_prefix("kt:pkg:")
-                    .is_some_and(|pkg| changed_pkgs.contains(pkg));
-                let fqn_match = waiter_key.strip_prefix("kt:fqn:").is_some_and(|fqn| {
-                    changed_pkgs
+        }
+        for (p, ext) in &next_extractions {
+            let ext_rk = WorkspaceIndex::root_key(ext);
+            let same_pkg_hit = changed_pkg_roots.contains(&(ext_rk.clone(), ext.package_name.clone()))
+                || ext.imports.iter().any(|imp| match &imp.kind {
+                    KotlinImportKind::Wildcard { package_prefix } => {
+                        changed_pkg_roots.contains(&(ext_rk.clone(), package_prefix.clone()))
+                    }
+                    KotlinImportKind::Explicit { .. } => false,
+                });
+            let taint_root_hit = global_expect_changed
+                || ext_rk.as_ref().is_some_and(|rk| {
+                    changed_rej_roots.contains(rk) || changed_java_roots.contains(rk)
+                })
+                || module_prefix_for_ext(ext).is_some_and(|m| {
+                    changed_kmp_mods.contains(m) || changed_expect_mods.contains(m)
+                });
+            if same_pkg_hit || taint_root_hit {
+                dirty_files.insert(p.clone());
+            }
+        }
+        for (waiter_key, waiters) in &self.graph.dependencies.unresolved_module_waiters {
+            let pkg_match = waiter_key.strip_prefix("kt:pkg:").is_some_and(|tok| {
+                changed_pkgs.contains(tok) || changed_fqns.contains(tok)
+            });
+            let fqn_match = waiter_key.strip_prefix("kt:fqn:").is_some_and(|fqn| {
+                changed_fqns.contains(fqn)
+                    || changed_pkgs
                         .iter()
                         .any(|pkg| fqn == pkg || fqn.starts_with(&format!("{pkg}.")))
-                });
-                if pkg_match || fqn_match {
-                    for w in waiters {
-                        if next_extractions.contains_key(w) {
-                            dirty_files.insert(w.clone());
-                        }
+            });
+            let taint_match = changed_taint_waiters.contains(waiter_key);
+            if pkg_match || fqn_match || taint_match {
+                for w in waiters {
+                    if next_extractions.contains_key(w) {
+                        dirty_files.insert(w.clone());
                     }
                 }
             }
@@ -371,6 +473,14 @@ impl KotlinGraphBuilder {
                     entry.rel_path
                 )));
             }
+            if res.file_deps != entry.expected_file_deps
+                || res.waiter_keys != entry.expected_waiter_keys
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "mismatched Kotlin file_deps/waiters for '{}'",
+                    entry.rel_path
+                )));
+            }
             if let Some(prev_inv) = &expected_inv {
                 if prev_inv != &row_inv {
                     return Err(IrCacheError::Integrity(format!(
@@ -481,6 +591,17 @@ type KotlinPkgSymbolMap<'a> = BTreeMap<(RootKey, String, String), Vec<(&'a Kotli
 
 struct WorkspaceIndex<'a> {
     extractions: &'a BTreeMap<String, KotlinFileExtraction>,
+    kmp_modules: BTreeSet<String>,
+    expect_actual_modules: BTreeSet<String>,
+    global_expect_actual: bool,
+    rejected_roots: BTreeSet<RootKey>,
+    java_roots: BTreeSet<RootKey>,
+    kmp_dep_paths_by_mod: BTreeMap<String, BTreeSet<String>>,
+    rejected_kmp_paths_by_mod: BTreeMap<String, BTreeSet<String>>,
+    expect_actual_dep_paths_by_mod: BTreeMap<String, BTreeSet<String>>,
+    global_expect_actual_dep_paths: BTreeSet<String>,
+    rejected_paths_by_root: BTreeMap<RootKey, BTreeSet<String>>,
+    java_paths_by_root: BTreeMap<RootKey, BTreeSet<String>>,
     root_taints: BTreeMap<RootKey, &'static str>,
     known_packages: BTreeMap<RootKey, BTreeSet<String>>,
     /// (RootKey, package, simple_name) -> Vec<(&KotlinFileExtraction, &KotlinSymbol)>
@@ -511,21 +632,55 @@ impl<'a> WorkspaceIndex<'a> {
         inventory: &KotlinPhysicalInventory,
     ) -> Self {
         let mut kmp_modules = BTreeSet::new();
-        let mut any_expect_actual = false;
+        let mut expect_actual_modules = BTreeSet::new();
+        let mut global_expect_actual = false;
+        let mut kmp_dep_paths_by_mod: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut rejected_kmp_paths_by_mod: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut expect_actual_dep_paths_by_mod: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut global_expect_actual_dep_paths: BTreeSet<String> = BTreeSet::new();
+        let mut rejected_paths_by_root: BTreeMap<RootKey, BTreeSet<String>> = BTreeMap::new();
+        let mut java_paths_by_root: BTreeMap<RootKey, BTreeSet<String>> = BTreeMap::new();
+
         for ext in extractions.values() {
             match &ext.source_root {
                 KotlinSourceRoot::Kmp { module_prefix, .. } => {
                     kmp_modules.insert(module_prefix.clone());
+                    kmp_dep_paths_by_mod
+                        .entry(module_prefix.clone())
+                        .or_default()
+                        .insert(ext.rel_path.clone());
+                    if ext.has_kmp_expect_actual {
+                        expect_actual_modules.insert(module_prefix.clone());
+                        expect_actual_dep_paths_by_mod
+                            .entry(module_prefix.clone())
+                            .or_default()
+                            .insert(ext.rel_path.clone());
+                    }
                 }
-                KotlinSourceRoot::Clean { .. } | KotlinSourceRoot::Unclassified => {}
-            }
-            if ext.has_kmp_expect_actual {
-                any_expect_actual = true;
+                KotlinSourceRoot::Clean { module_prefix, .. } => {
+                    if ext.has_kmp_expect_actual {
+                        expect_actual_modules.insert(module_prefix.clone());
+                        expect_actual_dep_paths_by_mod
+                            .entry(module_prefix.clone())
+                            .or_default()
+                            .insert(ext.rel_path.clone());
+                    }
+                }
+                KotlinSourceRoot::Unclassified => {
+                    if ext.has_kmp_expect_actual {
+                        global_expect_actual = true;
+                        global_expect_actual_dep_paths.insert(ext.rel_path.clone());
+                    }
+                }
             }
         }
         for rej in &inventory.rejected_kt_paths {
             if let KotlinSourceRoot::Kmp { module_prefix, .. } = KotlinSourceRoot::classify(rej) {
-                kmp_modules.insert(module_prefix);
+                kmp_modules.insert(module_prefix.clone());
+                rejected_kmp_paths_by_mod
+                    .entry(module_prefix)
+                    .or_default()
+                    .insert(rej.clone());
             }
         }
 
@@ -536,16 +691,25 @@ impl<'a> WorkspaceIndex<'a> {
                 source_set,
             } = KotlinSourceRoot::classify(rej)
             {
-                rejected_roots.insert(RootKey {
+                let rk = RootKey {
                     module_prefix,
                     source_set,
-                });
+                };
+                rejected_paths_by_root
+                    .entry(rk.clone())
+                    .or_default()
+                    .insert(rej.clone());
+                rejected_roots.insert(rk);
             }
         }
 
         let mut java_roots = BTreeSet::new();
         for jp in &inventory.colocated_java_paths {
             if let Some(rk) = classify_java_root(jp) {
+                java_paths_by_root
+                    .entry(rk.clone())
+                    .or_default()
+                    .insert(jp.clone());
                 java_roots.insert(rk);
             }
         }
@@ -581,7 +745,7 @@ impl<'a> WorkspaceIndex<'a> {
                 };
                 if kmp_modules.contains(module_prefix) {
                     root_taints.insert(rk.clone(), "kmp_module_taint");
-                } else if any_expect_actual {
+                } else if global_expect_actual || expect_actual_modules.contains(module_prefix) {
                     root_taints.insert(rk.clone(), "expect_actual_taint");
                 } else if rejected_roots.contains(&rk) {
                     root_taints.insert(rk.clone(), "rejected_kotlin_sources_in_root");
@@ -649,6 +813,17 @@ impl<'a> WorkspaceIndex<'a> {
 
         let mut idx = Self {
             extractions,
+            kmp_modules,
+            expect_actual_modules,
+            global_expect_actual,
+            rejected_roots,
+            java_roots,
+            kmp_dep_paths_by_mod,
+            rejected_kmp_paths_by_mod,
+            expect_actual_dep_paths_by_mod,
+            global_expect_actual_dep_paths,
+            rejected_paths_by_root,
+            java_paths_by_root,
             root_taints,
             known_packages,
             top_level_by_pkg_name,
@@ -798,6 +973,74 @@ fn assemble_graph(per_file: &BTreeMap<String, FileResolutionOutput>) -> GraphIr 
     g
 }
 
+impl<'a> WorkspaceIndex<'a> {
+    fn context_taint_fp(&self, ext: &KotlinFileExtraction) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"KT_CTX_TAINT_V1\0");
+        let rk = Self::root_key(ext);
+        let mod_prefix = module_prefix_for_ext(ext);
+        if let Some(mod_p) = mod_prefix {
+            h.update(&(mod_p.len() as u32).to_le_bytes());
+            h.update(mod_p.as_bytes());
+            if let Some(kmp_paths) = self.kmp_dep_paths_by_mod.get(mod_p) {
+                h.update(&(kmp_paths.len() as u64).to_le_bytes());
+                for p in kmp_paths {
+                    h.update(&(p.len() as u32).to_le_bytes());
+                    h.update(p.as_bytes());
+                }
+            } else {
+                h.update(&0u64.to_le_bytes());
+            }
+            if let Some(rkmp_paths) = self.rejected_kmp_paths_by_mod.get(mod_p) {
+                h.update(&(rkmp_paths.len() as u64).to_le_bytes());
+                for p in rkmp_paths {
+                    h.update(&(p.len() as u32).to_le_bytes());
+                    h.update(p.as_bytes());
+                }
+            } else {
+                h.update(&0u64.to_le_bytes());
+            }
+            if let Some(exp_paths) = self.expect_actual_dep_paths_by_mod.get(mod_p) {
+                h.update(&(exp_paths.len() as u64).to_le_bytes());
+                for p in exp_paths {
+                    h.update(&(p.len() as u32).to_le_bytes());
+                    h.update(p.as_bytes());
+                }
+            } else {
+                h.update(&0u64.to_le_bytes());
+            }
+        } else {
+            h.update(&u32::MAX.to_le_bytes());
+        }
+        h.update(&(self.global_expect_actual_dep_paths.len() as u64).to_le_bytes());
+        for p in &self.global_expect_actual_dep_paths {
+            h.update(&(p.len() as u32).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+        if let Some(rk) = &rk {
+            if let Some(rejs) = self.rejected_paths_by_root.get(rk) {
+                h.update(&(rejs.len() as u64).to_le_bytes());
+                for p in rejs {
+                    h.update(&(p.len() as u32).to_le_bytes());
+                    h.update(p.as_bytes());
+                }
+            } else {
+                h.update(&0u64.to_le_bytes());
+            }
+            if let Some(javas) = self.java_paths_by_root.get(rk) {
+                h.update(&(javas.len() as u64).to_le_bytes());
+                for p in javas {
+                    h.update(&(p.len() as u32).to_le_bytes());
+                    h.update(p.as_bytes());
+                }
+            } else {
+                h.update(&0u64.to_le_bytes());
+            }
+        }
+        hex::encode(h.finalize().as_bytes())
+    }
+}
+
 fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileResolutionOutput {
     let mut edges = Vec::new();
     let mut unresolved = Vec::new();
@@ -805,6 +1048,46 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
     let mut waiter_keys = BTreeSet::new();
 
     let taint = ctx.taint_for(ext);
+    if taint.is_some() {
+        if let Some(mod_prefix) = module_prefix_for_ext(ext) {
+            if ctx.kmp_modules.contains(mod_prefix)
+                || ctx.expect_actual_modules.contains(mod_prefix)
+                || ctx.global_expect_actual
+            {
+                waiter_keys.insert(format!("kt:mod_taint:{}", mod_waiter_id(mod_prefix)));
+            }
+            if let Some(kmp_paths) = ctx.kmp_dep_paths_by_mod.get(mod_prefix) {
+                for dep in kmp_paths {
+                    if dep != &ext.rel_path {
+                        file_deps.insert(dep.clone());
+                    }
+                }
+            }
+            if let Some(exp_paths) = ctx.expect_actual_dep_paths_by_mod.get(mod_prefix) {
+                for dep in exp_paths {
+                    if dep != &ext.rel_path {
+                        file_deps.insert(dep.clone());
+                    }
+                }
+            }
+        } else if ctx.global_expect_actual {
+            waiter_keys.insert(format!("kt:mod_taint:{}", mod_waiter_id("")));
+        }
+        for dep in &ctx.global_expect_actual_dep_paths {
+            if dep != &ext.rel_path {
+                file_deps.insert(dep.clone());
+            }
+        }
+        if let Some(rk) = WorkspaceIndex::root_key(ext) {
+            if ctx.rejected_roots.contains(&rk) {
+                waiter_keys.insert(format!("kt:root_rej:{}", root_waiter_id(&rk)));
+            }
+            if ctx.java_roots.contains(&rk) {
+                waiter_keys.insert(format!("kt:root_java:{}", root_waiter_id(&rk)));
+            }
+        }
+    }
+
     if !ext.poisoned_header {
         if let Some(taint_detail) = taint {
             for sup in &ext.supertypes {
@@ -884,7 +1167,9 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
     } else {
         IrResolutionCompleteness::Complete
     };
-    let file_resolution_fp = compute_file_res_fp(ext, &edges, &unresolved);
+    let ctx_fp = ctx.context_taint_fp(ext);
+    let file_resolution_fp =
+        compute_file_res_fp(ext, taint, &ctx_fp, &edges, &unresolved, &file_deps, &waiter_keys);
     let resolution_fp = file_resolution_fp.clone();
 
     let summary = FileIrSummary {
@@ -1342,6 +1627,7 @@ fn resolve_direct_call(
         let mut l3a_fns = Vec::new();
         let mut l3a_classes = Vec::new();
         let mut l3a_blocked: Option<UnresolvedRefReason> = None;
+        let mut l3a_blocked_files: BTreeSet<String> = BTreeSet::new();
 
         for fq in &matching_imports {
             if let Some(cands) = ctx.top_level_by_fq.get(&(rk.clone(), fq.clone())) {
@@ -1349,6 +1635,9 @@ fn resolve_direct_call(
                     if c_sym.kind == "function" {
                         if !c_sym.type_params.is_empty() {
                             l3a_blocked = Some(UnresolvedRefReason::DynamicCallee);
+                            if c_ext.rel_path != ext.rel_path {
+                                l3a_blocked_files.insert(c_ext.rel_path.clone());
+                            }
                             continue;
                         }
                         if is_accessible(ext, c_ext, c_sym) {
@@ -1357,6 +1646,9 @@ fn resolve_direct_call(
                             l3a_blocked = Some(UnresolvedRefReason::UnsupportedBuildConfig {
                                 detail: "internal_visibility_unproven_module".to_string(),
                             });
+                            if c_ext.rel_path != ext.rel_path {
+                                l3a_blocked_files.insert(c_ext.rel_path.clone());
+                            }
                         }
                     } else if c_sym.kind == "class" {
                         l3a_classes.push((c_ext, c_sym));
@@ -1367,8 +1659,10 @@ fn resolve_direct_call(
 
         if let Some(blk) = l3a_blocked {
             if l3a_fns.is_empty() && l3a_classes.is_empty() {
+                file_deps.extend(l3a_blocked_files);
                 for fq in &matching_imports {
                     waiter_keys.insert(format!("kt:fqn:{fq}"));
+                    waiter_keys.insert(format!("kt:pkg:{fq}"));
                 }
                 unresolved.push(UnresolvedReference {
                     file: ext.rel_path.clone(),
@@ -1580,6 +1874,16 @@ fn resolve_direct_call(
                 return;
             }
             Err(reason) => {
+                for &(c_ext, _) in &l3b_fns {
+                    if c_ext.rel_path != ext.rel_path {
+                        file_deps.insert(c_ext.rel_path.clone());
+                    }
+                }
+                let fq = fq_join(&ext.package_name, callee_name);
+                waiter_keys.insert(format!("kt:pkg:{fq}"));
+                if !ext.package_name.is_empty() {
+                    waiter_keys.insert(format!("kt:pkg:{}", ext.package_name));
+                }
                 unresolved.push(UnresolvedReference {
                     file: ext.rel_path.clone(),
                     enclosing_symbol: Some(cs.enclosing_symbol.clone()),
@@ -1627,6 +1931,16 @@ fn resolve_direct_call(
                 ));
             }
             Err(reason) => {
+                for &(c_ext, _) in &ctors {
+                    if c_ext.rel_path != ext.rel_path {
+                        file_deps.insert(c_ext.rel_path.clone());
+                    }
+                }
+                let fq = fq_join(&ext.package_name, callee_name);
+                waiter_keys.insert(format!("kt:pkg:{fq}"));
+                if !ext.package_name.is_empty() {
+                    waiter_keys.insert(format!("kt:pkg:{}", ext.package_name));
+                }
                 unresolved.push(UnresolvedReference {
                     file: ext.rel_path.clone(),
                     enclosing_symbol: Some(cs.enclosing_symbol.clone()),
@@ -1674,6 +1988,7 @@ fn resolve_direct_call(
             {
                 unknown_wildcard = true;
                 waiter_keys.insert(format!("kt:pkg:{wpkg}"));
+                waiter_keys.insert(format!("kt:pkg:{}.{}", wpkg, callee_name));
                 continue;
             }
             if let Some(cands) =
@@ -1715,6 +2030,15 @@ fn resolve_direct_call(
                     return;
                 }
                 Err(reason) => {
+                    for &(c_ext, _) in &l3c_fns {
+                        if c_ext.rel_path != ext.rel_path {
+                            file_deps.insert(c_ext.rel_path.clone());
+                        }
+                    }
+                    for wpkg in &wildcards {
+                        waiter_keys.insert(format!("kt:pkg:{wpkg}"));
+                        waiter_keys.insert(format!("kt:pkg:{wpkg}.{callee_name}"));
+                    }
                     unresolved.push(UnresolvedReference {
                         file: ext.rel_path.clone(),
                         enclosing_symbol: Some(cs.enclosing_symbol.clone()),
@@ -1756,10 +2080,12 @@ fn resolve_direct_call(
         }
     }
 
-    waiter_keys.insert(format!(
-        "kt:fqn:{}",
-        fq_join(&ext.package_name, callee_name)
-    ));
+    let fq = fq_join(&ext.package_name, callee_name);
+    waiter_keys.insert(format!("kt:fqn:{fq}"));
+    waiter_keys.insert(format!("kt:pkg:{fq}"));
+    if !ext.package_name.is_empty() {
+        waiter_keys.insert(format!("kt:pkg:{}", ext.package_name));
+    }
     unresolved.push(UnresolvedReference {
         file: ext.rel_path.clone(),
         enclosing_symbol: Some(cs.enclosing_symbol.clone()),
@@ -2647,11 +2973,71 @@ fn normalize_rel(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
+fn root_waiter_id(rk: &RootKey) -> String {
+    if rk.module_prefix.is_empty() {
+        format!(".:{}", rk.source_set)
+    } else {
+        format!("{}:{}", rk.module_prefix, rk.source_set)
+    }
+}
+
+fn mod_waiter_id(module_prefix: &str) -> &str {
+    if module_prefix.is_empty() {
+        "."
+    } else {
+        module_prefix
+    }
+}
+
+fn module_prefix_for_ext(ext: &KotlinFileExtraction) -> Option<&str> {
+    match &ext.source_root {
+        KotlinSourceRoot::Clean { module_prefix, .. }
+        | KotlinSourceRoot::Kmp { module_prefix, .. } => Some(module_prefix.as_str()),
+        KotlinSourceRoot::Unclassified => None,
+    }
+}
+
+fn decl_surface_fp(ext: &KotlinFileExtraction) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"KT_DECL_SURFACE_V1\0");
+    if let Some(m) = module_prefix_for_ext(ext) {
+        h.update(m.as_bytes());
+    }
+    h.update(b"\0");
+    h.update(ext.package_name.as_bytes());
+    h.update(&[ext.poisoned_header as u8, ext.has_kmp_expect_actual as u8]);
+    h.update(&(ext.symbols.len() as u64).to_le_bytes());
+    for sym in &ext.symbols {
+        h.update(sym.key.as_bytes());
+        h.update(b"|");
+        h.update(sym.container.as_deref().unwrap_or("").as_bytes());
+        h.update(b"|");
+        h.update(sym.name.as_bytes());
+        h.update(b"|");
+        h.update(sym.kind.as_bytes());
+        h.update(b"|");
+        h.update(sym.sig_hash.as_deref().unwrap_or("").as_bytes());
+        h.update(&[
+            sym.visibility as u8,
+            sym.modality as u8,
+            sym.is_companion as u8,
+            sym.is_inner as u8,
+        ]);
+        h.update(&(sym.type_params.len() as u32).to_le_bytes());
+        h.update(&(sym.params.len() as u32).to_le_bytes());
+        h.update(sym.return_type.as_deref().unwrap_or("").as_bytes());
+    }
+    hex::encode(h.finalize().as_bytes())
+}
+
 fn classify_java_root(rel_path: &str) -> Option<RootKey> {
     let norm = normalize_rel(rel_path);
     let segs: Vec<&str> = norm.split('/').collect();
     for i in 0..segs.len() {
-        if segs[i] == "src" && i + 2 < segs.len() && segs[i + 2] == "java" {
+        if segs[i] == "src"
+            && i + 2 < segs.len()
+            && (segs[i + 2] == "java" || segs[i + 2] == "kotlin")
+        {
             let source_set = segs[i + 1];
             if !source_set.is_empty() {
                 let module_prefix = if i == 0 {
@@ -2691,23 +3077,74 @@ fn normalize_inventory(
 
 fn compute_file_res_fp(
     ext: &KotlinFileExtraction,
+    taint: Option<&str>,
+    context_taint_fp: &str,
     edges: &[IrEdge],
     unresolved: &[UnresolvedReference],
+    file_deps: &BTreeSet<String>,
+    waiter_keys: &BTreeSet<String>,
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"KT_FILE_RES_V1\0");
+    h.update(b"KT_FILE_RES_V2\0");
     h.update(ext.body_fp.as_bytes());
+    h.update(b"\0");
+    h.update(taint.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update(context_taint_fp.as_bytes());
     h.update(&(edges.len() as u64).to_le_bytes());
     for e in edges {
         h.update(e.src.as_bytes());
         h.update(b"->");
         h.update(e.dst.as_bytes());
+        h.update(&(e.relation as u32).to_le_bytes());
+        h.update(&(e.confidence as u32).to_le_bytes());
+        h.update(&(e.provenance.kind as u32).to_le_bytes());
         h.update(&(e.provenance.site_line).to_le_bytes());
     }
     h.update(&(unresolved.len() as u64).to_le_bytes());
     for u in unresolved {
-        h.update(u.raw_target.as_bytes());
+        h.update(u.enclosing_symbol.as_deref().unwrap_or("").as_bytes());
+        h.update(b"|");
         h.update(&u.line.to_le_bytes());
+        h.update(&(u.kind as u32).to_le_bytes());
+        h.update(b"|");
+        h.update(u.raw_target.as_bytes());
+        h.update(b"|");
+        match &u.reason {
+            UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                h.update(b"UnsupportedBuildConfig:");
+                h.update(detail.as_bytes());
+            }
+            UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                h.update(b"AmbiguousTarget:");
+                h.update(&(candidates.len() as u64).to_le_bytes());
+                for c in candidates {
+                    h.update(c.as_bytes());
+                    h.update(b",");
+                }
+            }
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                h.update(b"SnapshotOrdinalOnlyTarget:");
+                h.update(&(candidates.len() as u64).to_le_bytes());
+                for c in candidates {
+                    h.update(c.as_bytes());
+                    h.update(b",");
+                }
+            }
+            other => {
+                h.update(format!("{other:?}").as_bytes());
+            }
+        }
+    }
+    h.update(&(file_deps.len() as u64).to_le_bytes());
+    for dep in file_deps {
+        h.update(dep.as_bytes());
+        h.update(b"\0");
+    }
+    h.update(&(waiter_keys.len() as u64).to_le_bytes());
+    for wk in waiter_keys {
+        h.update(wk.as_bytes());
+        h.update(b"\0");
     }
     hex::encode(h.finalize().as_bytes())
 }
@@ -3793,6 +4230,38 @@ mod tests {
                 Err(IrCacheError::Codec(_))
             ));
         }
+        // cross_row_kotlin_physical_inventory_mismatch across two valid KTIRV v1 rows
+        {
+            let mut inv_other = KotlinPhysicalInventory::default();
+            inv_other
+                .colocated_java_paths
+                .insert("src/main/java/other/Peer.java".to_string());
+            let kb_other = KotlinGraphBuilder::build_from_sources_with_inventory(&srcs, &inv_other);
+            let other_entries = kb_other.export_cache_entries().unwrap();
+            let e1 = &other_entries[1];
+            let mut tam = hydrated.clone();
+            tam[1] = HydratedPartitionFile {
+                rel_path: e1.rel_path.clone(),
+                partition: e1.partition.to_string(),
+                content_blake3: e1.content_blake3.clone(),
+                body_fp: e1.body_fp.clone(),
+                file_resolution_fp: e1.file_resolution_fp.clone(),
+                resolution_fp: e1.resolution_fp.clone(),
+                resolution_completeness: e1.resolution_completeness.to_string(),
+                parse_status: e1.parse_status.clone(),
+                parse_error_count: e1.parse_error_count,
+                has_wildcard_import: e1.has_wildcard_import,
+                parsed_payload: e1.parsed_payload.clone(),
+                resolved_payload: e1.resolved_payload.clone(),
+                expected_file_deps: e1.forward_file_deps.clone(),
+                expected_waiter_keys: e1.unresolved_waiter_keys.clone(),
+            };
+            let refs: Vec<_> = tam.iter().collect();
+            assert!(matches!(
+                KotlinGraphBuilder::from_hydrated_entries(&refs, 16 * 1024 * 1024, 64 * 1024 * 1024, &mut 0),
+                Err(IrCacheError::Integrity(_))
+            ));
+        }
 
         // Unknown empty hydration fail-closed
         let mut empty_hyd = WorkspaceGraphBuilder::from_hydrated_snapshot(
@@ -3811,5 +4280,91 @@ mod tests {
             .apply_changes(&upd_unk, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
             .unwrap_err();
         assert!(matches!(err, IrInvariantError::DanglingEdgeSource { .. }));
+    }
+
+    #[test]
+    fn impl_gap_01_scoped_taint_waiters_and_hydrated_integrity() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert(
+            "mod-a/src/main/kotlin/a/App.kt".to_string(),
+            b"package a\nfun main() {\n    ping()\n}\n".to_vec(),
+        );
+        srcs.insert(
+            "mod-a/src/main/kotlin/a/Prov.kt".to_string(),
+            b"package a\nfun ping() {}\n".to_vec(),
+        );
+        srcs.insert(
+            "mod-b/src/main/kotlin/b/AppB.kt".to_string(),
+            b"package b\nfun run() {\n    ok()\n}\n".to_vec(),
+        );
+        srcs.insert(
+            "mod-b/src/main/kotlin/b/ProvB.kt".to_string(),
+            b"package b\nfun ok() {}\n".to_vec(),
+        );
+
+        let mut kb = KotlinGraphBuilder::build_from_sources(&srcs);
+        assert!(kb.graph().dependencies.unresolved_module_waiters.is_empty());
+
+        let clean_entries = kb.export_cache_entries().unwrap();
+        let mut tam_hydrated: Vec<HydratedPartitionFile> = clean_entries
+            .into_iter()
+            .map(|e| HydratedPartitionFile {
+                rel_path: e.rel_path,
+                partition: e.partition.to_string(),
+                content_blake3: e.content_blake3,
+                body_fp: e.body_fp,
+                file_resolution_fp: e.file_resolution_fp,
+                resolution_fp: e.resolution_fp,
+                resolution_completeness: e.resolution_completeness.to_string(),
+                parse_status: e.parse_status,
+                parse_error_count: e.parse_error_count,
+                has_wildcard_import: e.has_wildcard_import,
+                parsed_payload: e.parsed_payload,
+                resolved_payload: e.resolved_payload,
+                expected_file_deps: e.forward_file_deps,
+                expected_waiter_keys: e.unresolved_waiter_keys,
+            })
+            .collect();
+        tam_hydrated[0].expected_waiter_keys.insert("kt:pkg:bogus".to_string());
+        let refs: Vec<_> = tam_hydrated.iter().collect();
+        assert!(matches!(
+            KotlinGraphBuilder::from_hydrated_entries(&refs, 16 * 1024 * 1024, 64 * 1024 * 1024, &mut 0),
+            Err(IrCacheError::Integrity(_))
+        ));
+
+        let mut inv = KotlinPhysicalInventory::default();
+        inv.colocated_java_paths
+            .insert("mod-a/src/main/java/a/Peer.java".to_string());
+        let rep = kb
+            .apply_changes_with_inventory(&BTreeMap::new(), &BTreeSet::new(), Some(&inv), |_, _| Ok(()))
+            .unwrap();
+        assert!(rep.reparsed_files.is_empty());
+        assert!(rep.reresolved_files.contains("mod-a/src/main/kotlin/a/App.kt"));
+        assert!(!rep.reresolved_files.contains("mod-b/src/main/kotlin/b/AppB.kt"));
+        assert!(!rep.reresolved_files.contains("mod-b/src/main/kotlin/b/ProvB.kt"));
+        assert!(kb
+            .graph()
+            .dependencies
+            .unresolved_module_waiters
+            .contains_key("kt:root_java:mod-a:main"));
+
+        inv.rejected_kt_paths
+            .insert("mod-a/src/main/kotlin/a/Bad.kt".to_string());
+        let rep2 = kb
+            .apply_changes_with_inventory(&BTreeMap::new(), &BTreeSet::new(), Some(&inv), |_, _| Ok(()))
+            .unwrap();
+        assert!(rep2.reparsed_files.is_empty());
+        assert!(rep2.reresolved_files.contains("mod-a/src/main/kotlin/a/App.kt"));
+        assert!(!rep2.reresolved_files.contains("mod-b/src/main/kotlin/b/AppB.kt"));
+        assert!(kb
+            .graph()
+            .dependencies
+            .unresolved_module_waiters
+            .contains_key("kt:root_rej:mod-a:main"));
+        assert!(kb
+            .graph()
+            .dependencies
+            .unresolved_module_waiters
+            .contains_key("kt:root_java:mod-a:main"));
     }
 }

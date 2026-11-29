@@ -1207,14 +1207,22 @@ impl<'a> ExtractCtx<'a> {
         if name.is_empty() {
             return;
         }
+        let Some(params_node) = find_first_kind(node, "function_value_parameters") else {
+            return;
+        };
+        let mut sig_cur = node.walk();
+        let has_sig_error = node.children(&mut sig_cur).any(|ch| {
+            ch.kind() != "function_body" && (ch.is_error() || ch.is_missing() || ch.has_error())
+        });
+        if has_sig_error {
+            return;
+        }
         let qual = match container {
             Some(c) => format!("{c}.{name}"),
             None => name.clone(),
         };
         let type_params = extract_type_params(node, self.source_str);
-        let params = find_first_kind(node, "function_value_parameters")
-            .map(|p| extract_fn_params(p, self.source_str))
-            .unwrap_or_default();
+        let params = extract_fn_params(params_node, self.source_str);
         let full_sig = format_full_sig(&type_params, &params);
         let sig_hash = normalize_kotlin_sig_hash(&full_sig);
         let kind = if is_member { "method" } else { "function" };
