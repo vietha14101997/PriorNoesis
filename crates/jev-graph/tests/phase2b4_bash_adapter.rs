@@ -609,12 +609,12 @@ fn sh_c05_c06_c10_csr_mmap_publish_and_atomic_rollback() {
         FileKind::Bash as u8
     );
 
-    // InvalidFileKind(13)
-    snap.files[0].kind = 13;
+    // InvalidFileKind(15)
+    snap.files[0].kind = 15;
     let (bad_bytes, _) = serialize_framed_snapshot(&snap).unwrap();
     assert!(matches!(
         OwnedCsrView::from_bytes(&bad_bytes),
-        Err(SnapshotValidationError::InvalidFileKind(13))
+        Err(SnapshotValidationError::InvalidFileKind(15))
     ));
 
     // Real atomic rollback on staged post-check error via WorkspaceGraphBuilder

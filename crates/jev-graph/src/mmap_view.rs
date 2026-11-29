@@ -16,6 +16,7 @@ use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHi
     feature = "lang-go",
     feature = "lang-java",
     feature = "lang-csharp",
+    feature = "lang-c",
     feature = "lang-bash"
 ))]
 use jev_storage::graph_store::AnchoredWorktreeLayout;
@@ -353,6 +354,7 @@ impl OwnedCsrView {
         feature = "lang-go",
         feature = "lang-java",
         feature = "lang-csharp",
+        feature = "lang-c",
         feature = "lang-bash"
     ))]
     pub(crate) fn open_for_manifest_anchored(
@@ -372,6 +374,7 @@ impl OwnedCsrView {
         feature = "lang-go",
         feature = "lang-java",
         feature = "lang-csharp",
+        feature = "lang-c",
         feature = "lang-bash"
     ))]
     pub(crate) fn open_for_manifest_anchored_with_max_bytes(

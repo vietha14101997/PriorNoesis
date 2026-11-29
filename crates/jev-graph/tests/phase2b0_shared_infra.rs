@@ -406,61 +406,34 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
             .unwrap()
             .unwrap();
         let snap_v2 = db.load_snapshot_v2().unwrap().unwrap();
-        let expected_epochs = match (
-            cfg!(feature = "lang-bash"),
-            cfg!(feature = "lang-csharp"),
-            cfg!(feature = "lang-go"),
-            cfg!(feature = "lang-java"),
-        ) {
-            (true, true, true, true) => {
-                r#"{"bash":1,"csharp":1,"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (true, true, true, false) => {
-                r#"{"bash":1,"csharp":1,"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (true, true, false, true) => {
-                r#"{"bash":1,"csharp":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (true, true, false, false) => {
-                r#"{"bash":1,"csharp":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (true, false, true, true) => {
-                r#"{"bash":1,"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (true, false, true, false) => {
-                r#"{"bash":1,"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (true, false, false, true) => {
-                r#"{"bash":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (true, false, false, false) => {
-                r#"{"bash":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, true, true, true) => {
-                r#"{"csharp":1,"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, true, true, false) => {
-                r#"{"csharp":1,"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, true, false, true) => {
-                r#"{"csharp":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, true, false, false) => {
-                r#"{"csharp":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, false, true, true) => {
-                r#"{"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, false, true, false) => {
-                r#"{"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, false, false, true) => {
-                r#"{"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-            (false, false, false, false) => {
-                r#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#
-            }
-        };
+        let mut expected_map = std::collections::BTreeMap::new();
+        expected_map.insert("javascript", 1u32);
+        expected_map.insert("python", 1u32);
+        expected_map.insert("rust", 1u32);
+        expected_map.insert("typescript", 1u32);
+        if cfg!(feature = "lang-bash") {
+            expected_map.insert("bash", 1u32);
+        }
+        if cfg!(feature = "lang-c") {
+            expected_map.insert("c", 1u32);
+        }
+        if cfg!(feature = "lang-csharp") {
+            expected_map.insert("csharp", 1u32);
+        }
+        if cfg!(feature = "lang-go") {
+            expected_map.insert("go", 1u32);
+        }
+        if cfg!(feature = "lang-java") {
+            expected_map.insert("java", 1u32);
+        }
+        let expected_epochs = format!(
+            "{{{}}}",
+            expected_map
+                .iter()
+                .map(|(k, v)| format!("\"{k}\":{v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         assert_eq!(snap_v2.meta.grammar_epochs_json, expected_epochs);
         assert_eq!(
             snap_v2.meta.grammar_epochs_blake3,
@@ -810,9 +783,13 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         assert!(d.grammar_compiled);
         if matches!(
             d.id,
-            LanguageId::Go | LanguageId::Java | LanguageId::CSharp | LanguageId::Bash
+            LanguageId::Go
+                | LanguageId::Java
+                | LanguageId::CSharp
+                | LanguageId::C
+                | LanguageId::Bash
         ) {
-            // Checkpoint 2B.1 promoted Go, Phase 2B.2 promoted Java, Phase 2B.3 CS-B promoted C#, and Phase 2B.4 promoted Bash to Implemented while keeping remaining 2 Tier 1B (C, C++) pending.
+            // Checkpoint 2B.1 promoted Go, Phase 2B.2 promoted Java, Phase 2B.3 CS-B promoted C#, Phase 2B.4 promoted Bash, and Phase 2B.5-C promoted C to Implemented while keeping C++ pending.
             assert_eq!(d.support_status, LanguageSupportStatus::Implemented);
             assert!(d.is_active_implemented());
             assert_eq!(d.grammar_epoch, Some(1));
@@ -831,12 +808,14 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         | jev_graph::scanner::LANG_MASK_GO
         | jev_graph::scanner::LANG_MASK_JAVA
         | jev_graph::scanner::LANG_MASK_CSHARP
+        | jev_graph::scanner::LANG_MASK_C
         | jev_graph::scanner::LANG_MASK_BASH;
     assert_eq!(enabled_implemented_langs_mask(), expected_impl_mask);
     assert_eq!(
         implemented_grammar_epochs().keys().cloned().collect::<Vec<_>>(),
         vec![
             "bash",
+            "c",
             "csharp",
             "go",
             "java",
@@ -854,7 +833,6 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     seed_tier1a_worktree(&ws_a);
     seed_tier1a_worktree(&ws_b);
 
-    fs::write(ws_b.join("lib.c"), "int c_fn(void) { return 1; }\n").unwrap();
     fs::write(ws_b.join("lib.hpp"), "int cpp_fn();\n").unwrap();
 
     let tier1a_only_opts = ScanOptions {
@@ -884,7 +862,16 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         UnifiedSymbolResolver::expected_ast_v2_lang_for_path("run.sh"),
         Some("bash")
     );
-    for p in ["lib.c", "lib.hpp"] {
-        assert_eq!(UnifiedSymbolResolver::expected_ast_v2_lang_for_path(p), None);
-    }
+    assert_eq!(
+        UnifiedSymbolResolver::expected_ast_v2_lang_for_path("lib.c"),
+        Some("c")
+    );
+    assert_eq!(
+        UnifiedSymbolResolver::expected_ast_v2_lang_for_path("lib.h"),
+        Some("c")
+    );
+    assert_eq!(
+        UnifiedSymbolResolver::expected_ast_v2_lang_for_path("lib.hpp"),
+        None
+    );
 }

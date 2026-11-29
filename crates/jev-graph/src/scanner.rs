@@ -60,7 +60,10 @@ pub const RESOLUTION_PROFILE_ID_V1: u32 = 1;
 pub const GO_SEMANTICS_COMPAT_VER: u32 = 5;
 pub const JAVA_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const CSHARP_SEMANTICS_COMPAT_VER: u32 = 1;
+pub const C_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const BASH_SEMANTICS_COMPAT_VER: u32 = 1;
+
+pub use crate::cc_preproc::{is_c_candidate_path, is_c_header_path, is_c_source_admitted};
 
 pub const LANG_MASK_PYTHON: u32 = 1 << 0;
 pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
@@ -382,6 +385,9 @@ fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
     if (mask & LANG_MASK_CSHARP) != 0 && rel_path.ends_with(".cs") {
         return true;
     }
+    if (mask & LANG_MASK_C) != 0 && is_c_candidate_path(rel_path) {
+        return true;
+    }
     if (mask & LANG_MASK_BASH) != 0 && is_bash_candidate_path(rel_path) {
         return true;
     }
@@ -442,6 +448,11 @@ fn compute_dirty_sig_v2(
     if (enabled_langs_mask & LANG_MASK_CSHARP) != 0 && has_csharp_inputs {
         h.update(b"csharp-sem-compat\0");
         h.update(&CSHARP_SEMANTICS_COMPAT_VER.to_le_bytes());
+    }
+    let has_c_inputs = sources.iter().any(|(p, b)| is_c_source_admitted(p, b));
+    if (enabled_langs_mask & LANG_MASK_C) != 0 && has_c_inputs {
+        h.update(b"c-sem-compat\0");
+        h.update(&C_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
     let has_bash_inputs = sources.iter().any(|(p, b)| is_bash_source_admitted(p, b));
     if (enabled_langs_mask & LANG_MASK_BASH) != 0 && has_bash_inputs {
@@ -1055,6 +1066,14 @@ fn scan_platform_workspace(
                         continue;
                     }
                 }
+                if (child_mask & (LANG_MASK_C | LANG_MASK_CPP)) != 0
+                    && name.starts_with("cmake-build-")
+                {
+                    child_mask &= !(LANG_MASK_C | LANG_MASK_CPP);
+                    if child_mask == 0 {
+                        continue;
+                    }
+                }
                 walk_ws_fd(
                     child_owned.as_raw_fd(),
                     &rel_path,
@@ -1125,6 +1144,9 @@ fn scan_platform_workspace(
                             source,
                         }
                     })?;
+                    if is_c_candidate_path(&rel_path) && !is_c_source_admitted(&rel_path, &bytes) {
+                        continue;
+                    }
                     if is_bash_candidate_path(&rel_path)
                         && !is_bash_source_admitted(&rel_path, &bytes)
                     {

@@ -2688,11 +2688,11 @@ fn p2b3_csb_c06_scanner_bin_obj_suppression_and_csr_roundtrip() {
     assert_eq!(cap.analysis_tier, 1);
     assert_eq!(FileKind::CSharp as u8, 11);
 
-    csr_snap.files[0].kind = 13;
+    csr_snap.files[0].kind = 15;
     let (bad_bytes, _) = serialize_framed_snapshot(&csr_snap).unwrap();
     assert!(matches!(
         OwnedCsrView::from_bytes(&bad_bytes),
-        Err(SnapshotValidationError::InvalidFileKind(13))
+        Err(SnapshotValidationError::InvalidFileKind(15))
     ));
 
     // Actual MmapCsrView C# roundtrip via GraphPublisher

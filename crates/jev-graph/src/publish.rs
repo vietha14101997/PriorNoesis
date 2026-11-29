@@ -707,6 +707,9 @@ fn filter_enabled_sources(
             || (cfg!(feature = "lang-csharp")
                 && (enabled_langs_mask & crate::scanner::LANG_MASK_CSHARP) != 0
                 && rel.ends_with(".cs"))
+            || (cfg!(feature = "lang-c")
+                && (enabled_langs_mask & crate::scanner::LANG_MASK_C) != 0
+                && crate::scanner::is_c_source_admitted(rel, bytes))
             || (cfg!(feature = "lang-bash")
                 && (enabled_langs_mask & crate::scanner::LANG_MASK_BASH) != 0
                 && crate::scanner::is_bash_source_admitted(rel, bytes))

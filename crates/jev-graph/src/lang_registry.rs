@@ -99,6 +99,11 @@ const CSHARP_EPOCH: Option<u32> = Some(crate::ast_v2::CSHARP_GRAMMAR_EPOCH);
 #[cfg(not(feature = "lang-csharp"))]
 const CSHARP_EPOCH: Option<u32> = None;
 
+#[cfg(feature = "lang-c")]
+const C_EPOCH: Option<u32> = Some(crate::ast_v2::C_GRAMMAR_EPOCH);
+#[cfg(not(feature = "lang-c"))]
+const C_EPOCH: Option<u32> = None;
+
 #[cfg(feature = "lang-bash")]
 const BASH_EPOCH: Option<u32> = Some(crate::ast_v2::BASH_GRAMMAR_EPOCH);
 #[cfg(not(feature = "lang-bash"))]
@@ -173,9 +178,9 @@ pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 10] = [
         canonical_name: "c",
         tier: LanguageTier::Tier1B,
         mask_bit: crate::scanner::LANG_MASK_C,
-        support_status: LanguageSupportStatus::GrammarRegisteredAdapterPending,
+        support_status: LanguageSupportStatus::Implemented,
         grammar_compiled: cfg!(feature = "lang-c"),
-        grammar_epoch: None,
+        grammar_epoch: C_EPOCH,
     },
     LanguageDescriptor {
         id: LanguageId::Cpp,
@@ -427,7 +432,11 @@ mod tests {
             if desc.tier == LanguageTier::Tier1B {
                 if matches!(
                     desc.id,
-                    LanguageId::Go | LanguageId::Java | LanguageId::CSharp | LanguageId::Bash
+                    LanguageId::Go
+                        | LanguageId::Java
+                        | LanguageId::CSharp
+                        | LanguageId::C
+                        | LanguageId::Bash
                 ) {
                     assert_eq!(desc.support_status, LanguageSupportStatus::Implemented);
                     assert_eq!(desc.is_active_implemented(), desc.grammar_compiled);
@@ -454,6 +463,11 @@ mod tests {
             }
             | if cfg!(feature = "lang-csharp") {
                 crate::scanner::LANG_MASK_CSHARP
+            } else {
+                0
+            }
+            | if cfg!(feature = "lang-c") {
+                crate::scanner::LANG_MASK_C
             } else {
                 0
             }
