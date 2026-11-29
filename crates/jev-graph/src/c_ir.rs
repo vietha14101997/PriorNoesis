@@ -27,7 +27,7 @@ use crate::ir_cache::{
 use crate::{Confidence, FileCapability, RelationKind};
 
 const C_IR_CACHE_MAGIC: &[u8; 8] = b"CIRV\0\0\0\0";
-const C_IR_CACHE_FORMAT_VER: u32 = 2;
+const C_IR_CACHE_FORMAT_VER: u32 = 3;
 const C_IR_CACHE_HEADER_LEN: usize = 12;
 
 fn c_module_canonical_key(rel_path: &str) -> String {
@@ -56,6 +56,7 @@ struct CapturedCallContext {
     tu_tainted: bool,
     only_missing_include_taint: bool,
     non_guard_macros: BTreeSet<String>,
+    active_guard_macros: BTreeSet<String>,
     ordinary_shadows: BTreeSet<String>,
     decl_table: BTreeMap<String, TuFuncState>,
 }
@@ -317,10 +318,6 @@ impl CGraphBuilder {
                 staged.known_rejected_headers = normalized_next;
                 need_full_reresolve = true;
             }
-        }
-
-        if staged.extractions.is_empty() {
-            staged.known_rejected_headers.clear();
         }
 
         if need_full_reresolve {
@@ -762,6 +759,7 @@ struct TuFileEvalOutcome {
 struct TuWalkState<'a> {
     root_file: &'a str,
     root_is_header: bool,
+    root_ext: &'a CFileExtraction,
     extractions: &'a BTreeMap<String, CFileExtraction>,
     admitted_headers: &'a BTreeSet<String>,
     known_rejected_headers: &'a BTreeSet<String>,
@@ -775,6 +773,14 @@ struct TuWalkState<'a> {
     undef_macros: BTreeSet<String>,
     ordinary_shadows: BTreeSet<String>,
     decl_table: BTreeMap<String, TuFuncState>,
+}
+
+fn file_collides_with_guard(ext: &CFileExtraction, guard: &str) -> bool {
+    ext.has_unsupported_lexing
+        || ext
+            .referenced_idents
+            .binary_search_by(|s| s.as_str().cmp(guard))
+            .is_ok()
 }
 
 impl<'a> TuWalkState<'a> {
@@ -802,6 +808,7 @@ fn evaluate_tu_for_file(
     let mut state = TuWalkState {
         root_file,
         root_is_header: root_ext.is_header,
+        root_ext,
         extractions,
         admitted_headers,
         known_rejected_headers,
@@ -826,6 +833,7 @@ fn evaluate_tu_for_file(
             tu_tainted: true,
             only_missing_include_taint: false,
             non_guard_macros: BTreeSet::new(),
+            active_guard_macros: BTreeSet::new(),
             ordinary_shadows: BTreeSet::new(),
             decl_table: BTreeMap::new(),
         };
@@ -1049,6 +1057,40 @@ fn walk_file_items(
                                         state
                                             .guard_owners
                                             .insert(guard.clone(), target_hdr.clone());
+                                        let guard_collides_with_tu =
+                                            file_collides_with_guard(state.root_ext, guard)
+                                                || state.active_stack.iter().any(|anc| {
+                                                    anc != &target_hdr
+                                                        && state.extractions.get(anc).is_some_and(
+                                                            |anc_ext| {
+                                                                file_collides_with_guard(
+                                                                    anc_ext, guard,
+                                                                )
+                                                            },
+                                                        )
+                                                });
+                                        if guard_collides_with_tu {
+                                            state.mark_non_include_taint();
+                                            mark_active_ancestors_suppressed(
+                                                state,
+                                                header_observations,
+                                            );
+                                        }
+                                    }
+                                    // C-R03-R: Check if any already-active guard macro collides
+                                    // with referenced identifiers inside the newly entered header.
+                                    let hdr_collides_with_active_guard =
+                                        h_ext.has_unsupported_lexing
+                                            || state.guard_owners.iter().any(|(g, owner)| {
+                                                owner != &target_hdr
+                                                    && file_collides_with_guard(h_ext, g)
+                                            });
+                                    if hdr_collides_with_active_guard {
+                                        state.mark_non_include_taint();
+                                        mark_active_ancestors_suppressed(
+                                            state,
+                                            header_observations,
+                                        );
                                     }
                                     if h_ext.has_pragma_once {
                                         state.pragma_once_included.insert(target_hdr.clone());
@@ -1312,6 +1354,7 @@ fn walk_file_items(
                         tu_tainted: state.tu_tainted,
                         only_missing_include_taint: state.only_missing_include_taint,
                         non_guard_macros: state.non_guard_macros.clone(),
+                        active_guard_macros: state.guard_owners.keys().cloned().collect(),
                         ordinary_shadows: state.ordinary_shadows.clone(),
                         decl_table: state.decl_table.clone(),
                     };
@@ -1384,6 +1427,9 @@ fn walk_file_items(
 }
 
 fn apply_func_decl_to_tu(fd: &CFuncDeclInfo, state: &mut TuWalkState<'_>) {
+    if state.guard_owners.contains_key(&fd.name) {
+        state.mark_non_include_taint();
+    }
     if fd.is_conditional || fd.has_parse_error {
         state.ordinary_shadows.insert(fd.name.clone());
         return;
@@ -1423,6 +1469,9 @@ fn apply_func_def_to_tu(
     fdef: &CFuncDefInfo,
     state: &mut TuWalkState<'_>,
 ) -> EffectiveLinkage {
+    if state.guard_owners.contains_key(&fdef.name) {
+        state.mark_non_include_taint();
+    }
     if fdef.is_conditional {
         state.ordinary_shadows.insert(fdef.name.clone());
         return EffectiveLinkage::UnsupportedOrConflicting;
@@ -1701,8 +1750,14 @@ fn resolve_c_call_site(
         );
         return;
     }
-    if ctx.non_guard_macros.contains(callee) || ctx.tu_tainted {
-        let reason = if ctx.only_missing_include_taint && !ctx.non_guard_macros.contains(callee) {
+    if ctx.non_guard_macros.contains(callee)
+        || ctx.active_guard_macros.contains(callee)
+        || ctx.tu_tainted
+    {
+        let reason = if ctx.only_missing_include_taint
+            && !ctx.non_guard_macros.contains(callee)
+            && !ctx.active_guard_macros.contains(callee)
+        {
             UnresolvedRefReason::ExternalOrMissingModule
         } else {
             UnresolvedRefReason::MacroOrCfgUnsupported
@@ -1711,9 +1766,12 @@ fn resolve_c_call_site(
         return;
     }
 
-    // C-C18: Calls nested inside arguments of an undeclared or macro invocation cannot be proven.
+    // C-C18 / C-R03-R: Calls nested inside arguments of an undeclared or macro invocation cannot be proven.
     for outer in &cs.enclosing_call_targets {
-        if ctx.non_guard_macros.contains(outer) || !ctx.decl_table.contains_key(outer) {
+        if ctx.non_guard_macros.contains(outer)
+            || ctx.active_guard_macros.contains(outer)
+            || !ctx.decl_table.contains_key(outer)
+        {
             push_unres(res, UnresolvedRefReason::MacroOrCfgUnsupported);
             return;
         }
@@ -1763,6 +1821,7 @@ fn resolve_c_call_site(
             };
             if inc_ctx.tu_tainted
                 || inc_ctx.non_guard_macros.contains(callee)
+                || inc_ctx.active_guard_macros.contains(callee)
                 || inc_ctx.ordinary_shadows.contains(callee)
                 || inc_ctx.decl_table.get(callee) != standalone_decl
             {
@@ -2038,6 +2097,7 @@ pub(crate) struct CFileExtractDto {
     func_defs: Vec<CFuncDefInfo>,
     top_level_items: Vec<CTopLevelItem>,
     call_sites: Vec<CCallSite>,
+    referenced_idents: Vec<String>,
     body_fp: String,
     provider_fp: String,
     pub(crate) resolution_fp: String,
@@ -2082,6 +2142,7 @@ impl CFileExtractDto {
             func_defs: ext.func_defs.clone(),
             top_level_items: ext.top_level_items.clone(),
             call_sites: ext.call_sites.clone(),
+            referenced_idents: ext.referenced_idents.clone(),
             body_fp: ext.body_fp.clone(),
             provider_fp: ext.provider_fp.clone(),
             resolution_fp: ext.resolution_fp.clone(),
@@ -2161,6 +2222,7 @@ impl CFileExtractDto {
             func_defs: self.func_defs,
             top_level_items: self.top_level_items,
             call_sites: self.call_sites,
+            referenced_idents: self.referenced_idents,
             body_fp: self.body_fp,
             provider_fp: self.provider_fp,
             resolution_fp: self.resolution_fp,

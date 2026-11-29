@@ -6120,14 +6120,104 @@ mod c_cache_tests {
         assert_eq!(rst_v1, 1);
         assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
 
-        // Unsupported future CIRV v3 -> IncompatibleReset(1) with 0 parses
+        // Actual captured 2f5b073 legacy CIRV v2 payload (with guard.h false Calls edge) -> IncompatibleReset(1) with 0 parses
+        {
+            let legacy_v2_guard_parsed = hex::decode(
+                "43495256000000000200000036613031636232333166373236306333643564316537623631306564353433373139393633356330393335646266656665663236313862666335633135376534353265303538313464613464636462373430303237333337343030393364336636653062663634363563343033373664643232356137373932316235346637363761346464646263353430646230323861303931326264373536343330353865376630353037666162653330373536333332643138623963333835323830313367756172642e68ffffffffffffffffff6775617264ffffffffffffffffffffff01000000010100000000000000000000010000000000000068656c706572fffffffffffffffffffff8feffffffffffff0000000000000000e8feffffffffffff0000000000000000d8feffffffffffff0000000000000000c8feffffffffffff00000000000000008001000000000000b8feffffffffffff8001000000000000e8feffffffffffff800100000000000018ffffffffffffff",
+            ).unwrap();
+            let legacy_v2_guard_resolved = hex::decode(
+                "43495256000000000200000067756172642e683a3a3c6d6f64756c653e236d6f64756c65376134646464626335343064623032386130393132626437353634333035386537663035303766616265333037353633333264313862396333383532383031339800000000000000a8ffffffffffffff67756172642e68ffffffffffffffffff6775617264ffffffffffffffffffffff3c6d6f64756c653effffffffffffffff3c6d6f64756c653effffffffffffffff6d6f64756c65ffffffffffffffffffff01000000010000000101000000000000000000000000000000000000000000000000000000000000800100000000000038ffffffffffffff366130316362323331663732363063336435643165376236313065643534333731393936333563303933356462666566656632363138626663356331353765343661303163623233316637323630633364356431653762363130656435343337313939363335633039333564626665666566323631386266633563313537653437613464646462633534306462303238613039313262643735363433303538653766303530376661626533303735363333326431386239633338353238303133a8feffffffffffff010000000000000030ffffffffffffff000000000000000020ffffffffffffff000000000000000067756172642e68ffffffffffffffffff6775617264ffffffffffffffffffffff8001000000000000f0feffffffffffff800100000000000020ffffffffffffff800100000000000050ffffffffffffff01000000000000006f6bffffffffffffffffffffffffffff000000000000000060ffffffffffffff000000000000000050ffffffffffffff000000000000000040ffffffffffffff0000000000000000",
+            ).unwrap();
+            let legacy_v2_main_parsed = hex::decode(
+                "4349525600000000020000006d61696e2e633a3a68656c7065722366756e6374696f6e6173742d76323a633a313a313a33306232393563636537353461393936393731363832633836303039666235386d61696e2e633a3a72756e2366756e6374696f6e6173742d76323a633a313a313a3831613538663638626233333737623537363530323336343735633135393336000000970000000000000078ffffffffffffff68656c706572ffffffffffffffffffff68656c706572ffffffffffffffffffff66756e6374696f6effffffffffffffff01000000010000000000000000000000000000000000000018000000000000002a000000000000000b00000000000000110000000000000001000000000000000100000000000000ad0000000000000007ffffffffffffff000000000000000094000000000000001cffffffffffffff72756effffffffffffffffffffffffff72756effffffffffffffffffffffffff66756e6374696f6effffffffffffffff03000000030000003e000000000000003e000000000000004b0000000000000061000000000000004200000000000000450000000000000001000000000000000100000000000000ad00000000000000a8feffffffffffff00000000000000000700000000000000f8ffffffffffffff0000000000000000000000000000000068656c706572ffffffffffffffffffff010000000000000000000000000000000700000000000000b8ffffffffffffff0000000000000000a8ffffffffffffff01000000000000000000000000000000000000000000000000000000000000002a000000000000000100000000000000010000000000000072756effffffffffffffffffffffffff00000000000000000000000000000000070000000000000058ffffffffffffff000000000000000048ffffffffffffff0000000000000000000000000000000000000000000000003e0000000000000061000000000000000300000000000000060000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000067756172642e68ffffffffffffffffff010000000000000067756172642e68ffffffffffffffffff02000000000000002b00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000700000000000000f0ffffffffffffff000000000000000001000000000000000100000000000000000000000000000068656c706572ffffffffffffffffffff68656c706572ffffffffffffffffffff0100000000000000a0ffffffffffffff010000000000000003000000000000005500000000000000000000000000000098ffffffffffffff00000000000000003131393564666238396635613331346231333839623234633533383661356231643163336532326635313237633665623135373735323535386231653062623735316364653933386561356239313135623162643234663030613439633735376430393238366639323735373831313565616362336237303964623066613962346137316161343063313864396331323931353262386330323162346138343165396130366137646135653836646231353834333563646534633664303063376d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff01000000000100000000000000000000000000000000000000000000000000000000000000000000c8faffffffffffff020000000000000010fcffffffffffff0200000000000000f0fcffffffffffff030000000000000050feffffffffffff01000000000000008001000000000000b8feffffffffffff8001000000000000e8feffffffffffff800100000000000018ffffffffffffff",
+            ).unwrap();
+            let legacy_v2_main_resolved = hex::decode(
+                "4349525600000000020000006d61696e2e633a3a3c6d6f64756c653e236d6f64756c65346137316161343063313864396331323931353262386330323162346138343165396130366137646135653836646231353834333563646534633664303063376d61696e2e633a3a68656c7065722366756e6374696f6e6173742d76323a633a313a313a3330623239356363653735346139393639373136383263383630303966623538346137316161343063313864396331323931353262386330323162346138343165396130366137646135653836646231353834333563646534633664303063376d61696e2e633a3a72756e2366756e6374696f6e6173742d76323a633a313a313a383161353866363862623333373762353736353032333634373563313539333634613731616134306331386439633132393135326238633032316234613834316539613036613764613565383664623135383433356364653463366430306337000000009700000000000000a0feffffffffffff6d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff3c6d6f64756c653effffffffffffffff3c6d6f64756c653effffffffffffffff6d6f64756c65ffffffffffffffffffff0100000001000000010100000000000000000000000000000000000000000000000000000000000080010000000000002ffeffffffffffff97000000000000005ffeffffffffffff6d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff68656c706572ffffffffffffffffffff68656c706572ffffffffffffffffffff66756e6374696f6effffffffffffffff010000000100000000010000000000000100000000000000ad00000000000000fefdffffffffffff80010000000000001bfeffffffffffff94000000000000004bfeffffffffffff6d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff72756effffffffffffffffffffffffff72756effffffffffffffffffffffffff66756e6374696f6effffffffffffffff030000000300000000010000000000000100000000000000ad00000000000000e7fdffffffffffff800100000000000004feffffffffffff6d61696e2e633a3a3c6d6f64756c653e236d6f64756c6567756172642e683a3a3c6d6f64756c653e236d6f64756c6523696e636c756465202267756172642e6822000000000000009200000000000000e7ffffffffffffff6d61696e2e633a3a72756e2366756e6374696f6e6d61696e2e633a3a68656c7065722366756e6374696f6e000000000068656c7065722829ffffffffffffffff970000000000000068ffffffffffffff98000000000000006fffffffffffffff01000000000000006d61696e2e63ffffffffffffffffffff020000000000000070ffffffffffffff0100000000000000940000000000000070ffffffffffffff970000000000000074ffffffffffffff00000100000000006d61696e2e63ffffffffffffffffffff030000000000000060ffffffffffffff010000000000000031313935646662383966356133313462313338396232346335333836613562316431633365323266353132376336656231353737353235353862316530626237313139356466623839663561333134623133383962323463353338366135623164316333653232663531323763366562313537373532353538623165306262373461373161613430633138643963313239313532623863303231623461383431653961303661376461356538366462313538343335636465346336643030633767756172642e68ffffffffffffffffff30fcffffffffffff030000000000000080feffffffffffff020000000000000010ffffffffffffff00000000000000006d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff8001000000000000e0feffffffffffff800100000000000010ffffffffffffff800100000000000040ffffffffffffff01000000000000006f6bffffffffffffffffffffffffffff000000000000000050ffffffffffffff010000000000000050ffffffffffffff000000000000000040ffffffffffffff0000000000000000",
+            ).unwrap();
+            let mut legacy_v2_snap = orig_snap.clone();
+            legacy_v2_snap.files.retain(|f| f.rel_path == "api.h" || f.rel_path == "main.c");
+            legacy_v2_snap.file_deps.retain(|d| d.0 != "provider.c" && d.1 != "provider.c");
+            legacy_v2_snap.unresolved_waiters.retain(|w| w.0 != "provider.c");
+            for f in &mut legacy_v2_snap.files {
+                if f.rel_path == "api.h" {
+                    f.rel_path = "guard.h".to_string();
+                    f.content_blake3 = "6a01cb231f7260c3d5d1e7b610ed5437199635c0935dbfefef2618bfc5c157e4".to_string();
+                    f.body_fp = f.content_blake3.clone();
+                    f.file_resolution_fp = "52e05814da4dcdb74002733740093d3f6e0bf6465c40376dd225a77921b54f76".to_string();
+                    f.resolution_fp = "7a4dddbc540db028a0912bd75643058e7f0507fabe30756332d18b9c38528013".to_string();
+                    f.parsed_payload = legacy_v2_guard_parsed.clone();
+                    f.resolved_payload = legacy_v2_guard_resolved.clone();
+                } else {
+                    f.content_blake3 = "1195dfb89f5a314b1389b24c5386a5b1d1c3e22f5127c6eb157752558b1e0bb7".to_string();
+                    f.body_fp = f.content_blake3.clone();
+                    f.file_resolution_fp = "51cde938ea5b9115b1bd24f00a49c757d09286f927578115eacb3b709db0fa9b".to_string();
+                    f.resolution_fp = "4a71aa40c18d9c129152b8c021b4a841e9a06a7da5e86db158435cde4c6d00c7".to_string();
+                    f.parsed_payload = legacy_v2_main_parsed.clone();
+                    f.resolved_payload = legacy_v2_main_resolved.clone();
+                }
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+            for d in &mut legacy_v2_snap.file_deps {
+                if d.0 == "api.h" { d.0 = "guard.h".to_string(); }
+                if d.1 == "api.h" { d.1 = "guard.h".to_string(); }
+            }
+            for w in &mut legacy_v2_snap.unresolved_waiters {
+                if w.0 == "api.h" { w.0 = "guard.h".to_string(); }
+            }
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&legacy_v2_snap, &guard).unwrap();
+        }
+        crate::c_lang::reset_c_thread_parse_stats();
+        let (b_v2_leg, _, out_v2_leg, rst_v2_leg) = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap()
+        };
+        assert!(b_v2_leg.is_none());
+        assert_eq!(out_v2_leg, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(rst_v2_leg, 1);
+        assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
+
+        // Unsupported future CIRV v4 -> IncompatibleReset(1) with 0 parses
         {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
-            let mut bad_v3 = orig_snap.clone();
-            for f in &mut bad_v3.files {
-                f.parsed_payload[8..12].copy_from_slice(&3u32.to_le_bytes());
-                f.resolved_payload[8..12].copy_from_slice(&3u32.to_le_bytes());
+            let mut bad_v4 = orig_snap.clone();
+            for f in &mut bad_v4.files {
+                f.parsed_payload[8..12].copy_from_slice(&4u32.to_le_bytes());
+                f.resolved_payload[8..12].copy_from_slice(&4u32.to_le_bytes());
                 f.parsed_payload_blake3 = compute_framed_blob_blake3(
                     b"PARSED",
                     &f.rel_path,
@@ -6155,10 +6245,10 @@ mod c_cache_tests {
             }
             let mut db2 =
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&bad_v3, &guard).unwrap();
+            db2.write_snapshot_v2(&bad_v4, &guard).unwrap();
         }
         crate::c_lang::reset_c_thread_parse_stats();
-        let (b_v3, _, out_v3, rst_v3) = {
+        let (b_v4, _, out_v4, rst_v4) = {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             IrCache::load_and_hydrate(
@@ -6170,18 +6260,18 @@ mod c_cache_tests {
             )
             .unwrap()
         };
-        assert!(b_v3.is_none());
-        assert_eq!(out_v3, CacheLoadOutcome::IncompatibleReset);
-        assert_eq!(rst_v3, 1);
+        assert!(b_v4.is_none());
+        assert_eq!(out_v4, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(rst_v4, 1);
         assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
 
-        // Mixed CIRV framing (v2 parsed + v1 resolved on one file) -> CorruptReset(1) with 0 parses
+        // Mixed CIRV framing (v3 parsed + v2 resolved on one file) -> CorruptReset(1) with 0 parses
         {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let mut mixed = orig_snap.clone();
             if let Some(f) = mixed.files.iter_mut().find(|f| f.rel_path == "main.c") {
-                f.resolved_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+                f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
                 f.resolved_payload_blake3 = compute_framed_blob_blake3(
                     b"RESOLVED",
                     &f.rel_path,
@@ -6217,14 +6307,14 @@ mod c_cache_tests {
         assert_eq!(rst_mix, 1);
         assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
 
-        // Cross-file mixed CIRV framing (api.h v2 + main.c v1) -> CorruptReset(1) with 0 parses
+        // Cross-file mixed CIRV framing (api.h v3 + main.c v2) -> CorruptReset(1) with 0 parses
         {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let mut cross_mix = orig_snap.clone();
             if let Some(f) = cross_mix.files.iter_mut().find(|f| f.rel_path == "main.c") {
-                f.parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
-                f.resolved_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+                f.parsed_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
+                f.resolved_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
                 f.parsed_payload_blake3 = compute_framed_blob_blake3(
                     b"PARSED",
                     &f.rel_path,
@@ -6854,6 +6944,190 @@ mod c_cache_tests {
         let fresh_empty = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
         assert_eq!(hyd_last.graph(), fresh_empty.graph());
         assert!(fresh_empty.graph().files.is_empty());
+    }
+
+    #[test]
+    fn p2b5_c_res_guard_and_empty_partition_five_way_transitions() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Part 1: C-R03-R 5-way guard macro collision -> non-colliding -> collision -> clean
+        let clean_guard = b"#ifndef GUARD_H\n#define GUARD_H\n#endif\n";
+        let collide_guard = b"#ifndef helper\n#define helper\n#endif\n";
+        let main_c = b"static int helper(int x) { return x + 1; }\n#include \"guard.h\"\nint run(void) { return helper(1); }\n";
+        fs::write(ws.join("guard.h"), clean_guard).unwrap();
+        fs::write(ws.join("main.c"), main_c).unwrap();
+
+        let pub1 = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(pub1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            layout.worktree_id.clone(),
+            LANG_MASK_C,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        crate::c_lang::reset_c_thread_parse_stats();
+        let mut hyd = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (b, _, out, _) = IrCache::load_and_hydrate(&layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled).unwrap();
+            assert_eq!(out, CacheLoadOutcome::Hit);
+            assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
+            b.unwrap()
+        };
+        let mut inc = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), inc.graph());
+        assert!(inc.graph().edges.iter().any(|e| {
+            e.src == "main.c::run#function" && e.dst == "main.c::helper#function" && e.relation == RelationKind::Calls
+        }));
+
+        // Flip guard.h -> #ifndef helper / #define helper / #endif
+        fs::write(ws.join("guard.h"), collide_guard).unwrap();
+        let upd_col = BTreeMap::from([("guard.h".to_string(), collide_guard.to_vec())]);
+        inc.apply_changes(&upd_col, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        hyd.apply_changes(&upd_col, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let cold_col = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(inc.graph(), cold_col.graph());
+        assert_eq!(hyd.graph(), cold_col.graph());
+        assert!(!cold_col.graph().edges.iter().any(|e| {
+            e.src == "main.c::run#function" && e.dst == "main.c::helper#function" && e.relation == RelationKind::Calls
+        }));
+        assert!(cold_col.graph().edges.iter().any(|e| {
+            e.src == "main.c::<module>#module" && e.dst == "guard.h::<module>#module" && e.relation == RelationKind::ImportsFrom
+        }));
+        assert!(cold_col.graph().unresolved_references.iter().any(|u| {
+            u.file == "main.c" && u.raw_target == "helper" && u.reason == crate::ir::UnresolvedRefReason::MacroOrCfgUnsupported
+        }));
+
+        // Flip guard.h back to non-colliding GUARD_H -> Calls restored
+        fs::write(ws.join("guard.h"), clean_guard).unwrap();
+        let upd_cln = BTreeMap::from([("guard.h".to_string(), clean_guard.to_vec())]);
+        inc.apply_changes(&upd_cln, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        hyd.apply_changes(&upd_cln, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let cold_cln = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(inc.graph(), cold_cln.graph());
+        assert_eq!(hyd.graph(), cold_cln.graph());
+        assert!(cold_cln.graph().edges.iter().any(|e| {
+            e.src == "main.c::run#function" && e.dst == "main.c::helper#function" && e.relation == RelationKind::Calls
+        }));
+
+        // Part 2: C-R04-C-R GraphPublisher scan/hydration followed by complete C partition removal & recreation
+        let ws2 = tmp.path().join("ws2");
+        let graphs2 = tmp.path().join("graphs2");
+        fs::create_dir_all(ws2.join("sub")).unwrap();
+        let api_h = b"int svc(int x);\n";
+        let sub_api_h = b"class CppOnly {};\n";
+        let svc_c = b"#include \"api.h\"\nint svc(int x) { return x; }\nint run(void) { return svc(1); }\n";
+        fs::write(ws2.join("api.h"), api_h).unwrap();
+        fs::write(ws2.join("sub/api.h"), sub_api_h).unwrap();
+        fs::write(ws2.join("main.c"), svc_c).unwrap();
+
+        let p_init = GraphPublisher::publish_worktree_with_full_options(
+            &ws2,
+            &graphs2,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(p_init.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+
+        // Mutation 1: Remove main.c and api.h while sub/api.h remains unchanged -> empty graph & 0 cache rows
+        fs::remove_file(ws2.join("main.c")).unwrap();
+        fs::remove_file(ws2.join("api.h")).unwrap();
+        let p_empty = GraphPublisher::publish_worktree_with_full_options(
+            &ws2,
+            &graphs2,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(p_empty.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        let layout2 = GraphPublisher::layout_for_worktree(&ws2, &graphs2).unwrap();
+        let compat2 = IrCacheCompatKey::current_for_worktree(
+            layout2.worktree_id.clone(),
+            LANG_MASK_C,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        // Empty-partition hydration fail-closed contract: hydrating 0 C rows yields c_rejected_inventory_known=false,
+        // so delta-only apply_changes admitting a C file without authoritative inventory must fail closed.
+        let mut hyd_empty = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout2).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (b, _, out, _) = IrCache::load_and_hydrate(&layout2, &guard, &compat2, IrCacheLimits::default(), CachePolicy::Enabled).unwrap();
+            assert_eq!(out, CacheLoadOutcome::Hit);
+            let b = b.unwrap();
+            assert!(b.graph().files.is_empty());
+            assert!(b.graph().nodes.is_empty());
+            assert!(b.graph().edges.is_empty());
+            let db = IrCacheDb::open_existing(&layout2, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            assert!(db.load_snapshot_v2().unwrap().unwrap().files.is_empty());
+            b
+        };
+        let err = hyd_empty
+            .apply_changes(
+                &BTreeMap::from([("main.c".to_string(), svc_c.to_vec())]),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::ir::IrInvariantError::DanglingEdgeSource { .. }));
+
+        // Mutation 2: Restore main.c and api.h via GraphPublisher (supplies authoritative scanner inventory!)
+        fs::write(ws2.join("api.h"), api_h).unwrap();
+        fs::write(ws2.join("main.c"), svc_c).unwrap();
+        let p_rest = GraphPublisher::publish_worktree_with_full_options(
+            &ws2,
+            &graphs2,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(p_rest.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        let cold_rest = WorkspaceGraphBuilder::build_full_from_dir(&ws2).unwrap();
+        assert!(!cold_rest.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+        assert!(cold_rest.graph().unresolved_references.iter().any(|u| {
+            u.file == "main.c" && matches!(u.reason, crate::ir::UnresolvedRefReason::AmbiguousTarget { .. })
+        }));
+
+        // Mutation 3: Remove sub/api.h -> unique bindings restored
+        fs::remove_file(ws2.join("sub/api.h")).unwrap();
+        let p_uniq = GraphPublisher::publish_worktree_with_full_options(
+            &ws2,
+            &graphs2,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(p_uniq.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        let cold_uniq = WorkspaceGraphBuilder::build_full_from_dir(&ws2).unwrap();
+        assert!(cold_uniq.graph().edges.iter().any(|e| {
+            e.src == "main.c::run#function" && e.dst == "main.c::svc#function" && e.relation == RelationKind::Calls
+        }));
     }
 }
 

@@ -1206,6 +1206,8 @@ pub struct WorkspaceGraphBuilder {
     graph: GraphIr,
     manifests: BTreeMap<String, Vec<u8>>,
     slots: [Option<PartitionInstance>; PARTITION_SLOTS],
+    c_rejected_header_paths: BTreeSet<String>,
+    c_rejected_inventory_known: bool,
     last_apply_fast_delta_outcome: FastDeltaOutcome,
 }
 
@@ -1997,6 +1999,30 @@ impl WorkspaceGraphBuilder {
             }
         }
 
+        let mut norm_c_rejected = BTreeSet::new();
+        #[cfg(feature = "lang-c")]
+        {
+            for raw_rej in c_rejected_header_paths {
+                let rel = normalize_ws_rel_path(raw_rej);
+                if crate::scanner::is_c_header_path(&rel)
+                    && !per_part_sources[PartitionKind::C.slot_idx()]
+                        .get(&rel)
+                        .is_some_and(|b| crate::scanner::is_c_source_admitted(&rel, b))
+                {
+                    norm_c_rejected.insert(rel);
+                }
+            }
+            for (rel, bytes) in &per_part_sources[PartitionKind::C.slot_idx()] {
+                if crate::scanner::is_c_header_path(rel)
+                    && !crate::scanner::is_c_source_admitted(rel, bytes)
+                {
+                    norm_c_rejected.insert(rel.clone());
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-c"))]
+        let _ = c_rejected_header_paths;
+
         let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
@@ -2004,7 +2030,7 @@ impl WorkspaceGraphBuilder {
                 kind,
                 &per_part_sources[idx],
                 &norm_manifests,
-                c_rejected_header_paths,
+                &norm_c_rejected,
             )?;
         }
 
@@ -2020,6 +2046,8 @@ impl WorkspaceGraphBuilder {
             graph,
             manifests: norm_manifests,
             slots,
+            c_rejected_header_paths: norm_c_rejected,
+            c_rejected_inventory_known: true,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -2278,6 +2306,40 @@ impl WorkspaceGraphBuilder {
             }
         }
 
+        let mut next_c_rej = self.c_rejected_header_paths.clone();
+        let mut next_c_rej_known = self.c_rejected_inventory_known;
+        #[cfg(feature = "lang-c")]
+        {
+            let c_idx = PartitionKind::C.slot_idx();
+            if let Some(explicit) = next_c_rejected_headers {
+                next_c_rej.clear();
+                for raw_r in explicit {
+                    let r = normalize_ws_rel_path(raw_r);
+                    if crate::scanner::is_c_header_path(&r)
+                        && !upd_sources[c_idx]
+                            .get(&r)
+                            .is_some_and(|b| crate::scanner::is_c_source_admitted(&r, b))
+                    {
+                        next_c_rej.insert(r);
+                    }
+                }
+                next_c_rej_known = true;
+            } else {
+                for rem_p in &rem_sources[c_idx] {
+                    next_c_rej.remove(rem_p);
+                }
+                for (upd_p, bytes) in &upd_sources[c_idx] {
+                    if crate::scanner::is_c_source_admitted(upd_p, bytes) {
+                        next_c_rej.remove(upd_p);
+                    } else if crate::scanner::is_c_header_path(upd_p) {
+                        next_c_rej.insert(upd_p.clone());
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-c"))]
+        let _ = next_c_rejected_headers;
+
         let mut changed = [false; PARTITION_SLOTS];
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
@@ -2287,16 +2349,24 @@ impl WorkspaceGraphBuilder {
                     || manifest_changed[idx]);
         }
         #[cfg(feature = "lang-c")]
-        if let Some(next_rej) = next_c_rejected_headers {
+        {
             let c_idx = PartitionKind::C.slot_idx();
+            if !next_c_rej_known
+                && self.slots[c_idx].is_none()
+                && upd_sources[c_idx]
+                    .iter()
+                    .any(|(r, b)| crate::scanner::is_c_source_admitted(r, b))
+            {
+                return Err(IrInvariantError::DanglingEdgeSource {
+                    src: "cannot create C partition via delta-only apply_changes on hydrated workspace with unknown C rejected-header inventory".to_string(),
+                });
+            }
             if let Some(PartitionInstance::C(ref c_builder)) = self.slots[c_idx] {
-                if c_builder.known_rejected_headers() != next_rej {
+                if c_builder.known_rejected_headers() != &next_c_rej {
                     changed[c_idx] = true;
                 }
             }
         }
-        #[cfg(not(feature = "lang-c"))]
-        let _ = next_c_rejected_headers;
 
         let mutated_indices: Vec<usize> = (0..PARTITION_SLOTS).filter(|&i| changed[i]).collect();
         let any_manifest_changed = manifest_changed.iter().any(|&c| c);
@@ -2352,13 +2422,11 @@ impl WorkspaceGraphBuilder {
                 if let Some(ref mut b) = target_slot[0] {
                     let r = match (target_kind, b) {
                         #[cfg(feature = "lang-c")]
-                        (PartitionKind::C, PartitionInstance::C(ref mut cb))
-                            if next_c_rejected_headers.is_some() =>
-                        {
+                        (PartitionKind::C, PartitionInstance::C(ref mut cb)) => {
                             cb.apply_changes_with_rejected_headers(
                                 &upd_sources[target_idx],
                                 &rem_sources[target_idx],
-                                next_c_rejected_headers,
+                                Some(&next_c_rej),
                                 |g, rep| {
                                     stage_and_verify_single_partition_delta(
                                         ws_graph,
@@ -2404,6 +2472,8 @@ impl WorkspaceGraphBuilder {
                 if let Some(nm) = next_manifests.take() {
                     self.manifests = nm;
                 }
+                self.c_rejected_header_paths = next_c_rej;
+                self.c_rejected_inventory_known = next_c_rej_known;
                 return Ok(combined);
             }
         }
@@ -2417,13 +2487,11 @@ impl WorkspaceGraphBuilder {
                 if let Some(mut b) = self.slots[idx].clone() {
                     let r = match (kind, &mut b) {
                         #[cfg(feature = "lang-c")]
-                        (PartitionKind::C, PartitionInstance::C(ref mut cb))
-                            if next_c_rejected_headers.is_some() =>
-                        {
+                        (PartitionKind::C, PartitionInstance::C(ref mut cb)) => {
                             cb.apply_changes_with_rejected_headers(
                                 &upd_sources[idx],
                                 &rem_sources[idx],
-                                next_c_rejected_headers,
+                                Some(&next_c_rej),
                                 |_, _| Ok(()),
                             )?
                         }
@@ -2443,9 +2511,7 @@ impl WorkspaceGraphBuilder {
                         kind,
                         &upd_sources[idx],
                         next_manifests_ref,
-                        next_c_rejected_headers
-                            .map_or_else(|| Box::new(BTreeSet::new()), |s| Box::new(s.clone()))
-                            .as_ref(),
+                        &next_c_rej,
                     )? {
                         let n = b.graph().files.len() as u64;
                         combined.parsed_file_count += n;
@@ -2499,6 +2565,8 @@ impl WorkspaceGraphBuilder {
         if let Some(nm) = next_manifests {
             self.manifests = nm;
         }
+        self.c_rejected_header_paths = next_c_rej;
+        self.c_rejected_inventory_known = next_c_rej_known;
         for (idx, next) in next_slots.into_iter().enumerate() {
             if changed[idx] {
                 self.slots[idx] = next;
@@ -2576,10 +2644,27 @@ impl WorkspaceGraphBuilder {
         for (rel, bytes) in manifests {
             norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
         }
+        let (c_rejected_header_paths, c_rejected_inventory_known) = {
+            #[cfg(feature = "lang-c")]
+            {
+                if let Some(PartitionInstance::C(ref cb)) = slots[PartitionKind::C.slot_idx()] {
+                    (cb.known_rejected_headers().clone(), true)
+                } else {
+                    (BTreeSet::new(), false)
+                }
+            }
+            #[cfg(not(feature = "lang-c"))]
+            {
+                (BTreeSet::new(), true)
+            }
+        };
+
         Ok(Self {
             graph,
             manifests: norm_manifests,
             slots,
+            c_rejected_header_paths,
+            c_rejected_inventory_known,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }

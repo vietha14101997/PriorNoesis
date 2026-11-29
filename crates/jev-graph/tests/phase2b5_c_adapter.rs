@@ -923,7 +923,7 @@ fn c_d_cache_published_v1_invalidation_v2_warm_reuse_and_non_c_preservation() {
     fs::write(ws.join("api.h"), b"int svc(int x);\n").unwrap();
     fs::write(ws.join("main.c"), b"#include \"api.h\"\nint svc(int x) { return x; }\nint run(void) { return svc(1); }\n").unwrap();
 
-    // First publish under C_SEMANTICS_COMPAT_VER=2
+    // First publish under C_SEMANTICS_COMPAT_VER=3
     let p1 = GraphPublisher::publish_worktree_with_scan_options(
         &ws,
         &graphs,
@@ -936,29 +936,40 @@ fn c_d_cache_published_v1_invalidation_v2_warm_reuse_and_non_c_preservation() {
         other => panic!("expected Published gen 1, got {other:?}"),
     };
     assert_eq!(gen1, 1);
-    // Exact v1 dirty_sig captured on 3cf1b60 before edits: d4d9d83ac0802f76a2910a82198e6fc5
+    // Exact v1 (3cf1b60) and v2 (2f5b073) dirty_sigs must differ from v3
     assert_ne!(m1.dirty_sig_hex, "d4d9d83ac0802f76a2910a82198e6fc5");
+    assert_ne!(m1.dirty_sig_hex, "baa4852b548f7c3bc99ee24b5c60ccb1");
 
-    // Simulate legacy C_SEMANTICS_COMPAT_VER=1 manifest on disk; must NOT be reused under v2
+    // Simulate legacy C_SEMANTICS_COMPAT_VER=1 and C_SEMANTICS_COMPAT_VER=2 manifests on disk;
+    // neither may be reused under v3.
     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
-    let mut legacy_m = m1.clone();
-    legacy_m.dirty_sig_hex = "d4d9d83ac0802f76a2910a82198e6fc5".to_string();
-    fs::write(&layout.manifest_file, legacy_m.to_bounded_json_bytes().unwrap()).unwrap();
+    for (idx, old_sig) in [
+        "d4d9d83ac0802f76a2910a82198e6fc5",
+        "baa4852b548f7c3bc99ee24b5c60ccb1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut legacy_m = m1.clone();
+        legacy_m.dirty_sig_hex = (*old_sig).to_string();
+        fs::write(&layout.manifest_file, legacy_m.to_bounded_json_bytes().unwrap()).unwrap();
 
-    let p2 = GraphPublisher::publish_worktree_with_scan_options(
-        &ws,
-        &graphs,
-        &PublishOptions::default(),
-        &mut Default::default(),
-        ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
-    ).unwrap();
-    let gen2 = match p2.outcome {
-        PublishOutcome::Published { generation_id, .. } => generation_id,
-        other => panic!("legacy v1 manifest must not be reused, got {other:?}"),
-    };
-    assert_eq!(gen2, 2);
+        let p_next = GraphPublisher::publish_worktree_with_scan_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut Default::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+        )
+        .unwrap();
+        let gen_next = match p_next.outcome {
+            PublishOutcome::Published { generation_id, .. } => generation_id,
+            other => panic!("legacy manifest ({old_sig}) must not be reused, got {other:?}"),
+        };
+        assert_eq!(gen_next, (idx as u64) + 2);
+    }
 
-    // Warm reuse on v2
+    // Warm reuse on v3
     let p3 = GraphPublisher::publish_worktree_with_scan_options(
         &ws,
         &graphs,
@@ -966,7 +977,7 @@ fn c_d_cache_published_v1_invalidation_v2_warm_reuse_and_non_c_preservation() {
         &mut Default::default(),
         ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
     ).unwrap();
-    assert!(matches!(p3.outcome, PublishOutcome::ReusedExisting { generation_id: 2, .. }));
+    assert!(matches!(p3.outcome, PublishOutcome::ReusedExisting { generation_id: 3, .. }));
 
     // Non-C workspace dirty_sig preserved byte-identically to 3cf1b60 (346d8ad47a6bff910f8963f5406fcf71)
     let ws_non_c = tmp.path().join("non_c");
@@ -1004,4 +1015,137 @@ fn c_d_cache_published_v1_invalidation_v2_warm_reuse_and_non_c_preservation() {
         ScanOptions::default(),
     ).unwrap();
     assert!(matches!(np2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
+}
+
+#[test]
+fn c_r03r_active_guard_macro_collisions_and_inert_controls() {
+    // A. Callable spelling collision (#ifndef helper / #define helper / #endif)
+    let g_callable = CGraphBuilder::build_from_sources(&BTreeMap::from([
+        ("guard.h".to_string(), b"#ifndef helper\n#define helper\n#endif\n".to_vec()),
+        (
+            "main.c".to_string(),
+            b"static int helper(int x) { return x + 1; }\n#include \"guard.h\"\nint run(void) { return helper(1); }\n".to_vec(),
+        ),
+    ]))
+    .into_graph();
+    assert!(has_import_edge(&g_callable, "main.c", "guard.h"));
+    assert!(!has_call_edge(&g_callable, "main.c::run#function", "main.c::helper#function"));
+    assert!(g_callable.unresolved_references.iter().any(|u| {
+        u.file == "main.c" && u.raw_target == "helper" && u.reason == UnresolvedRefReason::MacroOrCfgUnsupported
+    }));
+
+    // B. Local/parameter argument identifier collision (#ifndef x / #define x / #endif)
+    let g_arg = CGraphBuilder::build_from_sources(&BTreeMap::from([
+        ("guard_x.h".to_string(), b"#ifndef x\n#define x\n#endif\n".to_vec()),
+        (
+            "arg.c".to_string(),
+            b"#include \"guard_x.h\"\nstatic int leaf(int a) { return a; }\nint run(int x) { return leaf(x); }\n".to_vec(),
+        ),
+    ]))
+    .into_graph();
+    assert!(has_import_edge(&g_arg, "arg.c", "guard_x.h"));
+    assert!(!has_call_edge(&g_arg, "arg.c::run#function", "arg.c::leaf#function"));
+
+    // C. Provider declaration/definition collision + competing blocker preservation
+    let g_prov = CGraphBuilder::build_from_sources(&BTreeMap::from([
+        ("api.h".to_string(), b"int svc(int a);\n".to_vec()),
+        ("guard_svc.h".to_string(), b"#ifndef svc\n#define svc\n#endif\n".to_vec()),
+        ("prov.c".to_string(), b"#include \"api.h\"\n#include \"guard_svc.h\"\nint svc(int a) { return a; }\n".to_vec()),
+        ("caller.c".to_string(), b"#include \"api.h\"\nint run(void) { return svc(1); }\n".to_vec()),
+    ]))
+    .into_graph();
+    assert!(!has_call_edge(&g_prov, "caller.c::run#function", "prov.c::svc#function"));
+
+    // D. Enclosing callable expression collision (#ifndef wrap / #define wrap / #endif)
+    let g_enc = CGraphBuilder::build_from_sources(&BTreeMap::from([
+        ("guard_wrap.h".to_string(), b"#ifndef wrap\n#define wrap\n#endif\n".to_vec()),
+        (
+            "enc.c".to_string(),
+            b"#include \"guard_wrap.h\"\nstatic int ok(int v) { return v; }\nstatic int wrap(int v) { return v; }\nint run(void) { return wrap(ok(1)); }\n".to_vec(),
+        ),
+    ]))
+    .into_graph();
+    assert!(!has_call_edge(&g_enc, "enc.c::run#function", "enc.c::wrap#function"));
+    assert!(!has_call_edge(&g_enc, "enc.c::run#function", "enc.c::ok#function"));
+
+    // E. Subsequent included-header collision
+    let g_sub_hdr = CGraphBuilder::build_from_sources(&BTreeMap::from([
+        ("guard.h".to_string(), b"#ifndef helper\n#define helper\n#endif\n".to_vec()),
+        ("use.h".to_string(), b"static int helper(int x) { return x; }\nstatic int f(void) { return helper(1); }\n".to_vec()),
+        ("main.c".to_string(), b"#include \"guard.h\"\n#include \"use.h\"\nint run(void) { return f(); }\n".to_vec()),
+    ]))
+    .into_graph();
+    assert!(!has_call_edge(&g_sub_hdr, "use.h::f#function", "use.h::helper#function"));
+    assert!(!has_call_edge(&g_sub_hdr, "main.c::run#function", "use.h::f#function"));
+
+    // F. Non-colliding canonical guard positive control (even if guard spelling appears only in comment)
+    let g_clean = CGraphBuilder::build_from_sources(&BTreeMap::from([
+        ("guard.h".to_string(), b"#ifndef SAFE_GUARD_H\n#define SAFE_GUARD_H\n#endif\n".to_vec()),
+        (
+            "main.c".to_string(),
+            b"/* SAFE_GUARD_H */\nstatic int helper(int x) { return x + 1; }\n#include \"guard.h\"\nint run(void) { return helper(1); }\n".to_vec(),
+        ),
+    ]))
+    .into_graph();
+    assert!(has_import_edge(&g_clean, "main.c", "guard.h"));
+    assert!(has_call_edge(&g_clean, "main.c::run#function", "main.c::helper#function"));
+}
+
+#[test]
+fn c_r04cr_empty_partition_recreation_and_rejected_only_start() {
+    let api_h = b"int svc(int x);\n".to_vec();
+    let sub_api_h = b"class CppOnly {};\n".to_vec();
+    let main_c = b"#include \"api.h\"\nint svc(int x) { return x; }\nint run(void) { return svc(1); }\n".to_vec();
+
+    // H, I, J on public CGraphBuilder
+    let init_map = BTreeMap::from([
+        ("api.h".to_string(), api_h.clone()),
+        ("sub/api.h".to_string(), sub_api_h.clone()),
+        ("main.c".to_string(), main_c.clone()),
+    ]);
+    let mut cb = CGraphBuilder::build_from_sources(&init_map);
+    assert!(!has_import_edge(cb.graph(), "main.c", "api.h"));
+    assert!(!has_call_edge(cb.graph(), "main.c::run#function", "main.c::svc#function"));
+
+    let rem_admitted = BTreeSet::from(["api.h".to_string(), "main.c".to_string()]);
+    cb.apply_changes(&BTreeMap::new(), &rem_admitted).unwrap();
+    assert!(cb.graph().files.is_empty());
+    assert!(cb.graph().nodes.is_empty());
+    assert!(cb.graph().edges.is_empty());
+
+    // Mutation 2: restore main.c and api.h WITHOUT resending sub/api.h
+    let restore = BTreeMap::from([
+        ("api.h".to_string(), api_h.clone()),
+        ("main.c".to_string(), main_c.clone()),
+    ]);
+    cb.apply_changes(&restore, &BTreeSet::new()).unwrap();
+    let cold_with_rej = CGraphBuilder::build_from_sources(&init_map);
+    assert_eq!(cb.graph(), cold_with_rej.graph());
+    assert!(!has_import_edge(cb.graph(), "main.c", "api.h"));
+    assert!(!has_call_edge(cb.graph(), "main.c::run#function", "main.c::svc#function"));
+
+    // Mutation 3: remove sub/api.h -> unique bindings restored
+    cb.apply_changes(&BTreeMap::new(), &BTreeSet::from(["sub/api.h".to_string()])).unwrap();
+    assert!(has_import_edge(cb.graph(), "main.c", "api.h"));
+    assert!(has_call_edge(cb.graph(), "main.c::run#function", "main.c::svc#function"));
+
+    // H, I, J on public WorkspaceGraphBuilder
+    let mut wb = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&init_map, &BTreeMap::new()).unwrap();
+    wb.apply_changes(&BTreeMap::new(), &rem_admitted, &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(wb.graph().files.is_empty());
+    wb.apply_changes(&restore, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    let cold_ws = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&init_map, &BTreeMap::new()).unwrap();
+    assert_eq!(wb.graph(), cold_ws.graph());
+    assert!(!has_call_edge(wb.graph(), "main.c::run#function", "main.c::svc#function"));
+    wb.apply_changes(&BTreeMap::new(), &BTreeSet::from(["sub/api.h".to_string()]), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert!(has_import_edge(wb.graph(), "main.c", "api.h"));
+    assert!(has_call_edge(wb.graph(), "main.c::run#function", "main.c::svc#function"));
+
+    // K: Start with rejected sub/api.h only, then add admitted main.c + api.h via delta
+    let rej_only = BTreeMap::from([("sub/api.h".to_string(), sub_api_h)]);
+    let mut wb_k = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&rej_only, &BTreeMap::new()).unwrap();
+    assert!(wb_k.graph().files.is_empty());
+    wb_k.apply_changes(&restore, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+    assert_eq!(wb_k.graph(), cold_ws.graph());
+    assert!(!has_call_edge(wb_k.graph(), "main.c::run#function", "main.c::svc#function"));
 }

@@ -270,6 +270,7 @@ pub struct CFileExtraction {
     pub func_defs: Vec<CFuncDefInfo>,
     pub top_level_items: Vec<CTopLevelItem>,
     pub call_sites: Vec<CCallSite>,
+    pub referenced_idents: Vec<String>,
     pub body_fp: String,
     pub provider_fp: String,
     pub resolution_fp: String,
@@ -1649,6 +1650,7 @@ pub fn extract_c_file_with_parser(
             func_defs: Vec::new(),
             top_level_items: Vec::new(),
             call_sites: Vec::new(),
+            referenced_idents: Vec::new(),
             body_fp,
             provider_fp: String::new(),
             resolution_fp: String::new(),
@@ -1678,6 +1680,7 @@ pub fn extract_c_file_with_parser(
             func_defs: Vec::new(),
             top_level_items: Vec::new(),
             call_sites: Vec::new(),
+            referenced_idents: Vec::new(),
             body_fp,
             provider_fp: String::new(),
             resolution_fp: String::new(),
@@ -1720,14 +1723,19 @@ fn extract_c_file_from_tree_inner(
         None
     };
 
-    // Determine ordered top-level AST nodes to process (unwrap canonical guard body if present).
+    // Determine ordered top-level AST nodes to process (unwrap canonical guard body if present),
+    // and record ONLY the exact byte spans of the validated canonical guard directives.
     let mut top_nodes: Vec<Node<'_>> = Vec::new();
+    let mut excluded_guard_spans: Vec<(usize, usize)> = Vec::new();
     if let Some(ref guard_name) = canonical_include_guard {
         let mut rcur = root.walk();
         let ifdef_opt = root
             .children(&mut rcur)
             .find(|c| c.kind() != "comment" && c.kind() == "preproc_ifdef");
         if let Some(ifdef_node) = ifdef_opt {
+            if let Some(name_node) = ifdef_node.child_by_field_name("name") {
+                excluded_guard_spans.push((ifdef_node.start_byte(), name_node.end_byte()));
+            }
             let name_id = ifdef_node.child_by_field_name("name").map(|n| n.id());
             let mut skipped_guard_def = false;
             let mut icur = ifdef_node.walk();
@@ -1742,9 +1750,16 @@ fn extract_c_file_from_tree_inner(
                         .is_some_and(|n| node_text(n, source_bytes).trim() == guard_name)
                 {
                     skipped_guard_def = true;
+                    excluded_guard_spans.push((ch.start_byte(), ch.end_byte()));
                     continue;
                 }
                 top_nodes.push(ch);
+            }
+            let mut all_cur = ifdef_node.walk();
+            if let Some(last_ch) = ifdef_node.children(&mut all_cur).last() {
+                if last_ch.kind() == "#endif" {
+                    excluded_guard_spans.push((last_ch.start_byte(), last_ch.end_byte()));
+                }
             }
         }
     } else {
@@ -1755,6 +1770,10 @@ fn extract_c_file_from_tree_inner(
             }
         }
     }
+
+    let (referenced_idents, ident_lex_incomplete) =
+        collect_c_referenced_idents(source_bytes, &excluded_guard_spans);
+    let has_unsupported_lexing = has_unsupported_lexing || ident_lex_incomplete;
 
     let mut has_pragma_once = false;
     let mut raw_syms: Vec<RawCSymbol> = Vec::new();
@@ -1853,12 +1872,125 @@ fn extract_c_file_from_tree_inner(
         func_defs,
         top_level_items,
         call_sites,
+        referenced_idents,
         body_fp,
         provider_fp: String::new(),
         resolution_fp: String::new(),
     };
     recompute_c_fps(&mut ext);
     ext
+}
+
+fn collect_c_referenced_idents(
+    source: &[u8],
+    excluded_spans: &[(usize, usize)],
+) -> (Vec<String>, bool) {
+    let mut idents = BTreeSet::new();
+    let mut lex_incomplete = false;
+    let n = source.len();
+    let mut i = 0usize;
+
+    let in_excluded = |pos: usize| -> Option<usize> {
+        for &(s, e) in excluded_spans {
+            if pos >= s && pos < e {
+                return Some(e);
+            }
+        }
+        None
+    };
+
+    while i < n {
+        if let Some(end) = in_excluded(i) {
+            i = end;
+            continue;
+        }
+        let b = source[i];
+        if b == 0 || b >= 0x80 {
+            lex_incomplete = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < n && (source[i + 1] == b'\n' || (source[i + 1] == b'\r' && i + 2 < n && source[i + 2] == b'\n')) {
+            lex_incomplete = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && source[i + 1] == b'/' {
+            i += 2;
+            while i < n && source[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && source[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < n {
+                if source[i] == b'*' && source[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                lex_incomplete = true;
+                break;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                let c = source[i];
+                if c == b'\\' {
+                    if i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    lex_incomplete = true;
+                    break;
+                }
+                if c == b'\n' {
+                    lex_incomplete = true;
+                    break;
+                }
+                if c == quote {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                lex_incomplete = true;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (source[i].is_ascii_alphanumeric() || source[i] == b'_') && in_excluded(i).is_none() {
+                i += 1;
+            }
+            if let Ok(tok) = std::str::from_utf8(&source[start..i]) {
+                idents.insert(tok.to_string());
+            }
+            continue;
+        }
+        if b.is_ascii_digit() {
+            i += 1;
+            while i < n && (source[i].is_ascii_alphanumeric() || source[i] == b'_' || source[i] == b'.') {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    (idents.into_iter().collect(), lex_incomplete)
 }
 
 fn find_node_by_span<'a>(root: Node<'a>, start: usize, end: usize) -> Option<Node<'a>> {
@@ -2256,7 +2388,7 @@ fn hash_sig_status(h: &mut blake3::Hasher, sig: &CSigStatus) {
 
 pub fn recompute_c_provider_fp(ext: &CFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"c-prov-fp-v2\0");
+    h.update(b"c-prov-fp-v3\0");
     h.update(&(ext.rel_path.len() as u32).to_le_bytes());
     h.update(ext.rel_path.as_bytes());
     h.update(&ext.admission_rule_ver.to_le_bytes());
@@ -2389,12 +2521,17 @@ pub fn recompute_c_provider_fp(ext: &CFileExtraction) -> String {
             }
         }
     }
+    h.update(&(ext.referenced_idents.len() as u32).to_le_bytes());
+    for id in &ext.referenced_idents {
+        h.update(&(id.len() as u32).to_le_bytes());
+        h.update(id.as_bytes());
+    }
     h.finalize().to_hex().to_string()
 }
 
 pub fn recompute_c_resolution_fp(ext: &CFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"c-res-fp-v2\0");
+    h.update(b"c-res-fp-v3\0");
     h.update(ext.provider_fp.as_bytes());
     h.update(ext.body_fp.as_bytes());
     h.update(&(ext.call_sites.len() as u32).to_le_bytes());
