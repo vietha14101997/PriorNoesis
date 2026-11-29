@@ -5413,5 +5413,253 @@ mod bash_hydrated_observation_tests {
             assert_eq!(rst, 1);
         }
     }
+
+    #[test]
+    fn bash_residual_r01_r02_lifecycle_and_b6bf70a_cache_compatibility() {
+        use crate::publish::GraphPublisher;
+        use crate::scanner::RESOLUTION_PROFILE_ID_V1;
+        use crate::workspace_ir::WorkspaceGraphBuilder;
+        use crate::{CommunityPolicy, RelationKind};
+
+        // 1. Exact 5-way GraphIr equality across positive -> negative -> positive transitions:
+        //    (A) local source() shadow add/remove
+        //    (B) earlier provider source() shadow add/remove
+        //    (C) top-level dynamic execution add/remove
+        //    (D) provider function-body introducing unsupported dynamic command + restore
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        fs::create_dir_all(&ws).unwrap();
+        let lib_orig = b"helper() {\n  :\n}\n";
+        let prov_orig = b"prov_fn() {\n  :\n}\n";
+        let main_orig = br#"source "$(dirname "${BASH_SOURCE[0]}")/prov.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#;
+        fs::write(ws.join("lib.bash"), lib_orig).unwrap();
+        fs::write(ws.join("prov.bash"), prov_orig).unwrap();
+        fs::write(ws.join("main.bash"), main_orig).unwrap();
+
+        let p = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &crate::publish::PublishOptions::default(),
+            &mut crate::publish::PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: crate::scanner::LANG_MASK_BASH,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(p.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+
+        let cold0 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            &layout.worktree_id,
+            crate::scanner::LANG_MASK_BASH,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        crate::bash_lang::reset_bash_thread_parse_stats();
+        let (hyd_opt, _, out, rst) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert_eq!(out, CacheLoadOutcome::Hit);
+        assert_eq!(rst, 0);
+        assert_eq!(
+            crate::bash_lang::bash_thread_parse_stats().file_parse_calls,
+            0
+        );
+        let mut hyd = hyd_opt.unwrap();
+        let mut inc = cold0.clone();
+        assert_eq!(hyd.graph(), cold0.graph());
+        assert!(hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::Calls
+                && e.src == "main.bash::<module>#module"
+                && e.dst == "lib.bash::helper#function"
+        }));
+
+        // (D) Provider function body introduces unsupported dynamic execution -> drops Calls, then restores
+        let prov_dyn = b"prov_fn() {\n  \"$cmd\" -f helper\n}\n";
+        fs::write(ws.join("prov.bash"), prov_dyn).unwrap();
+        let upd_d1 = BTreeMap::from([("prov.bash".to_string(), prov_dyn.to_vec())]);
+        let r_hyd_d1 = hyd
+            .apply_changes(&upd_d1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let r_inc_d1 = inc
+            .apply_changes(&upd_d1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        assert!(r_hyd_d1.reresolved_files.contains("main.bash"));
+        assert!(r_inc_d1.reresolved_files.contains("main.bash"));
+        let fresh_d1 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh_d1.graph());
+        assert_eq!(inc.graph(), fresh_d1.graph());
+        assert!(!hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::Calls && e.provenance.site_file == "main.bash"
+        }));
+
+        fs::write(ws.join("prov.bash"), prov_orig).unwrap();
+        let upd_d2 = BTreeMap::from([("prov.bash".to_string(), prov_orig.to_vec())]);
+        hyd.apply_changes(&upd_d2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        inc.apply_changes(&upd_d2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let fresh_d2 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh_d2.graph());
+        assert_eq!(inc.graph(), fresh_d2.graph());
+        assert!(hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::Calls
+                && e.src == "main.bash::<module>#module"
+                && e.dst == "lib.bash::helper#function"
+        }));
+
+        // (B) Earlier provider introduces `source() { :; }` shadow -> blocks lib.bash import & helper, then restores
+        let prov_shadow = b"prov_fn() {\n  :\n}\nsource() {\n  :\n}\n";
+        fs::write(ws.join("prov.bash"), prov_shadow).unwrap();
+        let upd_b1 = BTreeMap::from([("prov.bash".to_string(), prov_shadow.to_vec())]);
+        hyd.apply_changes(&upd_b1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        inc.apply_changes(&upd_b1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let fresh_b1 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh_b1.graph());
+        assert_eq!(inc.graph(), fresh_b1.graph());
+        assert!(!hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::ImportsFrom && e.dst == "lib.bash::<module>#module"
+        }));
+
+        fs::write(ws.join("prov.bash"), prov_orig).unwrap();
+        hyd.apply_changes(&upd_d2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        inc.apply_changes(&upd_d2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let fresh_b2 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh_b2.graph());
+        assert_eq!(inc.graph(), fresh_b2.graph());
+        assert!(hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::Calls
+                && e.src == "main.bash::<module>#module"
+                && e.dst == "lib.bash::helper#function"
+        }));
+
+        // (A) Local `source() { :; }` shadow add/remove in main.bash
+        let main_shadow = br#"source() {
+  :
+}
+source "$(dirname "${BASH_SOURCE[0]}")/prov.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#;
+        fs::write(ws.join("main.bash"), main_shadow).unwrap();
+        let upd_a1 = BTreeMap::from([("main.bash".to_string(), main_shadow.to_vec())]);
+        hyd.apply_changes(&upd_a1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        inc.apply_changes(&upd_a1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let fresh_a1 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh_a1.graph());
+        assert_eq!(inc.graph(), fresh_a1.graph());
+        assert!(!hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::ImportsFrom && e.provenance.site_file == "main.bash"
+        }));
+
+        // (C) Local dynamic command add/remove in main.bash
+        let main_dyn = br#"source "$(dirname "${BASH_SOURCE[0]}")/prov.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+"$cmd" -f helper
+helper
+"#;
+        fs::write(ws.join("main.bash"), main_dyn).unwrap();
+        let upd_c1 = BTreeMap::from([("main.bash".to_string(), main_dyn.to_vec())]);
+        hyd.apply_changes(&upd_c1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        inc.apply_changes(&upd_c1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let fresh_c1 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh_c1.graph());
+        assert_eq!(inc.graph(), fresh_c1.graph());
+        assert!(!hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::Calls && e.provenance.site_file == "main.bash"
+        }));
+
+        fs::write(ws.join("main.bash"), main_orig).unwrap();
+        let upd_c2 = BTreeMap::from([("main.bash".to_string(), main_orig.to_vec())]);
+        hyd.apply_changes(&upd_c2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        inc.apply_changes(&upd_c2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let fresh_c2 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd.graph(), fresh_c2.graph());
+        assert_eq!(inc.graph(), fresh_c2.graph());
+        assert!(hyd.graph().edges.iter().any(|e| {
+            e.relation == RelationKind::Calls
+                && e.src == "main.bash::<module>#module"
+                && e.dst == "lib.bash::helper#function"
+        }));
+
+        // 2. Synthetic b6bf70a-era BASHIRV v1 payload (with stale provider_complete=true on a dynamic-exec provider)
+        //    must be rejected with IncompatibleReset (rst == 1), never bypassing SH-R01/SH-R02 guards!
+        let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+            .unwrap()
+            .unwrap();
+        let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+        drop(db);
+        for f in &mut snap.files {
+            if f.rel_path == "prov.bash" {
+                let mut ext = crate::bash_ir::decode_bash_parsed_dto_for_test(&f.parsed_payload);
+                ext.provider_fp = "legacy-b6bf70a-prov-fp-v1".to_string();
+                f.file_resolution_fp = ext.provider_fp.clone();
+                f.parsed_payload = crate::bash_ir::encode_bash_parsed_dto_for_test(&ext);
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+        }
+        let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+        db2.write_snapshot_v2(&snap, &guard).unwrap();
+        drop(db2);
+        let (b_opt, _, out_legacy, rst_legacy) = IrCache::load_and_hydrate(
+            &layout,
+            &guard,
+            &compat,
+            IrCacheLimits::default(),
+            CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert!(b_opt.is_none());
+        assert_eq!(out_legacy, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(rst_legacy, 1);
+    }
 }
 

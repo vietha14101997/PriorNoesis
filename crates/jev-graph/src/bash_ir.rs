@@ -7,8 +7,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tree_sitter::Parser;
 
 use crate::bash_lang::{
+    bash_has_non_subshell_dynamic_exec, bash_has_source_or_dot_shadow,
     extract_bash_file_from_tree, is_bash_builtin, new_bash_parser, normalize_bash_rel_path,
-    parse_bash_tree, BashCallKind, BashCallSite, BashFileExtraction, BashParseStatus,
+    parse_bash_tree, recompute_bash_provider_complete, recompute_bash_provider_fp,
+    recompute_bash_resolution_fp, BashCallKind, BashCallSite, BashFileExtraction, BashParseStatus,
     BashSourceKind, BashSourceSite, BashSymbol, BashUnrepresentableFunc,
 };
 use crate::ir::{
@@ -56,6 +58,23 @@ pub struct BashGraphBuilder {
     per_file: BTreeMap<String, PerFileResolution>,
     graph: GraphIr,
     rdeps: ReverseDependencyIndex,
+}
+
+fn file_taints_caller_source_env(ext: &BashFileExtraction) -> bool {
+    bash_has_source_or_dot_shadow(ext)
+        || ext.has_dirname_shadow
+        || ext.first_cd_byte.is_some()
+        || ext.has_alias_or_expand_aliases
+        || ext.has_eval
+        || bash_has_non_subshell_dynamic_exec(ext)
+}
+
+fn local_blocks_source_admission(ext: &BashFileExtraction) -> bool {
+    bash_has_source_or_dot_shadow(ext)
+        || ext.has_dirname_shadow
+        || ext.has_alias_or_expand_aliases
+        || ext.has_eval
+        || bash_has_non_subshell_dynamic_exec(ext)
 }
 
 impl BashGraphBuilder {
@@ -302,10 +321,20 @@ impl BashGraphBuilder {
         let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for (f, ext) in &self.extractions {
             let entry = adj.entry(f.as_str()).or_default();
+            if local_blocks_source_admission(ext) {
+                continue;
+            }
+            let mut prior_tainted = false;
             for ss in &ext.source_sites {
+                if prior_tainted {
+                    break;
+                }
                 if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &ss.kind {
-                    if self.extractions.contains_key(resolved_rel_path) {
+                    if let Some(target_ext) = self.extractions.get(resolved_rel_path) {
                         entry.insert(resolved_rel_path.as_str());
+                        if file_taints_caller_source_env(target_ext) {
+                            prior_tainted = true;
+                        }
                     }
                 }
             }
@@ -445,6 +474,20 @@ impl BashGraphBuilder {
                     ext.rel_path, entry.rel_path
                 )));
             }
+            let expected_pc = recompute_bash_provider_complete(&ext);
+            let expected_pfp = recompute_bash_provider_fp(&ext);
+            let expected_rfp = recompute_bash_resolution_fp(&ext);
+            if ext.provider_complete != expected_pc
+                || ext.provider_fp != expected_pfp
+                || ext.resolution_fp != expected_rfp
+                || entry.file_resolution_fp != expected_pfp
+                || entry.resolution_fp != expected_rfp
+            {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "stale or mismatched Bash cache metadata for '{}'",
+                    entry.rel_path
+                )));
+            }
             extractions.insert(entry.rel_path.clone(), ext);
             per_file.insert(entry.rel_path.clone(), res);
         }
@@ -547,12 +590,12 @@ fn resolve_single_bash_file(
 
     let mut direct_providers: BTreeMap<String, usize> = BTreeMap::new(); // provider_file -> source_end_byte
     let in_cycle = cycle_files.contains(rel_path);
-    let mut prior_provider_tainted_dirname_or_cd = false;
+    let mut prior_provider_tainted_source_env = false;
 
     for ss in &ext.source_sites {
         match &ss.kind {
             BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
-                if ext.has_dirname_shadow || prior_provider_tainted_dirname_or_cd {
+                if local_blocks_source_admission(ext) || prior_provider_tainted_source_env {
                     res.unresolved.push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: None,
@@ -580,8 +623,8 @@ fn resolve_single_bash_file(
                     continue;
                 }
                 if let Some(target_ext) = all_exts.get(resolved_rel_path) {
-                    if target_ext.has_dirname_shadow || target_ext.first_cd_byte.is_some() {
-                        prior_provider_tainted_dirname_or_cd = true;
+                    if file_taints_caller_source_env(target_ext) {
+                        prior_provider_tainted_source_env = true;
                     }
                     let target_mod_key =
                         bash_module_canonical_key(resolved_rel_path, &target_ext.module_name);
@@ -675,6 +718,7 @@ fn resolve_single_bash_file(
     let file_globally_tainted = ext.has_eval
         || ext.has_alias_or_expand_aliases
         || ext.has_dynamic_unset
+        || bash_has_non_subshell_dynamic_exec(ext)
         || ext.has_trap
         || ext.has_top_level_parse_error
         || in_cycle;
@@ -1448,4 +1492,21 @@ fn decode_bash_resolved_v1(
         deps,
         waiters,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn decode_bash_parsed_dto_for_test(bytes: &[u8]) -> BashFileExtractDto {
+    let body = validate_bash_header(bytes).unwrap();
+    let mut acc = 0usize;
+    decode_rkyv(body, usize::MAX, usize::MAX, &mut acc).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn encode_bash_parsed_dto_for_test(dto: &BashFileExtractDto) -> Vec<u8> {
+    let body = encode_rkyv(dto).unwrap();
+    let mut out = Vec::with_capacity(BASH_IR_CACHE_HEADER_LEN + body.len());
+    out.extend_from_slice(BASH_IR_CACHE_MAGIC);
+    out.extend_from_slice(&BASH_IR_CACHE_FORMAT_VER.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
 }

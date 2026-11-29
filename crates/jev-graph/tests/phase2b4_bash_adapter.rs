@@ -843,3 +843,306 @@ p_fn
         1,
     ));
 }
+
+#[test]
+fn sh_r01_source_command_identity_and_prior_provider_shadows() {
+    let sources = BTreeMap::from([
+        ("lib.bash".to_string(), b"helper() {\n  :\n}\n".to_vec()),
+        (
+            "shadow_source.bash".to_string(),
+            br#"source() {
+  :
+}
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "shadow_dot.bash".to_string(),
+            br#"function . {
+  :
+}
+. "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "prov_shadow.bash".to_string(),
+            b"source() {\n  :\n}\n".to_vec(),
+        ),
+        (
+            "caller_after_prov_shadow.bash".to_string(),
+            br#"source "$(dirname "${BASH_SOURCE[0]}")/prov_shadow.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "local_alias.bash".to_string(),
+            br#"shopt -s expand_aliases
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "local_eval.bash".to_string(),
+            br#"eval "true"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+    ]);
+
+    let b = BashGraphBuilder::build_from_sources(&sources);
+    let g = b.graph();
+
+    // SH-R01-A: local `source() { :; }` -> zero ImportsFrom, zero Calls to helper, DynamicImportOrRequire
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::ImportsFrom && e.provenance.site_file == "shadow_source.bash"
+    }));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.provenance.site_file == "shadow_source.bash"
+    }));
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "shadow_source.bash"
+            && u.kind == UnresolvedRefKind::Import
+            && u.reason == UnresolvedRefReason::DynamicImportOrRequire
+    }));
+
+    // SH-R01-B: local `function . { :; }` -> zero ImportsFrom, zero Calls
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::ImportsFrom && e.provenance.site_file == "shadow_dot.bash"
+    }));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.provenance.site_file == "shadow_dot.bash"
+    }));
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "shadow_dot.bash"
+            && u.kind == UnresolvedRefKind::Import
+            && u.reason == UnresolvedRefReason::DynamicImportOrRequire
+    }));
+
+    // SH-R01-C: earlier provider `prov_shadow.bash` defines `source()` -> blocks later `lib.bash` import & `helper` call,
+    // while preserving the earlier `ImportsFrom` + dependency on `prov_shadow.bash`.
+    assert!(has_import(
+        g,
+        "caller_after_prov_shadow.bash::<module>#module",
+        "prov_shadow.bash::<module>#module",
+        "caller_after_prov_shadow.bash",
+        1,
+    ));
+    assert!(!has_import(
+        g,
+        "caller_after_prov_shadow.bash::<module>#module",
+        "lib.bash::<module>#module",
+        "caller_after_prov_shadow.bash",
+        2,
+    ));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls
+            && e.provenance.site_file == "caller_after_prov_shadow.bash"
+    }));
+    assert!(g
+        .dependencies
+        .direct_dependents("prov_shadow.bash")
+        .contains("caller_after_prov_shadow.bash"));
+
+    // SH-R01-D: local `shopt -s expand_aliases` and `eval` block `source` admission too
+    for f in ["local_alias.bash", "local_eval.bash"] {
+        assert!(!g
+            .edges
+            .iter()
+            .any(|e| e.relation == RelationKind::ImportsFrom && e.provenance.site_file == f));
+        assert!(!g
+            .edges
+            .iter()
+            .any(|e| e.relation == RelationKind::Calls && e.provenance.site_file == f));
+    }
+}
+
+#[test]
+fn sh_r02_dynamic_execution_uncertainty_wrappers_and_pipeline_lastpipe() {
+    let sources = BTreeMap::from([
+        (
+            "top_dyn.bash".to_string(),
+            br#"helper() {
+  :
+}
+cmd=unset
+"$cmd" -f helper
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "fn_dyn.bash".to_string(),
+            br#"helper() {
+  :
+}
+mutator() {
+  cmd=unset
+  "$cmd" -f helper
+}
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "wrap_dyn.bash".to_string(),
+            br#"helper() {
+  :
+}
+cmd=unset
+command "$cmd" -f helper
+builtin "$cmd" -f helper
+env FOO=1 "$cmd" -f helper
+exec "$cmd" -f helper
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "unrep_dyn.bash".to_string(),
+            br#"helper() {
+  :
+}
+ns::bad() {
+  "$cmd" -f helper
+}
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "prov_dyn.bash".to_string(),
+            br#"helper() {
+  :
+}
+mutator() {
+  cmd=unset
+  "$cmd" -f helper
+}
+"#
+            .to_vec(),
+        ),
+        (
+            "caller_prov_dyn.bash".to_string(),
+            br#"source "$(dirname "${BASH_SOURCE[0]}")/prov_dyn.bash"
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "subshell_vs_pipe.bash".to_string(),
+            br#"outer_fn() {
+  :
+}
+(
+  "$cmd" -f outer_fn
+  outer_fn
+)
+outer_fn
+"#
+            .to_vec(),
+        ),
+        (
+            "pipe_unset.bash".to_string(),
+            br#"outer_fn() {
+  :
+}
+echo x | unset -f outer_fn
+outer_fn
+"#
+            .to_vec(),
+        ),
+        (
+            "pipe_dyn.bash".to_string(),
+            br#"outer_fn() {
+  :
+}
+echo x | "$cmd" -f outer_fn
+outer_fn
+"#
+            .to_vec(),
+        ),
+        (
+            "pipe_cd_source.bash".to_string(),
+            br#"echo x | cd /tmp
+source "$(dirname "${BASH_SOURCE[0]}")/prov_dyn.bash"
+"#
+            .to_vec(),
+        ),
+    ]);
+
+    let b = BashGraphBuilder::build_from_sources(&sources);
+    let g = b.graph();
+
+    // SH-R02-A: top_dyn.bash emits DynamicCallee and blocks helper (`UnboundName`, 0 Calls)
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "top_dyn.bash"
+            && u.line == 5
+            && u.reason == UnresolvedRefReason::DynamicCallee
+    }));
+    assert!(!g
+        .edges
+        .iter()
+        .any(|e| e.relation == RelationKind::Calls && e.provenance.site_file == "top_dyn.bash"));
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "top_dyn.bash"
+            && u.line == 6
+            && u.raw_target == "helper"
+            && u.reason == UnresolvedRefReason::UnboundName
+    }));
+
+    // SH-R02-B & SH-R02-C: fn_dyn, wrap_dyn, unrep_dyn, caller_prov_dyn -> 0 Calls
+    for f in [
+        "fn_dyn.bash",
+        "wrap_dyn.bash",
+        "unrep_dyn.bash",
+        "caller_prov_dyn.bash",
+    ] {
+        assert!(
+            !g.edges
+                .iter()
+                .any(|e| e.relation == RelationKind::Calls && e.provenance.site_file == f),
+            "expected zero Calls in {f}"
+        );
+    }
+
+    // SH-PIPE-A: proven isolated subshell `( "$cmd" -f outer_fn; outer_fn ); outer_fn`
+    assert!(!has_call(
+        g,
+        "subshell_vs_pipe.bash::<module>#module",
+        "subshell_vs_pipe.bash::outer_fn#function",
+        EdgeProvenanceKind::LexicalDirectCall,
+        "subshell_vs_pipe.bash",
+        6,
+    ));
+    assert!(has_call(
+        g,
+        "subshell_vs_pipe.bash::<module>#module",
+        "subshell_vs_pipe.bash::outer_fn#function",
+        EdgeProvenanceKind::LexicalDirectCall,
+        "subshell_vs_pipe.bash",
+        8,
+    ));
+
+    // SH-PIPE-B: pipeline is NOT an isolated subshell (lastpipe uncertainty)
+    assert!(!g
+        .edges
+        .iter()
+        .any(|e| e.relation == RelationKind::Calls && e.provenance.site_file == "pipe_unset.bash"));
+    assert!(!g
+        .edges
+        .iter()
+        .any(|e| e.relation == RelationKind::Calls && e.provenance.site_file == "pipe_dyn.bash"));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::ImportsFrom && e.provenance.site_file == "pipe_cd_source.bash"
+    }));
+}

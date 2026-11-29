@@ -436,7 +436,8 @@ struct WalkScope {
     in_function_idx: Option<usize>,
     in_unrepresentable_fn: bool,
     is_conditional: bool,
-    in_subshell_or_pipeline: bool,
+    in_isolated_subshell: bool,
+    in_pipeline: bool,
     subshell_end_byte: Option<usize>,
     has_parse_error: bool,
 }
@@ -467,7 +468,7 @@ struct ExtractState {
 impl ExtractState {
     fn record_cd(&mut self, byte: usize, scope: WalkScope) {
         if scope.in_function_idx.is_none()
-            && !scope.in_subshell_or_pipeline
+            && !scope.in_isolated_subshell
             && self.first_cd_byte.is_none_or(|b| byte < b)
         {
             self.first_cd_byte = Some(byte);
@@ -502,7 +503,8 @@ impl ExtractState {
             "function_definition" => {
                 let is_top_uncond = scope.in_function_idx.is_none()
                     && !scope.is_conditional
-                    && !scope.in_subshell_or_pipeline;
+                    && !scope.in_isolated_subshell
+                    && !scope.in_pipeline;
                 let name_node = node.child_by_field_name("name");
                 let raw_name = name_node.map(|n| node_text(n, src)).unwrap_or_default();
                 let body_node = node.child_by_field_name("body");
@@ -588,7 +590,8 @@ impl ExtractState {
                         in_function_idx: Some(sym_idx),
                         in_unrepresentable_fn: scope.in_unrepresentable_fn,
                         is_conditional: scope.is_conditional,
-                        in_subshell_or_pipeline: scope.in_subshell_or_pipeline,
+                        in_isolated_subshell: scope.in_isolated_subshell,
+                        in_pipeline: scope.in_pipeline,
                         subshell_end_byte: scope.subshell_end_byte,
                         has_parse_error: node_err,
                     };
@@ -615,12 +618,12 @@ impl ExtractState {
                     }
                 }
             }
-            "subshell" | "pipeline" => {
+            "subshell" => {
                 if scope.in_function_idx.is_none() {
                     self.has_unknown_top_level_stmt = true;
                 }
                 let sub_scope = WalkScope {
-                    in_subshell_or_pipeline: true,
+                    in_isolated_subshell: true,
                     subshell_end_byte: Some(node.end_byte()),
                     ..scope
                 };
@@ -629,12 +632,25 @@ impl ExtractState {
                     self.walk_stmt(ch, src, sub_scope, ts_cursor, ast_buf);
                 }
             }
+            "pipeline" => {
+                if scope.in_function_idx.is_none() {
+                    self.has_unknown_top_level_stmt = true;
+                }
+                let pipe_scope = WalkScope {
+                    in_pipeline: true,
+                    ..scope
+                };
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    self.walk_stmt(ch, src, pipe_scope, ts_cursor, ast_buf);
+                }
+            }
             "command_substitution" | "process_substitution" => {
                 if scope.in_function_idx.is_none() {
                     self.has_unknown_top_level_stmt = true;
                 }
                 let sub_scope = WalkScope {
-                    in_subshell_or_pipeline: true,
+                    in_isolated_subshell: true,
                     subshell_end_byte: Some(node.end_byte()),
                     ..scope
                 };
@@ -686,7 +702,7 @@ impl ExtractState {
                         && is_representable_bash_func_name(&txt)
                     {
                         if !is_var_only {
-                            if scope.in_subshell_or_pipeline {
+                            if scope.in_isolated_subshell {
                                 self.has_any_subshell_unset = true;
                                 self.subshell_taint_spans.push((
                                     node.start_byte(),
@@ -697,7 +713,7 @@ impl ExtractState {
                             }
                         }
                     } else if !is_var_only {
-                        if scope.in_subshell_or_pipeline {
+                        if scope.in_isolated_subshell {
                             self.has_any_subshell_unset = true;
                             self.subshell_taint_spans.push((
                                 node.start_byte(),
@@ -709,7 +725,7 @@ impl ExtractState {
                     }
                 }
                 if !saw_target {
-                    if scope.in_subshell_or_pipeline {
+                    if scope.in_isolated_subshell {
                         self.has_any_subshell_unset = true;
                     } else {
                         self.has_dynamic_unset = true;
@@ -769,7 +785,8 @@ impl ExtractState {
                             .unwrap_or_default();
                         let is_top_uncond = scope.in_function_idx.is_none()
                             && !scope.is_conditional
-                            && !scope.in_subshell_or_pipeline
+                            && !scope.in_isolated_subshell
+                            && !scope.in_pipeline
                             && !node_err
                             && !has_var_assign_or_redirect;
                         let site_kind = if is_top_uncond
@@ -835,15 +852,60 @@ impl ExtractState {
                             }
                         }
                         "command" | "builtin" | "env" | "exec" => {
-                            let mut inner = None;
-                            for a in &args {
+                            let mut inner_node = None;
+                            let mut inner_idx = 0usize;
+                            let mut after_double_dash = false;
+                            for (i, a) in args.iter().enumerate() {
                                 let t = node_text(*a, src);
-                                if !t.starts_with('-') {
-                                    inner = Some(t);
-                                    break;
+                                if !after_double_dash && a.kind() == "word" && t == "--" {
+                                    after_double_dash = true;
+                                    continue;
                                 }
+                                if !after_double_dash && a.kind() == "word" && t.starts_with('-') {
+                                    continue;
+                                }
+                                if w == "env"
+                                    && (a.kind() == "variable_assignment"
+                                        || (a.kind() == "word" && t.contains('=')))
+                                {
+                                    continue;
+                                }
+                                inner_node = Some(*a);
+                                inner_idx = i;
+                                break;
                             }
-                            let inner_target = inner.unwrap_or_default();
+                            let inner_target = inner_node
+                                .map(|n| node_text(n, src))
+                                .unwrap_or_default();
+                            let inner_is_dynamic = inner_node.is_some_and(|n| {
+                                n.kind() != "word" || node_text(n, src).contains('\\')
+                            });
+                            if scope.in_function_idx.is_none() {
+                                self.has_unknown_top_level_stmt = true;
+                            }
+                            if inner_is_dynamic {
+                                if scope.in_isolated_subshell {
+                                    self.has_any_subshell_unset = true;
+                                    self.subshell_taint_spans.push((
+                                        node.start_byte(),
+                                        scope.subshell_end_byte.unwrap_or(node.end_byte()),
+                                    ));
+                                } else if scope.in_unrepresentable_fn {
+                                    self.has_dynamic_unset = true;
+                                }
+                                if !scope.in_unrepresentable_fn {
+                                    self.call_sites.push(BashCallSite {
+                                        enclosing_symbol_idx: scope.in_function_idx,
+                                        raw_target: format!("{w} {inner_target}"),
+                                        kind: BashCallKind::Dynamic(format!("{w} {inner_target}")),
+                                        line,
+                                        byte_offset: node.start_byte(),
+                                        in_subshell_or_pipeline: scope.in_isolated_subshell,
+                                        has_parse_error: node_err,
+                                    });
+                                }
+                                return;
+                            }
                             match inner_target.as_str() {
                                 "source" | "." => {
                                     self.has_any_source_cmd = true;
@@ -865,7 +927,7 @@ impl ExtractState {
                                     }
                                 }
                                 "unset" => {
-                                    if scope.in_subshell_or_pipeline {
+                                    if scope.in_isolated_subshell {
                                         self.has_any_subshell_unset = true;
                                         self.subshell_taint_spans.push((
                                             node.start_byte(),
@@ -881,15 +943,21 @@ impl ExtractState {
                                 "alias" | "unalias" => {
                                     self.has_alias_or_expand_aliases = true;
                                 }
+                                "shopt" => {
+                                    if args
+                                        .iter()
+                                        .skip(inner_idx + 1)
+                                        .any(|a| node_text(*a, src) == "expand_aliases")
+                                    {
+                                        self.has_alias_or_expand_aliases = true;
+                                    }
+                                }
                                 "trap" => {
                                     self.has_trap = true;
                                 }
                                 _ => {}
                             }
                             let inner_is_known_builtin = is_bash_builtin(&inner_target);
-                            if scope.in_function_idx.is_none() {
-                                self.has_unknown_top_level_stmt = true;
-                            }
                             if !scope.in_unrepresentable_fn {
                                 self.call_sites.push(BashCallSite {
                                     enclosing_symbol_idx: scope.in_function_idx,
@@ -901,13 +969,25 @@ impl ExtractState {
                                     },
                                     line,
                                     byte_offset: node.start_byte(),
-                                    in_subshell_or_pipeline: scope.in_subshell_or_pipeline,
+                                    in_subshell_or_pipeline: scope.in_isolated_subshell,
                                     has_parse_error: node_err,
                                 });
                             }
                             return;
                         }
                         _ => {}
+                    }
+                }
+
+                if matches!(cmd_kind, BashCallKind::Dynamic(_)) {
+                    if scope.in_isolated_subshell {
+                        self.has_any_subshell_unset = true;
+                        self.subshell_taint_spans.push((
+                            node.start_byte(),
+                            scope.subshell_end_byte.unwrap_or(node.end_byte()),
+                        ));
+                    } else if scope.in_unrepresentable_fn {
+                        self.has_dynamic_unset = true;
                     }
                 }
 
@@ -922,7 +1002,7 @@ impl ExtractState {
                         kind: cmd_kind,
                         line,
                         byte_offset: node.start_byte(),
-                        in_subshell_or_pipeline: scope.in_subshell_or_pipeline,
+                        in_subshell_or_pipeline: scope.in_isolated_subshell,
                         has_parse_error: node_err,
                     });
                 }
@@ -955,7 +1035,7 @@ impl ExtractState {
                         self.has_unknown_top_level_stmt = true;
                     }
                     let sub_scope = WalkScope {
-                        in_subshell_or_pipeline: true,
+                        in_isolated_subshell: true,
                         subshell_end_byte: Some(ch.end_byte()),
                         ..scope
                     };
@@ -1089,7 +1169,8 @@ pub fn extract_bash_file_from_tree(
             in_function_idx: None,
             in_unrepresentable_fn: false,
             is_conditional: false,
-            in_subshell_or_pipeline: false,
+            in_isolated_subshell: false,
+            in_pipeline: false,
             subshell_end_byte: None,
             has_parse_error: false,
         },
@@ -1140,13 +1221,8 @@ pub fn extract_bash_file_from_tree(
     // Also evaluate whether any call_site is unknown top-level stmt only if it calls a known unique
     // declared function AFTER its declaration; wait: top-level calls to declared functions are valid
     // executable statements, whereas provider_complete requires a definition-only provider (SH-C09)!
-    let provider_complete = state.is_provider_complete(parse_error_count);
-
     let body_fp = blake3::hash(source_bytes).to_hex().to_string();
-    let provider_fp = compute_provider_fp(&state, parse_error_count, provider_complete);
-    let resolution_fp = compute_resolution_fp(&state, &provider_fp, &body_fp);
-
-    BashFileExtraction {
+    let mut ext = BashFileExtraction {
         rel_path: norm_path,
         module_name,
         is_admitted: true,
@@ -1171,63 +1247,95 @@ pub fn extract_bash_file_from_tree(
         has_nested_or_conditional_or_dup_func: state.has_nested_or_conditional_or_dup_func,
         has_dirname_shadow: state.has_dirname_shadow,
         has_top_level_parse_error: state.has_top_level_parse_error,
-        provider_complete,
+        provider_complete: false,
         body_fp,
-        provider_fp,
-        resolution_fp,
-    }
+        provider_fp: String::new(),
+        resolution_fp: String::new(),
+    };
+    ext.provider_complete = recompute_bash_provider_complete(&ext);
+    ext.provider_fp = recompute_bash_provider_fp(&ext);
+    ext.resolution_fp = recompute_bash_resolution_fp(&ext);
+    ext
 }
 
-impl ExtractState {
-    fn is_provider_complete(&self, parse_error_count: u32) -> bool {
-        self.first_cd_byte.is_none()
-            && !self.has_any_source_cmd
-            && !self.has_top_level_return_or_exit
-            && !self.has_trap
-            && !self.has_eval
-            && !self.has_alias_or_expand_aliases
-            && !self.has_dynamic_unset
-            && !self.has_any_subshell_unset
-            && self.unset_names.is_empty()
-            && !self.has_nested_or_conditional_or_dup_func
-            && !self.has_dirname_shadow
-            && !self.has_unknown_top_level_stmt
-            && !self.has_top_level_parse_error
-            && self.unrepresentable_funcs.is_empty()
-            && parse_error_count == 0
-    }
+pub fn bash_has_source_or_dot_shadow(ext: &BashFileExtraction) -> bool {
+    ext.symbols.iter().any(|s| s.name == "source")
+        || ext
+            .unrepresentable_funcs
+            .iter()
+            .any(|uf| uf.raw_name == "source" || uf.raw_name == ".")
 }
 
-fn compute_provider_fp(
-    state: &ExtractState,
-    parse_error_count: u32,
-    provider_complete: bool,
-) -> String {
+pub fn bash_has_non_subshell_dynamic_exec(ext: &BashFileExtraction) -> bool {
+    ext.has_dynamic_unset
+        || ext
+            .call_sites
+            .iter()
+            .any(|cs| matches!(cs.kind, BashCallKind::Dynamic(_)) && !cs.in_subshell_or_pipeline)
+}
+
+pub fn bash_has_any_dynamic_exec(ext: &BashFileExtraction) -> bool {
+    ext.has_dynamic_unset
+        || ext
+            .call_sites
+            .iter()
+            .any(|cs| matches!(cs.kind, BashCallKind::Dynamic(_)))
+}
+
+pub fn recompute_bash_provider_complete(ext: &BashFileExtraction) -> bool {
+    ext.is_admitted
+        && ext.first_cd_byte.is_none()
+        && !ext.has_any_source_cmd
+        && !ext.has_top_level_return_or_exit
+        && !ext.has_trap
+        && !ext.has_eval
+        && !ext.has_alias_or_expand_aliases
+        && !ext.has_dynamic_unset
+        && !ext.has_any_subshell_unset
+        && ext.unset_names.is_empty()
+        && !ext.has_nested_or_conditional_or_dup_func
+        && !ext.has_dirname_shadow
+        && !bash_has_source_or_dot_shadow(ext)
+        && !bash_has_any_dynamic_exec(ext)
+        && !ext.has_unknown_top_level_stmt
+        && !ext.has_top_level_parse_error
+        && ext.unrepresentable_funcs.is_empty()
+        && ext.parse_error_count == 0
+}
+
+pub fn recompute_bash_provider_fp(ext: &BashFileExtraction) -> String {
+    let provider_complete = recompute_bash_provider_complete(ext);
+    let source_or_dot_shadow = bash_has_source_or_dot_shadow(ext);
+    let non_subshell_dyn = bash_has_non_subshell_dynamic_exec(ext);
+    let any_dyn = bash_has_any_dynamic_exec(ext);
     let mut h = blake3::Hasher::new();
-    h.update(b"bash-prov-fp-v1\0");
+    h.update(b"bash-prov-fp-v2\0");
     h.update(&BASH_GRAMMAR_EPOCH.to_le_bytes());
-    h.update(&parse_error_count.to_le_bytes());
+    h.update(&ext.parse_error_count.to_le_bytes());
     h.update(&[
         provider_complete as u8,
-        state.first_cd_byte.is_some() as u8,
-        state.has_eval as u8,
-        state.has_alias_or_expand_aliases as u8,
-        state.has_trap as u8,
-        state.has_top_level_return_or_exit as u8,
-        state.has_unknown_top_level_stmt as u8,
-        state.has_any_source_cmd as u8,
-        state.has_dynamic_unset as u8,
-        state.has_any_subshell_unset as u8,
-        state.has_nested_or_conditional_or_dup_func as u8,
-        state.has_dirname_shadow as u8,
-        state.has_top_level_parse_error as u8,
+        ext.first_cd_byte.is_some() as u8,
+        ext.has_eval as u8,
+        ext.has_alias_or_expand_aliases as u8,
+        ext.has_trap as u8,
+        ext.has_top_level_return_or_exit as u8,
+        ext.has_unknown_top_level_stmt as u8,
+        ext.has_any_source_cmd as u8,
+        ext.has_dynamic_unset as u8,
+        ext.has_any_subshell_unset as u8,
+        ext.has_nested_or_conditional_or_dup_func as u8,
+        ext.has_dirname_shadow as u8,
+        source_or_dot_shadow as u8,
+        non_subshell_dyn as u8,
+        any_dyn as u8,
+        ext.has_top_level_parse_error as u8,
     ]);
-    for u in &state.unset_names {
+    for u in &ext.unset_names {
         h.update(b"unset:");
         h.update(u.as_bytes());
     }
-    h.update(&(state.symbols.len() as u64).to_le_bytes());
-    for s in &state.symbols {
+    h.update(&(ext.symbols.len() as u64).to_le_bytes());
+    for s in &ext.symbols {
         h.update(s.key.to_canonical_string().as_bytes());
         h.update(&[
             s.identity_stability as u8,
@@ -1235,13 +1343,13 @@ fn compute_provider_fp(
             s.has_parse_error as u8,
         ]);
     }
-    h.update(&(state.unrepresentable_funcs.len() as u64).to_le_bytes());
-    for uf in &state.unrepresentable_funcs {
+    h.update(&(ext.unrepresentable_funcs.len() as u64).to_le_bytes());
+    for uf in &ext.unrepresentable_funcs {
         h.update(uf.raw_name.as_bytes());
         h.update(&uf.line.to_le_bytes());
     }
-    h.update(&(state.source_sites.len() as u64).to_le_bytes());
-    for ss in &state.source_sites {
+    h.update(&(ext.source_sites.len() as u64).to_le_bytes());
+    for ss in &ext.source_sites {
         h.update(ss.raw_target.as_bytes());
         match &ss.kind {
             BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
@@ -1259,13 +1367,14 @@ fn compute_provider_fp(
     h.finalize().to_hex().to_string()
 }
 
-fn compute_resolution_fp(state: &ExtractState, provider_fp: &str, body_fp: &str) -> String {
+pub fn recompute_bash_resolution_fp(ext: &BashFileExtraction) -> String {
+    let provider_fp = recompute_bash_provider_fp(ext);
     let mut h = blake3::Hasher::new();
-    h.update(b"bash-res-fp-v1\0");
+    h.update(b"bash-res-fp-v2\0");
     h.update(provider_fp.as_bytes());
-    h.update(body_fp.as_bytes());
-    h.update(&(state.call_sites.len() as u64).to_le_bytes());
-    for cs in &state.call_sites {
+    h.update(ext.body_fp.as_bytes());
+    h.update(&(ext.call_sites.len() as u64).to_le_bytes());
+    for cs in &ext.call_sites {
         h.update(cs.raw_target.as_bytes());
         h.update(&cs.line.to_le_bytes());
         h.update(&cs.byte_offset.to_le_bytes());
