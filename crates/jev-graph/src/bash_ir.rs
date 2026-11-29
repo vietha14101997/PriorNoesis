@@ -61,7 +61,8 @@ pub struct BashGraphBuilder {
 }
 
 fn file_taints_caller_source_env(ext: &BashFileExtraction) -> bool {
-    bash_has_source_or_dot_shadow(ext)
+    !ext.provider_complete
+        || bash_has_source_or_dot_shadow(ext)
         || ext.has_dirname_shadow
         || ext.first_cd_byte.is_some()
         || ext.has_alias_or_expand_aliases
@@ -329,12 +330,19 @@ impl BashGraphBuilder {
                 if prior_tainted {
                     break;
                 }
-                if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &ss.kind {
-                    if let Some(target_ext) = self.extractions.get(resolved_rel_path) {
-                        entry.insert(resolved_rel_path.as_str());
-                        if file_taints_caller_source_env(target_ext) {
+                match &ss.kind {
+                    BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
+                        if let Some(target_ext) = self.extractions.get(resolved_rel_path) {
+                            entry.insert(resolved_rel_path.as_str());
+                            if file_taints_caller_source_env(target_ext) {
+                                prior_tainted = true;
+                            }
+                        } else {
                             prior_tainted = true;
                         }
+                    }
+                    BashSourceKind::Unsupported { .. } => {
+                        prior_tainted = true;
                     }
                 }
             }
@@ -620,10 +628,13 @@ fn resolve_single_bash_file(
                     });
                     res.deps.insert(resolved_rel_path.clone());
                     note_taint_at(ss.start_byte);
+                    prior_provider_tainted_source_env = true;
                     continue;
                 }
                 if let Some(target_ext) = all_exts.get(resolved_rel_path) {
-                    if file_taints_caller_source_env(target_ext) {
+                    if file_taints_caller_source_env(target_ext)
+                        || cycle_files.contains(resolved_rel_path)
+                    {
                         prior_provider_tainted_source_env = true;
                     }
                     let target_mod_key =
@@ -659,6 +670,7 @@ fn resolve_single_bash_file(
                     });
                     res.waiters.insert(format!("bash:path:{resolved_rel_path}"));
                     note_taint_at(ss.start_byte);
+                    prior_provider_tainted_source_env = true;
                 }
             }
             BashSourceKind::Unsupported {
@@ -678,6 +690,7 @@ fn resolve_single_bash_file(
                     },
                 });
                 note_taint_at(ss.start_byte);
+                prior_provider_tainted_source_env = true;
             }
         }
     }

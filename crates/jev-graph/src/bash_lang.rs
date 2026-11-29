@@ -1370,7 +1370,7 @@ pub fn recompute_bash_provider_fp(ext: &BashFileExtraction) -> String {
 pub fn recompute_bash_resolution_fp(ext: &BashFileExtraction) -> String {
     let provider_fp = recompute_bash_provider_fp(ext);
     let mut h = blake3::Hasher::new();
-    h.update(b"bash-res-fp-v2\0");
+    h.update(b"bash-res-fp-v3\0");
     h.update(provider_fp.as_bytes());
     h.update(ext.body_fp.as_bytes());
     h.update(&(ext.call_sites.len() as u64).to_le_bytes());

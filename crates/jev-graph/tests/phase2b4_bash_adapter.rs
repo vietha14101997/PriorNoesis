@@ -1146,3 +1146,150 @@ source "$(dirname "${BASH_SOURCE[0]}")/prov_dyn.bash"
         e.relation == RelationKind::ImportsFrom && e.provenance.site_file == "pipe_cd_source.bash"
     }));
 }
+
+#[test]
+fn sh_r01_source_uncertainty_propagation_unsupported_nested_missing_and_cyclic() {
+    let sources = BTreeMap::from([
+        (
+            "shadow.bash".to_string(),
+            b"source() {\n  :\n}\n".to_vec(),
+        ),
+        (
+            "lib.bash".to_string(),
+            b"helper() {\n  :\n}\n".to_vec(),
+        ),
+        (
+            "unsup_then_clean.bash".to_string(),
+            br#"source ./shadow.bash
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "c_shadow.bash".to_string(),
+            b"dirname() {\n  :\n}\n".to_vec(),
+        ),
+        (
+            "b_nested.bash".to_string(),
+            b"source \"$(dirname \"${BASH_SOURCE[0]}\")/c_shadow.bash\"\nb_fn() {\n  :\n}\n"
+                .to_vec(),
+        ),
+        (
+            "d_target.bash".to_string(),
+            b"d_helper() {\n  :\n}\n".to_vec(),
+        ),
+        (
+            "a_nested.bash".to_string(),
+            br#"source "$(dirname "${BASH_SOURCE[0]}")/b_nested.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/d_target.bash"
+d_helper
+"#
+            .to_vec(),
+        ),
+        (
+            "missing_then_clean.bash".to_string(),
+            br#"source "$(dirname "${BASH_SOURCE[0]}")/nonexistent.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+        (
+            "cyc_p1.bash".to_string(),
+            b"source \"$(dirname \"${BASH_SOURCE[0]}\")/cyc_p2.bash\"\n".to_vec(),
+        ),
+        (
+            "cyc_p2.bash".to_string(),
+            b"source \"$(dirname \"${BASH_SOURCE[0]}\")/cyc_p1.bash\"\n".to_vec(),
+        ),
+        (
+            "cyc_then_clean.bash".to_string(),
+            br#"source "$(dirname "${BASH_SOURCE[0]}")/cyc_p1.bash"
+source "$(dirname "${BASH_SOURCE[0]}")/lib.bash"
+helper
+"#
+            .to_vec(),
+        ),
+    ]);
+
+    let b = BashGraphBuilder::build_from_sources(&sources);
+    let g = b.graph();
+
+    // SH-SP-01: unsupported earlier `source ./shadow.bash` blocks subsequent `lib.bash` ImportsFrom & helper Calls
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::ImportsFrom
+            && e.provenance.site_file == "unsup_then_clean.bash"
+    }));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.provenance.site_file == "unsup_then_clean.bash"
+    }));
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "unsup_then_clean.bash"
+            && u.line == 2
+            && u.kind == UnresolvedRefKind::Import
+            && u.reason == UnresolvedRefReason::DynamicImportOrRequire
+    }));
+
+    // SH-SP-02: nested incomplete provider A -> B -> C(dirname) preserves A -> B ImportsFrom & deps,
+    // while blocking A -> D ImportsFrom and d_helper Calls
+    assert!(has_import(
+        g,
+        "a_nested.bash::<module>#module",
+        "b_nested.bash::<module>#module",
+        "a_nested.bash",
+        1,
+    ));
+    assert!(!has_import(
+        g,
+        "a_nested.bash::<module>#module",
+        "d_target.bash::<module>#module",
+        "a_nested.bash",
+        2,
+    ));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.provenance.site_file == "a_nested.bash"
+    }));
+    assert!(g
+        .dependencies
+        .direct_dependents("b_nested.bash")
+        .contains("a_nested.bash"));
+
+    // SH-SP-03: missing earlier `source` preserves ExternalOrMissingModule + waiter, blocks later `lib.bash`
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "missing_then_clean.bash"
+            && u.line == 1
+            && u.reason == UnresolvedRefReason::ExternalOrMissingModule
+    }));
+    assert!(g
+        .dependencies
+        .unresolved_module_waiters
+        .get("bash:path:nonexistent.bash")
+        .is_some_and(|w| w.contains("missing_then_clean.bash")));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::ImportsFrom
+            && e.provenance.site_file == "missing_then_clean.bash"
+    }));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.provenance.site_file == "missing_then_clean.bash"
+    }));
+
+    // SH-SP-04: cyclic earlier `source` preserves A -> cyc_p1 ImportsFrom & deps, blocks later `lib.bash`
+    assert!(has_import(
+        g,
+        "cyc_then_clean.bash::<module>#module",
+        "cyc_p1.bash::<module>#module",
+        "cyc_then_clean.bash",
+        1,
+    ));
+    assert!(!has_import(
+        g,
+        "cyc_then_clean.bash::<module>#module",
+        "lib.bash::<module>#module",
+        "cyc_then_clean.bash",
+        2,
+    ));
+    assert!(!g.edges.iter().any(|e| {
+        e.relation == RelationKind::Calls && e.provenance.site_file == "cyc_then_clean.bash"
+    }));
+}
