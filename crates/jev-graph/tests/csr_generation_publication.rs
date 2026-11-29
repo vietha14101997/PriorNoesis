@@ -6,7 +6,7 @@ use jev_graph::csr::{
 };
 use jev_graph::publish::{PublishHooks, PublishStageHook};
 use jev_graph::scanner::{
-    scan_python_worktree_with_hooks, ScanHooks, SnapshotScanError,
+    scan_python_worktree_with_hooks, ScanHooks, ScanOptions, SnapshotScanError, LANG_MASK_PYTHON,
 };
 use jev_graph::{
     quantize_posting_score_q16, truncate_utf8_max_bytes, EdgeProvenanceKind,
@@ -162,9 +162,21 @@ fn p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search() {
     assert!(view.search_terms(&["helper".to_string()], 5).is_empty());
 
     // 2. Real external corpus (jev-suite-installer/scripts) if present or required
+    // Phase 2B.4 Option A adjudication: preserve the historical Python-only CSR vs
+    // PythonGraphBuilder comparison by pinning LANG_MASK_PYTHON even when lang-bash is enabled.
     if let Some(scripts) = installer_scripts_dir() {
         let g2 = tmp.path().join("graphs_installer");
-        let r2 = GraphPublisher::publish_worktree(&scripts, &g2, &PublishOptions::default()).unwrap();
+        let r2 = GraphPublisher::publish_worktree_with_scan_options(
+            &scripts,
+            &g2,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_PYTHON,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
         assert!(matches!(r2.outcome, PublishOutcome::Published { generation_id: 1, .. }));
         let l2 = GraphPublisher::layout_for_worktree(&scripts, &g2).unwrap();
         let v2 = unsafe { MmapCsrView::open_latest(&l2) }.unwrap();
@@ -174,6 +186,8 @@ fn p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search() {
             v2.file_capability("anchor.py"),
             Some(ir2.files["anchor.py"].capability.clone())
         );
+        assert_eq!(v2.file_capability("check_key.sh"), None);
+        assert_eq!(v2.file_capability("setup_key.sh"), None);
     } else if require_external_fixtures() {
         panic!("JEV_REQUIRE_EXTERNAL_FIXTURES=1 but jev-suite-installer/scripts missing");
     }

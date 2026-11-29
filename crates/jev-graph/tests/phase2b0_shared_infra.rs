@@ -407,32 +407,57 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
             .unwrap();
         let snap_v2 = db.load_snapshot_v2().unwrap().unwrap();
         let expected_epochs = match (
+            cfg!(feature = "lang-bash"),
             cfg!(feature = "lang-csharp"),
             cfg!(feature = "lang-go"),
             cfg!(feature = "lang-java"),
         ) {
-            (true, true, true) => {
+            (true, true, true, true) => {
+                r#"{"bash":1,"csharp":1,"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (true, true, true, false) => {
+                r#"{"bash":1,"csharp":1,"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (true, true, false, true) => {
+                r#"{"bash":1,"csharp":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (true, true, false, false) => {
+                r#"{"bash":1,"csharp":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (true, false, true, true) => {
+                r#"{"bash":1,"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (true, false, true, false) => {
+                r#"{"bash":1,"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (true, false, false, true) => {
+                r#"{"bash":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (true, false, false, false) => {
+                r#"{"bash":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
+            }
+            (false, true, true, true) => {
                 r#"{"csharp":1,"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
-            (true, true, false) => {
+            (false, true, true, false) => {
                 r#"{"csharp":1,"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
-            (true, false, true) => {
+            (false, true, false, true) => {
                 r#"{"csharp":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
-            (true, false, false) => {
+            (false, true, false, false) => {
                 r#"{"csharp":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
-            (false, true, true) => {
+            (false, false, true, true) => {
                 r#"{"go":1,"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
-            (false, true, false) => {
+            (false, false, true, false) => {
                 r#"{"go":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
-            (false, false, true) => {
+            (false, false, false, true) => {
                 r#"{"java":1,"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
-            (false, false, false) => {
+            (false, false, false, false) => {
                 r#"{"javascript":1,"python":1,"rust":1,"typescript":1}"#
             }
         };
