@@ -13,7 +13,8 @@ use crate::{Confidence, FileCapability, RelationKind};
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 use jev_storage::{
     CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
@@ -106,7 +107,8 @@ impl IrCacheCompatKey {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         ))]
         let (norm, py, ts, js, rs) = (
             crate::ast_v2::AST_V2_NORMALIZER_VER,
@@ -122,7 +124,8 @@ impl IrCacheCompatKey {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         )))]
         let (norm, py, ts, js, rs) = (1u16, 1u32, 1u32, 1u32, 1u32);
 
@@ -1075,7 +1078,8 @@ pub struct IrCache;
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 impl IrCache {
     #[allow(clippy::type_complexity)]
@@ -5140,6 +5144,274 @@ public class RelBlocked {
         assert_eq!(inc.graph(), fresh2.graph(), "Incremental+Restore == Fresh Cold2");
         assert!(hyd.graph().edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == der_run && e.dst == b_go));
         assert!(hyd.graph().edges.iter().any(|e| e.relation == crate::RelationKind::Calls && e.src == glob_run && e.dst == b_go));
+    }
+}
+
+#[cfg(all(test, feature = "lang-bash"))]
+mod bash_hydrated_observation_tests {
+    use super::*;
+    use crate::scanner::ScanOptions;
+    use jev_storage::WorktreeCacheBuildLock;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn bash_partition_hydration_mutation_incompatible_and_corrupt_reset() {
+        use crate::publish::GraphPublisher;
+        use crate::scanner::RESOLUTION_PROFILE_ID_V1;
+        use crate::workspace_ir::WorkspaceGraphBuilder;
+        use crate::CommunityPolicy;
+
+        let setup_bash = |ws: &std::path::Path, graphs: &std::path::Path| {
+            fs::create_dir_all(ws.join("lib")).unwrap();
+            fs::write(
+                ws.join("lib/helpers.bash"),
+                "helper() {\n  echo hi\n}\nanother_helper() {\n  echo bye\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.join("run.sh"),
+                "#!/usr/bin/env bash\nsource \"$(dirname \"${BASH_SOURCE[0]}\")/lib/helpers.bash\"\nmain_run() {\n  helper\n  another_helper\n}\nmain_run\n",
+            )
+            .unwrap();
+            let p = GraphPublisher::publish_worktree_with_full_options(
+                ws,
+                graphs,
+                &crate::publish::PublishOptions::default(),
+                &mut crate::publish::PublishHooks::default(),
+                ScanOptions {
+                    enabled_langs_mask: crate::scanner::LANG_MASK_BASH,
+                    ..ScanOptions::default()
+                },
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(p.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            let layout = GraphPublisher::layout_for_worktree(ws, graphs).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(
+                &layout.worktree_id,
+                crate::scanner::LANG_MASK_BASH,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+            (layout, compat)
+        };
+
+        // 1. Warm Hit with 0 parses + 5-way GraphIr equality across:
+        //    (a) harmless body edit (0 dependent reresolves)
+        //    (b) body-only mutation adding `unset -f another_helper` (invalidates affected call)
+        //    (c) provider add/remove + shebang flip (#!/bin/sh <-> #!/usr/bin/env bash)
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (layout, compat) = setup_bash(&ws, &graphs);
+            let cold_before = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            crate::bash_lang::reset_bash_thread_parse_stats();
+            let (hyd_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out, CacheLoadOutcome::Hit);
+            assert_eq!(rst, 0);
+            assert_eq!(
+                crate::bash_lang::bash_thread_parse_stats().file_parse_calls,
+                0
+            );
+            let mut hyd = hyd_opt.unwrap();
+            let mut inc = cold_before.clone();
+            assert_eq!(hyd.graph(), cold_before.graph(), "Cold == Cache-Hydrated");
+
+            // (a) Harmless body edit in helpers.bash -> 0 dependent reresolves, 5-way equality
+            let helpers_harmless = b"helper() {\n  echo hi_v2\n}\nanother_helper() {\n  echo bye\n}\n";
+            fs::write(ws.join("lib/helpers.bash"), helpers_harmless).unwrap();
+            let upd_a = BTreeMap::from([("lib/helpers.bash".to_string(), helpers_harmless.to_vec())]);
+            let r_hyd_a = hyd
+                .apply_changes(&upd_a, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let r_inc_a = inc
+                .apply_changes(&upd_a, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            assert!(!r_hyd_a.reresolved_files.contains("run.sh"));
+            assert!(!r_inc_a.reresolved_files.contains("run.sh"));
+            let fresh_a = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert_eq!(hyd.graph(), fresh_a.graph());
+            assert_eq!(inc.graph(), fresh_a.graph());
+
+            // (b) Body-only mutation adding `unset -f another_helper` -> invalidates run.sh!
+            let helpers_unset = b"helper() {\n  unset -f another_helper\n  echo hi_v2\n}\nanother_helper() {\n  echo bye\n}\n";
+            fs::write(ws.join("lib/helpers.bash"), helpers_unset).unwrap();
+            let upd_b = BTreeMap::from([("lib/helpers.bash".to_string(), helpers_unset.to_vec())]);
+            let r_hyd_b = hyd
+                .apply_changes(&upd_b, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let r_inc_b = inc
+                .apply_changes(&upd_b, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            assert!(r_hyd_b.reresolved_files.contains("run.sh"));
+            assert!(r_inc_b.reresolved_files.contains("run.sh"));
+            let fresh_b = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert_eq!(hyd.graph(), fresh_b.graph());
+            assert_eq!(inc.graph(), fresh_b.graph());
+            assert!(!hyd.graph().edges.iter().any(|e| {
+                e.relation == crate::RelationKind::Calls
+                    && e.dst == "lib/helpers.bash::another_helper#function"
+            }));
+
+            // (c) Shebang flip #!/usr/bin/env bash -> #!/bin/sh removes run.sh cleanly, then flip back restores
+            let run_sh_posix = b"#!/bin/sh\nsource \"$(dirname \"${BASH_SOURCE[0]}\")/lib/helpers.bash\"\nmain_run() {\n  helper\n}\nmain_run\n";
+            fs::write(ws.join("run.sh"), run_sh_posix).unwrap();
+            let upd_c1 = BTreeMap::from([("run.sh".to_string(), run_sh_posix.to_vec())]);
+            hyd.apply_changes(&upd_c1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            inc.apply_changes(&upd_c1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let fresh_c1 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert_eq!(hyd.graph(), fresh_c1.graph());
+            assert_eq!(inc.graph(), fresh_c1.graph());
+            assert!(!hyd.graph().files.contains_key("run.sh"));
+
+            let run_sh_bash = b"#!/usr/bin/env bash\nsource \"$(dirname \"${BASH_SOURCE[0]}\")/lib/helpers.bash\"\nmain_run() {\n  helper\n}\nmain_run\n";
+            fs::write(ws.join("run.sh"), run_sh_bash).unwrap();
+            let upd_c2 = BTreeMap::from([("run.sh".to_string(), run_sh_bash.to_vec())]);
+            hyd.apply_changes(&upd_c2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            inc.apply_changes(&upd_c2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            let fresh_c2 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert_eq!(hyd.graph(), fresh_c2.graph());
+            assert_eq!(inc.graph(), fresh_c2.graph());
+            assert!(hyd.graph().files.contains_key("run.sh"));
+        }
+
+        // 2. BASHIRV v2 and v99 -> IncompatibleReset(1)
+        for bad_ver in [2u32, 99u32] {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (layout, compat) = setup_bash(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                f.parsed_payload[8..12].copy_from_slice(&bad_ver.to_le_bytes());
+                f.resolved_payload[8..12].copy_from_slice(&bad_ver.to_le_bytes());
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::IncompatibleReset);
+            assert_eq!(rst, 1);
+        }
+
+        // 3. Bad magic / mixed headers / corrupt rkyv payload -> CorruptReset(1)
+        for case_idx in 0..3 {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            let (layout, compat) = setup_bash(&ws, &graphs);
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            drop(db);
+            for f in &mut snap.files {
+                match case_idx {
+                    0 => f.parsed_payload[0..8].copy_from_slice(b"BADMAGIC"),
+                    1 => f.resolved_payload[0..8].copy_from_slice(b"CSIRV\0\0\0"),
+                    _ => {
+                        let last = f.parsed_payload.len() - 1;
+                        f.parsed_payload[last] ^= 0xFF;
+                    }
+                }
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            drop(db2);
+            let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(b_opt.is_none());
+            assert_eq!(out, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst, 1);
+        }
     }
 }
 

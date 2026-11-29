@@ -60,6 +60,7 @@ pub const RESOLUTION_PROFILE_ID_V1: u32 = 1;
 pub const GO_SEMANTICS_COMPAT_VER: u32 = 5;
 pub const JAVA_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const CSHARP_SEMANTICS_COMPAT_VER: u32 = 1;
+pub const BASH_SEMANTICS_COMPAT_VER: u32 = 1;
 
 pub const LANG_MASK_PYTHON: u32 = 1 << 0;
 pub const LANG_MASK_TYPESCRIPT: u32 = 1 << 1;
@@ -277,6 +278,59 @@ fn has_csproj_filename(name: &str) -> bool {
     b.len() > 7 && b[b.len() - 7..].eq_ignore_ascii_case(b".csproj")
 }
 
+#[inline]
+pub fn is_bash_candidate_path(rel_path: &str) -> bool {
+    let fname = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    (fname.len() > 5 && fname.ends_with(".bash")) || (fname.len() > 3 && fname.ends_with(".sh"))
+}
+
+/// Deterministic Bash source admission predicate (D-SH-1 / SH-C11):
+/// - `.bash` admitted unless line 1 carries a contradicting/unrecognized shebang.
+/// - `.sh` admitted ONLY when line 1 at byte 0 carries a supported explicit Bash shebang.
+/// - Rejects UTF-8 BOM at byte 0, NUL bytes, non-UTF-8 content, and extensionless/uppercase paths.
+pub fn is_bash_source_admitted(rel_path: &str, bytes: &[u8]) -> bool {
+    let fname = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    let is_dot_bash = fname.len() > 5 && fname.ends_with(".bash");
+    let is_dot_sh = fname.len() > 3 && fname.ends_with(".sh");
+    if !is_dot_bash && !is_dot_sh {
+        return false;
+    }
+    if bytes.is_empty() {
+        return is_dot_bash;
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.contains(&0u8) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let first_line_raw = text.split('\n').next().unwrap_or("");
+    let first_line = first_line_raw.strip_suffix('\r').unwrap_or(first_line_raw);
+    if let Some(after_shebang) = first_line.strip_prefix("#!") {
+        let mut tokens = after_shebang.split_ascii_whitespace();
+        let Some(t0) = tokens.next() else {
+            return false;
+        };
+        if matches!(t0, "/bin/bash" | "/usr/bin/bash" | "/usr/local/bin/bash") {
+            return true;
+        }
+        if matches!(t0, "/usr/bin/env" | "/bin/env") {
+            let Some(t1) = tokens.next() else {
+                return false;
+            };
+            if t1 == "bash" {
+                return true;
+            }
+            if t1 == "-S" {
+                return tokens.next() == Some("bash");
+            }
+            return false;
+        }
+        return false;
+    }
+    is_dot_bash
+}
+
 fn is_manifest_file_name(name: &str, enabled_langs_mask: u32) -> bool {
     if matches!(
         name,
@@ -326,6 +380,9 @@ fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
         return true;
     }
     if (mask & LANG_MASK_CSHARP) != 0 && rel_path.ends_with(".cs") {
+        return true;
+    }
+    if (mask & LANG_MASK_BASH) != 0 && is_bash_candidate_path(rel_path) {
         return true;
     }
     false
@@ -385,6 +442,11 @@ fn compute_dirty_sig_v2(
     if (enabled_langs_mask & LANG_MASK_CSHARP) != 0 && has_csharp_inputs {
         h.update(b"csharp-sem-compat\0");
         h.update(&CSHARP_SEMANTICS_COMPAT_VER.to_le_bytes());
+    }
+    let has_bash_inputs = sources.iter().any(|(p, b)| is_bash_source_admitted(p, b));
+    if (enabled_langs_mask & LANG_MASK_BASH) != 0 && has_bash_inputs {
+        h.update(b"bash-sem-compat\0");
+        h.update(&BASH_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
     let out = h.finalize();
     let mut sig = [0u8; 16];
@@ -1063,6 +1125,11 @@ fn scan_platform_workspace(
                             source,
                         }
                     })?;
+                    if is_bash_candidate_path(&rel_path)
+                        && !is_bash_source_admitted(&rel_path, &bytes)
+                    {
+                        continue;
+                    }
                 }
                 let norm_path = normalize_rel_path_str(&rel_path);
                 let target_map = if is_manifest {

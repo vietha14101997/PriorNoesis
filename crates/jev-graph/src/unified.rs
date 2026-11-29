@@ -13,9 +13,12 @@ use std::path::Path;
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 use crate::ast_v2::{ast_v2_metadata_compatible, AST_V2_NORMALIZER_VER};
+#[cfg(feature = "lang-bash")]
+use crate::ast_v2::BASH_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-csharp")]
 use crate::ast_v2::CSHARP_GRAMMAR_EPOCH;
 #[cfg(feature = "lang-go")]
@@ -36,9 +39,12 @@ use crate::ast_v2::TYPESCRIPT_GRAMMAR_EPOCH;
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 use crate::ir::IrIdentityStability;
+#[cfg(feature = "lang-bash")]
+use crate::bash_lang::{BashFileExtraction, BashParseStatus};
 #[cfg(feature = "lang-csharp")]
 use crate::csharp_lang::{CSharpFileExtraction, CSharpParseStatus};
 #[cfg(feature = "lang-go")]
@@ -60,7 +66,8 @@ use crate::ts_js::{extract_ts_js_file, TsJsFileExtraction, TsJsParseStatus};
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 use std::collections::HashMap;
 #[cfg(any(
@@ -70,7 +77,8 @@ use std::collections::HashMap;
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 use std::sync::{Arc, RwLock};
 
@@ -86,6 +94,8 @@ type GoExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<GoFileExtraction
 type JavaExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<JavaFileExtraction>>>;
 #[cfg(feature = "lang-csharp")]
 type CSharpExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<CSharpFileExtraction>>>;
+#[cfg(feature = "lang-bash")]
+type BashExtractionCache = RwLock<HashMap<(String, [u8; 32]), Arc<BashFileExtraction>>>;
 
 /// Unified Symbol & Anchor Resolver (Phase 2A.2 + Phase 2A.5):
 /// - Routes Python `.py`/`.pyi`, TS/TSX `.ts`/`.tsx`/`.mts`/`.cts`/`.d.ts`, JS/JSX `.js`/`.jsx`/`.mjs`/`.cjs`,
@@ -109,6 +119,8 @@ pub struct UnifiedSymbolResolver {
     java_cache: JavaExtractionCache,
     #[cfg(feature = "lang-csharp")]
     csharp_cache: CSharpExtractionCache,
+    #[cfg(feature = "lang-bash")]
+    bash_cache: BashExtractionCache,
 }
 
 impl Default for UnifiedSymbolResolver {
@@ -133,6 +145,8 @@ impl UnifiedSymbolResolver {
             java_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-csharp")]
             csharp_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-bash")]
+            bash_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -151,6 +165,8 @@ impl UnifiedSymbolResolver {
             java_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "lang-csharp")]
             csharp_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "lang-bash")]
+            bash_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -194,6 +210,10 @@ impl UnifiedSymbolResolver {
         rel_path.trim().to_ascii_lowercase().ends_with(".cs")
     }
 
+    pub fn is_bash_path(rel_path: &str) -> bool {
+        crate::scanner::is_bash_candidate_path(rel_path.trim())
+    }
+
     pub fn expected_ast_v2_lang_for_path(rel_path: &str) -> Option<&'static str> {
         if Self::is_python_path(rel_path) {
             Some("python")
@@ -209,6 +229,8 @@ impl UnifiedSymbolResolver {
             Some("java")
         } else if Self::is_csharp_path(rel_path) {
             Some("csharp")
+        } else if Self::is_bash_path(rel_path) {
+            Some("bash")
         } else {
             None
         }
@@ -221,13 +243,16 @@ impl UnifiedSymbolResolver {
         feature = "lang-rust",
         feature = "lang-go",
         feature = "lang-java",
-        feature = "lang-csharp"
+        feature = "lang-csharp",
+        feature = "lang-bash"
     ))]
     fn resolver_ast_v2_lang_for_path(rel_path: &str) -> Option<&'static str> {
         if Self::is_java_path(rel_path) {
             Some("java")
         } else if Self::is_csharp_path(rel_path) {
             Some("csharp")
+        } else if Self::is_bash_path(rel_path) {
+            Some("bash")
         } else {
             Self::expected_ast_v2_lang_for_path(rel_path)
         }
@@ -346,6 +371,25 @@ impl UnifiedSymbolResolver {
         }
         ext
     }
+
+    #[cfg(feature = "lang-bash")]
+    fn extract_bash_cached(&self, rel_path: &str, source_bytes: &[u8]) -> Arc<BashFileExtraction> {
+        let digest: [u8; 32] = *blake3::hash(source_bytes).as_bytes();
+        let key = (rel_path.to_string(), digest);
+        if let Ok(guard) = self.bash_cache.read() {
+            if let Some(hit) = guard.get(&key) {
+                return Arc::clone(hit);
+            }
+        }
+        let ext = Arc::new(crate::bash_lang::extract_bash_file(rel_path, source_bytes));
+        if let Ok(mut guard) = self.bash_cache.write() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&ext));
+        }
+        ext
+    }
 }
 
 #[cfg(feature = "lang-python")]
@@ -365,7 +409,8 @@ enum PythonMatch<'a> {
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 fn normalize_rel_path(p: &str) -> String {
     p.trim()
@@ -380,7 +425,8 @@ fn normalize_rel_path(p: &str) -> String {
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -408,7 +454,8 @@ struct NonPySymbolRef<'a> {
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 enum NonPyMatch<'a> {
     UniqueDurable(NonPySymbolRef<'a>),
@@ -425,7 +472,8 @@ enum NonPyMatch<'a> {
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 fn finalize_nonpy_matches<'a>(
     parse_ok: bool,
@@ -461,7 +509,8 @@ fn finalize_nonpy_matches<'a>(
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 fn match_nonpy_by_canonical_key<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -527,7 +576,8 @@ fn match_nonpy_by_canonical_key<'a>(
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
-    feature = "lang-csharp"
+    feature = "lang-csharp",
+    feature = "lang-bash"
 ))]
 fn match_nonpy_by_hint<'a>(
     syms: &[NonPySymbolRef<'a>],
@@ -1183,7 +1233,8 @@ impl UnifiedSymbolResolver {
         feature = "lang-rust",
         feature = "lang-go",
         feature = "lang-java",
-        feature = "lang-csharp"
+        feature = "lang-csharp",
+        feature = "lang-bash"
     ))]
     fn with_nonpy_symbols<R>(
         &self,
@@ -1347,6 +1398,32 @@ impl UnifiedSymbolResolver {
                 .collect();
             return Some(f(ext.parse_status == CSharpParseStatus::Ok, &refs));
         }
+        #[cfg(feature = "lang-bash")]
+        if Self::is_bash_path(rel_path) && crate::scanner::is_bash_source_admitted(rel_path, source_bytes) {
+            let ext = self.extract_bash_cached(rel_path, source_bytes);
+            let refs: Vec<NonPySymbolRef<'_>> = ext
+                .symbols
+                .iter()
+                .map(|s| NonPySymbolRef {
+                    key: &s.key,
+                    name: &s.name,
+                    container: None,
+                    qualified_name: &s.qualified_name,
+                    kind: &s.kind,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    header_start_byte: s.header_start_byte,
+                    decl_end_byte: s.decl_end_byte,
+                    stmt_end_byte: s.stmt_end_byte,
+                    name_start_byte: s.name_start_byte,
+                    name_end_byte: s.name_end_byte,
+                    identity_stability: s.identity_stability,
+                    has_parse_error: s.has_parse_error,
+                    fingerprint: s.fingerprint.as_ref(),
+                })
+                .collect();
+            return Some(f(ext.parse_status == BashParseStatus::Ok, &refs));
+        }
         let _ = (rel_path, source_bytes, f);
         None
     }
@@ -1401,7 +1478,8 @@ impl SymbolResolver for UnifiedSymbolResolver {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
@@ -1409,6 +1487,7 @@ impl SymbolResolver for UnifiedSymbolResolver {
             || Self::is_go_path(&key.rel_path)
             || Self::is_java_path(&key.rel_path)
             || Self::is_csharp_path(&key.rel_path)
+            || Self::is_bash_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1496,7 +1575,8 @@ impl SymbolResolver for UnifiedSymbolResolver {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         ))]
         if Self::is_typescript_path(&key.rel_path)
             || Self::is_javascript_path(&key.rel_path)
@@ -1504,6 +1584,7 @@ impl SymbolResolver for UnifiedSymbolResolver {
             || Self::is_go_path(&key.rel_path)
             || Self::is_java_path(&key.rel_path)
             || Self::is_csharp_path(&key.rel_path)
+            || Self::is_bash_path(&key.rel_path)
         {
             if key.has_ordinal_discriminator() {
                 return Err(ResolveError::Ambiguous {
@@ -1624,7 +1705,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         ))]
         if let Some(res) = self.with_nonpy_symbols(rel_path, source_bytes, |parse_ok, syms| {
             let matched = if cleaned.contains("::")
@@ -1721,7 +1803,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 feature = "lang-rust",
                 feature = "lang-go",
                 feature = "lang-java",
-                feature = "lang-csharp"
+                feature = "lang-csharp",
+                feature = "lang-bash"
             ))]
             let lang_matches_path = Self::resolver_ast_v2_lang_for_path(input.rel_path)
                 .is_some_and(|exp| saved_v2.starts_with(&format!("ast-v2:{exp}:")));
@@ -1732,7 +1815,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 feature = "lang-rust",
                 feature = "lang-go",
                 feature = "lang-java",
-                feature = "lang-csharp"
+                feature = "lang-csharp",
+                feature = "lang-bash"
             )))]
             let lang_matches_path = Self::expected_ast_v2_lang_for_path(input.rel_path)
                 .is_some_and(|exp| saved_v2.starts_with(&format!("ast-v2:{exp}:")));
@@ -1798,7 +1882,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
                 feature = "lang-rust",
                 feature = "lang-go",
                 feature = "lang-java",
-                feature = "lang-csharp"
+                feature = "lang-csharp",
+                feature = "lang-bash"
             ))]
             if let Some(res) =
                 self.with_nonpy_symbols(input.rel_path, source_bytes, |parse_ok, syms| {
@@ -2102,7 +2187,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         ))]
         {
             #[cfg(feature = "lang-python")]
@@ -2168,6 +2254,15 @@ impl AnchorResolver for UnifiedSymbolResolver {
             ) {
                 return true;
             }
+            #[cfg(feature = "lang-bash")]
+            if ast_v2_metadata_compatible(
+                raw_fp_v2,
+                "bash",
+                AST_V2_NORMALIZER_VER,
+                BASH_GRAMMAR_EPOCH,
+            ) {
+                return true;
+            }
             let _ = raw_fp_v2;
             false
         }
@@ -2178,7 +2273,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         )))]
         {
             let _ = raw_fp_v2;
@@ -2267,7 +2363,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
             feature = "lang-rust",
             feature = "lang-go",
             feature = "lang-java",
-            feature = "lang-csharp"
+            feature = "lang-csharp",
+            feature = "lang-bash"
         ))]
         if !Self::is_python_path(candidate_rel_path) {
             if let Some(saved_v2) = input.fp_v2_ast.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2664,6 +2761,46 @@ mod isolated_feature_runtime_tests {
                     fp_v2_ast: Some("ast-v2:csharp:1:1:00000000000000000000000000000000"),
                 },
                 cs_src,
+            );
+            assert_eq!(ver.state, AnchorState::VerificationUnavailable);
+            assert!(ver.upgrade.is_none());
+        }
+    }
+
+    #[test]
+    fn p2b4_isolated_bash_feature_runtime() {
+        let resolver = UnifiedSymbolResolver::new();
+        let bash_src = b"#!/usr/bin/env bash\nhelper() {\n  echo ok\n}\n";
+
+        if cfg!(feature = "lang-bash") {
+            let spec = resolver
+                .build_anchor_from_bytes("run.sh", bash_src, Some("helper"))
+                .expect("bash enabled");
+            let fp_v2 = spec.fp_v2_ast.as_deref().unwrap();
+            assert!(fp_v2.starts_with("ast-v2:bash:1:1:"));
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "run.sh",
+                    symbol_name: Some("helper"),
+                    canonical_key: spec.canonical_key.as_deref(),
+                    signature_hash: spec.signature_hash.as_deref(),
+                    fp_v1_legacy: spec.fp_v1_legacy.as_deref(),
+                    fp_v2_ast: Some(fp_v2),
+                },
+                bash_src,
+            );
+            assert_eq!(ver.state, AnchorState::AnchorUnchanged);
+        } else {
+            let ver = resolver.verify_anchor_bytes(
+                &AnchorVerifyInput {
+                    rel_path: "run.sh",
+                    symbol_name: Some("helper"),
+                    canonical_key: Some("run.sh::helper#function"),
+                    signature_hash: None,
+                    fp_v1_legacy: None,
+                    fp_v2_ast: Some("ast-v2:bash:1:1:00000000000000000000000000000000"),
+                },
+                bash_src,
             );
             assert_eq!(ver.state, AnchorState::VerificationUnavailable);
             assert!(ver.upgrade.is_none());

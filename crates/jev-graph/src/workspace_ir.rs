@@ -1,3 +1,5 @@
+#[cfg(feature = "lang-bash")]
+use crate::bash_ir::BashGraphBuilder;
 #[cfg(feature = "lang-csharp")]
 use crate::csharp_ir::CSharpGraphBuilder;
 #[cfg(feature = "lang-go")]
@@ -96,7 +98,7 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
-pub(crate) const PARTITION_SLOTS: usize = 6;
+pub(crate) const PARTITION_SLOTS: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PartitionKind {
@@ -106,6 +108,7 @@ pub(crate) enum PartitionKind {
     Go = 3,
     Java = 4,
     CSharp = 5,
+    Bash = 6,
 }
 
 impl PartitionKind {
@@ -116,6 +119,7 @@ impl PartitionKind {
         Self::Go,
         Self::Java,
         Self::CSharp,
+        Self::Bash,
     ];
 
     pub const fn slot_idx(self) -> usize {
@@ -130,6 +134,7 @@ impl PartitionKind {
             Self::Go => "go",
             Self::Java => "java",
             Self::CSharp => "csharp",
+            Self::Bash => "bash",
         }
     }
 
@@ -141,11 +146,15 @@ impl PartitionKind {
             Self::Go => "go",
             Self::Java => "java",
             Self::CSharp => "cs",
+            Self::Bash => "bash",
         }
     }
 
     pub const fn sets_conservative_fallback_on_initial_create(self) -> bool {
-        matches!(self, Self::TsJs | Self::Rust | Self::Go | Self::Java | Self::CSharp)
+        matches!(
+            self,
+            Self::TsJs | Self::Rust | Self::Go | Self::Java | Self::CSharp | Self::Bash
+        )
     }
 
     pub const fn is_compiled(self) -> bool {
@@ -156,6 +165,7 @@ impl PartitionKind {
             Self::Go => cfg!(feature = "lang-go"),
             Self::Java => cfg!(feature = "lang-java"),
             Self::CSharp => cfg!(feature = "lang-csharp"),
+            Self::Bash => cfg!(feature = "lang-bash"),
         }
     }
 
@@ -167,6 +177,7 @@ impl PartitionKind {
             "go" => Some(Self::Go),
             "java" => Some(Self::Java),
             "csharp" => Some(Self::CSharp),
+            "bash" => Some(Self::Bash),
             _ => None,
         }
     }
@@ -196,6 +207,8 @@ impl PartitionKind {
             Some(Self::Java)
         } else if norm_rel.ends_with(".cs") {
             Some(Self::CSharp)
+        } else if crate::scanner::is_bash_candidate_path(norm_rel) {
+            Some(Self::Bash)
         } else if norm_rel.ends_with(".ts")
             || norm_rel.ends_with(".tsx")
             || norm_rel.ends_with(".mts")
@@ -221,6 +234,7 @@ impl PartitionKind {
             Self::Go => cfg!(feature = "lang-go"),
             Self::Java => cfg!(feature = "lang-java"),
             Self::CSharp => cfg!(feature = "lang-csharp"),
+            Self::Bash => cfg!(feature = "lang-bash"),
             Self::TsJs => {
                 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
                 {
@@ -554,6 +568,43 @@ impl LanguagePartition for CSharpGraphBuilder {
     }
 }
 
+#[cfg(feature = "lang-bash")]
+impl LanguagePartition for BashGraphBuilder {
+    fn graph(&self) -> &GraphIr {
+        Self::graph(self)
+    }
+
+    fn apply_changes_with_staged_check<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        Self::apply_changes_with_staged_check(self, updated_sources, removed_sources, check_fn)
+    }
+
+    fn apply_changes_partition(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        _updated_manifests: &BTreeMap<String, Vec<u8>>,
+        _removed_manifests: &BTreeSet<String>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        Self::apply_changes(self, updated_sources, removed_sources)
+    }
+
+    fn export_cache_entries(
+        &self,
+    ) -> Result<Vec<crate::ir_cache::ExportedPartitionFile>, crate::ir_cache::IrCacheError> {
+        Self::export_cache_entries(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PartitionInstance {
     #[cfg(feature = "lang-python")]
@@ -568,6 +619,8 @@ enum PartitionInstance {
     Java(Box<JavaGraphBuilder>),
     #[cfg(feature = "lang-csharp")]
     CSharp(Box<CSharpGraphBuilder>),
+    #[cfg(feature = "lang-bash")]
+    Bash(Box<BashGraphBuilder>),
 }
 
 impl LanguagePartition for PartitionInstance {
@@ -585,6 +638,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Java(b) => LanguagePartition::graph(b.as_ref()),
             #[cfg(feature = "lang-csharp")]
             Self::CSharp(b) => LanguagePartition::graph(b.as_ref()),
+            #[cfg(feature = "lang-bash")]
+            Self::Bash(b) => LanguagePartition::graph(b.as_ref()),
         }
     }
 
@@ -654,6 +709,15 @@ impl LanguagePartition for PartitionInstance {
                 removed_manifests,
                 check_fn,
             ),
+            #[cfg(feature = "lang-bash")]
+            Self::Bash(b) => LanguagePartition::apply_changes_with_staged_check(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
         }
     }
 
@@ -713,6 +777,14 @@ impl LanguagePartition for PartitionInstance {
                 updated_manifests,
                 removed_manifests,
             ),
+            #[cfg(feature = "lang-bash")]
+            Self::Bash(b) => LanguagePartition::apply_changes_partition(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
         }
     }
 
@@ -732,6 +804,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Java(b) => LanguagePartition::export_cache_entries(b.as_ref()),
             #[cfg(feature = "lang-csharp")]
             Self::CSharp(b) => LanguagePartition::export_cache_entries(b.as_ref()),
+            #[cfg(feature = "lang-bash")]
+            Self::Bash(b) => LanguagePartition::export_cache_entries(b.as_ref()),
         }
     }
 }
@@ -824,6 +898,23 @@ fn build_partition_from_sources(
                 ))))
             }
             #[cfg(not(feature = "lang-csharp"))]
+            {
+                let _ = all_manifests;
+                Ok(None)
+            }
+        }
+        PartitionKind::Bash => {
+            #[cfg(feature = "lang-bash")]
+            {
+                let _ = all_manifests;
+                let builder = BashGraphBuilder::build_from_sources(sources);
+                if builder.graph().files.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PartitionInstance::Bash(Box::new(builder))))
+                }
+            }
+            #[cfg(not(feature = "lang-bash"))]
             {
                 let _ = all_manifests;
                 Ok(None)
@@ -970,6 +1061,27 @@ fn hydrate_partition_from_entries(
                 let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
                 Err(crate::ir_cache::IrCacheError::Integrity(
                     "cached csharp entries present while lang-csharp is disabled".to_string(),
+                ))
+            }
+        }
+        PartitionKind::Bash => {
+            #[cfg(feature = "lang-bash")]
+            {
+                let _ = all_manifests;
+                Ok(Some(PartitionInstance::Bash(Box::new(
+                    BashGraphBuilder::from_hydrated_entries(
+                        entries,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-bash"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached bash entries present while lang-bash is disabled".to_string(),
                 ))
             }
         }
@@ -1858,8 +1970,14 @@ impl WorkspaceGraphBuilder {
                         if suppress_csharp && pk == PartitionKind::CSharp {
                             continue;
                         }
+                        let bytes = std::fs::read(&p)?;
+                        if pk == PartitionKind::Bash
+                            && !crate::scanner::is_bash_source_admitted(&rel, &bytes)
+                        {
+                            continue;
+                        }
                         let _ = pk;
-                        sources.insert(rel, std::fs::read(&p)?);
+                        sources.insert(rel, bytes);
                     }
                 }
             }

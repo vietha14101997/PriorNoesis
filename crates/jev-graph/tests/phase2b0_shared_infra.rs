@@ -783,8 +783,11 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     assert_eq!(tier1b_descs.len(), 6);
     for d in tier1b_descs {
         assert!(d.grammar_compiled);
-        if matches!(d.id, LanguageId::Go | LanguageId::Java | LanguageId::CSharp) {
-            // Checkpoint 2B.1 promoted Go, Phase 2B.2 promoted Java, and Phase 2B.3 CS-B promoted C# to Implemented while keeping remaining 3 Tier 1B pending.
+        if matches!(
+            d.id,
+            LanguageId::Go | LanguageId::Java | LanguageId::CSharp | LanguageId::Bash
+        ) {
+            // Checkpoint 2B.1 promoted Go, Phase 2B.2 promoted Java, Phase 2B.3 CS-B promoted C#, and Phase 2B.4 promoted Bash to Implemented while keeping remaining 2 Tier 1B (C, C++) pending.
             assert_eq!(d.support_status, LanguageSupportStatus::Implemented);
             assert!(d.is_active_implemented());
             assert_eq!(d.grammar_epoch, Some(1));
@@ -802,11 +805,21 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     let expected_impl_mask = enabled_tier1a_langs_mask()
         | jev_graph::scanner::LANG_MASK_GO
         | jev_graph::scanner::LANG_MASK_JAVA
-        | jev_graph::scanner::LANG_MASK_CSHARP;
+        | jev_graph::scanner::LANG_MASK_CSHARP
+        | jev_graph::scanner::LANG_MASK_BASH;
     assert_eq!(enabled_implemented_langs_mask(), expected_impl_mask);
     assert_eq!(
         implemented_grammar_epochs().keys().cloned().collect::<Vec<_>>(),
-        vec!["csharp", "go", "java", "javascript", "python", "rust", "typescript"]
+        vec![
+            "bash",
+            "csharp",
+            "go",
+            "java",
+            "javascript",
+            "python",
+            "rust",
+            "typescript"
+        ]
     );
 
     // Mixed workspace with pending Tier 1B sources & manifests must produce identical Tier 1A snapshot, GraphIr & CSR
@@ -818,7 +831,6 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
 
     fs::write(ws_b.join("lib.c"), "int c_fn(void) { return 1; }\n").unwrap();
     fs::write(ws_b.join("lib.hpp"), "int cpp_fn();\n").unwrap();
-    fs::write(ws_b.join("run.sh"), "#!/usr/bin/env bash\necho ok\n").unwrap();
 
     let tier1a_only_opts = ScanOptions {
         enabled_langs_mask: enabled_tier1a_langs_mask(),
@@ -843,7 +855,11 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
         UnifiedSymbolResolver::expected_ast_v2_lang_for_path("Program.cs"),
         Some("csharp")
     );
-    for p in ["lib.c", "lib.hpp", "run.sh"] {
+    assert_eq!(
+        UnifiedSymbolResolver::expected_ast_v2_lang_for_path("run.sh"),
+        Some("bash")
+    );
+    for p in ["lib.c", "lib.hpp"] {
         assert_eq!(UnifiedSymbolResolver::expected_ast_v2_lang_for_path(p), None);
     }
 }

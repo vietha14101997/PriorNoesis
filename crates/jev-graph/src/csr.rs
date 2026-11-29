@@ -44,6 +44,7 @@ pub enum FileKind {
     Go = 9,
     Java = 10,
     CSharp = 11,
+    Bash = 12,
 }
 
 impl FileKind {
@@ -79,6 +80,8 @@ impl FileKind {
             Self::Java
         } else if rel_path.ends_with(".cs") {
             Self::CSharp
+        } else if crate::scanner::is_bash_candidate_path(rel_path) {
+            Self::Bash
         } else {
             Self::Unknown
         }
@@ -94,6 +97,7 @@ impl FileKind {
             Self::Go => 5,
             Self::Java => 6,
             Self::CSharp => 7,
+            Self::Bash => 8,
         }
     }
 
@@ -113,6 +117,7 @@ impl FileKind {
             Self::Go => matches!(call_graph, 0 | 6),
             Self::Java => matches!(call_graph, 0 | 7),
             Self::CSharp => matches!(call_graph, 0 | 8),
+            Self::Bash => matches!(call_graph, 0 | 9),
         }
     }
 }
@@ -197,6 +202,7 @@ impl CompactFileCapability {
             "go" => 5,
             "java" => 6,
             "csharp" => 7,
+            "bash" => 8,
             other => {
                 return Err(CsrBuildError::UnsupportedCapabilityValue {
                     field: "language",
@@ -241,6 +247,7 @@ impl CompactFileCapability {
             "go_ast_v2_cross_file" => 6,
             "java_ast_v2_cross_file" => 7,
             "csharp_ast_v2_cross_file" => 8,
+            "bash_ast_v2_cross_file" => 9,
             other => {
                 return Err(CsrBuildError::UnsupportedCapabilityValue {
                     field: "call_graph",
@@ -268,6 +275,7 @@ impl CompactFileCapability {
             5 => "go",
             6 => "java",
             7 => "csharp",
+            8 => "bash",
             v => {
                 return Err(SnapshotValidationError::InvalidCapabilityCode {
                     field: "language",
@@ -312,6 +320,7 @@ impl CompactFileCapability {
             6 => "go_ast_v2_cross_file",
             7 => "java_ast_v2_cross_file",
             8 => "csharp_ast_v2_cross_file",
+            9 => "bash_ast_v2_cross_file",
             v => {
                 return Err(SnapshotValidationError::InvalidCapabilityCode {
                     field: "call_graph",
@@ -1335,7 +1344,7 @@ pub fn validate_framed_snapshot<'a>(
         prev_path = Some(path_str);
         file_paths.push(path_str);
 
-        if f.kind > 11 {
+        if f.kind > 12 {
             return Err(SnapshotValidationError::InvalidFileKind(f.kind));
         }
         let cid = f.community_id.to_native();
