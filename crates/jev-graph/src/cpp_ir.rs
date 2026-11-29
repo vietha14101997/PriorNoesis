@@ -26,7 +26,7 @@ use jev_symbol::{Fingerprint, SymbolKey};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CPP_IR_CACHE_MAGIC: &[u8; 8] = b"CPPIRV\0\0";
-pub const CPP_IR_CACHE_FORMAT_VER: u32 = 1;
+pub const CPP_IR_CACHE_FORMAT_VER: u32 = 2;
 pub const CPP_IR_CACHE_HEADER_LEN: usize = 12;
 
 fn cpp_capability(parse_status: CppParseStatus, unresolved_references: u32) -> FileCapability {
@@ -55,6 +55,7 @@ pub struct CppGraphBuilder {
     raw_sources: BTreeMap<String, Vec<u8>>,
     extractions: BTreeMap<String, CppFileExtraction>,
     known_rejected_headers: BTreeSet<String>,
+    rejected_inventory_known: bool,
     per_file: BTreeMap<String, PerFileResolution>,
     graph: GraphIr,
     rdeps: ReverseDependencyIndex,
@@ -104,6 +105,7 @@ impl CppGraphBuilder {
             raw_sources,
             extractions,
             known_rejected_headers,
+            rejected_inventory_known: true,
             per_file: BTreeMap::new(),
             graph: GraphIr::default(),
             rdeps: ReverseDependencyIndex::default(),
@@ -160,6 +162,7 @@ impl CppGraphBuilder {
         let prev_extractions = self.extractions.clone();
         let prev_raw_sources = self.raw_sources.clone();
         let prev_rejected = self.known_rejected_headers.clone();
+        let prev_rejected_known = self.rejected_inventory_known;
         let prev_per_file = self.per_file.clone();
         let prev_graph = self.graph.clone();
         let prev_rdeps = self.rdeps.clone();
@@ -181,6 +184,18 @@ impl CppGraphBuilder {
             }
         }
 
+        if explicit_rejected_headers.is_none()
+            && !self.rejected_inventory_known
+            && self.extractions.is_empty()
+            && updated_map
+                .iter()
+                .any(|(r, b)| is_cpp_source_admitted(r, b))
+        {
+            return Err(IrInvariantError::DanglingEdgeSource {
+                src: "cannot create C++ partition via delta-only apply_changes on hydrated builder with unknown rejected-header inventory".to_string(),
+            });
+        }
+
         if let Some(explicit) = explicit_rejected_headers {
             self.known_rejected_headers.clear();
             for raw_r in explicit {
@@ -189,6 +204,7 @@ impl CppGraphBuilder {
                     self.known_rejected_headers.insert(norm);
                 }
             }
+            self.rejected_inventory_known = true;
         } else {
             for r in &removed_set {
                 self.known_rejected_headers.remove(r);
@@ -288,6 +304,7 @@ impl CppGraphBuilder {
             self.extractions = prev_extractions;
             self.raw_sources = prev_raw_sources;
             self.known_rejected_headers = prev_rejected;
+            self.rejected_inventory_known = prev_rejected_known;
             self.per_file = prev_per_file;
             self.graph = prev_graph;
             self.rdeps = prev_rdeps;
@@ -311,32 +328,41 @@ impl CppGraphBuilder {
             raw_resolutions.insert(rel_path.clone(), resolve_single_file(rel_path, ext, &ctx));
         }
 
-        // Pass 2 (CPP-C24): Context-independence check for header-originating Calls & Inherits.
-        // If a header participates in >= 1 root TU, any Call/Inherits edge originating inside that
-        // header is retained ONLY if every includer TU resolves that exact call/base identically
-        // and cleanly; otherwise the edge is suppressed conservatively.
-        let mut header_to_tus: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // Pass 2 (D-CPP-R04-1 Option A): Context-independence check for header-originating Calls & Inherits.
+        // Require >= 1 clean, unsuppressed, admitted source TU includer AND identical target/provenance
+        // resolution across EVERY includer TU; unincluded standalone headers drop semantic Calls/Inherits.
+        let mut header_to_tus: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (rel_path, ext) in &self.extractions {
             if !ext.is_header {
                 let tu = collect_tu_closure(rel_path, &self.extractions, &ctx);
                 for h in tu.included_headers_order {
-                    header_to_tus.entry(h).or_default().push(rel_path.clone());
+                    header_to_tus.entry(h).or_default().insert(rel_path.clone());
+                }
+                for h in tu.all_referenced_headers {
+                    header_to_tus.entry(h).or_default().insert(rel_path.clone());
                 }
             }
         }
 
-        for (hdr_path, tus) in &header_to_tus {
-            if tus.is_empty() {
-                continue;
-            }
-            let Some(hdr_ext) = self.extractions.get(hdr_path) else {
+        let header_paths: Vec<String> = self
+            .extractions
+            .iter()
+            .filter(|(_, e)| e.is_header)
+            .map(|(p, _)| p.clone())
+            .collect();
+
+        for hdr_path in header_paths {
+            let Some(hdr_ext) = self.extractions.get(&hdr_path) else {
                 continue;
             };
-            let Some(hdr_res) = raw_resolutions.get_mut(hdr_path) else {
+            let Some(hdr_res) = raw_resolutions.get_mut(&hdr_path) else {
                 continue;
             };
-            // Evaluate header calls under each includer TU context; if any TU disagrees or taints,
-            // drop the header-originating Call edge and record conservative MacroOrCfgUnsupported.
+            let tus: Vec<String> = header_to_tus
+                .get(&hdr_path)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+
             let mut keep_edges = Vec::with_capacity(hdr_res.edges.len());
             let mut added_unres = Vec::new();
             for edge in hdr_res.edges.drain(..) {
@@ -344,11 +370,37 @@ impl CppGraphBuilder {
                     keep_edges.push(edge);
                     continue;
                 }
-                if edge.relation == RelationKind::Calls {
+                if edge.relation == RelationKind::Calls || edge.relation == RelationKind::Inherits {
+                    if tus.is_empty() {
+                        added_unres.push(UnresolvedReference {
+                            file: hdr_path.clone(),
+                            enclosing_symbol: Some(edge.src.clone()),
+                            line: edge.provenance.site_line,
+                            kind: if edge.relation == RelationKind::Calls {
+                                UnresolvedRefKind::Call
+                            } else {
+                                UnresolvedRefKind::Inheritance
+                            },
+                            raw_target: edge
+                                .provenance
+                                .evidence
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| edge.dst.clone()),
+                            reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                detail: "header-originating relationship lacks supporting C++ translation unit includer".to_string(),
+                            },
+                        });
+                        continue;
+                    }
                     let mut all_agree = true;
-                    for tu_root in tus {
-                        if !tu_agrees_on_header_call(tu_root, hdr_ext, &edge, &self.extractions, &ctx)
-                        {
+                    for tu_root in &tus {
+                        let ok = if edge.relation == RelationKind::Calls {
+                            tu_agrees_on_header_call(tu_root, hdr_ext, &edge, &self.extractions, &ctx)
+                        } else {
+                            tu_agrees_on_header_inherits(tu_root, hdr_ext, &edge, &self.extractions, &ctx)
+                        };
+                        if !ok {
                             all_agree = false;
                             break;
                         }
@@ -360,7 +412,11 @@ impl CppGraphBuilder {
                             file: hdr_path.clone(),
                             enclosing_symbol: Some(edge.src.clone()),
                             line: edge.provenance.site_line,
-                            kind: UnresolvedRefKind::Call,
+                            kind: if edge.relation == RelationKind::Calls {
+                                UnresolvedRefKind::Call
+                            } else {
+                                UnresolvedRefKind::Inheritance
+                            },
                             raw_target: edge
                                 .provenance
                                 .evidence
@@ -380,6 +436,9 @@ impl CppGraphBuilder {
             }
             if let Some(ref mut sum) = hdr_res.file_summary {
                 sum.capability.unresolved_references = hdr_res.unresolved.len() as u32;
+                if !hdr_res.unresolved.is_empty() {
+                    sum.resolution_completeness = IrResolutionCompleteness::ConservativeApproximate;
+                }
             }
         }
 
@@ -582,6 +641,7 @@ impl CppGraphBuilder {
             raw_sources: BTreeMap::new(),
             extractions,
             known_rejected_headers: expected_rejected_headers.unwrap_or_default(),
+            rejected_inventory_known: !entries.is_empty(),
             per_file,
             graph: GraphIr::default(),
             rdeps: ReverseDependencyIndex::default(),
@@ -612,15 +672,23 @@ impl CppGraphBuilder {
 // Global workspace index & TU resolution
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct ProviderDefEntry<'a> {
+    file: &'a str,
+    def: &'a CppFuncDefInfo,
+    provider_tu_clean: bool,
+    linkage_conflict: bool,
+}
+
 #[allow(clippy::type_complexity)]
 struct GlobalCppContext<'a> {
     extractions: &'a BTreeMap<String, CppFileExtraction>,
     admitted_headers: BTreeSet<String>,
     rejected_headers: &'a BTreeSet<String>,
-    /// External-linkage physical free function definitions keyed by `(ns_scope, name)`.
-    ext_free_defs: BTreeMap<(Vec<String>, String), Vec<(&'a str, &'a CppFuncDefInfo)>>,
-    /// External-linkage physical member definitions keyed by `(ns_scope, class_chain, name)`.
-    ext_member_defs: BTreeMap<(Vec<String>, Vec<String>, String), Vec<(&'a str, &'a CppFuncDefInfo)>>,
+    /// External-linkage physical free function definitions from `.cpp` TUs keyed by `(ns_scope, name)`.
+    ext_free_defs: BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'a>>>,
+    /// External-linkage physical member definitions from `.cpp` TUs keyed by `(ns_scope, class_chain, name)`.
+    ext_member_defs: BTreeMap<(Vec<String>, Vec<String>, String), Vec<ProviderDefEntry<'a>>>,
     /// All body-defined classes keyed by `(ns_scope, owner_class_chain, name)`.
     #[allow(dead_code)]
     all_classes: BTreeMap<(Vec<String>, Vec<String>, String), Vec<(&'a str, &'a CppClassInfo)>>,
@@ -633,12 +701,6 @@ impl<'a> GlobalCppContext<'a> {
         rejected_headers: &'a BTreeSet<String>,
     ) -> Self {
         let mut admitted_headers = BTreeSet::new();
-        let mut ext_free_defs: BTreeMap<(Vec<String>, String), Vec<(&'a str, &'a CppFuncDefInfo)>> =
-            BTreeMap::new();
-        let mut ext_member_defs: BTreeMap<
-            (Vec<String>, Vec<String>, String),
-            Vec<(&'a str, &'a CppFuncDefInfo)>,
-        > = BTreeMap::new();
         let mut all_classes: BTreeMap<
             (Vec<String>, Vec<String>, String),
             Vec<(&'a str, &'a CppClassInfo)>,
@@ -649,8 +711,8 @@ impl<'a> GlobalCppContext<'a> {
                 admitted_headers.insert(rel.clone());
             }
             for item in &ext.items {
-                match item {
-                    CppTopLevelItem::Class(ci) => {
+                if let CppTopLevelItem::Class(ci) = item {
+                    if ci.has_body {
                         all_classes
                             .entry((
                                 ci.ns_scope.clone(),
@@ -660,27 +722,101 @@ impl<'a> GlobalCppContext<'a> {
                             .or_default()
                             .push((rel.as_str(), ci));
                     }
-                    CppTopLevelItem::FuncDef(fd) => {
-                        if fd.is_internal_linkage {
-                            continue;
-                        }
-                        if fd.is_method {
-                            ext_member_defs
-                                .entry((
-                                    fd.ns_scope.clone(),
-                                    fd.owner_class_chain.clone(),
-                                    fd.name.clone(),
-                                ))
-                                .or_default()
-                                .push((rel.as_str(), fd));
-                        } else if !ext.is_header || fd.is_inline {
-                            ext_free_defs
-                                .entry((fd.ns_scope.clone(), fd.name.clone()))
-                                .or_default()
-                                .push((rel.as_str(), fd));
-                        }
+                }
+            }
+        }
+
+        let mut ext_free_defs: BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'a>>> =
+            BTreeMap::new();
+        let mut ext_member_defs: BTreeMap<
+            (Vec<String>, Vec<String>, String),
+            Vec<ProviderDefEntry<'a>>,
+        > = BTreeMap::new();
+
+        for (rel, ext) in extractions {
+            if ext.is_header {
+                // R03-C: Header definitions are only visible when included in a TU, never globally.
+                continue;
+            }
+            let tu = collect_tu_closure_raw(
+                rel,
+                extractions,
+                &admitted_headers,
+                rejected_headers,
+            );
+            let provider_tu_clean = !ext.has_parse_errors
+                && !ext.has_unsupported_preproc
+                && !tu.tainted_tous_wide
+                && tu.earliest_unavailable_byte.is_none();
+            let ordered = collect_tu_ordered_items_raw(
+                rel,
+                ext,
+                extractions,
+                &admitted_headers,
+                rejected_headers,
+            );
+
+            for item in &ext.items {
+                if let CppTopLevelItem::FuncDef(fd) = item {
+                    let effective_internal = fd.is_internal_linkage
+                        || ordered.iter().any(|oi| match oi.item {
+                            CppTopLevelItem::FuncDecl(d) => {
+                                d.is_method == fd.is_method
+                                    && d.ns_scope == fd.ns_scope
+                                    && d.owner_class_chain == fd.owner_class_chain
+                                    && d.name == fd.name
+                                    && d.is_internal_linkage
+                            }
+                            CppTopLevelItem::FuncDef(d) => {
+                                d.is_method == fd.is_method
+                                    && d.ns_scope == fd.ns_scope
+                                    && d.owner_class_chain == fd.owner_class_chain
+                                    && d.name == fd.name
+                                    && d.is_internal_linkage
+                            }
+                            _ => false,
+                        });
+                    if effective_internal {
+                        continue;
                     }
-                    _ => {}
+                    let linkage_conflict = ordered.iter().any(|oi| match oi.item {
+                        CppTopLevelItem::FuncDecl(d) => {
+                            d.is_method == fd.is_method
+                                && d.ns_scope == fd.ns_scope
+                                && d.owner_class_chain == fd.owner_class_chain
+                                && d.name == fd.name
+                                && d.is_extern_c != fd.is_extern_c
+                        }
+                        CppTopLevelItem::FuncDef(d) => {
+                            d.is_method == fd.is_method
+                                && d.ns_scope == fd.ns_scope
+                                && d.owner_class_chain == fd.owner_class_chain
+                                && d.name == fd.name
+                                && d.is_extern_c != fd.is_extern_c
+                        }
+                        _ => false,
+                    });
+                    let entry = ProviderDefEntry {
+                        file: rel.as_str(),
+                        def: fd,
+                        provider_tu_clean,
+                        linkage_conflict,
+                    };
+                    if fd.is_method {
+                        ext_member_defs
+                            .entry((
+                                fd.ns_scope.clone(),
+                                fd.owner_class_chain.clone(),
+                                fd.name.clone(),
+                            ))
+                            .or_default()
+                            .push(entry);
+                    } else {
+                        ext_free_defs
+                            .entry((fd.ns_scope.clone(), fd.name.clone()))
+                            .or_default()
+                            .push(entry);
+                    }
                 }
             }
         }
@@ -694,22 +830,26 @@ impl<'a> GlobalCppContext<'a> {
             all_classes,
         }
     }
+}
 
-    fn competing_header_candidates(&self, raw_inc: &str) -> Vec<String> {
-        let fname = raw_inc.rsplit(['/', '\\']).next().unwrap_or(raw_inc);
-        let mut out = BTreeSet::new();
-        for h in &self.admitted_headers {
-            if h.rsplit('/').next().unwrap_or(h) == fname {
-                out.insert(h.clone());
-            }
+fn competing_header_candidates_raw(
+    raw_inc: &str,
+    admitted_headers: &BTreeSet<String>,
+    rejected_headers: &BTreeSet<String>,
+) -> Vec<String> {
+    let fname = raw_inc.rsplit(['/', '\\']).next().unwrap_or(raw_inc);
+    let mut out = BTreeSet::new();
+    for h in admitted_headers {
+        if h.rsplit('/').next().unwrap_or(h) == fname {
+            out.insert(h.clone());
         }
-        for h in self.rejected_headers {
-            if h.rsplit('/').next().unwrap_or(h) == fname {
-                out.insert(h.clone());
-            }
-        }
-        out.into_iter().collect()
     }
+    for h in rejected_headers {
+        if h.rsplit('/').next().unwrap_or(h) == fname {
+            out.insert(h.clone());
+        }
+    }
+    out.into_iter().collect()
 }
 
 enum IncludeResolve {
@@ -720,7 +860,12 @@ enum IncludeResolve {
     Unsupported,
 }
 
-fn resolve_include_target(from_file: &str, inc: &CppIncludeSite, ctx: &GlobalCppContext<'_>) -> IncludeResolve {
+fn resolve_include_target_raw(
+    from_file: &str,
+    inc: &CppIncludeSite,
+    admitted_headers: &BTreeSet<String>,
+    rejected_headers: &BTreeSet<String>,
+) -> IncludeResolve {
     if inc.kind != CppIncludeKind::Quoted {
         return match inc.kind {
             CppIncludeKind::Angle => IncludeResolve::Missing(inc.raw_text.clone()),
@@ -733,22 +878,27 @@ fn resolve_include_target(from_file: &str, inc: &CppIncludeSite, ctx: &GlobalCpp
     if !is_cpp_header_path(&rel_cand) {
         return IncludeResolve::Missing(inc.raw_text.clone());
     }
-    let cands = ctx.competing_header_candidates(&inc.raw_text);
+    let cands = competing_header_candidates_raw(&inc.raw_text, admitted_headers, rejected_headers);
     if cands.len() > 1 {
         return IncludeResolve::Ambiguous(cands);
     }
-    if ctx.admitted_headers.contains(&rel_cand) {
+    if admitted_headers.contains(&rel_cand) {
         IncludeResolve::Admitted(rel_cand)
-    } else if ctx.rejected_headers.contains(&rel_cand) {
+    } else if rejected_headers.contains(&rel_cand) {
         IncludeResolve::Rejected(rel_cand)
     } else {
         IncludeResolve::Missing(rel_cand)
     }
 }
 
+fn resolve_include_target(from_file: &str, inc: &CppIncludeSite, ctx: &GlobalCppContext<'_>) -> IncludeResolve {
+    resolve_include_target_raw(from_file, inc, &ctx.admitted_headers, ctx.rejected_headers)
+}
+
 #[derive(Default)]
 struct TuClosure {
     included_headers_order: Vec<String>,
+    all_referenced_headers: BTreeSet<String>,
     earliest_unavailable_byte: Option<usize>,
     visible_macros: BTreeSet<String>,
     active_guards: BTreeMap<String, Vec<String>>,
@@ -759,6 +909,15 @@ fn collect_tu_closure(
     root_path: &str,
     extractions: &BTreeMap<String, CppFileExtraction>,
     ctx: &GlobalCppContext<'_>,
+) -> TuClosure {
+    collect_tu_closure_raw(root_path, extractions, &ctx.admitted_headers, ctx.rejected_headers)
+}
+
+fn collect_tu_closure_raw(
+    root_path: &str,
+    extractions: &BTreeMap<String, CppFileExtraction>,
+    admitted_headers: &BTreeSet<String>,
+    rejected_headers: &BTreeSet<String>,
 ) -> TuClosure {
     let mut out = TuClosure::default();
     let mut visited = BTreeSet::new();
@@ -772,7 +931,8 @@ fn collect_tu_closure(
         is_root: bool,
         root_inc_byte: Option<usize>,
         extractions: &BTreeMap<String, CppFileExtraction>,
-        ctx: &GlobalCppContext<'_>,
+        admitted_headers: &BTreeSet<String>,
+        rejected_headers: &BTreeSet<String>,
         visited: &mut BTreeSet<String>,
         stack: &mut BTreeSet<String>,
         out: &mut TuClosure,
@@ -799,7 +959,8 @@ fn collect_tu_closure(
             out.visible_macros.insert(c.clone());
         }
         if let Some(ref g) = ext.canonical_guard_macro {
-            if out.visible_macros.contains(g) {
+            if out.visible_macros.contains(g) || out.active_guards.contains_key(g) {
+                // R01-B: Duplicate guard owners or already-defined guard macro taints TU.
                 out.tainted_tous_wide = true;
             }
             out.active_guards
@@ -810,14 +971,20 @@ fn collect_tu_closure(
 
         for inc in &ext.includes {
             let eff_byte = if is_root { Some(inc.start_byte) } else { root_inc_byte };
+            if let IncludeResolve::Admitted(ref target) =
+                resolve_include_target_raw(cur_path, inc, admitted_headers, rejected_headers)
+            {
+                out.all_referenced_headers.insert(target.clone());
+            }
             if inc.is_conditional {
+                out.tainted_tous_wide = true;
                 if let Some(eb) = eff_byte {
                     out.earliest_unavailable_byte =
                         Some(out.earliest_unavailable_byte.map_or(eb, |p| p.min(eb)));
                 }
                 continue;
             }
-            match resolve_include_target(cur_path, inc, ctx) {
+            match resolve_include_target_raw(cur_path, inc, admitted_headers, rejected_headers) {
                 IncludeResolve::Admitted(target) => {
                     if stack.contains(&target) {
                         out.tainted_tous_wide = true;
@@ -835,7 +1002,8 @@ fn collect_tu_closure(
                             false,
                             eff_byte,
                             extractions,
-                            ctx,
+                            admitted_headers,
+                            rejected_headers,
                             visited,
                             stack,
                             out,
@@ -858,11 +1026,35 @@ fn collect_tu_closure(
         true,
         None,
         extractions,
-        ctx,
+        admitted_headers,
+        rejected_headers,
         &mut visited,
         &mut stack,
         &mut out,
     );
+
+    // R01-A: Consume lexical `referenced_idents` across root TU and all included headers:
+    // if any active guard macro spelling appears in any file's lexical ident/keyword inventory,
+    // taint the TU conservatively.
+    if !out.active_guards.is_empty() {
+        let mut all_tu_files = Vec::with_capacity(1 + out.included_headers_order.len());
+        all_tu_files.push(root_path);
+        for h in &out.included_headers_order {
+            all_tu_files.push(h.as_str());
+        }
+        'guard_check: for g in out.active_guards.keys() {
+            for f in &all_tu_files {
+                if extractions
+                    .get(*f)
+                    .is_some_and(|fe| fe.referenced_idents.contains(g))
+                {
+                    out.tainted_tous_wide = true;
+                    break 'guard_check;
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -955,6 +1147,9 @@ fn check_guard_collision(
         {
             tokens.push(name.as_str());
         }
+    }
+    for enc in &call.enclosing_call_targets {
+        tokens.push(enc.as_str());
     }
     for tok in tokens {
         if tu.visible_macros.contains(tok) || tu.active_guards.contains_key(tok) {
@@ -1170,17 +1365,43 @@ fn resolve_single_file(
     // Build ordered visible items for this TU (headers before current file items after their include line)
     let ordered_items = collect_tu_ordered_items(rel_path, ext, ctx);
 
-    // Resolve CPP-4 explicit single/direct inheritance
+    // Resolve CPP-4 explicit single/direct inheritance (gated on TU completeness!)
+    let tu_inherits_ok = !ext.has_parse_errors && !ext.has_unsupported_preproc && !tu.tainted_tous_wide;
     for item in &ext.items {
         if let CppTopLevelItem::Class(ci) = item {
-            if ci.is_template || ci.is_conditional || ci.has_parse_error || ci.has_unsupported_base {
+            if !ci.has_body
+                || ci.is_template
+                || ci.is_conditional
+                || ci.has_parse_error
+                || ci.has_unsupported_base
+            {
+                continue;
+            }
+            if !tu_inherits_ok
+                || tu
+                    .earliest_unavailable_byte
+                    .is_some_and(|eb| eb <= ci.start_byte)
+            {
+                is_complete = false;
+                for base in &ci.bases {
+                    res.unresolved.push(UnresolvedReference {
+                        file: rel_path.to_string(),
+                        enclosing_symbol: Some(ci.canonical_key.clone()),
+                        line: ci.line,
+                        kind: UnresolvedRefKind::Inheritance,
+                        raw_target: base.raw_name.clone(),
+                        reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                    });
+                }
                 continue;
             }
             for base in &ci.bases {
                 match resolve_class_in_tu(
                     &base.raw_name,
                     &ci.ns_scope,
+                    rel_path,
                     ci.start_byte,
+                    None,
                     &ordered_items,
                     ctx,
                 ) {
@@ -1280,44 +1501,79 @@ fn header_reaches_target(
 struct OrderedTuItem<'a> {
     file: &'a str,
     root_order_byte: usize,
+    ordinal: usize,
     item: &'a CppTopLevelItem,
 }
 
-fn collect_tu_ordered_items<'a>(
+fn item_start_byte(it: &CppTopLevelItem) -> usize {
+    match it {
+        CppTopLevelItem::Class(c) => c.start_byte,
+        CppTopLevelItem::TypeAlias(a) => a.start_byte,
+        CppTopLevelItem::FuncDecl(d) => d.start_byte,
+        CppTopLevelItem::FuncDef(d) => d.start_byte,
+        CppTopLevelItem::UsingDirective(u) => u.start_byte,
+        CppTopLevelItem::UsingDecl(u) => u.start_byte,
+        CppTopLevelItem::NsAlias(a) => a.start_byte,
+        CppTopLevelItem::NonFuncDecl(v) => v.start_byte,
+        CppTopLevelItem::NamespaceDecl { start_byte, .. } => *start_byte,
+        CppTopLevelItem::InlineNamespace { start_byte, .. } => *start_byte,
+        CppTopLevelItem::UnsupportedPreprocOrStmt { start_byte, .. } => *start_byte,
+        CppTopLevelItem::Include(i) => i.start_byte,
+    }
+}
+
+fn collect_tu_ordered_items_raw<'a>(
     root_path: &'a str,
     root_ext: &'a CppFileExtraction,
-    ctx: &'a GlobalCppContext<'a>,
+    extractions: &'a BTreeMap<String, CppFileExtraction>,
+    admitted_headers: &BTreeSet<String>,
+    rejected_headers: &BTreeSet<String>,
 ) -> Vec<OrderedTuItem<'a>> {
     let mut out = Vec::new();
     let mut visited = BTreeSet::new();
     visited.insert(root_path.to_string());
 
+    #[allow(clippy::too_many_arguments)]
     fn expand_header<'a>(
         hdr_path: &'a str,
         root_byte: usize,
-        ctx: &'a GlobalCppContext<'a>,
+        extractions: &'a BTreeMap<String, CppFileExtraction>,
+        admitted_headers: &BTreeSet<String>,
+        rejected_headers: &BTreeSet<String>,
         visited: &mut BTreeSet<String>,
         out: &mut Vec<OrderedTuItem<'a>>,
     ) {
-        let Some(ext) = ctx.extractions.get(hdr_path) else {
+        let Some(ext) = extractions.get(hdr_path) else {
             return;
         };
         for it in &ext.items {
             if let CppTopLevelItem::Include(inc) = it {
                 if !inc.is_conditional {
-                    if let IncludeResolve::Admitted(sub) = resolve_include_target(hdr_path, inc, ctx) {
+                    if let IncludeResolve::Admitted(sub) =
+                        resolve_include_target_raw(hdr_path, inc, admitted_headers, rejected_headers)
+                    {
                         if visited.insert(sub.clone()) {
-                            let sub_key = ctx.extractions.get_key_value(&sub).map(|(k, _)| k.as_str());
+                            let sub_key = extractions.get_key_value(&sub).map(|(k, _)| k.as_str());
                             if let Some(sk) = sub_key {
-                                expand_header(sk, root_byte, ctx, visited, out);
+                                expand_header(
+                                    sk,
+                                    root_byte,
+                                    extractions,
+                                    admitted_headers,
+                                    rejected_headers,
+                                    visited,
+                                    out,
+                                );
                             }
                         }
                     }
                 }
             } else {
+                let ordinal = out.len();
                 out.push(OrderedTuItem {
                     file: hdr_path,
                     root_order_byte: root_byte,
+                    ordinal,
                     item: it,
                 });
             }
@@ -1327,36 +1583,97 @@ fn collect_tu_ordered_items<'a>(
     for it in &root_ext.items {
         if let CppTopLevelItem::Include(inc) = it {
             if !inc.is_conditional {
-                if let IncludeResolve::Admitted(sub) = resolve_include_target(root_path, inc, ctx) {
+                if let IncludeResolve::Admitted(sub) =
+                    resolve_include_target_raw(root_path, inc, admitted_headers, rejected_headers)
+                {
                     if visited.insert(sub.clone()) {
-                        if let Some((sk, _)) = ctx.extractions.get_key_value(&sub) {
-                            expand_header(sk.as_str(), inc.start_byte, ctx, &mut visited, &mut out);
+                        if let Some((sk, _)) = extractions.get_key_value(&sub) {
+                            expand_header(
+                                sk.as_str(),
+                                inc.start_byte,
+                                extractions,
+                                admitted_headers,
+                                rejected_headers,
+                                &mut visited,
+                                &mut out,
+                            );
                         }
                     }
                 }
             }
         } else {
-            let b = match it {
-                CppTopLevelItem::Class(c) => c.start_byte,
-                CppTopLevelItem::TypeAlias(a) => a.start_byte,
-                CppTopLevelItem::FuncDecl(d) => d.start_byte,
-                CppTopLevelItem::FuncDef(d) => d.start_byte,
-                CppTopLevelItem::UsingDirective(u) => u.start_byte,
-                CppTopLevelItem::UsingDecl(u) => u.start_byte,
-                CppTopLevelItem::NsAlias(a) => a.start_byte,
-                CppTopLevelItem::NonFuncDecl(v) => v.start_byte,
-                CppTopLevelItem::InlineNamespace { start_byte, .. } => *start_byte,
-                CppTopLevelItem::UnsupportedPreprocOrStmt { start_byte, .. } => *start_byte,
-                CppTopLevelItem::Include(i) => i.start_byte,
-            };
+            let ordinal = out.len();
             out.push(OrderedTuItem {
                 file: root_path,
-                root_order_byte: b,
+                root_order_byte: item_start_byte(it),
+                ordinal,
                 item: it,
             });
         }
     }
     out
+}
+
+fn collect_tu_ordered_items<'a>(
+    root_path: &'a str,
+    root_ext: &'a CppFileExtraction,
+    ctx: &'a GlobalCppContext<'a>,
+) -> Vec<OrderedTuItem<'a>> {
+    collect_tu_ordered_items_raw(
+        root_path,
+        root_ext,
+        ctx.extractions,
+        &ctx.admitted_headers,
+        ctx.rejected_headers,
+    )
+}
+
+fn item_visible_at(oi: &OrderedTuItem<'_>, at_file: &str, at_byte: usize, at_ordinal: Option<usize>) -> bool {
+    if let Some(ord) = at_ordinal {
+        if oi.file == at_file {
+            return oi.ordinal <= ord && item_start_byte(oi.item) <= at_byte;
+        }
+        return oi.ordinal <= ord;
+    }
+    oi.root_order_byte <= at_byte
+}
+
+fn scope_has_any_named_entity(
+    scope_ns: &[String],
+    name: &str,
+    at_file: &str,
+    at_byte: usize,
+    at_ordinal: Option<usize>,
+    ordered_items: &[OrderedTuItem<'_>],
+) -> bool {
+    ordered_items.iter().any(|oi| {
+        item_visible_at(oi, at_file, at_byte, at_ordinal)
+            && match oi.item {
+                CppTopLevelItem::NamespaceDecl {
+                    ns_scope,
+                    name: n,
+                    ..
+                } => ns_scope == scope_ns && n == name,
+                CppTopLevelItem::NsAlias(na) => {
+                    na.enclosing_ns == scope_ns && na.alias_name == name
+                }
+                CppTopLevelItem::Class(ci) => {
+                    ci.owner_class_chain.is_empty() && ci.ns_scope == scope_ns && ci.name == name
+                }
+                CppTopLevelItem::TypeAlias(ta) => {
+                    ta.owner_class_chain.is_empty() && ta.ns_scope == scope_ns && ta.name == name
+                }
+                CppTopLevelItem::NonFuncDecl(v) => v.ns_scope == scope_ns && v.name == name,
+                CppTopLevelItem::UsingDecl(u) => u.enclosing_ns == scope_ns && u.local_name == name,
+                CppTopLevelItem::FuncDecl(d) => {
+                    !d.is_method && d.ns_scope == scope_ns && d.name == name
+                }
+                CppTopLevelItem::FuncDef(d) => {
+                    !d.is_method && d.ns_scope == scope_ns && d.name == name
+                }
+                _ => false,
+            }
+    })
 }
 
 enum ClassLookup<'a> {
@@ -1368,7 +1685,9 @@ enum ClassLookup<'a> {
 fn resolve_class_in_tu<'a>(
     raw_name: &str,
     enclosing_ns: &[String],
+    at_file: &str,
     at_byte: usize,
+    at_ordinal: Option<usize>,
     ordered_items: &[OrderedTuItem<'a>],
     ctx: &'a GlobalCppContext<'a>,
 ) -> ClassLookup<'a> {
@@ -1377,85 +1696,252 @@ fn resolve_class_in_tu<'a>(
         return ClassLookup::NotFound;
     }
 
-    let mut search_nss: Vec<Vec<String>> = Vec::new();
-    if is_global {
-        search_nss.push(qual_segs);
+    let target_ns = if is_global {
+        qual_segs
     } else if !qual_segs.is_empty() {
-        for depth in (0..=enclosing_ns.len()).rev() {
-            let mut candidate_ns = enclosing_ns[..depth].to_vec();
-            candidate_ns.extend(qual_segs.iter().cloned());
-            search_nss.push(candidate_ns);
+        match resolve_ns_alias(
+            &qual_segs,
+            enclosing_ns,
+            at_file,
+            at_byte,
+            at_ordinal,
+            ordered_items,
+        ) {
+            NsAliasLookup::Resolved(ns) => ns,
+            NsAliasLookup::Blocked => return ClassLookup::NotFound,
+            NsAliasLookup::NotAlias => {
+                // R02-C: Find winning lexical scope for leading qualifier segment first; never fall through!
+                let mut winning_ns = None;
+                for depth in (0..=enclosing_ns.len()).rev() {
+                    let cand_scope = &enclosing_ns[..depth];
+                    if scope_has_any_named_entity(
+                        cand_scope,
+                        &qual_segs[0],
+                        at_file,
+                        at_byte,
+                        at_ordinal,
+                        ordered_items,
+                    ) {
+                        let mut full = cand_scope.to_vec();
+                        full.extend(qual_segs.iter().cloned());
+                        winning_ns = Some(full);
+                        break;
+                    }
+                }
+                let Some(ns) = winning_ns else {
+                    return ClassLookup::NotFound;
+                };
+                ns
+            }
         }
     } else {
+        // Unqualified base class name: stop at innermost scope declaring ANY entity named `base_name`!
+        let mut winning_ns = None;
         for depth in (0..=enclosing_ns.len()).rev() {
-            search_nss.push(enclosing_ns[..depth].to_vec());
-        }
-    }
-
-    for target_ns in search_nss {
-        // Also collect visible classes declared before `at_byte` in TU
-        let mut visible: Vec<(&'a str, &'a CppClassInfo)> = Vec::new();
-        for oi in ordered_items {
-            if oi.root_order_byte > at_byte {
-                continue;
+            let cand_scope = &enclosing_ns[..depth];
+            if scope_has_any_named_entity(
+                cand_scope,
+                &base_name,
+                at_file,
+                at_byte,
+                at_ordinal,
+                ordered_items,
+            ) {
+                winning_ns = Some(cand_scope.to_vec());
+                break;
             }
-            if let CppTopLevelItem::Class(ci) = oi.item {
+        }
+        let Some(ns) = winning_ns else {
+            return ClassLookup::NotFound;
+        };
+        ns
+    };
+
+    // Check winning scope ONLY: retain forward/template/conditional/error classes & type aliases as blockers!
+    let mut body_classes: Vec<(&'a str, &'a CppClassInfo)> = Vec::new();
+    let mut has_blocker = false;
+    for oi in ordered_items {
+        if !item_visible_at(oi, at_file, at_byte, at_ordinal) {
+            continue;
+        }
+        match oi.item {
+            CppTopLevelItem::Class(ci)
                 if ci.owner_class_chain.is_empty()
                     && ci.ns_scope == target_ns
-                    && ci.name == base_name
-                    && !ci.is_template
-                    && !ci.is_conditional
-                    && !ci.has_parse_error
+                    && ci.name == base_name =>
+            {
+                if ci.has_body && !ci.is_template && !ci.is_conditional && !ci.has_parse_error {
+                    body_classes.push((oi.file, ci));
+                } else if !ci.has_body && !ci.is_template && !ci.is_conditional && !ci.has_parse_error
                 {
-                    visible.push((oi.file, ci));
+                    // Clean forward declaration does not block a later clean body definition in the same scope,
+                    // but if no body definition exists, body_classes stays empty -> NotFound.
+                } else {
+                    has_blocker = true;
                 }
             }
-        }
-        if visible.len() == 1 {
-            return ClassLookup::Unique(visible[0].0, visible[0].1);
-        }
-        if visible.len() > 1 {
-            let mut cands: Vec<String> = visible.iter().map(|(_, c)| c.canonical_key.clone()).collect();
-            cands.sort();
-            cands.dedup();
-            if cands.len() == 1 {
-                return ClassLookup::Unique(visible[0].0, visible[0].1);
+            CppTopLevelItem::TypeAlias(ta)
+                if ta.owner_class_chain.is_empty()
+                    && ta.ns_scope == target_ns
+                    && ta.name == base_name =>
+            {
+                has_blocker = true;
             }
-            return ClassLookup::Ambiguous(cands);
+            CppTopLevelItem::NonFuncDecl(v) if v.ns_scope == target_ns && v.name == base_name => {
+                has_blocker = true;
+            }
+            _ => {}
         }
     }
     let _ = ctx;
+    if has_blocker {
+        return ClassLookup::NotFound;
+    }
+    if body_classes.len() == 1 {
+        return ClassLookup::Unique(body_classes[0].0, body_classes[0].1);
+    }
+    if body_classes.len() > 1 {
+        let mut cands: Vec<String> = body_classes
+            .iter()
+            .map(|(_, c)| c.canonical_key.clone())
+            .collect();
+        cands.sort();
+        cands.dedup();
+        if cands.len() == 1 {
+            return ClassLookup::Unique(body_classes[0].0, body_classes[0].1);
+        }
+        return ClassLookup::Ambiguous(cands);
+    }
     ClassLookup::NotFound
+}
+
+enum NsAliasLookup {
+    Resolved(Vec<String>),
+    NotAlias,
+    Blocked,
 }
 
 fn resolve_ns_alias<'a>(
     segs: &[String],
     enclosing_ns: &[String],
+    at_file: &str,
     at_byte: usize,
+    at_ordinal: Option<usize>,
     ordered_items: &[OrderedTuItem<'a>],
-) -> Option<Vec<String>> {
+) -> NsAliasLookup {
     if segs.is_empty() {
-        return None;
+        return NsAliasLookup::NotAlias;
     }
-    for oi in ordered_items {
-        if oi.root_order_byte > at_byte {
+    // R02-B: Innermost lexical scope wins! Stop at first enclosing scope declaring `segs[0]`.
+    for depth in (0..=enclosing_ns.len()).rev() {
+        let cand_scope = &enclosing_ns[..depth];
+        if !scope_has_any_named_entity(
+            cand_scope,
+            &segs[0],
+            at_file,
+            at_byte,
+            at_ordinal,
+            ordered_items,
+        ) {
             continue;
         }
-        if let CppTopLevelItem::NsAlias(na) = oi.item {
-            if !na.is_conditional
-                && na.alias_name == segs[0]
-                && enclosing_ns.starts_with(&na.enclosing_ns)
-            {
-                let (_, mut resolved, last) = parse_qualified_parts(&na.target_ns);
-                if !last.is_empty() {
-                    resolved.push(last);
+        let mut aliases: Vec<&CppNsAliasInfo> = Vec::new();
+        let mut has_non_alias = false;
+        for oi in ordered_items {
+            if !item_visible_at(oi, at_file, at_byte, at_ordinal) {
+                continue;
+            }
+            match oi.item {
+                CppTopLevelItem::NsAlias(na)
+                    if na.enclosing_ns == cand_scope && na.alias_name == segs[0] =>
+                {
+                    aliases.push(na);
                 }
-                resolved.extend(segs[1..].iter().cloned());
-                return Some(resolved);
+                CppTopLevelItem::NamespaceDecl { ns_scope, name, .. }
+                    if ns_scope == cand_scope && name == &segs[0] =>
+                {
+                    has_non_alias = true;
+                }
+                CppTopLevelItem::Class(ci)
+                    if ci.owner_class_chain.is_empty()
+                        && ci.ns_scope == cand_scope
+                        && ci.name == segs[0] =>
+                {
+                    has_non_alias = true;
+                }
+                CppTopLevelItem::TypeAlias(ta)
+                    if ta.owner_class_chain.is_empty()
+                        && ta.ns_scope == cand_scope
+                        && ta.name == segs[0] =>
+                {
+                    has_non_alias = true;
+                }
+                CppTopLevelItem::NonFuncDecl(v)
+                    if v.ns_scope == cand_scope && v.name == segs[0] =>
+                {
+                    has_non_alias = true;
+                }
+                _ => {}
             }
         }
+        if aliases.is_empty() {
+            return NsAliasLookup::NotAlias;
+        }
+        if has_non_alias || aliases.iter().any(|a| a.is_conditional) {
+            return NsAliasLookup::Blocked;
+        }
+        // Check all aliases in winning scope agree on target
+        let first_target = &aliases[0].target_ns;
+        if aliases.iter().any(|a| &a.target_ns != first_target) {
+            return NsAliasLookup::Blocked;
+        }
+        let (t_glob, t_segs, t_last) = parse_qualified_parts(first_target);
+        let mut resolved = if t_glob {
+            t_segs
+        } else {
+            // Resolve target_ns relative to alias's own enclosing_ns
+            let mut full = Vec::new();
+            if !t_segs.is_empty() {
+                for d2 in (0..=cand_scope.len()).rev() {
+                    let cs2 = &cand_scope[..d2];
+                    if scope_has_any_named_entity(
+                        cs2,
+                        &t_segs[0],
+                        at_file,
+                        at_byte,
+                        at_ordinal,
+                        ordered_items,
+                    ) {
+                        full = cs2.to_vec();
+                        break;
+                    }
+                }
+                full.extend(t_segs);
+            } else if !t_last.is_empty() {
+                for d2 in (0..=cand_scope.len()).rev() {
+                    let cs2 = &cand_scope[..d2];
+                    if scope_has_any_named_entity(
+                        cs2,
+                        &t_last,
+                        at_file,
+                        at_byte,
+                        at_ordinal,
+                        ordered_items,
+                    ) {
+                        full = cs2.to_vec();
+                        break;
+                    }
+                }
+            }
+            full
+        };
+        if !t_last.is_empty() {
+            resolved.push(t_last);
+        }
+        resolved.extend(segs[1..].iter().cloned());
+        return NsAliasLookup::Resolved(resolved);
     }
-    None
+    NsAliasLookup::NotAlias
 }
 
 fn namespace_has_using_directive_or_inline<'a>(
@@ -1632,8 +2118,21 @@ fn resolve_call_site(
                 let ns = if glob {
                     segs
                 } else {
-                    resolve_ns_alias(&segs, &ud.enclosing_ns, call.start_byte, ordered_items)
-                        .unwrap_or(segs)
+                    match resolve_ns_alias(
+                        &segs,
+                        &ud.enclosing_ns,
+                        rel_path,
+                        call.start_byte,
+                        None,
+                        ordered_items,
+                    ) {
+                        NsAliasLookup::Resolved(r) => r,
+                        NsAliasLookup::Blocked => {
+                            push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+                            return;
+                        }
+                        NsAliasLookup::NotAlias => segs,
+                    }
                 };
                 resolve_free_call_in_ns(
                     rel_path,
@@ -1727,13 +2226,50 @@ fn resolve_call_site(
             let resolved_segs = if call.is_global_qualified {
                 call.scope_segments.clone()
             } else {
-                resolve_ns_alias(
+                match resolve_ns_alias(
                     &call.scope_segments,
                     &call.enclosing_ns,
+                    rel_path,
                     call.start_byte,
+                    None,
                     ordered_items,
-                )
-                .unwrap_or_else(|| call.scope_segments.clone())
+                ) {
+                    NsAliasLookup::Resolved(r) => r,
+                    NsAliasLookup::Blocked => {
+                        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+                        return;
+                    }
+                    NsAliasLookup::NotAlias => {
+                        // R02-C: Determine winning lexical scope for leading scope segment FIRST;
+                        // never fall through to outer scopes past a nearer declaration!
+                        if let Some(first_seg) = call.scope_segments.first() {
+                            let mut win_prefix = None;
+                            for depth in (0..=call.enclosing_ns.len()).rev() {
+                                let cand_scope = &call.enclosing_ns[..depth];
+                                if scope_has_any_named_entity(
+                                    cand_scope,
+                                    first_seg,
+                                    rel_path,
+                                    call.start_byte,
+                                    None,
+                                    ordered_items,
+                                ) {
+                                    let mut full = cand_scope.to_vec();
+                                    full.extend(call.scope_segments.iter().cloned());
+                                    win_prefix = Some(full);
+                                    break;
+                                }
+                            }
+                            let Some(ws) = win_prefix else {
+                                push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
+                                return;
+                            };
+                            ws
+                        } else {
+                            call.scope_segments.clone()
+                        }
+                    }
+                }
             };
 
             // Check if qualified target is a static member call `Ns::Cls::fn(...)` (CPP-2)
@@ -1753,8 +2289,49 @@ fn resolve_call_site(
                         _ => None,
                     })
                     .collect();
-                if cls_cands.len() == 1 {
-                    let (cls_file, ci) = cls_cands[0];
+                let has_non_class_blocker = ordered_items.iter().any(|oi| {
+                    oi.root_order_byte <= call.start_byte
+                        && match oi.item {
+                            CppTopLevelItem::TypeAlias(ta) => {
+                                ta.owner_class_chain.is_empty()
+                                    && ta.ns_scope == ns_part
+                                    && ta.name == *cls_name
+                            }
+                            CppTopLevelItem::NonFuncDecl(v) => {
+                                v.ns_scope == ns_part && v.name == *cls_name
+                            }
+                            _ => false,
+                        }
+                });
+                if !cls_cands.is_empty() {
+                    let body_cands: Vec<(&str, &CppClassInfo)> = cls_cands
+                        .iter()
+                        .copied()
+                        .filter(|(_, c)| {
+                            c.has_body && !c.is_template && !c.is_conditional && !c.has_parse_error
+                        })
+                        .collect();
+                    let has_bad_cand = cls_cands
+                        .iter()
+                        .any(|(_, c)| c.is_template || c.is_conditional || c.has_parse_error);
+                    if has_non_class_blocker || has_bad_cand || body_cands.is_empty() {
+                        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+                        return;
+                    }
+                    let mut cks: Vec<&str> = body_cands.iter().map(|(_, c)| c.canonical_key.as_str()).collect();
+                    cks.sort_unstable();
+                    cks.dedup();
+                    if cks.len() > 1 {
+                        push_unres(
+                            res,
+                            is_complete,
+                            UnresolvedRefReason::AmbiguousTarget {
+                                candidates: cks.into_iter().map(ToString::to_string).collect(),
+                            },
+                        );
+                        return;
+                    }
+                    let (cls_file, ci) = body_cands[0];
                     resolve_static_member_call(
                         rel_path,
                         &caller_ck,
@@ -1769,38 +2346,23 @@ fn resolve_call_site(
                     );
                     return;
                 }
+                if has_non_class_blocker {
+                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+                    return;
+                }
             }
 
             // Otherwise qualified namespace free call `ns::f(...)` (CPP-1)
-            let target_ns = if call.is_global_qualified || resolved_segs.is_empty() {
-                resolved_segs
-            } else {
-                let mut found = None;
-                for depth in (0..=call.enclosing_ns.len()).rev() {
-                    let mut cand = call.enclosing_ns[..depth].to_vec();
-                    cand.extend(resolved_segs.iter().cloned());
-                    if ordered_items.iter().any(|oi| {
-                        oi.root_order_byte <= call.start_byte
-                            && match oi.item {
-                                CppTopLevelItem::FuncDecl(d) => {
-                                    !d.is_method && d.ns_scope == cand && d.name == *cname
-                                }
-                                CppTopLevelItem::FuncDef(d) => {
-                                    !d.is_method && d.ns_scope == cand && d.name == *cname
-                                }
-                                _ => false,
-                            }
-                    }) {
-                        found = Some(cand);
-                        break;
-                    }
+            let target_ns = resolved_segs;
+            for depth in 0..=target_ns.len() {
+                if namespace_has_using_directive_or_inline(
+                    &target_ns[..depth],
+                    call.start_byte,
+                    ordered_items,
+                ) {
+                    push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
+                    return;
                 }
-                found.unwrap_or(resolved_segs)
-            };
-
-            if namespace_has_using_directive_or_inline(&target_ns, call.start_byte, ordered_items) {
-                push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-                return;
             }
 
             resolve_free_call_in_ns(
@@ -1991,38 +2553,42 @@ fn resolve_free_call_in_ns(
         return;
     }
 
-    // Locate eligible physical definitions (same-TU internal OR unique external/inline)
-    let mut local_defs: Vec<(&str, &CppFuncDefInfo)> = Vec::new();
+    // Locate eligible physical definitions (included headers + same-TU + .cpp external providers)
+    // R03-A/B/C: Retain ALL visible/external physical definitions (including non-inline header defs
+    // and tainted/unsupported defs) as competing candidates before verifying provider completeness!
+    let mut candidates: Vec<ProviderDefEntry<'_>> = Vec::new();
+    let mut seen_locs: BTreeSet<(&str, usize)> = BTreeSet::new();
     for oi in ordered_items {
         if let CppTopLevelItem::FuncDef(d) = oi.item {
             if !d.is_method
                 && ns_visible_match(oi.file, &d.ns_scope, rel_path, target_ns)
                 && d.name == cname
-                && d.is_internal_linkage
-                && (oi.file == rel_path || d.is_inline)
+                && seen_locs.insert((oi.file, d.start_byte))
             {
-                local_defs.push((oi.file, d));
+                let tu_ext = ctx.extractions.get(oi.file);
+                let prov_clean = tu_ext.is_some_and(|fe| !fe.has_parse_errors && !fe.has_unsupported_preproc);
+                candidates.push(ProviderDefEntry {
+                    file: oi.file,
+                    def: d,
+                    provider_tu_clean: prov_clean,
+                    linkage_conflict: false,
+                });
             }
         }
     }
-
-    let mut ext_defs: Vec<(&str, &CppFuncDefInfo)> = ctx
-        .ext_free_defs
-        .get(&(target_ns.to_vec(), cname.to_string()))
-        .cloned()
-        .unwrap_or_default();
-
-    // If a local internal-linkage definition exists, check no conflicting external decls
-    let candidates: Vec<(&str, &CppFuncDefInfo)> = if !local_defs.is_empty() {
-        let mut all = local_defs;
-        all.extend(ext_defs);
-        all
-    } else {
-        ext_defs.retain(|(f, d)| {
-            !ctx.extractions.get(*f).is_some_and(|fe| fe.is_header) || d.is_inline
-        });
-        ext_defs
-    };
+    if let Some(ext_entries) = ctx.ext_free_defs.get(&(target_ns.to_vec(), cname.to_string())) {
+        for entry in ext_entries {
+            if seen_locs.insert((entry.file, entry.def.start_byte)) {
+                candidates.push(entry.clone());
+            } else if let Some(existing) = candidates
+                .iter_mut()
+                .find(|c| c.file == entry.file && c.def.start_byte == entry.def.start_byte)
+            {
+                existing.provider_tu_clean &= entry.provider_tu_clean;
+                existing.linkage_conflict |= entry.linkage_conflict;
+            }
+        }
+    }
 
     if candidates.is_empty() {
         res.waiters.insert(format!("sym:{cname}"));
@@ -2049,15 +2615,24 @@ fn resolve_free_call_in_ns(
             reason: UnresolvedRefReason::AmbiguousTarget {
                 candidates: candidates
                     .iter()
-                    .filter_map(|(_, d)| d.canonical_key.clone())
+                    .filter_map(|e| e.def.canonical_key.clone())
                     .collect(),
             },
         });
         return;
     }
 
-    let (target_file, target_def) = candidates[0];
-    if target_def.is_template
+    let entry = &candidates[0];
+    let (target_file, target_def) = (entry.file, entry.def);
+    let target_is_header = ctx
+        .extractions
+        .get(target_file)
+        .is_some_and(|fe| fe.is_header);
+    if !entry.provider_tu_clean
+        || entry.linkage_conflict
+        || (target_is_header && !target_def.is_inline)
+        || (target_def.is_extern_c != any_ext_c)
+        || target_def.is_template
         || target_def.is_conditional
         || target_def.has_parse_error
         || target_def.is_duplicate_in_file
@@ -2225,17 +2800,47 @@ fn resolve_static_member_call(
         return;
     }
 
-    let defs = ctx
+    let mut defs: Vec<ProviderDefEntry<'_>> = Vec::new();
+    let mut seen_locs: BTreeSet<(&str, usize)> = BTreeSet::new();
+    for (f, d) in &in_cls_defs {
+        if seen_locs.insert((*f, d.start_byte)) {
+            let prov_clean = ctx
+                .extractions
+                .get(*f)
+                .is_some_and(|fe| !fe.has_parse_errors && !fe.has_unsupported_preproc);
+            defs.push(ProviderDefEntry {
+                file: f,
+                def: d,
+                provider_tu_clean: prov_clean,
+                linkage_conflict: false,
+            });
+        }
+    }
+    if let Some(ext_entries) = ctx
         .ext_member_defs
         .get(&(ci.ns_scope.clone(), target_chain, mname.to_string()))
-        .cloned()
-        .unwrap_or_default();
+    {
+        for entry in ext_entries {
+            if seen_locs.insert((entry.file, entry.def.start_byte)) {
+                defs.push(entry.clone());
+            }
+        }
+    }
     if defs.len() != 1 {
         push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
         return;
     }
-    let (target_file, target_def) = defs[0];
-    if !sigs_compatible(sig, &target_def.sig) || target_def.is_conditional || target_def.has_parse_error {
+    let entry = &defs[0];
+    let (target_file, target_def) = (entry.file, entry.def);
+    if !entry.provider_tu_clean
+        || entry.linkage_conflict
+        || !sigs_compatible(sig, &target_def.sig)
+        || target_def.is_template
+        || target_def.is_conditional
+        || target_def.has_parse_error
+        || target_def.is_duplicate_in_file
+        || target_def.has_unsupported_attr
+    {
         push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
         return;
     }
@@ -2277,7 +2882,8 @@ fn try_resolve_class_member_if_declared(
         .iter()
         .filter_map(|oi| match oi.item {
             CppTopLevelItem::Class(ci)
-                if ci.ns_scope == call.enclosing_ns
+                if ci.has_body
+                    && ci.ns_scope == call.enclosing_ns
                     && ci.owner_class_chain == owner_chain
                     && ci.name == *cls_name =>
             {
@@ -2348,7 +2954,15 @@ fn class_or_base_declares_name(
     }
     if ci.bases.len() == 1 {
         if let ClassLookup::Unique(_, base_ci) =
-            resolve_class_in_tu(&ci.bases[0].raw_name, &ci.ns_scope, usize::MAX, ordered_items, ctx)
+            resolve_class_in_tu(
+                &ci.bases[0].raw_name,
+                &ci.ns_scope,
+                "",
+                usize::MAX,
+                None,
+                ordered_items,
+                ctx,
+            )
         {
             if base_ci.canonical_key != ci.canonical_key {
                 return class_or_base_declares_name(base_ci, mname, ordered_items, ctx);
@@ -2394,7 +3008,8 @@ fn resolve_same_class_member_call(
         .iter()
         .filter_map(|oi| match oi.item {
             CppTopLevelItem::Class(ci)
-                if ci.ns_scope == call.enclosing_ns
+                if ci.has_body
+                    && ci.ns_scope == call.enclosing_ns
                     && ci.owner_class_chain == owner_chain
                     && ci.name == *cls_name =>
             {
@@ -2435,7 +3050,15 @@ fn resolve_same_class_member_call(
                 push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
                 return;
             }
-            match resolve_class_in_tu(&bspec.raw_name, &ci.ns_scope, usize::MAX, ordered_items, ctx)
+            match resolve_class_in_tu(
+                &bspec.raw_name,
+                &ci.ns_scope,
+                "",
+                usize::MAX,
+                None,
+                ordered_items,
+                ctx,
+            )
             {
                 ClassLookup::Unique(bf, bci) => {
                     cur_opt = Some((bf, bci, false));
@@ -2508,8 +3131,8 @@ fn resolve_same_class_member_call(
     let mut win_chain = win_ci.owner_class_chain.clone();
     win_chain.push(win_ci.name.clone());
 
-    let mut decls: Vec<&CppFuncDeclInfo> = Vec::new();
-    let mut in_cls_defs: Vec<&CppFuncDefInfo> = Vec::new();
+    let mut decls: Vec<(&str, &CppFuncDeclInfo)> = Vec::new();
+    let mut in_cls_defs: Vec<(&str, &CppFuncDefInfo)> = Vec::new();
     for oi in ordered_items {
         match oi.item {
             CppTopLevelItem::FuncDecl(d)
@@ -2518,7 +3141,7 @@ fn resolve_same_class_member_call(
                     && d.owner_class_chain == win_chain
                     && d.name == mname =>
             {
-                decls.push(d);
+                decls.push((oi.file, d));
             }
             CppTopLevelItem::FuncDef(d)
                 if d.is_method
@@ -2527,7 +3150,7 @@ fn resolve_same_class_member_call(
                     && d.owner_class_chain == win_chain
                     && d.name == mname =>
             {
-                in_cls_defs.push(d);
+                in_cls_defs.push((oi.file, d));
             }
             _ => {}
         }
@@ -2544,14 +3167,14 @@ fn resolve_same_class_member_call(
         return;
     }
 
-    let (access, sig, blocked) = if let Some(d) = decls.first() {
+    let (access, sig, blocked) = if let Some((_, d)) = decls.first() {
         (
             d.access,
             &d.sig,
             d.is_template || d.is_deleted || d.is_defaulted || d.is_pure_virtual || d.is_conditional || d.has_parse_error,
         )
     } else {
-        let d = in_cls_defs[0];
+        let (_, d) = in_cls_defs[0];
         (
             d.access,
             &d.sig,
@@ -2588,17 +3211,47 @@ fn resolve_same_class_member_call(
         return;
     }
 
-    let defs = ctx
+    let mut defs: Vec<ProviderDefEntry<'_>> = Vec::new();
+    let mut seen_locs: BTreeSet<(&str, usize)> = BTreeSet::new();
+    for (f, d) in &in_cls_defs {
+        if seen_locs.insert((*f, d.start_byte)) {
+            let prov_clean = ctx
+                .extractions
+                .get(*f)
+                .is_some_and(|fe| !fe.has_parse_errors && !fe.has_unsupported_preproc);
+            defs.push(ProviderDefEntry {
+                file: f,
+                def: d,
+                provider_tu_clean: prov_clean,
+                linkage_conflict: false,
+            });
+        }
+    }
+    if let Some(ext_entries) = ctx
         .ext_member_defs
         .get(&(win_ci.ns_scope.clone(), win_chain, mname.to_string()))
-        .cloned()
-        .unwrap_or_default();
+    {
+        for entry in ext_entries {
+            if seen_locs.insert((entry.file, entry.def.start_byte)) {
+                defs.push(entry.clone());
+            }
+        }
+    }
     if defs.len() != 1 {
         push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
         return;
     }
-    let (target_file, target_def) = defs[0];
-    if !sigs_compatible(sig, &target_def.sig) || target_def.is_conditional || target_def.has_parse_error {
+    let entry = &defs[0];
+    let (target_file, target_def) = (entry.file, entry.def);
+    if !entry.provider_tu_clean
+        || entry.linkage_conflict
+        || !sigs_compatible(sig, &target_def.sig)
+        || target_def.is_template
+        || target_def.is_conditional
+        || target_def.has_parse_error
+        || target_def.is_duplicate_in_file
+        || target_def.has_unsupported_attr
+    {
         push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
         return;
     }
@@ -2624,6 +3277,143 @@ fn resolve_same_class_member_call(
     ));
 }
 
+fn collect_tu_ordered_items_for_header<'a>(
+    root_path: &'a str,
+    root_ext: &'a CppFileExtraction,
+    hdr_path: &'a str,
+    ctx: &'a GlobalCppContext<'a>,
+) -> Vec<OrderedTuItem<'a>> {
+    let mut out = Vec::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(root_path.to_string());
+    let mut done = false;
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_header<'a>(
+        cur_hdr: &'a str,
+        target_hdr: &'a str,
+        root_byte: usize,
+        extractions: &'a BTreeMap<String, CppFileExtraction>,
+        admitted_headers: &BTreeSet<String>,
+        rejected_headers: &BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<OrderedTuItem<'a>>,
+        done: &mut bool,
+    ) {
+        if *done {
+            return;
+        }
+        let Some(ext) = extractions.get(cur_hdr) else {
+            return;
+        };
+        let is_target = cur_hdr == target_hdr;
+        for it in &ext.items {
+            if *done {
+                break;
+            }
+            if let CppTopLevelItem::Include(inc) = it {
+                if !inc.is_conditional {
+                    if let IncludeResolve::Admitted(sub) =
+                        resolve_include_target_raw(cur_hdr, inc, admitted_headers, rejected_headers)
+                    {
+                        if visited.insert(sub.clone()) {
+                            let sub_key = extractions.get_key_value(&sub).map(|(k, _)| k.as_str());
+                            if let Some(sk) = sub_key {
+                                let child_order_byte = if is_target { inc.start_byte } else { root_byte };
+                                expand_header(
+                                    sk,
+                                    target_hdr,
+                                    child_order_byte,
+                                    extractions,
+                                    admitted_headers,
+                                    rejected_headers,
+                                    visited,
+                                    out,
+                                    done,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                let ordinal = out.len();
+                let eff_byte = if is_target {
+                    item_start_byte(it)
+                } else {
+                    root_byte
+                };
+                out.push(OrderedTuItem {
+                    file: cur_hdr,
+                    root_order_byte: eff_byte,
+                    ordinal,
+                    item: it,
+                });
+            }
+        }
+        if is_target {
+            *done = true;
+        }
+    }
+
+    for it in &root_ext.items {
+        if done {
+            break;
+        }
+        if let CppTopLevelItem::Include(inc) = it {
+            if !inc.is_conditional {
+                if let IncludeResolve::Admitted(sub) =
+                    resolve_include_target_raw(root_path, inc, &ctx.admitted_headers, ctx.rejected_headers)
+                {
+                    if visited.insert(sub.clone()) {
+                        if let Some((sk, _)) = ctx.extractions.get_key_value(&sub) {
+                            expand_header(
+                                sk.as_str(),
+                                hdr_path,
+                                0,
+                                ctx.extractions,
+                                &ctx.admitted_headers,
+                                ctx.rejected_headers,
+                                &mut visited,
+                                &mut out,
+                                &mut done,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            let ordinal = out.len();
+            out.push(OrderedTuItem {
+                file: root_path,
+                root_order_byte: 0,
+                ordinal,
+                item: it,
+            });
+        }
+    }
+    out
+}
+
+fn build_header_site_prefix_items<'a>(
+    tu_root: &'a str,
+    hdr_path: &'a str,
+    extractions: &'a BTreeMap<String, CppFileExtraction>,
+    ctx: &'a GlobalCppContext<'a>,
+) -> Option<(Vec<OrderedTuItem<'a>>, TuClosure)> {
+    let root_ext = extractions.get(tu_root)?;
+    let tu = collect_tu_closure(tu_root, extractions, ctx);
+    if root_ext.has_parse_errors
+        || root_ext.has_unsupported_preproc
+        || tu.tainted_tous_wide
+        || tu.earliest_unavailable_byte.is_some()
+        || !tu.included_headers_order.iter().any(|h| h == hdr_path)
+    {
+        return None;
+    }
+    let prefix = collect_tu_ordered_items_for_header(tu_root, root_ext, hdr_path, ctx);
+    Some((prefix, tu))
+}
+
 fn tu_agrees_on_header_call(
     tu_root: &str,
     hdr_ext: &CppFileExtraction,
@@ -2631,18 +3421,88 @@ fn tu_agrees_on_header_call(
     extractions: &BTreeMap<String, CppFileExtraction>,
     ctx: &GlobalCppContext<'_>,
 ) -> bool {
-    let tu = collect_tu_closure(tu_root, extractions, ctx);
-    if tu.tainted_tous_wide || tu.earliest_unavailable_byte.is_some() {
-        return false;
-    }
-    let Some(call) = hdr_ext
-        .calls
-        .iter()
-        .find(|c| c.line == edge.provenance.site_line && c.enclosing_func_ck.as_deref() == Some(&edge.src))
-    else {
+    let ev_first = edge.provenance.evidence.first().map(String::as_str);
+    let Some(call) = hdr_ext.calls.iter().find(|c| {
+        c.line == edge.provenance.site_line
+            && c.enclosing_func_ck.as_deref() == Some(&edge.src)
+            && ev_first.is_none_or(|ev| ev == format!("{}()", c.raw_callee))
+    }) else {
         return false;
     };
-    !check_guard_collision(call, &tu, ctx)
+    let Some((prefix_items, tu)) = build_header_site_prefix_items(
+        tu_root,
+        &hdr_ext.rel_path,
+        extractions,
+        ctx,
+    ) else {
+        return false;
+    };
+    if check_guard_collision(call, &tu, ctx) {
+        return false;
+    }
+    let mut sim_res = PerFileResolution::default();
+    let mut sim_complete = true;
+    resolve_call_site(
+        &hdr_ext.rel_path,
+        hdr_ext,
+        call,
+        &tu,
+        &prefix_items,
+        ctx,
+        &mut sim_res,
+        &mut sim_complete,
+    );
+    sim_complete
+        && sim_res.unresolved.is_empty()
+        && sim_res.edges.iter().any(|e| {
+            e.src == edge.src
+                && e.dst == edge.dst
+                && e.relation == edge.relation
+                && e.provenance.kind == edge.provenance.kind
+        })
+}
+
+fn tu_agrees_on_header_inherits(
+    tu_root: &str,
+    hdr_ext: &CppFileExtraction,
+    edge: &IrEdge,
+    extractions: &BTreeMap<String, CppFileExtraction>,
+    ctx: &GlobalCppContext<'_>,
+) -> bool {
+    let Some(ci) = hdr_ext.items.iter().find_map(|it| match it {
+        CppTopLevelItem::Class(c)
+            if c.has_body && c.canonical_key == edge.src && c.line == edge.provenance.site_line =>
+        {
+            Some(c)
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some((prefix_items, _tu)) = build_header_site_prefix_items(
+        tu_root,
+        &hdr_ext.rel_path,
+        extractions,
+        ctx,
+    ) else {
+        return false;
+    };
+    let ev_first = edge.provenance.evidence.first().map(String::as_str);
+    ci.bases.iter().any(|b| {
+        ev_first.is_none_or(|ev| ev == format!("{} : {}", ci.name, b.raw_name))
+            && matches!(
+                resolve_class_in_tu(
+                    &b.raw_name,
+                    &ci.ns_scope,
+                    &hdr_ext.rel_path,
+                    ci.start_byte,
+                    None,
+                    &prefix_items,
+                    ctx,
+                ),
+                ClassLookup::Unique(_, target_ci) if target_ci.canonical_key == edge.dst
+            )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2746,6 +3606,7 @@ pub(crate) struct CppCallDto {
     pub scope_segments: Vec<String>,
     pub callee_name: Option<String>,
     pub args: Vec<CppCallArgDto>,
+    pub enclosing_call_targets: Vec<String>,
     pub line: u32,
     pub start_byte: u64,
 }
@@ -3197,6 +4058,7 @@ fn encode_cpp_parsed_v1(ext: &CppFileExtraction) -> Result<Vec<u8>, IrCacheError
                         .collect(),
                     line: c.line,
                     start_byte: c.start_byte as u64,
+                    enclosing_call_targets: c.enclosing_call_targets.clone(),
                 }
             })
             .collect(),
@@ -3497,6 +4359,31 @@ fn encode_item_dto(it: &CppTopLevelItem) -> CppItemDto {
             names_c: Vec::new(),
             ty: Vec::new(),
         },
+        CppTopLevelItem::NamespaceDecl {
+            ns_scope,
+            name,
+            start_byte,
+            is_conditional,
+        } => CppItemDto {
+            tag: 11,
+            ns_scope: ns_scope.clone(),
+            class_chain: Vec::new(),
+            name: name.clone(),
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: u32::from(*is_conditional),
+            access: 0,
+            start_byte: *start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        },
     }
 }
 
@@ -3660,6 +4547,12 @@ fn decode_item_dto(d: CppItemDto) -> Result<CppTopLevelItem, IrCacheError> {
             start_byte: d.start_byte as usize,
             kind: d.str_a,
         }),
+        11 => Ok(CppTopLevelItem::NamespaceDecl {
+            ns_scope: d.ns_scope,
+            name: d.name,
+            start_byte: d.start_byte as usize,
+            is_conditional: (d.flags & 1) != 0,
+        }),
         _ => Err(IrCacheError::Codec(format!("invalid CppItemDto tag {}", d.tag))),
     }
 }
@@ -3755,6 +4648,7 @@ fn decode_cpp_parsed_v1(
             scope_segments: c.scope_segments,
             callee_name: c.callee_name,
             args,
+            enclosing_call_targets: c.enclosing_call_targets,
             line: c.line,
             start_byte: c.start_byte as usize,
         });

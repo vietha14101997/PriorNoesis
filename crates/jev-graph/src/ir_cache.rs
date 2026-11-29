@@ -7146,6 +7146,7 @@ mod cpp_cache_tests {
     use crate::{CommunityPolicy, GraphIndexView, MmapCsrView, RelationKind};
     use jev_storage::{CachedFileRow, WorktreeCacheBuildLock};
     use std::fs;
+    use std::path::Path;
     use tempfile::TempDir;
 
     fn rehash_cpp_file_entry(f: &mut CachedFileRow) {
@@ -7175,6 +7176,44 @@ mod cpp_cache_tests {
         );
     }
 
+    fn decode_hex_bytes(s: &str) -> Vec<u8> {
+        hex::decode(s).unwrap()
+    }
+
+    fn project_csr_edges_and_nodes<V: GraphIndexView>(
+        view: &V,
+        expected_graph: &crate::ir::GraphIr,
+    ) -> BTreeSet<(String, String, RelationKind, crate::Confidence)> {
+        assert_eq!(view.node_count(), expected_graph.nodes.len());
+        assert_eq!(view.edge_count(), expected_graph.edges.len());
+
+        let mut id_to_ck: std::collections::BTreeMap<u32, String> =
+            std::collections::BTreeMap::new();
+        for (ck, expected_node) in &expected_graph.nodes {
+            let nr = view
+                .lookup_symbol(ck)
+                .unwrap_or_else(|| panic!("missing node '{ck}' in CSR view"));
+            assert_eq!(nr.canonical_key, expected_node.canonical_key);
+            assert_eq!(nr.name, expected_node.name);
+            assert_eq!(nr.kind, expected_node.kind);
+            assert_eq!(nr.start_line, expected_node.start_line);
+            assert_eq!(nr.end_line, expected_node.end_line);
+            id_to_ck.insert(nr.id.0, ck.clone());
+        }
+
+        let mut edges = BTreeSet::new();
+        for (&nid, src_ck) in &id_to_ck {
+            for e in view.outgoing_edges(jev_symbol::NodeId(nid)) {
+                let dst_ck = id_to_ck
+                    .get(&e.dst.0)
+                    .unwrap_or_else(|| panic!("dangling CSR target {:?}", e.dst))
+                    .clone();
+                edges.insert((src_ck.clone(), dst_ck, e.relation, e.confidence));
+            }
+        }
+        edges
+    }
+
     fn assert_owned_and_mmap_csr_match(
         layout: &jev_storage::GraphWorktreeLayout,
         expected_gen: u64,
@@ -7187,27 +7226,42 @@ mod cpp_cache_tests {
         assert_eq!(manifest.generation_id, expected_gen);
         assert_eq!(manifest.dirty_sig_hex, expected_dirty_sig);
         assert!(!manifest.payload_blake3.is_empty());
+        let snap_bytes = fs::read(layout.worktree_dir.join(&manifest.snapshot_file)).unwrap();
+        assert_eq!(
+            &snap_bytes[24..56],
+            hex::decode(&manifest.payload_blake3).unwrap().as_slice()
+        );
         assert_eq!(manifest.file_count, expected_graph.files.len() as u32);
         assert_eq!(manifest.node_count, expected_graph.nodes.len() as u32);
         assert_eq!(manifest.edge_count, expected_graph.edges.len() as u32);
 
+        let expected_edges: BTreeSet<(String, String, RelationKind, crate::Confidence)> =
+            expected_graph
+                .edges
+                .iter()
+                .map(|e| (e.src.clone(), e.dst.clone(), e.relation, e.confidence))
+                .collect();
+
         let owned = OwnedCsrView::open_for_manifest_anchored(&anchored, &manifest).unwrap();
         let mmap = unsafe { MmapCsrView::open_latest(layout) }.unwrap();
+        assert_eq!(owned.generation_id(), format!("gen-{expected_gen:06}"));
+        assert_eq!(mmap.generation_id(), format!("gen-{expected_gen:06}"));
         assert_eq!(owned.file_capability("main.cpp"), mmap.file_capability("main.cpp"));
         assert_eq!(owned.file_capability("api.hpp"), mmap.file_capability("api.hpp"));
 
-        let has_call = owned
-            .lookup_symbol("main.cpp::svc#function")
-            .is_some_and(|s| !owned.incoming_edges(s.id).is_empty());
-        let mmap_call = mmap
-            .lookup_symbol("main.cpp::svc#function")
-            .is_some_and(|s| !mmap.incoming_edges(s.id).is_empty());
+        let owned_edges = project_csr_edges_and_nodes(&owned, expected_graph);
+        let mmap_edges = project_csr_edges_and_nodes(&mmap, expected_graph);
+        assert_eq!(owned_edges, expected_edges);
+        assert_eq!(mmap_edges, expected_edges);
+
+        let has_call = owned_edges
+            .iter()
+            .any(|(_, dst, rel, _)| dst == "main.cpp::svc#function" && *rel == RelationKind::Calls);
         assert_eq!(has_call, expect_calls);
-        assert_eq!(mmap_call, expect_calls);
     }
 
     #[test]
-    fn cpp_c15_cppirv_v1_cache_integrity_zero_parse_and_resets() {
+    fn cpp_c15_cppirv_v2_cache_integrity_zero_parse_and_resets() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join("ws");
         let graphs = tmp.path().join("graphs");
@@ -7264,6 +7318,18 @@ mod cpp_cache_tests {
                 .unwrap();
             let snap = db.load_snapshot_v2().unwrap().unwrap();
             assert_eq!(snap.files.len(), 2);
+            for f in &snap.files {
+                assert_eq!(&f.parsed_payload[0..8], b"CPPIRV\0\0");
+                assert_eq!(
+                    u32::from_le_bytes(f.parsed_payload[8..12].try_into().unwrap()),
+                    2
+                );
+                assert_eq!(&f.resolved_payload[0..8], b"CPPIRV\0\0");
+                assert_eq!(
+                    u32::from_le_bytes(f.resolved_payload[8..12].try_into().unwrap()),
+                    2
+                );
+            }
             let mut dto = crate::cpp_ir::CppGraphBuilder::decode_cpp_parsed_dto_for_test(
                 &snap.files[0].parsed_payload,
             );
@@ -7273,7 +7339,156 @@ mod cpp_cache_tests {
             snap
         };
 
-        // 1. Corrupt parsed_payload digest -> CorruptReset with 0 C++ parses
+        // 0. ACTUAL CAPTURED `af35bbe` `CPPIRV` v1 payloads (containing prohibited R01-C + R04 edges) -> IncompatibleReset with 0 C++ parses
+        {
+            let ws_v1 = tmp.path().join("ws_v1_cap");
+            let graphs_v1 = tmp.path().join("graphs_v1_cap");
+            fs::create_dir_all(&ws_v1).unwrap();
+            let v1_api_hpp = b"namespace N { inline int f(int x) { return x; } inline int run() { return f(1); } }\n";
+            let v1_main_cpp = b"#include \"api.hpp\"\nint helper(int x) { return x; }\nint other(int x) { return x; }\nvoid configure() {\n#define helper other\n}\nint caller() { return helper(1); }\n";
+            fs::write(ws_v1.join("api.hpp"), v1_api_hpp).unwrap();
+            fs::write(ws_v1.join("main.cpp"), v1_main_cpp).unwrap();
+
+            let _ = GraphPublisher::publish_worktree_with_full_options(
+                &ws_v1,
+                &graphs_v1,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions {
+                    enabled_langs_mask: LANG_MASK_CPP,
+                    ..ScanOptions::default()
+                },
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            let layout_v1 = GraphPublisher::layout_for_worktree(&ws_v1, &graphs_v1).unwrap();
+            let compat_v1 = IrCacheCompatKey::current_for_worktree(
+                layout_v1.worktree_id.clone(),
+                LANG_MASK_CPP,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+
+            // Actual captured `af35bbe` CPPIRV v1 SQLite rows (NOT synthetic)
+            const CAPTURED_AF35BBE_API_PARSED_HEX: &str = "435050495256000001000000376366623932623263666665616438366463613363623136346338313831643064343731643432303864353362636666393361643462343536383630313832363763666239326232636666656164383664636133636231363463383138316430643437316434323038643533626366663933616434623435363836303138323663343736343865303439666239393937346535393731313331323066656163323337303132633335396464643333316230623335393662396332396531663239313165336366636661666365326638383666643866366431386563336135623935383339663963306336616337626239623136623364323366366536653035644effffffffffffffffffffffffffffff66ffffffffffffffffffffffffffffff72756effffffffffffffffffffffffff78ffffffffffffffffffffffffffffff4effffffffffffffffffffffffffffff6170692e6870703a3a4e2e662366756e6374696f6e0106000108000000000000f8ffffffffffffff03000000000000004effffffffffffffffffffffffffffff6170692e6870703a3a4e2e72756e2366756e6374696f6e010600000000000000040000000000000088ffffffffffffff010000000000000088ffffffffffffff000000000000000066ffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000100000000000000950000000000000048ffffffffffffffffffffffffffffffffffffffffffffff0800000000000000120000000000000034000000000000000200000000000000010000000000000001000000000000000dffffffffffffff030000000000000008ffffffffffffff01000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffd8feffffffffffff0000000000000000c8feffffffffffff0000000000000000b8feffffffffffff0000000000000000a8feffffffffffff000000000000000098feffffffffffff0000000000000000040000000000000080feffffffffffff010000000000000080feffffffffffff000000000000000072756effffffffffffffffffffffffff0000000000000000000000000000000000000000000000000100000000000000970000000000000040feffffffffffffffffffffffffffffffffffffffffffff080000000000000039000000000000005b0000000000000003000000000000000100000000000000010000000000000007feffffffffffff030000000000000000feffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffc0fdffffffffffff0000000000000000b0fdffffffffffff0000000000000000a0fdffffffffffff000000000000000090fdffffffffffff000000000000000080fdffffffffffff00000000000000006170692e6870703a3a4e2e72756e2366756e6374696f6e004effffffffffffffffffffffffffffff0008000000000000ffffffffffffffffffffffffffffffffe8ffffffffffffff000000000000000001000000000000009700000000000000a8ffffffffffffffb0ffffffffffffff0100000000000000b0ffffffffffffff0000000000000000000000000000000066ffffffffffffffffffffffffffffff88ffffffffffffff0000000000000000010000000000000066ffffffffffffffffffffffffffffff60ffffffffffffff0100000000000000030000000000000053000000000000006170692e6870703a3a4e2e662366756e6374696f6e6173742d76323a6370703a313a313a33353865373837613664313365623465313238613835326663623132643463326170692e6870703a3a4e2e72756e2366756e6374696f6e6173742d76323a6370703a313a313a3737613132666231333734313134656662366131656664326337343834393966000000000000950000000000000070ffffffffffffff66ffffffffffffffffffffffffffffff01000000000000004effffffffffffffffffffffffffffff4e2e66ffffffffffffffffffffffffff66756e6374696f6effffffffffffffff020000000200000000000100000000000100000000000000af0000000000000015ffffffffffffff970000000000000034ffffffffffffff72756effffffffffffffffffffffffff01000000000000004effffffffffffffffffffffffffffff4e2e72756effffffffffffffffffffff66756e6374696f6effffffffffffffff030000000300000000000100000000000100000000000000af00000000000000dbfeffffffffffff6170692e687070ffffffffffffffffff617069ffffffffffffffffffffffffff0100000001010000800100000000000020f9ffffffffffff800100000000000050f9ffffffffffff800100000000000080f9ffffffffffff8001000000000000b0f9ffffffffffff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b0f9ffffffffffff0000000000000000a0f9ffffffffffff000000000000000090f9ffffffffffff0400000000000000c0f9ffffffffffff0000000000000000b0f9ffffffffffff000000000000000010faffffffffffff0200000000000000e0fcffffffffffff0100000000000000f8fdffffffffffff0200000000000000";
+            const CAPTURED_AF35BBE_API_RESOLVED_HEX: &str = "4350504952560000010000006170692e6870703a3a3c6d6f64756c653e236d6f64756c65313165336366636661666365326638383666643866366431386563336135623935383339663963306336616337626239623136623364323366366536653035646170692e6870703a3a4e2e662366756e6374696f6e6173742d76323a6370703a313a313a3335386537383761366431336562346531323861383532666362313264346332313165336366636661666365326638383666643866366431386563336135623935383339663963306336616337626239623136623364323366366536653035646170692e6870703a3a4e2e72756e2366756e6374696f6e6173742d76323a6370703a313a313a373761313266623133373431313465666236613165666432633734383439396631316533636663666166636532663838366664386636643138656333613562393538333966396330633661633762623962313662336432336636653665303564000000000000980000000000000098feffffffffffff6170692e687070ffffffffffffffffff617069ffffffffffffffffffffffffff0000000000000000000000000000000000000000000000003c6d6f64756c653effffffffffffffff617069ffffffffffffffffffffffffff6d6f64756c65ffffffffffffffffffff01000000010000000100010000000000000000000000000000000000000000000000000000000000800100000000000010feffffffffffff950000000000000040feffffffffffff6170692e687070ffffffffffffffffff617069ffffffffffffffffffffffffff01000000000000004effffffffffffffffffffffffffffff66ffffffffffffffffffffffffffffff4e2e66ffffffffffffffffffffffffff66756e6374696f6effffffffffffffff020000000200000000000100000000000100000000000000af00000000000000c5fdffffffffffff8001000000000000e4fdffffffffffff970000000000000014feffffffffffff6170692e687070ffffffffffffffffff617069ffffffffffffffffffffffffff01000000000000004effffffffffffffffffffffffffffff72756effffffffffffffffffffffffff4e2e72756effffffffffffffffffffff66756e6374696f6effffffffffffffff030000000300000000000100000000000100000000000000af000000000000009bfdffffffffffff8001000000000000bafdffffffffffff6170692e6870703a3a4e2e72756e2366756e6374696f6e6170692e6870703a3a4e2e662366756e6374696f6e00000000662829ffffffffffffffffffffffffff9700000000000000c0ffffffffffffff9500000000000000c7ffffffffffffff00000100000000006170692e687070ffffffffffffffffff0300000000000000b0ffffffffffffff0100000000000000376366623932623263666665616438366463613363623136346338313831643064343731643432303864353362636666393361643462343536383630313832363763666239326232636666656164383664636133636231363463383138316430643437316434323038643533626366663933616434623435363836303138323631316533636663666166636532663838366664386636643138656333613562393538333966396330633661633762623962313662336432336636653665303564a0fcffffffffffff0300000000000000e0feffffffffffff010000000000000020ffffffffffffff00000000000000006170692e687070ffffffffffffffffff617069ffffffffffffffffffffffffff8001000000000000f0feffffffffffff800100000000000020ffffffffffffff800100000000000050ffffffffffffff01000000000000006f6bffffffffffffffffffffffffffff000000000000000060ffffffffffffff000000000000000050ffffffffffffff000000000000000040ffffffffffffff0000000000000000";
+            const CAPTURED_AF35BBE_MAIN_PARSED_HEX: &str = "435050495256000001000000623936343335623037336436303264636435333263326564643166343638656139643935383232333562366266643130356331663963363666396538613937316239363433356230373364363032646364353332633265646431663436386561396439353832323335623662666431303563316639633636663965386139373132323834393333346331343432383733353233333261356532643866383537326264613162303135653663656463633262343333363331666434333439323262393231306562373238313134636532313237666333303561633639623362376232353033346361313463653161613565633961333637323834626230626262624effffffffffffffffffffffffffffff63616c6c6572ffffffffffffffffffff636f6e666967757265ffffffffffffff66ffffffffffffffffffffffffffffff68656c706572ffffffffffffffffffff6f74686572ffffffffffffffffffffff00000000000000006170692e687070ffffffffffffffffff0400000000000000200000000000000000000000000000004effffffffffffffffffffffffffffff0106000106000000fbffffffffffffff03000000000000006d61696e2e6370703a3a68656c7065722366756e6374696f6e010600000000006d61696e2e6370703a3a6f746865722366756e6374696f6e01060000000000006d61696e2e6370703a3a636f6e6669677572652366756e6374696f6e000000006d61696e2e6370703a3a63616c6c65722366756e6374696f6e01060000000000030000000000000050ffffffffffffff010000000000000050ffffffffffffff000000000000000066ffffffffffffffffffffffffffffff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffff000000000000000012000000000000000000000000000000020000000000000001000000000000000100000000000000c0feffffffffffff0300000000000000b8feffffffffffff01000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffff88feffffffffffff000000000000000078feffffffffffff000000000000000068feffffffffffff000000000000000058feffffffffffff000000000000000048feffffffffffff0000000000000000000000000000000030feffffffffffff000000000000000020feffffffffffff0000000000000000ffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006170692e687070ffffffffffffffffff000000000000000020000000000000000000000000000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000040fdffffffffffff000000000000000030fdffffffffffff000000000000000020fdffffffffffff000000000000000010fdffffffffffff000000000000000000fdffffffffffff00000000000000000400000000000000e8fcffffffffffff0000000000000000d8fcffffffffffff000000000000000068656c706572ffffffffffffffffffff0000000000000000000000000000000000000000000000000100000000000000990000000000000098fcffffffffffffffffffffffffffffffffffffffffffff04020000000000003300000000000000540000000000000005000000000000000100000000000000010000000000000061fcffffffffffff030000000000000058fcffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffff18fcffffffffffff000000000000000008fcffffffffffff0000000000000000f8fbffffffffffff0000000000000000e8fbffffffffffff0000000000000000d8fbffffffffffff00000000000000000400000000000000c0fbffffffffffff0000000000000000b0fbffffffffffff00000000000000006f74686572ffffffffffffffffffffff0000000000000000000000000000000000000000000000000100000000000000980000000000000070fbffffffffffffffffffffffffffffffffffffffffffff04020000000000005500000000000000750000000000000006000000000000000100000000000000010000000000000038fbffffffffffff030000000000000030fbffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000fffffffffffffffffffffffffffffffff0faffffffffffff0000000000000000e0faffffffffffff0000000000000000d0faffffffffffff0000000000000000c0faffffffffffff0000000000000000b0faffffffffffff0000000000000000040000000000000098faffffffffffff000000000000000088faffffffffffff0000000000000000636f6e666967757265ffffffffffffff00000000000000000000000000000000000000000000000001000000000000009c0000000000000048faffffffffffffffffffffffffffffffffffffffffffff000000000000000076000000000000009f0000000000000007000000000000000100000000000000010000000000000014faffffffffffff010000000000000008faffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffc8f9ffffffffffff0000000000000000b8f9ffffffffffff0000000000000000a8f9ffffffffffff000000000000000098f9ffffffffffff000000000000000088f9ffffffffffff0000000000000000040000000000000070f9ffffffffffff000000000000000060f9ffffffffffff000000000000000063616c6c6572ffffffffffffffffffff0000000000000000000000000000000000000000000000000100000000000000990000000000000020f9ffffffffffffffffffffffffffffffffffffffffffff0000000000000000a000000000000000c1000000000000000a0000000000000001000000000000000100000000000000e9f8ffffffffffff0300000000000000e0f8ffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffa0f8ffffffffffff000000000000000090f8ffffffffffff000000000000000080f8ffffffffffff000000000000000070f8ffffffffffff000000000000000060f8ffffffffffff00000000000000006d61696e2e6370703a3a63616c6c65722366756e6374696f6e0000000000000001000000000000009900000000000000d8ffffffffffffffe8ffffffffffffff0000000000000000d8ffffffffffffff0000000000000000000000000000000068656c706572ffffffffffffffffffffb0ffffffffffffff0000000000000000010000000000000068656c706572ffffffffffffffffffff88ffffffffffffff00000000000000000a00000000000000b6000000000000006d61696e2e6370703a3a68656c7065722366756e6374696f6e6173742d76323a6370703a313a313a34393065653339303332383939313766346430383038626662336230343861326d61696e2e6370703a3a6f746865722366756e6374696f6e6173742d76323a6370703a313a313a32393665306136373239353239633462333733386662356263396237613835306d61696e2e6370703a3a636f6e6669677572652366756e6374696f6e6173742d76323a6370703a313a313a34376131653862633261343937373637613136383663373533666234386139326d61696e2e6370703a3a63616c6c65722366756e6374696f6e6173742d76323a6370703a313a313a34366465316632616366393235306261363333626463336639633235313033380000000000009900000000000000d8feffffffffffff68656c706572ffffffffffffffffffff00000000000000000000000000000000000000000000000068656c706572ffffffffffffffffffff66756e6374696f6effffffffffffffff050000000500000000000100000000000100000000000000af0000000000000081feffffffffffff9800000000000000a0feffffffffffff6f74686572ffffffffffffffffffffff0000000000000000000000000000000000000000000000006f74686572ffffffffffffffffffffff66756e6374696f6effffffffffffffff060000000600000000000100000000000100000000000000af0000000000000048feffffffffffff9c0000000000000067feffffffffffff636f6e666967757265ffffffffffffff000000000000000000000000000000000000000000000000636f6e666967757265ffffffffffffff66756e6374696f6effffffffffffffff070000000900000000000100000000000100000000000000af0000000000000013feffffffffffff990000000000000032feffffffffffff63616c6c6572ffffffffffffffffffff00000000000000000000000000000000000000000000000063616c6c6572ffffffffffffffffffff66756e6374696f6effffffffffffffff0a0000000a00000000000100000000000100000000000000af00000000000000dbfdffffffffffff6d61696e2e637070ffffffffffffffff6d61696effffffffffffffffffffffff0100000001000000800100000000000010f2ffffffffffff800100000000000040f2ffffffffffff800100000000000070f2ffffffffffff8001000000000000a0f2ffffffffffff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a0f2ffffffffffff000000000000000090f2ffffffffffff000000000000000080f2ffffffffffff0600000000000000d0f2ffffffffffff0000000000000000c0f2ffffffffffff010000000000000088f3ffffffffffff060000000000000048fbffffffffffff0100000000000000f8fcffffffffffff0400000000000000";
+            const CAPTURED_AF35BBE_MAIN_RESOLVED_HEX: &str = "4350504952560000010000006d61696e2e6370703a3a3c6d6f64756c653e236d6f64756c65393231306562373238313134636532313237666333303561633639623362376232353033346361313463653161613565633961333637323834626230626262626d61696e2e6370703a3a68656c7065722366756e6374696f6e6173742d76323a6370703a313a313a3439306565333930333238393931376634643038303862666233623034386132393231306562373238313134636532313237666333303561633639623362376232353033346361313463653161613565633961333637323834626230626262626d61696e2e6370703a3a6f746865722366756e6374696f6e6173742d76323a6370703a313a313a3239366530613637323935323963346233373338666235626339623761383530393231306562373238313134636532313237666333303561633639623362376232353033346361313463653161613565633961333637323834626230626262626d61696e2e6370703a3a636f6e6669677572652366756e6374696f6e6173742d76323a6370703a313a313a3437613165386263326134393737363761313638366337353366623438613932393231306562373238313134636532313237666333303561633639623362376232353033346361313463653161613565633961333637323834626230626262626d61696e2e6370703a3a63616c6c65722366756e6374696f6e6173742d76323a6370703a313a313a3436646531663261636639323530626136333362646333663963323531303338393231306562373238313134636532313237666333303561633639623362376232353033346361313463653161613565633961333637323834626230626262620000000000990000000000000080fdffffffffffff6d61696e2e637070ffffffffffffffff6d61696effffffffffffffffffffffff0000000000000000000000000000000000000000000000003c6d6f64756c653effffffffffffffff6d61696effffffffffffffffffffffff6d6f64756c65ffffffffffffffffffff010000000100000001000100000000000000000000000000000000000000000000000000000000008001000000000000f9fcffffffffffff990000000000000029fdffffffffffff6d61696e2e637070ffffffffffffffff6d61696effffffffffffffffffffffff00000000000000000000000000000000000000000000000068656c706572ffffffffffffffffffff68656c706572ffffffffffffffffffff66756e6374696f6effffffffffffffff050000000500000000000100000000000100000000000000af00000000000000b2fcffffffffffff8001000000000000d1fcffffffffffff980000000000000001fdffffffffffff6d61696e2e637070ffffffffffffffff6d61696effffffffffffffffffffffff0000000000000000000000000000000000000000000000006f74686572ffffffffffffffffffffff6f74686572ffffffffffffffffffffff66756e6374696f6effffffffffffffff060000000600000000000100000000000100000000000000af0000000000000089fcffffffffffff8001000000000000a8fcffffffffffff9c00000000000000d8fcffffffffffff6d61696e2e637070ffffffffffffffff6d61696effffffffffffffffffffffff000000000000000000000000000000000000000000000000636f6e666967757265ffffffffffffff636f6e666967757265ffffffffffffff66756e6374696f6effffffffffffffff070000000900000000000100000000000100000000000000af0000000000000064fcffffffffffff800100000000000083fcffffffffffff9900000000000000b3fcffffffffffff6d61696e2e637070ffffffffffffffff6d61696effffffffffffffffffffffff00000000000000000000000000000000000000000000000063616c6c6572ffffffffffffffffffff63616c6c6572ffffffffffffffffffff66756e6374696f6effffffffffffffff0a0000000a00000000000100000000000100000000000000af000000000000003cfcffffffffffff80010000000000005bfcffffffffffff6d61696e2e6370703a3a3c6d6f64756c653e236d6f64756c656170692e6870703a3a3c6d6f64756c653e236d6f64756c6523696e636c75646520226170692e6870702200000000009200000000000000e9ffffffffffffff6d61696e2e6370703a3a63616c6c65722366756e6374696f6e6d61696e2e6370703a3a68656c7065722366756e6374696f6e00000000000068656c7065722829ffffffffffffffff990000000000000060ffffffffffffff980000000000000069ffffffffffffff01000000000000006d61696e2e637070ffffffffffffffff040000000000000068ffffffffffffff0100000000000000990000000000000068ffffffffffffff990000000000000071ffffffffffffff00000100000000006d61696e2e637070ffffffffffffffff0a0000000000000060ffffffffffffff01000000000000006239363433356230373364363032646364353332633265646431663436386561396439353832323335623662666431303563316639633636663965386139373162393634333562303733643630326463643533326332656464316634363865613964393538323233356236626664313035633166396336366639653861393731393231306562373238313134636532313237666333303561633639623362376232353033346361313463653161613565633961333637323834626230626262626170692e687070ffffffffffffffffff80faffffffffffff050000000000000080feffffffffffff020000000000000010ffffffffffffff00000000000000006d61696e2e637070ffffffffffffffff6d61696effffffffffffffffffffffff8001000000000000e0feffffffffffff800100000000000010ffffffffffffff800100000000000040ffffffffffffff01000000000000006f6bffffffffffffffffffffffffffff000000000000000050ffffffffffffff010000000000000050ffffffffffffff000000000000000040ffffffffffffff0000000000000000";
+
+            {
+                let mut lock = WorktreeCacheBuildLock::open(&layout_v1).unwrap();
+                let guard = lock.acquire().unwrap();
+                let mut db =
+                    IrCacheDb::open_or_create(&layout_v1, IrCacheLimits::default(), &guard).unwrap();
+                let mut v1_snap = db.load_snapshot_v2().unwrap().unwrap();
+                v1_snap.file_deps = vec![("main.cpp".to_string(), "api.hpp".to_string())];
+                v1_snap.unresolved_waiters.clear();
+                v1_snap.files = vec![
+                    CachedFileRow {
+                        rel_path: "api.hpp".to_string(),
+                        partition: "cpp".to_string(),
+                        content_blake3: "7cfb92b2cffead86dca3cb164c8181d0d471d4208d53bcff93ad4b4568601826".to_string(),
+                        body_fp: "7cfb92b2cffead86dca3cb164c8181d0d471d4208d53bcff93ad4b4568601826".to_string(),
+                        file_resolution_fp: "c47648e049fb99974e597113120feac237012c359ddd331b0b3596b9c29e1f29".to_string(),
+                        resolution_fp: "11e3cfcfafce2f886fd8f6d18ec3a5b95839f9c0c6ac7bb9b16b3d23f6e6e05d".to_string(),
+                        resolution_completeness: "complete".to_string(),
+                        parse_status: "ok".to_string(),
+                        parse_error_count: 0,
+                        has_wildcard_import: false,
+                        parsed_payload_blake3: "13fc9dce8174e65021cc26e006a07cc4ab5fef8e689701d8792da6a011653cde".to_string(),
+                        parsed_payload: decode_hex_bytes(CAPTURED_AF35BBE_API_PARSED_HEX),
+                        resolved_payload_blake3: "10d6186e5e54db0100fe302549a2418f31c0d0c52a0b44e69945044684834e44".to_string(),
+                        resolved_payload: decode_hex_bytes(CAPTURED_AF35BBE_API_RESOLVED_HEX),
+                        updated_at_unix: 0,
+                    },
+                    CachedFileRow {
+                        rel_path: "main.cpp".to_string(),
+                        partition: "cpp".to_string(),
+                        content_blake3: "b96435b073d602dcd532c2edd1f468ea9d9582235b6bfd105c1f9c66f9e8a971".to_string(),
+                        body_fp: "b96435b073d602dcd532c2edd1f468ea9d9582235b6bfd105c1f9c66f9e8a971".to_string(),
+                        file_resolution_fp: "22849334c144287352332a5e2d8f8572bda1b015e6cedcc2b433631fd434922b".to_string(),
+                        resolution_fp: "9210eb728114ce2127fc305ac69b3b7b25034ca14ce1aa5ec9a367284bb0bbbb".to_string(),
+                        resolution_completeness: "complete".to_string(),
+                        parse_status: "ok".to_string(),
+                        parse_error_count: 0,
+                        has_wildcard_import: false,
+                        parsed_payload_blake3: "17dabf06f08185ada196773ad785ca146369027bbb177380d7de0111a3ff9cac".to_string(),
+                        parsed_payload: decode_hex_bytes(CAPTURED_AF35BBE_MAIN_PARSED_HEX),
+                        resolved_payload_blake3: "6e80277fef954068f8217872b84bda02ed8c91b3a6a31149b85b50b502f01641".to_string(),
+                        resolved_payload: decode_hex_bytes(CAPTURED_AF35BBE_MAIN_RESOLVED_HEX),
+                        updated_at_unix: 0,
+                    },
+                ];
+                db.write_snapshot_v2(&v1_snap, &guard).unwrap();
+            }
+
+            reset_cpp_thread_parse_stats();
+            {
+                let mut lock = WorktreeCacheBuildLock::open(&layout_v1).unwrap();
+                let guard = lock.acquire().unwrap();
+                let db_chk = IrCacheDb::open_existing(&layout_v1, IrCacheLimits::default(), &guard)
+                    .unwrap()
+                    .unwrap();
+                let snap_chk = db_chk.load_snapshot_v2().unwrap().unwrap();
+                let err_chk = IrCache::validate_and_hydrate_snapshot(snap_chk, IrCacheLimits::default())
+                    .expect_err("expected v1 hydration error");
+                assert!(
+                    matches!(err_chk, IrCacheError::IncompatiblePartition(_)),
+                    "unexpected v1 hydration error: {err_chk:?}"
+                );
+                drop(db_chk);
+                let (hyd_v1, _, out_v1, rst_v1) = IrCache::load_and_hydrate(
+                    &layout_v1,
+                    &guard,
+                    &compat_v1,
+                    IrCacheLimits::default(),
+                    CachePolicy::Enabled,
+                )
+                .unwrap();
+                assert_eq!(out_v1, CacheLoadOutcome::IncompatibleReset);
+                assert_eq!(rst_v1, 1);
+                assert!(hyd_v1.is_none());
+                assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+            }
+
+            // Republish under v2 (with a benign comment change to trigger cache write) and verify legacy prohibited R01-C + R04 edges are NOT present
+            let mut v2_main = v1_main_cpp.to_vec();
+            v2_main.extend_from_slice(b"// v2\n");
+            fs::write(ws_v1.join("main.cpp"), &v2_main).unwrap();
+            let p_rebuilt = GraphPublisher::publish_worktree_with_full_options(
+                &ws_v1,
+                &graphs_v1,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions {
+                    enabled_langs_mask: LANG_MASK_CPP,
+                    ..ScanOptions::default()
+                },
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(p_rebuilt.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            reset_cpp_thread_parse_stats();
+            let mut lock = WorktreeCacheBuildLock::open(&layout_v1).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_v2, _, out_v2, _) = IrCache::load_and_hydrate(
+                &layout_v1,
+                &guard,
+                &compat_v1,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_v2, CacheLoadOutcome::Hit);
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+            let g_v2 = hyd_v2.unwrap();
+            assert!(!g_v2.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+        }
+
+        // 1. Corrupt CPPIRV v2 payload (digest mismatch AND validly rehashed truncated rkyv body) -> CorruptReset with 0 C++ parses
         {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
@@ -7300,9 +7515,36 @@ mod cpp_cache_tests {
             assert!(hyd_corrupt.is_none());
             assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
         }
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let mut bad_trunc = orig_snap.clone();
+            bad_trunc.files[0].parsed_payload.truncate(20);
+            rehash_cpp_file_entry(&mut bad_trunc.files[0]);
+            db.write_snapshot_v2(&bad_trunc, &guard).unwrap();
+        }
+        reset_cpp_thread_parse_stats();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_trunc, _, out_trunc, rst_trunc) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_trunc, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst_trunc, 1);
+            assert!(hyd_trunc.is_none());
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+        }
 
-        // 2. Old (0) and future (99) CPPIRV format_ver -> IncompatibleReset with 0 C++ parses
-        for bad_ver in [0u32, 99u32] {
+        // 2. Synthetic old (0, 1) and future (3, 99) CPPIRV format_ver -> IncompatibleReset with 0 C++ parses
+        for bad_ver in [0u32, 1u32, 3u32, 99u32] {
             {
                 let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
                 let guard = lock.acquire().unwrap();
@@ -7333,15 +7575,15 @@ mod cpp_cache_tests {
             assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
         }
 
-        // 3. Mixed CPPIRV version rows (v1 + v99) -> CorruptReset with 0 C++ parses
+        // 3a. Cross-file mixed CPPIRV version rows (v1 + v2) -> strictly CorruptReset with 0 C++ parses
         {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let mut db =
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
             let mut mixed = orig_snap.clone();
-            mixed.files[0].parsed_payload[8..12].copy_from_slice(&99u32.to_le_bytes());
-            mixed.files[0].resolved_payload[8..12].copy_from_slice(&99u32.to_le_bytes());
+            mixed.files[0].parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+            mixed.files[0].resolved_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
             rehash_cpp_file_entry(&mut mixed.files[0]);
             db.write_snapshot_v2(&mixed, &guard).unwrap();
         }
@@ -7349,7 +7591,7 @@ mod cpp_cache_tests {
         {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
-            let (hyd_mix, _, out_mix, _) = IrCache::load_and_hydrate(
+            let (hyd_mix, _, out_mix, rst_mix) = IrCache::load_and_hydrate(
                 &layout,
                 &guard,
                 &compat,
@@ -7357,11 +7599,38 @@ mod cpp_cache_tests {
                 CachePolicy::Enabled,
             )
             .unwrap();
-            assert!(matches!(
-                out_mix,
-                CacheLoadOutcome::CorruptReset | CacheLoadOutcome::IncompatibleReset
-            ));
+            assert_eq!(out_mix, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst_mix, 1);
             assert!(hyd_mix.is_none());
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
+        }
+
+        // 3b. Same-file mixed CPPIRV version (parsed v1, resolved v2) -> strictly CorruptReset with 0 C++ parses
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let mut mixed = orig_snap.clone();
+            mixed.files[0].parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+            rehash_cpp_file_entry(&mut mixed.files[0]);
+            db.write_snapshot_v2(&mixed, &guard).unwrap();
+        }
+        reset_cpp_thread_parse_stats();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_mix2, _, out_mix2, rst_mix2) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out_mix2, CacheLoadOutcome::CorruptReset);
+            assert_eq!(rst_mix2, 1);
+            assert!(hyd_mix2.is_none());
             assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
         }
 
@@ -7418,11 +7687,245 @@ mod cpp_cache_tests {
                 .unwrap()
                 .unwrap();
             let snap_mix = db_mix.load_snapshot_v2().unwrap().unwrap();
-            assert_eq!(snap_mix.files.iter().filter(|f| f.partition == "c").count(), 2);
-            assert_eq!(snap_mix.files.iter().filter(|f| f.partition == "cpp").count(), 2);
+            let c_rows: Vec<_> = snap_mix.files.iter().filter(|f| f.partition == "c").collect();
+            let cpp_rows: Vec<_> = snap_mix.files.iter().filter(|f| f.partition == "cpp").collect();
+            assert_eq!(c_rows.len(), 2);
+            assert_eq!(cpp_rows.len(), 2);
+            for r in c_rows {
+                assert_eq!(&r.parsed_payload[0..8], b"CIRV\0\0\0\0");
+                assert_eq!(u32::from_le_bytes(r.parsed_payload[8..12].try_into().unwrap()), 3);
+            }
+            for r in cpp_rows {
+                assert_eq!(&r.parsed_payload[0..8], b"CPPIRV\0\0");
+                assert_eq!(u32::from_le_bytes(r.parsed_payload[8..12].try_into().unwrap()), 2);
+            }
             let cold_mix = WorkspaceGraphBuilder::build_full_from_dir(&ws_mix).unwrap();
             assert_eq!(hyd_mix.unwrap().graph(), cold_mix.graph());
         }
+    }
+
+    #[test]
+    fn cpp_c14_five_way_equivalence_all_seven_families() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_c14");
+        let graphs = tmp.path().join("graphs_c14");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+
+        let api_hpp = b"#ifndef API_SAFE_HPP\n#define API_SAFE_HPP\nnamespace ns {\nint svc(int x);\ninline int hdr_fn(int x) { return x + 1; }\ninline int hdr_call() { return hdr_fn(1); }\n}\nstruct Base { int run(int x) { return leaf(x); } int leaf(int x) { return x; } };\n#endif\n";
+        let prov_cpp = b"#include \"api.hpp\"\nnamespace ns { int svc(int x) { return x + 2; } }\n";
+        let main_cpp = b"#include \"api.hpp\"\nnamespace { int anon_fn(int x) { return x; } }\nint run() { return ns::svc(1) + ns::hdr_call() + anon_fn(2); }\n";
+
+        fs::write(ws.join("api.hpp"), api_hpp).unwrap();
+        fs::write(ws.join("prov.cpp"), prov_cpp).unwrap();
+        fs::write(ws.join("main.cpp"), main_cpp).unwrap();
+
+        let assert_5way = |ws_dir: &Path,
+                           graphs_dir: &Path,
+                           inc_builder: &mut WorkspaceGraphBuilder,
+                           hyd_builder: &mut WorkspaceGraphBuilder,
+                           updated: &BTreeMap<String, Vec<u8>>,
+                           removed: &BTreeSet<String>| {
+            let cold = WorkspaceGraphBuilder::build_full_from_dir(ws_dir).unwrap();
+            inc_builder
+                .apply_changes(updated, removed, &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            hyd_builder
+                .apply_changes(updated, removed, &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
+            assert_eq!(inc_builder.graph(), cold.graph(), "Incremental != Cold");
+            assert_eq!(hyd_builder.graph(), cold.graph(), "Hydrated+Mutation != Cold");
+
+            let _ = GraphPublisher::publish_worktree_with_full_options(
+                ws_dir,
+                graphs_dir,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions {
+                    enabled_langs_mask: LANG_MASK_CPP,
+                    ..ScanOptions::default()
+                },
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            let layout = GraphPublisher::layout_for_worktree(ws_dir, graphs_dir).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(
+                layout.worktree_id.clone(),
+                LANG_MASK_CPP,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (hyd_opt, _, out, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out, CacheLoadOutcome::Hit);
+            let fresh_hyd = hyd_opt.unwrap();
+            assert_eq!(fresh_hyd.graph(), cold.graph(), "Fresh Hydrated != Cold");
+        };
+
+        let _ = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: LANG_MASK_CPP,
+                ..ScanOptions::default()
+            },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        )
+        .unwrap();
+        let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+        let compat = IrCacheCompatKey::current_for_worktree(
+            layout.worktree_id.clone(),
+            LANG_MASK_CPP,
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let mut inc_b = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        let mut hyd_b = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let (h, _, out, _) = IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert_eq!(out, CacheLoadOutcome::Hit);
+            h.unwrap()
+        };
+        assert_eq!(inc_b.graph(), hyd_b.graph());
+
+        // Family 1 & 3 & 4 & 5: overload injection (BEFORE #include) + virtuality + anon-ns + header-context
+        let main_neg = b"namespace ns { int hdr_fn(double); }\n#include \"api.hpp\"\nint run() { return ns::svc(1) + ns::hdr_call(); }\n";
+        fs::write(ws.join("main.cpp"), main_neg).unwrap();
+        assert_5way(
+            &ws,
+            &graphs,
+            &mut inc_b,
+            &mut hyd_b,
+            &BTreeMap::from([("main.cpp".to_string(), main_neg.to_vec())]),
+            &BTreeSet::new(),
+        );
+        assert!(!hyd_b.graph().edges.iter().any(|e| e.src == "api.hpp::ns.hdr_call#function"));
+
+        // Family 2 & 6: provider taint + R01-A lexical keyword/guard collision
+        let prov_taint = b"#include \"api.hpp\"\n#define svc other\nnamespace ns { int svc(int x) { return x + 2; } }\n";
+        let api_guard_col = b"#ifndef return\n#define return\nnamespace ns { int svc(int x); }\nstruct Base { virtual int run(int x) { return leaf(x); } int leaf(int x) { return x; } };\n#endif\n";
+        fs::write(ws.join("prov.cpp"), prov_taint).unwrap();
+        fs::write(ws.join("api.hpp"), api_guard_col).unwrap();
+        assert_5way(
+            &ws,
+            &graphs,
+            &mut inc_b,
+            &mut hyd_b,
+            &BTreeMap::from([
+                ("prov.cpp".to_string(), prov_taint.to_vec()),
+                ("api.hpp".to_string(), api_guard_col.to_vec()),
+            ]),
+            &BTreeSet::new(),
+        );
+        assert!(!hyd_b.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+        // Family 7: rejected competing header add -> remove, plus restore clean positive
+        fs::write(ws.join("api.hpp"), api_hpp).unwrap();
+        fs::write(ws.join("prov.cpp"), prov_cpp).unwrap();
+        fs::write(ws.join("main.cpp"), main_cpp).unwrap();
+        let rej_hdr = b"\xEF\xBB\xBFint bad(int x);\n";
+        fs::write(ws.join("sub/api.hpp"), rej_hdr).unwrap();
+        assert_5way(
+            &ws,
+            &graphs,
+            &mut inc_b,
+            &mut hyd_b,
+            &BTreeMap::from([
+                ("api.hpp".to_string(), api_hpp.to_vec()),
+                ("prov.cpp".to_string(), prov_cpp.to_vec()),
+                ("main.cpp".to_string(), main_cpp.to_vec()),
+                ("sub/api.hpp".to_string(), rej_hdr.to_vec()),
+            ]),
+            &BTreeSet::new(),
+        );
+        assert!(!hyd_b.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+        fs::remove_file(ws.join("sub/api.hpp")).unwrap();
+        assert_5way(
+            &ws,
+            &graphs,
+            &mut inc_b,
+            &mut hyd_b,
+            &BTreeMap::new(),
+            &BTreeSet::from(["sub/api.hpp".to_string()]),
+        );
+        assert!(hyd_b.graph().edges.iter().any(|e| {
+            e.src == "main.cpp::run#function"
+                && e.dst == "prov.cpp::ns.svc#function"
+                && e.relation == RelationKind::Calls
+        }));
+
+        // Extra transitions: R03-B effective internal linkage + R01-B duplicate guard + header remove/re-add
+        let prov_static = b"#include \"api.hpp\"\nnamespace ns { static int svc(int x); int svc(int x) { return x + 2; } }\n";
+        let dup_hpp = b"#ifndef API_SAFE_HPP\n#define API_SAFE_HPP\nint extra_fn();\n#endif\n";
+        let main_dup = b"#include \"api.hpp\"\n#include \"dup.hpp\"\nint run() { return ns::svc(1); }\n";
+        fs::write(ws.join("prov.cpp"), prov_static).unwrap();
+        fs::write(ws.join("dup.hpp"), dup_hpp).unwrap();
+        fs::write(ws.join("main.cpp"), main_dup).unwrap();
+        assert_5way(
+            &ws,
+            &graphs,
+            &mut inc_b,
+            &mut hyd_b,
+            &BTreeMap::from([
+                ("prov.cpp".to_string(), prov_static.to_vec()),
+                ("dup.hpp".to_string(), dup_hpp.to_vec()),
+                ("main.cpp".to_string(), main_dup.to_vec()),
+            ]),
+            &BTreeSet::new(),
+        );
+        assert!(!hyd_b.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+        fs::remove_file(ws.join("dup.hpp")).unwrap();
+        fs::remove_file(ws.join("api.hpp")).unwrap();
+        fs::write(ws.join("prov.cpp"), prov_cpp).unwrap();
+        fs::write(ws.join("main.cpp"), main_cpp).unwrap();
+        assert_5way(
+            &ws,
+            &graphs,
+            &mut inc_b,
+            &mut hyd_b,
+            &BTreeMap::from([
+                ("prov.cpp".to_string(), prov_cpp.to_vec()),
+                ("main.cpp".to_string(), main_cpp.to_vec()),
+            ]),
+            &BTreeSet::from(["dup.hpp".to_string(), "api.hpp".to_string()]),
+        );
+        assert!(!hyd_b.graph().edges.iter().any(|e| e.relation == RelationKind::ImportsFrom));
+
+        fs::write(ws.join("api.hpp"), api_hpp).unwrap();
+        assert_5way(
+            &ws,
+            &graphs,
+            &mut inc_b,
+            &mut hyd_b,
+            &BTreeMap::from([("api.hpp".to_string(), api_hpp.to_vec())]),
+            &BTreeSet::new(),
+        );
+        assert!(hyd_b.graph().edges.iter().any(|e| {
+            e.src == "main.cpp::run#function"
+                && e.dst == "prov.cpp::ns.svc#function"
+                && e.relation == RelationKind::Calls
+        }));
     }
 
     #[test]
@@ -7550,6 +8053,7 @@ mod cpp_cache_tests {
             cold_b.graph(),
             false,
         );
+        reset_cpp_thread_parse_stats();
         let mut hyd_b = {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
@@ -7562,6 +8066,7 @@ mod cpp_cache_tests {
             )
             .unwrap();
             assert_eq!(out_b, CacheLoadOutcome::Hit);
+            assert_eq!(cpp_thread_parse_stats().file_parse_calls, 0);
             let b = b.unwrap();
             assert!(b.graph().files.is_empty());
             assert!(b.graph().nodes.is_empty());

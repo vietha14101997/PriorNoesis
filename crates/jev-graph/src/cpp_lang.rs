@@ -404,6 +404,12 @@ pub enum CppTopLevelItem {
     UsingDecl(CppUsingDeclInfo),
     NsAlias(CppNsAliasInfo),
     NonFuncDecl(CppNonFuncDeclInfo),
+    NamespaceDecl {
+        ns_scope: Vec<String>,
+        name: String,
+        start_byte: usize,
+        is_conditional: bool,
+    },
     InlineNamespace {
         ns_scope: Vec<String>,
         start_byte: usize,
@@ -453,6 +459,7 @@ pub struct CppCallSite {
     pub is_global_qualified: bool,
     pub callee_name: Option<String>,
     pub args: Vec<CppCallArg>,
+    pub enclosing_call_targets: Vec<String>,
     pub line: u32,
     pub start_byte: usize,
     pub shadowed_by_local: bool,
@@ -1077,19 +1084,21 @@ fn collect_referenced_idents(
     source: &[u8],
     guard_macro: Option<&str>,
 ) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut guard_ifdef_id: Option<usize> = None;
-    let mut guard_def_id: Option<usize> = None;
+    let mut excluded_spans: Vec<(usize, usize)> = Vec::new();
     if guard_macro.is_some() {
         let mut cur = root.walk();
         for ch in root.children(&mut cur) {
             if ch.kind() == "preproc_ifdef" {
-                guard_ifdef_id = Some(ch.id());
+                if let Some(name_n) = ch.child_by_field_name("name") {
+                    excluded_spans.push((name_n.start_byte(), name_n.end_byte()));
+                }
                 let mut bcur = ch.walk();
                 let name_id = ch.child_by_field_name("name").map(|n| n.id());
                 for bch in ch.named_children(&mut bcur) {
                     if Some(bch.id()) != name_id && bch.kind() == "preproc_def" {
-                        guard_def_id = Some(bch.id());
+                        if let Some(def_n) = bch.child_by_field_name("name") {
+                            excluded_spans.push((def_n.start_byte(), def_n.end_byte()));
+                        }
                         break;
                     }
                 }
@@ -1097,36 +1106,7 @@ fn collect_referenced_idents(
             }
         }
     }
-
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        let k = n.kind();
-        if matches!(
-            k,
-            "comment" | "string_literal" | "raw_string_literal" | "char_literal" | "system_lib_string"
-        ) {
-            continue;
-        }
-        if matches!(
-            k,
-            "identifier" | "type_identifier" | "field_identifier" | "namespace_identifier"
-        ) {
-            let p_id = n.parent().map(|p| p.id());
-            if (p_id.is_some() && p_id == guard_ifdef_id) || (p_id.is_some() && p_id == guard_def_id) {
-                continue;
-            }
-            let txt = node_text(n, source).trim();
-            if !txt.is_empty() {
-                out.insert(txt.to_string());
-            }
-            continue;
-        }
-        let mut cur = n.walk();
-        for ch in n.children(&mut cur) {
-            stack.push(ch);
-        }
-    }
-    out
+    crate::cc_preproc::collect_cpp_lexical_idents(source, &excluded_spans)
 }
 
 #[derive(Clone)]
@@ -1171,6 +1151,41 @@ struct PendingCppSym {
     item_idx: Option<usize>,
     is_class_item: bool,
     is_alias_item: bool,
+}
+
+fn is_function_pointer_or_wrapped_declarator(node: Node<'_>) -> bool {
+    let mut cur = node;
+    let mut saw_ptr_ref_or_paren = false;
+    loop {
+        match cur.kind() {
+            "function_declarator" => {
+                if saw_ptr_ref_or_paren {
+                    return true;
+                }
+                if let Some(inner) = cur.child_by_field_name("declarator") {
+                    if matches!(
+                        inner.kind(),
+                        "parenthesized_declarator" | "pointer_declarator" | "reference_declarator"
+                    ) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            "pointer_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+                saw_ptr_ref_or_paren = true;
+                let Some(next_n) = cur.child_by_field_name("declarator").or_else(|| {
+                    let mut c = cur.walk();
+                    let found = cur.named_children(&mut c).next();
+                    found
+                }) else {
+                    return false;
+                };
+                cur = next_n;
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn find_func_declarator(node: Node<'_>) -> Option<Node<'_>> {
@@ -1551,6 +1566,12 @@ impl<'a> ExtractCtx<'a> {
                             next_ns.push(seg);
                         } else {
                             for seg in raw_n.split("::").map(str::trim).filter(|s| !s.is_empty()) {
+                                self.items.push(CppTopLevelItem::NamespaceDecl {
+                                    ns_scope: next_ns.clone(),
+                                    name: seg.to_string(),
+                                    start_byte: ch.start_byte(),
+                                    is_conditional,
+                                });
                                 next_ns.push(seg.to_string());
                             }
                         }
@@ -1989,8 +2010,11 @@ impl<'a> ExtractCtx<'a> {
                         }
                     }
                     "field_declaration" => {
-                        if let Some(d) = m.child_by_field_name("declarator") {
-                            if find_func_declarator(d).is_none() {
+                        let mut fcur = m.walk();
+                        for d in m.children_by_field_name("declarator", &mut fcur) {
+                            if find_func_declarator(d).is_none()
+                                || is_function_pointer_or_wrapped_declarator(d)
+                            {
                                 if let Some(id_name) = extract_leaf_ident(d, self.source) {
                                     data_member_names.insert(id_name);
                                 }
@@ -2290,9 +2314,11 @@ impl<'a> ExtractCtx<'a> {
                 }
             }
             let mut scopes = vec![params_scope];
+            let mut enclosing_calls = Vec::new();
             self.collect_calls_in_block(
                 body,
                 &mut scopes,
+                &mut enclosing_calls,
                 minted_ck.as_deref(),
                 &eff_ns,
                 &eff_class_chain,
@@ -2344,67 +2370,139 @@ impl<'a> ExtractCtx<'a> {
             }
         }
 
-        let Some(declarator) = node.child_by_field_name("declarator") else {
-            return;
-        };
-        let actual_decl = if declarator.kind() == "init_declarator" {
-            declarator.child_by_field_name("declarator").unwrap_or(declarator)
-        } else {
-            declarator
-        };
-
-        if find_func_declarator(actual_decl).is_some() {
-            let (leaf_opt, sig, is_static, is_inline, extra_flag) =
-                extract_func_sig_and_name(node, actual_decl, self.source);
-            let Some(leaf) = leaf_opt else {
-                return;
-            };
-            let raw_leaf = node_text(leaf, self.source).trim();
-            if raw_leaf.is_empty() {
-                return;
+        let mut dcur = node.walk();
+        let declarators: Vec<Node<'a>> = node.children_by_field_name("declarator", &mut dcur).collect();
+        if declarators.is_empty() {
+            // Forward-declared class/struct/union (`class Foo;` / `struct Foo;`) without body
+            let mut fcur = node.walk();
+            for ch in node.children(&mut fcur) {
+                if matches!(
+                    ch.kind(),
+                    "struct_specifier" | "class_specifier" | "union_specifier"
+                ) && ch.child_by_field_name("body").is_none()
+                {
+                    if let Some(name_n) = ch.child_by_field_name("name") {
+                        let raw_name = node_text(name_n, self.source).trim();
+                        if !raw_name.is_empty() && !raw_name.contains('<') && !raw_name.contains("::") {
+                            let container = format_container(ns_scope, class_chain);
+                            let qn = match &container {
+                                Some(c) => format!("{c}.{raw_name}"),
+                                None => raw_name.to_string(),
+                            };
+                            let sym_kind = if ch.kind() == "class_specifier" {
+                                "class"
+                            } else if ch.kind() == "union_specifier" {
+                                "union"
+                            } else {
+                                "struct"
+                            };
+                            let ck = SymbolKey {
+                                rel_path: self.rel_path.to_string(),
+                                container: container.clone(),
+                                name: raw_name.to_string(),
+                                kind: sym_kind.to_string(),
+                                sig_hash: None,
+                            }
+                            .to_canonical_string();
+                            let _ = qn;
+                            self.items.push(CppTopLevelItem::Class(CppClassInfo {
+                                ns_scope: ns_scope.to_vec(),
+                                owner_class_chain: class_chain.to_vec(),
+                                name: raw_name.to_string(),
+                                container_str: container,
+                                canonical_key: ck,
+                                is_struct: sym_kind != "class",
+                                is_union: sym_kind == "union",
+                                has_body: false,
+                                is_template,
+                                is_internal_linkage,
+                                is_conditional,
+                                has_parse_error: has_syntax_error_subtree_or_scope(ch),
+                                has_unsupported_base: false,
+                                has_friend_decl: false,
+                                has_using_member_decl: false,
+                                start_byte: node.start_byte(),
+                                line: node.start_position().row as u32 + 1,
+                                bases: Vec::new(),
+                                data_member_names: BTreeSet::new(),
+                                nested_type_names: BTreeSet::new(),
+                                operator_names: BTreeSet::new(),
+                            }));
+                        }
+                    }
+                }
             }
-            let is_operator = leaf.kind() == "operator_name" || raw_leaf.starts_with("operator");
-            let (_, qual_segs, base_name) = parse_qualified_parts(raw_leaf);
-            let is_destructor = leaf.kind() == "destructor_name" || base_name.starts_with('~');
-            let is_method = in_class_is_struct.is_some() || !qual_segs.is_empty();
-            let is_internal = is_internal_linkage || (is_static && !is_method);
-            let has_err = has_syntax_error_subtree_or_scope(node);
+            return;
+        }
 
-            self.items.push(CppTopLevelItem::FuncDecl(CppFuncDeclInfo {
-                ns_scope: ns_scope.to_vec(),
-                owner_class_chain: class_chain.to_vec(),
-                name: base_name,
-                is_method,
-                is_static,
-                is_inline,
-                is_extern_c,
-                is_virtual: extra_flag || is_pure_virtual,
-                is_override: false,
-                is_final: false,
-                is_pure_virtual,
-                is_defaulted,
-                is_deleted,
-                is_template,
-                is_internal_linkage: is_internal,
-                is_operator_or_special: is_operator || is_destructor,
-                has_unsupported_attr: extra_flag,
-                access: current_access,
-                sig,
-                start_byte: node.start_byte(),
-                line: node.start_position().row as u32 + 1,
-                is_conditional,
-                has_parse_error: has_err,
-            }));
-        } else if in_class_is_struct.is_none() {
-            if let Some(id_name) = extract_leaf_ident(actual_decl, self.source) {
-                let var_ty = extract_var_type(node, actual_decl, self.source);
-                self.items.push(CppTopLevelItem::NonFuncDecl(CppNonFuncDeclInfo {
+        for declarator in declarators {
+            let actual_decl = if declarator.kind() == "init_declarator" {
+                declarator.child_by_field_name("declarator").unwrap_or(declarator)
+            } else {
+                declarator
+            };
+
+            if find_func_declarator(actual_decl).is_some()
+                && !is_function_pointer_or_wrapped_declarator(actual_decl)
+            {
+                let (leaf_opt, sig, is_static, is_inline, extra_flag) =
+                    extract_func_sig_and_name(node, actual_decl, self.source);
+                let Some(leaf) = leaf_opt else {
+                    continue;
+                };
+                let raw_leaf = node_text(leaf, self.source).trim();
+                if raw_leaf.is_empty() {
+                    continue;
+                }
+                let is_operator = leaf.kind() == "operator_name" || raw_leaf.starts_with("operator");
+                let (_, qual_segs, base_name) = parse_qualified_parts(raw_leaf);
+                let is_destructor = leaf.kind() == "destructor_name" || base_name.starts_with('~');
+                let is_method = in_class_is_struct.is_some() || !qual_segs.is_empty();
+                let is_internal = is_internal_linkage || (is_static && !is_method);
+                let has_err = has_syntax_error_subtree_or_scope(node);
+
+                self.items.push(CppTopLevelItem::FuncDecl(CppFuncDeclInfo {
                     ns_scope: ns_scope.to_vec(),
-                    name: id_name,
-                    var_type: var_ty,
+                    owner_class_chain: class_chain.to_vec(),
+                    name: base_name,
+                    is_method,
+                    is_static,
+                    is_inline,
+                    is_extern_c,
+                    is_virtual: extra_flag || is_pure_virtual,
+                    is_override: false,
+                    is_final: false,
+                    is_pure_virtual,
+                    is_defaulted,
+                    is_deleted,
+                    is_template,
+                    is_internal_linkage: is_internal,
+                    is_operator_or_special: is_operator || is_destructor,
+                    has_unsupported_attr: extra_flag,
+                    access: current_access,
+                    sig,
                     start_byte: node.start_byte(),
+                    line: node.start_position().row as u32 + 1,
                     is_conditional,
+                    has_parse_error: has_err,
                 }));
+            } else if in_class_is_struct.is_none() {
+                if let Some(id_name) = extract_leaf_ident(actual_decl, self.source) {
+                    let var_ty = if is_function_pointer_or_wrapped_declarator(actual_decl)
+                        || find_func_declarator(actual_decl).is_some()
+                    {
+                        CppType::Unsupported
+                    } else {
+                        extract_var_type(node, actual_decl, self.source)
+                    };
+                    self.items.push(CppTopLevelItem::NonFuncDecl(CppNonFuncDeclInfo {
+                        ns_scope: ns_scope.to_vec(),
+                        name: id_name,
+                        var_type: var_ty,
+                        start_byte: node.start_byte(),
+                        is_conditional,
+                    }));
+                }
             }
         }
     }
@@ -2414,6 +2512,7 @@ impl<'a> ExtractCtx<'a> {
         &mut self,
         node: Node<'_>,
         scopes: &mut Vec<LocalScope>,
+        enclosing_calls: &mut Vec<String>,
         enclosing_ck: Option<&str>,
         enclosing_ns: &[String],
         enclosing_class_chain: &[String],
@@ -2435,6 +2534,7 @@ impl<'a> ExtractCtx<'a> {
                 self.collect_calls_in_block(
                     ch,
                     scopes,
+                    enclosing_calls,
                     enclosing_ck,
                     enclosing_ns,
                     enclosing_class_chain,
@@ -2449,45 +2549,134 @@ impl<'a> ExtractCtx<'a> {
             return;
         }
 
-        if kind == "declaration" {
-            if let Some(d) = node.child_by_field_name("declarator") {
-                let (actual_d, init_val) = if d.kind() == "init_declarator" {
-                    (
-                        d.child_by_field_name("declarator").unwrap_or(d),
-                        d.child_by_field_name("value"),
-                    )
-                } else {
-                    (d, None)
-                };
-                if let Some(id_name) = extract_leaf_ident(actual_d, self.source) {
-                    let var_ty = extract_var_type(node, actual_d, self.source);
-                    if let Some(top) = scopes.last_mut() {
-                        top.vars.insert(id_name.clone(), var_ty);
-                        top.non_func_shadow.insert(id_name);
+        // CPP-R01-C: body-local preprocessor directives propagate TU-wide
+        match kind {
+            "preproc_def" | "preproc_function_def" => {
+                self.has_unsupported_preproc = true;
+                if let Some(nn) = node.child_by_field_name("name") {
+                    let m = node_text(nn, self.source).trim().to_string();
+                    if !m.is_empty() {
+                        self.defined_macros.insert(m);
                     }
                 }
-                if let Some(val_n) = init_val {
-                    self.collect_calls_in_block(
-                        val_n,
-                        scopes,
-                        enclosing_ck,
-                        enclosing_ns,
-                        enclosing_class_chain,
-                        enclosing_is_const_method,
-                        enclosing_is_static_method,
-                        enclosing_is_internal_linkage,
-                        enclosing_has_parse_error,
-                        enclosing_is_conditional,
-                    );
+                self.items.push(CppTopLevelItem::UnsupportedPreprocOrStmt {
+                    start_byte: node.start_byte(),
+                    kind: kind.to_string(),
+                });
+                return;
+            }
+            "preproc_call" => {
+                self.has_unsupported_preproc = true;
+                let dir = node
+                    .child_by_field_name("directive")
+                    .map(|n| node_text(n, self.source))
+                    .unwrap_or("");
+                let arg = node
+                    .child_by_field_name("argument")
+                    .map(|n| node_text(n, self.source))
+                    .unwrap_or("");
+                if dir.trim() == "#undef" {
+                    let m = arg.trim().to_string();
+                    if !m.is_empty() {
+                        self.undefd_macros.insert(m);
+                    }
+                }
+                self.items.push(CppTopLevelItem::UnsupportedPreprocOrStmt {
+                    start_byte: node.start_byte(),
+                    kind: kind.to_string(),
+                });
+                return;
+            }
+            "preproc_include" => {
+                self.has_unsupported_preproc = true;
+                self.items.push(CppTopLevelItem::UnsupportedPreprocOrStmt {
+                    start_byte: node.start_byte(),
+                    kind: kind.to_string(),
+                });
+                return;
+            }
+            "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef"
+            | "preproc_else" => {
+                self.has_unsupported_preproc = true;
+                collect_conditional_idents_in_subtree(node, self.source, &mut self.conditional_idents);
+                self.items.push(CppTopLevelItem::UnsupportedPreprocOrStmt {
+                    start_byte: node.start_byte(),
+                    kind: kind.to_string(),
+                });
+            }
+            "using_directive" => {
+                self.has_unsupported_preproc = true;
+                return;
+            }
+            "using_declaration" | "namespace_alias_definition" | "type_definition"
+            | "alias_declaration" => {
+                if let Some(id_n) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("declarator"))
+                {
+                    if let Some(id) = extract_leaf_ident(id_n, self.source) {
+                        if let Some(top) = scopes.last_mut() {
+                            top.non_func_shadow.insert(id);
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // CPP-R02-A: process ALL declarators in source order with point-of-declaration semantics
+        if kind == "declaration" {
+            let mut dcur = node.walk();
+            let decls: Vec<Node<'_>> = node.children_by_field_name("declarator", &mut dcur).collect();
+            if !decls.is_empty() {
+                for d in decls {
+                    let (actual_d, init_val) = if d.kind() == "init_declarator" {
+                        (
+                            d.child_by_field_name("declarator").unwrap_or(d),
+                            d.child_by_field_name("value"),
+                        )
+                    } else {
+                        (d, None)
+                    };
+                    if let Some(id_name) = extract_leaf_ident(actual_d, self.source) {
+                        let var_ty = if is_function_pointer_or_wrapped_declarator(actual_d)
+                            || find_func_declarator(actual_d).is_some()
+                        {
+                            CppType::Unsupported
+                        } else {
+                            extract_var_type(node, actual_d, self.source)
+                        };
+                        if let Some(top) = scopes.last_mut() {
+                            top.vars.insert(id_name.clone(), var_ty);
+                            top.non_func_shadow.insert(id_name);
+                        }
+                    }
+                    if let Some(val_n) = init_val {
+                        self.collect_calls_in_block(
+                            val_n,
+                            scopes,
+                            enclosing_calls,
+                            enclosing_ck,
+                            enclosing_ns,
+                            enclosing_class_chain,
+                            enclosing_is_const_method,
+                            enclosing_is_static_method,
+                            enclosing_is_internal_linkage,
+                            enclosing_has_parse_error,
+                            enclosing_is_conditional,
+                        );
+                    }
                 }
                 return;
             }
         }
 
         if kind == "call_expression" {
-            self.record_call_site(
+            let pushed_callee = self.record_call_site(
                 node,
                 scopes,
+                enclosing_calls,
                 enclosing_ck,
                 enclosing_ns,
                 enclosing_class_chain,
@@ -2497,6 +2686,28 @@ impl<'a> ExtractCtx<'a> {
                 enclosing_has_parse_error,
                 enclosing_is_conditional,
             );
+            if let Some(arg_list) = node.child_by_field_name("arguments") {
+                if let Some(ref c) = pushed_callee {
+                    enclosing_calls.push(c.clone());
+                }
+                self.collect_calls_in_block(
+                    arg_list,
+                    scopes,
+                    enclosing_calls,
+                    enclosing_ck,
+                    enclosing_ns,
+                    enclosing_class_chain,
+                    enclosing_is_const_method,
+                    enclosing_is_static_method,
+                    enclosing_is_internal_linkage,
+                    enclosing_has_parse_error,
+                    enclosing_is_conditional,
+                );
+                if pushed_callee.is_some() {
+                    enclosing_calls.pop();
+                }
+            }
+            return;
         }
 
         let is_cond = enclosing_is_conditional
@@ -2509,6 +2720,7 @@ impl<'a> ExtractCtx<'a> {
             self.collect_calls_in_block(
                 ch,
                 scopes,
+                enclosing_calls,
                 enclosing_ck,
                 enclosing_ns,
                 enclosing_class_chain,
@@ -2526,6 +2738,7 @@ impl<'a> ExtractCtx<'a> {
         &mut self,
         call_node: Node<'_>,
         scopes: &[LocalScope],
+        enclosing_calls: &[String],
         enclosing_ck: Option<&str>,
         enclosing_ns: &[String],
         enclosing_class_chain: &[String],
@@ -2534,10 +2747,8 @@ impl<'a> ExtractCtx<'a> {
         enclosing_is_internal_linkage: bool,
         enclosing_has_parse_error: bool,
         enclosing_is_conditional: bool,
-    ) {
-        let Some(func_node) = call_node.child_by_field_name("function") else {
-            return;
-        };
+    ) -> Option<String> {
+        let func_node = call_node.child_by_field_name("function")?;
         let raw_callee = node_text(func_node, self.source).trim().to_string();
         let (call_kind, is_global, scope_segments, callee_name) = match func_node.kind() {
             "identifier" => (
@@ -2628,6 +2839,7 @@ impl<'a> ExtractCtx<'a> {
             }
         }
 
+        let ret_outer = callee_name.clone();
         self.calls.push(CppCallSite {
             enclosing_func_ck: enclosing_ck.map(ToString::to_string),
             enclosing_ns: enclosing_ns.to_vec(),
@@ -2643,6 +2855,7 @@ impl<'a> ExtractCtx<'a> {
             is_global_qualified: is_global,
             callee_name,
             args,
+            enclosing_call_targets: enclosing_calls.to_vec(),
             line: call_node.start_position().row as u32 + 1,
             start_byte: call_node.start_byte(),
             shadowed_by_local,
@@ -2651,6 +2864,7 @@ impl<'a> ExtractCtx<'a> {
             in_conditional: enclosing_is_conditional,
             has_parse_error: has_syntax_error_subtree_or_scope(call_node),
         });
+        ret_outer
     }
 }
 
@@ -2662,7 +2876,8 @@ fn extract_leaf_ident(mut node: Node<'_>, source: &[u8]) -> Option<String> {
                 return if s.is_empty() { None } else { Some(s.to_string()) };
             }
             "pointer_declarator" | "reference_declarator" | "parenthesized_declarator"
-            | "array_declarator" => {
+            | "array_declarator" | "function_declarator" | "init_declarator"
+            | "attributed_declarator" => {
                 node = node.child_by_field_name("declarator").or_else(|| {
                     let mut c = node.walk();
                     let next_n = node.named_children(&mut c).next();
@@ -2955,7 +3170,7 @@ pub fn extract_cpp_file_with_parser(
 
 pub fn recompute_cpp_provider_fp(ext: &CppFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"cpp-prov-fp-v1\0");
+    h.update(b"cpp-prov-fp-v2\0");
     h.update(&ext.admission_rule_ver.to_le_bytes());
     h.update(&[u8::from(ext.is_admitted), u8::from(ext.is_header)]);
     h.update(ext.rel_path.as_bytes());
@@ -3019,7 +3234,7 @@ pub fn recompute_cpp_provider_fp(ext: &CppFileExtraction) -> String {
 
 pub fn recompute_cpp_resolution_fp(ext: &CppFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"cpp-res-fp-v1\0");
+    h.update(b"cpp-res-fp-v2\0");
     h.update(recompute_cpp_provider_fp(ext).as_bytes());
     h.update(&(ext.calls.len() as u64).to_le_bytes());
     for c in &ext.calls {

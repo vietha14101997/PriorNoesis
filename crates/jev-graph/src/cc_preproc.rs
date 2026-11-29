@@ -752,3 +752,232 @@ pub fn is_cpp_source_admitted(rel_path: &str, bytes: &[u8]) -> bool {
     }
     screen_cpp_lexical(bytes).is_some_and(|r| r.admitted_ok)
 }
+
+/// Collect all lexical identifiers and keywords in admitted C++ source bytes while
+/// excluding comments, ordinary/char literals, raw string literals, `#include <...>`
+/// system header tokens, and the validated canonical guard's `#ifndef`/`#define` name spans.
+#[cfg(feature = "lang-cpp")]
+pub fn collect_cpp_lexical_idents(
+    bytes: &[u8],
+    excluded_raw_spans: &[(usize, usize)],
+) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return out;
+    };
+    let raw = text.as_bytes();
+
+    // Splice physical line continuations while preserving each byte's raw start offset.
+    let mut spliced = Vec::with_capacity(raw.len());
+    let mut raw_pos = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            let mut j = i + 1;
+            while j < raw.len() && matches!(raw[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < raw.len() && raw[j] == b'\r' && j + 1 < raw.len() && raw[j + 1] == b'\n' {
+                i = j + 2;
+                continue;
+            } else if j < raw.len() && raw[j] == b'\n' {
+                i = j + 1;
+                continue;
+            }
+        }
+        spliced.push(raw[i]);
+        raw_pos.push(i);
+        i += 1;
+    }
+
+    let s = &spliced;
+    let mut k = 0usize;
+    let mut at_line_start = true;
+    let mut in_include_directive = false;
+    while k < s.len() {
+        let b = s[k];
+        if b == b'\n' {
+            at_line_start = true;
+            in_include_directive = false;
+            k += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            k += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'/' && k + 1 < s.len() && s[k + 1] == b'/' {
+            k += 2;
+            while k < s.len() && s[k] != b'\n' {
+                k += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if b == b'/' && k + 1 < s.len() && s[k + 1] == b'*' {
+            k += 2;
+            while k + 1 < s.len() {
+                if s[k] == b'*' && s[k + 1] == b'/' {
+                    k += 2;
+                    break;
+                }
+                k += 1;
+            }
+            continue;
+        }
+        // `#include <...>` system header token
+        if at_line_start && b == b'#' {
+            at_line_start = false;
+            k += 1;
+            while k < s.len() && matches!(s[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k < s.len() && is_ident_start(s[k]) {
+                let d_start = k;
+                k += 1;
+                while k < s.len() && is_ident_continue(s[k]) {
+                    k += 1;
+                }
+                let dir = std::str::from_utf8(&s[d_start..k]).unwrap_or("");
+                if dir == "include" {
+                    in_include_directive = true;
+                } else {
+                    out.insert(dir.to_string());
+                }
+            }
+            continue;
+        }
+        at_line_start = false;
+
+        if in_include_directive && b == b'<' {
+            k += 1;
+            while k < s.len() && s[k] != b'>' && s[k] != b'\n' {
+                k += 1;
+            }
+            if k < s.len() && s[k] == b'>' {
+                k += 1;
+            }
+            in_include_directive = false;
+            continue;
+        }
+        in_include_directive = false;
+
+        // Numeric literal with optional `'` digit separators
+        if b.is_ascii_digit() || (b == b'.' && k + 1 < s.len() && s[k + 1].is_ascii_digit()) {
+            k += 1;
+            while k < s.len() {
+                let c = s[k];
+                if c == b'\'' && k + 1 < s.len() && s[k + 1].is_ascii_alphanumeric() {
+                    k += 1;
+                    continue;
+                }
+                if c.is_ascii_alphanumeric() || c == b'.' {
+                    k += 1;
+                    continue;
+                }
+                if matches!(c, b'+' | b'-')
+                    && k > 0
+                    && matches!(s[k - 1], b'e' | b'E' | b'p' | b'P')
+                {
+                    k += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+
+        // Identifiers / keywords / raw-string or encoding prefixes
+        if is_ident_start(b) {
+            let start = k;
+            k += 1;
+            while k < s.len() && is_ident_continue(s[k]) {
+                k += 1;
+            }
+            let ident = std::str::from_utf8(&s[start..k]).unwrap_or("");
+            if k < s.len()
+                && s[k] == b'"'
+                && matches!(ident, "R" | "u8R" | "uR" | "UR" | "LR")
+            {
+                k += 1;
+                let delim_start = k;
+                let mut found_open_paren = false;
+                while k < s.len() {
+                    if s[k] == b'(' {
+                        found_open_paren = true;
+                        break;
+                    }
+                    if !is_valid_cpp_raw_delim_char(s[k]) || (k - delim_start) >= 16 {
+                        break;
+                    }
+                    k += 1;
+                }
+                if !found_open_paren {
+                    break;
+                }
+                let delim = &s[delim_start..k];
+                k += 1;
+                let mut closed = false;
+                while k < s.len() {
+                    if s[k] == b')'
+                        && k + 1 + delim.len() < s.len()
+                        && &s[k + 1..k + 1 + delim.len()] == delim
+                        && s[k + 1 + delim.len()] == b'"'
+                    {
+                        k = k + 1 + delim.len() + 1;
+                        closed = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !closed {
+                    break;
+                }
+                continue;
+            }
+            if k < s.len()
+                && matches!(s[k], b'"' | b'\'')
+                && matches!(ident, "u8" | "u" | "U" | "L")
+            {
+                continue;
+            }
+            let raw_start = raw_pos[start];
+            let raw_end = raw_pos[k - 1] + 1;
+            let is_excluded_guard_occ = excluded_raw_spans
+                .iter()
+                .any(|&(gs, ge)| raw_start < ge && gs < raw_end);
+            if !is_excluded_guard_occ && !ident.is_empty() {
+                out.insert(ident.to_string());
+            }
+            continue;
+        }
+
+        // Ordinary string or char literal
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            k += 1;
+            while k < s.len() {
+                if s[k] == b'\\' {
+                    if k + 1 >= s.len() {
+                        break;
+                    }
+                    k += 2;
+                    continue;
+                }
+                if s[k] == b'\n' || s[k] == b'\r' || s[k] == quote {
+                    if s[k] == quote {
+                        k += 1;
+                    }
+                    break;
+                }
+                k += 1;
+            }
+            continue;
+        }
+
+        k += 1;
+    }
+
+    out
+}

@@ -815,3 +815,476 @@ fn cpp_c18_mixed_c_and_cpp_disjointness_and_active_c_only_fixture() {
         EdgeProvenanceKind::LexicalDirectCall
     ));
 }
+
+#[test]
+fn cpp_r01_lexical_guard_collision_duplicate_guard_and_body_local_preproc() {
+    // R01-A: Canonical guard colliding with keyword, declaration, param, or enclosing-call target
+    let g_kw = build_cpp_map(&[
+        ("g.hpp", b"#ifndef return\n#define return\nint hdr_fn();\n#endif\n"),
+        (
+            "main.cpp",
+            b"#include \"g.hpp\"\nint leaf(int x) { return x; }\nint run() { return leaf(1); }\n",
+        ),
+    ]);
+    assert!(!g_kw.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    let g_decl = build_cpp_map(&[
+        ("g.hpp", b"#ifndef helper\n#define helper\nint x;\n#endif\n"),
+        (
+            "main.cpp",
+            b"#include \"g.hpp\"\nint helper(int x) { return x; }\nint run() { return helper(1); }\n",
+        ),
+    ]);
+    assert!(!g_decl.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    let g_param_encl = build_cpp_map(&[
+        ("g.hpp", b"#ifndef inner\n#define inner\nint x;\n#endif\n"),
+        (
+            "main.cpp",
+            b"#include \"g.hpp\"\nint inner(int v) { return v; }\nint outer(int a) { return a; }\nint run() { return outer(inner(1)); }\n",
+        ),
+    ]);
+    assert!(!g_param_encl.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // R01-A positive exclusion: guard spelling ONLY inside comments/strings/raw-strings does NOT collide
+    let g_safe_str = build_cpp_map(&[
+        ("g.hpp", b"#ifndef GUARD_SAFE_HPP\n#define GUARD_SAFE_HPP\nint leaf(int x);\n#endif\n"),
+        (
+            "main.cpp",
+            b"#include \"g.hpp\"\n// GUARD_SAFE_HPP\n/* GUARD_SAFE_HPP */\nconst char* s = \"GUARD_SAFE_HPP\";\nconst char* r = R\"tag(GUARD_SAFE_HPP)tag\";\nint leaf(int x) { return x; }\nint run() { return leaf(1); }\n",
+        ),
+    ]);
+    assert!(has_call(
+        &g_safe_str,
+        "main.cpp::run#function",
+        "main.cpp::leaf#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+
+    // R01-B: Duplicate guard macro ownership across first.hpp & second.hpp taints TU
+    let g_dup = build_cpp_map(&[
+        ("first.hpp", b"#ifndef SHARED_G\n#define SHARED_G\nint a();\n#endif\n"),
+        ("second.hpp", b"#ifndef SHARED_G\n#define SHARED_G\nint leaf(int x) { return x; }\n#endif\n"),
+        (
+            "main.cpp",
+            b"#include \"first.hpp\"\n#include \"second.hpp\"\nint leaf(int x) { return x; }\nint run() { return leaf(1); }\n",
+        ),
+    ]);
+    assert!(!g_dup.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // R01-C: Body-local preprocessor directives inside function bodies
+    for body_stmt in [
+        "#define helper other",
+        "#undef helper",
+        "#ifdef FOO\nint y = 0;\n#endif",
+        "#include \"api.hpp\"",
+    ] {
+        let main_src = format!(
+            "#include \"api.hpp\"\nint helper(int x) {{ return x; }}\nint other(int x) {{ return x; }}\nvoid configure() {{\n{body_stmt}\n}}\nint caller() {{ return helper(1); }}\n"
+        );
+        let g_r01c = build_cpp_map(&[
+            ("api.hpp", b"int api_decl(int x);\n"),
+            ("main.cpp", main_src.as_bytes()),
+        ]);
+        assert!(
+            !g_r01c.edges.iter().any(|e| e.relation == RelationKind::Calls),
+            "body-local directive '{body_stmt}' must suppress Calls"
+        );
+        assert!(g_r01c.edges.iter().any(|e| {
+            e.src == "main.cpp::<module>#module"
+                && e.dst == "api.hpp::<module>#module"
+                && e.relation == RelationKind::ImportsFrom
+        }));
+    }
+}
+
+#[test]
+fn cpp_r02_multi_declarator_shadowed_ns_alias_and_winning_scope_lookup() {
+    // R02-A: Local & top-level multi-declarators (including function-pointer declarators) block shadowing
+    let g_local_fnptr = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nint other(int x) { return x + 1; }\nint run() {\n    int unused = 0, (*helper)(int) = other;\n    return helper(1);\n}\n",
+    )]);
+    assert!(!g_local_fnptr.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    let g_local_var = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nint run() {\n    int a = 0, helper = 1;\n    return helper;\n}\nint caller() { return helper(1); }\n",
+    )]);
+    assert!(has_call(
+        &g_local_var,
+        "main.cpp::caller#function",
+        "main.cpp::helper#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+
+    let g_top_fnptr = build_cpp_map(&[(
+        "main.cpp",
+        b"int other(int x) { return x + 1; }\nint x = 0, (*helper)(int) = other;\nint run() { return helper(1); }\n",
+    )]);
+    assert!(!g_top_fnptr.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // R02-B: Shadowed inner namespace alias wins over outer namespace alias (call & inheritance)
+    let g_alias_shadow = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } struct Base {}; }\nnamespace B { int f(int x) { return x + 1; } struct Base {}; }\nnamespace X = A;\nnamespace N {\n    namespace X = B;\n    struct D : X::Base {};\n    int run() { return X::f(1); }\n}\n",
+    )]);
+    assert!(has_call(
+        &g_alias_shadow,
+        "main.cpp::N.run#function",
+        "main.cpp::B.f#function",
+        EdgeProvenanceKind::ModuleQualifiedCall
+    ));
+    assert!(!has_call(
+        &g_alias_shadow,
+        "main.cpp::N.run#function",
+        "main.cpp::A.f#function",
+        EdgeProvenanceKind::ModuleQualifiedCall
+    ));
+    assert!(g_alias_shadow.edges.iter().any(|e| {
+        e.src == "main.cpp::N.D#struct"
+            && e.dst == "main.cpp::B.Base#struct"
+            && e.relation == RelationKind::Inherits
+    }));
+    assert!(!g_alias_shadow.edges.iter().any(|e| {
+        e.src == "main.cpp::N.D#struct"
+            && e.dst == "main.cpp::A.Base#struct"
+            && e.relation == RelationKind::Inherits
+    }));
+
+    // R02-C: Winning lexical scope stops at nearer namespace/class/type-alias/non-func without outer fallthrough
+    let g_ns_stop = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } struct Base {}; }\nnamespace N {\n    namespace A { int g(int x) { return x; } struct Other {}; }\n    struct D : A::Base {};\n    int run() { return A::f(1); }\n}\n",
+    )]);
+    assert!(!g_ns_stop.edges.iter().any(|e| e.relation == RelationKind::Calls));
+    assert!(!g_ns_stop.edges.iter().any(|e| e.relation == RelationKind::Inherits));
+
+    let g_nonfunc_stop = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } }\nnamespace N {\n    int A = 0;\n    int run() { return A::f(1); }\n}\n",
+    )]);
+    assert!(!g_nonfunc_stop.edges.iter().any(|e| e.relation == RelationKind::Calls));
+}
+
+#[test]
+fn cpp_r03_provider_taint_effective_internal_linkage_and_unincluded_header_defs() {
+    // R03-A: Tainted provider TU blocked for free functions & out-of-class member defs
+    let g_taint_prov = build_cpp_map(&[
+        ("api.hpp", b"int service(int x);\nstruct S { static int sm(int x); int m(int x); };\n"),
+        (
+            "provider.cpp",
+            b"#include \"api.hpp\"\n#define service other\nint service(int x) { return x; }\nint S::sm(int x) { return x; }\nint S::m(int x) { return x; }\n",
+        ),
+        (
+            "main.cpp",
+            b"#include \"api.hpp\"\nstruct D : S { int call_m() { return m(1); } };\nint run() { return service(1) + S::sm(2); }\n",
+        ),
+    ]);
+    assert!(!g_taint_prov.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // R03-B: Effective internal linkage via prior `static` declaration in provider TU or included header
+    let g_eff_static = build_cpp_map(&[
+        ("api.hpp", b"int helper(int x);\n"),
+        ("priv.hpp", b"static int hdr_priv(int x);\n"),
+        (
+            "provider.cpp",
+            b"#include \"priv.hpp\"\nstatic int helper(int x);\nint helper(int x) { return x; }\nint hdr_priv(int x) { return x; }\nint local_call() { return helper(1) + hdr_priv(2); }\n",
+        ),
+        (
+            "main.cpp",
+            b"#include \"api.hpp\"\nint hdr_priv(int x);\nint run() { return helper(1) + hdr_priv(2); }\n",
+        ),
+    ]);
+    assert!(!g_eff_static.edges.iter().any(|e| e.src == "main.cpp::run#function"));
+    assert!(has_call(
+        &g_eff_static,
+        "provider.cpp::local_call#function",
+        "provider.cpp::helper#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+
+    // R03-C: Unincluded inline header never exports cross-TU; competing unsupported def blocks resolution
+    let g_uninc = build_cpp_map(&[
+        ("api.hpp", b"int hfn(int x);\n"),
+        ("uninc.hpp", b"inline int hfn(int x) { return x; }\n"),
+        ("main.cpp", b"#include \"api.hpp\"\nint run() { return hfn(1); }\n"),
+    ]);
+    assert!(!g_uninc.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    let g_competing_bad = build_cpp_map(&[
+        ("api.hpp", b"int svc(int x);\n"),
+        ("good.cpp", b"#include \"api.hpp\"\nint svc(int x) { return x; }\n"),
+        ("bad.cpp", b"template <typename T> int svc(T x) { return x; }\n"),
+        ("main.cpp", b"#include \"api.hpp\"\nint run() { return svc(1); }\n"),
+    ]);
+    assert!(!g_competing_bad.edges.iter().any(|e| e.relation == RelationKind::Calls));
+}
+
+#[test]
+fn cpp_r04_header_context_independence_and_unincluded_standalone_headers() {
+    // R04 overload injection before #include drops header-originating Calls
+    let g_overload = build_cpp_map(&[
+        (
+            "api.hpp",
+            b"namespace N {\ninline int f(int x) { return x; }\ninline int run() { return f(1); }\n}\n",
+        ),
+        (
+            "main.cpp",
+            b"namespace N { int f(double); }\n#include \"api.hpp\"\nint caller() { return N::run(); }\n",
+        ),
+    ]);
+    assert!(!g_overload
+        .edges
+        .iter()
+        .any(|e| e.src == "api.hpp::N.run#function" && e.relation == RelationKind::Calls));
+
+    // Standalone unincluded header retains physical nodes + ImportsFrom and emits 0 Calls / 0 Inherits
+    let g_standalone = build_cpp_map(&[
+        ("base.hpp", b"struct Base { int x; };\n"),
+        (
+            "api.hpp",
+            b"#include \"base.hpp\"\nstruct Derived : Base {};\nnamespace N {\ninline int f(int x) { return x; }\ninline int run() { return f(1); }\n}\n",
+        ),
+    ]);
+    assert!(g_standalone.nodes.contains_key("api.hpp::N.run#function"));
+    assert!(g_standalone.nodes.contains_key("api.hpp::Derived#struct"));
+    assert!(g_standalone.edges.iter().any(|e| {
+        e.src == "api.hpp::<module>#module"
+            && e.dst == "base.hpp::<module>#module"
+            && e.relation == RelationKind::ImportsFrom
+    }));
+    assert!(!g_standalone
+        .edges
+        .iter()
+        .any(|e| matches!(e.relation, RelationKind::Calls | RelationKind::Inherits)));
+
+    // Clean multi-TU inclusion emits both Calls & Inherits; adding conflicting tu3 drops them
+    let base_hpp = b"struct Base { int x; };\n";
+    let api_hpp = b"#include \"base.hpp\"\nstruct Derived : Base {};\nnamespace N {\ninline int f(int x) { return x; }\ninline int run() { return f(1); }\n}\n";
+    let tu1 = b"#include \"api.hpp\"\nint u1() { return N::run(); }\n";
+    let tu2 = b"#include \"api.hpp\"\nint u2() { return N::run(); }\n";
+    let g_clean = build_cpp_map(&[
+        ("base.hpp", base_hpp),
+        ("api.hpp", api_hpp),
+        ("tu1.cpp", tu1),
+        ("tu2.cpp", tu2),
+    ]);
+    assert!(has_call(
+        &g_clean,
+        "api.hpp::N.run#function",
+        "api.hpp::N.f#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+    assert!(g_clean.edges.iter().any(|e| {
+        e.src == "api.hpp::Derived#struct"
+            && e.dst == "base.hpp::Base#struct"
+            && e.relation == RelationKind::Inherits
+    }));
+
+    let g_tainted_tu3 = build_cpp_map(&[
+        ("base.hpp", base_hpp),
+        ("api.hpp", api_hpp),
+        ("tu1.cpp", tu1),
+        ("tu2.cpp", tu2),
+        ("tu3.cpp", b"struct Base {};\n#include \"api.hpp\"\n"),
+    ]);
+    assert!(!g_tainted_tu3.edges.iter().any(|e| {
+        e.src == "api.hpp::Derived#struct" && e.relation == RelationKind::Inherits
+    }));
+}
+
+#[test]
+fn cpp_c26_public_cpp_and_workspace_builder_rejected_header_lifecycle() {
+    let api_hpp = b"int svc(int x);\n";
+    let sub_rej = b"\xEF\xBB\xBFint bad(int x);\n";
+    let main_cpp = b"#include \"api.hpp\"\nint svc(int x) { return x; }\nint run() { return svc(1); }\n";
+
+    // 1. Public CppGraphBuilder: rejected-only initial -> add api.hpp + main.cpp -> remove both -> recreate -> remove rejected
+    let mut cpp_b = jev_graph::CppGraphBuilder::build_from_sources(&BTreeMap::from([(
+        "sub/api.hpp".to_string(),
+        sub_rej.to_vec(),
+    )]));
+    assert!(cpp_b.graph().files.is_empty());
+    cpp_b
+        .apply_changes(
+            &BTreeMap::from([
+                ("api.hpp".to_string(), api_hpp.to_vec()),
+                ("main.cpp".to_string(), main_cpp.to_vec()),
+            ]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(!cpp_b.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+    assert!(cpp_b.graph().unresolved_references.iter().any(|u| {
+        u.file == "main.cpp" && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+    }));
+
+    // Rollback on invalid update preserves State A + rejected inventory
+    cpp_b
+        .apply_changes(
+            &BTreeMap::new(),
+            &BTreeSet::from(["api.hpp".to_string(), "main.cpp".to_string()]),
+        )
+        .unwrap();
+    assert!(cpp_b.graph().files.is_empty());
+    cpp_b
+        .apply_changes(
+            &BTreeMap::from([
+                ("api.hpp".to_string(), api_hpp.to_vec()),
+                ("main.cpp".to_string(), main_cpp.to_vec()),
+            ]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert!(!cpp_b.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    cpp_b
+        .apply_changes(&BTreeMap::new(), &BTreeSet::from(["sub/api.hpp".to_string()]))
+        .unwrap();
+    assert!(has_call(
+        cpp_b.graph(),
+        "main.cpp::run#function",
+        "main.cpp::svc#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+
+    // 2. Public WorkspaceGraphBuilder: same rejected-only -> add -> remove -> recreate -> remove rejected
+    let mut ws_b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &BTreeMap::from([("sub/api.hpp".to_string(), sub_rej.to_vec())]),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(ws_b.graph().files.is_empty());
+    ws_b.apply_changes(
+        &BTreeMap::from([
+            ("api.hpp".to_string(), api_hpp.to_vec()),
+            ("main.cpp".to_string(), main_cpp.to_vec()),
+        ]),
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(!ws_b.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+    ws_b.apply_changes(
+        &BTreeMap::new(),
+        &BTreeSet::from(["sub/api.hpp".to_string()]),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(has_call(
+        ws_b.graph(),
+        "main.cpp::run#function",
+        "main.cpp::svc#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+}
+
+#[test]
+fn cpp_scan1_legacy_v1_snapshot_rejected_and_active_c_preserved() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_scan1");
+    let graphs = tmp.path().join("graphs_scan1");
+    fs::create_dir_all(&ws).unwrap();
+    // Exact pinned `af35bbe` v1 fixture bytes
+    fs::write(ws.join("api.hpp"), b"int svc(int x);\n").unwrap();
+    fs::write(
+        ws.join("main.cpp"),
+        b"#include \"api.hpp\"\nint svc(int x) { return x; }\nint run() { return svc(1); }\n",
+    )
+    .unwrap();
+
+    const LEGACY_AF35BBE_V1_DIRTY_SIG: &str = "e9e69190badd332c3e4fcf09491ac849";
+    let scan_v2 = scan_workspace_worktree_with_options(
+        &ws,
+        &ScanHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_CPP,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let v2_sig = hex::encode(scan_v2.digest.dirty_sig);
+    assert_ne!(v2_sig, LEGACY_AF35BBE_V1_DIRTY_SIG);
+
+    let p1 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_CPP,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+
+    // Reconstructed v1 manifest using the actual `af35bbe` v1 dirty_sig_hex (NOT claimed as raw disk capture)
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let manifest_path = layout.worktree_dir.join("manifest.json");
+    let manifest_txt = fs::read_to_string(&manifest_path).unwrap();
+    let v1_manifest_txt = manifest_txt.replace(&v2_sig, LEGACY_AF35BBE_V1_DIRTY_SIG);
+    assert_ne!(v1_manifest_txt, manifest_txt);
+    fs::write(&manifest_path, v1_manifest_txt).unwrap();
+
+    let p2 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_CPP,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let m2 = match p2.outcome {
+        PublishOutcome::Published { generation_id: 2, manifest } => manifest,
+        other => panic!("expected Published gen 2 rejecting reconstructed v1 manifest, got {other:?}"),
+    };
+    assert_eq!(m2.dirty_sig_hex, v2_sig);
+
+    let p3 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_CPP,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        p3.outcome,
+        PublishOutcome::ReusedExisting { generation_id: 2, .. }
+    ));
+
+    #[cfg(feature = "lang-c")]
+    {
+        let ws_non_c = tmp.path().join("ws_non_c");
+        fs::create_dir_all(&ws_non_c).unwrap();
+        fs::write(ws_non_c.join("app.py"), b"def f():\n    return 1\n").unwrap();
+        fs::write(
+            ws_non_c.join("poly.h"),
+            b"#ifdef __cplusplus\nextern \"C\" {}\n#endif\n",
+        )
+        .unwrap();
+        let s_non_c = scan_workspace_worktree_with_options(
+            &ws_non_c,
+            &ScanHooks::default(),
+            ScanOptions {
+                enabled_langs_mask: jev_graph::scanner::LANG_MASK_C,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(s_non_c.digest.dirty_sig),
+            "346d8ad47a6bff910f8963f5406fcf71"
+        );
+    }
+}
