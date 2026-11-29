@@ -685,3 +685,323 @@ fn c_c12_c_c13_c_c14_csr_mmap_registry_combined_cpp_pending_and_non_interference
         WorkspaceGraphBuilder::build_full_from_dir(&ws_non_c_b).unwrap().graph(),
     );
 }
+
+#[test]
+fn c_r01_call_site_applicability_and_portable_literal_typing() {
+    // Exact C-R01 counterexample: read_value(&value) where value is double and param is int*
+    let r01_cex = BTreeMap::from([(
+        "r01.c".to_string(),
+        b"static int read_value(int *p) { return *p; }\nint run(void) {\n    double value = 1.0;\n    return read_value(&value);\n}\n".to_vec(),
+    )]);
+    let g_cex = CGraphBuilder::build_from_sources(&r01_cex).into_graph();
+    assert!(!has_call_edge(&g_cex, "r01.c::run#function", "r01.c::read_value#function"));
+    assert!(g_cex.unresolved_references.iter().any(|u| {
+        u.file == "r01.c"
+            && u.raw_target == "read_value"
+            && matches!(u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })
+    }));
+
+    // Portable literal typing + unary &id deferral + simple typed local/param identifiers
+    let src = br#"
+static int take_void(void) { return 1; }
+static int take_int(int x) { return x; }
+static int take_uint(unsigned int x) { return (int)x; }
+static int take_long(long x) { return (int)x; }
+static int take_double(double x) { return (int)x; }
+static int take_float(float x) { return (int)x; }
+static int take_cstr(const char *s) { return s ? 1 : 0; }
+static int take_mstr(char *s) { return s ? 1 : 0; }
+static int take_iptr(int *p) { return *p; }
+
+int ok_calls(int p_int, const char *p_cstr) {
+    int loc_int = 42;
+    double loc_dbl = 1.5;
+    return take_void()
+        + take_int(1)
+        + take_int(-32767)
+        + take_int('a')
+        + take_int(p_int)
+        + take_int(loc_int)
+        + take_uint(65535u)
+        + take_long(2147483647L)
+        + take_double(1.5)
+        + take_float(1.5f)
+        + take_cstr("ok")
+        + take_cstr(p_cstr);
+}
+
+int bad_calls(double p_dbl) {
+    int x = 1;
+    return take_int(100000)       // exceeds portable 16-bit int range
+        + take_int(1.5)           // double -> int rejected
+        + take_int('ab')          // multi-char constant rejected
+        + take_uint(-1u)          // negative unsigned rejected
+        + take_double(1)          // int -> double implicit conversion rejected
+        + take_mstr("ok")         // string literal -> non-const char* rejected
+        + take_int(p_dbl)         // double param -> int rejected
+        + take_iptr(&x)           // unary &id deferred
+        + take_int(x + 1)         // binary expr deferred
+        + take_int((int)p_dbl);   // cast deferred
+}
+"#;
+    let g = CGraphBuilder::build_from_sources(&BTreeMap::from([("t.c".to_string(), src.to_vec())]))
+        .into_graph();
+    for callee in [
+        "take_void",
+        "take_int",
+        "take_uint",
+        "take_long",
+        "take_double",
+        "take_float",
+        "take_cstr",
+    ] {
+        assert!(
+            has_call_edge(&g, "t.c::ok_calls#function", &format!("t.c::{callee}#function")),
+            "expected positive call to {callee}"
+        );
+    }
+    for callee in ["take_int", "take_uint", "take_double", "take_mstr", "take_iptr"] {
+        assert!(
+            !has_call_edge(&g, "t.c::bad_calls#function", &format!("t.c::{callee}#function")),
+            "prohibited call to {callee} in bad_calls"
+        );
+    }
+}
+
+#[test]
+fn c_r02_declarator_point_of_declaration_and_namespaces() {
+    // Exact C-R02 counterexample: multi-declarator initializer uses earlier local fn ptr
+    let r02_cex = BTreeMap::from([(
+        "r02.c".to_string(),
+        b"static int helper(void) { return 1; }\nstatic int other(void) { return 2; }\nint run(void) {\n    int (*helper)(void) = other,\n        result = helper();\n    return result;\n}\n".to_vec(),
+    )]);
+    let g_cex = CGraphBuilder::build_from_sources(&r02_cex).into_graph();
+    assert!(!has_call_edge(&g_cex, "r02.c::run#function", "r02.c::helper#function"));
+    assert!(g_cex.unresolved_references.iter().any(|u| {
+        u.file == "r02.c" && u.raw_target == "helper" && u.reason == UnresolvedRefReason::DynamicCallee
+    }));
+
+    // Non-hoisted enumerators + preserved struct tag & label namespaces
+    let src = b"static int val(void) { return 1; }\nstatic int tag(void) { return 2; }\nstatic int done(void) { return 3; }\nint run(void) {\n    struct tag { int x; };\n    enum E { A = val(), B = A };\n    int before = val(), val = 0, after = val();\n    if (0) goto done;\n    done:\n    return tag() + done() + before + after + B;\n}\n";
+    let g = CGraphBuilder::build_from_sources(&BTreeMap::from([("ns.c".to_string(), src.to_vec())]))
+        .into_graph();
+    assert!(has_call_edge(&g, "ns.c::run#function", "ns.c::tag#function"));
+    assert!(has_call_edge(&g, "ns.c::run#function", "ns.c::done#function"));
+    // `A = val()` and `before = val()` occur BEFORE `val` is declared, while `after = val()` is shadowed!
+    let val_calls: Vec<_> = g
+        .edges
+        .iter()
+        .filter(|e| e.src == "ns.c::run#function" && e.dst == "ns.c::val#function")
+        .collect();
+    assert_eq!(val_calls.len(), 2);
+    assert!(g.unresolved_references.iter().any(|u| {
+        u.file == "ns.c" && u.line == 7 && u.raw_target == "val" && u.reason == UnresolvedRefReason::DynamicCallee
+    }));
+}
+
+#[test]
+fn c_r03_tu_preprocessor_propagation_across_functions_and_headers() {
+    // Exact C-R03 counterexample
+    let r03_cex = BTreeMap::from([(
+        "r03.c".to_string(),
+        b"static int helper(void) { return 1; }\nstatic int other(void) { return 2; }\nvoid configure(void) {\n#define helper other\n}\nint run(void) { return helper(); }\n".to_vec(),
+    )]);
+    let g_cex = CGraphBuilder::build_from_sources(&r03_cex).into_graph();
+    assert!(!has_call_edge(&g_cex, "r03.c::run#function", "r03.c::helper#function"));
+    assert_eq!(
+        g_cex.files["r03.c"].resolution_completeness,
+        IrResolutionCompleteness::ConservativeApproximate
+    );
+    assert!(g_cex.unresolved_references.iter().any(|u| {
+        u.file == "r03.c" && u.raw_target == "helper" && u.reason == UnresolvedRefReason::MacroOrCfgUnsupported
+    }));
+
+    // Body #undef, #if, declarator directive, and included-header body directive propagation
+    let hdr_body_dir = BTreeMap::from([
+        ("h.h".to_string(), b"static inline void hcfg(void) {\n#undef TARGET\n}\n".to_vec()),
+        ("a.c".to_string(), b"#include \"h.h\"\nstatic int fn(void) { return 1; }\nint main(void) { return fn(); }\n".to_vec()),
+    ]);
+    let g_hdr = CGraphBuilder::build_from_sources(&hdr_body_dir).into_graph();
+    assert!(!has_call_edge(&g_hdr, "a.c::main#function", "a.c::fn#function"));
+}
+
+#[test]
+fn c_r04_header_providers_context_independence_competing_defs_and_rejected_headers() {
+    // R04-A: Unincluded unused.h must never supply external provider
+    let r04a = BTreeMap::from([
+        ("api.h".to_string(), b"int service(void);\n".to_vec()),
+        ("unused.h".to_string(), b"int service(void) { return 1; }\n".to_vec()),
+        ("main.c".to_string(), b"#include \"api.h\"\nint run(void) { return service(); }\n".to_vec()),
+    ]);
+    let g_a = CGraphBuilder::build_from_sources(&r04a).into_graph();
+    assert!(g_a.nodes.contains_key("unused.h::service#function"));
+    assert!(!has_call_edge(&g_a, "main.c::run#function", "unused.h::service#function"));
+    assert!(g_a.unresolved_references.iter().any(|u| {
+        u.file == "main.c" && u.raw_target == "service" && u.reason == UnresolvedRefReason::ExternalOrMissingModule
+    }));
+
+    // R04-A competing: included def.h non-static definition blocks other.c::service uniqueness
+    let r04a_comp = BTreeMap::from([
+        ("def.h".to_string(), b"int service(void) { return 1; }\n".to_vec()),
+        ("other.c".to_string(), b"int service(void) { return 2; }\n".to_vec()),
+        ("main.c".to_string(), b"#include \"def.h\"\nint run(void) { return service(); }\n".to_vec()),
+    ]);
+    let g_ac = CGraphBuilder::build_from_sources(&r04a_comp).into_graph();
+    assert!(!has_call_edge(&g_ac, "main.c::run#function", "other.c::service#function"));
+
+    // R04-B: Transitive SHARED_G guard collision
+    let r04b_guard = BTreeMap::from([
+        ("first.h".to_string(), b"#ifndef SHARED_G\n#define SHARED_G\n#endif\n".to_vec()),
+        ("leaf.h".to_string(), b"#ifndef SHARED_G\n#define SHARED_G\nstatic int leaf(void) { return 1; }\n#endif\n".to_vec()),
+        ("wrapper.h".to_string(), b"#include \"leaf.h\"\nstatic int wrap(void) { return leaf(); }\n".to_vec()),
+        ("main.c".to_string(), b"#include \"first.h\"\n#include \"wrapper.h\"\nint run(void) { return wrap(); }\n".to_vec()),
+    ]);
+    let g_bg = CGraphBuilder::build_from_sources(&r04b_guard).into_graph();
+    assert!(!has_call_edge(&g_bg, "wrapper.h::wrap#function", "leaf.h::leaf#function"));
+
+    // R04-B: Standalone unincluded header must NOT emit header-originating Calls
+    let r04b_uninc = BTreeMap::from([(
+        "solo.h".to_string(),
+        b"static int leaf(void) { return 1; }\nstatic int wrap(void) { return leaf(); }\n".to_vec(),
+    )]);
+    let g_solo = CGraphBuilder::build_from_sources(&r04b_uninc).into_graph();
+    assert!(!has_call_edge(&g_solo, "solo.h::wrap#function", "solo.h::leaf#function"));
+
+    // R04-B: Competing internal definitions across two included headers must never overwrite
+    let r04b_comp = BTreeMap::from([
+        ("h1.h".to_string(), b"static int dup(void) { return 1; }\n".to_vec()),
+        ("h2.h".to_string(), b"static int dup(void) { return 2; }\n".to_vec()),
+        ("main.c".to_string(), b"#include \"h1.h\"\n#include \"h2.h\"\nint run(void) { return dup(); }\n".to_vec()),
+    ]);
+    let g_bc = CGraphBuilder::build_from_sources(&r04b_comp).into_graph();
+    assert!(!has_call_edge(&g_bc, "main.c::run#function", "h2.h::dup#function"));
+    assert!(!has_call_edge(&g_bc, "main.c::run#function", "h1.h::dup#function"));
+
+    // R04-C: Competing dialect-rejected header blocks uniqueness across direct-map, on-disk, and publisher;
+    // excluded cmake-build-debug/api.h remains outside scanner trust boundary.
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    fs::create_dir_all(ws.join("cmake-build-debug")).unwrap();
+    fs::write(ws.join("api.h"), b"int svc(int x);\n").unwrap();
+    fs::write(ws.join("sub/api.h"), b"class CppOnly {};\n").unwrap();
+    fs::write(ws.join("cmake-build-debug/api.h"), b"int svc(int x);\n").unwrap();
+    fs::write(ws.join("main.c"), b"#include \"api.h\"\nint svc(int x) { return x; }\nint run(void) { return svc(1); }\n").unwrap();
+
+    let g_disk = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+    assert!(!has_import_edge(&g_disk, "main.c", "api.h"));
+    assert!(!has_call_edge(&g_disk, "main.c::run#function", "main.c::svc#function"));
+    assert!(!g_disk.files.contains_key("sub/api.h"));
+    assert!(g_disk.unresolved_references.iter().any(|u| {
+        u.file == "main.c"
+            && u.kind == UnresolvedRefKind::Import
+            && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { ref candidates } if candidates == &vec!["api.h".to_string(), "sub/api.h".to_string()])
+    }));
+
+    // Removing sub/api.h leaves only cmake-build-debug/api.h (excluded by scanner boundary), so api.h is unique
+    fs::remove_file(ws.join("sub/api.h")).unwrap();
+    let pub_ok = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut Default::default(),
+        ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+    ).unwrap();
+    assert!(matches!(pub_ok.outcome, PublishOutcome::Published { .. }));
+    let g_clean = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+    assert!(has_import_edge(&g_clean, "main.c", "api.h"));
+    assert!(has_call_edge(&g_clean, "main.c::run#function", "main.c::svc#function"));
+}
+
+#[test]
+fn c_d_cache_published_v1_invalidation_v2_warm_reuse_and_non_c_preservation() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let graphs = tmp.path().join("graphs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("api.h"), b"int svc(int x);\n").unwrap();
+    fs::write(ws.join("main.c"), b"#include \"api.h\"\nint svc(int x) { return x; }\nint run(void) { return svc(1); }\n").unwrap();
+
+    // First publish under C_SEMANTICS_COMPAT_VER=2
+    let p1 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut Default::default(),
+        ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+    ).unwrap();
+    let (gen1, m1) = match p1.outcome {
+        PublishOutcome::Published { generation_id, manifest } => (generation_id, manifest),
+        other => panic!("expected Published gen 1, got {other:?}"),
+    };
+    assert_eq!(gen1, 1);
+    // Exact v1 dirty_sig captured on 3cf1b60 before edits: d4d9d83ac0802f76a2910a82198e6fc5
+    assert_ne!(m1.dirty_sig_hex, "d4d9d83ac0802f76a2910a82198e6fc5");
+
+    // Simulate legacy C_SEMANTICS_COMPAT_VER=1 manifest on disk; must NOT be reused under v2
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let mut legacy_m = m1.clone();
+    legacy_m.dirty_sig_hex = "d4d9d83ac0802f76a2910a82198e6fc5".to_string();
+    fs::write(&layout.manifest_file, legacy_m.to_bounded_json_bytes().unwrap()).unwrap();
+
+    let p2 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut Default::default(),
+        ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+    ).unwrap();
+    let gen2 = match p2.outcome {
+        PublishOutcome::Published { generation_id, .. } => generation_id,
+        other => panic!("legacy v1 manifest must not be reused, got {other:?}"),
+    };
+    assert_eq!(gen2, 2);
+
+    // Warm reuse on v2
+    let p3 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut Default::default(),
+        ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+    ).unwrap();
+    assert!(matches!(p3.outcome, PublishOutcome::ReusedExisting { generation_id: 2, .. }));
+
+    // Non-C workspace dirty_sig preserved byte-identically to 3cf1b60 (346d8ad47a6bff910f8963f5406fcf71)
+    let ws_non_c = tmp.path().join("non_c");
+    let ws_non_c_clean = tmp.path().join("non_c_clean");
+    let graphs_non_c = tmp.path().join("graphs_non_c");
+    fs::create_dir_all(&ws_non_c).unwrap();
+    fs::create_dir_all(&ws_non_c_clean).unwrap();
+    fs::write(ws_non_c.join("app.py"), b"def f():\n    return 1\n").unwrap();
+    fs::write(ws_non_c_clean.join("app.py"), b"def f():\n    return 1\n").unwrap();
+    fs::write(ws_non_c.join("poly.h"), b"#ifdef __cplusplus\nextern \"C\" {}\n#endif\n").unwrap();
+    fs::write(ws_non_c.join("ignored.hpp"), b"class CppOnly {};\n").unwrap();
+    let s_non_c_c_only = scan_workspace_worktree_with_options(
+        &ws_non_c,
+        &ScanHooks::default(),
+        ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+    )
+    .unwrap();
+    assert_eq!(hex::encode(s_non_c_c_only.digest.dirty_sig), "346d8ad47a6bff910f8963f5406fcf71");
+    let s_non_c_def = scan_workspace_worktree_with_options(&ws_non_c, &ScanHooks::default(), ScanOptions::default()).unwrap();
+    let s_non_c_clean_def = scan_workspace_worktree_with_options(&ws_non_c_clean, &ScanHooks::default(), ScanOptions::default()).unwrap();
+    assert_eq!(s_non_c_def.digest.dirty_sig, s_non_c_clean_def.digest.dirty_sig);
+    let np1 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws_non_c,
+        &graphs_non_c,
+        &PublishOptions::default(),
+        &mut Default::default(),
+        ScanOptions::default(),
+    ).unwrap();
+    assert!(matches!(np1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+    let np2 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws_non_c,
+        &graphs_non_c,
+        &PublishOptions::default(),
+        &mut Default::default(),
+        ScanOptions::default(),
+    ).unwrap();
+    assert!(matches!(np2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
+}

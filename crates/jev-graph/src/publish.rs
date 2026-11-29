@@ -311,6 +311,14 @@ impl GraphPublisher {
                     .ok_or(PublishError::GenerationIdOverflow)?;
                 let _ = cleanup_stale_tmp_under_lock(&layout)?;
 
+                let enabled_c_rejected_headers: BTreeSet<String> = if cfg!(feature = "lang-c")
+                    && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_C) != 0
+                {
+                    pre_snap.c_rejected_header_paths.clone()
+                } else {
+                    BTreeSet::new()
+                };
+
                 let mut cache_stats = PublishCacheStats::default();
                 let mut effective_cached_comm = None;
                 let builder = if attempts == 1 {
@@ -363,7 +371,13 @@ impl GraphPublisher {
                             }
                         }
 
-                        match hydrated.apply_changes(&upd_src, &rem_src, &upd_man, &rem_man) {
+                        match hydrated.apply_changes_with_c_rejected_headers(
+                            &upd_src,
+                            &rem_src,
+                            &upd_man,
+                            &rem_man,
+                            Some(&enabled_c_rejected_headers),
+                        ) {
                             Ok(rep) => {
                                 cache_stats.cache_hits = hits;
                                 cache_stats.cache_misses = misses;
@@ -373,9 +387,10 @@ impl GraphPublisher {
                                 hydrated
                             }
                             Err(_) => {
-                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_c_rejected_headers(
                                     &pre_snap.sources,
                                     &pre_snap.manifests,
+                                    &enabled_c_rejected_headers,
                                 )?;
                                 let n = b.graph().files.len() as u64;
                                 cache_stats.load_outcome = CacheLoadOutcome::CorruptReset;
@@ -387,9 +402,10 @@ impl GraphPublisher {
                             }
                         }
                     } else {
-                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_c_rejected_headers(
                             &pre_snap.sources,
                             &pre_snap.manifests,
+                            &enabled_c_rejected_headers,
                         )?;
                         let n = b.graph().files.len() as u64;
                         cache_stats.cache_hits = 0;
@@ -399,9 +415,10 @@ impl GraphPublisher {
                         b
                     }
                 } else {
-                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_c_rejected_headers(
                         &pre_snap.sources,
                         &pre_snap.manifests,
+                        &enabled_c_rejected_headers,
                     )?;
                     let n = b.graph().files.len() as u64;
                     cache_stats.load_outcome = CacheLoadOutcome::Bypassed;

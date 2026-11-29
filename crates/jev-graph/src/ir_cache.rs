@@ -6025,40 +6025,85 @@ mod c_cache_tests {
         let fresh2 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
         assert_eq!(hyd.graph(), fresh2.graph());
 
-        // CIRV v2 incompatible version -> IncompatibleReset(1) with 0 parses
+        // Real captured 3cf1b60 legacy CIRV v1 payload -> IncompatibleReset(1) with 0 parses
         let orig_snap = {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let snap = db.load_snapshot_v2().unwrap().unwrap();
-            drop(db);
-            let mut bad_v2 = snap.clone();
-            for f in &mut bad_v2.files {
-                if f.rel_path == "main.c" {
-                    f.parsed_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
-                    f.parsed_payload_blake3 = compute_framed_blob_blake3(
-                        b"PARSED",
-                        &f.rel_path,
-                        &f.partition,
-                        &f.content_blake3,
-                        &f.body_fp,
-                        &f.file_resolution_fp,
-                        &f.resolution_fp,
-                        &f.parse_status,
-                        &f.resolution_completeness,
-                        &f.parsed_payload,
-                    );
+            db.load_snapshot_v2().unwrap().unwrap()
+        };
+        {
+            let legacy_api_parsed = hex::decode(
+                "4349525600000000010000000700000000000000f8ffffffffffffff00000000000000000500000000000000737663ffffffffffffffffffffffffff000000000000000000000000000000000700000000000000b8ffffffffffffff0000000000000000a8ffffffffffffff010000000000000000000000000000000000000001000000040000000000000000000000000000003735613832393434393731313665363932396263323366366538373836636366333836323133646663393562663234616239646662323066333634313435316135613534393638356630313162363536306563346362323232346663343536393436346333373837613839316639386565623663666136643166616464623132376639306632396162363136613531633861353832656333333565333766313361623031363664666365333933656663306333363335303133383964656335636170692e68ffffffffffffffffffffff617069ffffffffffffffffffffffffff0100000001010000000000000000000000000000000000000000000000000000000000000000000070feffffffffffff000000000000000060feffffffffffff000000000000000068feffffffffffff0100000000000000c8feffffffffffff00000000000000008001000000000000b8feffffffffffff8001000000000000e8feffffffffffff800100000000000018ffffffffffffff",
+            )
+            .unwrap();
+            let legacy_api_resolved = hex::decode(
+                "4349525600000000010000006170692e683a3a3c6d6f64756c653e236d6f64756c653766393066323961623631366135316338613538326563333335653337663133616230313636646663653339336566633063333633353031333839646563356300009600000000000000a8ffffffffffffff6170692e68ffffffffffffffffffffff617069ffffffffffffffffffffffffff3c6d6f64756c653effffffffffffffff3c6d6f64756c653effffffffffffffff6d6f64756c65ffffffffffffffffffff01000000010000000101000000000000000000000000000000000000000000000000000000000000800100000000000036ffffffffffffff373561383239343439373131366536393239626332336636653837383663636633383632313364666339356266323461623964666232306633363431343531613735613832393434393731313665363932396263323366366538373836636366333836323133646663393562663234616239646662323066333634313435316137663930663239616236313661353163386135383265633333356533376631336162303136366466636533393365666330633336333530313338396465633563a8feffffffffffff010000000000000030ffffffffffffff000000000000000020ffffffffffffff00000000000000006170692e68ffffffffffffffffffffff617069ffffffffffffffffffffffffff8001000000000000f0feffffffffffff800100000000000020ffffffffffffff800100000000000050ffffffffffffff01000000000000006f6bffffffffffffffffffffffffffff000000000000000060ffffffffffffff000000000000000050ffffffffffffff0000000000000000",
+            )
+            .unwrap();
+            let legacy_main_parsed = hex::decode(
+                "4349525600000000010000006d61696e2e633a3a7376632366756e6374696f6e6173742d76323a633a313a313a37396465623239623339346539623931646662303030323562323563643461346d61696e2e633a3a72756e2366756e6374696f6e6173742d76323a633a313a313a3764343932393366623638633261353563613636356637303337643533633036000000000000940000000000000078ffffffffffffff737663ffffffffffffffffffffffffff737663ffffffffffffffffffffffffff66756e6374696f6effffffffffffffff0200000002000000110000000000000011000000000000001f000000000000002d000000000000001500000000000000180000000000000001000000000000000100000000000000ad0000000000000004ffffffffffffff0000000000000000940000000000000019ffffffffffffff72756effffffffffffffffffffffffff72756effffffffffffffffffffffffff66756e6374696f6effffffffffffffff03000000030000002e000000000000002e000000000000003b000000000000004e000000000000003200000000000000350000000000000001000000000000000100000000000000ad00000000000000a5feffffffffffff00000000000000000700000000000000f8ffffffffffffff00000000000000000000000000000000737663ffffffffffffffffffffffffff000000000000000000000000000000000700000000000000b8ffffffffffffff0000000000000000a8ffffffffffffff01000000000000000000000000000000000000000000000011000000000000002d000000000000000200000000000000010000000000000072756effffffffffffffffffffffffff00000000000000000000000000000000070000000000000058ffffffffffffff000000000000000048ffffffffffffff0000000000000000000000000000000000000000000000002e000000000000004e000000000000000300000000000000000000000000000000000000000000006170692e68ffffffffffffffffffffff01000000000000006170692e68ffffffffffffffffffffff01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000001000000000000000000000000000000737663ffffffffffffffffffffffffff737663ffffffffffffffffffffffffff0100000000000000030000000000000045000000000000000000000000000000a8ffffffffffffff00000000000000003661663966353938393236393461656139373639383163316134626263626339326164316132643466653837336630643235623965353838333137623661303231343132646137366264396161306437663939333036626138646536303734336361346366396164623864666535323038343663646538353433613365666566333836343366663734366635373831343030323361663538633937383962623530306131653039613563353434326238303164636232643966333035636131386d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff01000000000100000000000000000000000000000000000000000000000000000000000000000000f8faffffffffffff020000000000000040fcffffffffffff020000000000000020fdffffffffffff030000000000000060feffffffffffff01000000000000008001000000000000b8feffffffffffff8001000000000000e8feffffffffffff800100000000000018ffffffffffffff",
+            )
+            .unwrap();
+            let legacy_main_resolved = hex::decode(
+                "4349525600000000010000006d61696e2e633a3a3c6d6f64756c653e236d6f64756c65333836343366663734366635373831343030323361663538633937383962623530306131653039613563353434326238303164636232643966333035636131386d61696e2e633a3a72756e2366756e6374696f6e6173742d76323a633a313a313a3764343932393366623638633261353563613636356637303337643533633036333836343366663734366635373831343030323361663538633937383962623530306131653039613563353434326238303164636232643966333035636131386d61696e2e633a3a7376632366756e6374696f6e6173742d76323a633a313a313a373964656232396233393465396239316466623030303235623235636434613433383634336666373436663537383134303032336166353863393738396262353030613165303961356335343432623830316463623264396633303563613138000000000000009700000000000000a0feffffffffffff6d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff3c6d6f64756c653effffffffffffffff3c6d6f64756c653effffffffffffffff6d6f64756c65ffffffffffffffffffff0100000001000000010100000000000000000000000000000000000000000000000000000000000080010000000000002ffeffffffffffff94000000000000005ffeffffffffffff6d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff72756effffffffffffffffffffffffff72756effffffffffffffffffffffffff66756e6374696f6effffffffffffffff030000000300000000010000000000000100000000000000ad00000000000000fbfdffffffffffff800100000000000018feffffffffffff940000000000000048feffffffffffff6d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff737663ffffffffffffffffffffffffff737663ffffffffffffffffffffffffff66756e6374696f6effffffffffffffff020000000200000000010000000000000100000000000000ad00000000000000e4fdffffffffffff800100000000000001feffffffffffff6d61696e2e633a3a3c6d6f64756c653e236d6f64756c656170692e683a3a3c6d6f64756c653e236d6f64756c6500000023696e636c75646520226170692e68226d61696e2e633a3a72756e2366756e6374696f6e6d61696e2e633a3a7376632366756e6374696f6e7376632829ffffffffffffffffffffff970000000000000088ffffffffffffff96000000000000008fffffffffffffff01000000000000006d61696e2e63ffffffffffffffffffff010000000000000078ffffffffffffff0100000000000000940000000000000078ffffffffffffff94000000000000007cffffffffffffff00000100000000006d61696e2e63ffffffffffffffffffff030000000000000060ffffffffffffff01000000000000003661663966353938393236393461656139373639383163316134626263626339326164316132643466653837336630643235623965353838333137623661303236616639663539383932363934616561393736393831633161346262636263393261643161326434666538373366306432356239653538383331376236613032333836343366663734366635373831343030323361663538633937383962623530306131653039613563353434326238303164636232643966333035636131386170692e68ffffffffffffffffffffff50fcffffffffffff030000000000000080feffffffffffff020000000000000010ffffffffffffff00000000000000006d61696e2e63ffffffffffffffffffff6d61696effffffffffffffffffffffff8001000000000000e0feffffffffffff800100000000000010ffffffffffffff800100000000000040ffffffffffffff01000000000000006f6bffffffffffffffffffffffffffff000000000000000050ffffffffffffff010000000000000050ffffffffffffff0000000000000000",
+            )
+            .unwrap();
+            let mut legacy_v1_snap = orig_snap.clone();
+            legacy_v1_snap.files.retain(|f| f.rel_path == "api.h" || f.rel_path == "main.c");
+            legacy_v1_snap.file_deps.retain(|d| d.0 != "provider.c" && d.1 != "provider.c");
+            legacy_v1_snap.unresolved_waiters.retain(|w| w.0 != "provider.c");
+            for f in &mut legacy_v1_snap.files {
+                if f.rel_path == "api.h" {
+                    f.content_blake3 = "75a8294497116e6929bc23f6e8786ccf386213dfc95bf24ab9dfb20f3641451a".to_string();
+                    f.body_fp = f.content_blake3.clone();
+                    f.file_resolution_fp = "5a549685f011b6560ec4cb2224fc4569464c3787a891f98eeb6cfa6d1faddb12".to_string();
+                    f.resolution_fp = "7f90f29ab616a51c8a582ec335e37f13ab0166dfce393efc0c363501389dec5c".to_string();
+                    f.parsed_payload = legacy_api_parsed.clone();
+                    f.resolved_payload = legacy_api_resolved.clone();
+                } else {
+                    f.content_blake3 = "6af9f59892694aea976981c1a4bbcbc92ad1a2d4fe873f0d25b9e588317b6a02".to_string();
+                    f.body_fp = f.content_blake3.clone();
+                    f.file_resolution_fp = "1412da76bd9aa0d7f99306ba8de60743ca4cf9adb8dfe520846cde8543a3efef".to_string();
+                    f.resolution_fp = "38643ff746f578140023af58c9789bb500a1e09a5c5442b801dcb2d9f305ca18".to_string();
+                    f.parsed_payload = legacy_main_parsed.clone();
+                    f.resolved_payload = legacy_main_resolved.clone();
                 }
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
             }
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
             let mut db2 =
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&bad_v2, &guard).unwrap();
-            snap
-        };
+            db2.write_snapshot_v2(&legacy_v1_snap, &guard).unwrap();
+        }
         crate::c_lang::reset_c_thread_parse_stats();
-        let (b_v2, _, out_v2, rst_v2) = {
+        let (b_v1, _, out_v1, rst_v1) = {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             IrCache::load_and_hydrate(
@@ -6070,9 +6115,161 @@ mod c_cache_tests {
             )
             .unwrap()
         };
-        assert!(b_v2.is_none());
-        assert_eq!(out_v2, CacheLoadOutcome::IncompatibleReset);
-        assert_eq!(rst_v2, 1);
+        assert!(b_v1.is_none());
+        assert_eq!(out_v1, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(rst_v1, 1);
+        assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
+
+        // Unsupported future CIRV v3 -> IncompatibleReset(1) with 0 parses
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut bad_v3 = orig_snap.clone();
+            for f in &mut bad_v3.files {
+                f.parsed_payload[8..12].copy_from_slice(&3u32.to_le_bytes());
+                f.resolved_payload[8..12].copy_from_slice(&3u32.to_le_bytes());
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+            let mut db2 =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&bad_v3, &guard).unwrap();
+        }
+        crate::c_lang::reset_c_thread_parse_stats();
+        let (b_v3, _, out_v3, rst_v3) = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap()
+        };
+        assert!(b_v3.is_none());
+        assert_eq!(out_v3, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(rst_v3, 1);
+        assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
+
+        // Mixed CIRV framing (v2 parsed + v1 resolved on one file) -> CorruptReset(1) with 0 parses
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut mixed = orig_snap.clone();
+            if let Some(f) = mixed.files.iter_mut().find(|f| f.rel_path == "main.c") {
+                f.resolved_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+            let mut db2 =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&mixed, &guard).unwrap();
+        }
+        crate::c_lang::reset_c_thread_parse_stats();
+        let (b_mix, _, out_mix, rst_mix) = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap()
+        };
+        assert!(b_mix.is_none());
+        assert_eq!(out_mix, CacheLoadOutcome::CorruptReset);
+        assert_eq!(rst_mix, 1);
+        assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
+
+        // Cross-file mixed CIRV framing (api.h v2 + main.c v1) -> CorruptReset(1) with 0 parses
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut cross_mix = orig_snap.clone();
+            if let Some(f) = cross_mix.files.iter_mut().find(|f| f.rel_path == "main.c") {
+                f.parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+                f.resolved_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+                f.parsed_payload_blake3 = compute_framed_blob_blake3(
+                    b"PARSED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.parsed_payload,
+                );
+                f.resolved_payload_blake3 = compute_framed_blob_blake3(
+                    b"RESOLVED",
+                    &f.rel_path,
+                    &f.partition,
+                    &f.content_blake3,
+                    &f.body_fp,
+                    &f.file_resolution_fp,
+                    &f.resolution_fp,
+                    &f.parse_status,
+                    &f.resolution_completeness,
+                    &f.resolved_payload,
+                );
+            }
+            let mut db2 =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v2(&cross_mix, &guard).unwrap();
+        }
+        crate::c_lang::reset_c_thread_parse_stats();
+        let (b_cmix, _, out_cmix, rst_cmix) = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            IrCache::load_and_hydrate(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap()
+        };
+        assert!(b_cmix.is_none());
+        assert_eq!(out_cmix, CacheLoadOutcome::CorruptReset);
+        assert_eq!(rst_cmix, 1);
         assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
 
         // Corrupt parsed_payload digest -> CorruptReset(1) with 0 parses
@@ -6205,16 +6402,32 @@ mod c_cache_tests {
                 ("main.c".to_string(), b"#include \"api.h\"\n#include \"dup.h\"\nint run(void) { return svc(1); }\n".to_vec()),
             ]), BTreeSet::new()),
             ("guard_clean", BTreeMap::from([("main.c".to_string(), main_c.clone())]), BTreeSet::from(["dup.h".to_string()])),
-            // 9. Macro/conditional uncertainty + provider completeness
+            // 9. Macro/conditional uncertainty + restore + provider completeness + restore
             ("macro_taint", BTreeMap::from([("main.c".to_string(), b"#define K 1\n#include \"api.h\"\nint run(void) { return svc(1); }\n".to_vec())]), BTreeSet::new()),
+            ("macro_clean", BTreeMap::from([("main.c".to_string(), main_c.clone())]), BTreeSet::new()),
             ("prov_incomplete", BTreeMap::from([
-                ("main.c".to_string(), main_c.clone()),
                 ("prov.c".to_string(), b"#include <stdio.h>\n#include \"api.h\"\nint svc(int x) { return x; }\n".to_vec()),
             ]), BTreeSet::new()),
             ("restore_all", BTreeMap::from([("prov.c".to_string(), prov_c)]), BTreeSet::new()),
         ];
 
-        for (_label, upd, rem) in transitions {
+        let assert_svc_call = |g: &crate::ir::GraphIr, expected: bool, label: &str| {
+            let edge_opt = g.edges.iter().find(|e| {
+                e.src == "main.c::run#function"
+                    && e.dst == "prov.c::svc#function"
+                    && e.relation == RelationKind::Calls
+            });
+            if expected {
+                let e = edge_opt.unwrap_or_else(|| panic!("expected Calls edge at {label}"));
+                assert_eq!(e.confidence, Confidence::Extracted, "at {label}");
+                assert_eq!(e.provenance.site_file, "main.c", "at {label}");
+                assert_eq!(e.provenance.site_line, 2, "at {label}");
+            } else {
+                assert!(edge_opt.is_none(), "prohibited Calls edge at {label}");
+            }
+        };
+
+        for (label, upd, rem) in transitions {
             let _ = fs::remove_dir_all(&graphs);
             let cold_before = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
             let mut inc = cold_before.clone();
@@ -6272,7 +6485,375 @@ mod c_cache_tests {
             let fresh_cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
             assert_eq!(inc.graph(), fresh_cold.graph());
             assert_eq!(hyd.graph(), fresh_cold.graph());
+
+            let g = fresh_cold.graph();
+            match label {
+                "add_header" | "dialect_c_h" | "type_match" | "linkage_ext" | "comp_rem"
+                | "order_ok" | "guard_clean" | "macro_clean" | "restore_all" => {
+                    assert_svc_call(g, true, label);
+                    assert!(g.edges.iter().any(|e| {
+                        e.src == "main.c::<module>#module"
+                            && e.dst == "api.h::<module>#module"
+                            && e.relation == RelationKind::ImportsFrom
+                            && e.confidence == Confidence::Extracted
+                    }), "missing ImportsFrom at {label}");
+                }
+                "remove_header" => {
+                    assert_svc_call(g, false, label);
+                    assert!(g.unresolved_references.iter().any(|u| {
+                        u.file == "main.c"
+                            && u.kind == crate::ir::UnresolvedRefKind::Import
+                            && u.reason == crate::ir::UnresolvedRefReason::ExternalOrMissingModule
+                    }), "expected ExternalOrMissingModule import at {label}");
+                }
+                "dialect_cpp_h" => {
+                    assert_svc_call(g, false, label);
+                    assert!(!g.files.contains_key("api.h"));
+                    assert!(g.unresolved_references.iter().any(|u| {
+                        u.file == "main.c"
+                            && u.kind == crate::ir::UnresolvedRefKind::Import
+                            && matches!(u.reason, crate::ir::UnresolvedRefReason::UnsupportedBuildConfig { .. })
+                    }), "expected UnsupportedBuildConfig import at {label}");
+                }
+                "type_mismatch" | "linkage_static" => {
+                    assert_svc_call(g, false, label);
+                    assert!(g.unresolved_references.iter().any(|u| {
+                        u.file == "main.c"
+                            && u.kind == crate::ir::UnresolvedRefKind::Call
+                            && u.raw_target == "svc"
+                            && matches!(
+                                u.reason,
+                                crate::ir::UnresolvedRefReason::SymbolNotFoundInModule
+                                    | crate::ir::UnresolvedRefReason::ExternalOrMissingModule
+                                    | crate::ir::UnresolvedRefReason::UnsupportedBuildConfig { .. }
+                            )
+                    }), "expected unresolved call at {label}");
+                }
+                "comp_add" => {
+                    assert_svc_call(g, false, label);
+                    assert!(!g.edges.iter().any(|e| e.dst == "comp.c::svc#function" && e.relation == RelationKind::Calls));
+                    assert!(g.unresolved_references.iter().any(|u| {
+                        u.file == "main.c"
+                            && u.kind == crate::ir::UnresolvedRefKind::Call
+                            && u.raw_target == "svc"
+                            && matches!(u.reason, crate::ir::UnresolvedRefReason::AmbiguousTarget { ref candidates } if candidates.len() == 2)
+                    }), "expected AmbiguousTarget at {label}");
+                }
+                "order_bad" => {
+                    assert_svc_call(g, false, label);
+                    assert!(g.unresolved_references.iter().any(|u| {
+                        u.file == "main.c"
+                            && u.kind == crate::ir::UnresolvedRefKind::Call
+                            && u.raw_target == "svc"
+                            && u.reason == crate::ir::UnresolvedRefReason::UnboundName
+                    }), "expected UnboundName at {label}");
+                }
+                "guard_collide" | "macro_taint" | "prov_incomplete" => {
+                    assert_svc_call(g, false, label);
+                    assert!(g.unresolved_references.iter().any(|u| {
+                        u.file == "main.c"
+                            && u.kind == crate::ir::UnresolvedRefKind::Call
+                            && u.raw_target == "svc"
+                            && matches!(
+                                u.reason,
+                                crate::ir::UnresolvedRefReason::MacroOrCfgUnsupported
+                                    | crate::ir::UnresolvedRefReason::ExternalOrMissingModule
+                            )
+                    }), "expected MacroOrCfgUnsupported/ExternalOrMissingModule at {label}");
+                }
+                other => panic!("unhandled label {other}"),
+            }
         }
+    }
+
+    #[test]
+    fn p2b5_c_r01_r04_five_way_semantic_and_rejected_inventory_transitions() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let graphs = tmp.path().join("graphs");
+        fs::create_dir_all(&ws).unwrap();
+
+        let api_h = b"int svc(int x);\n";
+        let prov_c = b"#include \"api.h\"\nint svc(int x) { return x + 1; }\n";
+        let main_c = b"#include \"api.h\"\nint run(void) { return svc(1); }\n";
+        fs::write(ws.join("api.h"), api_h).unwrap();
+        fs::write(ws.join("prov.c"), prov_c).unwrap();
+        fs::write(ws.join("main.c"), main_c).unwrap();
+
+        let assert_5way_step = |ws_dir: &std::path::Path,
+                                graphs_dir: &std::path::Path,
+                                expected_call: bool,
+                                expected_unres: Option<crate::ir::UnresolvedRefReason>,
+                                expected_zero_reparses: bool| {
+            let cold_before = WorkspaceGraphBuilder::build_full_from_dir(ws_dir).unwrap();
+            let _ = fs::remove_dir_all(graphs_dir);
+            let pub1 = GraphPublisher::publish_worktree_with_full_options(
+                ws_dir,
+                graphs_dir,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions {
+                    enabled_langs_mask: LANG_MASK_C,
+                    ..ScanOptions::default()
+                },
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(pub1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            let layout = GraphPublisher::layout_for_worktree(ws_dir, graphs_dir).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(
+                layout.worktree_id.clone(),
+                LANG_MASK_C,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+            crate::c_lang::reset_c_thread_parse_stats();
+            let hyd = {
+                let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+                let guard = lock.acquire().unwrap();
+                let (b_opt, _, out, _) = IrCache::load_and_hydrate(
+                    &layout,
+                    &guard,
+                    &compat,
+                    IrCacheLimits::default(),
+                    CachePolicy::Enabled,
+                )
+                .unwrap();
+                assert_eq!(out, CacheLoadOutcome::Hit);
+                assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
+                b_opt.unwrap()
+            };
+            assert_eq!(hyd.graph(), cold_before.graph());
+            let g = cold_before.graph();
+            let has_edge = g.edges.iter().any(|e| {
+                e.src == "main.c::run#function"
+                    && e.dst == "prov.c::svc#function"
+                    && e.relation == RelationKind::Calls
+                    && e.confidence == Confidence::Extracted
+            });
+            assert_eq!(has_edge, expected_call);
+            if let Some(reason) = expected_unres {
+                assert!(
+                    g.unresolved_references.iter().any(|u| u.reason == reason),
+                    "missing expected unresolved reason {reason:?}"
+                );
+            }
+            if expected_zero_reparses {
+                assert_eq!(crate::c_lang::c_thread_parse_stats().file_parse_calls, 0);
+            }
+        };
+
+        // Initial positive state
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // D-CR04C inventory-only transitions with hydrated -> mutation -> fresh cold:
+        // 1. Add competing dialect-rejected sub/api.h (admitted sources unchanged!)
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/api.h"), b"class CppOnly {};\n").unwrap();
+        let snap_rej = crate::scanner::scan_workspace_worktree_with_options(
+            &ws,
+            &crate::scanner::ScanHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+        ).unwrap();
+        assert!(snap_rej.c_rejected_header_paths.contains("sub/api.h"));
+        assert!(!snap_rej.sources.contains_key("sub/api.h"));
+        let pub_rej = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(pub_rej.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(pub_rej.cache_stats.files_reparsed, 0);
+        assert_5way_step(
+            &ws,
+            &graphs,
+            false,
+            Some(crate::ir::UnresolvedRefReason::AmbiguousTarget {
+                candidates: vec!["api.h".to_string(), "sub/api.h".to_string()],
+            }),
+            true,
+        );
+
+        // 2. Rename rejected header sub/api.h -> sub/alt_api.h (ambiguity cleared with 0 reparses!)
+        fs::rename(ws.join("sub/api.h"), ws.join("sub/alt_api.h")).unwrap();
+        let pub_ren = GraphPublisher::publish_worktree_with_full_options(
+            &ws,
+            &graphs,
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+            CommunityPolicy::default(),
+        ).unwrap();
+        assert_eq!(pub_ren.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(pub_ren.cache_stats.files_reparsed, 0);
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // 3. Remove rejected header + 4. Rejected->Admitted->Rejected flip on sub/api.h
+        fs::remove_file(ws.join("sub/alt_api.h")).unwrap();
+        fs::write(ws.join("sub/api.h"), b"int unrelated(void);\n").unwrap();
+        assert_5way_step(
+            &ws,
+            &graphs,
+            false,
+            Some(crate::ir::UnresolvedRefReason::AmbiguousTarget {
+                candidates: vec!["api.h".to_string(), "sub/api.h".to_string()],
+            }),
+            true,
+        );
+        fs::write(ws.join("sub/api.h"), b"class CppFlip {};\n").unwrap();
+        assert_5way_step(
+            &ws,
+            &graphs,
+            false,
+            Some(crate::ir::UnresolvedRefReason::AmbiguousTarget {
+                candidates: vec!["api.h".to_string(), "sub/api.h".to_string()],
+            }),
+            true,
+        );
+        fs::remove_file(ws.join("sub/api.h")).unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // 5. C-R03 body preprocessor taint -> restore
+        fs::write(ws.join("main.c"), b"#include \"api.h\"\nvoid cfg(void) {\n#define svc other\n}\nint run(void) { return svc(1); }\n").unwrap();
+        assert_5way_step(&ws, &graphs, false, Some(crate::ir::UnresolvedRefReason::MacroOrCfgUnsupported), true);
+        fs::write(ws.join("main.c"), main_c).unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // 6. C-R01 incompatible arg -> restore
+        fs::write(ws.join("main.c"), b"#include \"api.h\"\nint run(void) { double v = 1.0; return svc(v); }\n").unwrap();
+        assert_5way_step(
+            &ws,
+            &graphs,
+            false,
+            Some(crate::ir::UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: "call-site argument type compatibility not positively established".to_string(),
+            }),
+            true,
+        );
+        fs::write(ws.join("main.c"), main_c).unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // 7. C-R02 declarator order positive -> negative -> positive
+        let r02_pos = b"#include \"api.h\"\nstatic int helper(void) { return 1; }\nstatic int other(void) { return 2; }\nint run(void) { return helper() + svc(1); }\n";
+        let r02_neg = b"#include \"api.h\"\nstatic int helper(void) { return 1; }\nstatic int other(void) { return 2; }\nint run(void) { int (*helper)(void) = other, result = helper(); return result + svc(1); }\n";
+        fs::write(ws.join("main.c"), r02_pos).unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+        let g_r02_pos = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        assert!(g_r02_pos.edges.iter().any(|e| {
+            e.src == "main.c::run#function" && e.dst == "main.c::helper#function" && e.relation == RelationKind::Calls
+        }));
+        fs::write(ws.join("main.c"), r02_neg).unwrap();
+        assert_5way_step(&ws, &graphs, true, Some(crate::ir::UnresolvedRefReason::DynamicCallee), true);
+        let g_r02_neg = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        assert!(!g_r02_neg.edges.iter().any(|e| {
+            e.src == "main.c::run#function" && e.dst == "main.c::helper#function" && e.relation == RelationKind::Calls
+        }));
+        fs::write(ws.join("main.c"), main_c).unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // 8. C-R04-A unincluded unused.h -> ExternalOrMissingModule, then restore prov.c
+        fs::remove_file(ws.join("prov.c")).unwrap();
+        fs::write(ws.join("unused.h"), b"int svc(int x) { return x + 9; }\n").unwrap();
+        assert_5way_step(
+            &ws,
+            &graphs,
+            false,
+            Some(crate::ir::UnresolvedRefReason::ExternalOrMissingModule),
+            true,
+        );
+        let g_r04a = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        assert!(g_r04a.nodes.contains_key("unused.h::svc#function"));
+        assert!(!g_r04a.edges.iter().any(|e| e.dst == "unused.h::svc#function" && e.relation == RelationKind::Calls));
+        fs::remove_file(ws.join("unused.h")).unwrap();
+        fs::write(ws.join("prov.c"), prov_c).unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // 9. C-R04-B transitive guard collision + competing internal defs (5-way)
+        fs::write(ws.join("leaf.h"), b"#ifndef SHARED_G\n#define SHARED_G\nstatic int leaf(void) { return 1; }\n#endif\n").unwrap();
+        fs::write(ws.join("wrapper.h"), b"#include \"leaf.h\"\nstatic int wrap(void) { return leaf(); }\n").unwrap();
+        fs::write(ws.join("main.c"), b"#include \"api.h\"\n#include \"wrapper.h\"\nint run(void) { return wrap() + svc(1); }\n").unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+        let g_wrap_ok = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        assert!(g_wrap_ok.edges.iter().any(|e| {
+            e.src == "wrapper.h::wrap#function" && e.dst == "leaf.h::leaf#function" && e.relation == RelationKind::Calls
+        }));
+        fs::write(ws.join("first.h"), b"#ifndef SHARED_G\n#define SHARED_G\n#endif\n").unwrap();
+        fs::write(ws.join("main.c"), b"#include \"api.h\"\n#include \"first.h\"\n#include \"wrapper.h\"\nint run(void) { return wrap() + svc(1); }\n").unwrap();
+        assert_5way_step(&ws, &graphs, false, Some(crate::ir::UnresolvedRefReason::MacroOrCfgUnsupported), true);
+        let g_wrap_bad = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        assert!(!g_wrap_bad.edges.iter().any(|e| {
+            e.src == "wrapper.h::wrap#function" && e.dst == "leaf.h::leaf#function" && e.relation == RelationKind::Calls
+        }));
+        fs::remove_file(ws.join("first.h")).unwrap();
+        fs::remove_file(ws.join("wrapper.h")).unwrap();
+        fs::remove_file(ws.join("leaf.h")).unwrap();
+
+        // Competing internal defs h1.h + h2.h
+        fs::write(ws.join("h1.h"), b"static int dup(void) { return 1; }\n").unwrap();
+        fs::write(ws.join("main.c"), b"#include \"api.h\"\n#include \"h1.h\"\nint run(void) { return dup() + svc(1); }\n").unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+        fs::write(ws.join("h2.h"), b"static int dup(void) { return 2; }\n").unwrap();
+        fs::write(ws.join("main.c"), b"#include \"api.h\"\n#include \"h1.h\"\n#include \"h2.h\"\nint run(void) { return dup() + svc(1); }\n").unwrap();
+        assert_5way_step(
+            &ws,
+            &graphs,
+            true,
+            Some(crate::ir::UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: "conflicting or unsupported declaration linkage/attributes".to_string(),
+            }),
+            true,
+        );
+        let g_comp_int = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap().into_graph();
+        assert!(!g_comp_int.edges.iter().any(|e| e.dst == "h2.h::dup#function" && e.relation == RelationKind::Calls));
+        fs::remove_file(ws.join("h1.h")).unwrap();
+        fs::remove_file(ws.join("h2.h")).unwrap();
+        fs::write(ws.join("main.c"), main_c).unwrap();
+        assert_5way_step(&ws, &graphs, true, None, true);
+
+        // 10. D-CR04C last admitted C input removal leaving only rejected sub/api.h on disk
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/api.h"), b"class OnlyRejected {};\n").unwrap();
+        let mut hyd_last = {
+            let _ = fs::remove_dir_all(&graphs);
+            GraphPublisher::publish_worktree_with_full_options(
+                &ws,
+                &graphs,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() },
+                CachePolicy::Enabled,
+                IrCacheLimits::default(),
+                CommunityPolicy::default(),
+            ).unwrap();
+            let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(
+                layout.worktree_id.clone(),
+                LANG_MASK_C,
+                RESOLUTION_PROFILE_ID_V1,
+            );
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            IrCache::load_and_hydrate(&layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled)
+                .unwrap()
+                .0
+                .unwrap()
+        };
+        let rem_all = BTreeSet::from(["api.h".to_string(), "prov.c".to_string(), "main.c".to_string()]);
+        for r in &rem_all {
+            fs::remove_file(ws.join(r)).unwrap();
+        }
+        hyd_last.apply_changes(&BTreeMap::new(), &rem_all, &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let fresh_empty = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+        assert_eq!(hyd_last.graph(), fresh_empty.graph());
+        assert!(fresh_empty.graph().files.is_empty());
     }
 }
 

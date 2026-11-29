@@ -8,8 +8,8 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::c_lang::{
     extract_c_file_with_parser, new_c_parser, recompute_c_provider_fp, recompute_c_resolution_fp,
-    CCallKind, CCallSite, CFileExtraction, CFuncDeclInfo, CFuncDefInfo, CIncludeKind, CParseStatus,
-    CSigStatus, CStorageSpec, CSymbol, CTopLevelItem,
+    CCallArg, CCallKind, CCallSite, CFileExtraction, CFuncDeclInfo, CFuncDefInfo, CIncludeKind,
+    CParseStatus, CSigStatus, CSimpleBaseType, CSimpleType, CStorageSpec, CSymbol, CTopLevelItem,
 };
 use crate::cc_preproc::{
     is_c_candidate_path, is_c_header_path, is_c_source_admitted, normalize_cc_rel_path,
@@ -27,7 +27,7 @@ use crate::ir_cache::{
 use crate::{Confidence, FileCapability, RelationKind};
 
 const C_IR_CACHE_MAGIC: &[u8; 8] = b"CIRV\0\0\0\0";
-const C_IR_CACHE_FORMAT_VER: u32 = 1;
+const C_IR_CACHE_FORMAT_VER: u32 = 2;
 const C_IR_CACHE_HEADER_LEN: usize = 12;
 
 fn c_module_canonical_key(rel_path: &str) -> String {
@@ -44,7 +44,7 @@ enum EffectiveLinkage {
     UncertainTainted,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TuFuncState {
     effective_linkage: EffectiveLinkage,
     sig: CSigStatus,
@@ -70,11 +70,13 @@ struct GlobalDefCandidate {
     has_parse_error: bool,
     is_conditional: bool,
     provider_tu_complete: bool,
+    from_included_header: bool,
 }
 
 impl GlobalDefCandidate {
     fn is_positively_eligible(&self) -> bool {
-        self.effective_linkage == EffectiveLinkage::External
+        !self.from_included_header
+            && self.effective_linkage == EffectiveLinkage::External
             && self.provider_tu_complete
             && self.is_durable
             && !self.has_parse_error
@@ -85,10 +87,14 @@ impl GlobalDefCandidate {
 
 #[derive(Debug, Clone)]
 struct IncluderHeaderObservation {
-    prior_tainted: bool,
+    includer_root_tu: String,
+    entry_tainted: bool,
+    exit_tainted: bool,
+    suppressed_or_skipped: bool,
     prior_non_guard_macros_nonempty: bool,
     prior_decl_names: BTreeSet<String>,
     prior_shadow_names: BTreeSet<String>,
+    observed_func_contexts: Vec<Option<CapturedCallContext>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -105,6 +111,7 @@ struct PerFileResolution {
 pub struct CGraphBuilder {
     raw_sources: BTreeMap<String, Vec<u8>>,
     extractions: BTreeMap<String, CFileExtraction>,
+    known_rejected_headers: BTreeSet<String>,
     per_file: BTreeMap<String, PerFileResolution>,
     graph: GraphIr,
     rdeps: ReverseDependencyIndex,
@@ -112,21 +119,39 @@ pub struct CGraphBuilder {
 
 impl CGraphBuilder {
     pub fn build_from_sources(sources: &BTreeMap<String, Vec<u8>>) -> Self {
+        Self::build_from_sources_with_rejected_headers(sources, &BTreeSet::new())
+    }
+
+    pub(crate) fn build_from_sources_with_rejected_headers(
+        sources: &BTreeMap<String, Vec<u8>>,
+        extra_rejected_headers: &BTreeSet<String>,
+    ) -> Self {
         let mut raw_sources = BTreeMap::new();
         let mut extractions = BTreeMap::new();
+        let mut known_rejected_headers = BTreeSet::new();
         let mut parser = new_c_parser();
         for (raw_rel, bytes) in sources {
             let rel = normalize_cc_rel_path(raw_rel);
             if !is_c_source_admitted(&rel, bytes) {
+                if is_c_header_path(&rel) {
+                    known_rejected_headers.insert(rel);
+                }
                 continue;
             }
             let ext = extract_c_file_with_parser(parser.as_mut(), &rel, bytes);
             raw_sources.insert(rel.clone(), bytes.clone());
             extractions.insert(rel, ext);
         }
+        for raw_rej in extra_rejected_headers {
+            let rel = normalize_cc_rel_path(raw_rej);
+            if is_c_header_path(&rel) && !extractions.contains_key(&rel) {
+                known_rejected_headers.insert(rel);
+            }
+        }
         let mut builder = Self {
             raw_sources,
             extractions,
+            known_rejected_headers,
             per_file: BTreeMap::new(),
             graph: GraphIr::default(),
             rdeps: ReverseDependencyIndex::default(),
@@ -134,6 +159,10 @@ impl CGraphBuilder {
         builder.resolve_all_files();
         builder.rebuild_graph_ir();
         builder
+    }
+
+    pub(crate) fn known_rejected_headers(&self) -> &BTreeSet<String> {
+        &self.known_rejected_headers
     }
 
     pub fn graph(&self) -> &GraphIr {
@@ -149,13 +178,36 @@ impl CGraphBuilder {
         updated_sources: &BTreeMap<String, Vec<u8>>,
         removed_sources: &BTreeSet<String>,
     ) -> Result<IncrementalUpdateReport, IrInvariantError> {
-        self.apply_changes_with_staged_check(updated_sources, removed_sources, |_, _| Ok(()))
+        self.apply_changes_with_rejected_headers(
+            updated_sources,
+            removed_sources,
+            None,
+            |_, _| Ok(()),
+        )
     }
 
     pub(crate) fn apply_changes_with_staged_check<F>(
         &mut self,
         updated_sources: &BTreeMap<String, Vec<u8>>,
         removed_sources: &BTreeSet<String>,
+        check_fn: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
+    {
+        self.apply_changes_with_rejected_headers(
+            updated_sources,
+            removed_sources,
+            None,
+            check_fn,
+        )
+    }
+
+    pub(crate) fn apply_changes_with_rejected_headers<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        next_rejected_headers: Option<&BTreeSet<String>>,
         check_fn: F,
     ) -> Result<IncrementalUpdateReport, IrInvariantError>
     where
@@ -178,9 +230,12 @@ impl CGraphBuilder {
                 removed_files.insert(rel.clone());
                 need_full_reresolve = true;
                 invalidation_map
-                    .entry(rel)
+                    .entry(rel.clone())
                     .or_default()
                     .insert(InvalidationReason::FileDeleted);
+            }
+            if staged.known_rejected_headers.remove(&rel) {
+                need_full_reresolve = true;
             }
         }
 
@@ -188,6 +243,9 @@ impl CGraphBuilder {
             let rel = normalize_cc_rel_path(raw_upd);
             let admitted = is_c_source_admitted(&rel, bytes);
             if !admitted {
+                if is_c_header_path(&rel) && staged.known_rejected_headers.insert(rel.clone()) {
+                    need_full_reresolve = true;
+                }
                 if staged.extractions.remove(&rel).is_some() {
                     staged.raw_sources.remove(&rel);
                     staged.per_file.remove(&rel);
@@ -199,6 +257,10 @@ impl CGraphBuilder {
                         .insert(InvalidationReason::FileDeleted);
                 }
                 continue;
+            }
+
+            if staged.known_rejected_headers.remove(&rel) {
+                need_full_reresolve = true;
             }
 
             let new_body_fp = blake3::hash(bytes).to_hex().to_string();
@@ -225,7 +287,11 @@ impl CGraphBuilder {
             staged.extractions.insert(rel.clone(), new_ext);
             reparsed_files.insert(rel.clone());
             reresolved_files.insert(rel.clone());
-            if is_new || prov_changed || is_header {
+            if is_new
+                || prov_changed
+                || is_header
+                || self.rdeps.reverse_deps.contains_key(&rel)
+            {
                 need_full_reresolve = true;
             }
             let reasons = invalidation_map.entry(rel).or_default();
@@ -237,6 +303,24 @@ impl CGraphBuilder {
             if prov_changed && !is_new {
                 reasons.insert(InvalidationReason::ResolutionSurfaceChanged);
             }
+        }
+
+        if let Some(next_rej) = next_rejected_headers {
+            let mut normalized_next = BTreeSet::new();
+            for raw_r in next_rej {
+                let r = normalize_cc_rel_path(raw_r);
+                if is_c_header_path(&r) && !staged.extractions.contains_key(&r) {
+                    normalized_next.insert(r);
+                }
+            }
+            if staged.known_rejected_headers != normalized_next {
+                staged.known_rejected_headers = normalized_next;
+                need_full_reresolve = true;
+            }
+        }
+
+        if staged.extractions.is_empty() {
+            staged.known_rejected_headers.clear();
         }
 
         if need_full_reresolve {
@@ -330,7 +414,12 @@ impl CGraphBuilder {
                 ext,
                 &self.extractions,
                 &admitted_headers,
-                Some(&mut header_observations),
+                &self.known_rejected_headers,
+                if ext.is_header {
+                    None
+                } else {
+                    Some(&mut header_observations)
+                },
             );
             for (func_name, cand) in eval.global_candidates.drain(..) {
                 global_candidates.entry(func_name).or_default().push(cand);
@@ -418,8 +507,8 @@ impl CGraphBuilder {
             let summary = res.file_summary.as_ref().ok_or_else(|| {
                 IrCacheError::Integrity(format!("missing FileIrSummary for '{rel_path}'"))
             })?;
-            let parsed_payload = encode_c_parsed_v1(ext)?;
-            let resolved_payload = encode_c_resolved_v1(res)?;
+            let parsed_payload = encode_c_parsed_v2(ext)?;
+            let resolved_payload = encode_c_resolved_v2(res, &self.known_rejected_headers)?;
             out.push(ExportedPartitionFile {
                 rel_path: rel_path.clone(),
                 partition: "c",
@@ -452,6 +541,8 @@ impl CGraphBuilder {
         let mut extractions = BTreeMap::new();
         let mut per_file = BTreeMap::new();
 
+        // Validate CIRV framing consistency across the entire C partition before any rkyv decode.
+        let mut seen_ver: Option<u32> = None;
         for entry in entries {
             if entry.partition != "c" {
                 return Err(IrCacheError::IncompatiblePartition(format!(
@@ -465,7 +556,36 @@ impl CGraphBuilder {
                     entry.rel_path
                 )));
             }
-            let ext = decode_c_parsed_v1(
+            let (p_ver, _) = inspect_c_header(&entry.parsed_payload)?;
+            let (r_ver, _) = inspect_c_header(&entry.resolved_payload)?;
+            if p_ver != r_ver {
+                return Err(IrCacheError::Codec(format!(
+                    "mixed CIRV framing between parsed ({p_ver}) and resolved ({r_ver}) for '{}'",
+                    entry.rel_path
+                )));
+            }
+            if let Some(prev_ver) = seen_ver {
+                if prev_ver != p_ver {
+                    return Err(IrCacheError::Codec(format!(
+                        "mixed CIRV framing across C partition entries ({prev_ver} vs {p_ver})"
+                    )));
+                }
+            } else {
+                seen_ver = Some(p_ver);
+            }
+        }
+        if let Some(ver) = seen_ver {
+            if ver != C_IR_CACHE_FORMAT_VER {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "C cache payload version {ver} != expected {C_IR_CACHE_FORMAT_VER}"
+                )));
+            }
+        }
+
+        let mut expected_rejected_headers: Option<BTreeSet<String>> = None;
+
+        for entry in entries {
+            let ext = decode_c_parsed_v2(
                 &entry.parsed_payload,
                 max_blob_bytes,
                 max_total_bytes,
@@ -492,12 +612,23 @@ impl CGraphBuilder {
                 )));
             }
 
-            let res = decode_c_resolved_v1(
+            let (res, entry_rejected) = decode_c_resolved_v2(
                 &entry.resolved_payload,
                 max_blob_bytes,
                 max_total_bytes,
                 decoded_acc,
             )?;
+            let entry_rej_set: BTreeSet<String> = entry_rejected.into_iter().collect();
+            if let Some(prev_rej) = &expected_rejected_headers {
+                if prev_rej != &entry_rej_set {
+                    return Err(IrCacheError::Integrity(format!(
+                        "mismatched rejected-header inventory in hydrated C entry '{}'",
+                        entry.rel_path
+                    )));
+                }
+            } else {
+                expected_rejected_headers = Some(entry_rej_set);
+            }
             let summary = res.file_summary.as_ref().ok_or_else(|| {
                 IrCacheError::Integrity(format!(
                     "missing FileIrSummary in hydrated C entry '{}'",
@@ -527,6 +658,7 @@ impl CGraphBuilder {
         let mut builder = Self {
             raw_sources: BTreeMap::new(),
             extractions,
+            known_rejected_headers: expected_rejected_headers.unwrap_or_default(),
             per_file,
             graph: GraphIr::default(),
             rdeps: ReverseDependencyIndex::default(),
@@ -557,8 +689,10 @@ impl CGraphBuilder {
 #[derive(Debug, Clone)]
 enum IncludeResolve {
     Resolved(String),
+    RejectedHeader(String),
     Ambiguous(Vec<String>),
     NonRelativeSearchPath(String),
+    NonRelativeRejectedSearchPath(String),
     Missing(String),
 }
 
@@ -567,17 +701,21 @@ fn resolve_quoted_include(
     raw: &str,
     resolved_rel: Option<&str>,
     admitted_headers: &BTreeSet<String>,
+    known_rejected_headers: &BTreeSet<String>,
 ) -> IncludeResolve {
     let norm_raw = normalize_cc_rel_path(raw);
     let suffix = format!("/{norm_raw}");
-    let suffix_matches: Vec<String> = admitted_headers
+    let mut suffix_matches: Vec<String> = admitted_headers
         .iter()
+        .chain(known_rejected_headers.iter())
         .filter(|h| h.as_str() == norm_raw || h.ends_with(&suffix))
         .cloned()
         .collect();
+    suffix_matches.sort();
+    suffix_matches.dedup();
 
     if let Some(rt) = resolved_rel {
-        if admitted_headers.contains(rt) {
+        if admitted_headers.contains(rt) || known_rejected_headers.contains(rt) {
             let competing: Vec<String> = suffix_matches
                 .iter()
                 .filter(|h| h.as_str() != rt)
@@ -590,6 +728,9 @@ fn resolve_quoted_include(
                 cands.dedup();
                 return IncludeResolve::Ambiguous(cands);
             }
+            if known_rejected_headers.contains(rt) {
+                return IncludeResolve::RejectedHeader(rt.to_string());
+            }
             return IncludeResolve::Resolved(rt.to_string());
         }
     }
@@ -597,7 +738,12 @@ fn resolve_quoted_include(
     if suffix_matches.len() > 1 {
         IncludeResolve::Ambiguous(suffix_matches)
     } else if suffix_matches.len() == 1 {
-        IncludeResolve::NonRelativeSearchPath(suffix_matches[0].clone())
+        let cand = suffix_matches[0].clone();
+        if known_rejected_headers.contains(&cand) {
+            IncludeResolve::NonRelativeRejectedSearchPath(cand)
+        } else {
+            IncludeResolve::NonRelativeSearchPath(cand)
+        }
     } else {
         IncludeResolve::Missing(resolved_rel.unwrap_or(&norm_raw).to_string())
     }
@@ -614,11 +760,15 @@ struct TuFileEvalOutcome {
 }
 
 struct TuWalkState<'a> {
+    root_file: &'a str,
+    root_is_header: bool,
     extractions: &'a BTreeMap<String, CFileExtraction>,
     admitted_headers: &'a BTreeSet<String>,
+    known_rejected_headers: &'a BTreeSet<String>,
     tu_tainted: bool,
     only_missing_include_taint: bool,
     active_stack: Vec<String>,
+    active_header_obs_stack: Vec<(String, usize)>,
     pragma_once_included: BTreeSet<String>,
     guard_owners: BTreeMap<String, String>,
     non_guard_macros: BTreeSet<String>,
@@ -646,14 +796,19 @@ fn evaluate_tu_for_file(
     root_ext: &CFileExtraction,
     extractions: &BTreeMap<String, CFileExtraction>,
     admitted_headers: &BTreeSet<String>,
+    known_rejected_headers: &BTreeSet<String>,
     mut header_observations: Option<&mut BTreeMap<String, Vec<IncluderHeaderObservation>>>,
 ) -> TuFileEvalOutcome {
     let mut state = TuWalkState {
+        root_file,
+        root_is_header: root_ext.is_header,
         extractions,
         admitted_headers,
+        known_rejected_headers,
         tu_tainted: root_ext.has_unsupported_lexing || root_ext.has_top_level_parse_error,
         only_missing_include_taint: false,
         active_stack: vec![root_file.to_string()],
+        active_header_obs_stack: Vec::new(),
         pragma_once_included: BTreeSet::new(),
         guard_owners: BTreeMap::new(),
         non_guard_macros: BTreeSet::new(),
@@ -697,8 +852,10 @@ fn evaluate_tu_for_file(
     let final_complete = !state.tu_tainted;
     for (func_name, cand) in &mut global_candidates {
         cand.provider_tu_complete = final_complete;
-        if let Some(final_decl) = state.decl_table.get(func_name) {
-            cand.effective_linkage = final_decl.effective_linkage;
+        if !cand.from_included_header {
+            if let Some(final_decl) = state.decl_table.get(func_name) {
+                cand.effective_linkage = final_decl.effective_linkage;
+            }
         }
     }
 
@@ -710,6 +867,22 @@ fn evaluate_tu_for_file(
         captured_contexts,
         global_candidates,
         final_tu_tainted: state.tu_tainted,
+    }
+}
+
+fn mark_active_ancestors_suppressed(
+    state: &TuWalkState<'_>,
+    header_observations: &mut Option<&mut BTreeMap<String, Vec<IncluderHeaderObservation>>>,
+) {
+    if let Some(obs_map) = header_observations.as_mut() {
+        for (anc_hdr, anc_idx) in &state.active_header_obs_stack {
+            if let Some(list) = obs_map.get_mut(anc_hdr) {
+                if let Some(obs) = list.get_mut(*anc_idx) {
+                    obs.exit_tainted = true;
+                    obs.suppressed_or_skipped = true;
+                }
+            }
+        }
     }
 }
 
@@ -760,6 +933,7 @@ fn walk_file_items(
                             raw,
                             resolved_rel.as_deref(),
                             state.admitted_headers,
+                            state.known_rejected_headers,
                         ) {
                             IncludeResolve::Resolved(target_hdr) => {
                                 if is_root {
@@ -776,6 +950,7 @@ fn walk_file_items(
                                 }
                                 if state.active_stack.contains(&target_hdr) {
                                     state.mark_non_include_taint();
+                                    mark_active_ancestors_suppressed(state, header_observations);
                                     let owner_file = state
                                         .active_stack
                                         .first()
@@ -803,18 +978,21 @@ fn walk_file_items(
                                         {
                                             // Guard macro pre-defined or undef'd before inclusion (C-C18)
                                             state.mark_non_include_taint();
-                                            continue;
-                                        }
-                                        if let Some(owner) = state.guard_owners.get(guard) {
-                                            if owner == &target_hdr {
-                                                continue;
-                                            }
-                                            // Identical guard collision across separate headers (C-C18)
-                                            state.mark_non_include_taint();
+                                            mark_active_ancestors_suppressed(
+                                                state,
+                                                header_observations,
+                                            );
                                             if let Some(obs_map) = header_observations.as_mut() {
-                                                obs_map.entry(target_hdr.clone()).or_default().push(
-                                                    IncluderHeaderObservation {
-                                                        prior_tainted: true,
+                                                obs_map
+                                                    .entry(target_hdr.clone())
+                                                    .or_default()
+                                                    .push(IncluderHeaderObservation {
+                                                        includer_root_tu: state
+                                                            .root_file
+                                                            .to_string(),
+                                                        entry_tainted: true,
+                                                        exit_tainted: true,
+                                                        suppressed_or_skipped: true,
                                                         prior_non_guard_macros_nonempty: !state
                                                             .non_guard_macros
                                                             .is_empty(),
@@ -826,8 +1004,45 @@ fn walk_file_items(
                                                         prior_shadow_names: state
                                                             .ordinary_shadows
                                                             .clone(),
-                                                    },
-                                                );
+                                                        observed_func_contexts: Vec::new(),
+                                                    });
+                                            }
+                                            continue;
+                                        }
+                                        if let Some(owner) = state.guard_owners.get(guard) {
+                                            if owner == &target_hdr {
+                                                continue;
+                                            }
+                                            // Identical guard collision across separate headers (C-C18 / C-R04-B)
+                                            state.mark_non_include_taint();
+                                            mark_active_ancestors_suppressed(
+                                                state,
+                                                header_observations,
+                                            );
+                                            if let Some(obs_map) = header_observations.as_mut() {
+                                                obs_map
+                                                    .entry(target_hdr.clone())
+                                                    .or_default()
+                                                    .push(IncluderHeaderObservation {
+                                                        includer_root_tu: state
+                                                            .root_file
+                                                            .to_string(),
+                                                        entry_tainted: true,
+                                                        exit_tainted: true,
+                                                        suppressed_or_skipped: true,
+                                                        prior_non_guard_macros_nonempty: !state
+                                                            .non_guard_macros
+                                                            .is_empty(),
+                                                        prior_decl_names: state
+                                                            .decl_table
+                                                            .keys()
+                                                            .cloned()
+                                                            .collect(),
+                                                        prior_shadow_names: state
+                                                            .ordinary_shadows
+                                                            .clone(),
+                                                        observed_func_contexts: Vec::new(),
+                                                    });
                                             }
                                             continue;
                                         }
@@ -838,22 +1053,37 @@ fn walk_file_items(
                                     if h_ext.has_pragma_once {
                                         state.pragma_once_included.insert(target_hdr.clone());
                                     }
-                                    if let Some(obs_map) = header_observations.as_mut() {
-                                        obs_map.entry(target_hdr.clone()).or_default().push(
-                                            IncluderHeaderObservation {
-                                                prior_tainted: state.tu_tainted,
-                                                prior_non_guard_macros_nonempty: !state
-                                                    .non_guard_macros
-                                                    .is_empty(),
-                                                prior_decl_names: state
-                                                    .decl_table
-                                                    .keys()
-                                                    .cloned()
-                                                    .collect(),
-                                                prior_shadow_names: state.ordinary_shadows.clone(),
-                                            },
-                                        );
-                                    }
+                                    let pushed_obs = if let Some(obs_map) =
+                                        header_observations.as_mut()
+                                    {
+                                        let list = obs_map.entry(target_hdr.clone()).or_default();
+                                        let obs_idx = list.len();
+                                        list.push(IncluderHeaderObservation {
+                                            includer_root_tu: state.root_file.to_string(),
+                                            entry_tainted: state.tu_tainted,
+                                            exit_tainted: state.tu_tainted,
+                                            suppressed_or_skipped: false,
+                                            prior_non_guard_macros_nonempty: !state
+                                                .non_guard_macros
+                                                .is_empty(),
+                                            prior_decl_names: state
+                                                .decl_table
+                                                .keys()
+                                                .cloned()
+                                                .collect(),
+                                            prior_shadow_names: state.ordinary_shadows.clone(),
+                                            observed_func_contexts: vec![
+                                                None;
+                                                h_ext.func_defs.len()
+                                            ],
+                                        });
+                                        state
+                                            .active_header_obs_stack
+                                            .push((target_hdr.clone(), obs_idx));
+                                        true
+                                    } else {
+                                        false
+                                    };
                                     state.active_stack.push(target_hdr.clone());
                                     walk_file_items(
                                         &target_hdr,
@@ -869,13 +1099,63 @@ fn walk_file_items(
                                         header_observations,
                                     );
                                     state.active_stack.pop();
+                                    if pushed_obs {
+                                        if let Some((popped_hdr, popped_idx)) =
+                                            state.active_header_obs_stack.pop()
+                                        {
+                                            if let Some(obs_map) = header_observations.as_mut() {
+                                                if let Some(obs) = obs_map
+                                                    .get_mut(&popped_hdr)
+                                                    .and_then(|l| l.get_mut(popped_idx))
+                                                {
+                                                    if state.tu_tainted {
+                                                        obs.exit_tainted = true;
+                                                    }
+                                                }
+                                                if state.tu_tainted {
+                                                    for (anc_hdr, anc_idx) in
+                                                        &state.active_header_obs_stack
+                                                    {
+                                                        if let Some(anc_obs) = obs_map
+                                                            .get_mut(anc_hdr)
+                                                            .and_then(|l| l.get_mut(*anc_idx))
+                                                        {
+                                                            anc_obs.exit_tainted = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            IncludeResolve::RejectedHeader(rt) => {
+                                state.mark_non_include_taint();
+                                mark_active_ancestors_suppressed(state, header_observations);
+                                if is_root {
+                                    waiters.insert(format!("inc:{rt}"));
+                                    import_unresolved.push(UnresolvedReference {
+                                        file: cur_file.to_string(),
+                                        enclosing_symbol: None,
+                                        line: inc.line,
+                                        kind: UnresolvedRefKind::Import,
+                                        raw_target: raw.clone(),
+                                        reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                            detail: "included header excluded by H1-strict C dialect admission".to_string(),
+                                        },
+                                    });
                                 }
                             }
                             IncludeResolve::Ambiguous(cands) => {
                                 state.mark_non_include_taint();
+                                mark_active_ancestors_suppressed(state, header_observations);
                                 if is_root {
                                     for c in &cands {
-                                        deps.insert(c.clone());
+                                        if state.admitted_headers.contains(c) {
+                                            deps.insert(c.clone());
+                                        } else {
+                                            waiters.insert(format!("inc:{c}"));
+                                        }
                                     }
                                     import_unresolved.push(UnresolvedReference {
                                         file: cur_file.to_string(),
@@ -905,6 +1185,28 @@ fn walk_file_items(
                                         reason: UnresolvedRefReason::UnsupportedBuildConfig {
                                             detail:
                                                 "non-relative include requires unknown -I search path"
+                                                    .to_string(),
+                                        },
+                                    });
+                                }
+                            }
+                            IncludeResolve::NonRelativeRejectedSearchPath(cand) => {
+                                state.mark_non_include_taint();
+                                mark_active_ancestors_suppressed(state, header_observations);
+                                if is_root {
+                                    waiters.insert(format!("inc:{cand}"));
+                                    if let Some(rt) = resolved_rel {
+                                        waiters.insert(format!("inc:{rt}"));
+                                    }
+                                    import_unresolved.push(UnresolvedReference {
+                                        file: cur_file.to_string(),
+                                        enclosing_symbol: None,
+                                        line: inc.line,
+                                        kind: UnresolvedRefKind::Import,
+                                        raw_target: raw.clone(),
+                                        reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                            detail:
+                                                "non-relative include targets H1-strict rejected header"
                                                     .to_string(),
                                         },
                                     });
@@ -990,6 +1292,11 @@ fn walk_file_items(
             }
             CTopLevelItem::FuncDef(def_idx) => {
                 if let Some(fdef) = cur_ext.func_defs.get(*def_idx) {
+                    if fdef.has_body_preproc_hazard {
+                        // C-R03: Preprocessing directives inside a function body/declarator do not
+                        // end at lexical scope boundaries; taint the rest of the TU and active headers.
+                        state.mark_non_include_taint();
+                    }
                     let sym = &cur_ext.symbols[fdef.symbol_idx];
                     let ck = sym.key.to_canonical_string();
                     let is_durable =
@@ -1001,18 +1308,21 @@ fn walk_file_items(
                         fdef,
                         state,
                     );
+                    let captured = CapturedCallContext {
+                        tu_tainted: state.tu_tainted,
+                        only_missing_include_taint: state.only_missing_include_taint,
+                        non_guard_macros: state.non_guard_macros.clone(),
+                        ordinary_shadows: state.ordinary_shadows.clone(),
+                        decl_table: state.decl_table.clone(),
+                    };
                     if is_root {
-                        captured_contexts[*def_idx] = CapturedCallContext {
-                            tu_tainted: state.tu_tainted,
-                            only_missing_include_taint: state.only_missing_include_taint,
-                            non_guard_macros: state.non_guard_macros.clone(),
-                            ordinary_shadows: state.ordinary_shadows.clone(),
-                            decl_table: state.decl_table.clone(),
-                        };
-                        if !matches!(
-                            eff_linkage,
-                            EffectiveLinkage::Internal | EffectiveLinkage::StaticInline
-                        ) {
+                        captured_contexts[*def_idx] = captured;
+                        if !cur_ext.is_header
+                            && !matches!(
+                                eff_linkage,
+                                EffectiveLinkage::Internal | EffectiveLinkage::StaticInline
+                            )
+                        {
                             global_candidates.push((
                                 fdef.name.clone(),
                                 GlobalDefCandidate {
@@ -1024,6 +1334,45 @@ fn walk_file_items(
                                     has_parse_error: fdef.has_parse_error,
                                     is_conditional: fdef.is_conditional,
                                     provider_tu_complete: false,
+                                    from_included_header: false,
+                                },
+                            ));
+                        }
+                    } else if !state.root_is_header {
+                        if let Some((top_hdr, top_idx)) = state.active_header_obs_stack.last() {
+                            if top_hdr == cur_file {
+                                if let Some(obs_map) = header_observations.as_mut() {
+                                    if let Some(obs) =
+                                        obs_map.get_mut(top_hdr).and_then(|l| l.get_mut(*top_idx))
+                                    {
+                                        if let Some(slot) =
+                                            obs.observed_func_contexts.get_mut(*def_idx)
+                                        {
+                                            *slot = Some(captured);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !matches!(
+                            eff_linkage,
+                            EffectiveLinkage::Internal | EffectiveLinkage::StaticInline
+                        ) {
+                            // C-R04-A: An included header non-static definition is NOT an eligible
+                            // external provider, but MUST remain a competing blocker if another TU
+                            // defines the same external symbol.
+                            global_candidates.push((
+                                fdef.name.clone(),
+                                GlobalDefCandidate {
+                                    file: state.root_file.to_string(),
+                                    canonical_key: ck,
+                                    effective_linkage: EffectiveLinkage::UnsupportedOrConflicting,
+                                    sig: fdef.sig.clone(),
+                                    is_durable: false,
+                                    has_parse_error: fdef.has_parse_error,
+                                    is_conditional: fdef.is_conditional,
+                                    provider_tu_complete: false,
+                                    from_included_header: true,
                                 },
                             ));
                         }
@@ -1046,10 +1395,17 @@ fn apply_func_decl_to_tu(fd: &CFuncDeclInfo, state: &mut TuWalkState<'_>) {
         &fd.sig,
         state.tu_tainted,
     );
-    let in_tu_def = state
-        .decl_table
-        .get(&fd.name)
-        .and_then(|prev| prev.in_tu_def.clone());
+    let in_tu_def = if matches!(
+        next_linkage,
+        EffectiveLinkage::UnsupportedInline | EffectiveLinkage::UnsupportedOrConflicting
+    ) {
+        None
+    } else {
+        state
+            .decl_table
+            .get(&fd.name)
+            .and_then(|prev| prev.in_tu_def.clone())
+    };
     state.decl_table.insert(
         fd.name.clone(),
         TuFuncState {
@@ -1069,6 +1425,22 @@ fn apply_func_def_to_tu(
 ) -> EffectiveLinkage {
     if fdef.is_conditional {
         state.ordinary_shadows.insert(fdef.name.clone());
+        return EffectiveLinkage::UnsupportedOrConflicting;
+    }
+    if state
+        .decl_table
+        .get(&fdef.name)
+        .is_some_and(|prev| prev.in_tu_def.is_some())
+    {
+        // C-R04-B: Never overwrite an existing conflicting physical definition in the same TU.
+        state.decl_table.insert(
+            fdef.name.clone(),
+            TuFuncState {
+                effective_linkage: EffectiveLinkage::UnsupportedOrConflicting,
+                sig: fdef.sig.clone(),
+                in_tu_def: None,
+            },
+        );
         return EffectiveLinkage::UnsupportedOrConflicting;
     }
     let next_linkage = compute_next_linkage(
@@ -1347,14 +1719,52 @@ fn resolve_c_call_site(
         }
     }
 
-    // C-C17: For calls physically located inside a `.h` file, verify context-independence across
-    // all includers in the workspace.
-    if let Some(obs_list) = header_observations {
+    // C-C17 / C-R04-B: For calls physically located inside a `.h` file, verify positive
+    // context-independence across ALL actual includer `.c` TUs in the workspace.
+    if ext.is_header {
+        let Some(obs_list) = header_observations else {
+            push_unres(
+                res,
+                UnresolvedRefReason::UnsupportedBuildConfig {
+                    detail: "header-originating call lacks supporting C translation unit includer"
+                        .to_string(),
+                },
+            );
+            return;
+        };
+        if obs_list.is_empty() {
+            push_unres(
+                res,
+                UnresolvedRefReason::UnsupportedBuildConfig {
+                    detail: "header-originating call lacks supporting C translation unit includer"
+                        .to_string(),
+                },
+            );
+            return;
+        }
+        let standalone_decl = ctx.decl_table.get(callee);
         for obs in obs_list {
-            if obs.prior_tainted
+            if obs.includer_root_tu != ext.rel_path {
+                res.deps.insert(obs.includer_root_tu.clone());
+            }
+            if obs.entry_tainted
+                || obs.exit_tainted
+                || obs.suppressed_or_skipped
                 || obs.prior_non_guard_macros_nonempty
                 || obs.prior_decl_names.contains(callee)
                 || obs.prior_shadow_names.contains(callee)
+            {
+                push_unres(res, UnresolvedRefReason::MacroOrCfgUnsupported);
+                return;
+            }
+            let Some(Some(inc_ctx)) = obs.observed_func_contexts.get(cs.func_def_idx) else {
+                push_unres(res, UnresolvedRefReason::MacroOrCfgUnsupported);
+                return;
+            };
+            if inc_ctx.tu_tainted
+                || inc_ctx.non_guard_macros.contains(callee)
+                || inc_ctx.ordinary_shadows.contains(callee)
+                || inc_ctx.decl_table.get(callee) != standalone_decl
             {
                 push_unres(res, UnresolvedRefReason::MacroOrCfgUnsupported);
                 return;
@@ -1395,18 +1805,20 @@ fn resolve_c_call_site(
         | EffectiveLinkage::External => {}
     }
 
-    let (decl_params_len, is_variadic) = match &decl.sig {
+    let (decl_params, is_variadic) = match &decl.sig {
         CSigStatus::Supported {
             params,
             is_variadic,
             ..
-        } => (params.len(), *is_variadic),
+        } => (params, *is_variadic),
         CSigStatus::Unsupported { reason } => {
             if decl.effective_linkage == EffectiveLinkage::External {
                 res.waiters.insert(format!("sym:{callee}"));
                 if let Some(cands) = global_candidates.get(callee) {
                     for c in cands {
-                        res.deps.insert(c.file.clone());
+                        if c.file != ext.rel_path {
+                            res.deps.insert(c.file.clone());
+                        }
                     }
                 }
             }
@@ -1430,8 +1842,35 @@ fn resolve_c_call_site(
         return;
     }
 
-    if cs.arg_count != decl_params_len {
+    if cs.args.len() != decl_params.len() {
         push_unres(res, UnresolvedRefReason::SymbolNotFoundInModule);
+        return;
+    }
+
+    // D-CR01 (R01-A): Require positively established argument compatibility for every argument.
+    let all_args_compatible = cs
+        .args
+        .iter()
+        .zip(decl_params.iter())
+        .all(|(arg, param)| c_call_arg_matches_param(arg, param));
+    if !all_args_compatible {
+        if decl.effective_linkage == EffectiveLinkage::External {
+            res.waiters.insert(format!("sym:{callee}"));
+            if let Some(cands) = global_candidates.get(callee) {
+                for c in cands {
+                    if c.file != ext.rel_path {
+                        res.deps.insert(c.file.clone());
+                    }
+                }
+            }
+        }
+        push_unres(
+            res,
+            UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: "call-site argument type compatibility not positively established"
+                    .to_string(),
+            },
+        );
         return;
     }
 
@@ -1545,8 +1984,21 @@ fn resolve_c_call_site(
     }
 }
 
+fn c_call_arg_matches_param(arg: &CCallArg, param: &CSimpleType) -> bool {
+    match arg {
+        CCallArg::ExactScalarType(arg_ty) => arg_ty == param,
+        CCallArg::OrdinaryStringLiteral => {
+            param.base == CSimpleBaseType::Char
+                && param.base_const
+                && !param.base_volatile
+                && param.ptr_quals.len() == 1
+        }
+        CCallArg::Unsupported => false,
+    }
+}
+
 // ============================================================================
-// CIRV v1 lossless rkyv DTOs
+// CIRV v2 lossless rkyv DTOs
 // ============================================================================
 
 #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
@@ -1773,22 +2225,28 @@ struct CFileResolvedDto {
     unresolved_count: u32,
     module_deps: Vec<String>,
     waiters: Vec<String>,
+    known_rejected_headers: Vec<String>,
 }
 
-fn validate_c_header(bytes: &[u8]) -> Result<&[u8], IrCacheError> {
+fn inspect_c_header(bytes: &[u8]) -> Result<(u32, &[u8]), IrCacheError> {
     if bytes.len() < C_IR_CACHE_HEADER_LEN || &bytes[..8] != C_IR_CACHE_MAGIC {
         return Err(IrCacheError::Codec("invalid CIRV magic header".to_string()));
     }
     let parsed_ver = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    Ok((parsed_ver, &bytes[C_IR_CACHE_HEADER_LEN..]))
+}
+
+fn validate_c_header(bytes: &[u8]) -> Result<&[u8], IrCacheError> {
+    let (parsed_ver, body) = inspect_c_header(bytes)?;
     if parsed_ver != C_IR_CACHE_FORMAT_VER {
         return Err(IrCacheError::IncompatiblePartition(format!(
             "C cache payload version {parsed_ver} != expected {C_IR_CACHE_FORMAT_VER}"
         )));
     }
-    Ok(&bytes[C_IR_CACHE_HEADER_LEN..])
+    Ok(body)
 }
 
-fn encode_c_parsed_v1(ext: &CFileExtraction) -> Result<Vec<u8>, IrCacheError> {
+fn encode_c_parsed_v2(ext: &CFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     let dto = CFileExtractDto::from_extraction(ext);
     let body = encode_rkyv(&dto)?;
     let mut out = Vec::with_capacity(C_IR_CACHE_HEADER_LEN + body.len());
@@ -1798,7 +2256,7 @@ fn encode_c_parsed_v1(ext: &CFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     Ok(out)
 }
 
-fn decode_c_parsed_v1(
+fn decode_c_parsed_v2(
     bytes: &[u8],
     max_blob_bytes: usize,
     max_total_bytes: usize,
@@ -1809,7 +2267,10 @@ fn decode_c_parsed_v1(
     dto.into_extraction()
 }
 
-fn encode_c_resolved_v1(res: &PerFileResolution) -> Result<Vec<u8>, IrCacheError> {
+fn encode_c_resolved_v2(
+    res: &PerFileResolution,
+    known_rejected_headers: &BTreeSet<String>,
+) -> Result<Vec<u8>, IrCacheError> {
     let summary = res.file_summary.as_ref().ok_or_else(|| {
         IrCacheError::Integrity("missing FileIrSummary during CIRV encode".to_string())
     })?;
@@ -1902,6 +2363,7 @@ fn encode_c_resolved_v1(res: &PerFileResolution) -> Result<Vec<u8>, IrCacheError
         unresolved_count: summary.capability.unresolved_references,
         module_deps: res.deps.iter().cloned().collect(),
         waiters: res.waiters.iter().cloned().collect(),
+        known_rejected_headers: known_rejected_headers.iter().cloned().collect(),
     };
     let body = encode_rkyv(&dto)?;
     let mut out = Vec::with_capacity(C_IR_CACHE_HEADER_LEN + body.len());
@@ -1911,12 +2373,12 @@ fn encode_c_resolved_v1(res: &PerFileResolution) -> Result<Vec<u8>, IrCacheError
     Ok(out)
 }
 
-fn decode_c_resolved_v1(
+fn decode_c_resolved_v2(
     bytes: &[u8],
     max_blob_bytes: usize,
     max_total_bytes: usize,
     decoded_acc: &mut usize,
-) -> Result<PerFileResolution, IrCacheError> {
+) -> Result<(PerFileResolution, Vec<String>), IrCacheError> {
     let body = validate_c_header(bytes)?;
     let dto: CFileResolvedDto = decode_rkyv(body, max_blob_bytes, max_total_bytes, decoded_acc)?;
     let mut nodes = BTreeMap::new();
@@ -2034,33 +2496,36 @@ fn decode_c_resolved_v1(
         });
     }
 
-    Ok(PerFileResolution {
-        nodes,
-        edges,
-        unresolved,
-        file_summary: Some(FileIrSummary {
-            rel_path: dto.rel_path,
-            module_name: dto.module_name,
-            content_blake3: dto.content_blake3,
-            body_fp: dto.body_fp,
-            resolution_fp: dto.resolution_fp,
-            resolution_completeness: if dto.complete {
-                IrResolutionCompleteness::Complete
-            } else {
-                IrResolutionCompleteness::ConservativeApproximate
-            },
-            has_wildcard_import: false,
-            parse_error_count: dto.parse_error_count,
-            capability: FileCapability {
-                language: "c".to_string(),
-                analysis_tier: 1,
-                parse_status: dto.parse_status,
-                symbol_resolution: "ast_v2_local".to_string(),
-                call_graph: "c_ast_v2_cross_file".to_string(),
-                unresolved_references: dto.unresolved_count,
-            },
-        }),
-        deps: dto.module_deps.into_iter().collect(),
-        waiters: dto.waiters.into_iter().collect(),
-    })
+    Ok((
+        PerFileResolution {
+            nodes,
+            edges,
+            unresolved,
+            file_summary: Some(FileIrSummary {
+                rel_path: dto.rel_path,
+                module_name: dto.module_name,
+                content_blake3: dto.content_blake3,
+                body_fp: dto.body_fp,
+                resolution_fp: dto.resolution_fp,
+                resolution_completeness: if dto.complete {
+                    IrResolutionCompleteness::Complete
+                } else {
+                    IrResolutionCompleteness::ConservativeApproximate
+                },
+                has_wildcard_import: false,
+                parse_error_count: dto.parse_error_count,
+                capability: FileCapability {
+                    language: "c".to_string(),
+                    analysis_tier: 1,
+                    parse_status: dto.parse_status,
+                    symbol_resolution: "ast_v2_local".to_string(),
+                    call_graph: "c_ast_v2_cross_file".to_string(),
+                    unresolved_references: dto.unresolved_count,
+                },
+            }),
+            deps: dto.module_deps.into_iter().collect(),
+            waiters: dto.waiters.into_iter().collect(),
+        },
+        dto.known_rejected_headers,
+    ))
 }

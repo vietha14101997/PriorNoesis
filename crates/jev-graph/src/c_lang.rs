@@ -2,7 +2,7 @@
 //! physical symbol identity, positive C function-type subset, and single-parse stats.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jev_symbol::{Fingerprint, SymbolKey};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -209,12 +209,20 @@ pub enum CCallKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum CCallArg {
+    ExactScalarType(CSimpleType),
+    OrdinaryStringLiteral,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct CCallSite {
     pub func_def_idx: usize,
     pub enclosing_symbol_idx: usize,
     pub kind: CCallKind,
     pub raw_target: String,
     pub arg_count: usize,
+    pub args: Vec<CCallArg>,
     pub line: u32,
     pub byte_offset: usize,
     pub shadowed_by_local: bool,
@@ -932,6 +940,312 @@ struct RawCSymbol {
 struct BodyWalkScope {
     ordinary_shadows: BTreeSet<String>,
     block_func_decls: BTreeSet<String>,
+    local_var_types: BTreeMap<String, Option<CSimpleType>>,
+}
+
+fn subtree_has_preproc_hazard(node: Node<'_>) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        let k = n.kind();
+        if k.starts_with("preproc_") || k == "macro_type_specifier" {
+            return true;
+        }
+        let mut cur = n.walk();
+        for ch in n.children(&mut cur) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn extract_simple_var_type_from_decl(
+    base_ty: &CSimpleType,
+    decl_node: Node<'_>,
+    source: &[u8],
+) -> Option<(String, CSimpleType)> {
+    let mut ptr_quals = Vec::new();
+    let mut cur = decl_node;
+    while cur.kind() == "pointer_declarator" || cur.kind() == "abstract_pointer_declarator" {
+        let (c, v, r) = collect_qualifiers(cur, source);
+        let mask = (u8::from(c)) | (u8::from(v) << 1) | (u8::from(r) << 2);
+        ptr_quals.push(mask);
+        cur = cur.child_by_field_name("declarator")?;
+    }
+    if cur.kind() != "identifier" {
+        return None;
+    }
+    let name = node_text(cur, source).trim();
+    if name.is_empty() {
+        return None;
+    }
+    if ptr_quals.is_empty() && base_ty.base == CSimpleBaseType::Void {
+        return None;
+    }
+    let mut ty = base_ty.clone();
+    if ptr_quals.is_empty() {
+        ty.base_const = false;
+        ty.base_volatile = false;
+    } else if let Some(outer) = ptr_quals.first_mut() {
+        *outer = 0;
+    }
+    ty.ptr_quals = ptr_quals;
+    Some((name.to_string(), ty))
+}
+
+fn decl_has_unsupported_storage_for_local_type(decl_node: Node<'_>, source: &[u8]) -> bool {
+    let mut cur = decl_node.walk();
+    for ch in decl_node.children(&mut cur) {
+        if ch.kind() == "storage_class_specifier" {
+            let t = node_text(ch, source).trim();
+            if matches!(t, "extern" | "typedef" | "_Thread_local" | "__thread") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_char_literal(raw: &str) -> CCallArg {
+    // Ordinary character constant only (no L', u', U', u8' prefixes); C int type (ISO C 6.4.4.4p10).
+    let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        return CCallArg::Unsupported;
+    };
+    if inner.is_empty() {
+        return CCallArg::Unsupported;
+    }
+    let mut chars = inner.chars();
+    let first = chars.next().unwrap();
+    let valid = if first == '\\' {
+        let Some(esc) = chars.next() else {
+            return CCallArg::Unsupported;
+        };
+        match esc {
+            'n' | 't' | 'r' | '\\' | '\'' | '"' | '?' | 'a' | 'b' | 'f' | 'v' => {
+                chars.next().is_none()
+            }
+            '0'..='7' => {
+                let mut val = esc.to_digit(8).unwrap();
+                let mut ok = true;
+                for (cnt, c) in (1usize..).zip(chars) {
+                    if !('0'..='7').contains(&c) || cnt >= 3 {
+                        ok = false;
+                        break;
+                    }
+                    val = val * 8 + c.to_digit(8).unwrap();
+                }
+                ok && val <= 127
+            }
+            'x' => {
+                let rest: String = chars.collect();
+                !rest.is_empty()
+                    && rest.len() <= 2
+                    && rest.chars().all(|c| c.is_ascii_hexdigit())
+                    && u8::from_str_radix(&rest, 16).is_ok_and(|v| v <= 127)
+            }
+            _ => false,
+        }
+    } else {
+        first.is_ascii() && first != '\n' && first != '\r' && chars.next().is_none()
+    };
+    if valid {
+        CCallArg::ExactScalarType(CSimpleType {
+            base: CSimpleBaseType::Int,
+            base_const: false,
+            base_volatile: false,
+            ptr_quals: Vec::new(),
+        })
+    } else {
+        CCallArg::Unsupported
+    }
+}
+
+fn classify_number_literal(raw: &str, neg: bool) -> CCallArg {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.contains('\'')
+        || s.contains('_')
+        || s.starts_with("0b")
+        || s.starts_with("0B")
+        || s.contains('p')
+        || s.contains('P')
+        || s.ends_with('i')
+        || s.ends_with('I')
+        || s.ends_with('j')
+        || s.ends_with('J')
+    {
+        return CCallArg::Unsupported;
+    }
+
+    let is_hex = s.starts_with("0x") || s.starts_with("0X");
+    let is_float = !is_hex && (s.contains('.') || s.contains('e') || s.contains('E'));
+
+    if is_float {
+        let (body, base) = if let Some(b) = s.strip_suffix(['f', 'F']) {
+            (b, CSimpleBaseType::Float)
+        } else if let Some(b) = s.strip_suffix(['l', 'L']) {
+            (b, CSimpleBaseType::LongDouble)
+        } else {
+            (s, CSimpleBaseType::Double)
+        };
+        if body.is_empty() {
+            return CCallArg::Unsupported;
+        }
+        if body.ends_with(['f', 'F', 'l', 'L', 'd', 'D']) {
+            return CCallArg::Unsupported;
+        }
+        let Ok(val) = body.parse::<f64>() else {
+            return CCallArg::Unsupported;
+        };
+        if !val.is_finite() {
+            return CCallArg::Unsupported;
+        }
+        if base == CSimpleBaseType::Float && !(val as f32).is_finite() {
+            return CCallArg::Unsupported;
+        }
+        return CCallArg::ExactScalarType(CSimpleType {
+            base,
+            base_const: false,
+            base_volatile: false,
+            ptr_quals: Vec::new(),
+        });
+    }
+
+    // Integer literal path: parse suffix strictly (ISO C 6.4.4.1)
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'u' | b'U' | b'l' | b'L') {
+        end -= 1;
+    }
+    let digits_str = &s[..end];
+    let suffix = &s[end..];
+    if digits_str.is_empty() {
+        return CCallArg::Unsupported;
+    }
+
+    enum IntSuffix {
+        None,
+        U,
+        L,
+        Ul,
+        Ll,
+        Ull,
+    }
+    let parsed_suffix = match suffix {
+        "" => IntSuffix::None,
+        "u" | "U" => IntSuffix::U,
+        "l" | "L" => IntSuffix::L,
+        "ul" | "uL" | "Ul" | "UL" | "lu" | "lU" | "Lu" | "LU" => IntSuffix::Ul,
+        "ll" | "LL" => IntSuffix::Ll,
+        "ull" | "uLL" | "Ull" | "ULL" | "llu" | "llU" | "LLu" | "LLU" => IntSuffix::Ull,
+        _ => return CCallArg::Unsupported,
+    };
+
+    if neg && matches!(parsed_suffix, IntSuffix::U | IntSuffix::Ul | IntSuffix::Ull) {
+        return CCallArg::Unsupported;
+    }
+
+    let val: u128 = if is_hex {
+        let hex_digits = &digits_str[2..];
+        if hex_digits.is_empty() || !hex_digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            return CCallArg::Unsupported;
+        }
+        let Ok(v) = u128::from_str_radix(hex_digits, 16) else {
+            return CCallArg::Unsupported;
+        };
+        v
+    } else if digits_str.starts_with('0') && digits_str.len() > 1 {
+        let oct_digits = &digits_str[1..];
+        if !oct_digits.chars().all(|c| ('0'..='7').contains(&c)) {
+            return CCallArg::Unsupported;
+        }
+        let Ok(v) = u128::from_str_radix(oct_digits, 8) else {
+            return CCallArg::Unsupported;
+        };
+        v
+    } else {
+        if !digits_str.chars().all(|c| c.is_ascii_digit()) {
+            return CCallArg::Unsupported;
+        }
+        let Ok(v) = digits_str.parse::<u128>() else {
+            return CCallArg::Unsupported;
+        };
+        v
+    };
+
+    // Portable ISO C minimum-width ranges (do not assume host ABI == target ABI).
+    let base = match parsed_suffix {
+        IntSuffix::None if val <= 32_767 => CSimpleBaseType::Int,
+        IntSuffix::U if val <= 65_535 => CSimpleBaseType::UnsignedInt,
+        IntSuffix::L if val <= 2_147_483_647 => CSimpleBaseType::Long,
+        IntSuffix::Ul if val <= 4_294_967_295 => CSimpleBaseType::UnsignedLong,
+        IntSuffix::Ll if val <= 9_223_372_036_854_775_807 => CSimpleBaseType::LongLong,
+        IntSuffix::Ull if val <= u64::MAX as u128 => CSimpleBaseType::UnsignedLongLong,
+        _ => return CCallArg::Unsupported,
+    };
+
+    CCallArg::ExactScalarType(CSimpleType {
+        base,
+        base_const: false,
+        base_volatile: false,
+        ptr_quals: Vec::new(),
+    })
+}
+
+fn classify_call_arg(arg_node: Node<'_>, source: &[u8], scopes: &[BodyWalkScope]) -> CCallArg {
+    if has_subtree_error(arg_node) {
+        return CCallArg::Unsupported;
+    }
+    match arg_node.kind() {
+        "string_literal" => {
+            let raw = node_text(arg_node, source).trim();
+            if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+                CCallArg::OrdinaryStringLiteral
+            } else {
+                CCallArg::Unsupported
+            }
+        }
+        "char_literal" => classify_char_literal(node_text(arg_node, source).trim()),
+        "number_literal" => classify_number_literal(node_text(arg_node, source), false),
+        "unary_expression" => {
+            let op = arg_node
+                .child_by_field_name("operator")
+                .map(|o| node_text(o, source).trim())
+                .unwrap_or("");
+            let arg = arg_node.child_by_field_name("argument");
+            match (op, arg) {
+                ("+", Some(n)) if n.kind() == "number_literal" => {
+                    classify_number_literal(node_text(n, source), false)
+                }
+                ("-", Some(n)) if n.kind() == "number_literal" => {
+                    classify_number_literal(node_text(n, source), true)
+                }
+                _ => CCallArg::Unsupported,
+            }
+        }
+        "identifier" => {
+            let name = node_text(arg_node, source).trim();
+            if name.is_empty() {
+                return CCallArg::Unsupported;
+            }
+            for scope in scopes.iter().rev() {
+                if scope.block_func_decls.contains(name) {
+                    return CCallArg::Unsupported;
+                }
+                if let Some(ty_opt) = scope.local_var_types.get(name) {
+                    return match ty_opt {
+                        Some(ty) => CCallArg::ExactScalarType(ty.clone()),
+                        None => CCallArg::Unsupported,
+                    };
+                }
+                if scope.ordinary_shadows.contains(name) {
+                    return CCallArg::Unsupported;
+                }
+            }
+            CCallArg::Unsupported
+        }
+        // Defer all other forms including unary &id (pointer_expression), casts, calls, binary ops.
+        _ => CCallArg::Unsupported,
+    }
 }
 
 fn collect_body_calls(
@@ -943,7 +1257,7 @@ fn collect_body_calls(
     has_body_preproc_hazard: &mut bool,
 ) {
     let mut scopes: Vec<BodyWalkScope> = vec![BodyWalkScope::default()];
-    // Add function parameter names to initial function scope
+    // Add function parameter names (and positively established simple types) to initial function scope
     if let Some(decl_root) = func_node.child_by_field_name("declarator") {
         let mut cur = decl_root;
         while cur.kind() == "pointer_declarator" {
@@ -958,15 +1272,49 @@ fn collect_body_calls(
                 let mut pcur = plist.walk();
                 for ch in plist.named_children(&mut pcur) {
                     if ch.kind() == "parameter_declaration" {
+                        let typed_param = if !has_nested_attr_or_asm(ch) && !has_subtree_error(ch) {
+                            ch.child_by_field_name("type")
+                                .and_then(|pt| parse_simple_base_type(pt, ch, source))
+                                .and_then(|base_ty| {
+                                    ch.child_by_field_name("declarator").and_then(|pd| {
+                                        extract_simple_var_type_from_decl(&base_ty, pd, source)
+                                    })
+                                })
+                        } else {
+                            None
+                        };
                         if let Some(pd) = ch.child_by_field_name("declarator") {
                             let mut names = Vec::new();
                             collect_ordinary_declarator_names(pd, source, &mut names);
-                            scopes[0].ordinary_shadows.extend(names);
+                            for name in &names {
+                                scopes[0].ordinary_shadows.insert(name.clone());
+                            }
+                            if let Some((tname, tty)) = typed_param {
+                                if names.len() == 1 && names[0] == tname {
+                                    match scopes[0].local_var_types.entry(tname) {
+                                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                                            e.insert(None);
+                                        }
+                                        std::collections::btree_map::Entry::Vacant(e) => {
+                                            e.insert(Some(tty));
+                                        }
+                                    }
+                                } else {
+                                    for name in names {
+                                        scopes[0].local_var_types.insert(name, None);
+                                    }
+                                }
+                            } else {
+                                for name in names {
+                                    scopes[0].local_var_types.insert(name, None);
+                                }
+                            }
                         }
                     } else if ch.kind() == "identifier" {
                         let s = node_text(ch, source).trim();
                         if !s.is_empty() {
                             scopes[0].ordinary_shadows.insert(s.to_string());
+                            scopes[0].local_var_types.insert(s.to_string(), None);
                         }
                     }
                 }
@@ -1028,46 +1376,71 @@ fn walk_stmt_for_calls(
             scopes.pop();
             return;
         }
-        "preproc_if"
-        | "preproc_ifdef"
-        | "preproc_elif"
-        | "preproc_elifdef"
-        | "preproc_else"
-        | "preproc_def"
-        | "preproc_function_def"
-        | "preproc_call"
-        | "preproc_include"
-        | "macro_type_specifier" => {
+        k if k.starts_with("preproc_") || k == "macro_type_specifier" => {
             *has_body_preproc_hazard = true;
         }
         "declaration" | "type_definition" => {
-            // Walk init values BEFORE adding the declared identifier (or add block func decls).
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
-                if ch.kind() == "init_declarator" {
-                    if let Some(val) = ch.child_by_field_name("value") {
-                        walk_stmt_for_calls(
-                            val,
-                            func_def_idx,
-                            symbol_idx,
-                            source,
-                            scopes,
-                            enclosing_calls,
-                            out_calls,
-                            has_body_preproc_hazard,
-                        );
+            if subtree_has_preproc_hazard(node) {
+                *has_body_preproc_hazard = true;
+            }
+            // Local enum constants in source order (walk enumerator value before registering name).
+            let mut cur_e = node.walk();
+            for ch in node.children(&mut cur_e) {
+                if ch.kind() == "enum_specifier" {
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        let mut ecur = body.walk();
+                        for ech in body.named_children(&mut ecur) {
+                            if ech.kind() == "enumerator" {
+                                if let Some(ev) = ech.child_by_field_name("value") {
+                                    walk_stmt_for_calls(
+                                        ev,
+                                        func_def_idx,
+                                        symbol_idx,
+                                        source,
+                                        scopes,
+                                        enclosing_calls,
+                                        out_calls,
+                                        has_body_preproc_hazard,
+                                    );
+                                }
+                                if let Some(en) = ech.child_by_field_name("name") {
+                                    let s = node_text(en, source).trim();
+                                    if !s.is_empty() {
+                                        if let Some(top) = scopes.last_mut() {
+                                            top.ordinary_shadows.insert(s.to_string());
+                                            top.local_var_types.insert(s.to_string(), None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            // Record local shadows (note: labeled_statement and field_declaration never enter here)
+
+            let simple_base_ty = if node.kind() == "declaration"
+                && !has_nested_attr_or_asm(node)
+                && !has_subtree_error(node)
+                && !decl_has_unsupported_storage_for_local_type(node, source)
+            {
+                node.child_by_field_name("type")
+                    .and_then(|tn| parse_simple_base_type(tn, node, source))
+            } else {
+                None
+            };
+
+            // Sequential ISO C point-of-declaration ordering: register each declarator before its
+            // own initializer and before any subsequent declarator's initializer.
             let mut cur2 = node.walk();
             for ch in node.children_by_field_name("declarator", &mut cur2) {
-                let mut d = ch;
-                if d.kind() == "init_declarator" {
-                    if let Some(inner) = d.child_by_field_name("declarator") {
-                        d = inner;
-                    }
-                }
+                let (d, init_val) = if ch.kind() == "init_declarator" {
+                    (
+                        ch.child_by_field_name("declarator").unwrap_or(ch),
+                        ch.child_by_field_name("value"),
+                    )
+                } else {
+                    (ch, None)
+                };
                 let mut is_block_func = false;
                 let mut check = d;
                 while check.kind() == "pointer_declarator" {
@@ -1085,35 +1458,58 @@ fn walk_stmt_for_calls(
                 {
                     is_block_func = true;
                 }
+                let typed_var = if !is_block_func {
+                    simple_base_ty
+                        .as_ref()
+                        .and_then(|bt| extract_simple_var_type_from_decl(bt, d, source))
+                } else {
+                    None
+                };
                 let mut names = Vec::new();
                 collect_ordinary_declarator_names(d, source, &mut names);
                 if let Some(top) = scopes.last_mut() {
                     if is_block_func {
-                        top.block_func_decls.extend(names);
+                        for name in &names {
+                            top.block_func_decls.insert(name.clone());
+                            top.local_var_types.insert(name.clone(), None);
+                        }
                     } else {
-                        top.ordinary_shadows.extend(names);
-                    }
-                }
-            }
-            // Local enum constants
-            let mut cur3 = node.walk();
-            for ch in node.children(&mut cur3) {
-                if ch.kind() == "enum_specifier" {
-                    if let Some(body) = ch.child_by_field_name("body") {
-                        let mut ecur = body.walk();
-                        for ech in body.named_children(&mut ecur) {
-                            if ech.kind() == "enumerator" {
-                                if let Some(en) = ech.child_by_field_name("name") {
-                                    let s = node_text(en, source).trim();
-                                    if !s.is_empty() {
-                                        if let Some(top) = scopes.last_mut() {
-                                            top.ordinary_shadows.insert(s.to_string());
-                                        }
+                        for name in &names {
+                            top.ordinary_shadows.insert(name.clone());
+                        }
+                        if let Some((tname, tty)) = typed_var {
+                            if names.len() == 1 && names[0] == tname {
+                                match top.local_var_types.entry(tname) {
+                                    std::collections::btree_map::Entry::Occupied(mut e) => {
+                                        e.insert(None);
+                                    }
+                                    std::collections::btree_map::Entry::Vacant(e) => {
+                                        e.insert(Some(tty));
                                     }
                                 }
+                            } else {
+                                for name in names {
+                                    top.local_var_types.insert(name, None);
+                                }
+                            }
+                        } else {
+                            for name in names {
+                                top.local_var_types.insert(name, None);
                             }
                         }
                     }
+                }
+                if let Some(val) = init_val {
+                    walk_stmt_for_calls(
+                        val,
+                        func_def_idx,
+                        symbol_idx,
+                        source,
+                        scopes,
+                        enclosing_calls,
+                        out_calls,
+                        has_body_preproc_hazard,
+                    );
                 }
             }
             return;
@@ -1124,15 +1520,17 @@ fn walk_stmt_for_calls(
             let has_gen = subtree_has_generic(node);
             if let Some(fn_node) = node.child_by_field_name("function") {
                 let raw_target = node_text(fn_node, source).trim().to_string();
-                let arg_count = node
+                let args_classified: Vec<CCallArg> = node
                     .child_by_field_name("arguments")
                     .map(|args| {
                         let mut ac = args.walk();
                         args.named_children(&mut ac)
                             .filter(|c| c.kind() != "comment")
-                            .count()
+                            .map(|c| classify_call_arg(c, source, scopes))
+                            .collect()
                     })
-                    .unwrap_or(0);
+                    .unwrap_or_default();
+                let arg_count = args_classified.len();
                 let kind = if fn_node.kind() == "identifier" && !raw_target.is_empty() {
                     CCallKind::DirectIdent(raw_target.clone())
                 } else {
@@ -1151,6 +1549,7 @@ fn walk_stmt_for_calls(
                     kind,
                     raw_target: raw_target.clone(),
                     arg_count,
+                    args: args_classified,
                     line,
                     byte_offset: node.start_byte(),
                     shadowed_by_local: shadowed_local,
@@ -1656,7 +2055,7 @@ fn process_top_level_node(
                         walk_node_start: node.start_byte(),
                         walk_node_end: node.end_byte(),
                     });
-                    let mut has_body_preproc_hazard = false;
+                    let mut has_body_preproc_hazard = subtree_has_preproc_hazard(node);
                     collect_body_calls(
                         node,
                         func_def_idx,
@@ -1743,6 +2142,9 @@ fn process_top_level_node(
                         }
                     }
                 }
+                if subtree_has_preproc_hazard(node) {
+                    top_level_items.push(CTopLevelItem::UnsupportedTopLevel { line, start_byte });
+                }
             } else {
                 top_level_items.push(CTopLevelItem::UnsupportedTopLevel { line, start_byte });
             }
@@ -1761,6 +2163,9 @@ fn process_top_level_node(
                     name: sname,
                     start_byte: sbyte,
                 });
+            }
+            if subtree_has_preproc_hazard(node) {
+                top_level_items.push(CTopLevelItem::UnsupportedTopLevel { line, start_byte });
             }
         }
         "ERROR" | "MISSING" | "linkage_specification" | "expression_statement" => {
@@ -1851,7 +2256,7 @@ fn hash_sig_status(h: &mut blake3::Hasher, sig: &CSigStatus) {
 
 pub fn recompute_c_provider_fp(ext: &CFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"c-prov-fp-v1\0");
+    h.update(b"c-prov-fp-v2\0");
     h.update(&(ext.rel_path.len() as u32).to_le_bytes());
     h.update(ext.rel_path.as_bytes());
     h.update(&ext.admission_rule_ver.to_le_bytes());
@@ -1989,7 +2394,7 @@ pub fn recompute_c_provider_fp(ext: &CFileExtraction) -> String {
 
 pub fn recompute_c_resolution_fp(ext: &CFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"c-res-fp-v1\0");
+    h.update(b"c-res-fp-v2\0");
     h.update(ext.provider_fp.as_bytes());
     h.update(ext.body_fp.as_bytes());
     h.update(&(ext.call_sites.len() as u32).to_le_bytes());
@@ -2003,6 +2408,21 @@ pub fn recompute_c_resolution_fp(ext: &CFileExtraction) -> String {
             u8::from(cs.has_parse_error),
         ]);
         h.update(&(cs.arg_count as u32).to_le_bytes());
+        h.update(&(cs.args.len() as u32).to_le_bytes());
+        for arg in &cs.args {
+            match arg {
+                CCallArg::ExactScalarType(ty) => {
+                    h.update(&[1]);
+                    hash_simple_type(&mut h, ty);
+                }
+                CCallArg::OrdinaryStringLiteral => {
+                    h.update(&[2]);
+                }
+                CCallArg::Unsupported => {
+                    h.update(&[0]);
+                }
+            }
+        }
         h.update(&(cs.raw_target.len() as u32).to_le_bytes());
         h.update(cs.raw_target.as_bytes());
         h.update(&cs.line.to_le_bytes());

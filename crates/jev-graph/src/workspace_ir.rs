@@ -881,10 +881,11 @@ impl LanguagePartition for PartitionInstance {
     }
 }
 
-fn build_partition_from_sources(
+fn build_partition_from_sources_with_c_rejected(
     kind: PartitionKind,
     sources: &BTreeMap<String, Vec<u8>>,
     all_manifests: &BTreeMap<String, Vec<u8>>,
+    c_rejected_header_paths: &BTreeSet<String>,
 ) -> Result<Option<PartitionInstance>, IrInvariantError> {
     if sources.is_empty() {
         return Ok(None);
@@ -995,7 +996,10 @@ fn build_partition_from_sources(
             #[cfg(feature = "lang-c")]
             {
                 let _ = all_manifests;
-                let builder = CGraphBuilder::build_from_sources(sources);
+                let builder = CGraphBuilder::build_from_sources_with_rejected_headers(
+                    sources,
+                    c_rejected_header_paths,
+                );
                 if builder.graph().files.is_empty() {
                     Ok(None)
                 } else {
@@ -1004,7 +1008,7 @@ fn build_partition_from_sources(
             }
             #[cfg(not(feature = "lang-c"))]
             {
-                let _ = all_manifests;
+                let _ = (all_manifests, c_rejected_header_paths);
                 Ok(None)
             }
         }
@@ -1968,6 +1972,18 @@ impl WorkspaceGraphBuilder {
         sources: &BTreeMap<String, Vec<u8>>,
         manifests: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Self, IrInvariantError> {
+        Self::build_full_from_map_with_manifests_and_c_rejected_headers(
+            sources,
+            manifests,
+            &BTreeSet::new(),
+        )
+    }
+
+    pub(crate) fn build_full_from_map_with_manifests_and_c_rejected_headers(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        c_rejected_header_paths: &BTreeSet<String>,
+    ) -> Result<Self, IrInvariantError> {
         let mut norm_manifests = BTreeMap::new();
         for (rel, bytes) in manifests {
             norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
@@ -1984,7 +2000,12 @@ impl WorkspaceGraphBuilder {
         let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
-            slots[idx] = build_partition_from_sources(kind, &per_part_sources[idx], &norm_manifests)?;
+            slots[idx] = build_partition_from_sources_with_c_rejected(
+                kind,
+                &per_part_sources[idx],
+                &norm_manifests,
+                c_rejected_header_paths,
+            )?;
         }
 
         let mut parts: Vec<(&str, &GraphIr)> = Vec::new();
@@ -2006,6 +2027,7 @@ impl WorkspaceGraphBuilder {
     pub fn build_full_from_dir(root: &Path) -> Result<Self, std::io::Error> {
         let mut sources = BTreeMap::new();
         let mut manifests = BTreeMap::new();
+        let mut c_rejected_header_paths = BTreeSet::new();
         #[allow(clippy::too_many_arguments)]
         fn walk(
             base: &Path,
@@ -2016,6 +2038,7 @@ impl WorkspaceGraphBuilder {
             suppress_c: bool,
             sources: &mut BTreeMap<String, Vec<u8>>,
             manifests: &mut BTreeMap<String, Vec<u8>>,
+            c_rejected_header_paths: &mut BTreeSet<String>,
         ) -> Result<(), std::io::Error> {
             let dir_has_go_mod = cfg!(feature = "lang-go") && dir.join("go.mod").is_file();
             let dir_has_csproj = cfg!(feature = "lang-csharp")
@@ -2055,6 +2078,7 @@ impl WorkspaceGraphBuilder {
                             child_suppress_c,
                             sources,
                             manifests,
+                            c_rejected_header_paths,
                         )?;
                     }
                 } else if p.is_file() {
@@ -2096,6 +2120,9 @@ impl WorkspaceGraphBuilder {
                         if pk == PartitionKind::C
                             && !crate::scanner::is_c_source_admitted(&rel, &bytes)
                         {
+                            if crate::scanner::is_c_header_path(&rel) {
+                                c_rejected_header_paths.insert(rel);
+                            }
                             continue;
                         }
                         let _ = pk;
@@ -2114,9 +2141,14 @@ impl WorkspaceGraphBuilder {
             false,
             &mut sources,
             &mut manifests,
+            &mut c_rejected_header_paths,
         )?;
-        Self::build_full_from_map_with_manifests(&sources, &manifests)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+        Self::build_full_from_map_with_manifests_and_c_rejected_headers(
+            &sources,
+            &manifests,
+            &c_rejected_header_paths,
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
 
     pub fn apply_changes(
@@ -2131,6 +2163,25 @@ impl WorkspaceGraphBuilder {
             removed_sources,
             updated_manifests,
             removed_manifests,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    pub(crate) fn apply_changes_with_c_rejected_headers(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        next_c_rejected_headers: Option<&BTreeSet<String>>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            next_c_rejected_headers,
             |_| Ok(()),
         )
     }
@@ -2152,16 +2203,19 @@ impl WorkspaceGraphBuilder {
             removed_sources,
             updated_manifests,
             removed_manifests,
+            None,
             post_check,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_changes_internal<F>(
         &mut self,
         updated_sources: &BTreeMap<String, Vec<u8>>,
         removed_sources: &BTreeSet<String>,
         updated_manifests: &BTreeMap<String, Vec<u8>>,
         removed_manifests: &BTreeSet<String>,
+        next_c_rejected_headers: Option<&BTreeSet<String>>,
         post_merge_check: F,
     ) -> Result<IncrementalUpdateReport, IrInvariantError>
     where
@@ -2232,6 +2286,17 @@ impl WorkspaceGraphBuilder {
                     || (!rem_sources[idx].is_empty() && self.slots[idx].is_some())
                     || manifest_changed[idx]);
         }
+        #[cfg(feature = "lang-c")]
+        if let Some(next_rej) = next_c_rejected_headers {
+            let c_idx = PartitionKind::C.slot_idx();
+            if let Some(PartitionInstance::C(ref c_builder)) = self.slots[c_idx] {
+                if c_builder.known_rejected_headers() != next_rej {
+                    changed[c_idx] = true;
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-c"))]
+        let _ = next_c_rejected_headers;
 
         let mutated_indices: Vec<usize> = (0..PARTITION_SLOTS).filter(|&i| changed[i]).collect();
         let any_manifest_changed = manifest_changed.iter().any(|&c| c);
@@ -2285,24 +2350,49 @@ impl WorkspaceGraphBuilder {
                 let mut target_empty = false;
                 let mut single_report = IncrementalUpdateReport::default();
                 if let Some(ref mut b) = target_slot[0] {
-                    let r = b.apply_changes_with_staged_check(
-                        &upd_sources[target_idx],
-                        &rem_sources[target_idx],
-                        &upd_manifests[target_idx],
-                        &rem_manifests[target_idx],
-                        |g, rep| {
-                            stage_and_verify_single_partition_delta(
-                                ws_graph,
-                                target_kind.waiter_ns(),
-                                g,
-                                rep,
-                                &other_parts,
-                                post_merge_check,
-                                outcome_slot,
-                            )
-                        },
-                    )?;
-                    target_empty = b.graph().files.is_empty();
+                    let r = match (target_kind, b) {
+                        #[cfg(feature = "lang-c")]
+                        (PartitionKind::C, PartitionInstance::C(ref mut cb))
+                            if next_c_rejected_headers.is_some() =>
+                        {
+                            cb.apply_changes_with_rejected_headers(
+                                &upd_sources[target_idx],
+                                &rem_sources[target_idx],
+                                next_c_rejected_headers,
+                                |g, rep| {
+                                    stage_and_verify_single_partition_delta(
+                                        ws_graph,
+                                        target_kind.waiter_ns(),
+                                        g,
+                                        rep,
+                                        &other_parts,
+                                        post_merge_check,
+                                        outcome_slot,
+                                    )
+                                },
+                            )?
+                        }
+                        (_, other_b) => other_b.apply_changes_with_staged_check(
+                            &upd_sources[target_idx],
+                            &rem_sources[target_idx],
+                            &upd_manifests[target_idx],
+                            &rem_manifests[target_idx],
+                            |g, rep| {
+                                stage_and_verify_single_partition_delta(
+                                    ws_graph,
+                                    target_kind.waiter_ns(),
+                                    g,
+                                    rep,
+                                    &other_parts,
+                                    post_merge_check,
+                                    outcome_slot,
+                                )
+                            },
+                        )?,
+                    };
+                    target_empty = target_slot[0]
+                        .as_ref()
+                        .is_some_and(|inst| inst.graph().files.is_empty());
                     single_report = r;
                 }
 
@@ -2325,20 +2415,38 @@ impl WorkspaceGraphBuilder {
             let idx = kind.slot_idx();
             if changed[idx] {
                 if let Some(mut b) = self.slots[idx].clone() {
-                    let r = b.apply_changes_partition(
-                        &upd_sources[idx],
-                        &rem_sources[idx],
-                        &upd_manifests[idx],
-                        &rem_manifests[idx],
-                    )?;
+                    let r = match (kind, &mut b) {
+                        #[cfg(feature = "lang-c")]
+                        (PartitionKind::C, PartitionInstance::C(ref mut cb))
+                            if next_c_rejected_headers.is_some() =>
+                        {
+                            cb.apply_changes_with_rejected_headers(
+                                &upd_sources[idx],
+                                &rem_sources[idx],
+                                next_c_rejected_headers,
+                                |_, _| Ok(()),
+                            )?
+                        }
+                        (_, other_b) => other_b.apply_changes_partition(
+                            &upd_sources[idx],
+                            &rem_sources[idx],
+                            &upd_manifests[idx],
+                            &rem_manifests[idx],
+                        )?,
+                    };
                     combined.merge_from(r);
                     if !b.graph().files.is_empty() {
                         next_slots[idx] = Some(b);
                     }
                 } else if has_enabled_upd[idx] {
-                    if let Some(b) =
-                        build_partition_from_sources(kind, &upd_sources[idx], next_manifests_ref)?
-                    {
+                    if let Some(b) = build_partition_from_sources_with_c_rejected(
+                        kind,
+                        &upd_sources[idx],
+                        next_manifests_ref,
+                        next_c_rejected_headers
+                            .map_or_else(|| Box::new(BTreeSet::new()), |s| Box::new(s.clone()))
+                            .as_ref(),
+                    )? {
                         let n = b.graph().files.len() as u64;
                         combined.parsed_file_count += n;
                         combined.resolved_file_count += n;
@@ -2529,6 +2637,7 @@ mod tests {
                 &BTreeSet::new(),
                 &upd_manifests,
                 &BTreeSet::new(),
+                None,
                 |_| {
                     Err(IrInvariantError::DanglingEdgeSource {
                         src: "injected_post_merge_failure".to_string(),
