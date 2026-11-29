@@ -1993,13 +1993,46 @@ impl<'a> ExtractCtx<'a> {
         let mut has_friend_decl = false;
         let mut has_using_member_decl = false;
 
+        fn collect_unscoped_enum_enumerators(
+            enum_node: Node<'_>,
+            source: &[u8],
+            out: &mut BTreeSet<String>,
+        ) {
+            let mut cur = enum_node.walk();
+            let is_scoped = enum_node
+                .children(&mut cur)
+                .any(|c| matches!(c.kind(), "class" | "struct"));
+            if is_scoped {
+                return;
+            }
+            if let Some(body) = enum_node.child_by_field_name("body") {
+                let mut bcur = body.walk();
+                for ch in body.named_children(&mut bcur) {
+                    if ch.kind() == "enumerator" {
+                        if let Some(nn) = ch.child_by_field_name("name") {
+                            let name = node_text(nn, source).trim();
+                            if !name.is_empty() {
+                                out.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if node.kind() != "enum_specifier" {
             let mut mcur = body.walk();
             for m in body.named_children(&mut mcur) {
                 match m.kind() {
                     "friend_declaration" => has_friend_decl = true,
                     "using_declaration" => has_using_member_decl = true,
-                    "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
+                    "enum_specifier" => {
+                        if let Some(nn) = m.child_by_field_name("name") {
+                            nested_type_names.insert(node_text(nn, self.source).trim().to_string());
+                        }
+                        collect_unscoped_enum_enumerators(m, self.source, &mut data_member_names);
+                    }
+                    "class_specifier" | "struct_specifier" | "union_specifier" => {
                         if let Some(nn) = m.child_by_field_name("name") {
                             nested_type_names.insert(node_text(nn, self.source).trim().to_string());
                         }
@@ -2009,17 +2042,82 @@ impl<'a> ExtractCtx<'a> {
                             nested_type_names.insert(node_text(nn, self.source).trim().to_string());
                         }
                     }
-                    "field_declaration" => {
+                    "field_declaration" | "declaration" => {
+                        let mut ccur = m.walk();
+                        for ch in m.children(&mut ccur) {
+                            match ch.kind() {
+                                "enum_specifier" => {
+                                    if let Some(nn) = ch.child_by_field_name("name") {
+                                        nested_type_names
+                                            .insert(node_text(nn, self.source).trim().to_string());
+                                    }
+                                    collect_unscoped_enum_enumerators(
+                                        ch,
+                                        self.source,
+                                        &mut data_member_names,
+                                    );
+                                }
+                                "class_specifier" | "struct_specifier" | "union_specifier" => {
+                                    if let Some(nn) = ch.child_by_field_name("name") {
+                                        nested_type_names
+                                            .insert(node_text(nn, self.source).trim().to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         let mut fcur = m.walk();
                         for d in m.children_by_field_name("declarator", &mut fcur) {
-                            if find_func_declarator(d).is_none()
-                                || is_function_pointer_or_wrapped_declarator(d)
+                            let actual_d = if d.kind() == "init_declarator" {
+                                d.child_by_field_name("declarator").unwrap_or(d)
+                            } else {
+                                d
+                            };
+                            if find_func_declarator(actual_d).is_none()
+                                || is_function_pointer_or_wrapped_declarator(actual_d)
                             {
-                                if let Some(id_name) = extract_leaf_ident(d, self.source) {
+                                if let Some(id_name) = extract_leaf_ident(actual_d, self.source) {
                                     data_member_names.insert(id_name);
                                 }
-                            } else if node_text(d, self.source).contains("operator") {
-                                operator_names.insert(node_text(d, self.source).trim().to_string());
+                            } else if node_text(actual_d, self.source).contains("operator") {
+                                operator_names
+                                    .insert(node_text(actual_d, self.source).trim().to_string());
+                            }
+                        }
+                    }
+                    "template_declaration" => {
+                        let mut tcur = m.walk();
+                        for tch in m.named_children(&mut tcur) {
+                            match tch.kind() {
+                                "field_declaration" | "declaration" => {
+                                    let mut fcur = tch.walk();
+                                    for d in tch.children_by_field_name("declarator", &mut fcur) {
+                                        let actual_d = if d.kind() == "init_declarator" {
+                                            d.child_by_field_name("declarator").unwrap_or(d)
+                                        } else {
+                                            d
+                                        };
+                                        if find_func_declarator(actual_d).is_none()
+                                            || is_function_pointer_or_wrapped_declarator(actual_d)
+                                        {
+                                            if let Some(id_name) =
+                                                extract_leaf_ident(actual_d, self.source)
+                                            {
+                                                data_member_names.insert(id_name);
+                                            }
+                                        }
+                                    }
+                                }
+                                "class_specifier"
+                                | "struct_specifier"
+                                | "union_specifier"
+                                | "alias_declaration" => {
+                                    if let Some(nn) = tch.child_by_field_name("name") {
+                                        nested_type_names
+                                            .insert(node_text(nn, self.source).trim().to_string());
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -3170,7 +3268,7 @@ pub fn extract_cpp_file_with_parser(
 
 pub fn recompute_cpp_provider_fp(ext: &CppFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"cpp-prov-fp-v2\0");
+    h.update(b"cpp-prov-fp-v3\0");
     h.update(&ext.admission_rule_ver.to_le_bytes());
     h.update(&[u8::from(ext.is_admitted), u8::from(ext.is_header)]);
     h.update(ext.rel_path.as_bytes());
@@ -3234,7 +3332,7 @@ pub fn recompute_cpp_provider_fp(ext: &CppFileExtraction) -> String {
 
 pub fn recompute_cpp_resolution_fp(ext: &CppFileExtraction) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"cpp-res-fp-v2\0");
+    h.update(b"cpp-res-fp-v3\0");
     h.update(recompute_cpp_provider_fp(ext).as_bytes());
     h.update(&(ext.calls.len() as u64).to_le_bytes());
     for c in &ext.calls {

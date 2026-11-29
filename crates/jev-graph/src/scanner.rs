@@ -61,7 +61,7 @@ pub const GO_SEMANTICS_COMPAT_VER: u32 = 5;
 pub const JAVA_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const CSHARP_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const C_SEMANTICS_COMPAT_VER: u32 = 3;
-pub const CPP_SEMANTICS_COMPAT_VER: u32 = 2;
+pub const CPP_SEMANTICS_COMPAT_VER: u32 = 3;
 pub const BASH_SEMANTICS_COMPAT_VER: u32 = 1;
 
 pub use crate::cc_preproc::{

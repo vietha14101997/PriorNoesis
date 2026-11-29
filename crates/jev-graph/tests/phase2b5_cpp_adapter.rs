@@ -1197,7 +1197,8 @@ fn cpp_scan1_legacy_v1_snapshot_rejected_and_active_c_preserved() {
     .unwrap();
 
     const LEGACY_AF35BBE_V1_DIRTY_SIG: &str = "e9e69190badd332c3e4fcf09491ac849";
-    let scan_v2 = scan_workspace_worktree_with_options(
+    const LEGACY_A4B8556_V2_DIRTY_SIG: &str = "b7d2977e513fba4fb8444eedd3c6e76f";
+    let scan_v3 = scan_workspace_worktree_with_options(
         &ws,
         &ScanHooks::default(),
         ScanOptions {
@@ -1206,8 +1207,9 @@ fn cpp_scan1_legacy_v1_snapshot_rejected_and_active_c_preserved() {
         },
     )
     .unwrap();
-    let v2_sig = hex::encode(scan_v2.digest.dirty_sig);
-    assert_ne!(v2_sig, LEGACY_AF35BBE_V1_DIRTY_SIG);
+    let v3_sig = hex::encode(scan_v3.digest.dirty_sig);
+    assert_ne!(v3_sig, LEGACY_AF35BBE_V1_DIRTY_SIG);
+    assert_ne!(v3_sig, LEGACY_A4B8556_V2_DIRTY_SIG);
 
     let p1 = GraphPublisher::publish_worktree_with_scan_options(
         &ws,
@@ -1222,11 +1224,11 @@ fn cpp_scan1_legacy_v1_snapshot_rejected_and_active_c_preserved() {
     .unwrap();
     assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
 
-    // Reconstructed v1 manifest using the actual `af35bbe` v1 dirty_sig_hex (NOT claimed as raw disk capture)
+    // Reconstructed v1 & v2 manifests using the actual `af35bbe` v1 & `a4b8556` v2 dirty_sig_hex (NOT claimed as raw disk captures)
     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
     let manifest_path = layout.worktree_dir.join("manifest.json");
     let manifest_txt = fs::read_to_string(&manifest_path).unwrap();
-    let v1_manifest_txt = manifest_txt.replace(&v2_sig, LEGACY_AF35BBE_V1_DIRTY_SIG);
+    let v1_manifest_txt = manifest_txt.replace(&v3_sig, LEGACY_AF35BBE_V1_DIRTY_SIG);
     assert_ne!(v1_manifest_txt, manifest_txt);
     fs::write(&manifest_path, v1_manifest_txt).unwrap();
 
@@ -1245,7 +1247,29 @@ fn cpp_scan1_legacy_v1_snapshot_rejected_and_active_c_preserved() {
         PublishOutcome::Published { generation_id: 2, manifest } => manifest,
         other => panic!("expected Published gen 2 rejecting reconstructed v1 manifest, got {other:?}"),
     };
-    assert_eq!(m2.dirty_sig_hex, v2_sig);
+    assert_eq!(m2.dirty_sig_hex, v3_sig);
+
+    let m2_txt = fs::read_to_string(&manifest_path).unwrap();
+    let v2_manifest_txt = m2_txt.replace(&v3_sig, LEGACY_A4B8556_V2_DIRTY_SIG);
+    assert_ne!(v2_manifest_txt, m2_txt);
+    fs::write(&manifest_path, v2_manifest_txt).unwrap();
+
+    let p2_v2 = GraphPublisher::publish_worktree_with_scan_options(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut PublishHooks::default(),
+        ScanOptions {
+            enabled_langs_mask: LANG_MASK_CPP,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let m3 = match p2_v2.outcome {
+        PublishOutcome::Published { generation_id: 3, manifest } => manifest,
+        other => panic!("expected Published gen 3 rejecting reconstructed v2 manifest, got {other:?}"),
+    };
+    assert_eq!(m3.dirty_sig_hex, v3_sig);
 
     let p3 = GraphPublisher::publish_worktree_with_scan_options(
         &ws,
@@ -1260,7 +1284,7 @@ fn cpp_scan1_legacy_v1_snapshot_rejected_and_active_c_preserved() {
     .unwrap();
     assert!(matches!(
         p3.outcome,
-        PublishOutcome::ReusedExisting { generation_id: 2, .. }
+        PublishOutcome::ReusedExisting { generation_id: 3, .. }
     ));
 
     #[cfg(feature = "lang-c")]
@@ -1287,4 +1311,262 @@ fn cpp_scan1_legacy_v1_snapshot_rejected_and_active_c_preserved() {
             "346d8ad47a6bff910f8963f5406fcf71"
         );
     }
+}
+
+#[test]
+fn cpp_r02_r1_declaration_time_ns_alias_and_using_decl_binding() {
+    // Exact CPP-R02-R1 witness: `namespace X = A;` bound before `namespace N::A` is declared
+    let g_alias = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A {\n    int f(int x) { return x; }\n}\nnamespace N {\n    namespace X = A;\n    namespace A {\n        int f(int x) { return x + 1; }\n    }\n    int run() { return X::f(1); }\n}\n",
+    )]);
+    assert!(has_call(
+        &g_alias,
+        "main.cpp::N.run#function",
+        "main.cpp::A.f#function",
+        EdgeProvenanceKind::ModuleQualifiedCall
+    ));
+    assert!(!g_alias.edges.iter().any(|e| {
+        e.src == "main.cpp::N.run#function" && e.dst == "main.cpp::N.A.f#function"
+    }));
+
+    // Cross-header declaration-time alias binding
+    let g_hdr_alias = build_cpp_map(&[
+        ("h1.hpp", b"namespace A { int f(int x); }\n"),
+        ("h2.hpp", b"namespace N { namespace X = A; }\n"),
+        (
+            "main.cpp",
+            b"#include \"h1.hpp\"\n#include \"h2.hpp\"\nnamespace A { int f(int x) { return x; } }\nnamespace N {\n    namespace A { int f(int x) { return x + 1; } }\n    int run() { return X::f(1); }\n}\n",
+        ),
+    ]);
+    assert!(has_call(
+        &g_hdr_alias,
+        "main.cpp::N.run#function",
+        "main.cpp::A.f#function",
+        EdgeProvenanceKind::ModuleQualifiedCall
+    ));
+
+    // Conflicting redeclaration of alias (`X = A` before `N::A`, then `X = A` after `N::A`) -> blocked
+    let g_redecl_conflict = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } }\nnamespace N {\n    namespace X = A;\n    namespace A { int f(int x) { return x + 1; } }\n    namespace X = A;\n    int run() { return X::f(1); }\n}\n",
+    )]);
+    assert!(!g_redecl_conflict.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // Alias chain (`Y = A; X = Y;`) -> conservatively blocked
+    let g_chain = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } }\nnamespace Y = A;\nnamespace X = Y;\nint run() { return X::f(1); }\n",
+    )]);
+    assert!(!g_chain.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // Explicit using-decl: `using X::f;` before `namespace X = B;` stays bound to `A::f`
+    let g_using_alias = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } }\nnamespace B { int f(int x) { return x + 1; } }\nnamespace N {\n    namespace X = A;\n    using X::f;\n    namespace X = B;\n    int run() { return f(1); }\n}\n",
+    )]);
+    assert!(has_call(
+        &g_using_alias,
+        "main.cpp::N.run#function",
+        "main.cpp::A.f#function",
+        EdgeProvenanceKind::ImportedDirectCall
+    ));
+    assert!(!g_using_alias.edges.iter().any(|e| {
+        e.src == "main.cpp::N.run#function" && e.dst == "main.cpp::B.f#function"
+    }));
+
+    // Explicit using-decl: relative target `using A::f;` inside `namespace N` resolves `N::A::f`, never `::A::f`
+    let g_using_rel = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } }\nnamespace N {\n    namespace A { int f(int x) { return x + 1; } }\n    using A::f;\n    int run() { return f(1); }\n}\n",
+    )]);
+    assert!(has_call(
+        &g_using_rel,
+        "main.cpp::N.run#function",
+        "main.cpp::N.A.f#function",
+        EdgeProvenanceKind::ImportedDirectCall
+    ));
+    assert!(!g_using_rel.edges.iter().any(|e| {
+        e.src == "main.cpp::N.run#function" && e.dst == "main.cpp::A.f#function"
+    }));
+
+    // Outer `using A::f;` must NOT override nearer `N::f`
+    let g_using_outer = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } }\nusing A::f;\nnamespace N {\n    int f(int x) { return x + 1; }\n    int run() { return f(1); }\n}\n",
+    )]);
+    assert!(has_call(
+        &g_using_outer,
+        "main.cpp::N.run#function",
+        "main.cpp::N.f#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+    assert!(!g_using_outer.edges.iter().any(|e| {
+        e.src == "main.cpp::N.run#function" && e.dst == "main.cpp::A.f#function"
+    }));
+
+    // Later overload added to A after `using A::f;` is NOT imported; later compatible def binds cleanly
+    let g_using_later_ov = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x); }\nnamespace N { using A::f; }\nnamespace A { int f(double x); int f(int x) { return x; } }\nnamespace N { int run() { return f(1); } }\n",
+    )]);
+    assert!(has_call(
+        &g_using_later_ov,
+        "main.cpp::N.run#function",
+        "main.cpp::A.f#function",
+        EdgeProvenanceKind::ImportedDirectCall
+    ));
+
+    // Qualified call into namespace containing `using A::f;`
+    let g_qual_using = build_cpp_map(&[(
+        "main.cpp",
+        b"namespace A { int f(int x) { return x; } }\nnamespace N { using A::f; }\nint run() { return N::f(1); }\n",
+    )]);
+    assert!(has_call(
+        &g_qual_using,
+        "main.cpp::run#function",
+        "main.cpp::A.f#function",
+        EdgeProvenanceKind::ModuleQualifiedCall
+    ));
+
+    // Header-defined `using A::f;` where root .cpp has `using namespace` before `#include` -> fails closed
+    let g_hdr_using_dir = build_cpp_map(&[
+        ("api.hpp", b"namespace N { using A::f; }\n"),
+        (
+            "main.cpp",
+            b"namespace B { int g(int x) { return x; } }\nnamespace A { using namespace B; int f(int x) { return x; } }\n#include \"api.hpp\"\nnamespace N { int run() { return f(1); } }\n",
+        ),
+    ]);
+    assert!(!g_hdr_using_dir.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // Inner namespace `struct f {};` hides outer `int f()` -> no false edge to `::f`
+    let g_inner_type_hides = build_cpp_map(&[(
+        "main.cpp",
+        b"int f(int x) { return x; }\nnamespace N {\n    struct f {};\n    int run() { return f(1); }\n}\n",
+    )]);
+    assert!(!g_inner_type_hides.edges.iter().any(|e| e.relation == RelationKind::Calls));
+}
+
+#[test]
+fn cpp_r02_r2_static_member_class_scope_effective_staticness_and_blockers() {
+    // Exact CPP-R02-R2 witness: static member `run()` calling `helper(1)` binds to `Service::helper`, never `::helper`
+    let g_static = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nstruct Service {\n    static int helper(int x) { return x + 1; }\n    static int run() {\n        return helper(1);\n    }\n};\n",
+    )]);
+    assert!(has_call(
+        &g_static,
+        "main.cpp::Service.run#method",
+        "main.cpp::Service.helper#method",
+        EdgeProvenanceKind::SelfDirectMethodCall
+    ));
+    assert!(!g_static.edges.iter().any(|e| {
+        e.src == "main.cpp::Service.run#method" && e.dst == "main.cpp::helper#function"
+    }));
+
+    // Static member calling non-static class member -> blocked (`DynamicReceiver`), never falls back to `::helper`
+    let g_static_to_nonstatic = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nstruct Service {\n    int helper(int x) { return x + 1; }\n    static int run() { return helper(1); }\n};\n",
+    )]);
+    assert!(!g_static_to_nonstatic.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // Out-of-class definition of static member derives effective staticness from in-class decl
+    let g_ooc_static = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nstruct Service {\n    static int helper(int x) { return x + 1; }\n    int inst(int x) { return x + 2; }\n    static int run();\n    static int bad_inst();\n};\nint Service::run() { return helper(1); }\nint Service::bad_inst() { return inst(1); }\n",
+    )]);
+    assert!(has_call(
+        &g_ooc_static,
+        "main.cpp::Service.run#method",
+        "main.cpp::Service.helper#method",
+        EdgeProvenanceKind::SelfDirectMethodCall
+    ));
+    assert!(!g_ooc_static.edges.iter().any(|e| e.src == "main.cpp::Service.bad_inst#method"));
+
+    // Winning-scope blockers inside static member bodies (NONE may fall back to `::helper`)
+    for member_decl in [
+        "int helper;",
+        "static int helper = 1;",
+        "static int (*helper)(int);",
+        "struct helper {};",
+        "using helper = int;",
+        "typedef int helper;",
+        "enum { helper = 1 };",
+        "template<typename T> static int helper;",
+        "template<typename T> static int helper(T x) { return x; }",
+    ] {
+        let src = format!(
+            "int helper(int x) {{ return x; }}\nstruct Service {{\n    {member_decl}\n    static int run() {{ return helper(1); }}\n}};\n"
+        );
+        let g = build_cpp_map(&[("main.cpp", src.as_bytes())]);
+        assert!(
+            !g.edges.iter().any(|e| e.relation == RelationKind::Calls),
+            "class member '{member_decl}' must block free ::helper fallback"
+        );
+    }
+
+    // Scoped `enum class E { helper = 1 };` does NOT introduce `helper` into enclosing class scope
+    let g_scoped_enum = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nstruct Service {\n    enum class E { helper = 1 };\n    static int run() { return helper(1); }\n};\n",
+    )]);
+    assert!(has_call(
+        &g_scoped_enum,
+        "main.cpp::Service.run#method",
+        "main.cpp::helper#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+
+    // Inherited data member hiding base static method blocks free `::helper` fallback
+    let g_inh_hide = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nstruct Base { static int helper(int x) { return x; } };\nstruct Derived : public Base {\n    int helper;\n    static int run() { return helper(1); }\n};\n",
+    )]);
+    assert!(!g_inh_hide.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // Unresolved base class / using-member decl / multiple bases block fallback to `::helper`
+    let g_unres_base = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nstruct Derived : public MissingBase {\n    static int run() { return helper(1); }\n};\n",
+    )]);
+    assert!(!g_unres_base.edges.iter().any(|e| e.relation == RelationKind::Calls));
+
+    // Proven absence of class/base declaration still resolves free `free_fn(1)`
+    let g_clean_free = build_cpp_map(&[(
+        "main.cpp",
+        b"int free_fn(int x) { return x; }\nstruct Clean {\n    static int run() { return free_fn(1); }\n};\n",
+    )]);
+    assert!(has_call(
+        &g_clean_free,
+        "main.cpp::Clean.run#method",
+        "main.cpp::free_fn#function",
+        EdgeProvenanceKind::LexicalDirectCall
+    ));
+
+    // Header-defined Base/Derived static-to-static inherited call included after >200 bytes of leading comments
+    let pad = "// padding comment line 1234567890123456789012345678901234567890\n".repeat(5);
+    let main_hdr_inh = format!("{pad}#include \"hier.hpp\"\n");
+    let g_hdr_inh = build_cpp_map(&[
+        (
+            "hier.hpp",
+            b"struct Base { static int helper(int x) { return x; } };\nstruct Derived : public Base { static int run() { return helper(1); } };\n",
+        ),
+        ("main.cpp", main_hdr_inh.as_bytes()),
+    ]);
+    assert!(has_call(
+        &g_hdr_inh,
+        "hier.hpp::Derived.run#method",
+        "hier.hpp::Base.helper#method",
+        EdgeProvenanceKind::SelfDirectMethodCall
+    ));
+
+    // Nested class Outer::Inner::run() with Outer::helper and global ::helper -> no false edge to ::helper
+    let g_nested_cls = build_cpp_map(&[(
+        "main.cpp",
+        b"int helper(int x) { return x; }\nstruct Outer {\n    static int helper(int x) { return x + 1; }\n    struct Inner {\n        static int run() { return helper(1); }\n    };\n};\n",
+    )]);
+    assert!(!g_nested_cls.edges.iter().any(|e| {
+        e.src == "main.cpp::Outer.Inner.run#method" && e.dst == "main.cpp::helper#function"
+    }));
 }
