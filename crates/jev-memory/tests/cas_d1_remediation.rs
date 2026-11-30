@@ -1046,6 +1046,11 @@ fn control_j_cross_process_distinct_identical_and_conflicting_upserts() {
         )
         .unwrap();
     assert_eq!(conflicts, 2);
+    let rev: i64 = sdb
+        .conn()
+        .query_row("SELECT revision FROM memory_store_revisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rev, 6, "all 6 cross-process writes must commit monotonically");
 }
 
 #[test]
@@ -1075,7 +1080,7 @@ fn d1_control_j_worker() {
             anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
             evidence: Some("user_explicit".to_string()),
             explicit_supersedes: vec![],
-            scope: Some(ShardScope::Repository),
+            scope: Some(ShardScope::RevisionBound),
             owner_confirmed: false,
             trust_override: None,
             skip_durability_gate: false,
