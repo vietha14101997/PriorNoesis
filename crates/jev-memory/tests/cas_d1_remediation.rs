@@ -1113,6 +1113,960 @@ fn d1_control_j_worker() {
     upsert_memory_shard(&storage, &req, None).unwrap();
 }
 
+// ---------------- D1-M01 Bounded Materialization Controls A-D ----------------
+
+#[test]
+fn control_m01_a_same_scope_shard_cap_at_and_over_boundary() {
+    // Part 1: Unanchored OWNER_PREFERENCE at-cap (256) vs over-cap (257)
+    {
+        let tmp = TempDir::new().unwrap();
+        let storage = setup_storage(tmp.path());
+        let repo = tmp.path().join("repo_m01_a1");
+        init_git_repo(&repo);
+        let resolver = LegacyV1Resolver::new();
+
+        for i in 0..256 {
+            upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: repo.clone(),
+                    kind: ShardKind::OwnerPreference,
+                    statement: format!("Owner rule seed entry number {i:03} stays durable"),
+                    anchors_raw: vec![],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::Repository),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        // At-cap = 256 active OWNER_PREFERENCE shards; peer writes unrelated helper.ts shard during decide
+        let st_ref = &storage;
+        let rp_ref = &repo;
+        let at_cap_backend = HookedBackend::new(|call_idx, _req| {
+            if call_idx == 0 {
+                upsert_memory_shard(
+                    st_ref,
+                    &UpsertRequest {
+                        repo_root: rp_ref.clone(),
+                        kind: ShardKind::HiddenInvariant,
+                        statement: "helper.ts unrelated write bumps revision only 1".to_string(),
+                        anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::RevisionBound),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            durable_accept_response()
+        });
+
+        let mut tel_at = CasUpsertTelemetry::default();
+        let out_at = upsert_memory_shard_with_telemetry(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: "At-cap 256 preference commits inside revalidation path".to_string(),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            Some(&at_cap_backend),
+            &resolver,
+            Some(&mut tel_at),
+        )
+        .unwrap();
+
+        assert_eq!(out_at.cas_retries, 0);
+        assert_eq!(tel_at.revalidation_attempts, 1);
+        assert_eq!(tel_at.revalidation_reused_unchanged, 1);
+        assert_eq!(tel_at.revalidation_fallback_candidate_cap, 0);
+        assert_eq!(tel_at.committed_rev, Some(258));
+
+        // Now active OWNER_PREFERENCE == 257 (> 256 cap); peer writes unrelated helper.ts shard during decide
+        let over_cap_backend = HookedBackend::new(|call_idx, _req| {
+            if call_idx == 0 {
+                upsert_memory_shard(
+                    st_ref,
+                    &UpsertRequest {
+                        repo_root: rp_ref.clone(),
+                        kind: ShardKind::HiddenInvariant,
+                        statement: "helper.ts unrelated write bumps revision only 2".to_string(),
+                        anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::RevisionBound),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            durable_accept_response()
+        });
+
+        let mut tel_over = CasUpsertTelemetry::default();
+        let out_over = upsert_memory_shard_with_telemetry(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: "Over-cap 257 preference fails closed and retries cleanly".to_string(),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            Some(&over_cap_backend),
+            &resolver,
+            Some(&mut tel_over),
+        )
+        .unwrap();
+
+        assert_eq!(tel_over.revalidation_fallback_candidate_cap, 1);
+        assert_eq!(out_over.cas_retries, 1);
+        assert_eq!(tel_over.committed_rev, Some(260));
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert!(sdb.integrity_check().unwrap());
+        let rev: i64 = sdb
+            .conn()
+            .query_row("SELECT revision FROM memory_store_revisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rev, 260);
+    }
+
+    // Part 2: Anchored file_path at-cap (256) vs over-cap (257)
+    {
+        let tmp = TempDir::new().unwrap();
+        let storage = setup_storage(tmp.path());
+        let repo = tmp.path().join("repo_m01_a2");
+        init_git_repo(&repo);
+        let resolver = LegacyV1Resolver::new();
+
+        for i in 0..256 {
+            upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: repo.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: format!("Anchored app.ts invariant number {i:03} verified"),
+                    anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        let st_ref = &storage;
+        let rp_ref = &repo;
+        let backend_at = HookedBackend::new(|call_idx, _req| {
+            if call_idx == 0 {
+                upsert_memory_shard(
+                    st_ref,
+                    &UpsertRequest {
+                        repo_root: rp_ref.clone(),
+                        kind: ShardKind::HiddenInvariant,
+                        statement: "helper.ts disjoint file write triggers mismatch at 256".to_string(),
+                        anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::RevisionBound),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            durable_accept_response()
+        });
+
+        let mut tel_at = CasUpsertTelemetry::default();
+        let out_at = upsert_memory_shard_with_telemetry(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "At-cap 256 anchored shard succeeds in-tx".to_string(),
+                anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::RevisionBound),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            Some(&backend_at),
+            &resolver,
+            Some(&mut tel_at),
+        )
+        .unwrap();
+        assert_eq!(out_at.cas_retries, 0);
+        assert_eq!(tel_at.revalidation_reused_unchanged, 1);
+        assert_eq!(tel_at.revalidation_fallback_candidate_cap, 0);
+
+        // Now active anchored app.ts == 257 (> 256 cap)
+        let backend_over = HookedBackend::new(|call_idx, _req| {
+            if call_idx == 0 {
+                upsert_memory_shard(
+                    st_ref,
+                    &UpsertRequest {
+                        repo_root: rp_ref.clone(),
+                        kind: ShardKind::HiddenInvariant,
+                        statement: "helper.ts disjoint file write triggers mismatch at 257".to_string(),
+                        anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::RevisionBound),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            durable_accept_response()
+        });
+        let mut tel_over = CasUpsertTelemetry::default();
+        let out_over = upsert_memory_shard_with_telemetry(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "Over-cap 257 anchored shard fails closed and retries".to_string(),
+                anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::RevisionBound),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            Some(&backend_over),
+            &resolver,
+            Some(&mut tel_over),
+        )
+        .unwrap();
+        assert_eq!(tel_over.revalidation_fallback_candidate_cap, 1);
+        assert_eq!(out_over.cas_retries, 1);
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert!(sdb.integrity_check().unwrap());
+    }
+}
+
+#[test]
+fn control_m01_b_combined_explicit_supersedes_cap_at_and_over_boundary() {
+    // Part 1: 250 active app.ts shards + 6 active disjoint OwnerPreference targets = 256 at-cap
+    // (with 300 duplicate raw explicit_supersedes entries verifying pre-loop dedup).
+    // Then 251 + 6 = 257 over-cap fails closed and commits all 6 targets on retry.
+    {
+        let tmp = TempDir::new().unwrap();
+        let storage = setup_storage(tmp.path());
+        let repo = tmp.path().join("repo_m01_b1");
+        init_git_repo(&repo);
+        let resolver = LegacyV1Resolver::new();
+
+        for i in 0..250 {
+            upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: repo.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: format!("Anchored app.ts combined test shard {i:03} rule"),
+                    anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        let mut sup_ids = Vec::new();
+        for i in 0..6 {
+            let s = upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: repo.clone(),
+                    kind: ShardKind::OwnerPreference,
+                    statement: format!("Disjoint owner target shard {i} for explicit supersedes"),
+                    anchors_raw: vec![],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::Repository),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+            sup_ids.push(s.shard.id);
+        }
+
+        // Duplicate raw IDs 50x each (300 raw -> 6 unique via pre-loop dedup)
+        let mut raw_duped_sup = Vec::with_capacity(300);
+        for _ in 0..50 {
+            raw_duped_sup.extend(sup_ids.iter().cloned());
+        }
+
+        let st_ref = &storage;
+        let rp_ref = &repo;
+        let backend_at = HookedBackend::new(|call_idx, _req| {
+            if call_idx == 0 {
+                upsert_memory_shard(
+                    st_ref,
+                    &UpsertRequest {
+                        repo_root: rp_ref.clone(),
+                        kind: ShardKind::HiddenInvariant,
+                        statement: "helper.ts unrelated peer write 1 bumps rev".to_string(),
+                        anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::RevisionBound),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            durable_accept_response()
+        });
+
+        let mut tel_at = CasUpsertTelemetry::default();
+        let out_at = upsert_memory_shard_with_telemetry(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "Combined 250+6=256 explicit_supersedes succeeds in-tx".to_string(),
+                anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: raw_duped_sup,
+                scope: Some(ShardScope::RevisionBound),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            Some(&backend_at),
+            &resolver,
+            Some(&mut tel_at),
+        )
+        .unwrap();
+
+        assert_eq!(out_at.cas_retries, 0);
+        assert_eq!(tel_at.revalidation_reused_unchanged, 1);
+        assert_eq!(tel_at.revalidation_fallback_candidate_cap, 0);
+        assert_eq!(out_at.supersedes_candidates.len(), 6);
+        for expected in &sup_ids {
+            assert!(out_at.supersedes_candidates.contains(expected));
+        }
+
+        // Now active app.ts == 251 -> combined 251 + 6 == 257 > 256 -> fails closed cleanly
+        let backend_over = HookedBackend::new(|call_idx, _req| {
+            if call_idx == 0 {
+                upsert_memory_shard(
+                    st_ref,
+                    &UpsertRequest {
+                        repo_root: rp_ref.clone(),
+                        kind: ShardKind::HiddenInvariant,
+                        statement: "helper.ts unrelated peer write 2 bumps rev".to_string(),
+                        anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::RevisionBound),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            durable_accept_response()
+        });
+
+        let mut tel_over = CasUpsertTelemetry::default();
+        let out_over = upsert_memory_shard_with_telemetry(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "Combined 251+6=257 explicit_supersedes fails closed and preserves all 6".to_string(),
+                anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: sup_ids.clone(),
+                scope: Some(ShardScope::RevisionBound),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            Some(&backend_over),
+            &resolver,
+            Some(&mut tel_over),
+        )
+        .unwrap();
+
+        assert_eq!(tel_over.revalidation_fallback_candidate_cap, 1);
+        assert_eq!(out_over.cas_retries, 1);
+        assert_eq!(out_over.supersedes_candidates.len(), 6);
+        for expected in &sup_ids {
+            assert!(out_over.supersedes_candidates.contains(expected));
+        }
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert!(sdb.integrity_check().unwrap());
+        let sc_links: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_links WHERE link_type = 'supersedes_candidate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sc_links, 12, "6 from attempt 1 + 6 from retry, zero duplicate/partial links");
+    }
+
+    // Part 2: 257 unique explicit_supersedes with same_scope=0 triggers pre-query bound & preserves all 257
+    {
+        let tmp = TempDir::new().unwrap();
+        let storage = setup_storage(tmp.path());
+        let repo = tmp.path().join("repo_m01_b2");
+        init_git_repo(&repo);
+        let resolver = LegacyV1Resolver::new();
+
+        let mut sup_ids = Vec::with_capacity(257);
+        for i in 0..257 {
+            let s = upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: repo.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: format!("helper.ts distinct supersede target {i:03} verified"),
+                    anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+            sup_ids.push(s.shard.id);
+        }
+
+        let st_ref = &storage;
+        let rp_ref = &repo;
+        let backend = HookedBackend::new(|call_idx, _req| {
+            if call_idx == 0 {
+                upsert_memory_shard(
+                    st_ref,
+                    &UpsertRequest {
+                        repo_root: rp_ref.clone(),
+                        kind: ShardKind::HiddenInvariant,
+                        statement: "app.ts unrelated write forces mismatch before 257 check".to_string(),
+                        anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::RevisionBound),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            durable_accept_response()
+        });
+
+        let mut tel = CasUpsertTelemetry::default();
+        let out = upsert_memory_shard_with_telemetry(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: "OwnerPreference with 257 unique explicit_supersedes fails closed then commits all".to_string(),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: sup_ids,
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            Some(&backend),
+            &resolver,
+            Some(&mut tel),
+        )
+        .unwrap();
+
+        assert_eq!(tel.revalidation_fallback_candidate_cap, 1);
+        assert_eq!(out.cas_retries, 1);
+        assert_eq!(out.supersedes_candidates.len(), 257);
+    }
+}
+
+#[test]
+fn control_m01_c_existing_anchor_hydration_cap_at_and_over_boundary() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_m01_c");
+    init_git_repo(&repo);
+    let resolver = LegacyV1Resolver::new();
+
+    let mut shard_ids = Vec::new();
+    for i in 0..16 {
+        let out = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: format!("Anchored shard {i:02} carries 64 anchor rows total"),
+                anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::RevisionBound),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+        shard_ids.push(out.shard.id);
+    }
+
+    // Insert 63 extra anchors per shard -> 16 * 64 = 1024 existing anchors total (shards=16 <= 256)
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let tx = sdb.conn().unchecked_transaction().unwrap();
+        for (si, sid) in shard_ids.iter().enumerate() {
+            for aidx in 1..64 {
+                tx.execute(
+                    "INSERT INTO memory_anchors
+                     (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state)
+                     VALUES (?1, ?2, ?3, 'app.ts', 'processOrder', ?4, NULL, ?5, NULL, 'ANCHOR_UNCHANGED')",
+                    rusqlite::params![
+                        format!("anc_m01c_{si:02}_{aidx:03}"),
+                        sid,
+                        aidx as i64,
+                        format!("app.ts::processOrder#sym_{aidx}"),
+                        format!("fp_{si}_{aidx}"),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    let st_ref = &storage;
+    let rp_ref = &repo;
+    let backend_at = HookedBackend::new(|call_idx, _req| {
+        if call_idx == 0 {
+            upsert_memory_shard(
+                st_ref,
+                &UpsertRequest {
+                    repo_root: rp_ref.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: "helper.ts peer write 1 during anchor at-cap 1024 test".to_string(),
+                    anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        durable_accept_response()
+    });
+
+    let mut tel_at = CasUpsertTelemetry::default();
+    let out_at = upsert_memory_shard_with_telemetry(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "At-cap 1024 existing anchors revalidates cleanly in-tx".to_string(),
+            anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::RevisionBound),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        Some(&backend_at),
+        &resolver,
+        Some(&mut tel_at),
+    )
+    .unwrap();
+    assert_eq!(out_at.cas_retries, 0);
+    assert_eq!(tel_at.revalidation_reused_unchanged, 1);
+    assert_eq!(tel_at.revalidation_fallback_candidate_cap, 0);
+
+    // Previous write added 1 app.ts anchor -> now 1025 existing app.ts anchors (> 1024 cap)
+    let backend_over = HookedBackend::new(|call_idx, _req| {
+        if call_idx == 0 {
+            upsert_memory_shard(
+                st_ref,
+                &UpsertRequest {
+                    repo_root: rp_ref.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: "helper.ts peer write 2 during anchor over-cap 1025 test".to_string(),
+                    anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        durable_accept_response()
+    });
+
+    let mut tel_over = CasUpsertTelemetry::default();
+    let out_over = upsert_memory_shard_with_telemetry(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Over-cap 1025 existing anchors fails closed and retries cleanly".to_string(),
+            anchors_raw: vec![("app.ts".to_string(), Some("processOrder".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::RevisionBound),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        Some(&backend_over),
+        &resolver,
+        Some(&mut tel_over),
+    )
+    .unwrap();
+    assert_eq!(tel_over.revalidation_fallback_candidate_cap, 1);
+    assert_eq!(out_over.cas_retries, 1);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    assert!(sdb.integrity_check().unwrap());
+    let total_app_anchors: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_anchors WHERE file_path = 'app.ts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total_app_anchors, 1026);
+}
+
+#[test]
+fn control_m01_d_corroboration_link_hydration_cap_and_output_fidelity() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_m01_d");
+    init_git_repo(&repo);
+    let resolver = LegacyV1Resolver::new();
+
+    let target = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Enforce deterministic transaction boundaries for shard links".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let target_id = target.shard.id.clone();
+
+    // Seed 1025 archived partner shards (satisfy FK without polluting active same_scope) + 1024 mixed links in reverse order
+    let mut expected_conflicts = Vec::new();
+    let mut expected_sup_cands = Vec::new();
+    let mut expected_sup = Vec::new();
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let tx = sdb.conn().unchecked_transaction().unwrap();
+        let mut partner_ids = Vec::with_capacity(1025);
+        for i in 0..1025 {
+            let pid = format!("mem_partner_{i:04}");
+            tx.execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                 VALUES (?1, ?2, 'OWNER_PREFERENCE', ?3, 'repository', 'TENTATIVE', 'archived', 'seed', '{}', 1, 1, 1.0, 1.0)",
+                rusqlite::params![&pid, &target.store_key, format!("Archived partner {i:04} placeholder statement")],
+            )
+            .unwrap();
+            partner_ids.push(pid);
+        }
+        for i in (0..1024).rev() {
+            let ltype = match i % 3 {
+                0 => "conflicts_with",
+                1 => "supersedes_candidate",
+                _ => "superseded_by",
+            };
+            tx.execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES (?1, ?2, ?3)",
+                rusqlite::params![&target_id, &partner_ids[i], ltype],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for (i, pid) in partner_ids.iter().enumerate().take(1024) {
+            match i % 3 {
+                0 => expected_conflicts.push(pid.clone()),
+                1 => expected_sup_cands.push(pid.clone()),
+                _ => expected_sup.push(pid.clone()),
+            }
+        }
+    }
+
+    // 1. At-cap (1024 links): corroboration under revision mismatch succeeds in-tx with exact sorted vectors
+    let st_ref = &storage;
+    let rp_ref = &repo;
+    let backend_at = HookedBackend::new(|call_idx, req| {
+        if call_idx == 0 {
+            upsert_memory_shard(
+                st_ref,
+                &UpsertRequest {
+                    repo_root: rp_ref.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: "helper.ts unrelated peer write 1 during link at-cap test".to_string(),
+                    anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        assert!(req.questions.contains_key("dup_0"));
+        json!({
+            "answers": {
+                "dup_0": {"type": "noul", "noul": 0.95},
+                "sup_0": {"type": "noul", "noul": 0.05},
+                "new_durable": {"type": "noul", "noul": 0.95},
+                "new_ephemeral": {"type": "noul", "noul": 0.05}
+            }
+        })
+    });
+
+    let mut tel_at = CasUpsertTelemetry::default();
+    let out_at = upsert_memory_shard_with_telemetry(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Enforce deterministic transaction boundaries for shard links cleanly".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        Some(&backend_at),
+        &resolver,
+        Some(&mut tel_at),
+    )
+    .unwrap();
+
+    assert_eq!(out_at.action, "corroborated");
+    assert_eq!(out_at.cas_retries, 0);
+    assert_eq!(tel_at.revalidation_reused_unchanged, 1);
+    assert_eq!(tel_at.revalidation_fallback_candidate_cap, 0);
+    assert_eq!(out_at.shard.corroboration_count, 2);
+    assert_eq!(out_at.shard.version, 2);
+    assert_eq!(out_at.shard.conflicts_with, expected_conflicts);
+    assert_eq!(out_at.shard.supersedes_candidates, expected_sup_cands);
+    assert_eq!(out_at.shard.supersedes, expected_sup);
+
+    // 2. Over-cap (1025 links): corroboration under revision mismatch fails closed BEFORE mutation
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES (?1, 'mem_partner_1024', 'conflicts_with')",
+                rusqlite::params![&target_id],
+            )
+            .unwrap();
+    }
+    expected_conflicts.push("mem_partner_1024".to_string());
+
+    let backend_over = HookedBackend::new(|call_idx, _req| {
+        if call_idx == 0 {
+            upsert_memory_shard(
+                st_ref,
+                &UpsertRequest {
+                    repo_root: rp_ref.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: "helper.ts unrelated peer write 2 during link over-cap test".to_string(),
+                    anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        json!({
+            "answers": {
+                "dup_0": {"type": "noul", "noul": 0.95},
+                "sup_0": {"type": "noul", "noul": 0.05},
+                "new_durable": {"type": "noul", "noul": 0.95},
+                "new_ephemeral": {"type": "noul", "noul": 0.05}
+            }
+        })
+    });
+
+    let mut tel_over = CasUpsertTelemetry::default();
+    let out_over = upsert_memory_shard_with_telemetry(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Enforce deterministic transaction boundaries for shard links reliably".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        Some(&backend_over),
+        &resolver,
+        Some(&mut tel_over),
+    )
+    .unwrap();
+
+    assert_eq!(out_over.action, "corroborated");
+    assert_eq!(tel_over.revalidation_fallback_candidate_cap, 1);
+    assert_eq!(out_over.cas_retries, 1);
+    assert_eq!(out_over.shard.corroboration_count, 3, "zero partial increment from aborted in-tx attempt");
+    assert_eq!(out_over.shard.version, 3, "zero partial version bump from aborted in-tx attempt");
+    assert_eq!(out_over.shard.conflicts_with, expected_conflicts);
+    assert_eq!(out_over.shard.supersedes_candidates, expected_sup_cands);
+    assert_eq!(out_over.shard.supersedes, expected_sup);
+
+    // 3. Distinct 'created' upsert with 1025 links on same_scope shard skips bulk links & commits in-tx
+    let backend_create = HookedBackend::new(|call_idx, _req| {
+        if call_idx == 0 {
+            upsert_memory_shard(
+                st_ref,
+                &UpsertRequest {
+                    repo_root: rp_ref.clone(),
+                    kind: ShardKind::HiddenInvariant,
+                    statement: "helper.ts unrelated peer write 3 during link-skip create test".to_string(),
+                    anchors_raw: vec![("helper.ts".to_string(), Some("help".to_string()))],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::RevisionBound),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        durable_accept_response()
+    });
+
+    let mut tel_create = CasUpsertTelemetry::default();
+    let out_create = upsert_memory_shard_with_telemetry(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Completely orthogonal billing timeout policy works with 1025 peer links".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        Some(&backend_create),
+        &resolver,
+        Some(&mut tel_create),
+    )
+    .unwrap();
+
+    assert_eq!(out_create.action, "created");
+    assert_eq!(out_create.cas_retries, 0);
+    assert_eq!(tel_create.revalidation_reused_unchanged, 1);
+    assert_eq!(tel_create.revalidation_fallback_candidate_cap, 0);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    assert!(sdb.integrity_check().unwrap());
+    let rev: i64 = sdb
+        .conn()
+        .query_row("SELECT revision FROM memory_store_revisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rev, 7, "1 seed + 3 peer + 2 corroborated + 1 created = 7 exact revisions");
+}
+
 // ---------------- Candidate 4-Workload Diagnostic ----------------
 
 #[derive(Clone, Debug)]

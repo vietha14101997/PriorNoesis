@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAX_CAS_RETRIES: usize = 16;
 const MAX_BUSY_RETRIES: usize = 8;
 const MAX_IN_TX_REVALIDATION_CANDIDATES: usize = 256;
+const MAX_IN_TX_REVALIDATION_ANCHORS: usize = 1024;
+const MAX_IN_TX_REVALIDATION_LINKS: usize = 1024;
 static NEXT_SHARD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -505,78 +507,121 @@ struct RelevantUpsertShards {
 }
 
 /// Indexed, bounded loader for active `same_scope` shards and active `explicit_supersedes`
-/// targets within `store_key`, avoiding O(N) full-store scans inside `BEGIN IMMEDIATE` and
-/// enforcing `max_scope_candidates` prior to hydrating rows.
+/// targets within `store_key`, avoiding O(N) full-store scans inside `BEGIN IMMEDIATE`.
+/// When `in_tx_bounded` is true, bounds distinct selected shards (`<= 256` including active
+/// `explicit_supersedes`), bounds hydrated anchors (`<= 1024`), skips bulk `memory_links`
+/// loading (deferred to bounded corroboration hydration), and fails closed with `Ok(None)`
+/// as soon as any cap is exceeded.
 fn load_relevant_upsert_shards(
     conn: &Connection,
     store_key: &str,
-    target_files: &HashSet<String>,
-    explicit_supersedes: &[String],
-    max_scope_candidates: Option<usize>,
+    target_files_vec: &[String],
+    explicit_supersedes_vec: &[String],
+    in_tx_bounded: bool,
 ) -> Result<Option<RelevantUpsertShards>, MemoryError> {
+    if in_tx_bounded
+        && (target_files_vec.len() > MAX_IN_TX_REVALIDATION_CANDIDATES
+            || explicit_supersedes_vec.len() > MAX_IN_TX_REVALIDATION_CANDIDATES)
+    {
+        return Ok(None);
+    }
+
     let mut same_scope_ids: HashSet<String> = HashSet::new();
 
-    if target_files.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM memory_shards
-             WHERE store_key = ?1 AND status = 'active' AND kind = 'OWNER_PREFERENCE'",
-        )?;
-        let rows = stmt.query_map(params![store_key], |r| r.get::<_, String>(0))?;
-        for r in rows {
-            same_scope_ids.insert(r?);
-        }
-    } else {
-        let mut files_vec: Vec<String> = target_files.iter().cloned().collect();
-        files_vec.sort();
-        for chunk in files_vec.chunks(200) {
-            let placeholders = (0..chunk.len())
-                .map(|i| format!("?{}", i + 2))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT DISTINCT s.id
-                 FROM memory_shards s
-                 JOIN memory_anchors a ON a.shard_id = s.id
-                 WHERE s.store_key = ?1 AND s.status = 'active' AND a.file_path IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut bind_vals: Vec<String> = Vec::with_capacity(chunk.len() + 1);
-            bind_vals.push(store_key.to_string());
-            bind_vals.extend(chunk.iter().cloned());
-            let rows = stmt.query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))?;
+    if target_files_vec.is_empty() {
+        if in_tx_bounded {
+            let limit_val = (MAX_IN_TX_REVALIDATION_CANDIDATES + 1) as i64;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM memory_shards
+                 WHERE store_key = ?1 AND status = 'active' AND kind = 'OWNER_PREFERENCE'
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![store_key, limit_val], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                same_scope_ids.insert(r?);
+                if same_scope_ids.len() > MAX_IN_TX_REVALIDATION_CANDIDATES {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM memory_shards
+                 WHERE store_key = ?1 AND status = 'active' AND kind = 'OWNER_PREFERENCE'",
+            )?;
+            let rows = stmt.query_map(params![store_key], |r| r.get::<_, String>(0))?;
             for r in rows {
                 same_scope_ids.insert(r?);
             }
         }
-    }
-
-    if let Some(cap) = max_scope_candidates {
-        if same_scope_ids.len() > cap {
-            return Ok(None);
-        }
-    }
-
-    let mut all_ids: HashSet<String> = same_scope_ids.clone();
-    if !explicit_supersedes.is_empty() {
-        let mut sup_vec: Vec<String> = explicit_supersedes.to_vec();
-        sup_vec.sort();
-        sup_vec.dedup();
-        for chunk in sup_vec.chunks(200) {
+    } else {
+        let scope_limit_val = (MAX_IN_TX_REVALIDATION_CANDIDATES + 1) as i64;
+        for chunk in target_files_vec.chunks(200) {
             let placeholders = (0..chunk.len())
                 .map(|i| format!("?{}", i + 2))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let limit_clause = if in_tx_bounded {
+                format!(" LIMIT ?{}", chunk.len() + 2)
+            } else {
+                String::new()
+            };
             let sql = format!(
-                "SELECT id FROM memory_shards
-                 WHERE store_key = ?1 AND status = 'active' AND id IN ({placeholders})"
+                "SELECT DISTINCT s.id
+                 FROM memory_shards s
+                 JOIN memory_anchors a ON a.shard_id = s.id
+                 WHERE s.store_key = ?1 AND s.status = 'active' AND a.file_path IN ({placeholders}){limit_clause}"
             );
             let mut stmt = conn.prepare(&sql)?;
-            let mut bind_vals: Vec<String> = Vec::with_capacity(chunk.len() + 1);
-            bind_vals.push(store_key.to_string());
-            bind_vals.extend(chunk.iter().cloned());
-            let rows = stmt.query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))?;
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+            params_vec.push(&store_key);
+            for fp in chunk {
+                params_vec.push(fp);
+            }
+            if in_tx_bounded {
+                params_vec.push(&scope_limit_val);
+            }
+            let rows = stmt.query_map(params_from_iter(params_vec), |r| r.get::<_, String>(0))?;
+            for r in rows {
+                same_scope_ids.insert(r?);
+                if in_tx_bounded && same_scope_ids.len() > MAX_IN_TX_REVALIDATION_CANDIDATES {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    let mut all_ids: HashSet<String> = same_scope_ids.clone();
+    if !explicit_supersedes_vec.is_empty() {
+        let sup_limit_val = (MAX_IN_TX_REVALIDATION_CANDIDATES + 1) as i64;
+        for chunk in explicit_supersedes_vec.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit_clause = if in_tx_bounded {
+                format!(" LIMIT ?{}", chunk.len() + 2)
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT id FROM memory_shards
+                 WHERE store_key = ?1 AND status = 'active' AND id IN ({placeholders}){limit_clause}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
+            params_vec.push(&store_key);
+            for sid in chunk {
+                params_vec.push(sid);
+            }
+            if in_tx_bounded {
+                params_vec.push(&sup_limit_val);
+            }
+            let rows = stmt.query_map(params_from_iter(params_vec), |r| r.get::<_, String>(0))?;
             for r in rows {
                 all_ids.insert(r?);
+                if in_tx_bounded && all_ids.len() > MAX_IN_TX_REVALIDATION_CANDIDATES {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -684,18 +729,34 @@ fn load_relevant_upsert_shards(
         idx_by_id.insert(s.id.clone(), idx);
     }
 
+    let mut hydrated_anchors = 0usize;
     for chunk in id_vec.chunks(200) {
         let placeholders = (0..chunk.len())
             .map(|i| format!("?{}", i + 1))
             .collect::<Vec<_>>()
             .join(", ");
+        let anchor_limit_val =
+            (MAX_IN_TX_REVALIDATION_ANCHORS.saturating_sub(hydrated_anchors) + 1) as i64;
+        let anchor_limit_clause = if in_tx_bounded {
+            format!(" LIMIT ?{}", chunk.len() + 1)
+        } else {
+            String::new()
+        };
         let asql = format!(
             "SELECT anchor_id, shard_id, file_path, symbol_name, canonical_key,
                     signature_hash, fp_v1_legacy, fp_v2_ast, last_state
-             FROM memory_anchors WHERE shard_id IN ({placeholders}) ORDER BY shard_id, anchor_idx ASC"
+             FROM memory_anchors WHERE shard_id IN ({placeholders})
+             ORDER BY shard_id, anchor_idx ASC{anchor_limit_clause}"
         );
         let mut astmt = conn.prepare(&asql)?;
-        let arows = astmt.query_map(params_from_iter(chunk.iter()), |r| {
+        let mut aparams: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        for sid in chunk {
+            aparams.push(sid);
+        }
+        if in_tx_bounded {
+            aparams.push(&anchor_limit_val);
+        }
+        let arows = astmt.query_map(params_from_iter(aparams), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -710,6 +771,10 @@ fn load_relevant_upsert_shards(
         })?;
         for arow in arows {
             let (aid, sid, fp, sym, ckey, shash, fp1, fp2, lstate) = arow?;
+            hydrated_anchors += 1;
+            if in_tx_bounded && hydrated_anchors > MAX_IN_TX_REVALIDATION_ANCHORS {
+                return Ok(None);
+            }
             if let Some(&idx) = idx_by_id.get(&sid) {
                 let state = serde_json::from_str(&format!("\"{lstate}\""))
                     .unwrap_or(AnchorState::AnchorUnchanged);
@@ -726,26 +791,29 @@ fn load_relevant_upsert_shards(
             }
         }
 
-        let lsql = format!(
-            "SELECT src_shard_id, dst_shard_id, link_type
-             FROM memory_links WHERE src_shard_id IN ({placeholders})"
-        );
-        let mut lstmt = conn.prepare(&lsql)?;
-        let lrows = lstmt.query_map(params_from_iter(chunk.iter()), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for lrow in lrows {
-            let (src, dst, ltype) = lrow?;
-            if let Some(&idx) = idx_by_id.get(&src) {
-                match ltype.as_str() {
-                    "conflicts_with" => mutation_shards[idx].conflicts_with.push(dst),
-                    "supersedes_candidate" => mutation_shards[idx].supersedes_candidates.push(dst),
-                    "superseded_by" => mutation_shards[idx].supersedes.push(dst),
-                    _ => {}
+        if !in_tx_bounded {
+            let lsql = format!(
+                "SELECT src_shard_id, dst_shard_id, link_type
+                 FROM memory_links WHERE src_shard_id IN ({placeholders})
+                 ORDER BY src_shard_id ASC, dst_shard_id ASC, link_type ASC"
+            );
+            let mut lstmt = conn.prepare(&lsql)?;
+            let lrows = lstmt.query_map(params_from_iter(chunk.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for lrow in lrows {
+                let (src, dst, ltype) = lrow?;
+                if let Some(&idx) = idx_by_id.get(&src) {
+                    match ltype.as_str() {
+                        "conflicts_with" => mutation_shards[idx].conflicts_with.push(dst),
+                        "supersedes_candidate" => mutation_shards[idx].supersedes_candidates.push(dst),
+                        "superseded_by" => mutation_shards[idx].supersedes.push(dst),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -761,6 +829,44 @@ fn load_relevant_upsert_shards(
         same_scope,
         mutation_shards,
     }))
+}
+
+/// Bounded link loader for the returned corroborated shard during in-tx revalidation.
+/// Uses `LIMIT (max_links + 1)` and returns `Ok(false)` prior to any mutation if exceeded.
+fn hydrate_shard_links_bounded(
+    conn: &Connection,
+    shard: &mut MemoryShard,
+    max_links: usize,
+) -> Result<bool, MemoryError> {
+    shard.conflicts_with.clear();
+    shard.supersedes_candidates.clear();
+    shard.supersedes.clear();
+    let limit_val = (max_links + 1) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT dst_shard_id, link_type
+         FROM memory_links
+         WHERE src_shard_id = ?1
+         ORDER BY dst_shard_id ASC, link_type ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![&shard.id, limit_val], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut seen = 0usize;
+    for row in rows {
+        let (dst, ltype) = row?;
+        seen += 1;
+        if seen > max_links {
+            return Ok(false);
+        }
+        match ltype.as_str() {
+            "conflicts_with" => shard.conflicts_with.push(dst),
+            "supersedes_candidate" => shard.supersedes_candidates.push(dst),
+            "superseded_by" => shard.supersedes.push(dst),
+            _ => {}
+        }
+    }
+    Ok(true)
 }
 
 /// Shared namespace mutation wrapper guaranteeing every state change bumps `memory_store_revisions` (P0-06).
@@ -890,6 +996,11 @@ fn upsert_memory_shard_inner(
     });
 
     let target_files: HashSet<String> = built_anchors.iter().map(|a| a.file_path.clone()).collect();
+    let mut target_files_vec: Vec<String> = target_files.iter().cloned().collect();
+    target_files_vec.sort();
+    let mut explicit_supersedes_vec: Vec<String> = req.explicit_supersedes.clone();
+    explicit_supersedes_vec.sort();
+    explicit_supersedes_vec.dedup();
     let (mut trust, ev_meta) = classify_evidence(
         &eff_root,
         req.evidence.as_deref(),
@@ -929,9 +1040,9 @@ fn upsert_memory_shard_inner(
             let loaded = load_relevant_upsert_shards(
                 &rtx,
                 &store_ctx.store_key,
-                &target_files,
-                &req.explicit_supersedes,
-                None,
+                &target_files_vec,
+                &explicit_supersedes_vec,
+                false,
             )?
             .expect("uncapped Phase-A load");
             drop(rtx);
@@ -994,7 +1105,7 @@ fn upsert_memory_shard_inner(
             );
         }
 
-        let mut base_sup_set: HashSet<String> = req.explicit_supersedes.iter().cloned().collect();
+        let mut base_sup_set: HashSet<String> = explicit_supersedes_vec.iter().cloned().collect();
         for sid in &eval.sup_ids {
             base_sup_set.insert(sid.clone());
         }
@@ -1042,87 +1153,95 @@ fn upsert_memory_shard_inner(
                 |r| r.get(0),
             )?;
 
-            let (active_eval, active_ev_meta_final, active_sup_set, active_mutation_shards) =
-                if current_rev == expected_rev {
+            let (
+                active_eval,
+                active_ev_meta_final,
+                active_sup_set,
+                active_mutation_shards,
+                revalidated_in_tx,
+            ) = if current_rev == expected_rev {
+                (
+                    eval.clone(),
+                    base_ev_meta_final.clone(),
+                    base_sup_set.clone(),
+                    loaded_relevant.mutation_shards.clone(),
+                    false,
+                )
+            } else {
+                telemetry.revision_mismatches += 1;
+                telemetry.revalidation_attempts += 1;
+
+                let Some(fresh_relevant) = load_relevant_upsert_shards(
+                    &tx,
+                    &store_ctx.store_key,
+                    &target_files_vec,
+                    &explicit_supersedes_vec,
+                    true,
+                )?
+                else {
+                    telemetry.revalidation_fallback_candidate_cap += 1;
+                    drop(tx);
+                    cas_conflict = true;
+                    break;
+                };
+
+                let fresh_inputs = build_scope_decision_inputs(&fresh_relevant.same_scope);
+                if fresh_inputs == phase_a_inputs {
+                    // Path 1: All decision inputs in same_scope are demonstrably identical;
+                    // safely reuse Phase B evaluation against fresh authoritative rows.
+                    telemetry.revalidation_reused_unchanged += 1;
                     (
                         eval.clone(),
                         base_ev_meta_final.clone(),
                         base_sup_set.clone(),
-                        loaded_relevant.mutation_shards.clone(),
+                        fresh_relevant.mutation_shards,
+                        true,
                     )
-                } else {
-                    telemetry.revision_mismatches += 1;
-                    telemetry.revalidation_attempts += 1;
-
-                    let Some(fresh_relevant) = load_relevant_upsert_shards(
-                        &tx,
-                        &store_ctx.store_key,
-                        &target_files,
-                        &req.explicit_supersedes,
-                        Some(MAX_IN_TX_REVALIDATION_CANDIDATES),
-                    )?
-                    else {
-                        telemetry.revalidation_fallback_candidate_cap += 1;
+                } else if backend.is_none() {
+                    // Path 2: Bounded pure in-memory local reevaluation (zero backend/network/Git).
+                    let Some(fresh_local_eval) = evaluate_local_only_in_tx(
+                        &clean_stmt,
+                        &fresh_relevant.same_scope,
+                        &built_anchors,
+                        eff_scope,
+                        source_commit.as_deref(),
+                        &ancestry_cache,
+                    ) else {
+                        telemetry.revalidation_fallback_uncached_ancestry += 1;
                         drop(tx);
                         cas_conflict = true;
                         break;
                     };
+                    telemetry.revalidation_local_reevaluated += 1;
 
-                    let fresh_inputs = build_scope_decision_inputs(&fresh_relevant.same_scope);
-                    if fresh_inputs == phase_a_inputs {
-                        // Path 1: All decision inputs in same_scope are demonstrably identical;
-                        // safely reuse Phase B evaluation against fresh authoritative rows.
-                        telemetry.revalidation_reused_unchanged += 1;
-                        (
-                            eval.clone(),
-                            base_ev_meta_final.clone(),
-                            base_sup_set.clone(),
-                            fresh_relevant.mutation_shards,
-                        )
-                    } else if backend.is_none() {
-                        // Path 2: Bounded pure in-memory local reevaluation (zero backend/network/Git).
-                        let Some(fresh_local_eval) = evaluate_local_only_in_tx(
-                            &clean_stmt,
-                            &fresh_relevant.same_scope,
-                            &built_anchors,
-                            eff_scope,
-                            source_commit.as_deref(),
-                            &ancestry_cache,
-                        ) else {
-                            telemetry.revalidation_fallback_uncached_ancestry += 1;
-                            drop(tx);
-                            cas_conflict = true;
-                            break;
-                        };
-                        telemetry.revalidation_local_reevaluated += 1;
-
-                        let mut fresh_ev_meta = ev_meta.clone();
-                        if let Some(obj) = fresh_ev_meta.as_object_mut() {
-                            obj.insert(
-                                "semantic_verified".to_string(),
-                                serde_json::Value::Bool(fresh_local_eval.semantic_verified),
-                            );
-                        }
-                        let mut fresh_sup_set: HashSet<String> =
-                            req.explicit_supersedes.iter().cloned().collect();
-                        for sid in &fresh_local_eval.sup_ids {
-                            fresh_sup_set.insert(sid.clone());
-                        }
-                        (
-                            fresh_local_eval,
-                            fresh_ev_meta,
-                            fresh_sup_set,
-                            fresh_relevant.mutation_shards,
-                        )
-                    } else {
-                        // Decision inputs changed and external backend evaluation is required:
-                        // never invoke DecisionBackend inside BEGIN IMMEDIATE (ADR-005).
-                        telemetry.revalidation_fallback_backend_changed += 1;
-                        drop(tx);
-                        cas_conflict = true;
-                        break;
+                    let mut fresh_ev_meta = ev_meta.clone();
+                    if let Some(obj) = fresh_ev_meta.as_object_mut() {
+                        obj.insert(
+                            "semantic_verified".to_string(),
+                            serde_json::Value::Bool(fresh_local_eval.semantic_verified),
+                        );
                     }
-                };
+                    let mut fresh_sup_set: HashSet<String> =
+                        explicit_supersedes_vec.iter().cloned().collect();
+                    for sid in &fresh_local_eval.sup_ids {
+                        fresh_sup_set.insert(sid.clone());
+                    }
+                    (
+                        fresh_local_eval,
+                        fresh_ev_meta,
+                        fresh_sup_set,
+                        fresh_relevant.mutation_shards,
+                        true,
+                    )
+                } else {
+                    // Decision inputs changed and external backend evaluation is required:
+                    // never invoke DecisionBackend inside BEGIN IMMEDIATE (ADR-005).
+                    telemetry.revalidation_fallback_backend_changed += 1;
+                    drop(tx);
+                    cas_conflict = true;
+                    break;
+                }
+            };
 
             // Handle corroboration if exact/semantic duplicate without supersession or conflict
             if let Some(ref dup_id) = active_eval.dup_id {
@@ -1132,6 +1251,18 @@ fn upsert_memory_shard_inner(
                         .find(|s| &s.id == dup_id && s.status == ShardStatus::Active)
                         .cloned()
                     {
+                        if revalidated_in_tx
+                            && !hydrate_shard_links_bounded(
+                                &tx,
+                                &mut existing,
+                                MAX_IN_TX_REVALIDATION_LINKS,
+                            )?
+                        {
+                            telemetry.revalidation_fallback_candidate_cap += 1;
+                            drop(tx);
+                            cas_conflict = true;
+                            break;
+                        }
                         existing.corroboration_count += 1;
                         existing.updated_at = now;
                         existing.version += 1;
