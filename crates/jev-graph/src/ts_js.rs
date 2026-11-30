@@ -898,7 +898,7 @@ fn collect_statement_list<'a>(
                         dialect,
                         source,
                         container,
-                        name,
+                        name.clone(),
                         kind,
                         walk_node,
                         (nn.start_byte(), nn.end_byte()),
@@ -909,6 +909,23 @@ fn collect_statement_list<'a>(
                         is_exported,
                         sig_node,
                     );
+                    if kind == "class" {
+                        let next_c = match container {
+                            Some(c) => format!("{c}.{name}"),
+                            None => name,
+                        };
+                        if let Some(body) = walk_node.child_by_field_name("body") {
+                            collect_class_members(
+                                body,
+                                dialect,
+                                source,
+                                &next_c,
+                                &directives,
+                                out,
+                                unrep,
+                            );
+                        }
+                    }
                 }
             }
             "internal_module" | "module" => {
@@ -1076,8 +1093,16 @@ pub fn extract_ts_js_file_from_tree(
             language: dialect.language_name().to_string(),
             analysis_tier: 1,
             parse_status: parse_status.as_str().to_string(),
-            symbol_resolution: "ast_v2_local".to_string(),
-            call_graph: dialect.call_graph_cap().to_string(),
+            symbol_resolution: if parse_status == TsJsParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "ast_v2_local".to_string()
+            },
+            call_graph: if parse_status == TsJsParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                dialect.call_graph_cap().to_string()
+            },
             unresolved_references: 0,
         },
     }

@@ -503,9 +503,16 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
 
     let module_key = format!("{norm_rel}::<module>#module");
     let end_line = root.end_position().row as u32 + 1;
+    let module_symbol_key = SymbolKey {
+        rel_path: norm_rel.clone(),
+        container: None,
+        name: "<module>".to_string(),
+        kind: "module".to_string(),
+        sig_hash: None,
+    };
     let mut symbols = Vec::new();
     symbols.push(KotlinSymbol {
-        symbol_key: SymbolKey { rel_path: String::new(), container: None, name: String::new(), kind: String::new(), sig_hash: None },
+        symbol_key: module_symbol_key,
         key: module_key.clone(),
         container: None,
         name: "<module>".to_string(),
@@ -561,7 +568,7 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
         };
     }
 
-    let (supertypes, ctor_delegations, call_sites, has_kmp_expect_actual) = {
+    let (mut supertypes, mut ctor_delegations, mut call_sites, has_kmp_expect_actual) = {
         let mut ctx = ExtractCtx {
             rel_path: &norm_rel,
             source_bytes,
@@ -598,14 +605,83 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
             ctx.has_kmp_expect_actual,
         )
     };
+
+    // P2D-DEF-009.c: Detect colliding canonical keys ONLY and mark SnapshotOrdinalOnly + deterministic suffix + remap refs
+    let mut key_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for s in &symbols {
+        *key_counts.entry(s.key.clone()).or_insert(0) += 1;
+    }
+    let mut seen_occ: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut colliding_remaps: std::collections::HashMap<String, Vec<(u32, u32, String)>> =
+        std::collections::HashMap::new();
+
     for s in &mut symbols {
-        s.symbol_key = SymbolKey {
-            rel_path: norm_rel.clone(),
-            container: s.container.clone(),
-            name: s.name.clone(),
-            kind: s.kind.clone(),
-            sig_hash: s.sig_hash.clone(),
+        if key_counts.get(&s.key).copied().unwrap_or(0) > 1 {
+            let old_key = s.key.clone();
+            let occ = {
+                let c = seen_occ.entry(old_key.clone()).or_insert(0);
+                let cur = *c;
+                *c += 1;
+                cur
+            };
+            s.identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
+            s.sig_hash = Some(match &s.sig_hash {
+                Some(h) => format!("{h}_ord{occ}"),
+                None => format!("ord{occ}"),
+            });
+            s.symbol_key = SymbolKey {
+                rel_path: norm_rel.clone(),
+                container: s.container.clone(),
+                name: s.name.clone(),
+                kind: s.kind.clone(),
+                sig_hash: s.sig_hash.clone(),
+            };
+            s.key = s.symbol_key.to_canonical_string();
+            colliding_remaps
+                .entry(old_key)
+                .or_default()
+                .push((s.start_line, s.end_line, s.key.clone()));
+        } else {
+            s.symbol_key = SymbolKey {
+                rel_path: norm_rel.clone(),
+                container: s.container.clone(),
+                name: s.name.clone(),
+                kind: s.kind.clone(),
+                sig_hash: s.sig_hash.clone(),
+            };
+        }
+    }
+
+    if !colliding_remaps.is_empty() {
+        let remap_key = |k: &mut String, line: u32| {
+            if let Some(entries) = colliding_remaps.get(k.as_str()) {
+                let chosen = entries
+                    .iter()
+                    .find(|(sl, el, _)| *sl <= line && line <= *el)
+                    .or_else(|| entries.first());
+                if let Some((_, _, new_k)) = chosen {
+                    *k = new_k.clone();
+                }
+            }
         };
+        for sup in &mut supertypes {
+            remap_key(&mut sup.owner_class_key, sup.line);
+            if let Some(ref mut ctor_k) = sup.owner_ctor_key {
+                remap_key(ctor_k, sup.line);
+            }
+        }
+        for d in &mut ctor_delegations {
+            remap_key(&mut d.ctor_key, d.line);
+            remap_key(&mut d.owner_class_key, d.line);
+        }
+        for cs in &mut call_sites {
+            remap_key(&mut cs.enclosing_symbol, cs.line);
+            if let Some(ref mut cls_k) = cs.enclosing_class_key {
+                remap_key(cls_k, cs.line);
+            }
+        }
     }
 
     KotlinFileExtraction {
@@ -1928,6 +2004,44 @@ fn parse_type_ref(raw: &str) -> (String, bool) {
     }
 }
 
+fn has_vararg_modifier(node: Node<'_>, prev_sibling: Option<Node<'_>>, source: &str) -> bool {
+    let check_modifiers = |m: Node<'_>| -> bool {
+        if m.kind() != "parameter_modifiers" {
+            return false;
+        }
+        let mut mc = m.walk();
+        for ch in m.children(&mut mc) {
+            if ch.kind() == "parameter_modifier" {
+                let mut mc2 = ch.walk();
+                if ch.children(&mut mc2).any(|t| !t.is_named() && t.kind() == "vararg") {
+                    return true;
+                }
+                if node_text(ch, source).trim() == "vararg" {
+                    return true;
+                }
+            } else if !ch.is_named() && ch.kind() == "vararg" {
+                return true;
+            }
+        }
+        false
+    };
+    if has_anon_token(node, "vararg") {
+        return true;
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        if check_modifiers(ch) {
+            return true;
+        }
+    }
+    if let Some(prev) = prev_sibling {
+        if check_modifiers(prev) {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_fn_params(params_node: Node<'_>, source: &str) -> Vec<KotlinParam> {
     let mut out = Vec::new();
     let mut cur = params_node.walk();
@@ -1953,6 +2067,8 @@ fn extract_fn_params(params_node: Node<'_>, source: &str) -> Vec<KotlinParam> {
                 .get(idx + 1)
                 .is_some_and(|n| !n.is_named() && n.kind() == "=");
             let has_default = has_anon_token(ch, "=") || next_is_eq;
+            let prev = idx.checked_sub(1).and_then(|pi| children.get(pi).copied());
+            let is_vararg = has_vararg_modifier(ch, prev, source);
             let (base_type, nullable) = parse_type_ref(&ptype);
             out.push(KotlinParam {
                 name: pname,
@@ -1960,7 +2076,7 @@ fn extract_fn_params(params_node: Node<'_>, source: &str) -> Vec<KotlinParam> {
                 base_type,
                 nullable,
                 has_default,
-                is_vararg: false,
+                is_vararg,
                 is_val_or_var: false,
             });
         }
@@ -1974,7 +2090,8 @@ fn extract_class_params(primary_ctor: Node<'_>, source: &str) -> Vec<KotlinParam
     };
     let mut out = Vec::new();
     let mut cur = cp.walk();
-    for ch in cp.children(&mut cur) {
+    let children: Vec<Node<'_>> = cp.children(&mut cur).collect();
+    for (idx, &ch) in children.iter().enumerate() {
         if ch.kind() == "class_parameter" {
             let mut pname = String::new();
             let mut ptype = String::new();
@@ -1993,6 +2110,8 @@ fn extract_class_params(primary_ctor: Node<'_>, source: &str) -> Vec<KotlinParam
             }
             let has_default = has_anon_token(ch, "=");
             let is_val_or_var = has_anon_token(ch, "val") || has_anon_token(ch, "var");
+            let prev = idx.checked_sub(1).and_then(|pi| children.get(pi).copied());
+            let is_vararg = has_vararg_modifier(ch, prev, source);
             let (base_type, nullable) = parse_type_ref(&ptype);
             out.push(KotlinParam {
                 name: pname,
@@ -2000,7 +2119,7 @@ fn extract_class_params(primary_ctor: Node<'_>, source: &str) -> Vec<KotlinParam
                 base_type,
                 nullable,
                 has_default,
-                is_vararg: false,
+                is_vararg,
                 is_val_or_var,
             });
         }
@@ -2011,7 +2130,13 @@ fn extract_class_params(primary_ctor: Node<'_>, source: &str) -> Vec<KotlinParam
 fn format_full_sig(type_params: &[String], params: &[KotlinParam]) -> String {
     let p_str = params
         .iter()
-        .map(|p| p.type_raw.as_str())
+        .map(|p| {
+            if p.is_vararg {
+                format!("vararg {}", p.type_raw)
+            } else {
+                p.type_raw.clone()
+            }
+        })
         .collect::<Vec<_>>()
         .join(",");
     if type_params.is_empty() {

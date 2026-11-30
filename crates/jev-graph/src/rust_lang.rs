@@ -240,14 +240,19 @@ fn extract_rust_doc_comments(comments: &[Node<'_>], source: &[u8]) -> Option<Str
     }
 }
 
-fn strip_rust_type_base(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
-    while let Some(rest) = s
-        .strip_prefix('&')
-        .or_else(|| s.strip_prefix("mut "))
-        .or_else(|| s.strip_prefix("'static "))
+pub(crate) fn extract_nominal_impl_target(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.starts_with('&')
+        || s.starts_with('*')
+        || s.starts_with('[')
+        || s.starts_with('(')
+        || s.starts_with("dyn ")
+        || s.starts_with("fn")
+        || s == "!"
+        || s == "_"
     {
-        s = rest.trim();
+        return None;
     }
     let before_lt = s.split('<').next().unwrap_or(s).trim();
     let last_seg = before_lt.rsplit("::").next().unwrap_or(before_lt).trim();
@@ -386,6 +391,7 @@ fn collect_rust_items<'a>(
     hash_buf: &mut Vec<u8>,
 ) {
     let mut cursor = parent_node.walk();
+    let mut scope_cfg = parent_cfg.clone();
     let mut pending_comments: Vec<Node<'a>> = Vec::new();
     let mut pending_attrs: Vec<Node<'a>> = Vec::new();
 
@@ -394,12 +400,16 @@ fn collect_rust_items<'a>(
             pending_comments.push(ch);
             continue;
         }
-        if matches!(ch.kind(), "attribute_item" | "inner_attribute_item") {
+        if ch.kind() == "inner_attribute_item" {
+            scope_cfg = scope_cfg.merge(&classify_cfg_attrs(&[ch], source));
+            continue;
+        }
+        if ch.kind() == "attribute_item" {
             pending_attrs.push(ch);
             continue;
         }
 
-        let item_cfg = parent_cfg.merge(&classify_cfg_attrs(&pending_attrs, source));
+        let item_cfg = scope_cfg.merge(&classify_cfg_attrs(&pending_attrs, source));
         let docstring = extract_rust_doc_comments(&pending_comments, source);
         let header_start = pending_attrs
             .first()
@@ -519,7 +529,7 @@ fn collect_rust_items<'a>(
                     .map(|t| node_text(t, source).trim().to_string());
                 let ty_name = ch
                     .child_by_field_name("type")
-                    .and_then(|t| strip_rust_type_base(node_text(t, source)));
+                    .and_then(|t| extract_nominal_impl_target(node_text(t, source)));
                 if let (Some(base_ty), Some(body)) = (ty_name, ch.child_by_field_name("body")) {
                     let next_c = match container {
                         Some(c) => format!("{c}.{base_ty}"),
@@ -727,8 +737,16 @@ pub fn extract_rust_file_from_tree(
             language: "rust".to_string(),
             analysis_tier: 1,
             parse_status: parse_status.as_str().to_string(),
-            symbol_resolution: "ast_v2_local".to_string(),
-            call_graph: "rust_ast_v2_cross_file".to_string(),
+            symbol_resolution: if parse_status == RustParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "ast_v2_local".to_string()
+            },
+            call_graph: if parse_status == RustParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "rust_ast_v2_cross_file".to_string()
+            },
             unresolved_references: 0,
         },
     }

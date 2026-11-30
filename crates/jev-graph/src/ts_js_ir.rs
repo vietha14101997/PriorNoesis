@@ -917,7 +917,7 @@ fn collect_local_bindings_in_block(block: Node<'_>, src: &[u8], out: &mut BTreeM
                     let ty_txt = node_str(ty, src).trim_start_matches(':').trim();
                     let base = ty_txt.split('<').next().unwrap_or(ty_txt).trim();
                     if !base.is_empty() {
-                        out.insert(lname.clone(), base.to_string());
+                        out.insert(lname.clone(), format!("@type:{base}"));
                         continue;
                     }
                 }
@@ -1000,22 +1000,69 @@ fn collect_calls_in_subtree(
     }
 }
 
+fn collect_param_type_bindings(fn_node: Node<'_>, bytes: &[u8], out: &mut BTreeMap<String, String>) {
+    let Some(params) = fn_node.child_by_field_name("parameters") else {
+        return;
+    };
+    let mut pc = params.walk();
+    for p in params.named_children(&mut pc) {
+        if let (Some(pn), Some(pt)) = (
+            p.child_by_field_name("pattern")
+                .or_else(|| p.child_by_field_name("name")),
+            p.child_by_field_name("type"),
+        ) {
+            let ty = node_str(pt, bytes).trim_start_matches(':').trim();
+            let base = ty.split('<').next().unwrap_or(ty).trim();
+            if !base.is_empty() {
+                out.insert(node_str(pn, bytes).trim().to_string(), format!("@type:{base}"));
+            }
+        }
+    }
+}
+
 fn infer_return_type_for_body(body: Node<'_>, src: &[u8]) -> (Option<String>, bool) {
+    fn infer_expr(expr: Node<'_>, src: &[u8]) -> Option<(String, bool)> {
+        let mut cur = expr;
+        while cur.kind() == "parenthesized_expression" {
+            let inner_opt = {
+                let mut pc = cur.walk();
+                let found = cur.named_children(&mut pc).next();
+                found
+            };
+            if let Some(inner) = inner_opt {
+                cur = inner;
+            } else {
+                break;
+            }
+        }
+        if cur.kind() == "new_expression" {
+            if let Some(ctor) = cur.child_by_field_name("constructor") {
+                return Some((node_str(ctor, src).trim().to_string(), false));
+            }
+        } else if cur.kind() == "call_expression" {
+            if let Some(func) = cur.child_by_field_name("function") {
+                return Some((format!("@call:{}", node_str(func, src).trim()), true));
+            }
+        }
+        None
+    }
+
+    if body.kind() != "statement_block" {
+        return match infer_expr(body, src) {
+            Some((r, t)) => (Some(r), t),
+            None => (None, false),
+        };
+    }
+
     let mut ret_ty: Option<String> = None;
     let mut transitive = false;
     fn walk(n: Node<'_>, src: &[u8], ret_ty: &mut Option<String>, transitive: &mut bool) {
         if n.kind() == "return_statement" {
             let mut c = n.walk();
             for ch in n.named_children(&mut c) {
-                if ch.kind() == "new_expression" {
-                    if let Some(ctor) = ch.child_by_field_name("constructor") {
-                        *ret_ty = Some(node_str(ctor, src).trim().to_string());
-                    }
-                } else if ch.kind() == "call_expression" {
-                    *transitive = true;
-                    if let Some(func) = ch.child_by_field_name("function") {
-                        *ret_ty = Some(format!("@call:{}", node_str(func, src).trim()));
-                    }
+                if let Some((r, t)) = infer_expr(ch, src) {
+                    *ret_ty = Some(r);
+                    *transitive |= t;
                 }
             }
             return;
@@ -1074,14 +1121,70 @@ fn parse_ts_js_file(
     let mut inferred_returns = BTreeMap::new();
     let mut has_unannotated_factory = false;
     let mut has_exported_alias = false;
+    let mut default_exported_decl_starts = BTreeSet::new();
 
-    for sym in &extraction.symbols {
-        if sym.is_exported && sym.container.is_none() {
-            exported_names.insert(sym.name.clone(), sym.key.to_canonical_string());
+    let module_ck = format!("{}::<module>#module", extraction.rel_path);
+
+    if let Some(ref tree) = tree {
+        let root = tree.root_node();
+        let mut dcur = root.walk();
+        for ch in root.children(&mut dcur) {
+            if ch.kind() == "export_statement" {
+                let mut ec = ch.walk();
+                let mut has_default = false;
+                let mut decl_child: Option<Node<'_>> = None;
+                for ech in ch.children(&mut ec) {
+                    match ech.kind() {
+                        "default" => has_default = true,
+                        "class_declaration"
+                        | "abstract_class_declaration"
+                        | "class"
+                        | "function_declaration"
+                        | "generator_function_declaration"
+                        | "function_expression" => decl_child = Some(ech),
+                        _ => {}
+                    }
+                }
+                if has_default {
+                    if let Some(dc) = decl_child {
+                        default_exported_decl_starts.insert(dc.start_byte());
+                    } else if let Some(val_id) = ch
+                        .child_by_field_name("value")
+                        .or_else(|| {
+                            let mut vc = ch.walk();
+                            let found = ch
+                                .named_children(&mut vc)
+                                .find(|n| n.kind() == "identifier");
+                            found
+                        })
+                        .filter(|n| n.kind() == "identifier")
+                    {
+                        let vname = node_str(val_id, bytes).trim();
+                        if let Some(sym) = extraction.symbols.iter().find(|s| {
+                            s.container.is_none()
+                                && s.name == vname
+                                && s.kind != "overload_decl"
+                        }) {
+                            exported_names
+                                .insert("default".to_string(), sym.key.to_canonical_string());
+                        }
+                    }
+                }
+            }
         }
     }
 
-    let module_ck = format!("{}::<module>#module", extraction.rel_path);
+    for sym in &extraction.symbols {
+        if sym.is_exported && sym.container.is_none() && sym.kind != "overload_decl" {
+            if default_exported_decl_starts.contains(&sym.decl_start_byte)
+                || sym.name == "<default>"
+            {
+                exported_names.insert("default".to_string(), sym.key.to_canonical_string());
+            } else {
+                exported_names.insert(sym.name.clone(), sym.key.to_canonical_string());
+            }
+        }
+    }
 
     if let Some(ref tree) = tree {
                 let root = tree.root_node();
@@ -1207,16 +1310,42 @@ fn parse_ts_js_file(
                                                 } else if nn.kind() == "object_pattern" {
                                                     let mut oc = nn.walk();
                                                     for prop in nn.named_children(&mut oc) {
-                                                        let pname = node_str(prop, bytes).trim().to_string();
-                                                        if !pname.is_empty() {
-                                                            imports.push(ImportBinding {
-                                                                local_name: pname.clone(),
-                                                                specifier: spec.clone(),
-                                                                imported_name: Some(pname),
-                                                                is_type_only: false,
-                                                                is_require: true,
-                                                                line,
-                                                            });
+                                                        match prop.kind() {
+                                                            "shorthand_property_identifier_pattern" => {
+                                                                let pname = node_str(prop, bytes).trim().to_string();
+                                                                if !pname.is_empty() {
+                                                                    imports.push(ImportBinding {
+                                                                        local_name: pname.clone(),
+                                                                        specifier: spec.clone(),
+                                                                        imported_name: Some(pname),
+                                                                        is_type_only: false,
+                                                                        is_require: true,
+                                                                        line,
+                                                                    });
+                                                                }
+                                                            }
+                                                            "pair_pattern" => {
+                                                                if let (Some(k), Some(v)) = (
+                                                                    prop.child_by_field_name("key"),
+                                                                    prop.child_by_field_name("value"),
+                                                                ) {
+                                                                    if v.kind() == "identifier" {
+                                                                        let kname = node_str(k, bytes).trim().to_string();
+                                                                        let vname = node_str(v, bytes).trim().to_string();
+                                                                        if !kname.is_empty() && !vname.is_empty() {
+                                                                            imports.push(ImportBinding {
+                                                                                local_name: vname,
+                                                                                specifier: spec.clone(),
+                                                                                imported_name: Some(kname),
+                                                                                is_type_only: false,
+                                                                                is_require: true,
+                                                                                line,
+                                                                            });
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            _ => {}
                                                         }
                                                     }
                                                 }
@@ -1238,8 +1367,19 @@ fn parse_ts_js_file(
                                 .starts_with("export type");
                             if let Some(src_node) = ch.child_by_field_name("source") {
                                 let spec = unquote_str(node_str(src_node, bytes));
-                                let raw = node_str(ch, bytes);
-                                let is_wildcard = raw.contains("export *") || raw.contains("export type *");
+                                let mut has_star = false;
+                                let mut has_clause_or_ns = false;
+                                let mut wc = ch.walk();
+                                for wch in ch.children(&mut wc) {
+                                    match wch.kind() {
+                                        "*" => has_star = true,
+                                        "export_clause" | "namespace_export" => {
+                                            has_clause_or_ns = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let is_wildcard = has_star && !has_clause_or_ns;
                                 let mut items = Vec::new();
                                 let mut ec = ch.walk();
                                 for ech in ch.named_children(&mut ec) {
@@ -1292,7 +1432,11 @@ fn parse_ts_js_file(
                                                 if let Some(sym) = extraction
                                                     .symbols
                                                     .iter()
-                                                    .find(|s| s.container.is_none() && s.name == orig)
+                                                    .find(|s| {
+                                                        s.container.is_none()
+                                                            && s.name == orig
+                                                            && s.kind != "overload_decl"
+                                                    })
                                                 {
                                                     exported_names
                                                         .insert(exp, sym.key.to_canonical_string());
@@ -1306,7 +1450,7 @@ fn parse_ts_js_file(
                         _ => {}
                     }
 
-                    // Extract heritage + calls from functions/classes
+                    // Extract heritage + calls from functions/classes/variables
                     let inner = if ch.kind() == "export_statement" {
                         let mut ec = ch.walk();
                         let found = ch.named_children(&mut ec).find(|n| {
@@ -1314,10 +1458,13 @@ fn parse_ts_js_file(
                                 n.kind(),
                                 "class_declaration"
                                     | "abstract_class_declaration"
+                                    | "class"
                                     | "interface_declaration"
                                     | "function_declaration"
                                     | "generator_function_declaration"
+                                    | "function_expression"
                                     | "lexical_declaration"
+                                    | "variable_declaration"
                             )
                         });
                         found
@@ -1325,148 +1472,199 @@ fn parse_ts_js_file(
                         Some(ch)
                     };
 
-                    if let Some(decl) = inner {
-                        match decl.kind() {
-                            "function_declaration" | "generator_function_declaration" => {
-                                let fname = decl
-                                    .child_by_field_name("name")
-                                    .map(|n| node_str(n, bytes).trim().to_string())
-                                    .unwrap_or_else(|| "<default>".to_string());
-                                if let Some(sym) = extraction
-                                    .symbols
-                                    .iter()
-                                    .find(|s| s.container.is_none() && s.name == fname)
-                                {
-                                    let ck = sym.key.to_canonical_string();
-                                    let mut fn_locals = module_locals.clone();
-                                    if let Some(params) = decl.child_by_field_name("parameters") {
-                                        let mut pc = params.walk();
-                                        for p in params.named_children(&mut pc) {
-                                            if let (Some(pn), Some(pt)) = (
-                                                p.child_by_field_name("pattern")
-                                                    .or_else(|| p.child_by_field_name("name")),
-                                                p.child_by_field_name("type"),
+                    let mut walk_callable = |fn_node: Node<'_>,
+                                             calls: &mut Vec<CallSite>,
+                                             dynamics: &mut Vec<DynamicSite>| {
+                        if let Some(sym) = extraction.symbols.iter().find(|s| {
+                            s.container.is_none()
+                                && s.kind != "overload_decl"
+                                && s.decl_start_byte == fn_node.start_byte()
+                        }) {
+                            let ck = sym.key.to_canonical_string();
+                            let mut fn_locals = module_locals.clone();
+                            collect_param_type_bindings(fn_node, bytes, &mut fn_locals);
+                            if let Some(body) = fn_node.child_by_field_name("body") {
+                                if body.kind() == "statement_block" {
+                                    collect_local_bindings_in_block(body, bytes, &mut fn_locals);
+                                }
+                                collect_calls_in_subtree(
+                                    body,
+                                    bytes,
+                                    &ck,
+                                    &fn_locals,
+                                    calls,
+                                    dynamics,
+                                );
+                                if fn_node.child_by_field_name("return_type").is_none() {
+                                    let (ret, trans) = infer_return_type_for_body(body, bytes);
+                                    if let Some(rt) = ret {
+                                        inferred_returns.insert(sym.name.clone(), rt);
+                                        has_unannotated_factory |= trans || sym.is_exported;
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    let walk_class = |decl: Node<'_>,
+                                      cname: &str,
+                                      heritage: &mut Vec<HeritageSite>,
+                                      calls: &mut Vec<CallSite>,
+                                      dynamics: &mut Vec<DynamicSite>| {
+                        let Some(csym) = extraction.symbols.iter().find(|s| {
+                            s.container.is_none()
+                                && s.kind != "overload_decl"
+                                && s.decl_start_byte == decl.start_byte()
+                        }) else {
+                            return;
+                        };
+                        let ckey = csym.key.to_canonical_string();
+                        let mut hc = decl.walk();
+                        for hch in decl.named_children(&mut hc) {
+                            if hch.kind() == "class_heritage" {
+                                let mut h2 = hch.walk();
+                                for clause in hch.named_children(&mut h2) {
+                                    if clause.kind() == "extends_clause" {
+                                        let mut xc = clause.walk();
+                                        for xch in clause.named_children(&mut xc) {
+                                            if matches!(
+                                                xch.kind(),
+                                                "identifier" | "type_identifier" | "member_expression"
                                             ) {
-                                                let ty = node_str(pt, bytes)
-                                                    .trim_start_matches(':')
-                                                    .trim();
-                                                let base = ty.split('<').next().unwrap_or(ty).trim();
-                                                fn_locals.insert(
-                                                    node_str(pn, bytes).trim().to_string(),
-                                                    base.to_string(),
-                                                );
+                                                heritage.push(HeritageSite {
+                                                    sub_key: ckey.clone(),
+                                                    target_name: node_str(xch, bytes).trim().to_string(),
+                                                    is_implements: false,
+                                                    is_interface_extends: false,
+                                                    line: xch.start_position().row as u32 + 1,
+                                                });
                                             }
                                         }
-                                    }
-                                    if let Some(body) = decl.child_by_field_name("body") {
-                                        collect_local_bindings_in_block(body, bytes, &mut fn_locals);
-                                        collect_calls_in_subtree(
-                                            body,
-                                            bytes,
-                                            &ck,
-                                            &fn_locals,
-                                            &mut calls,
-                                            &mut dynamics,
-                                        );
-                                        if decl.child_by_field_name("return_type").is_none() {
-                                            let (ret, trans) = infer_return_type_for_body(body, bytes);
-                                            if let Some(rt) = ret {
-                                                inferred_returns.insert(fname.clone(), rt);
-                                                has_unannotated_factory |= trans || sym.is_exported;
+                                    } else if clause.kind() == "implements_clause" {
+                                        let mut xc = clause.walk();
+                                        for xch in clause.named_children(&mut xc) {
+                                            if matches!(xch.kind(), "identifier" | "type_identifier") {
+                                                heritage.push(HeritageSite {
+                                                    sub_key: ckey.clone(),
+                                                    target_name: node_str(xch, bytes).trim().to_string(),
+                                                    is_implements: true,
+                                                    is_interface_extends: false,
+                                                    line: xch.start_position().row as u32 + 1,
+                                                });
                                             }
+                                        }
+                                    } else if matches!(
+                                        clause.kind(),
+                                        "identifier" | "type_identifier" | "member_expression"
+                                    ) {
+                                        heritage.push(HeritageSite {
+                                            sub_key: ckey.clone(),
+                                            target_name: node_str(clause, bytes).trim().to_string(),
+                                            is_implements: false,
+                                            is_interface_extends: false,
+                                            line: clause.start_position().row as u32 + 1,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(body) = decl.child_by_field_name("body") {
+                            let mut bc = body.walk();
+                            for m in body.named_children(&mut bc) {
+                                if m.kind() == "method_definition" {
+                                    if let Some(msym) = extraction.symbols.iter().find(|s| {
+                                        s.container.as_deref() == Some(cname)
+                                            && s.kind != "overload_decl"
+                                            && s.decl_start_byte == m.start_byte()
+                                    }) {
+                                        let mut mlocals = module_locals.clone();
+                                        mlocals.insert("this".to_string(), cname.to_string());
+                                        collect_param_type_bindings(m, bytes, &mut mlocals);
+                                        if let Some(mbody) = m.child_by_field_name("body") {
+                                            collect_local_bindings_in_block(
+                                                mbody,
+                                                bytes,
+                                                &mut mlocals,
+                                            );
+                                            collect_calls_in_subtree(
+                                                mbody,
+                                                bytes,
+                                                &msym.key.to_canonical_string(),
+                                                &mlocals,
+                                                calls,
+                                                dynamics,
+                                            );
                                         }
                                     }
                                 }
                             }
-                            "class_declaration" | "abstract_class_declaration" => {
+                        }
+                    };
+
+                    if let Some(decl) = inner {
+                        match decl.kind() {
+                            "function_declaration"
+                            | "generator_function_declaration"
+                            | "function_expression" => {
+                                walk_callable(decl, &mut calls, &mut dynamics);
+                            }
+                            "class_declaration" | "abstract_class_declaration" | "class" => {
                                 let cname = decl
                                     .child_by_field_name("name")
                                     .map(|n| node_str(n, bytes).trim().to_string())
                                     .unwrap_or_else(|| "<default>".to_string());
-                                if let Some(csym) = extraction
-                                    .symbols
-                                    .iter()
-                                    .find(|s| s.container.is_none() && s.name == cname)
-                                {
-                                    let ckey = csym.key.to_canonical_string();
-                                    let mut hc = decl.walk();
-                                    for hch in decl.named_children(&mut hc) {
-                                        if hch.kind() == "class_heritage" {
-                                            let mut h2 = hch.walk();
-                                            for clause in hch.named_children(&mut h2) {
-                                                if clause.kind() == "extends_clause" {
-                                                    let mut xc = clause.walk();
-                                                    for xch in clause.named_children(&mut xc) {
-                                                        if matches!(
-                                                            xch.kind(),
-                                                            "identifier" | "type_identifier" | "member_expression"
-                                                        ) {
-                                                            heritage.push(HeritageSite {
-                                                                sub_key: ckey.clone(),
-                                                                target_name: node_str(xch, bytes).trim().to_string(),
-                                                                is_implements: false,
-                                                                is_interface_extends: false,
-                                                                line: xch.start_position().row as u32 + 1,
-                                                            });
-                                                        }
-                                                    }
-                                                } else if clause.kind() == "implements_clause" {
-                                                    let mut xc = clause.walk();
-                                                    for xch in clause.named_children(&mut xc) {
-                                                        if matches!(xch.kind(), "identifier" | "type_identifier") {
-                                                            heritage.push(HeritageSite {
-                                                                sub_key: ckey.clone(),
-                                                                target_name: node_str(xch, bytes).trim().to_string(),
-                                                                is_implements: true,
-                                                                is_interface_extends: false,
-                                                                line: xch.start_position().row as u32 + 1,
-                                                            });
-                                                        }
-                                                    }
-                                                } else if matches!(
-                                                    clause.kind(),
-                                                    "identifier" | "type_identifier" | "member_expression"
-                                                ) {
-                                                    // tree-sitter-javascript emits `(class_heritage (identifier|member_expression))`
-                                                    // directly without an `extends_clause` wrapper.
-                                                    heritage.push(HeritageSite {
-                                                        sub_key: ckey.clone(),
-                                                        target_name: node_str(clause, bytes).trim().to_string(),
-                                                        is_implements: false,
-                                                        is_interface_extends: false,
-                                                        line: clause.start_position().row as u32 + 1,
-                                                    });
-                                                }
-                                            }
-                                        }
+                                walk_class(
+                                    decl,
+                                    &cname,
+                                    &mut heritage,
+                                    &mut calls,
+                                    &mut dynamics,
+                                );
+                            }
+                            "lexical_declaration" | "variable_declaration" => {
+                                let mut vc = decl.walk();
+                                for vd in decl.named_children(&mut vc) {
+                                    if vd.kind() != "variable_declarator" {
+                                        continue;
                                     }
-                                    if let Some(body) = decl.child_by_field_name("body") {
-                                        let mut bc = body.walk();
-                                        for m in body.named_children(&mut bc) {
-                                            if m.kind() == "method_definition" {
-                                                if let Some(mn) = m.child_by_field_name("name") {
-                                                    let mname = node_str(mn, bytes).trim();
-                                                    if let Some(msym) = extraction.symbols.iter().find(|s| {
-                                                        s.container.as_deref() == Some(cname.as_str())
-                                                            && s.name == mname
-                                                    }) {
-                                                        let mut mlocals = module_locals.clone();
-                                                        mlocals.insert("this".to_string(), cname.clone());
-                                                        if let Some(mbody) = m.child_by_field_name("body") {
-                                                            collect_local_bindings_in_block(mbody, bytes, &mut mlocals);
-                                                            collect_calls_in_subtree(
-                                                                mbody,
-                                                                bytes,
-                                                                &msym.key.to_canonical_string(),
-                                                                &mlocals,
-                                                                &mut calls,
-                                                                &mut dynamics,
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    let Some(nn) = vd.child_by_field_name("name") else {
+                                        continue;
+                                    };
+                                    if nn.kind() != "identifier" {
+                                        continue;
+                                    }
+                                    let vname = node_str(nn, bytes).trim().to_string();
+                                    let Some(val) = vd.child_by_field_name("value") else {
+                                        continue;
+                                    };
+                                    if matches!(
+                                        val.kind(),
+                                        "arrow_function"
+                                            | "function_expression"
+                                            | "generator_function"
+                                    ) {
+                                        walk_callable(val, &mut calls, &mut dynamics);
+                                    } else if val.kind() == "class" {
+                                        walk_class(
+                                            val,
+                                            &vname,
+                                            &mut heritage,
+                                            &mut calls,
+                                            &mut dynamics,
+                                        );
+                                    } else if !(val.kind() == "call_expression"
+                                        && val
+                                            .child_by_field_name("function")
+                                            .is_some_and(|f| node_str(f, bytes).trim() == "require"))
+                                    {
+                                        collect_calls_in_subtree(
+                                            val,
+                                            bytes,
+                                            &module_ck,
+                                            &module_locals,
+                                            &mut calls,
+                                            &mut dynamics,
+                                        );
                                     }
                                 }
                             }
@@ -1504,9 +1702,13 @@ fn parse_ts_js_file(
                             | "export_statement"
                             | "function_declaration"
                             | "generator_function_declaration"
+                            | "function_expression"
                             | "class_declaration"
                             | "abstract_class_declaration"
+                            | "class"
                             | "interface_declaration"
+                            | "lexical_declaration"
+                            | "variable_declaration"
                     ) {
                         collect_calls_in_subtree(
                             ch,
@@ -2185,6 +2387,7 @@ enum ExportLookup {
     Found(String),
     Ambiguous(Vec<String>),
     UnknownWildcard,
+    Cycle,
     NotFound,
 }
 
@@ -2200,9 +2403,40 @@ fn resolve_export_symbol(
     traversed_files: &mut BTreeSet<String>,
     probes: &mut BTreeSet<ProbedTarget>,
 ) -> ExportLookup {
-    if depth > MAX_EXPORT_DEPTH || !visiting.insert((file.to_string(), sym_name.to_string())) {
+    let key = (file.to_string(), sym_name.to_string());
+    if depth > MAX_EXPORT_DEPTH {
         return ExportLookup::NotFound;
     }
+    if !visiting.insert(key.clone()) {
+        return ExportLookup::Cycle;
+    }
+    let out = resolve_export_symbol_inner(
+        file,
+        sym_name,
+        parsed_by_file,
+        configs,
+        source_set,
+        depth,
+        visiting,
+        traversed_files,
+        probes,
+    );
+    visiting.remove(&key);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_export_symbol_inner(
+    file: &str,
+    sym_name: &str,
+    parsed_by_file: &BTreeMap<String, ParsedTsJsFile>,
+    configs: &BTreeMap<String, TsJsConfig>,
+    source_set: &BTreeSet<String>,
+    depth: usize,
+    visiting: &mut BTreeSet<(String, String)>,
+    traversed_files: &mut BTreeSet<String>,
+    probes: &mut BTreeSet<ProbedTarget>,
+) -> ExportLookup {
     traversed_files.insert(file.to_string());
     let Some(pf) = parsed_by_file.get(file) else {
         return ExportLookup::NotFound;
@@ -2241,6 +2475,7 @@ fn resolve_export_symbol(
     }
     let mut found_targets = Vec::new();
     let mut saw_unknown_wildcard = false;
+    let mut saw_cycle = false;
     for re in &pf.reexports {
         if re.is_wildcard {
             match resolve_module_specifier(
@@ -2271,6 +2506,7 @@ fn resolve_export_symbol(
                         }
                         ExportLookup::Ambiguous(cands) => return ExportLookup::Ambiguous(cands),
                         ExportLookup::UnknownWildcard => saw_unknown_wildcard = true,
+                        ExportLookup::Cycle => saw_cycle = true,
                         ExportLookup::NotFound => {}
                     }
                 }
@@ -2280,12 +2516,14 @@ fn resolve_export_symbol(
             }
         }
     }
-    if found_targets.len() == 1 {
-        ExportLookup::Found(found_targets.into_iter().next().unwrap())
-    } else if found_targets.len() > 1 {
+    if found_targets.len() > 1 {
         ExportLookup::Ambiguous(found_targets)
     } else if saw_unknown_wildcard {
         ExportLookup::UnknownWildcard
+    } else if found_targets.len() == 1 {
+        ExportLookup::Found(found_targets.into_iter().next().unwrap())
+    } else if saw_cycle {
+        ExportLookup::Cycle
     } else {
         ExportLookup::NotFound
     }
@@ -2487,6 +2725,25 @@ fn resolve_ts_js_file(
                                 reason: UnresolvedRefReason::WildcardSourceUnavailable,
                             });
                         }
+                        ExportLookup::Cycle => {
+                            edges.insert(IrEdge::new(
+                                mod_ck.clone(),
+                                target_mod_ck,
+                                rel_kind,
+                                prov_kind,
+                                rel.to_string(),
+                                imp.line,
+                                vec![imp.specifier.clone()],
+                            ));
+                            unresolved_references.insert(UnresolvedReference {
+                                file: rel.to_string(),
+                                enclosing_symbol: Some(mod_ck.clone()),
+                                line: imp.line,
+                                kind: UnresolvedRefKind::Import,
+                                raw_target: format!("{spec}::{iname}", spec = imp.specifier),
+                                reason: UnresolvedRefReason::ReExportCycle,
+                            });
+                        }
                         ExportLookup::NotFound => {
                             edges.insert(IrEdge::new(
                                 mod_ck.clone(),
@@ -2497,6 +2754,14 @@ fn resolve_ts_js_file(
                                 imp.line,
                                 vec![imp.specifier.clone()],
                             ));
+                            unresolved_references.insert(UnresolvedReference {
+                                file: rel.to_string(),
+                                enclosing_symbol: Some(mod_ck.clone()),
+                                line: imp.line,
+                                kind: UnresolvedRefKind::Import,
+                                raw_target: format!("{spec}::{iname}", spec = imp.specifier),
+                                reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                            });
                         }
                     }
                 } else {
@@ -2643,6 +2908,17 @@ fn resolve_ts_js_file(
                         });
                         None
                     }
+                    ExportLookup::Cycle => {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(her.sub_key.clone()),
+                            line: her.line,
+                            kind: UnresolvedRefKind::Inheritance,
+                            raw_target: her.target_name.clone(),
+                            reason: UnresolvedRefReason::ReExportCycle,
+                        });
+                        None
+                    }
                     ExportLookup::NotFound => {
                         unresolved_references.insert(UnresolvedReference {
                             file: rel.to_string(),
@@ -2729,45 +3005,95 @@ fn resolve_ts_js_file(
                 for tf in traversed {
                     fdeps.insert(tf);
                 }
-                if let ExportLookup::Found(tkey) = lookup {
-                    if let Some((tf, _)) = tkey.split_once("::") {
-                        fdeps.insert(tf.to_string());
+                match lookup {
+                    ExportLookup::Found(tkey) => {
+                        if let Some((tf, _)) = tkey.split_once("::") {
+                            fdeps.insert(tf.to_string());
+                        }
+                        if tsjs_is_ordinal_target(&tkey, pf, parsed_by_file) {
+                            unresolved_references.insert(UnresolvedReference {
+                                file: rel.to_string(),
+                                enclosing_symbol: Some(call.enclosing_key.clone()),
+                                line: call.line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target: call.callee_expr.clone(),
+                                reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                    candidates: vec![tkey],
+                                },
+                            });
+                        } else {
+                            edges.insert(IrEdge::new(
+                                call.enclosing_key.clone(),
+                                tkey,
+                                RelationKind::Calls,
+                                EdgeProvenanceKind::ModuleQualifiedCall,
+                                rel.to_string(),
+                                call.line,
+                                vec![call.callee_expr.clone()],
+                            ));
+                        }
                     }
-                    if tsjs_is_ordinal_target(&tkey, pf, parsed_by_file) {
+                    ExportLookup::Ambiguous(candidates) => {
                         unresolved_references.insert(UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: call.callee_expr.clone(),
-                            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
-                                candidates: vec![tkey],
-                            },
+                            reason: UnresolvedRefReason::AmbiguousTarget { candidates },
                         });
-                    } else {
-                        edges.insert(IrEdge::new(
-                            call.enclosing_key.clone(),
-                            tkey,
-                            RelationKind::Calls,
-                            EdgeProvenanceKind::ModuleQualifiedCall,
-                            rel.to_string(),
-                            call.line,
-                            vec![call.callee_expr.clone()],
-                        ));
                     }
-                    continue;
+                    ExportLookup::UnknownWildcard => {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            line: call.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: call.callee_expr.clone(),
+                            reason: UnresolvedRefReason::WildcardSourceUnavailable,
+                        });
+                    }
+                    ExportLookup::Cycle => {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            line: call.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: call.callee_expr.clone(),
+                            reason: UnresolvedRefReason::ReExportCycle,
+                        });
+                    }
+                    ExportLookup::NotFound => {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            line: call.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: call.callee_expr.clone(),
+                            reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                        });
+                    }
                 }
+                continue;
             }
             if let Some(ty_hint) = call.local_types.get(recv) {
+                let is_type_ann = ty_hint.starts_with("@type:");
                 let resolved_ty = if let Some(fn_call) = ty_hint.strip_prefix("@call:") {
                     let mut found_ret = None;
                     if let Some(rt) = pf.inferred_returns.get(fn_call) {
                         found_ret = Some((rel.to_string(), rt.clone()));
                     } else if let Some(imp_ck) = imported_symbols.get(fn_call) {
-                        if let Some((imp_file, _)) = imp_ck.split_once("::") {
+                        if let Some((imp_file, sym_part)) = imp_ck.split_once("::") {
                             fdeps.insert(imp_file.to_string());
                             if let Some(ipf) = parsed_by_file.get(imp_file) {
-                                if let Some(rt) = ipf.inferred_returns.get(fn_call) {
+                                let target_sym_name = ipf
+                                    .extraction
+                                    .symbols
+                                    .iter()
+                                    .find(|s| s.key.to_canonical_string() == *imp_ck)
+                                    .map(|s| s.name.as_str())
+                                    .unwrap_or_else(|| sym_part.split('#').next().unwrap_or(fn_call));
+                                if let Some(rt) = ipf.inferred_returns.get(target_sym_name) {
                                     found_ret = Some((imp_file.to_string(), rt.clone()));
                                 }
                             }
@@ -2775,7 +3101,10 @@ fn resolve_ts_js_file(
                     }
                     found_ret
                 } else {
-                    Some((rel.to_string(), ty_hint.clone()))
+                    Some((
+                        rel.to_string(),
+                        ty_hint.strip_prefix("@type:").unwrap_or(ty_hint).to_string(),
+                    ))
                 };
                 if let Some((hint_file, mut ty_name)) = resolved_ty {
                     if hint_file != rel {
@@ -2798,10 +3127,41 @@ fn resolve_ts_js_file(
                                     &mut probes,
                                 ) {
                                     fdeps.insert(tf.clone());
-                                    if let Some(tpf) = parsed_by_file.get(&tf) {
-                                        if let Some(rt2) = tpf.inferred_returns.get(inner_fn) {
-                                            ty_name = rt2.clone();
-                                            class_file = tf;
+                                    if let Some(iname) = imp.imported_name.as_deref() {
+                                        let mut visiting = BTreeSet::new();
+                                        let mut traversed = BTreeSet::new();
+                                        if let ExportLookup::Found(target_ck) = resolve_export_symbol(
+                                            &tf,
+                                            iname,
+                                            parsed_by_file,
+                                            configs,
+                                            source_set,
+                                            0,
+                                            &mut visiting,
+                                            &mut traversed,
+                                            &mut probes,
+                                        ) {
+                                            for trf in traversed {
+                                                fdeps.insert(trf);
+                                            }
+                                            if let Some((cfile, sym_part)) = target_ck.split_once("::") {
+                                                fdeps.insert(cfile.to_string());
+                                                if let Some(tpf) = parsed_by_file.get(cfile) {
+                                                    let tname = tpf
+                                                        .extraction
+                                                        .symbols
+                                                        .iter()
+                                                        .find(|s| s.key.to_canonical_string() == target_ck)
+                                                        .map(|s| s.name.as_str())
+                                                        .unwrap_or_else(|| {
+                                                            sym_part.split('#').next().unwrap_or(iname)
+                                                        });
+                                                    if let Some(rt2) = tpf.inferred_returns.get(tname) {
+                                                        ty_name = rt2.clone();
+                                                        class_file = cfile.to_string();
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2817,7 +3177,11 @@ fn resolve_ts_js_file(
                             cpf.extraction
                                 .symbols
                                 .iter()
-                                .find(|s| s.container.is_none() && s.name == ty_name)
+                                .find(|s| {
+                                    s.container.is_none()
+                                        && s.name == ty_name
+                                        && s.kind != "overload_decl"
+                                })
                                 .map(|s| s.key.to_canonical_string())
                         })
                         .or_else(|| imported_symbols.get(&ty_name).cloned());
@@ -2855,6 +3219,8 @@ fn resolve_ts_js_file(
                                 } else if let Some(msym) = method_matches.first() {
                                     let prov = if recv == "this" {
                                         EdgeProvenanceKind::SelfDirectMethodCall
+                                    } else if is_type_ann {
+                                        EdgeProvenanceKind::TypeAnnotationMethodDispatch
                                     } else if ty_hint.starts_with("@call:") {
                                         EdgeProvenanceKind::InferredReturnCalleeMethodDispatch
                                     } else {

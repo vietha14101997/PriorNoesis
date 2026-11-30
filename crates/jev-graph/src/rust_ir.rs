@@ -657,6 +657,7 @@ struct UseDecl {
     prefix: String,        // "crate", "self", "super", or crate/mod name
     segments: Vec<String>, // path segments after prefix
     local_alias: String,
+    enclosing_container: Option<String>,
     is_glob: bool,
     is_pub: bool,
     cfg: CfgStatus,
@@ -707,10 +708,12 @@ fn node_str<'a>(n: Node<'_>, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[n.start_byte()..n.end_byte()]).unwrap_or("")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_use_tree(
     node: Node<'_>,
     src: &[u8],
     prefix: &mut Vec<String>,
+    enclosing_container: Option<&str>,
     is_pub: bool,
     cfg: &CfgStatus,
     line: u32,
@@ -726,6 +729,7 @@ fn expand_use_tree(
                     prefix: first.clone(),
                     segments: rest.to_vec(),
                     local_alias: alias,
+                    enclosing_container: enclosing_container.map(str::to_string),
                     is_glob: false,
                     is_pub,
                     cfg: cfg.clone(),
@@ -748,6 +752,7 @@ fn expand_use_tree(
                     prefix: first.clone(),
                     segments: rest.to_vec(),
                     local_alias: alias,
+                    enclosing_container: enclosing_container.map(str::to_string),
                     is_glob: false,
                     is_pub,
                     cfg: cfg.clone(),
@@ -762,7 +767,16 @@ fn expand_use_tree(
             ) {
                 let alias = node_str(alias_n, src).trim().to_string();
                 let mut tmp = Vec::new();
-                expand_use_tree(path_n, src, prefix, is_pub, cfg, line, &mut tmp);
+                expand_use_tree(
+                    path_n,
+                    src,
+                    prefix,
+                    enclosing_container,
+                    is_pub,
+                    cfg,
+                    line,
+                    &mut tmp,
+                );
                 for mut u in tmp {
                     u.local_alias = alias.clone();
                     out.push(u);
@@ -785,6 +799,7 @@ fn expand_use_tree(
                     prefix: first.clone(),
                     segments: rest.to_vec(),
                     local_alias: "*".to_string(),
+                    enclosing_container: enclosing_container.map(str::to_string),
                     is_glob: true,
                     is_pub,
                     cfg: cfg.clone(),
@@ -805,7 +820,16 @@ fn expand_use_tree(
             if let Some(list) = node.child_by_field_name("list") {
                 let mut lc = list.walk();
                 for item in list.named_children(&mut lc) {
-                    expand_use_tree(item, src, prefix, is_pub, cfg, line, out);
+                    expand_use_tree(
+                        item,
+                        src,
+                        prefix,
+                        enclosing_container,
+                        is_pub,
+                        cfg,
+                        line,
+                        out,
+                    );
                 }
             }
             prefix.truncate(saved_len);
@@ -814,7 +838,16 @@ fn expand_use_tree(
         "use_list" => {
             let mut lc = node.walk();
             for item in node.named_children(&mut lc) {
-                expand_use_tree(item, src, prefix, is_pub, cfg, line, out);
+                expand_use_tree(
+                    item,
+                    src,
+                    prefix,
+                    enclosing_container,
+                    is_pub,
+                    cfg,
+                    line,
+                    out,
+                );
             }
         }
         _ => {}
@@ -823,12 +856,25 @@ fn expand_use_tree(
 
 fn strip_ty_base(raw: &str) -> Option<(String, bool)> {
     let mut s = raw.trim();
-    while let Some(rest) = s
-        .strip_prefix('&')
-        .or_else(|| s.strip_prefix("mut "))
-        .or_else(|| s.strip_prefix("'static "))
-    {
-        s = rest.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('&').or_else(|| s.strip_prefix("mut ")) {
+            s = rest.trim();
+            continue;
+        }
+        if let Some(after_q) = s.strip_prefix('\'') {
+            let lt_len = after_q
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if lt_len > 0 {
+                let after_lt = &after_q[lt_len..];
+                if after_lt.is_empty() || after_lt.starts_with(char::is_whitespace) {
+                    s = after_lt.trim();
+                    continue;
+                }
+            }
+        }
+        break;
     }
     let is_dyn = s.starts_with("dyn ");
     if is_dyn {
@@ -1184,16 +1230,24 @@ where
                 macro_parse_counter: &mut u64,
             ) {
                 let mut c = parent.walk();
+                let mut scope_cfg = parent_cfg.clone();
                 let mut pending_attrs: Vec<Node<'_>> = Vec::new();
                 for ch in parent.children(&mut c) {
                     if matches!(ch.kind(), "line_comment" | "block_comment") {
                         continue;
                     }
-                    if matches!(ch.kind(), "attribute_item" | "inner_attribute_item") {
+                    if ch.kind() == "inner_attribute_item" {
+                        scope_cfg = scope_cfg.merge(&classify_cfg_attrs(&[ch], bytes));
+                        if matches!(scope_cfg, CfgStatus::CfgUnknown(_)) {
+                            *has_macro_or_cfg_unknown = true;
+                        }
+                        continue;
+                    }
+                    if ch.kind() == "attribute_item" {
                         pending_attrs.push(ch);
                         continue;
                     }
-                    let item_cfg = parent_cfg.merge(&classify_cfg_attrs(&pending_attrs, bytes));
+                    let item_cfg = scope_cfg.merge(&classify_cfg_attrs(&pending_attrs, bytes));
                     if matches!(item_cfg, CfgStatus::CfgUnknown(_)) {
                         *has_macro_or_cfg_unknown = true;
                     }
@@ -1255,7 +1309,16 @@ where
                             let is_pub = node_str(ch, bytes).trim_start().starts_with("pub");
                             if let Some(arg) = ch.child_by_field_name("argument") {
                                 let mut prefix = Vec::new();
-                                expand_use_tree(arg, bytes, &mut prefix, is_pub, &item_cfg, line, uses);
+                                expand_use_tree(
+                                    arg,
+                                    bytes,
+                                    &mut prefix,
+                                    container,
+                                    is_pub,
+                                    &item_cfg,
+                                    line,
+                                    uses,
+                                );
                             }
                         }
                         "trait_item" => {
@@ -1263,15 +1326,32 @@ where
                         }
                         "impl_item" => {
                             *has_impl_or_trait = true;
+                            let mut impl_type_params = BTreeSet::new();
+                            if let Some(tp) = ch.child_by_field_name("type_parameters") {
+                                let mut tc = tp.walk();
+                                for tparam in tp.named_children(&mut tc) {
+                                    match tparam.kind() {
+                                        "type_identifier" => {
+                                            impl_type_params.insert(node_str(tparam, bytes).trim().to_string());
+                                        }
+                                        "constrained_type_parameter" => {
+                                            if let Some(left) = tparam.child_by_field_name("left") {
+                                                impl_type_params.insert(node_str(left, bytes).trim().to_string());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             let trait_name = ch
                                 .child_by_field_name("trait")
                                 .and_then(|t| strip_ty_base(node_str(t, bytes)))
                                 .map(|(n, _)| n);
                             let type_name = ch
                                 .child_by_field_name("type")
-                                .and_then(|t| strip_ty_base(node_str(t, bytes)))
-                                .map(|(n, _)| n);
+                                .and_then(|t| crate::rust_lang::extract_nominal_impl_target(node_str(t, bytes)));
                             if let Some(tn) = type_name {
+                                let is_concrete_nominal = !impl_type_params.contains(&tn);
                                 impls.push(ImplDecl {
                                     trait_name: trait_name.clone(),
                                     type_name: tn.clone(),
@@ -1281,7 +1361,7 @@ where
                                 if let Some(body) = ch.child_by_field_name("body") {
                                     let next_c = match container {
                                         Some(c) => format!("{c}.{tn}"),
-                                        None => tn,
+                                        None => tn.clone(),
                                     };
                                     let mut bc = body.walk();
                                     for mch in body.children(&mut bc) {
@@ -1292,12 +1372,20 @@ where
                                                     s.container.as_deref() == Some(next_c.as_str())
                                                         && s.name == mname
                                                         && s.kind == "method"
+                                                        && s.decl_start_byte == mch.start_byte()
                                                 }) {
                                                     let mut ltypes = BTreeMap::new();
                                                     if let Some(params) = mch.child_by_field_name("parameters") {
                                                         let mut pc = params.walk();
                                                         for p in params.named_children(&mut pc) {
-                                                            if let (Some(pn), Some(pt)) = (
+                                                            if p.kind() == "self_parameter" {
+                                                                if is_concrete_nominal {
+                                                                    ltypes.insert(
+                                                                        "self".to_string(),
+                                                                        (tn.clone(), false),
+                                                                    );
+                                                                }
+                                                            } else if let (Some(pn), Some(pt)) = (
                                                                 p.child_by_field_name("pattern"),
                                                                 p.child_by_field_name("type"),
                                                             ) {
@@ -1531,6 +1619,8 @@ struct RustTopologyIndex {
     file_target_kind: BTreeMap<String, TargetKind>,
     file_crate_root: BTreeMap<String, String>,
     file_parent_mod: BTreeMap<String, String>,
+    ambiguous_crate_roots: BTreeMap<String, Vec<String>>,
+    ambiguous_parent_mods: BTreeMap<String, Vec<String>>,
     mod_child_map: BTreeMap<(String, String), String>,
 }
 
@@ -1890,7 +1980,11 @@ impl RustGraphBuilder {
                     || self.topology.file_crate_root.get(rel)
                         != new_topology.file_crate_root.get(rel)
                     || self.topology.file_parent_mod.get(rel)
-                        != new_topology.file_parent_mod.get(rel);
+                        != new_topology.file_parent_mod.get(rel)
+                    || self.topology.ambiguous_crate_roots.get(rel)
+                        != new_topology.ambiguous_crate_roots.get(rel)
+                    || self.topology.ambiguous_parent_mods.get(rel)
+                        != new_topology.ambiguous_parent_mods.get(rel);
                 if topo_changed {
                     dirty_resolve.insert(rel.clone());
                     rev_seeds.insert(rel.clone());
@@ -2456,6 +2550,8 @@ fn compute_rust_topology(
     let mut file_target_kind: BTreeMap<String, TargetKind> = BTreeMap::new();
     let mut file_crate_root: BTreeMap<String, String> = BTreeMap::new();
     let mut file_parent_mod: BTreeMap<String, String> = BTreeMap::new();
+    let mut ambiguous_crate_roots: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ambiguous_parent_mods: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut mod_child_map: BTreeMap<(String, String), String> = BTreeMap::new();
 
     for f in source_set.iter() {
@@ -2473,37 +2569,53 @@ fn compute_rust_topology(
         file_target_kind.insert(f.clone(), TargetKind::OrphanOrUnknown);
     }
 
-    let mut walk_queue: Vec<(String, String, TargetKind)> = Vec::new();
+    let mut walk_queue: std::collections::VecDeque<(String, String, TargetKind)> =
+        std::collections::VecDeque::new();
     for pkg in crates.values() {
         if let Some(ref lr) = pkg.lib_root {
             if source_set.contains(lr) {
-                walk_queue.push((lr.clone(), lr.clone(), TargetKind::Normal));
+                walk_queue.push_back((lr.clone(), lr.clone(), TargetKind::Normal));
             }
         }
         for br in &pkg.bin_roots {
             if source_set.contains(br) {
-                walk_queue.push((br.clone(), br.clone(), TargetKind::Normal));
+                walk_queue.push_back((br.clone(), br.clone(), TargetKind::Normal));
             }
         }
         for tr in &pkg.test_roots {
             if source_set.contains(tr) {
-                walk_queue.push((tr.clone(), tr.clone(), TargetKind::IntegrationTest));
+                walk_queue.push_back((tr.clone(), tr.clone(), TargetKind::IntegrationTest));
             }
         }
         if let Some(ref bld) = pkg.build_root {
             if source_set.contains(bld) {
-                walk_queue.push((bld.clone(), bld.clone(), TargetKind::BuildScript));
+                walk_queue.push_back((bld.clone(), bld.clone(), TargetKind::BuildScript));
             }
         }
     }
 
+    let mut visited_pair: BTreeSet<(String, String)> = BTreeSet::new();
     let mut visited_mods = BTreeSet::new();
-    while let Some((cur_file, root_file, tk)) = walk_queue.pop() {
-        if !visited_mods.insert(cur_file.clone()) {
+    while let Some((cur_file, root_file, tk)) = walk_queue.pop_front() {
+        if let Some(prev_root) = file_crate_root.get(&cur_file) {
+            if prev_root != &root_file {
+                let entry = ambiguous_crate_roots.entry(cur_file.clone()).or_default();
+                if !entry.contains(prev_root) {
+                    entry.push(prev_root.clone());
+                }
+                if !entry.contains(&root_file) {
+                    entry.push(root_file.clone());
+                }
+                entry.sort();
+            }
+        } else {
+            file_crate_root.insert(cur_file.clone(), root_file.clone());
+            file_target_kind.insert(cur_file.clone(), tk);
+        }
+        if !visited_pair.insert((cur_file.clone(), root_file.clone())) {
             continue;
         }
-        file_target_kind.insert(cur_file.clone(), tk);
-        file_crate_root.insert(cur_file.clone(), root_file.clone());
+        let first_visit_of_file = visited_mods.insert(cur_file.clone());
         if let Some(pf) = parsed_by_file.get(&cur_file) {
             for md in &pf.mod_decls {
                 if matches!(md.cfg, CfgStatus::CfgUnknown(_)) {
@@ -2512,14 +2624,31 @@ fn compute_rust_topology(
                 if let ModResolve::Resolved(child_file) =
                     resolve_mod_decl_with_probes(&cur_file, md, source_set, None)
                 {
-                    mod_child_map.insert((cur_file.clone(), md.name.clone()), child_file.clone());
-                    file_parent_mod.insert(child_file.clone(), cur_file.clone());
+                    if first_visit_of_file {
+                        mod_child_map
+                            .insert((cur_file.clone(), md.name.clone()), child_file.clone());
+                    }
+                    if let Some(prev_parent) = file_parent_mod.get(&child_file) {
+                        if prev_parent != &cur_file {
+                            let entry =
+                                ambiguous_parent_mods.entry(child_file.clone()).or_default();
+                            if !entry.contains(prev_parent) {
+                                entry.push(prev_parent.clone());
+                            }
+                            if !entry.contains(&cur_file) {
+                                entry.push(cur_file.clone());
+                            }
+                            entry.sort();
+                        }
+                    } else {
+                        file_parent_mod.insert(child_file.clone(), cur_file.clone());
+                    }
                     let child_tk = if matches!(md.cfg, CfgStatus::CfgTest) {
                         TargetKind::IntegrationTest
                     } else {
                         tk
                     };
-                    walk_queue.push((child_file, root_file.clone(), child_tk));
+                    walk_queue.push_back((child_file, root_file.clone(), child_tk));
                 }
             }
         }
@@ -2531,6 +2660,8 @@ fn compute_rust_topology(
         file_target_kind,
         file_crate_root,
         file_parent_mod,
+        ambiguous_crate_roots,
+        ambiguous_parent_mods,
         mod_child_map,
     }
 }
@@ -2622,7 +2753,8 @@ fn resolve_rust_file(
     let mut probed_mod_edges = BTreeSet::new();
     let mut imported_symbols: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let mut imported_types: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    let mut glob_sources: Vec<(String, bool)> = Vec::new();
+    let mut imported_modules: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
+    let mut glob_sources: Vec<(String, Option<String>, bool)> = Vec::new();
 
     for md in &pf.mod_decls {
         if matches!(md.cfg, CfgStatus::CfgUnknown(_)) {
@@ -2687,6 +2819,24 @@ fn resolve_rust_file(
         }
     }
 
+    let step_super = |cur_file: &mut String, cur_inline: &mut Vec<String>| -> Result<(), UnresolvedRefReason> {
+        if !cur_inline.is_empty() {
+            cur_inline.pop();
+            return Ok(());
+        }
+        if let Some(cands) = topology.ambiguous_parent_mods.get(cur_file.as_str()) {
+            return Err(UnresolvedRefReason::AmbiguousTarget {
+                candidates: cands.clone(),
+            });
+        }
+        if let Some(parent) = topology.file_parent_mod.get(cur_file.as_str()) {
+            *cur_file = parent.clone();
+            Ok(())
+        } else {
+            Err(UnresolvedRefReason::ExternalOrMissingModule)
+        }
+    };
+
     for u in &pf.uses {
         let use_in_test = tk == TargetKind::IntegrationTest || matches!(u.cfg, CfgStatus::CfgTest);
         if matches!(u.cfg, CfgStatus::CfgUnknown(_)) {
@@ -2713,86 +2863,145 @@ fn resolve_rust_file(
         }
 
         let mut cur_file_opt: Option<String> = None;
+        let mut cur_inline_segs: Vec<String> = u
+            .enclosing_container
+            .as_deref()
+            .map(|c| c.split('.').map(str::to_string).collect())
+            .unwrap_or_default();
         let mut rem_segs: &[String] = &u.segments;
+        let mut init_err: Option<UnresolvedRefReason> = None;
         match u.prefix.as_str() {
             "self" => cur_file_opt = Some(rel.to_string()),
             "super" => {
-                cur_file_opt = topology
-                    .file_parent_mod
-                    .get(rel)
-                    .cloned()
-                    .or_else(|| Some(rel.to_string()))
-            }
-            "crate" => cur_file_opt = topology.file_crate_root.get(rel).cloned(),
-            other => {
-                probed_mod_edges.insert((rel.to_string(), other.to_string()));
-                if let Some(child) = topology
-                    .mod_child_map
-                    .get(&(rel.to_string(), other.to_string()))
-                {
-                    cur_file_opt = Some(child.clone());
-                } else if let Some(pkg) = owner_pkg {
-                    if pkg.cfg_unknown_deps.contains(other) {
-                        unresolved_references.insert(UnresolvedReference {
-                            file: rel.to_string(),
-                            enclosing_symbol: Some(mod_ck.clone()),
-                            line: u.line,
-                            kind: UnresolvedRefKind::Import,
-                            raw_target: other.to_string(),
-                            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                        });
-                        continue;
+                let mut cf = rel.to_string();
+                match step_super(&mut cf, &mut cur_inline_segs) {
+                    Ok(()) => {
+                        while rem_segs.first().map(String::as_str) == Some("super") {
+                            rem_segs = &rem_segs[1..];
+                            if let Err(reason) = step_super(&mut cf, &mut cur_inline_segs) {
+                                init_err = Some(reason);
+                                break;
+                            }
+                        }
+                        if init_err.is_none() {
+                            cur_file_opt = Some(cf);
+                        }
                     }
-                    let dep_opt = match tk {
-                        TargetKind::Normal => {
-                            if use_in_test {
-                                pkg.test_deps.get(other)
-                            } else {
-                                pkg.normal_deps.get(other)
-                            }
-                        }
-                        TargetKind::IntegrationTest => {
-                            if other == pkg.crate_name
-                                && !matches!(
-                                    pkg.test_deps.get(other),
-                                    Some(DepResolution::Unsupported)
-                                )
-                            {
-                                cur_file_opt = pkg.lib_root.clone();
-                                None
-                            } else {
-                                pkg.test_deps.get(other)
-                            }
-                        }
-                        TargetKind::BuildScript => pkg.build_deps.get(other),
-                        TargetKind::OrphanOrUnknown => None,
-                    };
-                    match dep_opt {
-                        Some(DepResolution::Unsupported) => {
+                    Err(reason) => init_err = Some(reason),
+                }
+            }
+            "crate" => {
+                if let Some(cands) = topology.ambiguous_crate_roots.get(rel) {
+                    init_err = Some(UnresolvedRefReason::AmbiguousTarget {
+                        candidates: cands.clone(),
+                    });
+                } else {
+                    cur_inline_segs.clear();
+                    cur_file_opt = topology.file_crate_root.get(rel).cloned();
+                }
+            }
+            other => {
+                let inline_container =
+                    (!cur_inline_segs.is_empty()).then(|| cur_inline_segs.join("."));
+                let inline_hit = pf.extraction.symbols.iter().find(|s| {
+                    s.kind == "mod" && s.container == inline_container && s.name == other
+                });
+                if let Some(msym) = inline_hit {
+                    if matches!(msym.cfg_status, CfgStatus::CfgUnknown(_))
+                        || (matches!(msym.cfg_status, CfgStatus::CfgTest) && !use_in_test)
+                    {
+                        init_err = Some(UnresolvedRefReason::MacroOrCfgUnsupported);
+                    } else {
+                        cur_inline_segs.push(other.to_string());
+                        cur_file_opt = Some(rel.to_string());
+                    }
+                } else {
+                    if cur_inline_segs.is_empty() {
+                        probed_mod_edges.insert((rel.to_string(), other.to_string()));
+                    }
+                    if let Some(child) = cur_inline_segs
+                        .is_empty()
+                        .then(|| topology.mod_child_map.get(&(rel.to_string(), other.to_string())))
+                        .flatten()
+                    {
+                        cur_file_opt = Some(child.clone());
+                    } else if let Some(pkg) = owner_pkg {
+                        if pkg.cfg_unknown_deps.contains(other) {
                             unresolved_references.insert(UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(mod_ck.clone()),
                                 line: u.line,
                                 kind: UnresolvedRefKind::Import,
                                 raw_target: other.to_string(),
-                                reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                                    detail: format!("unsupported or ambiguous dep spec '{other}'"),
-                                },
+                                reason: UnresolvedRefReason::MacroOrCfgUnsupported,
                             });
                             continue;
                         }
-                        Some(DepResolution::Local(crate_id)) => {
-                            if let Some(target_pkg) = topology.crates.get(crate_id) {
-                                cur_file_opt = target_pkg.lib_root.clone();
+                        let dep_opt = match tk {
+                            TargetKind::Normal => {
+                                if use_in_test {
+                                    pkg.test_deps.get(other)
+                                } else {
+                                    pkg.normal_deps.get(other)
+                                }
                             }
+                            TargetKind::IntegrationTest => {
+                                if other == pkg.crate_name
+                                    && !matches!(
+                                        pkg.test_deps.get(other),
+                                        Some(DepResolution::Unsupported)
+                                    )
+                                {
+                                    cur_inline_segs.clear();
+                                    cur_file_opt = pkg.lib_root.clone();
+                                    None
+                                } else {
+                                    pkg.test_deps.get(other)
+                                }
+                            }
+                            TargetKind::BuildScript => pkg.build_deps.get(other),
+                            TargetKind::OrphanOrUnknown => None,
+                        };
+                        match dep_opt {
+                            Some(DepResolution::Unsupported) => {
+                                unresolved_references.insert(UnresolvedReference {
+                                    file: rel.to_string(),
+                                    enclosing_symbol: Some(mod_ck.clone()),
+                                    line: u.line,
+                                    kind: UnresolvedRefKind::Import,
+                                    raw_target: other.to_string(),
+                                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                                        detail: format!("unsupported or ambiguous dep spec '{other}'"),
+                                    },
+                                });
+                                continue;
+                            }
+                            Some(DepResolution::Local(crate_id)) => {
+                                if let Some(target_pkg) = topology.crates.get(crate_id) {
+                                    cur_inline_segs.clear();
+                                    cur_file_opt = target_pkg.lib_root.clone();
+                                }
+                            }
+                            Some(DepResolution::External) | None => {}
                         }
-                        Some(DepResolution::External) | None => {}
+                    }
+                    if cur_file_opt.is_none() && init_err.is_none() {
+                        rem_segs = &[];
                     }
                 }
-                if cur_file_opt.is_none() {
-                    rem_segs = &[];
-                }
             }
+        }
+
+        if let Some(reason) = init_err {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(mod_ck.clone()),
+                line: u.line,
+                kind: UnresolvedRefKind::Import,
+                raw_target: format!("{}::{}", u.prefix, u.segments.join("::")),
+                reason,
+            });
+            continue;
         }
 
         let Some(mut target_file) = cur_file_opt else {
@@ -2811,24 +3020,86 @@ fn resolve_rust_file(
             fdeps.insert(target_file.clone());
         }
 
-        // Walk module segments down mod_child_map, recording intermediate module files & probed edges!
+        // Walk verified module segments (external files or inline `mod` items); never skip unverified prefixes
+        let mod_step_limit = if u.is_glob {
+            rem_segs.len()
+        } else {
+            rem_segs.len().saturating_sub(1)
+        };
         let mut seg_idx = 0;
-        while seg_idx < rem_segs.len() {
-            let key = (target_file.clone(), rem_segs[seg_idx].clone());
-            probed_mod_edges.insert(key.clone());
-            if let Some(next_f) = topology.mod_child_map.get(&key) {
-                target_file = next_f.clone();
-                if target_file != *rel {
-                    fdeps.insert(target_file.clone());
+        let mut walk_err: Option<UnresolvedRefReason> = None;
+        let mut stopped_at_type_parent = false;
+        while seg_idx < mod_step_limit {
+            let seg = &rem_segs[seg_idx];
+            let inline_c = (!cur_inline_segs.is_empty()).then(|| cur_inline_segs.join("."));
+            let inline_mod = parsed_by_file.get(&target_file).and_then(|tpf| {
+                tpf.extraction
+                    .symbols
+                    .iter()
+                    .find(|s| s.kind == "mod" && s.container == inline_c && s.name == *seg)
+            });
+            if let Some(msym) = inline_mod {
+                if matches!(msym.cfg_status, CfgStatus::CfgUnknown(_))
+                    || (matches!(msym.cfg_status, CfgStatus::CfgTest) && !use_in_test)
+                {
+                    walk_err = Some(UnresolvedRefReason::MacroOrCfgUnsupported);
+                    break;
                 }
+                cur_inline_segs.push(seg.clone());
                 seg_idx += 1;
-            } else {
-                break;
+                continue;
             }
+            if cur_inline_segs.is_empty() {
+                let key = (target_file.clone(), seg.clone());
+                probed_mod_edges.insert(key.clone());
+                if let Some(next_f) = topology.mod_child_map.get(&key) {
+                    target_file = next_f.clone();
+                    if target_file != *rel {
+                        fdeps.insert(target_file.clone());
+                    }
+                    seg_idx += 1;
+                    continue;
+                }
+            }
+            // Allow `Enum::Variant` / `Type::Item` only as the direct parent of the terminal item
+            if !u.is_glob && seg_idx + 1 == mod_step_limit {
+                let is_type_sym = parsed_by_file.get(&target_file).is_some_and(|tpf| {
+                    tpf.extraction.symbols.iter().any(|s| {
+                        s.kind != "mod"
+                            && s.container == inline_c
+                            && s.name == *seg
+                            && match &s.cfg_status {
+                                CfgStatus::Unconditional => true,
+                                CfgStatus::CfgTest => use_in_test,
+                                CfgStatus::CfgUnknown(_) => false,
+                            }
+                    })
+                });
+                if is_type_sym {
+                    stopped_at_type_parent = true;
+                    break;
+                }
+            }
+            walk_err = Some(UnresolvedRefReason::ExternalOrMissingModule);
+            break;
         }
 
+        if let Some(reason) = walk_err {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(mod_ck.clone()),
+                line: u.line,
+                kind: UnresolvedRefKind::Import,
+                raw_target: format!("{}::{}", u.prefix, u.segments.join("::")),
+                reason,
+            });
+            continue;
+        }
+
+        let target_container = (!cur_inline_segs.is_empty()).then(|| cur_inline_segs.join("."));
+
         if u.is_glob {
-            glob_sources.push((target_file.clone(), use_in_test));
+            glob_sources.push((target_file.clone(), target_container.clone(), use_in_test));
             if target_file != *rel {
                 edges.insert(IrEdge::new(
                     mod_ck.clone(),
@@ -2843,16 +3114,120 @@ fn resolve_rust_file(
             continue;
         }
 
-        let target_sym_name = rem_segs
-            .get(seg_idx)
-            .cloned()
-            .unwrap_or_else(|| u.local_alias.clone());
+        let target_sym_name = if stopped_at_type_parent {
+            rem_segs[seg_idx].clone()
+        } else if let Some(last) = rem_segs.last() {
+            last.clone()
+        } else {
+            // Bare module import (`use foo;` or `use super;`)
+            let req_test = matches!(u.cfg, CfgStatus::CfgTest);
+            imported_modules
+                .entry(u.local_alias.clone())
+                .or_insert((target_file.clone(), target_container.clone(), req_test));
+            if target_file != *rel {
+                edges.insert(IrEdge::new(
+                    mod_ck.clone(),
+                    format!("{target_file}::<module>#module"),
+                    RelationKind::ImportsFrom,
+                    if u.is_pub {
+                        EdgeProvenanceKind::RustPubUseReExport
+                    } else {
+                        EdgeProvenanceKind::RustUseImport
+                    },
+                    rel.to_string(),
+                    u.line,
+                    vec![u.prefix.clone()],
+                ));
+            }
+            continue;
+        };
+
+        // Check if terminal segment refers to a module (`use crate::sub;` / `use crate::inline_mod;`)
+        if !stopped_at_type_parent {
+            if let Some(inline_mod_sym) = parsed_by_file.get(&target_file).and_then(|tpf| {
+                tpf.extraction.symbols.iter().find(|s| {
+                    s.kind == "mod" && s.container == target_container && s.name == target_sym_name
+                })
+            }) {
+                let allowed = match &inline_mod_sym.cfg_status {
+                    CfgStatus::Unconditional => true,
+                    CfgStatus::CfgTest => use_in_test,
+                    CfgStatus::CfgUnknown(_) => false,
+                };
+                if !allowed {
+                    unresolved_references.insert(UnresolvedReference {
+                        file: rel.to_string(),
+                        enclosing_symbol: Some(mod_ck.clone()),
+                        line: u.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: target_sym_name,
+                        reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                    });
+                    continue;
+                }
+                let next_inline = match &target_container {
+                    Some(c) => format!("{c}.{target_sym_name}"),
+                    None => target_sym_name.clone(),
+                };
+                let req_test = matches!(u.cfg, CfgStatus::CfgTest);
+                imported_modules.insert(
+                    u.local_alias.clone(),
+                    (target_file.clone(), Some(next_inline), req_test),
+                );
+                if target_file != *rel {
+                    edges.insert(IrEdge::new(
+                        mod_ck.clone(),
+                        inline_mod_sym.key.to_canonical_string(),
+                        RelationKind::ImportsFrom,
+                        if u.is_pub {
+                            EdgeProvenanceKind::RustPubUseReExport
+                        } else {
+                            EdgeProvenanceKind::RustUseImport
+                        },
+                        rel.to_string(),
+                        u.line,
+                        vec![u.prefix.clone()],
+                    ));
+                }
+                continue;
+            }
+            if target_container.is_none() {
+                let key = (target_file.clone(), target_sym_name.clone());
+                probed_mod_edges.insert(key.clone());
+                if let Some(next_f) = topology.mod_child_map.get(&key) {
+                    fdeps.insert(next_f.clone());
+                    let req_test = matches!(u.cfg, CfgStatus::CfgTest);
+                    imported_modules.insert(u.local_alias.clone(), (next_f.clone(), None, req_test));
+                    if next_f != rel {
+                        edges.insert(IrEdge::new(
+                            mod_ck.clone(),
+                            format!("{next_f}::<module>#module"),
+                            RelationKind::ImportsFrom,
+                            if u.is_pub {
+                                EdgeProvenanceKind::RustPubUseReExport
+                            } else {
+                                EdgeProvenanceKind::RustUseImport
+                            },
+                            rel.to_string(),
+                            u.line,
+                            vec![u.prefix.clone()],
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+
         if let Some(tpf) = parsed_by_file.get(&target_file) {
             let matching: Vec<_> = tpf
                 .extraction
                 .symbols
                 .iter()
-                .filter(|s| s.container.is_none() && s.name == target_sym_name)
+                .filter(|s| {
+                    s.kind != "mod"
+                        && s.container == target_container
+                        && s.name == target_sym_name
+                })
                 .collect();
             if matching.len() > 1 {
                 unresolved_references.insert(UnresolvedReference {
@@ -3055,37 +3430,208 @@ fn resolve_rust_file(
             }
             RustCallKind::Path(path_expr) | RustCallKind::MacroArgPath(path_expr) => {
                 let is_macro_arg = matches!(call.expr_kind, RustCallKind::MacroArgPath(_));
-                let target_syms: Vec<&RustSymbol> = if let Some((ty_part, fn_part)) = path_expr.rsplit_once("::") {
-                    let ty_base = ty_part.rsplit("::").next().unwrap_or(ty_part).trim();
-                    let local: Vec<_> = pf
-                        .extraction
-                        .symbols
-                        .iter()
-                        .filter(|s| s.container.as_deref() == Some(ty_base) && s.name == fn_part)
+                let target_syms: Vec<&RustSymbol> = if path_expr.contains("::") {
+                    let segs: Vec<&str> = path_expr
+                        .split("::")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .collect();
-                    if !local.is_empty() {
-                        local
-                    } else {
-                        imported_symbols
-                            .get(ty_base)
-                            .filter(|(_, req_t)| !*req_t || call_in_test)
-                            .and_then(|(ck, _)| {
-                                let (tf, _) = ck.split_once("::")?;
-                                Some(
-                                    parsed_by_file
-                                        .get(tf)?
-                                        .extraction
-                                        .symbols
-                                        .iter()
-                                        .filter(|s| {
-                                            s.container.as_deref() == Some(ty_base)
-                                                && s.name == fn_part
-                                        })
-                                        .collect::<Vec<_>>(),
-                                )
-                            })
-                            .unwrap_or_default()
+                    let mut resolved: Vec<&RustSymbol> = Vec::new();
+                    let mut handled_as_module_path = false;
+                    let mut ambig_cands: Option<Vec<String>> = None;
+
+                    if segs.len() >= 2 {
+                        let first = segs[0];
+                        let is_inline_mod = pf
+                            .extraction
+                            .symbols
+                            .iter()
+                            .any(|s| s.kind == "mod" && s.container.is_none() && s.name == first);
+                        let is_child_mod = topology
+                            .mod_child_map
+                            .contains_key(&(rel.to_string(), first.to_string()));
+                        let imp_mod = imported_modules
+                            .get(first)
+                            .filter(|(_, _, req_t)| !*req_t || call_in_test);
+
+                        if matches!(first, "crate" | "self" | "super")
+                            || is_inline_mod
+                            || is_child_mod
+                            || imp_mod.is_some()
+                        {
+                            handled_as_module_path = true;
+                            let mut cur_file_opt: Option<String> = None;
+                            let mut cur_inline: Vec<String> = Vec::new();
+                            let mut rest = &segs[1..];
+                            match first {
+                                "self" => cur_file_opt = Some(rel.to_string()),
+                                "super" => {
+                                    let mut cf = rel.to_string();
+                                    let mut ok = true;
+                                    let mut step = || -> bool {
+                                        if !cur_inline.is_empty() {
+                                            cur_inline.pop();
+                                            true
+                                        } else if let Some(cands) =
+                                            topology.ambiguous_parent_mods.get(cf.as_str())
+                                        {
+                                            ambig_cands = Some(cands.clone());
+                                            false
+                                        } else if let Some(p) =
+                                            topology.file_parent_mod.get(cf.as_str())
+                                        {
+                                            cf = p.clone();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if !step() {
+                                        ok = false;
+                                    } else {
+                                        while rest.first().copied() == Some("super") {
+                                            rest = &rest[1..];
+                                            if !step() {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        cur_file_opt = Some(cf);
+                                    }
+                                }
+                                "crate" => {
+                                    if let Some(cands) = topology.ambiguous_crate_roots.get(rel) {
+                                        ambig_cands = Some(cands.clone());
+                                    } else {
+                                        cur_file_opt = topology.file_crate_root.get(rel).cloned();
+                                    }
+                                }
+                                _ => {
+                                    if let Some((mf, mi, _)) = imp_mod {
+                                        cur_file_opt = Some(mf.clone());
+                                        if let Some(ic) = mi {
+                                            cur_inline = ic.split('.').map(str::to_string).collect();
+                                        }
+                                    } else if is_inline_mod {
+                                        cur_file_opt = Some(rel.to_string());
+                                        cur_inline.push(first.to_string());
+                                    } else if let Some(next_f) =
+                                        topology.mod_child_map.get(&(rel.to_string(), first.to_string()))
+                                    {
+                                        cur_file_opt = Some(next_f.clone());
+                                    }
+                                }
+                            }
+                            if let Some(mut tf) = cur_file_opt {
+                                let mut path_ok = !rest.is_empty();
+                                let mut sidx = 0usize;
+                                let mut type_container: Option<String> = None;
+                                while path_ok && sidx + 1 < rest.len() {
+                                    let seg = rest[sidx];
+                                    let ic = (!cur_inline.is_empty()).then(|| cur_inline.join("."));
+                                    let inl = parsed_by_file.get(&tf).and_then(|tpf| {
+                                        tpf.extraction
+                                            .symbols
+                                            .iter()
+                                            .find(|s| s.kind == "mod" && s.container == ic && s.name == seg)
+                                    });
+                                    if inl.is_some() {
+                                        cur_inline.push(seg.to_string());
+                                        sidx += 1;
+                                    } else if cur_inline.is_empty() {
+                                        if let Some(nf) =
+                                            topology.mod_child_map.get(&(tf.clone(), seg.to_string()))
+                                        {
+                                            tf = nf.clone();
+                                            sidx += 1;
+                                        } else if sidx + 2 == rest.len() {
+                                            type_container = Some(seg.to_string());
+                                            sidx += 1;
+                                            break;
+                                        } else {
+                                            path_ok = false;
+                                        }
+                                    } else if sidx + 2 == rest.len() {
+                                        type_container = Some(seg.to_string());
+                                        sidx += 1;
+                                        break;
+                                    } else {
+                                        path_ok = false;
+                                    }
+                                }
+                                if path_ok && sidx + 1 == rest.len() {
+                                    let leaf = rest[sidx];
+                                    let container_match = match (cur_inline.is_empty(), type_container) {
+                                        (true, None) => None,
+                                        (false, None) => Some(cur_inline.join(".")),
+                                        (true, Some(t)) => Some(t),
+                                        (false, Some(t)) => Some(format!("{}.{t}", cur_inline.join("."))),
+                                    };
+                                    if let Some(tpf) = parsed_by_file.get(&tf) {
+                                        resolved = tpf
+                                            .extraction
+                                            .symbols
+                                            .iter()
+                                            .filter(|s| {
+                                                s.kind != "mod"
+                                                    && s.container == container_match
+                                                    && s.name == leaf
+                                            })
+                                            .collect();
+                                    }
+                                }
+                            }
+                        }
                     }
+
+                    if let Some(cands) = ambig_cands {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            line: call.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: path_expr.clone(),
+                            reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                        });
+                        continue;
+                    }
+
+                    if !handled_as_module_path && segs.len() == 2 {
+                        let ty_base = segs[0];
+                        let fn_part = segs[1];
+                        let local: Vec<_> = pf
+                            .extraction
+                            .symbols
+                            .iter()
+                            .filter(|s| s.container.as_deref() == Some(ty_base) && s.name == fn_part)
+                            .collect();
+                        if !local.is_empty() {
+                            resolved = local;
+                        } else {
+                            resolved = imported_symbols
+                                .get(ty_base)
+                                .filter(|(_, req_t)| !*req_t || call_in_test)
+                                .and_then(|(ck, _)| {
+                                    let (tf, _) = ck.split_once("::")?;
+                                    Some(
+                                        parsed_by_file
+                                            .get(tf)?
+                                            .extraction
+                                            .symbols
+                                            .iter()
+                                            .filter(|s| {
+                                                s.container.as_deref() == Some(ty_base)
+                                                    && s.name == fn_part
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    )
+                                })
+                                .unwrap_or_default();
+                        }
+                    }
+                    resolved
                 } else {
                     let local: Vec<_> = pf
                         .extraction
@@ -3117,14 +3663,14 @@ fn resolve_rust_file(
                         } else {
                             glob_sources
                                 .iter()
-                                .filter(|(_, req_t)| !*req_t || call_in_test)
-                                .flat_map(|(gf, _)| {
+                                .filter(|(_, _, req_t)| !*req_t || call_in_test)
+                                .flat_map(|(gf, gf_container, _)| {
                                     parsed_by_file
                                         .get(gf)
                                         .into_iter()
-                                        .flat_map(|gpf| {
-                                            gpf.extraction.symbols.iter().filter(|s| {
-                                                s.container.is_none() && s.name == *path_expr
+                                        .flat_map(move |gpf| {
+                                            gpf.extraction.symbols.iter().filter(move |s| {
+                                                s.container == *gf_container && s.name == *path_expr
                                             })
                                         })
                                 })
@@ -3216,7 +3762,7 @@ fn resolve_rust_file(
                         }
                     }
                 }
-                for (gf, req_t) in &glob_sources {
+                for (gf, _, req_t) in &glob_sources {
                     if (!*req_t || call_in_test) && !search_files.contains(gf) {
                         search_files.push(gf.clone());
                     }
@@ -3463,6 +4009,7 @@ mod cache_codec {
         prefix: String,
         segments: Vec<String>,
         local_alias: String,
+        enclosing_container: Option<String>,
         is_glob: bool,
         is_pub: bool,
         cfg: CfgStatusDto,
@@ -3616,6 +4163,7 @@ mod cache_codec {
                     prefix: u.prefix.clone(),
                     segments: u.segments.clone(),
                     local_alias: u.local_alias.clone(),
+                    enclosing_container: u.enclosing_container.clone(),
                     is_glob: u.is_glob,
                     is_pub: u.is_pub,
                     cfg: (&u.cfg).into(),
@@ -3725,6 +4273,7 @@ mod cache_codec {
                     prefix: u.prefix,
                     segments: u.segments,
                     local_alias: u.local_alias,
+                    enclosing_container: u.enclosing_container,
                     is_glob: u.is_glob,
                     is_pub: u.is_pub,
                     cfg: u.cfg.into(),

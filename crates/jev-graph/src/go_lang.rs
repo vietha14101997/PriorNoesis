@@ -488,6 +488,7 @@ fn extract_all_named_type_refs_inner(
 
 /// Bounded syntactic extraction of all written named types (`Type` or `pkg.Type`) inside
 /// composite and generic type expressions (`[]*T`, `map[K]V`, `chan T`, `func(A) B`, `Box[Item]`).
+#[allow(dead_code)]
 pub(crate) fn extract_all_named_type_refs_from_node(node: Node<'_>, source: &[u8]) -> Vec<String> {
     extract_all_named_type_refs_inner(node, source, false)
 }

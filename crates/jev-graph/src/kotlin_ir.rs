@@ -1301,31 +1301,52 @@ fn resolve_supertypes(
                 } else {
                     EdgeProvenanceKind::ExplicitClassBase
                 };
-                    edges.push(IrEdge::new(
+                emit_kt_edge_checking_ordinal(
                     sup.owner_class_key.clone(),
-                    t_sym.key.clone(),
+                    t_sym,
                     RelationKind::Inherits,
                     prov,
-                    ext.rel_path.clone(),
+                    &ext.rel_path,
                     sup.line,
-                    Vec::new(),
-                ));
+                    UnresolvedRefKind::Inheritance,
+                    sup.raw_type_name.clone(),
+                    edges,
+                    unresolved,
+                );
 
                 if sup.has_ctor_args && !t_sym.is_interface {
                     if let Some(ref owner_ctor) = sup.owner_ctor_key {
                         let ctors = find_constructors(t_sym, ctx);
-                        if let Ok(target_ctor) =
-                            resolve_overload(ext, &ctors, &sup.ctor_args, ctx)
-                        {
-                            edges.push(IrEdge::new(
-                                owner_ctor.clone(),
-                                target_ctor.1.key.clone(),
-                                RelationKind::Calls,
-                                EdgeProvenanceKind::LexicalDirectCall,
-                                ext.rel_path.clone(),
-                                sup.line,
-                                Vec::new(),
-                            ));
+                        match resolve_overload(ext, &ctors, &sup.ctor_args, ctx) {
+                            Ok(target_ctor) => {
+                                let ctor_prov = if target_ctor.0.rel_path == ext.rel_path {
+                                    EdgeProvenanceKind::LexicalDirectCall
+                                } else {
+                                    EdgeProvenanceKind::ImportedDirectCall
+                                };
+                                emit_kt_edge_checking_ordinal(
+                                    owner_ctor.clone(),
+                                    target_ctor.1,
+                                    RelationKind::Calls,
+                                    ctor_prov,
+                                    &ext.rel_path,
+                                    sup.line,
+                                    UnresolvedRefKind::Call,
+                                    sup.raw_type_name.clone(),
+                                    edges,
+                                    unresolved,
+                                );
+                            }
+                            Err(reason) => {
+                                unresolved.push(UnresolvedReference {
+                                    file: ext.rel_path.clone(),
+                                    enclosing_symbol: Some(owner_ctor.clone()),
+                                    line: sup.line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: sup.raw_type_name.clone(),
+                                    reason,
+                                });
+                            }
                         }
                     }
                 }
@@ -1393,14 +1414,18 @@ fn resolve_ctor_delegations(
                 } else {
                     EdgeProvenanceKind::ImportedDirectCall
                 };
-                edges.push(IrEdge::new(
+                emit_kt_edge_checking_ordinal(
                     deleg.ctor_key.clone(),
-                    c_sym.key.clone(),
+                    c_sym,
                     RelationKind::Calls,
-                                        prov,
-                    ext.rel_path.clone(),
-                    deleg.line,                    Vec::new(),
-                ));
+                    prov,
+                    &ext.rel_path,
+                    deleg.line,
+                    UnresolvedRefKind::Call,
+                    c_sym.name.clone(),
+                    edges,
+                    unresolved,
+                );
             }
             Err(reason) => {
                 unresolved.push(UnresolvedReference {
@@ -1555,14 +1580,18 @@ fn resolve_direct_call(
                     if m_sym.modality == KotlinModality::Final
                         || m_sym.visibility == KotlinVisibility::Private
                     {
-                        edges.push(IrEdge::new(
+                        emit_kt_edge_checking_ordinal(
                             cs.enclosing_symbol.clone(),
-                            m_sym.key.clone(),
+                            m_sym,
                             RelationKind::Calls,
-                                                        EdgeProvenanceKind::SelfDirectMethodCall,
-                            ext.rel_path.clone(),
-                            cs.line,                    Vec::new(),
-                ));
+                            EdgeProvenanceKind::SelfDirectMethodCall,
+                            &ext.rel_path,
+                            cs.line,
+                            UnresolvedRefKind::Call,
+                            callee_name.to_string(),
+                            edges,
+                            unresolved,
+                        );
                     } else {
                         unresolved.push(UnresolvedReference {
                             file: ext.rel_path.clone(),
@@ -1708,14 +1737,18 @@ fn resolve_direct_call(
                     if t_ext.rel_path != ext.rel_path {
                         file_deps.insert(t_ext.rel_path.clone());
                     }
-                    edges.push(IrEdge::new(
+                    emit_kt_edge_checking_ordinal(
                         cs.enclosing_symbol.clone(),
-                        t_sym.key.clone(),
+                        t_sym,
                         RelationKind::Calls,
-                                                EdgeProvenanceKind::ImportedDirectCall,
-                        ext.rel_path.clone(),
-                        cs.line,                    Vec::new(),
-                ));
+                        EdgeProvenanceKind::ImportedDirectCall,
+                        &ext.rel_path,
+                        cs.line,
+                        UnresolvedRefKind::Call,
+                        callee_name.to_string(),
+                        edges,
+                        unresolved,
+                    );
                     return;
                 }
                 Err(
@@ -1760,14 +1793,18 @@ fn resolve_direct_call(
                     if t_ext.rel_path != ext.rel_path {
                         file_deps.insert(t_ext.rel_path.clone());
                     }
-                    edges.push(IrEdge::new(
+                    emit_kt_edge_checking_ordinal(
                         cs.enclosing_symbol.clone(),
-                        t_sym.key.clone(),
+                        t_sym,
                         RelationKind::Calls,
-                                                EdgeProvenanceKind::ImportedDirectCall,
-                        ext.rel_path.clone(),
-                        cs.line,                    Vec::new(),
-                ));
+                        EdgeProvenanceKind::ImportedDirectCall,
+                        &ext.rel_path,
+                        cs.line,
+                        UnresolvedRefKind::Call,
+                        callee_name.to_string(),
+                        edges,
+                        unresolved,
+                    );
                 }
                 Err(reason) => {
                     unresolved.push(UnresolvedReference {
@@ -1875,14 +1912,18 @@ fn resolve_direct_call(
                 if t_ext.rel_path != ext.rel_path {
                     file_deps.insert(t_ext.rel_path.clone());
                 }
-                edges.push(IrEdge::new(
+                emit_kt_edge_checking_ordinal(
                     cs.enclosing_symbol.clone(),
-                    t_sym.key.clone(),
+                    t_sym,
                     RelationKind::Calls,
-                                        EdgeProvenanceKind::LexicalDirectCall,
-                    ext.rel_path.clone(),
-                    cs.line,                    Vec::new(),
-                ));
+                    EdgeProvenanceKind::LexicalDirectCall,
+                    &ext.rel_path,
+                    cs.line,
+                    UnresolvedRefKind::Call,
+                    callee_name.to_string(),
+                    edges,
+                    unresolved,
+                );
                 return;
             }
             Err(reason) => {
@@ -1933,14 +1974,18 @@ fn resolve_direct_call(
                 if t_ext.rel_path != ext.rel_path {
                     file_deps.insert(t_ext.rel_path.clone());
                 }
-                edges.push(IrEdge::new(
+                emit_kt_edge_checking_ordinal(
                     cs.enclosing_symbol.clone(),
-                    t_sym.key.clone(),
+                    t_sym,
                     RelationKind::Calls,
-                                        EdgeProvenanceKind::LexicalDirectCall,
-                    ext.rel_path.clone(),
-                    cs.line,                    Vec::new(),
-                ));
+                    EdgeProvenanceKind::LexicalDirectCall,
+                    &ext.rel_path,
+                    cs.line,
+                    UnresolvedRefKind::Call,
+                    callee_name.to_string(),
+                    edges,
+                    unresolved,
+                );
             }
             Err(reason) => {
                 for &(c_ext, _) in &ctors {
@@ -2177,14 +2222,18 @@ fn resolve_qualified_call(
                 if m_sym.modality == KotlinModality::Final
                     || m_sym.visibility == KotlinVisibility::Private =>
             {
-                edges.push(IrEdge::new(
+                emit_kt_edge_checking_ordinal(
                     cs.enclosing_symbol.clone(),
-                    m_sym.key.clone(),
+                    m_sym,
                     RelationKind::Calls,
-                                        EdgeProvenanceKind::SelfDirectMethodCall,
-                    ext.rel_path.clone(),
-                    cs.line,                    Vec::new(),
-                ));
+                    EdgeProvenanceKind::SelfDirectMethodCall,
+                    &ext.rel_path,
+                    cs.line,
+                    UnresolvedRefKind::Call,
+                    raw_target,
+                    edges,
+                    unresolved,
+                );
             }
             _ => {
                 unresolved.push(UnresolvedReference {
@@ -2216,6 +2265,14 @@ fn resolve_qualified_call(
             return;
         }
         let Some(ref cls_key) = cs.enclosing_class_key else {
+            unresolved.push(UnresolvedReference {
+                file: ext.rel_path.clone(),
+                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                line: cs.line,
+                kind: UnresolvedRefKind::Call,
+                raw_target,
+                reason: UnresolvedRefReason::UnboundName,
+            });
             return;
         };
         let bases = ctx.direct_bases.get(cls_key).cloned().unwrap_or_default();
@@ -2287,110 +2344,141 @@ fn resolve_qualified_call(
             });
             return;
         }
-        if let Ok((_t_ext, t_cls)) = resolve_type_ref(ext, &rb.base_type, ctx) {
-            if ctx.has_delegated_base.contains(&t_cls.key) {
-                unresolved.push(UnresolvedReference {
-                    file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                    line: cs.line,
-                    kind: UnresolvedRefKind::Call,
-                    raw_target,
-                    reason: UnresolvedRefReason::DynamicReceiver,
-                });
-                return;
-            }
-            if t_cls.is_data && callee_name == "copy" {
-                unresolved.push(UnresolvedReference {
-                    file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                    line: cs.line,
-                    kind: UnresolvedRefKind::Call,
-                    raw_target,
-                    reason: UnresolvedRefReason::DynamicCallee,
-                });
-                return;
-            }
-            let members: Vec<_> = ctx
-                .members_of(&t_cls.key)
-                .into_iter()
-                .filter(|(_, s)| s.kind == "method" && s.name == callee_name)
-                .collect();
-            if members.is_empty() {
-                unresolved.push(UnresolvedReference {
-                    file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                    line: cs.line,
-                    kind: UnresolvedRefKind::Call,
-                    raw_target,
-                    reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                });
-                return;
-            }
-            // Filter by visibility (including inherited protected per KT-C09d)
-            let visible: Vec<_> = members
-                .into_iter()
-                .filter(|(m_ext, m_sym)| {
-                    let eff_vis = effective_member_visibility(t_cls, m_sym, ctx);
-                    match eff_vis {
-                        KotlinVisibility::Public => true,
-                        KotlinVisibility::Internal => m_ext.rel_path == ext.rel_path,
-                        KotlinVisibility::Protected => {
-                            cs.enclosing_class_key.as_deref() == Some(t_cls.key.as_str())
-                        }
-                        KotlinVisibility::Private => {
-                            cs.enclosing_class_key.as_deref() == Some(t_cls.key.as_str())
-                        }
-                    }
-                })
-                .collect();
-            if visible.is_empty() {
-                unresolved.push(UnresolvedReference {
-                    file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                    line: cs.line,
-                    kind: UnresolvedRefKind::Call,
-                    raw_target,
-                    reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                });
-                return;
-            }
-            match resolve_overload(ext, &visible, &cs.args, ctx) {
-                Ok((m_ext, m_sym)) => {
-                    if m_sym.modality != KotlinModality::Final {
-                        unresolved.push(UnresolvedReference {
-                            file: ext.rel_path.clone(),
-                            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                            line: cs.line,
-                            kind: UnresolvedRefKind::Call,
-                            raw_target,
-                            reason: UnresolvedRefReason::DynamicReceiver,
-                        });
-                        return;
-                    }
-                    if m_ext.rel_path != ext.rel_path {
-                        file_deps.insert(m_ext.rel_path.clone());
-                    }
-                    edges.push(IrEdge::new(
-                        cs.enclosing_symbol.clone(),
-                        m_sym.key.clone(),
-                        RelationKind::Calls,
-                                                EdgeProvenanceKind::TypeAnnotationMethodDispatch,
-                        ext.rel_path.clone(),
-                        cs.line,                    Vec::new(),
-                ));
-                }
-                Err(reason) => {
+        match resolve_type_ref(ext, &rb.base_type, ctx) {
+            Ok((_t_ext, t_cls)) => {
+                if ctx.has_delegated_base.contains(&t_cls.key) {
                     unresolved.push(UnresolvedReference {
                         file: ext.rel_path.clone(),
                         enclosing_symbol: Some(cs.enclosing_symbol.clone()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
-                        reason,
+                        reason: UnresolvedRefReason::DynamicReceiver,
                     });
+                    return;
+                }
+                if t_cls.is_data && callee_name == "copy" {
+                    unresolved.push(UnresolvedReference {
+                        file: ext.rel_path.clone(),
+                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        line: cs.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target,
+                        reason: UnresolvedRefReason::DynamicCallee,
+                    });
+                    return;
+                }
+                let members: Vec<_> = ctx
+                    .members_of(&t_cls.key)
+                    .into_iter()
+                    .filter(|(_, s)| s.kind == "method" && s.name == callee_name)
+                    .collect();
+                if members.is_empty() {
+                    unresolved.push(UnresolvedReference {
+                        file: ext.rel_path.clone(),
+                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        line: cs.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target,
+                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                    });
+                    return;
+                }
+                // Filter by visibility (including inherited protected per KT-C09d)
+                let visible: Vec<_> = members
+                    .into_iter()
+                    .filter(|(m_ext, m_sym)| {
+                        let eff_vis = effective_member_visibility(t_cls, m_sym, ctx);
+                        match eff_vis {
+                            KotlinVisibility::Public => true,
+                            KotlinVisibility::Internal => m_ext.rel_path == ext.rel_path,
+                            KotlinVisibility::Protected => {
+                                cs.enclosing_class_key.as_deref() == Some(t_cls.key.as_str())
+                            }
+                            KotlinVisibility::Private => {
+                                cs.enclosing_class_key.as_deref() == Some(t_cls.key.as_str())
+                            }
+                        }
+                    })
+                    .collect();
+                if visible.is_empty() {
+                    unresolved.push(UnresolvedReference {
+                        file: ext.rel_path.clone(),
+                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        line: cs.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target,
+                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                    });
+                    return;
+                }
+                match resolve_overload(ext, &visible, &cs.args, ctx) {
+                    Ok((m_ext, m_sym)) => {
+                        if m_sym.modality != KotlinModality::Final {
+                            unresolved.push(UnresolvedReference {
+                                file: ext.rel_path.clone(),
+                                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                                line: cs.line,
+                                kind: UnresolvedRefKind::Call,
+                                raw_target,
+                                reason: UnresolvedRefReason::DynamicReceiver,
+                            });
+                            return;
+                        }
+                        if m_ext.rel_path != ext.rel_path {
+                            file_deps.insert(m_ext.rel_path.clone());
+                        }
+                        edges.push(IrEdge::new(
+                            cs.enclosing_symbol.clone(),
+                            m_sym.key.clone(),
+                            RelationKind::Calls,
+                            EdgeProvenanceKind::TypeAnnotationMethodDispatch,
+                            ext.rel_path.clone(),
+                            cs.line,
+                            Vec::new(),
+                        ));
+                    }
+                    Err(reason) => {
+                        unresolved.push(UnresolvedReference {
+                            file: ext.rel_path.clone(),
+                            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                            line: cs.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target,
+                            reason,
+                        });
+                    }
+                }
+                return;
+            }
+            Err(
+                reason @ (UnresolvedRefReason::AmbiguousTarget { .. }
+                | UnresolvedRefReason::WildcardSourceUnavailable
+                | UnresolvedRefReason::SymbolNotFoundInModule),
+            ) => {
+                unresolved.push(UnresolvedReference {
+                    file: ext.rel_path.clone(),
+                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    line: cs.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target,
+                    reason,
+                });
+                return;
+            }
+            Err(_) => {
+                if cs.receiver_shadow.is_some() {
+                    unresolved.push(UnresolvedReference {
+                        file: ext.rel_path.clone(),
+                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        line: cs.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target,
+                        reason: UnresolvedRefReason::DynamicReceiver,
+                    });
+                    return;
                 }
             }
-            return;
         }
     }
 
@@ -2408,65 +2496,20 @@ fn resolve_qualified_call(
     }
 
     // 4. C3: Explicit Object or Companion Object call (`Util.run(1)`, `Cls.make(1)`, `E.values()`)
-    if let Ok((t_ext, t_sym)) = resolve_type_ref(ext, receiver_expr, ctx) {
-        if t_sym.is_enum && callee_name == "values" {
-            unresolved.push(UnresolvedReference {
-                file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                line: cs.line,
-                kind: UnresolvedRefKind::Call,
-                raw_target,
-                reason: UnresolvedRefReason::DynamicCallee,
-            });
-            return;
-        }
-        if t_sym.visibility == KotlinVisibility::Private && t_ext.rel_path != ext.rel_path {
-            unresolved.push(UnresolvedReference {
-                file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                line: cs.line,
-                kind: UnresolvedRefKind::Call,
-                raw_target,
-                reason: UnresolvedRefReason::SymbolNotFoundInModule,
-            });
-            return;
-        }
-        if ctx.has_unresolved_base.contains(&t_sym.key) {
-            unresolved.push(UnresolvedReference {
-                file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                line: cs.line,
-                kind: UnresolvedRefKind::Call,
-                raw_target,
-                reason: UnresolvedRefReason::DynamicReceiver,
-            });
-            return;
-        }
-        let target_container_key = if t_sym.is_object {
-            Some(t_sym.key.clone())
-        } else {
-            ctx.companion_by_class.get(&t_sym.key).cloned()
-        };
-        if let Some(cont_key) = target_container_key {
-            let members: Vec<_> = ctx
-                .members_of(&cont_key)
-                .into_iter()
-                .filter(|(_, s)| s.kind == "method" && s.name == callee_name)
-                .collect();
-            let visible: Vec<_> = members
-                .into_iter()
-                .filter(|(m_ext, m_sym)| match m_sym.visibility {
-                    KotlinVisibility::Public => true,
-                    KotlinVisibility::Internal => m_ext.rel_path == ext.rel_path,
-                    KotlinVisibility::Private => {
-                        t_ext.rel_path == ext.rel_path
-                            && (cs.enclosing_class_key.as_deref() == Some(t_sym.key.as_str())
-                                || cs.enclosing_class_key.as_deref() == Some(cont_key.as_str()))
-                    }
-                    KotlinVisibility::Protected => false,
-                })
-                .collect();
-            if visible.is_empty() {
+    match resolve_type_ref(ext, receiver_expr, ctx) {
+        Ok((t_ext, t_sym)) => {
+            if t_sym.is_enum && callee_name == "values" {
+                unresolved.push(UnresolvedReference {
+                    file: ext.rel_path.clone(),
+                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    line: cs.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target,
+                    reason: UnresolvedRefReason::DynamicCallee,
+                });
+                return;
+            }
+            if t_sym.visibility == KotlinVisibility::Private && t_ext.rel_path != ext.rel_path {
                 unresolved.push(UnresolvedReference {
                     file: ext.rel_path.clone(),
                     enclosing_symbol: Some(cs.enclosing_symbol.clone()),
@@ -2477,42 +2520,106 @@ fn resolve_qualified_call(
                 });
                 return;
             }
-            match resolve_overload(ext, &visible, &cs.args, ctx) {
-                Ok((m_ext, m_sym)) => {
-                    if m_ext.rel_path != ext.rel_path {
-                        file_deps.insert(m_ext.rel_path.clone());
-                    }
-                    edges.push(IrEdge::new(
-                        cs.enclosing_symbol.clone(),
-                        m_sym.key.clone(),
-                        RelationKind::Calls,
-                                                EdgeProvenanceKind::ModuleQualifiedCall,
-                        ext.rel_path.clone(),
-                        cs.line,                    Vec::new(),
-                ));
-                }
-                Err(reason) => {
+            if ctx.has_unresolved_base.contains(&t_sym.key) {
+                unresolved.push(UnresolvedReference {
+                    file: ext.rel_path.clone(),
+                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    line: cs.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target,
+                    reason: UnresolvedRefReason::DynamicReceiver,
+                });
+                return;
+            }
+            let target_container_key = if t_sym.is_object {
+                Some(t_sym.key.clone())
+            } else {
+                ctx.companion_by_class.get(&t_sym.key).cloned()
+            };
+            if let Some(cont_key) = target_container_key {
+                let members: Vec<_> = ctx
+                    .members_of(&cont_key)
+                    .into_iter()
+                    .filter(|(_, s)| s.kind == "method" && s.name == callee_name)
+                    .collect();
+                let visible: Vec<_> = members
+                    .into_iter()
+                    .filter(|(m_ext, m_sym)| match m_sym.visibility {
+                        KotlinVisibility::Public => true,
+                        KotlinVisibility::Internal => m_ext.rel_path == ext.rel_path,
+                        KotlinVisibility::Private => {
+                            t_ext.rel_path == ext.rel_path
+                                && (cs.enclosing_class_key.as_deref() == Some(t_sym.key.as_str())
+                                    || cs.enclosing_class_key.as_deref() == Some(cont_key.as_str()))
+                        }
+                        KotlinVisibility::Protected => false,
+                    })
+                    .collect();
+                if visible.is_empty() {
                     unresolved.push(UnresolvedReference {
                         file: ext.rel_path.clone(),
                         enclosing_symbol: Some(cs.enclosing_symbol.clone()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
-                        reason,
+                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
                     });
+                    return;
                 }
+                match resolve_overload(ext, &visible, &cs.args, ctx) {
+                    Ok((m_ext, m_sym)) => {
+                        if m_ext.rel_path != ext.rel_path {
+                            file_deps.insert(m_ext.rel_path.clone());
+                        }
+                        edges.push(IrEdge::new(
+                            cs.enclosing_symbol.clone(),
+                            m_sym.key.clone(),
+                            RelationKind::Calls,
+                            EdgeProvenanceKind::ModuleQualifiedCall,
+                            ext.rel_path.clone(),
+                            cs.line,
+                            Vec::new(),
+                        ));
+                    }
+                    Err(reason) => {
+                        unresolved.push(UnresolvedReference {
+                            file: ext.rel_path.clone(),
+                            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                            line: cs.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target,
+                            reason,
+                        });
+                    }
+                }
+                return;
             }
+            unresolved.push(UnresolvedReference {
+                file: ext.rel_path.clone(),
+                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                line: cs.line,
+                kind: UnresolvedRefKind::Call,
+                raw_target,
+                reason: UnresolvedRefReason::SymbolNotFoundInModule,
+            });
             return;
         }
-        unresolved.push(UnresolvedReference {
-            file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-            line: cs.line,
-            kind: UnresolvedRefKind::Call,
-            raw_target,
-            reason: UnresolvedRefReason::SymbolNotFoundInModule,
-        });
-        return;
+        Err(
+            reason @ (UnresolvedRefReason::AmbiguousTarget { .. }
+            | UnresolvedRefReason::WildcardSourceUnavailable
+            | UnresolvedRefReason::SymbolNotFoundInModule),
+        ) => {
+            unresolved.push(UnresolvedReference {
+                file: ext.rel_path.clone(),
+                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                line: cs.line,
+                kind: UnresolvedRefKind::Call,
+                raw_target,
+                reason,
+            });
+            return;
+        }
+        Err(_) => {}
     }
 
     // 5. C2: Package-qualified top-level call (`tools.work(1)`, KT-C04e)
@@ -2634,6 +2741,45 @@ fn effective_member_visibility(
     member.visibility
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_kt_edge_checking_ordinal(
+    src: String,
+    dst_sym: &KotlinSymbol,
+    rel: RelationKind,
+    prov: EdgeProvenanceKind,
+    site_file: &str,
+    site_line: u32,
+    unref_kind: UnresolvedRefKind,
+    raw_target: String,
+    edges: &mut Vec<IrEdge>,
+    unresolved: &mut Vec<UnresolvedReference>,
+) {
+    if prov.expected_confidence() == Confidence::Extracted
+        && dst_sym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
+    {
+        unresolved.push(UnresolvedReference {
+            file: site_file.to_string(),
+            enclosing_symbol: Some(src),
+            line: site_line,
+            kind: unref_kind,
+            raw_target,
+            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                candidates: vec![dst_sym.key.clone()],
+            },
+        });
+    } else {
+        edges.push(IrEdge::new(
+            src,
+            dst_sym.key.clone(),
+            rel,
+            prov,
+            site_file.to_string(),
+            site_line,
+            Vec::new(),
+        ));
+    }
+}
+
 fn resolve_overload<'a>(
     caller_ext: &KotlinFileExtraction,
     cands: &[(&'a KotlinFileExtraction, &'a KotlinSymbol)],
@@ -2642,6 +2788,9 @@ fn resolve_overload<'a>(
 ) -> Result<(&'a KotlinFileExtraction, &'a KotlinSymbol), UnresolvedRefReason> {
     if cands.is_empty() {
         return Err(UnresolvedRefReason::SymbolNotFoundInModule);
+    }
+    if cands.iter().any(|(_, s)| s.params.iter().any(|p| p.is_vararg)) {
+        return Err(UnresolvedRefReason::DynamicCallee);
     }
     if args.iter().any(|a| a.is_named) {
         return Err(UnresolvedRefReason::DynamicCallee);
@@ -2891,8 +3040,21 @@ fn resolve_type_ref<'a>(
     // If qualified name directly (e.g. `tools.Box`)
     if raw_type.contains('.') {
         if let Some(cands) = ctx.types_by_fq.get(&(rk.clone(), raw_type.to_string())) {
-            if cands.len() == 1 {
-                return Ok(cands[0]);
+            let acc: Vec<_> = cands
+                .iter()
+                .copied()
+                .filter(|(ce, cs)| is_accessible(ext, ce, cs))
+                .collect();
+            if acc.len() > 1 {
+                return Err(UnresolvedRefReason::AmbiguousTarget {
+                    candidates: acc.iter().map(|(_, s)| s.key.clone()).collect(),
+                });
+            }
+            if acc.len() == 1 {
+                return Ok(acc[0]);
+            }
+            if !cands.is_empty() {
+                return Err(UnresolvedRefReason::SymbolNotFoundInModule);
             }
         }
     }
@@ -2905,8 +3067,21 @@ fn resolve_type_ref<'a>(
                 .unwrap_or_else(|| fq_path.rsplit('.').next().unwrap_or(fq_path));
             if local_name == raw_type {
                 if let Some(cands) = ctx.types_by_fq.get(&(rk.clone(), fq_path.clone())) {
-                    if let Some(&hit) = cands.first() {
-                        return Ok(hit);
+                    let acc: Vec<_> = cands
+                        .iter()
+                        .copied()
+                        .filter(|(ce, cs)| is_accessible(ext, ce, cs))
+                        .collect();
+                    if acc.len() > 1 {
+                        return Err(UnresolvedRefReason::AmbiguousTarget {
+                            candidates: acc.iter().map(|(_, s)| s.key.clone()).collect(),
+                        });
+                    }
+                    if acc.len() == 1 {
+                        return Ok(acc[0]);
+                    }
+                    if !cands.is_empty() {
+                        return Err(UnresolvedRefReason::SymbolNotFoundInModule);
                     }
                 }
                 return Err(UnresolvedRefReason::ExternalOrMissingModule);
@@ -2919,23 +3094,61 @@ fn resolve_type_ref<'a>(
         .types_by_pkg_name
         .get(&(rk.clone(), ext.package_name.clone(), raw_type.to_string()))
     {
-        if let Some(&hit) = cands.first() {
-            return Ok(hit);
+        let acc: Vec<_> = cands
+            .iter()
+            .copied()
+            .filter(|(ce, cs)| is_accessible(ext, ce, cs))
+            .collect();
+        if acc.len() > 1 {
+            return Err(UnresolvedRefReason::AmbiguousTarget {
+                candidates: acc.iter().map(|(_, s)| s.key.clone()).collect(),
+            });
+        }
+        if acc.len() == 1 {
+            return Ok(acc[0]);
+        }
+        if !cands.is_empty() {
+            return Err(UnresolvedRefReason::SymbolNotFoundInModule);
         }
     }
 
     // L3c wildcard
+    let mut wc_hits: Vec<(&'a KotlinFileExtraction, &'a KotlinSymbol)> = Vec::new();
+    let mut unknown_wildcard = false;
     for imp in &ext.imports {
         if let KotlinImportKind::Wildcard { package_prefix } = &imp.kind {
+            if !ctx
+                .known_packages
+                .get(&rk)
+                .is_some_and(|kp| kp.contains(package_prefix))
+            {
+                unknown_wildcard = true;
+                continue;
+            }
             if let Some(cands) =
                 ctx.types_by_pkg_name
                     .get(&(rk.clone(), package_prefix.clone(), raw_type.to_string()))
             {
-                if let Some(&hit) = cands.first() {
-                    return Ok(hit);
+                for &(ce, cs) in cands {
+                    if is_accessible(ext, ce, cs)
+                        && !wc_hits.iter().any(|(_, existing)| existing.key == cs.key)
+                    {
+                        wc_hits.push((ce, cs));
+                    }
                 }
             }
         }
+    }
+    if unknown_wildcard {
+        return Err(UnresolvedRefReason::WildcardSourceUnavailable);
+    }
+    if wc_hits.len() > 1 {
+        return Err(UnresolvedRefReason::AmbiguousTarget {
+            candidates: wc_hits.iter().map(|(_, s)| s.key.clone()).collect(),
+        });
+    }
+    if wc_hits.len() == 1 {
+        return Ok(wc_hits[0]);
     }
 
     Err(UnresolvedRefReason::ExternalOrMissingModule)
