@@ -4234,6 +4234,7 @@ mod tests {
         // 1. Reject the fallback post-check so `*ws_graph = merged` does NOT run;
         //    this directly verifies `undo.rollback(ws_graph)` restored exact original state.
         let mut outcome = FastDeltaOutcome::NotAttempted;
+        let mut full_outcome = FullMergeOutcome::NotExecuted;
         let err = stage_and_verify_single_partition_delta(
             &mut ws_graph,
             "py",
@@ -4246,14 +4247,17 @@ mod tests {
                 })
             },
             &mut outcome,
+            &mut full_outcome,
         )
         .unwrap_err();
         assert!(matches!(err, IrInvariantError::DanglingEdgeSource { .. }));
         assert_eq!(outcome, FastDeltaOutcome::ValidationRollbackFallback);
+        assert_eq!(full_outcome, FullMergeOutcome::PostCheckRollback);
         assert_eq!(ws_graph, orig_ws_graph);
 
         // 2. Subsequent valid fallback commits `merged` cleanly.
         let mut outcome2 = FastDeltaOutcome::NotAttempted;
+        let mut full_outcome2 = FullMergeOutcome::NotExecuted;
         stage_and_verify_single_partition_delta(
             &mut ws_graph,
             "py",
@@ -4262,9 +4266,11 @@ mod tests {
             &[("rs", &rs_part)],
             |_| Ok(()),
             &mut outcome2,
+            &mut full_outcome2,
         )
         .expect("validated fallback succeeds");
         assert_eq!(outcome2, FastDeltaOutcome::ValidationRollbackFallback);
+        assert_eq!(full_outcome2, FullMergeOutcome::Committed);
         let expected = merge_graph_irs(&[("py", &bad_next), ("rs", &rs_part)]).unwrap();
         assert_eq!(ws_graph, expected);
     }
@@ -4435,6 +4441,7 @@ mod tests {
         rep_iso.unchanged_reused_files.insert("rs/src/lib.rs".to_string());
         let mut ws_iso = ws_with_b_graph.clone();
         let mut out_iso = FastDeltaOutcome::Committed;
+        let mut full_out_iso = FullMergeOutcome::NotExecuted;
         stage_and_verify_single_partition_delta(
             &mut ws_iso,
             "rs",
@@ -4443,9 +4450,11 @@ mod tests {
             &[],
             |_| Ok(()),
             &mut out_iso,
+            &mut full_out_iso,
         )
         .expect("old-only fallback succeeds");
         assert_eq!(out_iso, FastDeltaOutcome::NotAttempted);
+        assert_eq!(full_out_iso, FullMergeOutcome::Committed);
         assert_eq!(ws_iso, merge_graph_irs(&[("rs", &next_old_only)]).unwrap());
 
         // 5b. Same-cardinality trait swap (`LocalTrait` -> `OtherTrait`, identical edge count).
@@ -4482,6 +4491,7 @@ mod tests {
         ));
         let mut ws_swap = ws_with_b_graph.clone();
         let mut out_swap = FastDeltaOutcome::Committed;
+        let mut full_out_swap = FullMergeOutcome::NotExecuted;
         stage_and_verify_single_partition_delta(
             &mut ws_swap,
             "rs",
@@ -4490,9 +4500,11 @@ mod tests {
             &[],
             |_| Ok(()),
             &mut out_swap,
+            &mut full_out_swap,
         )
         .expect("same-cardinality trait swap fallback succeeds");
         assert_eq!(out_swap, FastDeltaOutcome::NotAttempted);
+        assert_eq!(full_out_swap, FullMergeOutcome::Committed);
         assert_eq!(ws_swap, merge_graph_irs(&[("rs", &next_swap)]).unwrap());
 
         // 5c. Removal (`rs/src/b.rs` in `removed_files`) with `conservative_fallback_triggered = false`.
@@ -4519,6 +4531,7 @@ mod tests {
         rep_rem_iso.unchanged_reused_files.insert("rs/src/lib.rs".to_string());
         let mut ws_rem_err = ws_with_b_graph.clone();
         let mut out_rem_err = FastDeltaOutcome::Committed;
+        let mut full_out_rem_err = FullMergeOutcome::NotExecuted;
         let err_rem = stage_and_verify_single_partition_delta(
             &mut ws_rem_err,
             "rs",
@@ -4531,14 +4544,17 @@ mod tests {
                 })
             },
             &mut out_rem_err,
+            &mut full_out_rem_err,
         )
         .unwrap_err();
         assert!(matches!(err_rem, IrInvariantError::DanglingEdgeSource { .. }));
         assert_eq!(out_rem_err, FastDeltaOutcome::NotAttempted);
+        assert_eq!(full_out_rem_err, FullMergeOutcome::PostCheckRollback);
         assert_eq!(ws_rem_err, ws_with_b_graph);
 
         let mut ws_rem_ok = ws_with_b_graph;
         let mut out_rem_ok = FastDeltaOutcome::Committed;
+        let mut full_out_rem_ok = FullMergeOutcome::NotExecuted;
         stage_and_verify_single_partition_delta(
             &mut ws_rem_ok,
             "rs",
@@ -4547,9 +4563,11 @@ mod tests {
             &[],
             |_| Ok(()),
             &mut out_rem_ok,
+            &mut full_out_rem_ok,
         )
         .expect("removal fallback succeeds");
         assert_eq!(out_rem_ok, FastDeltaOutcome::NotAttempted);
+        assert_eq!(full_out_rem_ok, FullMergeOutcome::Committed);
         assert_eq!(ws_rem_ok, merge_graph_irs(&[("rs", &next_removed)]).unwrap());
     }
 
@@ -4629,6 +4647,7 @@ mod tests {
         rep.reparsed_files.insert("a.py".to_string());
         rep.reresolved_files.insert("a.py".to_string());
         let mut outcome = FastDeltaOutcome::NotAttempted;
+        let mut full_outcome = FullMergeOutcome::Committed;
         stage_and_verify_single_partition_delta(
             &mut delta_ws,
             "py",
@@ -4637,9 +4656,11 @@ mod tests {
             &[("tsjs", &ts_g)],
             |_| Ok(()),
             &mut outcome,
+            &mut full_outcome,
         )
         .unwrap();
         assert_eq!(outcome, FastDeltaOutcome::Committed);
+        assert_eq!(full_outcome, FullMergeOutcome::NotExecuted);
         assert_eq!(delta_ws, merged);
     }
 
