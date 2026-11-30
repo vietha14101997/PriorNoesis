@@ -13,7 +13,7 @@ pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
 pub const JEVIDX_FORMAT_VERSION: u32 = 2;
 pub const PREAMBLE_SIZE: usize = 128;
 pub const MAX_POSTING_SCORE_Q16: u16 = 65_520;
-pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 5;
+pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 6;
 pub const MAX_SNAPSHOT_BYTES: u64 = (u32::MAX as u64) + 128 * 1024 * 1024;
 pub const PHASE_2A4_ABI_SCHEMA_VER_1: u32 = 1 << 8;
 
@@ -1452,7 +1452,7 @@ pub fn validate_framed_snapshot<'a>(
         let ns = f.node_range.0.to_native() as usize;
         let ne = f.node_range.1.to_native() as usize;
         let fpath = file_paths[fid];
-        let is_tier1a_file = (1..=9).contains(&f.kind) || f.kind == 11 || f.kind == 13 || f.kind == 14;
+        let is_tier1a_file = FileKind::from_rel_path(fpath).is_tier1a_code();
         let expected_module_ck = format!("{fpath}::<module>#module");
         let mut prev_ck: Option<&str> = None;
         let mut file_node_count = 0usize;

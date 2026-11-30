@@ -303,6 +303,50 @@ struct RawInheritanceEntry {
     cfg_guarded: bool,
 }
 
+fn make_failed_swift_module_symbol(norm_rel: &str, module_name: &str, byte_len: usize) -> SwiftSymbol {
+    let symbol_key = SymbolKey {
+        rel_path: norm_rel.to_string(),
+        container: None,
+        name: "<module>".to_string(),
+        kind: "module".to_string(),
+        sig_hash: None,
+    };
+    SwiftSymbol {
+        key: symbol_key.to_canonical_string(),
+        symbol_key,
+        container: None,
+        name: "<module>".to_string(),
+        qualified_name: module_name.to_string(),
+        kind: "module".to_string(),
+        start_line: 1,
+        end_line: 1,
+        header_start_byte: 0,
+        decl_end_byte: byte_len,
+        stmt_end_byte: byte_len,
+        name_start_byte: 0,
+        name_end_byte: 0,
+        body_start_byte: 0,
+        body_end_byte: byte_len,
+        visibility: SwiftVisibility::DefaultInternal,
+        effective_file_local: false,
+        is_final_type: false,
+        is_generic: false,
+        generic_param_names: Vec::new(),
+        enclosing_is_generic: false,
+        has_unparsed_or_pack_params: false,
+        dispatch: None,
+        params: Vec::new(),
+        full_sig: None,
+        sig_hash: None,
+        identity_stability: IrIdentityStability::DurableCanonical,
+        has_parse_error: true,
+        cfg_guarded: false,
+        enclosing_block_id: 0,
+        owner_type_key: None,
+        fingerprint: None,
+    }
+}
+
 pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
     let norm_rel = rel_path.replace('\\', "/").trim_start_matches("./").to_string();
     let module_name = derive_module_name(&norm_rel);
@@ -363,8 +407,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
     SW_PARSER_INIT_CALLS.with(|c| c.set(c.get() + 1));
     if parser.set_language(&lang).is_err() {
         return SwiftFileExtraction {
-            rel_path: norm_rel,
-            module_name,
+            rel_path: norm_rel.clone(),
+            module_name: module_name.clone(),
             is_admitted: true,
             body_fp,
             ast_v2_fp: None,
@@ -377,7 +421,7 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             typealias_names: BTreeSet::new(),
             nested_type_names: BTreeSet::new(),
             inheritance_entries: Vec::new(),
-            symbols: Vec::new(),
+            symbols: vec![make_failed_swift_module_symbol(&norm_rel, &module_name, bytes.len())],
             blocks: Vec::new(),
             local_bindings: Vec::new(),
             call_sites: Vec::new(),
@@ -387,8 +431,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
     SW_FILE_PARSE_CALLS.with(|c| c.set(c.get() + 1));
     let Some(tree) = parser.parse(bytes, None) else {
         return SwiftFileExtraction {
-            rel_path: norm_rel,
-            module_name,
+            rel_path: norm_rel.clone(),
+            module_name: module_name.clone(),
             is_admitted: true,
             body_fp,
             ast_v2_fp: None,
@@ -401,7 +445,7 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             typealias_names: BTreeSet::new(),
             nested_type_names: BTreeSet::new(),
             inheritance_entries: Vec::new(),
-            symbols: Vec::new(),
+            symbols: vec![make_failed_swift_module_symbol(&norm_rel, &module_name, bytes.len())],
             blocks: Vec::new(),
             local_bindings: Vec::new(),
             call_sites: Vec::new(),

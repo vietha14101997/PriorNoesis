@@ -413,6 +413,14 @@ impl GraphPublisher {
                                 hydrated
                             }
                             Err(_) => {
+                                let (_, _, reset_outcome, reset_cnt) =
+                                    IrCache::reset_after_failure(
+                                        &layout,
+                                        &_guard,
+                                        None,
+                                        cache_limits,
+                                        CacheLoadOutcome::CorruptReset,
+                                    )?;
                                 let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
                                     &pre_snap.sources,
                                     &pre_snap.manifests,
@@ -422,7 +430,8 @@ impl GraphPublisher {
                                     &enabled_swift_inventory,
                                 )?;
                                 let n = b.graph().files.len() as u64;
-                                cache_stats.load_outcome = CacheLoadOutcome::CorruptReset;
+                                cache_stats.load_outcome = reset_outcome;
+                                cache_stats.reset_count += reset_cnt;
                                 cache_stats.cache_hits = 0;
                                 cache_stats.cache_misses = n;
                                 cache_stats.files_reparsed = n;

@@ -8,9 +8,10 @@ use crate::ir::{
 };
 use crate::rust_lang::{
     classify_cfg_attrs, normalize_rust_rel_path, CfgStatus, RustFileExtraction, RustParseStatus,
+    RustSymbol,
 };
 use crate::workspace_ir::is_rust_manifest;
-use crate::RelationKind;
+use crate::{IrIdentityStability, RelationKind};
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2534,6 +2535,27 @@ fn compute_rust_topology(
     }
 }
 
+fn rust_ck_is_ordinal(
+    ck: &str,
+    pf: &ParsedRustFile,
+    parsed_by_file: &BTreeMap<String, ParsedRustFile>,
+) -> bool {
+    let Some((target_file, _)) = ck.split_once("::") else {
+        return false;
+    };
+    let symbols = if target_file == pf.extraction.rel_path {
+        &pf.extraction.symbols
+    } else if let Some(tpf) = parsed_by_file.get(target_file) {
+        &tpf.extraction.symbols
+    } else {
+        return false;
+    };
+    symbols
+        .iter()
+        .find(|s| s.key.to_canonical_string() == ck)
+        .is_some_and(|s| s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly)
+}
+
 fn resolve_rust_file(
     rel: &str,
     pf: &ParsedRustFile,
@@ -2832,6 +2854,22 @@ fn resolve_rust_file(
                 .iter()
                 .filter(|s| s.container.is_none() && s.name == target_sym_name)
                 .collect();
+            if matching.len() > 1 {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(mod_ck.clone()),
+                    line: u.line,
+                    kind: UnresolvedRefKind::Import,
+                    raw_target: target_sym_name,
+                    reason: UnresolvedRefReason::AmbiguousTarget {
+                        candidates: matching
+                            .iter()
+                            .map(|s| s.key.to_canonical_string())
+                            .collect(),
+                    },
+                });
+                continue;
+            }
             if let Some(tsym) = matching.first() {
                 let allowed = match &tsym.cfg_status {
                     CfgStatus::Unconditional => true,
@@ -2850,6 +2888,19 @@ fn resolve_rust_file(
                     continue;
                 }
                 let tck = tsym.key.to_canonical_string();
+                if !u.is_pub && tsym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
+                    unresolved_references.insert(UnresolvedReference {
+                        file: rel.to_string(),
+                        enclosing_symbol: Some(mod_ck.clone()),
+                        line: u.line,
+                        kind: UnresolvedRefKind::Import,
+                        raw_target: target_sym_name,
+                        reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                            candidates: vec![tck],
+                        },
+                    });
+                    continue;
+                }
                 let req_test = matches!(u.cfg, CfgStatus::CfgTest);
                 if !imported_symbols
                     .get(&u.local_alias)
@@ -2909,18 +2960,35 @@ fn resolve_rust_file(
                     .filter(|(_, req_t)| !*req_t || im_in_test)
                     .map(|(k, _)| k.clone())
             });
-        let tr_ck = pf
+        let local_traits: Vec<_> = pf
             .extraction
             .symbols
             .iter()
-            .find(|s| s.container.is_none() && s.name == *tr_name)
+            .filter(|s| s.container.is_none() && s.name == *tr_name)
             .map(|s| s.key.to_canonical_string())
-            .or_else(|| {
-                imported_types
-                    .get(tr_name)
-                    .filter(|(_, req_t)| !*req_t || im_in_test)
-                    .map(|(k, _)| k.clone())
-            });
+            .collect();
+        let tr_ck = if local_traits.len() > 1 {
+            if let Some(src_k) = ty_ck {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(src_k),
+                    line: im.line,
+                    kind: UnresolvedRefKind::Inheritance,
+                    raw_target: tr_name.clone(),
+                    reason: UnresolvedRefReason::AmbiguousTarget {
+                        candidates: local_traits,
+                    },
+                });
+            }
+            continue;
+        } else if let Some(tk_ck) = local_traits.into_iter().next() {
+            Some(tk_ck)
+        } else {
+            imported_types
+                .get(tr_name)
+                .filter(|(_, req_t)| !*req_t || im_in_test)
+                .map(|(k, _)| k.clone())
+        };
         if let (Some(src_k), Some(dst_k)) = (ty_ck, tr_ck) {
             if matches!(im.cfg, CfgStatus::CfgUnknown(_)) {
                 unresolved_references.insert(UnresolvedReference {
@@ -2930,6 +2998,17 @@ fn resolve_rust_file(
                     kind: UnresolvedRefKind::Inheritance,
                     raw_target: tr_name.clone(),
                     reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                });
+            } else if rust_ck_is_ordinal(&dst_k, pf, parsed_by_file) {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(src_k),
+                    line: im.line,
+                    kind: UnresolvedRefKind::Inheritance,
+                    raw_target: tr_name.clone(),
+                    reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                        candidates: vec![dst_k],
+                    },
                 });
             } else {
                 if let Some((tf, _)) = dst_k.split_once("::") {
@@ -2976,55 +3055,99 @@ fn resolve_rust_file(
             }
             RustCallKind::Path(path_expr) | RustCallKind::MacroArgPath(path_expr) => {
                 let is_macro_arg = matches!(call.expr_kind, RustCallKind::MacroArgPath(_));
-                let target_sym_opt = if let Some((ty_part, fn_part)) = path_expr.rsplit_once("::") {
+                let target_syms: Vec<&RustSymbol> = if let Some((ty_part, fn_part)) = path_expr.rsplit_once("::") {
                     let ty_base = ty_part.rsplit("::").next().unwrap_or(ty_part).trim();
-                    pf.extraction
+                    let local: Vec<_> = pf
+                        .extraction
                         .symbols
                         .iter()
-                        .find(|s| s.container.as_deref() == Some(ty_base) && s.name == fn_part)
-                        .or_else(|| {
-                            imported_symbols
-                                .get(ty_base)
-                                .filter(|(_, req_t)| !*req_t || call_in_test)
-                                .and_then(|(ck, _)| {
-                                    let (tf, _) = ck.split_once("::")?;
-                                    parsed_by_file.get(tf)?.extraction.symbols.iter().find(|s| {
-                                        s.container.as_deref() == Some(ty_base) && s.name == fn_part
-                                    })
-                                })
-                        })
-                } else {
-                    pf.extraction
-                        .symbols
-                        .iter()
-                        .find(|s| s.container.is_none() && s.name == *path_expr)
-                        .or_else(|| {
-                            imported_symbols
-                                .get(path_expr)
-                                .filter(|(_, req_t)| !*req_t || call_in_test)
-                                .and_then(|(ck, _)| {
-                                    let (tf, _) = ck.split_once("::")?;
+                        .filter(|s| s.container.as_deref() == Some(ty_base) && s.name == fn_part)
+                        .collect();
+                    if !local.is_empty() {
+                        local
+                    } else {
+                        imported_symbols
+                            .get(ty_base)
+                            .filter(|(_, req_t)| !*req_t || call_in_test)
+                            .and_then(|(ck, _)| {
+                                let (tf, _) = ck.split_once("::")?;
+                                Some(
                                     parsed_by_file
                                         .get(tf)?
                                         .extraction
                                         .symbols
                                         .iter()
-                                        .find(|s| s.key.to_canonical_string() == *ck)
-                                })
-                        })
-                        .or_else(|| {
+                                        .filter(|s| {
+                                            s.container.as_deref() == Some(ty_base)
+                                                && s.name == fn_part
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .unwrap_or_default()
+                    }
+                } else {
+                    let local: Vec<_> = pf
+                        .extraction
+                        .symbols
+                        .iter()
+                        .filter(|s| s.container.is_none() && s.name == *path_expr)
+                        .collect();
+                    if !local.is_empty() {
+                        local
+                    } else {
+                        let imp: Vec<_> = imported_symbols
+                            .get(path_expr)
+                            .filter(|(_, req_t)| !*req_t || call_in_test)
+                            .and_then(|(ck, _)| {
+                                let (tf, _) = ck.split_once("::")?;
+                                Some(
+                                    parsed_by_file
+                                        .get(tf)?
+                                        .extraction
+                                        .symbols
+                                        .iter()
+                                        .filter(|s| s.key.to_canonical_string() == *ck)
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        if !imp.is_empty() {
+                            imp
+                        } else {
                             glob_sources
                                 .iter()
                                 .filter(|(_, req_t)| !*req_t || call_in_test)
-                                .find_map(|(gf, _)| {
-                                    parsed_by_file.get(gf)?.extraction.symbols.iter().find(|s| {
-                                        s.container.is_none() && s.name == *path_expr
-                                    })
+                                .flat_map(|(gf, _)| {
+                                    parsed_by_file
+                                        .get(gf)
+                                        .into_iter()
+                                        .flat_map(|gpf| {
+                                            gpf.extraction.symbols.iter().filter(|s| {
+                                                s.container.is_none() && s.name == *path_expr
+                                            })
+                                        })
                                 })
-                        })
+                                .collect()
+                        }
+                    }
                 };
 
-                if let Some(tsym) = target_sym_opt {
+                if target_syms.len() > 1 {
+                    unresolved_references.insert(UnresolvedReference {
+                        file: rel.to_string(),
+                        enclosing_symbol: Some(call.enclosing_key.clone()),
+                        line: call.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target: path_expr.clone(),
+                        reason: UnresolvedRefReason::AmbiguousTarget {
+                            candidates: target_syms
+                                .iter()
+                                .map(|s| s.key.to_canonical_string())
+                                .collect(),
+                        },
+                    });
+                } else if let Some(tsym) = target_syms.first() {
                     if tsym.key.rel_path != *rel {
                         fdeps.insert(tsym.key.rel_path.clone());
                     }
@@ -3041,6 +3164,21 @@ fn resolve_rust_file(
                             kind: UnresolvedRefKind::Call,
                             raw_target: path_expr.clone(),
                             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
+                        });
+                        continue;
+                    }
+                    if !is_macro_arg
+                        && tsym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
+                    {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            line: call.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: path_expr.clone(),
+                            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                candidates: vec![tsym.key.to_canonical_string()],
+                            },
                         });
                         continue;
                     }
@@ -3960,8 +4098,8 @@ mod tests {
 
     #[test]
     fn ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles() {
-        assert_eq!(IR_CODEC_VERSION, 1);
-        assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 5);
+        assert_eq!(IR_CODEC_VERSION, 2);
+        assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 6);
         assert_eq!(JEVIDX_FORMAT_VERSION, 2);
 
         let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);

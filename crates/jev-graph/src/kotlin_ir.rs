@@ -1162,6 +1162,8 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
         })
         .collect();
 
+    unresolved.sort();
+    unresolved.dedup();
     let completeness = if !unresolved.is_empty() || ext.parse_error_count > 0 || taint.is_some() {
         IrResolutionCompleteness::ConservativeApproximate
     } else {
@@ -3341,11 +3343,11 @@ fn decode_kt_parsed_v1(
     decoded_acc: &mut usize,
 ) -> Result<KotlinFileExtraction, IrCacheError> {
     if bytes.len() > max_blob_bytes {
-        return Err(IrCacheError::Codec("KTIRV parsed blob exceeds max_blob_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("KTIRV parsed blob exceeds max_blob_bytes".to_string()));
     }
     *decoded_acc = decoded_acc.saturating_add(bytes.len());
     if *decoded_acc > max_total_bytes {
-        return Err(IrCacheError::Codec("KTIRV total bytes exceed max_total_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("KTIRV total bytes exceed max_total_bytes".to_string()));
     }
     let (fmt, sem, epoch, adm) = inspect_kt_header(bytes)?;
     if fmt != KT_IR_CACHE_FORMAT_VER
@@ -3357,7 +3359,10 @@ fn decode_kt_parsed_v1(
             "KTIRV parsed header mismatch ({fmt},{sem},{epoch},{adm})"
         )));
     }
-    let dto = rkyv::from_bytes::<KtParsedDto, rancor::Error>(&bytes[KT_HEADER_LEN..])
+    let body = &bytes[KT_HEADER_LEN..];
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(body.len());
+    aligned.extend_from_slice(body);
+    let dto = rkyv::from_bytes::<KtParsedDto, rancor::Error>(&aligned)
         .map_err(|e| IrCacheError::Codec(format!("KTIRV parsed decode failed: {e}")))?;
     Ok(dto_to_ext(dto))
 }
@@ -3379,11 +3384,11 @@ fn decode_kt_resolved_v1(
     decoded_acc: &mut usize,
 ) -> Result<(FileResolutionOutput, KotlinPhysicalInventory), IrCacheError> {
     if bytes.len() > max_blob_bytes {
-        return Err(IrCacheError::Codec("KTIRV resolved blob exceeds max_blob_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("KTIRV resolved blob exceeds max_blob_bytes".to_string()));
     }
     *decoded_acc = decoded_acc.saturating_add(bytes.len());
     if *decoded_acc > max_total_bytes {
-        return Err(IrCacheError::Codec("KTIRV total bytes exceed max_total_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("KTIRV total bytes exceed max_total_bytes".to_string()));
     }
     let (fmt, sem, epoch, adm) = inspect_kt_header(bytes)?;
     if fmt != KT_IR_CACHE_FORMAT_VER
@@ -3395,7 +3400,10 @@ fn decode_kt_resolved_v1(
             "KTIRV resolved header mismatch ({fmt},{sem},{epoch},{adm})"
         )));
     }
-    let dto = rkyv::from_bytes::<KtResolvedDto, rancor::Error>(&bytes[KT_HEADER_LEN..])
+    let body = &bytes[KT_HEADER_LEN..];
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(body.len());
+    aligned.extend_from_slice(body);
+    let dto = rkyv::from_bytes::<KtResolvedDto, rancor::Error>(&aligned)
         .map_err(|e| IrCacheError::Codec(format!("KTIRV resolved decode failed: {e}")))?;
     Ok(dto_to_res(dto))
 }
@@ -4074,7 +4082,7 @@ fn dto_to_res(d: KtResolvedDto) -> (FileResolutionOutput, KotlinPhysicalInventor
         })
         .collect();
 
-    let unresolved: Vec<UnresolvedReference> = d
+    let mut unresolved: Vec<UnresolvedReference> = d
         .unresolved
         .into_iter()
         .map(|u| {
@@ -4103,6 +4111,8 @@ fn dto_to_res(d: KtResolvedDto) -> (FileResolutionOutput, KotlinPhysicalInventor
             }
         })
         .collect();
+    unresolved.sort();
+    unresolved.dedup();
 
     let summary = FileIrSummary {
         rel_path: d.summary_rel_path,

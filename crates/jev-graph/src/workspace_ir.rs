@@ -28,6 +28,7 @@ use crate::rust_ir::RustGraphBuilder;
 use crate::ts_js::TsJsDialect;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 use crate::ts_js_ir::TsJsGraphBuilder;
+use crate::{Confidence, IrIdentityStability};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -1906,7 +1907,7 @@ fn stage_partition_delta_with_undo(
 fn validate_touched_slice_invariants(
     graph: &GraphIr,
     touched: &BTreeSet<String>,
-    touched_waiter_keys: &BTreeSet<String>,
+    undo: &GraphDeltaUndoLog,
 ) -> bool {
     let mut unres_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for u in &graph.unresolved_references {
@@ -1952,18 +1953,23 @@ fn validate_touched_slice_invariants(
                     || !graph.files.contains_key(&e.provenance.site_file)
                     || e.confidence != e.provenance.kind.expected_confidence()
                     || !graph.nodes.contains_key(&e.src)
-                    || !graph.nodes.contains_key(&e.dst)
+                {
+                    return false;
+                }
+                let Some(dst_node) = graph.nodes.get(&e.dst) else {
+                    return false;
+                };
+                if e.confidence == Confidence::Extracted
+                    && dst_node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
                 {
                     return false;
                 }
             }
             if let Some(fwd) = graph.dependencies.forward_deps.get(f) {
                 for dep in fwd {
-                    if !graph.files.contains_key(dep) {
-                        return false;
-                    }
-                    if dep != f
-                        && !graph
+                    if dep == f
+                        || !graph.files.contains_key(dep)
+                        || !graph
                             .dependencies
                             .reverse_deps
                             .get(dep)
@@ -1975,7 +1981,8 @@ fn validate_touched_slice_invariants(
             }
             if let Some(revs) = graph.dependencies.reverse_deps.get(f) {
                 for rev in revs {
-                    if !graph.files.contains_key(rev)
+                    if rev == f
+                        || !graph.files.contains_key(rev)
                         || !graph
                             .dependencies
                             .forward_deps
@@ -2014,7 +2021,52 @@ fn validate_touched_slice_invariants(
         }
     }
 
-    for wk in touched_waiter_keys {
+    // If any touched file lost a previously existing node or downgraded a node's
+    // stability from DurableCanonical -> SnapshotOrdinalOnly, verify all outgoing edges
+    // of untouched reverse-dependent files so neither dangling targets nor Extracted
+    // edges to newly ordinal targets can slip past the fast-delta validator.
+    let mut files_to_recheck_reverse_deps: BTreeSet<&str> = BTreeSet::new();
+    for (k, old_node) in &undo.old_nodes {
+        match graph.nodes.get(k) {
+            None => {
+                files_to_recheck_reverse_deps.insert(old_node.file_path.as_str());
+            }
+            Some(new_node)
+                if old_node.identity_stability == IrIdentityStability::DurableCanonical
+                    && new_node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly =>
+            {
+                files_to_recheck_reverse_deps.insert(old_node.file_path.as_str());
+            }
+            Some(_) => {}
+        }
+    }
+    let mut checked_untouched_sources: BTreeSet<&str> = BTreeSet::new();
+    for f in files_to_recheck_reverse_deps {
+        if let Some(revs) = graph.dependencies.reverse_deps.get(f) {
+            for rev in revs {
+                if touched.contains(rev) || !checked_untouched_sources.insert(rev.as_str()) {
+                    continue;
+                }
+                let r_prefix = format!("{rev}::");
+                let r_low = edge_range_lower(&r_prefix);
+                for e in graph.edges.range(r_low..) {
+                    if !e.src.starts_with(&r_prefix) {
+                        break;
+                    }
+                    let Some(dst_node) = graph.nodes.get(&e.dst) else {
+                        return false;
+                    };
+                    if e.confidence == Confidence::Extracted
+                        && dst_node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    for wk in &undo.touched_waiter_keys {
         if let Some(waiters) = graph.dependencies.unresolved_module_waiters.get(wk) {
             if waiters.is_empty() || waiters.iter().any(|w| !graph.files.contains_key(w)) {
                 return false;
@@ -2224,7 +2276,7 @@ where
 
         if ownership_ok
             && sums_match
-            && validate_touched_slice_invariants(ws_graph, &touched, &undo.touched_waiter_keys)
+            && validate_touched_slice_invariants(ws_graph, &touched, &undo)
         {
             #[cfg(any(debug_assertions, test))]
             {

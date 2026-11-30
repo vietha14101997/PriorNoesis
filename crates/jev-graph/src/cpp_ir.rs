@@ -434,6 +434,8 @@ impl CppGraphBuilder {
             for u in added_unres {
                 hdr_res.unresolved.push(u);
             }
+            hdr_res.unresolved.sort();
+            hdr_res.unresolved.dedup();
             if let Some(ref mut sum) = hdr_res.file_summary {
                 sum.capability.unresolved_references = hdr_res.unresolved.len() as u32;
                 if !hdr_res.unresolved.is_empty() {
@@ -1407,18 +1409,32 @@ fn resolve_single_file(
                 ) {
                     ClassLookup::Unique(target_file, target_ci, _) => {
                         if target_ci.canonical_key != ci.canonical_key {
-                            if target_file != rel_path {
-                                res.deps.insert(target_file.to_string());
+                            if !cpp_ck_is_durable(target_file, &target_ci.canonical_key, ctx) {
+                                is_complete = false;
+                                res.unresolved.push(UnresolvedReference {
+                                    file: rel_path.to_string(),
+                                    enclosing_symbol: Some(ci.canonical_key.clone()),
+                                    line: ci.line,
+                                    kind: UnresolvedRefKind::Inheritance,
+                                    raw_target: base.raw_name.clone(),
+                                    reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                        candidates: vec![target_ci.canonical_key.clone()],
+                                    },
+                                });
+                            } else {
+                                if target_file != rel_path {
+                                    res.deps.insert(target_file.to_string());
+                                }
+                                res.edges.push(IrEdge::new(
+                                    ci.canonical_key.clone(),
+                                    target_ci.canonical_key.clone(),
+                                    RelationKind::Inherits,
+                                    EdgeProvenanceKind::ExplicitClassBase,
+                                    rel_path,
+                                    ci.line,
+                                    vec![format!("{} : {}", ci.name, base.raw_name)],
+                                ));
                             }
-                            res.edges.push(IrEdge::new(
-                                ci.canonical_key.clone(),
-                                target_ci.canonical_key.clone(),
-                                RelationKind::Inherits,
-                                EdgeProvenanceKind::ExplicitClassBase,
-                                rel_path,
-                                ci.line,
-                                vec![format!("{} : {}", ci.name, base.raw_name)],
-                            ));
                         }
                     }
                     ClassLookup::Ambiguous(cands) => {
@@ -1454,6 +1470,9 @@ fn resolve_single_file(
         resolve_call_site(rel_path, ext, call, &tu, &ordered_items, ctx, &mut res, &mut is_complete);
     }
 
+    res.unresolved.sort();
+    res.unresolved.dedup();
+
     let summary = FileIrSummary {
         rel_path: rel_path.to_string(),
         module_name: ext.module_name.clone(),
@@ -1471,6 +1490,20 @@ fn resolve_single_file(
     };
     res.file_summary = Some(summary);
     res
+}
+
+fn cpp_ck_is_durable(target_file: &str, target_ck: &str, ctx: &GlobalCppContext<'_>) -> bool {
+    if target_ck.ends_with("::<module>#module") {
+        return true;
+    }
+    ctx.extractions
+        .get(target_file)
+        .and_then(|fe| {
+            fe.symbols
+                .iter()
+                .find(|s| s.key.to_canonical_string() == target_ck)
+        })
+        .is_none_or(|s| s.identity_stability == IrIdentityStability::DurableCanonical)
 }
 
 fn header_reaches_target(
@@ -3186,6 +3219,21 @@ fn resolve_free_call_with_cands(
         return;
     };
 
+    if !cpp_ck_is_durable(target_file, target_ck, ctx) {
+        *is_complete = false;
+        res.unresolved.push(UnresolvedReference {
+            file: rel_path.to_string(),
+            enclosing_symbol: call.enclosing_func_ck.clone(),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_callee.clone(),
+            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                candidates: vec![target_ck.clone()],
+            },
+        });
+        return;
+    }
+
     if target_file != rel_path {
         res.deps.insert(target_file.to_string());
     }
@@ -3370,6 +3418,16 @@ fn resolve_static_member_call(
         push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName);
         return;
     };
+    if !cpp_ck_is_durable(target_file, target_ck, ctx) {
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                candidates: vec![target_ck.clone()],
+            },
+        );
+        return;
+    }
     if cls_file != rel_path {
         res.deps.insert(cls_file.to_string());
     }
@@ -3857,6 +3915,16 @@ fn resolve_unqualified_static_member_call(
         return;
     };
 
+    if !cpp_ck_is_durable(target_file, target_ck, ctx) {
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                candidates: vec![target_ck.clone()],
+            },
+        );
+        return;
+    }
     if win_file != rel_path {
         res.deps.insert(win_file.to_string());
     }
@@ -4169,6 +4237,16 @@ fn resolve_same_class_member_call(
         return;
     };
 
+    if !cpp_ck_is_durable(target_file, target_ck, ctx) {
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                candidates: vec![target_ck.clone()],
+            },
+        );
+        return;
+    }
     if win_file != rel_path {
         res.deps.insert(win_file.to_string());
     }
@@ -5473,11 +5551,11 @@ fn decode_cpp_parsed_v1(
     decoded_acc: &mut usize,
 ) -> Result<CppFileExtraction, IrCacheError> {
     if bytes.len() > max_blob_bytes {
-        return Err(IrCacheError::Codec("CPPIRV parsed blob exceeds max_blob_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("CPPIRV parsed blob exceeds max_blob_bytes".to_string()));
     }
     *decoded_acc = decoded_acc.saturating_add(bytes.len());
     if *decoded_acc > max_total_bytes {
-        return Err(IrCacheError::Codec("CPPIRV total bytes exceed max_total_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("CPPIRV total bytes exceed max_total_bytes".to_string()));
     }
     let (ver, body) = inspect_cpp_header(bytes)?;
     if ver != CPP_IR_CACHE_FORMAT_VER {
@@ -5759,11 +5837,15 @@ fn decode_cpp_resolved_v1(
     decoded_acc: &mut usize,
 ) -> Result<(PerFileResolution, Vec<String>), IrCacheError> {
     if bytes.len() > max_blob_bytes {
-        return Err(IrCacheError::Codec("CPPIRV resolved blob exceeds max_blob_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded(
+            "CPPIRV resolved blob exceeds max_blob_bytes".to_string(),
+        ));
     }
     *decoded_acc = decoded_acc.saturating_add(bytes.len());
     if *decoded_acc > max_total_bytes {
-        return Err(IrCacheError::Codec("CPPIRV total bytes exceed max_total_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded(
+            "CPPIRV total bytes exceed max_total_bytes".to_string(),
+        ));
     }
     let (ver, body) = inspect_cpp_header(bytes)?;
     if ver != CPP_IR_CACHE_FORMAT_VER {
@@ -5876,6 +5958,9 @@ fn decode_cpp_resolved_v1(
             reason,
         });
     }
+    unresolved.sort();
+    unresolved.dedup();
+    let unresolved_count = unresolved.len() as u32;
 
     let summary = FileIrSummary {
         rel_path: dto.rel_path,
@@ -5896,7 +5981,7 @@ fn decode_cpp_resolved_v1(
             parse_status: dto.parse_status,
             symbol_resolution: "ast_v2_local".to_string(),
             call_graph: "cpp_ast_v2_cross_file".to_string(),
-            unresolved_references: dto.unresolved_count,
+            unresolved_references: unresolved_count,
         },
     };
     Ok((

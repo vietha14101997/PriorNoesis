@@ -1666,6 +1666,8 @@ fn resolve_single_c_file(
         );
     }
 
+    res.unresolved.sort();
+    res.unresolved.dedup();
     let completeness = if eval.final_tu_tainted
         || ext.has_top_level_parse_error
         || ext.has_unsupported_lexing

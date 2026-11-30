@@ -421,10 +421,12 @@ pub fn is_swift_source_admitted(rel_path: &str, bytes: &[u8]) -> bool {
 }
 
 fn is_manifest_file_name(name: &str, enabled_langs_mask: u32) -> bool {
-    if matches!(
-        name,
-        "Cargo.toml" | "tsconfig.json" | "jsconfig.json" | "package.json"
-    ) {
+    if (enabled_langs_mask & LANG_MASK_RUST) != 0 && name == "Cargo.toml" {
+        return true;
+    }
+    if (enabled_langs_mask & (LANG_MASK_TYPESCRIPT | LANG_MASK_JAVASCRIPT)) != 0
+        && matches!(name, "tsconfig.json" | "jsconfig.json" | "package.json")
+    {
         return true;
     }
     if (enabled_langs_mask & LANG_MASK_GO) != 0 && matches!(name, "go.mod" | "go.work") {

@@ -315,6 +315,50 @@ struct ScopeEnv {
     has_branch_or_complex_stmt: bool,
 }
 
+fn make_failed_kotlin_module_symbol(norm_rel: &str, module_key: &str, byte_len: usize) -> KotlinSymbol {
+    KotlinSymbol {
+        symbol_key: SymbolKey {
+            rel_path: norm_rel.to_string(),
+            container: None,
+            name: "<module>".to_string(),
+            kind: "module".to_string(),
+            sig_hash: None,
+        },
+        key: module_key.to_string(),
+        container: None,
+        name: "<module>".to_string(),
+        qualified_name: String::new(),
+        kind: "module".to_string(),
+        full_sig: None,
+        sig_hash: None,
+        visibility: KotlinVisibility::Public,
+        modality: KotlinModality::Final,
+        is_interface: false,
+        is_object: false,
+        is_companion: false,
+        is_data: false,
+        is_enum: false,
+        is_inner: false,
+        is_expect: false,
+        is_actual: false,
+        is_override: false,
+        has_explicit_visibility: false,
+        type_params: Vec::new(),
+        params: Vec::new(),
+        return_type: None,
+        start_line: 1,
+        end_line: 1,
+        header_start_byte: 0,
+        decl_end_byte: 0,
+        stmt_end_byte: byte_len,
+        name_start_byte: 0,
+        name_end_byte: 0,
+        identity_stability: IrIdentityStability::DurableCanonical,
+        has_parse_error: true,
+        fingerprint: None,
+    }
+}
+
 pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExtraction {
     let norm_rel = rel_path.replace('\\', "/").trim_start_matches("./").to_string();
     let body_fp = hex::encode(blake3::hash(source_bytes).as_bytes());
@@ -349,6 +393,7 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
         .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
         .is_err()
     {
+        let module_key = format!("{norm_rel}::<module>#module");
         return KotlinFileExtraction {
             rel_path: norm_rel.clone(),
             body_fp,
@@ -360,9 +405,13 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
             parse_error_count: 1,
             has_wildcard_import: false,
             has_kmp_expect_actual: false,
-            module_key: format!("{norm_rel}::<module>#module"),
+            module_key: module_key.clone(),
             imports: Vec::new(),
-            symbols: Vec::new(),
+            symbols: vec![make_failed_kotlin_module_symbol(
+                &norm_rel,
+                &module_key,
+                source_bytes.len(),
+            )],
             supertypes: Vec::new(),
             ctor_delegations: Vec::new(),
             call_sites: Vec::new(),
@@ -370,6 +419,7 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
     }
 
     let Some(tree) = parser.parse(source_bytes, None) else {
+        let module_key = format!("{norm_rel}::<module>#module");
         return KotlinFileExtraction {
             rel_path: norm_rel.clone(),
             body_fp,
@@ -381,9 +431,13 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
             parse_error_count: 1,
             has_wildcard_import: false,
             has_kmp_expect_actual: false,
-            module_key: format!("{norm_rel}::<module>#module"),
+            module_key: module_key.clone(),
             imports: Vec::new(),
-            symbols: Vec::new(),
+            symbols: vec![make_failed_kotlin_module_symbol(
+                &norm_rel,
+                &module_key,
+                source_bytes.len(),
+            )],
             supertypes: Vec::new(),
             ctor_delegations: Vec::new(),
             call_sites: Vec::new(),

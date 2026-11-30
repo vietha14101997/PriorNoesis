@@ -27,7 +27,7 @@ use rkyv::rancor;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SW_IR_CACHE_MAGIC: &[u8; 8] = b"SWIRV\0\0\0";
-pub const SW_IR_CACHE_FORMAT_VER: u32 = 1;
+pub const SW_IR_CACHE_FORMAT_VER: u32 = 2;
 pub const SW_ADMISSION_POLICY_VER: u32 = 1;
 const SW_HEADER_LEN: usize = 24;
 
@@ -253,17 +253,6 @@ impl SwiftGraphBuilder {
             }
             let p_hdr = inspect_sw_header(&entry.parsed_payload)?;
             let r_hdr = inspect_sw_header(&entry.resolved_payload)?;
-            for (kind_lbl, (fmt, sem, epoch, adm)) in [("parsed", p_hdr), ("resolved", r_hdr)] {
-                if fmt != SW_IR_CACHE_FORMAT_VER
-                    || sem != SWIFT_SEMANTICS_COMPAT_VER
-                    || epoch != SWIFT_GRAMMAR_EPOCH
-                    || adm != SW_ADMISSION_POLICY_VER
-                {
-                    return Err(IrCacheError::IncompatiblePartition(format!(
-                        "Swift {kind_lbl} cache header ({fmt}, {sem}, {epoch}, {adm}) != expected ({SW_IR_CACHE_FORMAT_VER}, {SWIFT_SEMANTICS_COMPAT_VER}, {SWIFT_GRAMMAR_EPOCH}, {SW_ADMISSION_POLICY_VER})"
-                    )));
-                }
-            }
             if p_hdr != r_hdr {
                 return Err(IrCacheError::Codec(format!(
                     "mixed SWIRV framing between parsed ({p_hdr:?}) and resolved ({r_hdr:?}) for '{}'",
@@ -705,6 +694,8 @@ fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
         IrResolutionCompleteness::Complete
     };
 
+    unresolved.sort();
+    unresolved.dedup();
     let file_resolution_fp = compute_file_res_fp(ext, &nodes, &edges, &unresolved, completeness);
     let resolution_fp = file_resolution_fp.clone();
 
@@ -2001,6 +1992,128 @@ fn arg_matches_param_type(
     }
 }
 
+fn hash_fp_str(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_fp_opt_str(h: &mut blake3::Hasher, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            h.update(&[1u8]);
+            hash_fp_str(h, s);
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+}
+
+fn hash_prov_kind(h: &mut blake3::Hasher, kind: EdgeProvenanceKind) {
+    let tag: u8 = match kind {
+        EdgeProvenanceKind::ExplicitImportModule => 0,
+        EdgeProvenanceKind::ExplicitFromImportSymbol => 1,
+        EdgeProvenanceKind::RelativeImportModule => 2,
+        EdgeProvenanceKind::RelativeFromImportSymbol => 3,
+        EdgeProvenanceKind::LexicalDirectCall => 4,
+        EdgeProvenanceKind::ImportedDirectCall => 5,
+        EdgeProvenanceKind::ModuleQualifiedCall => 6,
+        EdgeProvenanceKind::SelfDirectMethodCall => 7,
+        EdgeProvenanceKind::ExplicitClassBase => 8,
+        EdgeProvenanceKind::LexicalSymbolReference => 9,
+        EdgeProvenanceKind::ImportedSymbolReference => 10,
+        EdgeProvenanceKind::DecoratorReference => 11,
+        EdgeProvenanceKind::TypeAnnotationReference => 12,
+        EdgeProvenanceKind::DocstringRationale => 13,
+        EdgeProvenanceKind::ReExportChainImport => 14,
+        EdgeProvenanceKind::WildcardImportResolution => 15,
+        EdgeProvenanceKind::ConstructorBindingMethodDispatch => 16,
+        EdgeProvenanceKind::TypeAnnotationMethodDispatch => 17,
+        EdgeProvenanceKind::ReturnTypeMethodDispatch => 18,
+        EdgeProvenanceKind::InferredReturnCalleeMethodDispatch => 19,
+        EdgeProvenanceKind::InheritedMethodDispatch => 20,
+        EdgeProvenanceKind::SuperMethodDispatch => 21,
+        EdgeProvenanceKind::LocalCallableAlias => 22,
+        EdgeProvenanceKind::OverloadImplementationDispatch => 23,
+        EdgeProvenanceKind::EsNamedImport => 24,
+        EdgeProvenanceKind::EsDefaultImport => 25,
+        EdgeProvenanceKind::EsNamespaceImport => 26,
+        EdgeProvenanceKind::EsSideEffectImport => 27,
+        EdgeProvenanceKind::CommonJsStaticRequire => 28,
+        EdgeProvenanceKind::TypeOnlyImport => 29,
+        EdgeProvenanceKind::ImplementsInterface => 30,
+        EdgeProvenanceKind::InterfaceExtends => 31,
+        EdgeProvenanceKind::RustModDeclaration => 32,
+        EdgeProvenanceKind::RustUseImport => 33,
+        EdgeProvenanceKind::RustTraitImpl => 34,
+        EdgeProvenanceKind::RustPathCall => 35,
+        EdgeProvenanceKind::TsJsReExportChain => 36,
+        EdgeProvenanceKind::TsJsWildcardImport => 37,
+        EdgeProvenanceKind::RustPubUseReExport => 38,
+        EdgeProvenanceKind::RustGlobUseImport => 39,
+        EdgeProvenanceKind::RustTraitMethodDispatch => 40,
+        EdgeProvenanceKind::RustTraitInterfaceDispatch => 41,
+        EdgeProvenanceKind::RustMacroArgumentCall => 42,
+    };
+    h.update(&[tag]);
+}
+
+fn hash_unresolved_reason(h: &mut blake3::Hasher, reason: &UnresolvedRefReason) {
+    match reason {
+        UnresolvedRefReason::ExternalOrMissingModule => {
+            h.update(&[0u8]);
+        }
+        UnresolvedRefReason::SymbolNotFoundInModule => {
+            h.update(&[1u8]);
+        }
+        UnresolvedRefReason::UnboundName => {
+            h.update(&[2u8]);
+        }
+        UnresolvedRefReason::DynamicReceiver => {
+            h.update(&[3u8]);
+        }
+        UnresolvedRefReason::DynamicCallee => {
+            h.update(&[4u8]);
+        }
+        UnresolvedRefReason::AmbiguousTarget { candidates } => {
+            h.update(&[5u8]);
+            h.update(&(candidates.len() as u64).to_le_bytes());
+            for c in candidates {
+                hash_fp_str(h, c);
+            }
+        }
+        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+            h.update(&[6u8]);
+            h.update(&(candidates.len() as u64).to_le_bytes());
+            for c in candidates {
+                hash_fp_str(h, c);
+            }
+        }
+        UnresolvedRefReason::ParseErrorInSite => {
+            h.update(&[7u8]);
+        }
+        UnresolvedRefReason::WildcardSourceUnavailable => {
+            h.update(&[8u8]);
+        }
+        UnresolvedRefReason::ReExportCycle => {
+            h.update(&[9u8]);
+        }
+        UnresolvedRefReason::DynamicImportOrRequire => {
+            h.update(&[10u8]);
+        }
+        UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+            h.update(&[11u8]);
+            hash_fp_str(h, detail);
+        }
+        UnresolvedRefReason::MacroOrCfgUnsupported => {
+            h.update(&[12u8]);
+        }
+        UnresolvedRefReason::UnrepresentableSymbolName => {
+            h.update(&[13u8]);
+        }
+    }
+}
+
 fn compute_file_res_fp(
     ext: &SwiftFileExtraction,
     nodes: &[IrNode],
@@ -2008,45 +2121,69 @@ fn compute_file_res_fp(
     unresolved: &[UnresolvedReference],
     completeness: IrResolutionCompleteness,
 ) -> String {
+    // Exclude body_fp / ast_v2_fp to preserve body-only edit invariance (SW-M01 / SW-M08).
     let mut h = blake3::Hasher::new();
     h.update(b"swift-res-fp-v1\0");
-    h.update(ext.rel_path.as_bytes());
-    h.update(b"\0");
-    h.update(ext.parse_status.as_str().as_bytes());
-    h.update(b"\0");
-    h.update(match completeness {
-        IrResolutionCompleteness::Complete => b"complete",
-        IrResolutionCompleteness::ConservativeApproximate => b"approx",
-    });
-    h.update(b"\0");
-    for n in nodes {
-        h.update(n.canonical_key.as_bytes());
-        h.update(b"\0");
-    }
-    let mut sorted_edges: Vec<(&str, &str, u8, u8, u32)> = edges
+    hash_fp_str(&mut h, &ext.rel_path);
+    hash_fp_str(&mut h, ext.parse_status.as_str());
+    h.update(&[match completeness {
+        IrResolutionCompleteness::Complete => 0u8,
+        IrResolutionCompleteness::ConservativeApproximate => 1u8,
+    }]);
+
+    let mut sorted_nodes: Vec<(&str, u8, u8)> = nodes
         .iter()
-        .map(|e| {
+        .map(|n| {
             (
-                e.src.as_str(),
-                e.dst.as_str(),
-                e.relation as u8,
-                e.confidence as u8,
-                e.provenance.site_line,
+                n.canonical_key.as_str(),
+                if n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
+                    1u8
+                } else {
+                    0u8
+                },
+                u8::from(n.has_parse_error),
             )
         })
         .collect();
-    sorted_edges.sort();
-    for (s, d, r, c, l) in sorted_edges {
-        h.update(s.as_bytes());
-        h.update(b"->");
-        h.update(d.as_bytes());
-        h.update(&[r, c]);
-        h.update(&l.to_le_bytes());
+    sorted_nodes.sort();
+    h.update(&(sorted_nodes.len() as u64).to_le_bytes());
+    for (ck, is_ord, has_err) in sorted_nodes {
+        hash_fp_str(&mut h, ck);
+        h.update(&[is_ord, has_err]);
     }
-    for u in unresolved {
-        h.update(u.file.as_bytes());
-        h.update(u.raw_target.as_bytes());
+
+    let mut sorted_edges: Vec<&IrEdge> = edges.iter().collect();
+    sorted_edges.sort();
+    h.update(&(sorted_edges.len() as u64).to_le_bytes());
+    for e in sorted_edges {
+        hash_fp_str(&mut h, &e.src);
+        hash_fp_str(&mut h, &e.dst);
+        h.update(&[e.relation as u8, e.confidence as u8]);
+        hash_prov_kind(&mut h, e.provenance.kind);
+        hash_fp_str(&mut h, &e.provenance.site_file);
+        h.update(&e.provenance.site_line.to_le_bytes());
+        h.update(&(e.provenance.evidence.len() as u64).to_le_bytes());
+        for ev in &e.provenance.evidence {
+            hash_fp_str(&mut h, ev);
+        }
+    }
+
+    let mut sorted_unres: Vec<&UnresolvedReference> = unresolved.iter().collect();
+    sorted_unres.sort();
+    sorted_unres.dedup();
+    h.update(&(sorted_unres.len() as u64).to_le_bytes());
+    for u in sorted_unres {
+        hash_fp_str(&mut h, &u.file);
+        hash_fp_opt_str(&mut h, u.enclosing_symbol.as_deref());
         h.update(&u.line.to_le_bytes());
+        h.update(&[match u.kind {
+            UnresolvedRefKind::Import => 0u8,
+            UnresolvedRefKind::Call => 1u8,
+            UnresolvedRefKind::Inheritance => 2u8,
+            UnresolvedRefKind::Reference => 3u8,
+        }]);
+        hash_fp_str(&mut h, &u.raw_target);
+        hash_unresolved_reason(&mut h, &u.reason);
     }
     hex::encode(h.finalize().as_bytes())
 }
@@ -2275,11 +2412,11 @@ fn decode_sw_parsed_v1(
     decoded_acc: &mut usize,
 ) -> Result<SwiftFileExtraction, IrCacheError> {
     if bytes.len() > max_blob_bytes {
-        return Err(IrCacheError::Codec("SWIRV parsed blob exceeds max_blob_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("SWIRV parsed blob exceeds max_blob_bytes".to_string()));
     }
     *decoded_acc = decoded_acc.saturating_add(bytes.len());
     if *decoded_acc > max_total_bytes {
-        return Err(IrCacheError::Codec("SWIRV total bytes exceed max_total_bytes".to_string()));
+        return Err(IrCacheError::CapExceeded("SWIRV total bytes exceed max_total_bytes".to_string()));
     }
     let (fmt, sem, epoch, adm) = inspect_sw_header(bytes)?;
     if fmt != SW_IR_CACHE_FORMAT_VER
@@ -2291,7 +2428,10 @@ fn decode_sw_parsed_v1(
             "SWIRV parsed header mismatch ({fmt},{sem},{epoch},{adm})"
         )));
     }
-    let dto = rkyv::from_bytes::<SwParsedDto, rancor::Error>(&bytes[SW_HEADER_LEN..])
+    let body = &bytes[SW_HEADER_LEN..];
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(body.len());
+    aligned.extend_from_slice(body);
+    let dto = rkyv::from_bytes::<SwParsedDto, rancor::Error>(&aligned)
         .map_err(|e| IrCacheError::Codec(format!("SWIRV parsed decode failed: {e}")))?;
     dto_to_ext(dto)
 }
@@ -2313,13 +2453,13 @@ fn decode_sw_resolved_v1(
     decoded_acc: &mut usize,
 ) -> Result<(FileResolutionOutput, SwiftPhysicalInventory), IrCacheError> {
     if bytes.len() > max_blob_bytes {
-        return Err(IrCacheError::Codec(
+        return Err(IrCacheError::CapExceeded(
             "SWIRV resolved blob exceeds max_blob_bytes".to_string(),
         ));
     }
     *decoded_acc = decoded_acc.saturating_add(bytes.len());
     if *decoded_acc > max_total_bytes {
-        return Err(IrCacheError::Codec(
+        return Err(IrCacheError::CapExceeded(
             "SWIRV total bytes exceed max_total_bytes".to_string(),
         ));
     }
@@ -2333,7 +2473,10 @@ fn decode_sw_resolved_v1(
             "SWIRV resolved header mismatch ({fmt},{sem},{epoch},{adm})"
         )));
     }
-    let dto = rkyv::from_bytes::<SwResolvedDto, rancor::Error>(&bytes[SW_HEADER_LEN..])
+    let body = &bytes[SW_HEADER_LEN..];
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(body.len());
+    aligned.extend_from_slice(body);
+    let dto = rkyv::from_bytes::<SwResolvedDto, rancor::Error>(&aligned)
         .map_err(|e| IrCacheError::Codec(format!("SWIRV resolved decode failed: {e}")))?;
     dto_to_res(dto)
 }
@@ -2879,7 +3022,7 @@ fn dto_to_res(d: SwResolvedDto) -> Result<(FileResolutionOutput, SwiftPhysicalIn
         })
         .collect();
 
-    let unresolved: Vec<UnresolvedReference> = d
+    let mut unresolved: Vec<UnresolvedReference> = d
         .unresolved
         .into_iter()
         .map(|u| {
@@ -2912,6 +3055,8 @@ fn dto_to_res(d: SwResolvedDto) -> Result<(FileResolutionOutput, SwiftPhysicalIn
             }
         })
         .collect();
+    unresolved.sort();
+    unresolved.dedup();
 
     let rel_path = nodes
         .first()

@@ -917,6 +917,8 @@ fn resolve_single_bash_file(
         }
     }
 
+    res.unresolved.sort();
+    res.unresolved.dedup();
     let completeness = if ext.parse_error_count == 0
         && !file_globally_tainted
         && tainted_after_byte.is_none()
@@ -1472,6 +1474,9 @@ fn decode_bash_resolved_v1(
             reason,
         });
     }
+    unresolved.sort();
+    unresolved.dedup();
+    let unresolved_count = unresolved.len() as u32;
 
     let deps: BTreeSet<String> = dto.module_deps.iter().cloned().collect();
     let waiters: BTreeSet<String> = dto.waiters.into_iter().collect();
@@ -1494,7 +1499,7 @@ fn decode_bash_resolved_v1(
             parse_status: dto.parse_status,
             symbol_resolution: "ast_v2_local".to_string(),
             call_graph: "bash_ast_v2_cross_file".to_string(),
-            unresolved_references: dto.unresolved_count,
+            unresolved_references: unresolved_count,
         },
     };
     Ok(PerFileResolution {

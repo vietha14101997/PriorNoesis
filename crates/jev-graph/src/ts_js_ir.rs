@@ -9,7 +9,7 @@ use crate::ts_js::{
     normalize_ts_js_rel_path, TsJsDialect, TsJsFileExtraction, TsJsParseStatus,
 };
 use crate::workspace_ir::is_ts_js_manifest;
-use crate::RelationKind;
+use crate::{Confidence, IrIdentityStability, RelationKind};
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Tree};
@@ -2291,6 +2291,27 @@ fn resolve_export_symbol(
     }
 }
 
+fn tsjs_is_ordinal_target(
+    target_ck: &str,
+    pf: &ParsedTsJsFile,
+    parsed_by_file: &BTreeMap<String, ParsedTsJsFile>,
+) -> bool {
+    let Some((target_file, _)) = target_ck.split_once("::") else {
+        return false;
+    };
+    let symbols = if target_file == pf.extraction.rel_path {
+        &pf.extraction.symbols
+    } else if let Some(tpf) = parsed_by_file.get(target_file) {
+        &tpf.extraction.symbols
+    } else {
+        return false;
+    };
+    symbols
+        .iter()
+        .find(|s| s.key.to_canonical_string() == target_ck)
+        .is_some_and(|s| s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly)
+}
+
 fn resolve_ts_js_file(
     rel: &str,
     pf: &ParsedTsJsFile,
@@ -2420,16 +2441,31 @@ fn resolve_ts_js_file(
                     }
                     match lookup {
                         ExportLookup::Found(target_ck) => {
-                            imported_symbols.insert(imp.local_name.clone(), target_ck.clone());
-                            edges.insert(IrEdge::new(
-                                mod_ck.clone(),
-                                target_ck,
-                                rel_kind,
-                                prov_kind,
-                                rel.to_string(),
-                                imp.line,
-                                vec![imp.specifier.clone()],
-                            ));
+                            if prov_kind.expected_confidence() == Confidence::Extracted
+                                && tsjs_is_ordinal_target(&target_ck, pf, parsed_by_file)
+                            {
+                                unresolved_references.insert(UnresolvedReference {
+                                    file: rel.to_string(),
+                                    enclosing_symbol: Some(mod_ck.clone()),
+                                    line: imp.line,
+                                    kind: UnresolvedRefKind::Import,
+                                    raw_target: format!("{spec}::{iname}", spec = imp.specifier),
+                                    reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                        candidates: vec![target_ck],
+                                    },
+                                });
+                            } else {
+                                imported_symbols.insert(imp.local_name.clone(), target_ck.clone());
+                                edges.insert(IrEdge::new(
+                                    mod_ck.clone(),
+                                    target_ck,
+                                    rel_kind,
+                                    prov_kind,
+                                    rel.to_string(),
+                                    imp.line,
+                                    vec![imp.specifier.clone()],
+                                ));
+                            }
                         }
                         ExportLookup::Ambiguous(candidates) => {
                             unresolved_references.insert(UnresolvedReference {
@@ -2529,15 +2565,36 @@ fn resolve_ts_js_file(
     }
 
     for her in &pf.heritage {
-        let direct_target = pf
+        let local_matches: Vec<_> = pf
             .extraction
             .symbols
             .iter()
-            .find(|s| s.container.is_none() && s.name == her.target_name)
-            .map(|s| s.key.to_canonical_string())
-            .or_else(|| imported_symbols.get(&her.target_name).cloned());
+            .filter(|s| s.container.is_none() && s.name == her.target_name && s.kind != "overload_decl")
+            .collect();
+        let direct_target = if local_matches.len() > 1 {
+            unresolved_references.insert(UnresolvedReference {
+                file: rel.to_string(),
+                enclosing_symbol: Some(her.sub_key.clone()),
+                line: her.line,
+                kind: UnresolvedRefKind::Inheritance,
+                raw_target: her.target_name.clone(),
+                reason: UnresolvedRefReason::AmbiguousTarget {
+                    candidates: local_matches
+                        .iter()
+                        .map(|s| s.key.to_canonical_string())
+                        .collect(),
+                },
+            });
+            None
+        } else if let Some(s) = local_matches.first() {
+            Some(s.key.to_canonical_string())
+        } else {
+            imported_symbols.get(&her.target_name).cloned()
+        };
 
-        let local_target = if direct_target.is_some() {
+        let local_target = if local_matches.len() > 1 {
+            None
+        } else if direct_target.is_some() {
             direct_target
         } else if let Some((ns, prop)) = her.target_name.split_once('.') {
             if let Some(target_file) = imported_namespaces.get(ns) {
@@ -2605,27 +2662,40 @@ fn resolve_ts_js_file(
             None
         };
         if let Some(tkey) = local_target {
-            if let Some((tf, _)) = tkey.split_once("::") {
-                if tf != rel {
-                    fdeps.insert(tf.to_string());
-                }
-            }
-            let prov = if her.is_implements {
-                EdgeProvenanceKind::ImplementsInterface
-            } else if her.is_interface_extends {
-                EdgeProvenanceKind::InterfaceExtends
+            if tsjs_is_ordinal_target(&tkey, pf, parsed_by_file) {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(her.sub_key.clone()),
+                    line: her.line,
+                    kind: UnresolvedRefKind::Inheritance,
+                    raw_target: her.target_name.clone(),
+                    reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                        candidates: vec![tkey],
+                    },
+                });
             } else {
-                EdgeProvenanceKind::ExplicitClassBase
-            };
-            edges.insert(IrEdge::new(
-                her.sub_key.clone(),
-                tkey,
-                RelationKind::Inherits,
-                prov,
-                rel.to_string(),
-                her.line,
-                vec![her.target_name.clone()],
-            ));
+                if let Some((tf, _)) = tkey.split_once("::") {
+                    if tf != rel {
+                        fdeps.insert(tf.to_string());
+                    }
+                }
+                let prov = if her.is_implements {
+                    EdgeProvenanceKind::ImplementsInterface
+                } else if her.is_interface_extends {
+                    EdgeProvenanceKind::InterfaceExtends
+                } else {
+                    EdgeProvenanceKind::ExplicitClassBase
+                };
+                edges.insert(IrEdge::new(
+                    her.sub_key.clone(),
+                    tkey,
+                    RelationKind::Inherits,
+                    prov,
+                    rel.to_string(),
+                    her.line,
+                    vec![her.target_name.clone()],
+                ));
+            }
         }
     }
 
@@ -2663,15 +2733,28 @@ fn resolve_ts_js_file(
                     if let Some((tf, _)) = tkey.split_once("::") {
                         fdeps.insert(tf.to_string());
                     }
-                    edges.insert(IrEdge::new(
-                        call.enclosing_key.clone(),
-                        tkey,
-                        RelationKind::Calls,
-                        EdgeProvenanceKind::ModuleQualifiedCall,
-                        rel.to_string(),
-                        call.line,
-                        vec![call.callee_expr.clone()],
-                    ));
+                    if tsjs_is_ordinal_target(&tkey, pf, parsed_by_file) {
+                        unresolved_references.insert(UnresolvedReference {
+                            file: rel.to_string(),
+                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            line: call.line,
+                            kind: UnresolvedRefKind::Call,
+                            raw_target: call.callee_expr.clone(),
+                            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                candidates: vec![tkey],
+                            },
+                        });
+                    } else {
+                        edges.insert(IrEdge::new(
+                            call.enclosing_key.clone(),
+                            tkey,
+                            RelationKind::Calls,
+                            EdgeProvenanceKind::ModuleQualifiedCall,
+                            rel.to_string(),
+                            call.line,
+                            vec![call.callee_expr.clone()],
+                        ));
+                    }
                     continue;
                 }
             }
@@ -2744,11 +2827,32 @@ fn resolve_ts_js_file(
                                 fdeps.insert(cfile.to_string());
                             }
                             if let Some(cpf) = parsed_by_file.get(cfile) {
-                                if let Some(msym) = cpf.extraction.symbols.iter().find(|s| {
-                                    s.container.as_deref() == Some(ty_name.as_str())
-                                        && s.name == meth
-                                        && s.kind != "overload_decl"
-                                }) {
+                                let method_matches: Vec<_> = cpf
+                                    .extraction
+                                    .symbols
+                                    .iter()
+                                    .filter(|s| {
+                                        s.container.as_deref() == Some(ty_name.as_str())
+                                            && s.name == meth
+                                            && s.kind != "overload_decl"
+                                    })
+                                    .collect();
+                                if method_matches.len() > 1 {
+                                    unresolved_references.insert(UnresolvedReference {
+                                        file: rel.to_string(),
+                                        enclosing_symbol: Some(call.enclosing_key.clone()),
+                                        line: call.line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: call.callee_expr.clone(),
+                                        reason: UnresolvedRefReason::AmbiguousTarget {
+                                            candidates: method_matches
+                                                .iter()
+                                                .map(|s| s.key.to_canonical_string())
+                                                .collect(),
+                                        },
+                                    });
+                                    continue;
+                                } else if let Some(msym) = method_matches.first() {
                                     let prov = if recv == "this" {
                                         EdgeProvenanceKind::SelfDirectMethodCall
                                     } else if ty_hint.starts_with("@call:") {
@@ -2756,15 +2860,31 @@ fn resolve_ts_js_file(
                                     } else {
                                         EdgeProvenanceKind::ConstructorBindingMethodDispatch
                                     };
-                                    edges.insert(IrEdge::new(
-                                        call.enclosing_key.clone(),
-                                        msym.key.to_canonical_string(),
-                                        RelationKind::Calls,
-                                        prov,
-                                        rel.to_string(),
-                                        call.line,
-                                        vec![call.callee_expr.clone()],
-                                    ));
+                                    if prov.expected_confidence() == Confidence::Extracted
+                                        && msym.identity_stability
+                                            == IrIdentityStability::SnapshotOrdinalOnly
+                                    {
+                                        unresolved_references.insert(UnresolvedReference {
+                                            file: rel.to_string(),
+                                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                                            line: call.line,
+                                            kind: UnresolvedRefKind::Call,
+                                            raw_target: call.callee_expr.clone(),
+                                            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                                candidates: vec![msym.key.to_canonical_string()],
+                                            },
+                                        });
+                                    } else {
+                                        edges.insert(IrEdge::new(
+                                            call.enclosing_key.clone(),
+                                            msym.key.to_canonical_string(),
+                                            RelationKind::Calls,
+                                            prov,
+                                            rel.to_string(),
+                                            call.line,
+                                            vec![call.callee_expr.clone()],
+                                        ));
+                                    }
                                     continue;
                                 }
                             }
@@ -2772,36 +2892,81 @@ fn resolve_ts_js_file(
                     }
                 }
             }
-        } else if let Some(lsym) = pf
-            .extraction
-            .symbols
-            .iter()
-            .find(|s| s.container.is_none() && s.name == call.callee_expr && s.kind != "overload_decl")
-        {
-            edges.insert(IrEdge::new(
-                call.enclosing_key.clone(),
-                lsym.key.to_canonical_string(),
-                RelationKind::Calls,
-                EdgeProvenanceKind::LexicalDirectCall,
-                rel.to_string(),
-                call.line,
-                vec![call.callee_expr.clone()],
-            ));
-        } else if let Some(tck) = imported_symbols.get(&call.callee_expr) {
-            if let Some((tf, _)) = tck.split_once("::") {
-                if tf != rel {
-                    fdeps.insert(tf.to_string());
+        } else {
+            let local_matches: Vec<_> = pf
+                .extraction
+                .symbols
+                .iter()
+                .filter(|s| {
+                    s.container.is_none() && s.name == call.callee_expr && s.kind != "overload_decl"
+                })
+                .collect();
+            if local_matches.len() > 1 {
+                unresolved_references.insert(UnresolvedReference {
+                    file: rel.to_string(),
+                    enclosing_symbol: Some(call.enclosing_key.clone()),
+                    line: call.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target: call.callee_expr.clone(),
+                    reason: UnresolvedRefReason::AmbiguousTarget {
+                        candidates: local_matches
+                            .iter()
+                            .map(|s| s.key.to_canonical_string())
+                            .collect(),
+                    },
+                });
+            } else if let Some(lsym) = local_matches.first() {
+                if lsym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
+                    unresolved_references.insert(UnresolvedReference {
+                        file: rel.to_string(),
+                        enclosing_symbol: Some(call.enclosing_key.clone()),
+                        line: call.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target: call.callee_expr.clone(),
+                        reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                            candidates: vec![lsym.key.to_canonical_string()],
+                        },
+                    });
+                } else {
+                    edges.insert(IrEdge::new(
+                        call.enclosing_key.clone(),
+                        lsym.key.to_canonical_string(),
+                        RelationKind::Calls,
+                        EdgeProvenanceKind::LexicalDirectCall,
+                        rel.to_string(),
+                        call.line,
+                        vec![call.callee_expr.clone()],
+                    ));
+                }
+            } else if let Some(tck) = imported_symbols.get(&call.callee_expr) {
+                if let Some((tf, _)) = tck.split_once("::") {
+                    if tf != rel {
+                        fdeps.insert(tf.to_string());
+                    }
+                }
+                if tsjs_is_ordinal_target(tck, pf, parsed_by_file) {
+                    unresolved_references.insert(UnresolvedReference {
+                        file: rel.to_string(),
+                        enclosing_symbol: Some(call.enclosing_key.clone()),
+                        line: call.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target: call.callee_expr.clone(),
+                        reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                            candidates: vec![tck.clone()],
+                        },
+                    });
+                } else {
+                    edges.insert(IrEdge::new(
+                        call.enclosing_key.clone(),
+                        tck.clone(),
+                        RelationKind::Calls,
+                        EdgeProvenanceKind::ImportedDirectCall,
+                        rel.to_string(),
+                        call.line,
+                        vec![call.callee_expr.clone()],
+                    ));
                 }
             }
-            edges.insert(IrEdge::new(
-                call.enclosing_key.clone(),
-                tck.clone(),
-                RelationKind::Calls,
-                EdgeProvenanceKind::ImportedDirectCall,
-                rel.to_string(),
-                call.line,
-                vec![call.callee_expr.clone()],
-            ));
         }
     }
 

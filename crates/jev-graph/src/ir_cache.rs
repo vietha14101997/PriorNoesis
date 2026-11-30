@@ -34,7 +34,7 @@ use rkyv::util::AlignedVec;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
-pub const IR_CODEC_VERSION: u32 = 1;
+pub const IR_CODEC_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CachePolicy {
@@ -1320,7 +1320,7 @@ impl IrCache {
     }
 
     #[allow(clippy::type_complexity)]
-    fn reset_after_failure(
+    pub(crate) fn reset_after_failure(
         layout: &GraphWorktreeLayout,
         guard: &WorktreeCacheBuildGuard<'_>,
         expected_db_dev_ino: Option<(u64, u64)>,

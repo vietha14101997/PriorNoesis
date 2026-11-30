@@ -2322,15 +2322,25 @@ mod sw_enabled {
                 let db = IrCacheDb::open_existing(&lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
                 db.load_snapshot_v2().unwrap().unwrap().files.into_iter().next().unwrap()
             };
-            let mut bad_ver = row.parsed_payload.clone();
-            bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
-            let bad_ver_b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_ver);
-            let out1 = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'Warm.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad_ver)).arg(&bad_ver_b3).output().unwrap();
+            let mut bad_p_ver = row.parsed_payload.clone();
+            bad_p_ver[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let mut bad_r_ver = row.resolved_payload.clone();
+            bad_r_ver[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let bad_p_ver_b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_p_ver);
+            let bad_r_ver_b3 = framed_blob_b3(b"RESOLVED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_r_ver);
+            let out1 = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=?, resolved_payload=?, resolved_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], bytes.fromhex(sys.argv[4]), sys.argv[5], 'Warm.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad_p_ver)).arg(&bad_p_ver_b3).arg(hex::encode(&bad_r_ver)).arg(&bad_r_ver_b3).output().unwrap();
             assert!(out1.status.success());
             let (h1, o1, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
             assert!(h1.is_none());
             assert_eq!(o1, CacheLoadOutcome::IncompatibleReset);
             IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb, 2, "8ab2b80b59cb4f811d64468dead647c4", IrCacheLimits::default()).unwrap();
+            let mixed_p_ver_b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_p_ver);
+            let out_mix = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'Warm.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad_p_ver)).arg(&mixed_p_ver_b3).output().unwrap();
+            assert!(out_mix.status.success());
+            let (hmix, omix, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+            assert!(hmix.is_none());
+            assert_eq!(omix, CacheLoadOutcome::CorruptReset);
+            IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb, 3, "8ab2b80b59cb4f811d64468dead647c4", IrCacheLimits::default()).unwrap();
             let mut bad_mag = row.parsed_payload.clone();
             bad_mag[0..8].copy_from_slice(b"BADSWIRV");
             let bad_mag_b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_mag);
@@ -2591,7 +2601,7 @@ mod sw_enabled {
         }
         // SW-PUB-03 (Clarifications A & B + CORR-03 publish rebuild + CORR-06a/b UnsafePath + recovery; S1-B erratum on rebuilt S1)
         {
-            for case_id in ["CORR-01", "CORR-02a", "CORR-02b"] {
+            for case_id in ["CORR-01", "CORR-01b-MIXED", "CORR-02a", "CORR-02b"] {
                 let tmp = TempDir::new().unwrap();
                 let ws = tmp.path().join("ws"); let gr = tmp.path().join("gr");
                 fs::create_dir_all(&ws).unwrap();
@@ -2604,14 +2614,22 @@ mod sw_enabled {
                     let db = IrCacheDb::open_existing(&lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
                     db.load_snapshot_v2().unwrap().unwrap().files.into_iter().next().unwrap()
                 };
-                let mut bad = row.parsed_payload.clone();
+                let mut bad_p = row.parsed_payload.clone();
+                let mut bad_r = row.resolved_payload.clone();
                 match case_id {
-                    "CORR-01" => bad[8..12].copy_from_slice(&2u32.to_le_bytes()),
-                    "CORR-02a" => bad[0..8].copy_from_slice(b"BADSWIRV"),
-                    _ => bad.truncate(12),
+                    "CORR-01" => {
+                        bad_p[8..12].copy_from_slice(&1u32.to_le_bytes());
+                        bad_r[8..12].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    "CORR-01b-MIXED" => {
+                        bad_p[8..12].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    "CORR-02a" => bad_p[0..8].copy_from_slice(b"BADSWIRV"),
+                    _ => bad_p.truncate(12),
                 }
-                let b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad);
-                let out = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'S1.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad)).arg(&b3).output().unwrap();
+                let p_b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_p);
+                let r_b3 = framed_blob_b3(b"RESOLVED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_r);
+                let out = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=?, resolved_payload=?, resolved_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], bytes.fromhex(sys.argv[4]), sys.argv[5], 'S1.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad_p)).arg(&p_b3).arg(hex::encode(&bad_r)).arg(&r_b3).output().unwrap();
                 assert!(out.status.success());
                 let rec = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
                 let exp_load = if case_id == "CORR-01" { CacheLoadOutcome::IncompatibleReset } else { CacheLoadOutcome::CorruptReset };

@@ -5180,6 +5180,8 @@ impl CSharpGraphBuilder {
                 }
             }
 
+            unresolved.sort();
+            unresolved.dedup();
             let is_complete = ext.parse_error_count == 0
                 && block_reason.is_none()
                 && !self.topology.workspace_has_unbounded
@@ -6850,7 +6852,7 @@ impl CsResolvedFileDto {
                 IrEdge::new(src, dst, relation, decode_cs_prov(pk), sfile, sline, ev)
             })
             .collect();
-        let unresolved = self
+        let mut unresolved: Vec<UnresolvedReference> = self
             .unresolved
             .into_iter()
             .map(|(file, enc, line, k, raw, rk, det, cands)| UnresolvedReference {
@@ -6875,6 +6877,9 @@ impl CsResolvedFileDto {
                 },
             })
             .collect();
+        unresolved.sort();
+        unresolved.dedup();
+        let cap_unresolved_count = unresolved.len() as u32;
 
         let rf = CSharpResolvedFile {
             rel_path: self.rel_path.clone(),
@@ -6901,7 +6906,7 @@ impl CsResolvedFileDto {
                     parse_status: self.cap_parse_status,
                     symbol_resolution: "ast_v2_local".to_string(),
                     call_graph: "csharp_ast_v2_cross_file".to_string(),
-                    unresolved_references: self.cap_unresolved,
+                    unresolved_references: cap_unresolved_count,
                 },
             },
             nodes,

@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 const JAVA_IR_BLOB_MAGIC: &[u8; 8] = b"JAVAIRV\0";
+pub const JAVA_IR_CACHE_FORMAT_VER: u32 = 2;
 const JAVA_IR_HEADER_LEN: usize = 12;
 
 const CORE_JAVA_LANG_TYPES: &[&str] = &[
@@ -3876,7 +3877,7 @@ impl JavaGraphBuilder {
         let mut out = Vec::with_capacity(self.files.len());
         for (rel, entry) in &self.files {
             let parsed_dto = JavaParsedFileDto::from(&entry.parsed);
-            let resolved_dto = JavaResolvedFileDto::from(&entry.resolved);
+            let resolved_dto = JavaResolvedFileDto::try_from(&entry.resolved)?;
             let parsed_payload = frame_java_payload(encode_rkyv(&parsed_dto)?);
             let resolved_payload = frame_java_payload(encode_rkyv(&resolved_dto)?);
             let ps_str = entry.resolved.summary.capability.parse_status.clone();
@@ -3932,7 +3933,7 @@ impl JavaGraphBuilder {
             let resolved_dto: JavaResolvedFileDto =
                 decode_rkyv(resolved_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
             let parsed: JavaParsedFile = parsed_dto.into();
-            let resolved: JavaResolvedFile = resolved_dto.into();
+            let resolved = JavaResolvedFile::try_from(resolved_dto)?;
             if parsed.rel_path != h.rel_path
                 || resolved.summary.rel_path != h.rel_path
                 || parsed.content_blake3 != h.content_blake3
@@ -3957,7 +3958,7 @@ impl JavaGraphBuilder {
 fn frame_java_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(JAVA_IR_HEADER_LEN + raw_rkyv.len());
     out.extend_from_slice(JAVA_IR_BLOB_MAGIC);
-    out.extend_from_slice(&JAVA_SEMANTICS_COMPAT_VER.to_le_bytes());
+    out.extend_from_slice(&JAVA_IR_CACHE_FORMAT_VER.to_le_bytes());
     out.extend_from_slice(&raw_rkyv);
     out
 }
@@ -3986,10 +3987,11 @@ fn unframe_java_payload<'a>(
             "Java cache payload missing JAVAIRV magic for '{rel_path}'"
         )));
     }
+    let _ = JAVA_SEMANTICS_COMPAT_VER;
     let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if ver != JAVA_SEMANTICS_COMPAT_VER {
+    if ver != JAVA_IR_CACHE_FORMAT_VER {
         return Err(IrCacheError::IncompatiblePartition(format!(
-            "Java cache payload version {ver} != expected {JAVA_SEMANTICS_COMPAT_VER} for '{rel_path}'"
+            "Java cache payload version {ver} != expected {JAVA_IR_CACHE_FORMAT_VER} for '{rel_path}'"
         )));
     }
     *decoded_acc = next_acc;
@@ -4793,51 +4795,113 @@ struct JavaResolvedFileDto {
     unresolved_waiters: Vec<String>,
 }
 
-fn encode_prov_kind(k: EdgeProvenanceKind) -> u8 {
+fn encode_prov_kind(k: EdgeProvenanceKind) -> Result<u8, IrCacheError> {
     match k {
-        EdgeProvenanceKind::ExplicitImportModule => 0,
-        EdgeProvenanceKind::ExplicitFromImportSymbol => 1,
-        EdgeProvenanceKind::LexicalDirectCall => 2,
-        EdgeProvenanceKind::ImportedDirectCall => 3,
-        EdgeProvenanceKind::ExplicitClassBase => 4,
-        EdgeProvenanceKind::LexicalSymbolReference => 5,
-        EdgeProvenanceKind::ImportedSymbolReference => 6,
-        EdgeProvenanceKind::DecoratorReference => 7,
-        EdgeProvenanceKind::TypeAnnotationReference => 8,
-        EdgeProvenanceKind::WildcardImportResolution => 9,
-        EdgeProvenanceKind::ConstructorBindingMethodDispatch => 10,
-        EdgeProvenanceKind::TypeAnnotationMethodDispatch => 11,
-        EdgeProvenanceKind::InheritedMethodDispatch => 12,
-        EdgeProvenanceKind::ImplementsInterface => 13,
-        EdgeProvenanceKind::InterfaceExtends => 14,
-        _ => 15,
+        EdgeProvenanceKind::ExplicitImportModule => Ok(0),
+        EdgeProvenanceKind::ExplicitFromImportSymbol => Ok(1),
+        EdgeProvenanceKind::LexicalDirectCall => Ok(2),
+        EdgeProvenanceKind::ImportedDirectCall => Ok(3),
+        EdgeProvenanceKind::ExplicitClassBase => Ok(4),
+        EdgeProvenanceKind::LexicalSymbolReference => Ok(5),
+        EdgeProvenanceKind::ImportedSymbolReference => Ok(6),
+        EdgeProvenanceKind::DecoratorReference => Ok(7),
+        EdgeProvenanceKind::TypeAnnotationReference => Ok(8),
+        EdgeProvenanceKind::WildcardImportResolution => Ok(9),
+        EdgeProvenanceKind::ConstructorBindingMethodDispatch => Ok(10),
+        EdgeProvenanceKind::TypeAnnotationMethodDispatch => Ok(11),
+        EdgeProvenanceKind::InheritedMethodDispatch => Ok(12),
+        EdgeProvenanceKind::ImplementsInterface => Ok(13),
+        EdgeProvenanceKind::InterfaceExtends => Ok(14),
+        EdgeProvenanceKind::SuperMethodDispatch => Ok(15),
+        other => Err(IrCacheError::Codec(format!(
+            "unsupported Java EdgeProvenanceKind in codec: {other:?}"
+        ))),
     }
 }
 
-fn decode_prov_kind(v: u8) -> EdgeProvenanceKind {
+fn decode_prov_kind(v: u8) -> Result<EdgeProvenanceKind, IrCacheError> {
     match v {
-        0 => EdgeProvenanceKind::ExplicitImportModule,
-        1 => EdgeProvenanceKind::ExplicitFromImportSymbol,
-        2 => EdgeProvenanceKind::LexicalDirectCall,
-        3 => EdgeProvenanceKind::ImportedDirectCall,
-        4 => EdgeProvenanceKind::ExplicitClassBase,
-        5 => EdgeProvenanceKind::LexicalSymbolReference,
-        6 => EdgeProvenanceKind::ImportedSymbolReference,
-        7 => EdgeProvenanceKind::DecoratorReference,
-        8 => EdgeProvenanceKind::TypeAnnotationReference,
-        9 => EdgeProvenanceKind::WildcardImportResolution,
-        10 => EdgeProvenanceKind::ConstructorBindingMethodDispatch,
-        11 => EdgeProvenanceKind::TypeAnnotationMethodDispatch,
-        12 => EdgeProvenanceKind::InheritedMethodDispatch,
-        13 => EdgeProvenanceKind::ImplementsInterface,
-        14 => EdgeProvenanceKind::InterfaceExtends,
-        _ => EdgeProvenanceKind::TypeAnnotationReference,
+        0 => Ok(EdgeProvenanceKind::ExplicitImportModule),
+        1 => Ok(EdgeProvenanceKind::ExplicitFromImportSymbol),
+        2 => Ok(EdgeProvenanceKind::LexicalDirectCall),
+        3 => Ok(EdgeProvenanceKind::ImportedDirectCall),
+        4 => Ok(EdgeProvenanceKind::ExplicitClassBase),
+        5 => Ok(EdgeProvenanceKind::LexicalSymbolReference),
+        6 => Ok(EdgeProvenanceKind::ImportedSymbolReference),
+        7 => Ok(EdgeProvenanceKind::DecoratorReference),
+        8 => Ok(EdgeProvenanceKind::TypeAnnotationReference),
+        9 => Ok(EdgeProvenanceKind::WildcardImportResolution),
+        10 => Ok(EdgeProvenanceKind::ConstructorBindingMethodDispatch),
+        11 => Ok(EdgeProvenanceKind::TypeAnnotationMethodDispatch),
+        12 => Ok(EdgeProvenanceKind::InheritedMethodDispatch),
+        13 => Ok(EdgeProvenanceKind::ImplementsInterface),
+        14 => Ok(EdgeProvenanceKind::InterfaceExtends),
+        15 => Ok(EdgeProvenanceKind::SuperMethodDispatch),
+        other => Err(IrCacheError::Codec(format!(
+            "unknown Java EdgeProvenanceKind tag: {other}"
+        ))),
     }
 }
 
-impl From<&JavaResolvedFile> for JavaResolvedFileDto {
-    fn from(r: &JavaResolvedFile) -> Self {
-        Self {
+impl TryFrom<&JavaResolvedFile> for JavaResolvedFileDto {
+    type Error = IrCacheError;
+
+    fn try_from(r: &JavaResolvedFile) -> Result<Self, IrCacheError> {
+        let mut encoded_edges = Vec::with_capacity(r.edges.len());
+        for e in &r.edges {
+            encoded_edges.push((
+                e.src.clone(),
+                e.dst.clone(),
+                e.relation as u8,
+                if e.confidence == Confidence::Extracted { 0 } else { 1 },
+                encode_prov_kind(e.provenance.kind)?,
+                e.provenance.site_file.clone(),
+                e.provenance.site_line,
+                e.provenance.evidence.clone(),
+            ));
+        }
+        let mut encoded_unresolved = Vec::with_capacity(r.unresolved.len());
+        for u in &r.unresolved {
+            let kind = match u.kind {
+                UnresolvedRefKind::Import => 0,
+                UnresolvedRefKind::Call => 1,
+                UnresolvedRefKind::Inheritance => 2,
+                UnresolvedRefKind::Reference => 3,
+            };
+            let (rk, detail, cands) = match &u.reason {
+                UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+                UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+                UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
+                UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                    (3, String::new(), candidates.clone())
+                }
+                UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                    (4, String::new(), candidates.clone())
+                }
+                UnresolvedRefReason::WildcardSourceUnavailable => (5, String::new(), Vec::new()),
+                UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                    (6, detail.clone(), Vec::new())
+                }
+                UnresolvedRefReason::DynamicCallee => (7, String::new(), Vec::new()),
+                UnresolvedRefReason::DynamicReceiver => (8, String::new(), Vec::new()),
+                UnresolvedRefReason::ParseErrorInSite => (9, String::new(), Vec::new()),
+                UnresolvedRefReason::ReExportCycle => (10, String::new(), Vec::new()),
+                UnresolvedRefReason::DynamicImportOrRequire => (11, String::new(), Vec::new()),
+                UnresolvedRefReason::MacroOrCfgUnsupported => (12, String::new(), Vec::new()),
+                UnresolvedRefReason::UnrepresentableSymbolName => (13, String::new(), Vec::new()),
+            };
+            encoded_unresolved.push((
+                u.file.clone(),
+                u.enclosing_symbol.clone(),
+                u.line,
+                kind,
+                u.raw_target.clone(),
+                rk,
+                detail,
+                cands,
+            ));
+        }
+        Ok(Self {
             rel_path: r.summary.rel_path.clone(),
             module_name: r.summary.module_name.clone(),
             content_blake3: r.summary.content_blake3.clone(),
@@ -4877,68 +4941,18 @@ impl From<&JavaResolvedFile> for JavaResolvedFileDto {
                     docstring: n.docstring.clone(),
                 })
                 .collect(),
-            edges: r
-                .edges
-                .iter()
-                .map(|e| {
-                    (
-                        e.src.clone(),
-                        e.dst.clone(),
-                        e.relation as u8,
-                        if e.confidence == Confidence::Extracted { 0 } else { 1 },
-                        encode_prov_kind(e.provenance.kind),
-                        e.provenance.site_file.clone(),
-                        e.provenance.site_line,
-                        e.provenance.evidence.clone(),
-                    )
-                })
-                .collect(),
-            unresolved: r
-                .unresolved
-                .iter()
-                .map(|u| {
-                    let kind = match u.kind {
-                        UnresolvedRefKind::Import => 0,
-                        UnresolvedRefKind::Call => 1,
-                        UnresolvedRefKind::Inheritance => 2,
-                        UnresolvedRefKind::Reference => 3,
-                    };
-                    let (rk, detail, cands) = match &u.reason {
-                        UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
-                        UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
-                        UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
-                        UnresolvedRefReason::AmbiguousTarget { candidates } => {
-                            (3, String::new(), candidates.clone())
-                        }
-                        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
-                            (4, String::new(), candidates.clone())
-                        }
-                        UnresolvedRefReason::WildcardSourceUnavailable => (5, String::new(), Vec::new()),
-                        UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
-                            (6, detail.clone(), Vec::new())
-                        }
-                        _ => (0, String::new(), Vec::new()),
-                    };
-                    (
-                        u.file.clone(),
-                        u.enclosing_symbol.clone(),
-                        u.line,
-                        kind,
-                        u.raw_target.clone(),
-                        rk,
-                        detail,
-                        cands,
-                    )
-                })
-                .collect(),
+            edges: encoded_edges,
+            unresolved: encoded_unresolved,
             forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
             unresolved_waiters: r.unresolved_waiters.iter().cloned().collect(),
-        }
+        })
     }
 }
 
-impl From<JavaResolvedFileDto> for JavaResolvedFile {
-    fn from(d: JavaResolvedFileDto) -> Self {
+impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
+    type Error = IrCacheError;
+
+    fn try_from(d: JavaResolvedFileDto) -> Result<Self, IrCacheError> {
         let mut nodes = BTreeMap::new();
         for n in d.nodes {
             nodes.insert(
@@ -4970,51 +4984,77 @@ impl From<JavaResolvedFileDto> for JavaResolvedFile {
                 },
             );
         }
-        let edges = d
-            .edges
-            .into_iter()
-            .map(|(src, dst, rel_u8, _conf_u8, pk_u8, site_file, site_line, evidence)| {
-                let rel = match rel_u8 {
-                    0 => RelationKind::Calls,
-                    1 => RelationKind::ImportsFrom,
-                    2 => RelationKind::Inherits,
-                    3 => RelationKind::References,
-                    4 => RelationKind::IndirectCall,
-                    _ => RelationKind::RationaleFor,
-                };
-                IrEdge::new(src, dst, rel, decode_prov_kind(pk_u8), site_file, site_line, evidence)
-            })
-            .collect();
-        let unresolved = d
-            .unresolved
-            .into_iter()
-            .map(|(file, enclosing_symbol, line, kind_u8, raw_target, rk, detail, candidates)| {
-                let kind = match kind_u8 {
-                    0 => UnresolvedRefKind::Import,
-                    1 => UnresolvedRefKind::Call,
-                    2 => UnresolvedRefKind::Inheritance,
-                    _ => UnresolvedRefKind::Reference,
-                };
-                let reason = match rk {
-                    1 => UnresolvedRefReason::SymbolNotFoundInModule,
-                    2 => UnresolvedRefReason::UnboundName,
-                    3 => UnresolvedRefReason::AmbiguousTarget { candidates },
-                    4 => UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates },
-                    5 => UnresolvedRefReason::WildcardSourceUnavailable,
-                    6 => UnresolvedRefReason::UnsupportedBuildConfig { detail },
-                    _ => UnresolvedRefReason::ExternalOrMissingModule,
-                };
-                UnresolvedReference {
-                    file,
-                    enclosing_symbol,
-                    line,
-                    kind,
-                    raw_target,
-                    reason,
+        let mut edges = BTreeSet::new();
+        for (src, dst, rel_u8, _conf_u8, pk_u8, site_file, site_line, evidence) in d.edges {
+            let rel = match rel_u8 {
+                0 => RelationKind::Calls,
+                1 => RelationKind::ImportsFrom,
+                2 => RelationKind::Inherits,
+                3 => RelationKind::References,
+                4 => RelationKind::IndirectCall,
+                5 => RelationKind::RationaleFor,
+                other => {
+                    return Err(IrCacheError::Codec(format!(
+                        "unknown Java RelationKind tag: {other}"
+                    )))
                 }
-            })
-            .collect();
-        Self {
+            };
+            edges.insert(IrEdge::new(
+                src,
+                dst,
+                rel,
+                decode_prov_kind(pk_u8)?,
+                site_file,
+                site_line,
+                evidence,
+            ));
+        }
+        let mut unresolved = BTreeSet::new();
+        for (file, enclosing_symbol, line, kind_u8, raw_target, rk, detail, candidates) in
+            d.unresolved
+        {
+            let kind = match kind_u8 {
+                0 => UnresolvedRefKind::Import,
+                1 => UnresolvedRefKind::Call,
+                2 => UnresolvedRefKind::Inheritance,
+                3 => UnresolvedRefKind::Reference,
+                other => {
+                    return Err(IrCacheError::Codec(format!(
+                        "unknown Java UnresolvedRefKind tag: {other}"
+                    )))
+                }
+            };
+            let reason = match rk {
+                0 => UnresolvedRefReason::ExternalOrMissingModule,
+                1 => UnresolvedRefReason::SymbolNotFoundInModule,
+                2 => UnresolvedRefReason::UnboundName,
+                3 => UnresolvedRefReason::AmbiguousTarget { candidates },
+                4 => UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates },
+                5 => UnresolvedRefReason::WildcardSourceUnavailable,
+                6 => UnresolvedRefReason::UnsupportedBuildConfig { detail },
+                7 => UnresolvedRefReason::DynamicCallee,
+                8 => UnresolvedRefReason::DynamicReceiver,
+                9 => UnresolvedRefReason::ParseErrorInSite,
+                10 => UnresolvedRefReason::ReExportCycle,
+                11 => UnresolvedRefReason::DynamicImportOrRequire,
+                12 => UnresolvedRefReason::MacroOrCfgUnsupported,
+                13 => UnresolvedRefReason::UnrepresentableSymbolName,
+                other => {
+                    return Err(IrCacheError::Codec(format!(
+                        "unknown Java UnresolvedRefReason tag: {other}"
+                    )))
+                }
+            };
+            unresolved.insert(UnresolvedReference {
+                file,
+                enclosing_symbol,
+                line,
+                kind,
+                raw_target,
+                reason,
+            });
+        }
+        Ok(Self {
             summary: FileIrSummary {
                 rel_path: d.rel_path,
                 module_name: d.module_name,
@@ -5042,6 +5082,6 @@ impl From<JavaResolvedFileDto> for JavaResolvedFile {
             unresolved,
             forward_file_deps: d.forward_file_deps.into_iter().collect(),
             unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
-        }
+        })
     }
 }
