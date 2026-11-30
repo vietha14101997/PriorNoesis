@@ -3508,7 +3508,7 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
     };
     let capability = FileCapability {
         language: "java".to_string(),
-        analysis_tier: 1,
+        analysis_tier: 2,
         parse_status: parsed.ext.parse_status.as_str().to_string(),
         symbol_resolution: if parsed.ext.parse_status == JavaParseStatus::Failed {
             "unavailable".to_string()
@@ -3618,7 +3618,7 @@ impl JavaGraphBuilder {
                     parse_error_count: 0,
                     capability: FileCapability {
                         language: "java".into(),
-                        analysis_tier: 1,
+                        analysis_tier: 2,
                         parse_status: "ok".into(),
                         symbol_resolution: "ast_v2_local".into(),
                         call_graph: "java_ast_v2_cross_file".into(),
@@ -3785,7 +3785,7 @@ impl JavaGraphBuilder {
                         parse_error_count: 0,
                         capability: FileCapability {
                             language: "java".into(),
-                            analysis_tier: 1,
+                            analysis_tier: 2,
                             parse_status: "ok".into(),
                             symbol_resolution: "ast_v2_local".into(),
                             call_graph: "java_ast_v2_cross_file".into(),

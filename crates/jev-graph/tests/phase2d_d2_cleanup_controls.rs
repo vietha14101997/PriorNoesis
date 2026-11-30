@@ -34,12 +34,14 @@ use jev_graph::swift_ir::SW_IR_CACHE_FORMAT_VER;
 use jev_graph::swift_lang::{extract_swift_file, SwiftParseStatus};
 use jev_graph::{
     BashGraphBuilder, Confidence, CppGraphBuilder, EdgeProvenanceKind, FileCapability, GraphIr,
-    GraphPublisher, JavaGraphBuilder, PublishOptions, PublishOutcome, PythonGraphBuilder,
-    RelationKind, RustGraphBuilder, TsJsGraphBuilder, UnresolvedRefReason, WorkspaceGraphBuilder,
+    GraphPublisher, JavaGraphBuilder, KotlinGraphBuilder, PublishOptions, PublishOutcome,
+    PythonGraphBuilder, RelationKind, RustGraphBuilder, TsJsGraphBuilder, UnifiedSymbolResolver,
+    UnresolvedRefReason, WorkspaceGraphBuilder,
 };
 use jev_storage::{
     GraphManifest, GraphWorktreeLayout, IrCacheDb, IrCacheLimits, WorktreeCacheBuildLock,
 };
+use jev_symbol::{AnchorResolver, AnchorState, AnchorVerifyInput};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -323,8 +325,8 @@ fn d2_compat_02_03_old_v5_csr_blocked_and_current_v6_reused_without_deletion() {
     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
     layout.ensure_dirs().unwrap();
 
-    // Plant an authentic v5 CSR snapshot with EXACT live dirty_sig so ONLY
-    // builder_semantics_ver == 5 != 6 blocks reuse.
+    // Plant a constructed v5 CSR fixture (compiled by the current builder and assigned
+    // builder_semantics_ver == 5) with EXACT live dirty_sig so ONLY version mismatch blocks reuse.
     let scan = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions::default())
         .unwrap();
     let full = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
@@ -864,11 +866,14 @@ fn d2_compat_08_publish_apply_failure_disk_reset_and_csr_module_presence() {
     assert_eq!(sw_mod.identity_stability, IrIdentityStability::DurableCanonical);
     assert!(sw_mod.ast_v2_fp.is_none());
 
-    // P2D-DEF-013.b: Post-hydration corruption/apply failure resets SQLite DB on disk and recovers.
+    // Hydration decoding failure regression control (reclassified from P2D-DEF-013.b):
+    // corrupted resolved_payload fails inside IrCache::load_and_hydrate (Codec -> CorruptReset),
+    // resets SQLite DB on disk, rebuilds gen-2, and supports warm Hit reuse on subsequent edit.
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("ws_reset");
     let graphs = tmp.path().join("gr_reset");
     write_ws_file(&ws, "src/lib.rs", "pub fn x() -> i32 { 1 }\n");
+    write_ws_file(&ws, "src/helper.rs", "pub fn h() -> i32 { 10 }\n");
     let res1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
     assert!(matches!(res1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
 
@@ -901,6 +906,13 @@ fn d2_compat_08_publish_apply_failure_disk_reset_and_csr_module_presence() {
     assert_eq!(res2.cache_stats.load_outcome, CacheLoadOutcome::CorruptReset);
     assert!(res2.cache_stats.reset_count >= 1);
     assert!(matches!(res2.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+
+    // Subsequent edit after reset hits the rebuilt v2 SQLite cache without reset.
+    write_ws_file(&ws, "src/lib.rs", "pub fn x() -> i32 { 3 }\n");
+    let res3 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+    assert_eq!(res3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(res3.cache_stats.reset_count, 0);
+    assert!(matches!(res3.outcome, PublishOutcome::Published { generation_id: 3, .. }));
 }
 
 #[test]
@@ -1068,8 +1080,8 @@ fn d2_sem_java_go_csharp_controls() {
             && u.reason == UnresolvedRefReason::SymbolNotFoundInModule
     }));
 
-    // 014.d2/d3: Java analysis_tier == 1 and syntax error file -> ConservativeApproximate
-    assert_eq!(g.files["java/Base.java"].capability.analysis_tier, 1);
+    // 014.d2 (reclassified UNPROVEN -> restored historical value 2) & 014.d3 (ConservativeApproximate on syntax errors):
+    assert_eq!(g.files["java/Base.java"].capability.analysis_tier, 2);
     assert_eq!(
         g.files["java/Err.java"].resolution_completeness,
         IrResolutionCompleteness::ConservativeApproximate
@@ -1117,6 +1129,8 @@ fn d2_sem_java_go_csharp_controls() {
         .unwrap();
     assert_eq!(jrep.reparsed_files.len(), 1);
     assert!(jrep.unchanged_reused_files.contains("b/B.java"));
+    assert_eq!(jb.graph().files["a/A.java"].capability.analysis_tier, 2);
+    assert_eq!(jb.graph().files["b/B.java"].capability.analysis_tier, 2);
 }
 
 #[test]
@@ -1626,4 +1640,707 @@ fn d2_r02_paths_rs_dependency_proof_and_inline_vs_file_super() {
     assert_eq!(min_hyd.graph(), mcold_after.graph());
     assert_eq!(min_live.graph().dependencies, mcold_after.graph().dependencies);
     assert_eq!(min_hyd.graph().dependencies, mcold_after.graph().dependencies);
+}
+
+#[test]
+fn d2_gap_01_unresolved_dedup_and_ordinal_targets() {
+    // P2D-DEF-004.a..f: Duplicate same-line unresolved calls across C#, Bash, C, C++, Kotlin, and Swift
+    // must deduplicate so capability.unresolved_references equals actual GraphIr unresolved count (cold & hydrated).
+    let mut srcs = BTreeMap::new();
+    srcs.insert(
+        "cs/Dup.cs".to_string(),
+        b"class DupCs { void f() { missingCs(); missingCs(); } }\n".to_vec(),
+    );
+    srcs.insert(
+        "sh/dup.sh".to_string(),
+        b"#!/usr/bin/env bash\nf() { missing_sh; missing_sh; }\n".to_vec(),
+    );
+    srcs.insert(
+        "c/dup.c".to_string(),
+        b"void f(void) { missing_c(); missing_c(); }\n".to_vec(),
+    );
+    srcs.insert(
+        "cpp/dup.cpp".to_string(),
+        b"void f() { missing_cpp(); missing_cpp(); }\n".to_vec(),
+    );
+    srcs.insert(
+        "kt/Dup.kt".to_string(),
+        b"package d\nfun f() { missingKt(); missingKt() }\n".to_vec(),
+    );
+    srcs.insert(
+        "sw/Dup.swift".to_string(),
+        b"func f() { missingSw(); missingSw() }\n".to_vec(),
+    );
+
+    let wb = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &BTreeMap::new())
+        .unwrap();
+    let g = wb.graph();
+
+    for (path, expected_sym) in [
+        ("cs/Dup.cs", "missingCs"),
+        ("sh/dup.sh", "missing_sh"),
+        ("c/dup.c", "missing_c"),
+        ("cpp/dup.cpp", "missing_cpp"),
+        ("kt/Dup.kt", "missingKt"),
+        ("sw/Dup.swift", "missingSw"),
+    ] {
+        let actual_for_file: Vec<_> = g
+            .unresolved_references
+            .iter()
+            .filter(|u| u.file == path)
+            .collect();
+        assert_eq!(
+            g.files[path].capability.unresolved_references as usize,
+            actual_for_file.len(),
+            "unresolved count mismatch for {path}"
+        );
+        let target_hits = actual_for_file
+            .iter()
+            .filter(|u| u.raw_target.contains(expected_sym))
+            .count();
+        assert_eq!(
+            target_hits, 1,
+            "duplicate same-line unresolved target {expected_sym} must dedup to 1 in {path}"
+        );
+    }
+
+    // Hydrated round-trip preserves exact deduplicated unresolved_references counts.
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_dedup");
+    let gr = tmp.path().join("gr_dedup");
+    fs::create_dir_all(&ws).unwrap();
+    let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+    let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+    IrCache::persist_workspace_snapshot_for_test(
+        &lay,
+        &compat,
+        &wb,
+        1,
+        "88888888888888888888888888888888",
+        IrCacheLimits::default(),
+    )
+    .unwrap();
+    let (hopt, out, _) =
+        IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+            .unwrap();
+    assert_eq!(out, CacheLoadOutcome::Hit);
+    assert_eq!(hopt.unwrap().graph(), g);
+
+    // P2D-DEF-005.a: TS/JS withholds Confidence::Extracted edges to SnapshotOrdinalOnly targets.
+    let mut ts_srcs = BTreeMap::new();
+    ts_srcs.insert(
+        "ts/ord.ts".to_string(),
+        b"export class DupB {}\nexport class DupB {}\nexport class Sub extends DupB {}\nexport function dupFn() { return 1; }\nexport function dupFn() { return 2; }\n".to_vec(),
+    );
+    ts_srcs.insert(
+        "ts/use_ord.ts".to_string(),
+        b"import { dupFn } from './ord';\nexport const x = dupFn();\n".to_vec(),
+    );
+    let ts_wb = TsJsGraphBuilder::build_full_from_map(&ts_srcs).unwrap();
+    let tg = ts_wb.graph();
+    assert!(tg.nodes.values().any(|n| {
+        n.file_path == "ts/ord.ts"
+            && n.name == "dupFn"
+            && n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
+    }));
+    assert!(!tg.edges.iter().any(|e| {
+        e.confidence == Confidence::Extracted
+            && tg
+                .nodes
+                .get(&e.dst)
+                .is_some_and(|n| n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly)
+    }));
+    assert!(tg.unresolved_references.iter().any(|u| {
+        matches!(
+            u.reason,
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget { .. }
+                | UnresolvedRefReason::AmbiguousTarget { .. }
+        )
+    }));
+
+    // P2D-DEF-005.b: Rust withholds Confidence::Extracted edges to SnapshotOrdinalOnly targets.
+    let mut rs_srcs = BTreeMap::new();
+    rs_srcs.insert("src/lib.rs".to_string(), b"pub mod ord;\npub mod use_ord;\n".to_vec());
+    rs_srcs.insert(
+        "src/ord.rs".to_string(),
+        b"pub fn dup() {}\npub fn dup() {}\n".to_vec(),
+    );
+    rs_srcs.insert(
+        "src/use_ord.rs".to_string(),
+        b"use crate::ord::dup;\npub fn g() { dup(); }\n".to_vec(),
+    );
+    let rs_wb = RustGraphBuilder::build_full_from_map(&rs_srcs).unwrap();
+    let rg = rs_wb.graph();
+    assert!(rg.nodes.values().any(|n| {
+        n.file_path == "src/ord.rs"
+            && n.name == "dup"
+            && n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
+    }));
+    assert!(!rg.edges.iter().any(|e| {
+        e.confidence == Confidence::Extracted
+            && rg
+                .nodes
+                .get(&e.dst)
+                .is_some_and(|n| n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly)
+    }));
+    assert!(rg.unresolved_references.iter().any(|u| {
+        u.file == "src/use_ord.rs"
+            && matches!(
+                u.reason,
+                UnresolvedRefReason::AmbiguousTarget { .. }
+                    | UnresolvedRefReason::SnapshotOrdinalOnlyTarget { .. }
+            )
+    }));
+}
+
+#[test]
+fn d2_gap_02_codecs_hydration_metadata_and_cpp_hints() {
+    // P2D-DEF-003.a (DynamicCallee codec fidelity + Java analysis_tier=2 preservation across hydration)
+    {
+        let mut j_srcs = BTreeMap::new();
+        j_srcs.insert(
+            "java/Dyn.java".to_string(),
+            b"package d;\npublic class Dyn {\n  void take(int x) {}\n  void caller() { take(unknownVar); }\n}\n".to_vec(),
+        );
+        let wb = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&j_srcs, &BTreeMap::new())
+            .unwrap();
+        let g = wb.graph();
+        assert!(g.unresolved_references.iter().any(|u| {
+            u.file == "java/Dyn.java" && u.reason == UnresolvedRefReason::DynamicCallee
+        }));
+        assert_eq!(g.files["java/Dyn.java"].capability.analysis_tier, 2);
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_jdyn");
+        let gr = tmp.path().join("gr_jdyn");
+        fs::create_dir_all(&ws).unwrap();
+        let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+        IrCache::persist_workspace_snapshot_for_test(
+            &lay,
+            &compat,
+            &wb,
+            1,
+            "99999999999999999999999999999999",
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        let (hopt, out, _) =
+            IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+                .unwrap();
+        assert_eq!(out, CacheLoadOutcome::Hit);
+        assert_eq!(hopt.unwrap().graph(), g);
+    }
+
+    // P2D-DEF-015.c: Bash hydration rejects body_fp mismatch and spurious file_deps with CorruptReset.
+    {
+        let mut b_srcs = BTreeMap::new();
+        b_srcs.insert(
+            "bin/a.sh".to_string(),
+            b"#!/usr/bin/env bash\nfa() { echo a; }\n".to_vec(),
+        );
+        b_srcs.insert(
+            "bin/b.sh".to_string(),
+            b"#!/usr/bin/env bash\nsource ./a.sh\nfa\n".to_vec(),
+        );
+        let wb = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&b_srcs, &BTreeMap::new())
+            .unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_bash_tamper");
+        let gr = tmp.path().join("gr_bash_tamper");
+        fs::create_dir_all(&ws).unwrap();
+        let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+
+        IrCache::persist_workspace_snapshot_for_test(
+            &lay,
+            &compat,
+            &wb,
+            1,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        let row = load_single_cached_row(&lay, "bin/b.sh");
+        let tampered_bfp = "deadbeef_tampered_bfp";
+        let p_b3 = framed_blob_b3(
+            b"PARSED",
+            &row.rel_path,
+            &row.partition,
+            &row.content_blake3,
+            tampered_bfp,
+            &row.file_resolution_fp,
+            &row.resolution_fp,
+            &row.parse_status,
+            &row.resolution_completeness,
+            &row.parsed_payload,
+        );
+        let r_b3 = framed_blob_b3(
+            b"RESOLVED",
+            &row.rel_path,
+            &row.partition,
+            &row.content_blake3,
+            tampered_bfp,
+            &row.file_resolution_fp,
+            &row.resolution_fp,
+            &row.parse_status,
+            &row.resolution_completeness,
+            &row.resolved_payload,
+        );
+        run_sqlite(
+            &lay.ir_cache_file,
+            "UPDATE cached_files SET body_fp = ?, parsed_payload_blake3 = ?, resolved_payload_blake3 = ? WHERE rel_path = ?",
+            &[
+                tampered_bfp.to_string(),
+                p_b3,
+                r_b3,
+                "bin/b.sh".to_string(),
+            ],
+        );
+        let (h, out, rc) =
+            IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+                .unwrap();
+        assert!(h.is_none());
+        assert_eq!(out, CacheLoadOutcome::CorruptReset);
+        assert!(rc >= 1);
+
+        // Spurious file_deps row must fail hydration with CorruptReset.
+        IrCache::persist_workspace_snapshot_for_test(
+            &lay,
+            &compat,
+            &wb,
+            2,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        run_sqlite(
+            &lay.ir_cache_file,
+            "INSERT OR IGNORE INTO file_deps(src_file, dst_file) VALUES (?, ?)",
+            &["bin/a.sh".to_string(), "bin/b.sh".to_string()],
+        );
+        let (h2, out2, rc2) =
+            IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+                .unwrap();
+        assert!(h2.is_none());
+        assert_eq!(out2, CacheLoadOutcome::CorruptReset);
+        assert!(rc2 >= 1);
+    }
+
+    // P2D-DEF-017.b: TS/JS hydration rejects inconsistent has_wildcard_import metadata.
+    {
+        let mut ts_srcs = BTreeMap::new();
+        ts_srcs.insert(
+            "ts/a.ts".to_string(),
+            b"export function ping(): number { return 1; }\n".to_vec(),
+        );
+        let wb = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ts_srcs, &BTreeMap::new())
+            .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_ts_tamper");
+        let gr = tmp.path().join("gr_ts_tamper");
+        fs::create_dir_all(&ws).unwrap();
+        let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+        IrCache::persist_workspace_snapshot_for_test(
+            &lay,
+            &compat,
+            &wb,
+            1,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        run_sqlite(
+            &lay.ir_cache_file,
+            "UPDATE cached_files SET has_wildcard_import = 1 WHERE rel_path = ?",
+            &["ts/a.ts".to_string()],
+        );
+        let (h, out, rc) =
+            IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+                .unwrap();
+        assert!(h.is_none());
+        assert_eq!(out, CacheLoadOutcome::CorruptReset);
+        assert!(rc >= 1);
+    }
+
+    // P2D-DEF-018.kt_parse_status: Kotlin PartialError parse_status preserved on Hit and cross-checked on tamper.
+    {
+        let mut kt_srcs = BTreeMap::new();
+        kt_srcs.insert(
+            "src/Bad.kt".to_string(),
+            b"fun broken( { }\nfun ok() {}\n".to_vec(),
+        );
+        let wb = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&kt_srcs, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(wb.graph().files["src/Bad.kt"].capability.parse_status, "partial_error");
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_kt_status");
+        let gr = tmp.path().join("gr_kt_status");
+        fs::create_dir_all(&ws).unwrap();
+        let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+        IrCache::persist_workspace_snapshot_for_test(
+            &lay,
+            &compat,
+            &wb,
+            1,
+            "cccccccccccccccccccccccccccccccc",
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        let (hopt, out, _) =
+            IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+                .unwrap();
+        assert_eq!(out, CacheLoadOutcome::Hit);
+        assert_eq!(
+            hopt.unwrap().graph().files["src/Bad.kt"].capability.parse_status,
+            "partial_error"
+        );
+
+        let row = load_single_cached_row(&lay, "src/Bad.kt");
+        let p_b3 = framed_blob_b3(
+            b"PARSED",
+            &row.rel_path,
+            &row.partition,
+            &row.content_blake3,
+            &row.body_fp,
+            &row.file_resolution_fp,
+            &row.resolution_fp,
+            "ok",
+            &row.resolution_completeness,
+            &row.parsed_payload,
+        );
+        let r_b3 = framed_blob_b3(
+            b"RESOLVED",
+            &row.rel_path,
+            &row.partition,
+            &row.content_blake3,
+            &row.body_fp,
+            &row.file_resolution_fp,
+            &row.resolution_fp,
+            "ok",
+            &row.resolution_completeness,
+            &row.resolved_payload,
+        );
+        run_sqlite(
+            &lay.ir_cache_file,
+            "UPDATE cached_files SET parse_status = 'ok', parsed_payload_blake3 = ?, resolved_payload_blake3 = ? WHERE rel_path = ?",
+            &[p_b3, r_b3, "src/Bad.kt".to_string()],
+        );
+        let (h_bad, out_bad, rc_bad) =
+            IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+                .unwrap();
+        assert!(h_bad.is_none());
+        assert_eq!(out_bad, CacheLoadOutcome::CorruptReset);
+        assert!(rc_bad >= 1);
+    }
+
+    // P2D-DEF-013.d: C++ qualified hints (`ns::Svc::run` & leading `::ns::Svc::run`) build & verify anchors.
+    {
+        let resolver = UnifiedSymbolResolver::new();
+        let cpp_v1 = b"namespace ns {\nclass Svc {\npublic:\n  int run() { return 1; }\n};\n}\n";
+        let cpp_v2 = b"namespace ns {\nclass Svc {\npublic:\n  int run() { return 2; }\n};\n}\n";
+        let spec1 = resolver
+            .build_anchor_from_bytes("src/svc.cpp", cpp_v1, Some("ns::Svc::run"))
+            .unwrap();
+        let spec2 = resolver
+            .build_anchor_from_bytes("src/svc.cpp", cpp_v1, Some("::ns::Svc::run"))
+            .unwrap();
+        assert_eq!(spec1.canonical_key, spec2.canonical_key);
+        assert_eq!(spec1.fp_v2_ast, spec2.fp_v2_ast);
+        assert!(
+            spec1
+                .fp_v2_ast
+                .as_deref()
+                .is_some_and(|fp| fp.starts_with("ast-v2:cpp:1:1:"))
+        );
+
+        let verify_unchanged = resolver.verify_anchor_bytes(
+            &AnchorVerifyInput {
+                rel_path: "src/svc.cpp",
+                symbol_name: Some("run"),
+                canonical_key: spec1.canonical_key.as_deref(),
+                signature_hash: spec1.signature_hash.as_deref(),
+                fp_v1_legacy: spec1.fp_v1_legacy.as_deref(),
+                fp_v2_ast: spec1.fp_v2_ast.as_deref(),
+            },
+            cpp_v1,
+        );
+        assert_eq!(verify_unchanged.state, AnchorState::AnchorUnchanged);
+
+        let verify_modified = resolver.verify_anchor_bytes(
+            &AnchorVerifyInput {
+                rel_path: "src/svc.cpp",
+                symbol_name: Some("run"),
+                canonical_key: spec1.canonical_key.as_deref(),
+                signature_hash: spec1.signature_hash.as_deref(),
+                fp_v1_legacy: spec1.fp_v1_legacy.as_deref(),
+                fp_v2_ast: spec1.fp_v2_ast.as_deref(),
+            },
+            cpp_v2,
+        );
+        assert_eq!(verify_modified.state, AnchorState::CodeModifiedSinceSaved);
+    }
+}
+
+#[test]
+fn d2_gap_03_competing_candidates_scope_and_binding_identity() {
+    // TS/JS 007.d1 (unknown wildcard competitor), 020.c (export * as ns), 020.e (aliased factory):
+    {
+        let mut ts_srcs = BTreeMap::new();
+        ts_srcs.insert(
+            "ts/known.ts".to_string(),
+            b"export function kfn() { return 1; }\nexport class Box { ping() {} }\nexport const makeBox = () => new Box();\n".to_vec(),
+        );
+        ts_srcs.insert(
+            "ts/barrel.ts".to_string(),
+            b"export * from './known';\nexport * from './missing_ext';\n".to_vec(),
+        );
+        ts_srcs.insert(
+            "ts/use_barrel.ts".to_string(),
+            b"import { kfn } from './barrel';\nexport const z = kfn();\n".to_vec(),
+        );
+        ts_srcs.insert(
+            "ts/ns_re.ts".to_string(),
+            b"export * as ns from './known';\n".to_vec(),
+        );
+        ts_srcs.insert(
+            "ts/use_fac.ts".to_string(),
+            b"import { makeBox as mb } from './known';\nexport function g() { const b = mb(); b.ping(); }\n".to_vec(),
+        );
+        let ts_wb = TsJsGraphBuilder::build_full_from_map(&ts_srcs).unwrap();
+        let tg = ts_wb.graph();
+        // 007.d1: unresolved external wildcard blocks unambiguous resolution
+        assert!(!tg.edges.iter().any(|e| {
+            e.provenance.site_file == "ts/use_barrel.ts" && e.dst.contains("kfn")
+        }));
+        assert!(tg.unresolved_references.iter().any(|u| {
+            u.file == "ts/use_barrel.ts" && u.reason == UnresolvedRefReason::WildcardSourceUnavailable
+        }));
+        // 020.c: `export * as ns` does not set `has_wildcard_import`
+        assert!(!tg.files["ts/ns_re.ts"].has_wildcard_import);
+        // 020.e: aliased factory `mb()` resolves `b.ping()` to `Box.ping`
+        assert!(tg.edges.iter().any(|e| {
+            e.provenance.site_file == "ts/use_fac.ts"
+                && e.src.contains("::g#")
+                && e.dst.contains("Box.ping")
+        }));
+    }
+
+    // Java 014.b: instance method shadowed by User<T>; static Inner.stat(T) resolves to class T.
+    {
+        let mut j_srcs = BTreeMap::new();
+        j_srcs.insert("java/T.java".to_string(), b"package j;\npublic class T {}\n".to_vec());
+        j_srcs.insert(
+            "java/User.java".to_string(),
+            b"package j;\npublic class User<T> {\n  void inst(T p) { T loc = null; }\n  static class Inner { void stat(T p) { T loc2 = null; } }\n}\n".to_vec(),
+        );
+        let j_wb = JavaGraphBuilder::build_full_from_map(&j_srcs).unwrap();
+        let jg = j_wb.graph();
+        assert!(!jg.edges.iter().any(|e| {
+            e.provenance.site_file == "java/User.java"
+                && e.src.contains("inst")
+                && e.dst == "java/T.java::T#class"
+        }));
+        assert!(jg.edges.iter().any(|e| {
+            e.provenance.site_file == "java/User.java"
+                && e.src.contains("stat")
+                && e.dst == "java/T.java::T#class"
+        }));
+        assert_eq!(jg.files["java/User.java"].capability.analysis_tier, 2);
+    }
+
+    // Rust 017.r1 (inner #![cfg] applies to scope_cfg) & 006.a negative (impl &'a Foo does NOT bind self to Foo).
+    {
+        let mut rs_srcs = BTreeMap::new();
+        rs_srcs.insert(
+            "src/lib.rs".to_string(),
+            b"pub mod outer;\npub struct Foo;\npub trait Tr { fn m(&self); }\nimpl Foo { pub fn ping(&self) {} }\nimpl<'a> Tr for &'a Foo { fn m(&self) { self.ping(); } }\nuse crate::outer::gated::gated_fn;\npub fn call_gated() { gated_fn(); }\n".to_vec(),
+        );
+        rs_srcs.insert("src/outer/mod.rs".to_string(), b"pub mod gated;\n".to_vec());
+        rs_srcs.insert(
+            "src/outer/gated.rs".to_string(),
+            b"#![cfg(feature = \"enabled\")]\npub fn gated_fn() {}\n".to_vec(),
+        );
+        let rs_wb = RustGraphBuilder::build_full_from_map(&rs_srcs).unwrap();
+        let rg = rs_wb.graph();
+        assert!(!rg.edges.iter().any(|e| e.dst.contains("gated_fn")));
+        assert!(rg.unresolved_references.iter().any(|u| {
+            u.file == "src/lib.rs"
+                && u.raw_target == "gated_fn"
+                && u.reason == UnresolvedRefReason::MacroOrCfgUnsupported
+        }));
+        assert!(!rg.edges.iter().any(|e| {
+            e.src.contains("::Tr.m#") && e.dst.contains("Foo.ping")
+        }));
+    }
+
+    // Kotlin 009.b: unambiguous type lookup & WildcardSourceUnavailable propagation.
+    {
+        let mut kt_srcs = BTreeMap::new();
+        kt_srcs.insert("src/main/kotlin/p1/Shared.kt".to_string(), b"package p1\ninterface Shared\n".to_vec());
+        kt_srcs.insert("src/main/kotlin/p2/Shared.kt".to_string(), b"package p2\ninterface Shared\n".to_vec());
+        kt_srcs.insert(
+            "src/main/kotlin/use/UseAmb.kt".to_string(),
+            b"package u\nimport p1.*\nimport p2.*\ninterface Sub : Shared\n".to_vec(),
+        );
+        kt_srcs.insert(
+            "src/main/kotlin/use/UseWild.kt".to_string(),
+            b"package u2\nimport ext_missing.*\nfun useWild() { mystery() }\n".to_vec(),
+        );
+        let kt_wb = KotlinGraphBuilder::build_from_sources(&kt_srcs);
+        let kg = kt_wb.graph();
+        assert!(!kg.edges.iter().any(|e| {
+            e.provenance.site_file == "src/main/kotlin/use/UseAmb.kt" && e.dst.contains("Shared#")
+        }));
+        assert!(kg.unresolved_references.iter().any(|u| {
+            u.file == "src/main/kotlin/use/UseAmb.kt"
+                && u.raw_target == "Shared"
+                && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+        }));
+        assert!(kg.unresolved_references.iter().any(|u| {
+            u.file == "src/main/kotlin/use/UseWild.kt"
+                && u.raw_target == "mystery"
+                && u.reason == UnresolvedRefReason::WildcardSourceUnavailable
+        }));
+    }
+
+    // C++ 018.cpp_odr (SymbolNotFoundInModule vs AmbiguousTarget) & 002.b (Error/Unavailable caps).
+    {
+        let mut cpp_srcs = BTreeMap::new();
+        cpp_srcs.insert(
+            "s.hpp".to_string(),
+            b"struct S { static void missing_def(); static void dup_def(); };\n".to_vec(),
+        );
+        cpp_srcs.insert(
+            "tu1.cpp".to_string(),
+            b"#include \"s.hpp\"\nvoid S::dup_def() {}\nvoid run() { S::missing_def(); S::dup_def(); }\n".to_vec(),
+        );
+        cpp_srcs.insert(
+            "tu2.cpp".to_string(),
+            b"#include \"s.hpp\"\nvoid S::dup_def() {}\n".to_vec(),
+        );
+        let cb = CppGraphBuilder::build_from_sources(&cpp_srcs);
+        let cg = cb.graph();
+        assert!(cg.unresolved_references.iter().any(|u| {
+            u.file == "tu1.cpp"
+                && u.raw_target.contains("missing_def")
+                && u.reason == UnresolvedRefReason::SymbolNotFoundInModule
+        }));
+        assert!(cg.unresolved_references.iter().any(|u| {
+            u.file == "tu1.cpp"
+                && u.raw_target.contains("dup_def")
+                && matches!(u.reason, UnresolvedRefReason::AmbiguousTarget { .. })
+        }));
+    }
+
+    // Python 008.b (__init__.py precedence), 008.c (SelfAttrBinding scoping), 008.e (same-line aliases),
+    // 019.a (declaration-order rebinding), 019.c (same-line multi-function byte spans):
+    {
+        let mut py_srcs = BTreeMap::new();
+        py_srcs.insert(
+            "pkg2/__init__.py".to_string(),
+            b"def winner():\n    return 1\n".to_vec(),
+        );
+        py_srcs.insert(
+            "pkg2.py".to_string(),
+            b"def loser():\n    return 2\n".to_vec(),
+        );
+        py_srcs.insert(
+            "use_py.py".to_string(),
+            b"from pkg2 import winner\n\ndef target_a():\n    return 1\n\ndef target_b():\n    return 2\n\nclass A:\n    def m(self):\n        return 10\n\nclass B:\n    def m(self):\n        return 20\n\nclass Host1:\n    def __init__(self):\n        self.item = A()\n    def go1(self):\n        return self.item.m()\n\nclass Host2:\n    def __init__(self):\n        self.item = B()\n    def go2(self):\n        return self.item.m()\n\ndef rebind_test():\n    return 0\nrebind_test = target_b\n\ndef f_line(): return target_a()\ndef g_line(): return target_b()\n\ndef driver():\n    a = target_a; b = target_b\n    return winner() + a() + b() + rebind_test() + f_line() + g_line()\n".to_vec(),
+        );
+        let py_wb = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&py_srcs, &BTreeMap::new())
+            .unwrap();
+        let pg = py_wb.graph();
+
+        // 008.b: pkg2/__init__.py wins over pkg2.py
+        assert!(pg.edges.iter().any(|e| {
+            e.provenance.site_file == "use_py.py"
+                && e.dst == "pkg2/__init__.py::winner#function"
+        }));
+        // 008.c: Host1.go1 -> A.m (NOT B.m) and Host2.go2 -> B.m (NOT A.m)
+        assert!(pg.edges.iter().any(|e| {
+            e.src.contains("Host1.go1") && e.dst.contains("A.m")
+        }));
+        assert!(!pg.edges.iter().any(|e| {
+            e.src.contains("Host1.go1") && e.dst.contains("B.m")
+        }));
+        assert!(pg.edges.iter().any(|e| {
+            e.src.contains("Host2.go2") && e.dst.contains("B.m")
+        }));
+        // 008.e + 019.a + 019.c: aliases, declaration-order rebind, and same-line multi-function scopes
+        assert!(pg.edges.iter().any(|e| e.src.contains("driver") && e.dst.contains("target_a")));
+        assert!(pg.edges.iter().any(|e| e.src.contains("driver") && e.dst.contains("target_b")));
+        assert!(pg.edges.iter().any(|e| e.src.contains("f_line") && e.dst.contains("target_a")));
+        assert!(pg.edges.iter().any(|e| e.src.contains("g_line") && e.dst.contains("target_b")));
+
+        // SQLite hydration preserves SelfAttrBinding scope_id/byte_offset parity.
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_py_gaps");
+        let gr = tmp.path().join("gr_py_gaps");
+        fs::create_dir_all(&ws).unwrap();
+        let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+        IrCache::persist_workspace_snapshot_for_test(
+            &lay,
+            &compat,
+            &py_wb,
+            1,
+            "dddddddddddddddddddddddddddddddd",
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        let (hopt, out, _) =
+            IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+                .unwrap();
+        assert_eq!(out, CacheLoadOutcome::Hit);
+        assert_eq!(hopt.unwrap().graph(), pg);
+    }
+
+    // P2D-DEF-013.a: Public incremental apply_changes across delete + stability downgrade preserves
+    // GraphIr invariants and exact cold/live parity.
+    {
+        let mut ws_srcs = BTreeMap::new();
+        ws_srcs.insert(
+            "ts/prov.ts".to_string(),
+            b"export function expFn() { return 1; }\n".to_vec(),
+        );
+        ws_srcs.insert(
+            "ts/cons.ts".to_string(),
+            b"import { expFn } from './prov';\nexport function c() { return expFn(); }\n".to_vec(),
+        );
+        let mut live =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ws_srcs, &BTreeMap::new())
+                .unwrap();
+
+        // 1) Downgrade expFn from DurableCanonical to SnapshotOrdinalOnly (duplicate decl) while cons.ts is untouched:
+        let dup_prov = b"export function expFn() { return 1; }\nexport function expFn() { return 2; }\n".to_vec();
+        let mut upd1 = BTreeMap::new();
+        upd1.insert("ts/prov.ts".to_string(), dup_prov.clone());
+        ws_srcs.insert("ts/prov.ts".to_string(), dup_prov);
+        live.apply_changes(&upd1, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let cold1 =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ws_srcs, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(live.graph(), cold1.graph());
+        assert!(live.graph().validate_invariants().is_ok());
+
+        // 2) Delete expFn completely while cons.ts is untouched:
+        let empty_prov = b"export const other = 1;\n".to_vec();
+        let mut upd2 = BTreeMap::new();
+        upd2.insert("ts/prov.ts".to_string(), empty_prov.clone());
+        ws_srcs.insert("ts/prov.ts".to_string(), empty_prov);
+        live.apply_changes(&upd2, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        let cold2 =
+            WorkspaceGraphBuilder::build_full_from_map_with_manifests(&ws_srcs, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(live.graph(), cold2.graph());
+        assert!(live.graph().validate_invariants().is_ok());
+    }
 }

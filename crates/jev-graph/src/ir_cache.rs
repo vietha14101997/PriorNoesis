@@ -1320,7 +1320,7 @@ impl IrCache {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(crate) fn reset_after_failure(
+    fn reset_after_failure(
         layout: &GraphWorktreeLayout,
         guard: &WorktreeCacheBuildGuard<'_>,
         expected_db_dev_ino: Option<(u64, u64)>,
