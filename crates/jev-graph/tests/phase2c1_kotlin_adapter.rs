@@ -2179,6 +2179,355 @@ mod kt_enabled {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum M10StagedCheck {
+        M10aProvUpdatedAndTainted,
+        M10bKotlinPartitionCreated,
+    }
+
+    struct M10RollbackSpec<'a> {
+        tag: &'static str,
+        expect_fast_delta: bool,
+        pre_disk: &'a BTreeMap<String, Vec<u8>>,
+        pre_sources: &'a BTreeMap<String, Vec<u8>>,
+        pre_inv: &'a KotlinPhysicalInventory,
+        upd_sources: &'a BTreeMap<String, Vec<u8>>,
+        next_inv: &'a KotlinPhysicalInventory,
+        exp_pre_edges: &'a [ExpEdge],
+        exp_pre_unres: &'a [ExpUnres],
+        staged_check: M10StagedCheck,
+    }
+
+    fn per_file_resolution_fps(
+        g: &jev_graph::GraphIr,
+    ) -> BTreeMap<String, (String, String, String, String)> {
+        g.files
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    (
+                        v.content_blake3.clone(),
+                        v.body_fp.clone(),
+                        v.resolution_fp.clone(),
+                        format!("{:?}", v.resolution_completeness),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_full_transactional_state_equal(
+        label: &str,
+        actual: &WorkspaceGraphBuilder,
+        expected: &WorkspaceGraphBuilder,
+        expected_inv_tuple: (&KotlinPhysicalInventory, bool, bool),
+        failures: &mut Vec<String>,
+    ) {
+        if actual.graph() != expected.graph() {
+            failures.push(format!("{label}: GraphIr mismatch after rollback"));
+        }
+        if actual.kotlin_inventory_state_for_test() != expected_inv_tuple {
+            failures.push(format!(
+                "{label}: kotlin_inventory_state mismatch: actual={:?} expected={expected_inv_tuple:?}",
+                actual.kotlin_inventory_state_for_test()
+            ));
+        }
+        if actual.cached_file_digests_for_test() != expected.cached_file_digests_for_test() {
+            failures.push(format!("{label}: cached_file_digests mismatch after rollback"));
+        }
+        if actual.manifests_for_test() != expected.manifests_for_test() {
+            failures.push(format!("{label}: manifests mismatch after rollback"));
+        }
+        if actual.graph().dependencies != expected.graph().dependencies {
+            failures.push(format!("{label}: dependencies mismatch after rollback"));
+        }
+        if actual.graph().dependencies.unresolved_module_waiters
+            != expected.graph().dependencies.unresolved_module_waiters
+        {
+            failures.push(format!("{label}: unresolved_module_waiters mismatch after rollback"));
+        }
+        if per_file_resolution_fps(actual.graph()) != per_file_resolution_fps(expected.graph()) {
+            failures.push(format!("{label}: per-file resolution/body fingerprints mismatch after rollback"));
+        }
+    }
+
+    fn verify_m10_rollback_5_modes(spec: &M10RollbackSpec<'_>, failures: &mut Vec<String>) {
+        let tag = spec.tag;
+
+        // Mode 1: Independent cold pre-state (Map + Dir equivalence)
+        let ws_cold_pre = WorkspaceGraphBuilder::build_full_from_map_with_kotlin_inventory_for_test(
+            spec.pre_sources,
+            &BTreeMap::new(),
+            spec.pre_inv,
+        )
+        .unwrap();
+        let tmp_pre_dir = TempDir::new().unwrap();
+        let ws_dir_pre_path = tmp_pre_dir.path().join("ws_pre");
+        fs::create_dir_all(&ws_dir_pre_path).unwrap();
+        write_disk_files(&ws_dir_pre_path, spec.pre_disk);
+        let ws_dir_pre = WorkspaceGraphBuilder::build_full_from_dir(&ws_dir_pre_path).unwrap();
+        assert_full_transactional_state_equal(
+            &format!("{tag}/Mode1_Dir_vs_Map_pre"),
+            &ws_dir_pre,
+            &ws_cold_pre,
+            (spec.pre_inv, true, spec.expect_fast_delta),
+            failures,
+        );
+        collect_graph_oracles(
+            tag,
+            ws_cold_pre.graph(),
+            &[],
+            false,
+            spec.exp_pre_edges,
+            spec.exp_pre_unres,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            failures,
+        );
+
+        // Mode 5: Independent fresh-cold reconstruction of the unchanged pre-state (Map + Dir)
+        let ws_cold_post = WorkspaceGraphBuilder::build_full_from_map_with_kotlin_inventory_for_test(
+            spec.pre_sources,
+            &BTreeMap::new(),
+            spec.pre_inv,
+        )
+        .unwrap();
+        let tmp_post_dir = TempDir::new().unwrap();
+        let ws_dir_post_path = tmp_post_dir.path().join("ws_post");
+        fs::create_dir_all(&ws_dir_post_path).unwrap();
+        write_disk_files(&ws_dir_post_path, spec.pre_disk);
+        let ws_dir_post = WorkspaceGraphBuilder::build_full_from_dir(&ws_dir_post_path).unwrap();
+        assert_full_transactional_state_equal(
+            &format!("{tag}/Mode5_Dir_vs_Map_post"),
+            &ws_dir_post,
+            &ws_cold_post,
+            (spec.pre_inv, true, spec.expect_fast_delta),
+            failures,
+        );
+
+        let check_staged = |merged: &jev_graph::GraphIr| -> bool {
+            match spec.staged_check {
+                M10StagedCheck::M10aProvUpdatedAndTainted => {
+                    let orig_b3 = ws_cold_pre
+                        .graph()
+                        .files
+                        .get("src/main/kotlin/p/Prov.kt")
+                        .map(|f| f.content_blake3.as_str());
+                    let next_b3 = merged
+                        .files
+                        .get("src/main/kotlin/p/Prov.kt")
+                        .map(|f| f.content_blake3.as_str());
+                    orig_b3 != next_b3 && merged.edges.is_empty()
+                }
+                M10StagedCheck::M10bKotlinPartitionCreated => {
+                    merged.files.contains_key("src/main/kotlin/p/App.kt")
+                        && merged.files.contains_key("src/main/kotlin/p/Prov.kt")
+                }
+            }
+        };
+
+        // Mode 2: Live transactional rollback on freshly constructed builder (no clone substitution)
+        let mut ws_live = WorkspaceGraphBuilder::build_full_from_map_with_kotlin_inventory_for_test(
+            spec.pre_sources,
+            &BTreeMap::new(),
+            spec.pre_inv,
+        )
+        .unwrap();
+        let mut live_saw_staged = false;
+        reset_kotlin_thread_parse_stats();
+        let live_err = ws_live
+            .apply_changes_with_kotlin_inventory_and_post_check_for_test(
+                spec.upd_sources,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                Some(spec.next_inv),
+                |merged| {
+                    live_saw_staged = check_staged(merged);
+                    Err(IrInvariantError::DanglingEdgeSource {
+                        src: format!("{tag}_live_forced_rollback"),
+                    })
+                },
+            )
+            .unwrap_err();
+        let live_parses = kotlin_thread_parse_stats().file_parse_calls;
+        if !matches!(live_err, IrInvariantError::DanglingEdgeSource { .. }) {
+            failures.push(format!("{tag}/Mode2: expected DanglingEdgeSource, got {live_err:?}"));
+        }
+        if !live_saw_staged {
+            failures.push(format!("{tag}/Mode2: staged merged graph did not reflect attempted mutation"));
+        }
+        if ws_live.last_fast_delta_post_check_rollback_for_test() != spec.expect_fast_delta {
+            failures.push(format!(
+                "{tag}/Mode2: expected fast_delta_rollback={}, got {}",
+                spec.expect_fast_delta,
+                ws_live.last_fast_delta_post_check_rollback_for_test()
+            ));
+        }
+        if spec.expect_fast_delta && live_parses != 1 {
+            failures.push(format!("{tag}/Mode2: M10a expected 1 parse (0 consumer reparses), got {live_parses}"));
+        }
+        assert_full_transactional_state_equal(
+            &format!("{tag}/Mode2_LiveRollback_vs_Mode5"),
+            &ws_live,
+            &ws_cold_post,
+            (spec.pre_inv, true, spec.expect_fast_delta),
+            failures,
+        );
+
+        // Mode 3: Persist actual SQLite pre-state, reopen & hydrate through production APIs (Hit & 0 parses)
+        let tmp_db = TempDir::new().unwrap();
+        let graphs_dir = tmp_db.path().join("graphs");
+        let layout = GraphPublisher::layout_for_worktree(&ws_dir_pre_path, &graphs_dir).unwrap();
+        let compat_key = IrCacheCompatKey::current_for_worktree(
+            layout.worktree_id.clone(),
+            enabled_implemented_langs_mask(),
+            RESOLUTION_PROFILE_ID_V1,
+        );
+        let write_sts = IrCache::persist_workspace_snapshot_for_test(
+            &layout,
+            &compat_key,
+            &ws_cold_pre,
+            1,
+            "00000000000000000000000000000000",
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        if write_sts != CacheWriteStatus::Written {
+            failures.push(format!("{tag}/Mode3: expected CacheWriteStatus::Written, got {write_sts:?}"));
+        }
+        let snap_v2_before = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            db.load_snapshot_v2().unwrap().unwrap()
+        };
+
+        reset_kotlin_thread_parse_stats();
+        let (hyd_opt, hyd_outcome, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(
+            &layout,
+            &compat_key,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        let hyd_parses = kotlin_thread_parse_stats().file_parse_calls;
+        if hyd_outcome != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_parses != 0 {
+            failures.push(format!(
+                "{tag}/Mode3: expected Hit, 0 resets, 0 parses; got {hyd_outcome:?}, resets={hyd_resets}, parses={hyd_parses}"
+            ));
+        }
+        let mut ws_hyd = match hyd_opt {
+            Some(b) => b,
+            None => {
+                failures.push(format!("{tag}/Mode3: load_and_hydrate returned None"));
+                return;
+            }
+        };
+        let empty_kt_inv = KotlinPhysicalInventory::default();
+        let expected_hyd_inv_tuple: (&KotlinPhysicalInventory, bool, bool) = if spec.expect_fast_delta {
+            (spec.pre_inv, true, true)
+        } else {
+            (&empty_kt_inv, false, false)
+        };
+        assert_full_transactional_state_equal(
+            &format!("{tag}/Mode3_Hydrated_pre"),
+            &ws_hyd,
+            &ws_cold_pre,
+            expected_hyd_inv_tuple,
+            failures,
+        );
+
+        // Mode 4: Hydrated rollback on actual SQLite-hydrated builder
+        if !expected_hyd_inv_tuple.1 {
+            let err_unk = ws_hyd
+                .apply_changes_with_kotlin_inventory_for_test(
+                    spec.upd_sources,
+                    &BTreeSet::new(),
+                    &BTreeMap::new(),
+                    &BTreeSet::new(),
+                    None,
+                )
+                .unwrap_err();
+            if !matches!(err_unk, IrInvariantError::DanglingEdgeSource { .. }) {
+                failures.push(format!("{tag}/Mode4: unknown empty hydration expected fail-closed DanglingEdgeSource, got {err_unk:?}"));
+            }
+        }
+        let mut hyd_saw_staged = false;
+        reset_kotlin_thread_parse_stats();
+        let hyd_err = ws_hyd
+            .apply_changes_with_kotlin_inventory_and_post_check_for_test(
+                spec.upd_sources,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                Some(spec.next_inv),
+                |merged| {
+                    hyd_saw_staged = check_staged(merged);
+                    Err(IrInvariantError::DanglingEdgeSource {
+                        src: format!("{tag}_hydrated_forced_rollback"),
+                    })
+                },
+            )
+            .unwrap_err();
+        let hyd_mut_parses = kotlin_thread_parse_stats().file_parse_calls;
+        if !matches!(hyd_err, IrInvariantError::DanglingEdgeSource { .. }) {
+            failures.push(format!("{tag}/Mode4: expected DanglingEdgeSource, got {hyd_err:?}"));
+        }
+        if !hyd_saw_staged {
+            failures.push(format!("{tag}/Mode4: staged merged graph did not reflect attempted mutation"));
+        }
+        if ws_hyd.last_fast_delta_post_check_rollback_for_test() != spec.expect_fast_delta {
+            failures.push(format!(
+                "{tag}/Mode4: expected fast_delta_rollback={}, got {}",
+                spec.expect_fast_delta,
+                ws_hyd.last_fast_delta_post_check_rollback_for_test()
+            ));
+        }
+        if spec.expect_fast_delta && hyd_mut_parses != 1 {
+            failures.push(format!("{tag}/Mode4: M10a expected 1 parse (0 consumer reparses), got {hyd_mut_parses}"));
+        }
+        assert_full_transactional_state_equal(
+            &format!("{tag}/Mode4_HydratedRollback_vs_Mode5"),
+            &ws_hyd,
+            &ws_cold_post,
+            expected_hyd_inv_tuple,
+            failures,
+        );
+
+        // Verify persisted SQLite snapshot state remains completely unchanged and re-hydrates Hit + 0 parses
+        let snap_v2_after = {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+                .unwrap()
+                .unwrap();
+            db.load_snapshot_v2().unwrap().unwrap()
+        };
+        if snap_v2_after != snap_v2_before {
+            failures.push(format!("{tag}/Mode4: persisted SQLite snapshot mutated after failed delta rollback"));
+        }
+        reset_kotlin_thread_parse_stats();
+        let (rehyd_opt, rehyd_out, rehyd_resets) = IrCache::load_and_hydrate_workspace_for_test(
+            &layout,
+            &compat_key,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        if rehyd_out != CacheLoadOutcome::Hit
+            || rehyd_resets != 0
+            || kotlin_thread_parse_stats().file_parse_calls != 0
+            || rehyd_opt.as_ref().map(WorkspaceGraphBuilder::graph) != Some(ws_cold_post.graph())
+        {
+            failures.push(format!("{tag}/Mode4: SQLite rehydration after rollback failed: {rehyd_out:?} resets={rehyd_resets}"));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn verify_5_mode_transition(
         tag: &str,
@@ -4289,87 +4638,65 @@ mod kt_enabled {
                 );
             }
         }
-        // M10a fast-delta rollback & M10b full-merge partition creation rollback
+        // M10a fast-delta rollback & M10b full-merge partition creation rollback (5-mode + SQLite hydrated)
         {
+            let mut m10a_all_disk: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            m10a_all_disk.insert("src/main/kotlin/p/App.kt".to_string(), "package p\nfun main() {\n    ping()\n}\n".as_bytes().to_vec());
+            m10a_all_disk.insert("src/main/kotlin/p/Prov.kt".to_string(), "package p\nfun ping() {}\n".as_bytes().to_vec());
             let mut m10a_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
             m10a_sources.insert("src/main/kotlin/p/App.kt".to_string(), "package p\nfun main() {\n    ping()\n}\n".as_bytes().to_vec());
             m10a_sources.insert("src/main/kotlin/p/Prov.kt".to_string(), "package p\nfun ping() {}\n".as_bytes().to_vec());
             let m10a_inv = KotlinPhysicalInventory::default();
-            let mut ws10a = WorkspaceGraphBuilder::build_full_from_map_with_kotlin_inventory_for_test(&m10a_sources, &BTreeMap::new(), &m10a_inv).unwrap();
-            let snap_g10a = ws10a.graph().clone();
-            let snap_man10a = ws10a.manifests_for_test().clone();
-            let (inv10a_b, known10a_b, part10a_b) = { let (i, k, p) = ws10a.kotlin_inventory_state_for_test(); (i.clone(), k, p) };
             let mut upd10a = BTreeMap::new();
             upd10a.insert("src/main/kotlin/p/Prov.kt".to_string(), "package p\ninternal fun ping() {}\n".as_bytes().to_vec());
             let mut next_inv10a = m10a_inv.clone();
             next_inv10a.colocated_java_paths.insert("src/main/java/p/Peer.java".to_string());
-            let err10a = ws10a
-                .apply_changes_with_kotlin_inventory_and_post_check_for_test(
-                    &upd10a,
-                    &BTreeSet::new(),
-                    &BTreeMap::new(),
-                    &BTreeSet::new(),
-                    Some(&next_inv10a),
-                    |_| Err(IrInvariantError::DanglingEdgeSource { src: "m10a_forced_rollback".to_string() }),
-                )
-                .unwrap_err();
-            if !matches!(err10a, IrInvariantError::DanglingEdgeSource { .. }) {
-                failures.push(format!("M10a: expected DanglingEdgeSource, got {err10a:?}"));
-            }
-            if !ws10a.last_fast_delta_post_check_rollback_for_test() {
-                failures.push("M10a: expected fast_delta PostCheckRollback outcome".to_string());
-            }
-            if ws10a.graph() != &snap_g10a || ws10a.manifests_for_test() != &snap_man10a {
-                failures.push("M10a: graph or manifests were not rolled back atomically".to_string());
-            }
-            {
-                let (i, k, p) = ws10a.kotlin_inventory_state_for_test();
-                if i != &inv10a_b || k != known10a_b || p != part10a_b {
-                    failures.push("M10a: kotlin inventory/known/partition state was not rolled back".to_string());
-                }
-            }
-
+            verify_m10_rollback_5_modes(
+                &M10RollbackSpec {
+                    tag: "M10a",
+                    expect_fast_delta: true,
+                    pre_disk: &m10a_all_disk,
+                    pre_sources: &m10a_sources,
+                    pre_inv: &m10a_inv,
+                    upd_sources: &upd10a,
+                    next_inv: &next_inv10a,
+                    exp_pre_edges: &[ExpEdge { src: "src/main/kotlin/p/App.kt::main#function#4346a6c95410169c", dst: "src/main/kotlin/p/Prov.kt::ping#function#4346a6c95410169c", rel: "Calls", conf: "Extracted", provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "src/main/kotlin/p/App.kt", line: 3 }],
+                    exp_pre_unres: &[],
+                    staged_check: M10StagedCheck::M10aProvUpdatedAndTainted,
+                },
+                &mut failures,
+            );
+            let mut m10b_all_disk: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            m10b_all_disk.insert("src/main/java/p/Peer.java".to_string(), "package p; class Peer {}\n".as_bytes().to_vec());
+            m10b_all_disk.insert("src/main/kotlin/p/Bad.kt".to_string(), vec![0xef, 0xbb, 0xbf, 0x70, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x20, 0x70, 0x0a]);
             let mut m10b_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
             m10b_sources.insert("src/main/java/p/Peer.java".to_string(), "package p; class Peer {}\n".as_bytes().to_vec());
             let mut m10b_inv = KotlinPhysicalInventory::default();
             m10b_inv.rejected_kt_paths.insert("src/main/kotlin/p/Bad.kt".to_string());
             m10b_inv.colocated_java_paths.insert("src/main/java/p/Peer.java".to_string());
-            let mut ws10b = WorkspaceGraphBuilder::build_full_from_map_with_kotlin_inventory_for_test(&m10b_sources, &BTreeMap::new(), &m10b_inv).unwrap();
-            let snap_g10b = ws10b.graph().clone();
-            let snap_man10b = ws10b.manifests_for_test().clone();
-            let (inv10b_b, known10b_b, part10b_b) = { let (i, k, p) = ws10b.kotlin_inventory_state_for_test(); (i.clone(), k, p) };
-            assert!(!part10b_b, "M10b pre-state must start with slots[Kotlin]=None");
             let mut upd10b = BTreeMap::new();
             upd10b.insert("src/main/kotlin/p/App.kt".to_string(), "package p\nfun main() {\n    ping()\n}\n".as_bytes().to_vec());
             upd10b.insert("src/main/kotlin/p/Prov.kt".to_string(), "package p\nfun ping() {}\n".as_bytes().to_vec());
             let mut next_inv10b = KotlinPhysicalInventory::default();
             next_inv10b.colocated_java_paths.insert("src/main/java/p/Peer.java".to_string());
-            let err10b = ws10b
-                .apply_changes_with_kotlin_inventory_and_post_check_for_test(
-                    &upd10b,
-                    &BTreeSet::new(),
-                    &BTreeMap::new(),
-                    &BTreeSet::new(),
-                    Some(&next_inv10b),
-                    |_| Err(IrInvariantError::DanglingEdgeSource { src: "m10b_forced_rollback".to_string() }),
-                )
-                .unwrap_err();
-            if !matches!(err10b, IrInvariantError::DanglingEdgeSource { .. }) {
-                failures.push(format!("M10b: expected DanglingEdgeSource, got {err10b:?}"));
-            }
-            if ws10b.graph() != &snap_g10b || ws10b.manifests_for_test() != &snap_man10b {
-                failures.push("M10b: graph or manifests were not rolled back atomically".to_string());
-            }
-            {
-                let (i, k, p) = ws10b.kotlin_inventory_state_for_test();
-                if i != &inv10b_b || k != known10b_b || p != part10b_b || p {
-                    failures.push(format!("M10b: partition/inventory rollback failed: inv={i:?} known={k} has_part={p}"));
-                }
-            }
+            verify_m10_rollback_5_modes(
+                &M10RollbackSpec {
+                    tag: "M10b",
+                    expect_fast_delta: false,
+                    pre_disk: &m10b_all_disk,
+                    pre_sources: &m10b_sources,
+                    pre_inv: &m10b_inv,
+                    upd_sources: &upd10b,
+                    next_inv: &next_inv10b,
+                    exp_pre_edges: &[],
+                    exp_pre_unres: &[],
+                    staged_check: M10StagedCheck::M10bKotlinPartitionCreated,
+                },
+                &mut failures,
+            );
         }
         assert!(failures.is_empty(), "KT-C M1..M12 failed ({}):\n{}", failures.len(), failures.join("\n"));
     }
-
     #[test]
     fn p2c1_kotlin_pub_01_to_05_lifecycle_and_tamper() {
         let mut failures: Vec<String> = Vec::new();
@@ -4788,6 +5115,11 @@ mod kt_enabled {
     #[cfg(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs", feature = "lang-kotlin"))]
     #[test]
     fn p2c1_kotlin_pub_06_all_10_historical_languages() {
+        use jev_graph::CommunityPolicy;
+        use jev_graph::bash_lang::{bash_thread_parse_stats, reset_bash_thread_parse_stats};
+        use jev_graph::c_lang::{c_thread_parse_stats, reset_c_thread_parse_stats};
+        use jev_graph::cpp_lang::{cpp_thread_parse_stats, reset_cpp_thread_parse_stats};
+        use jev_graph::csharp_lang::{csharp_thread_parse_stats, reset_csharp_thread_parse_stats};
         let mut failures: Vec<String> = Vec::new();
         // python
         {
@@ -4796,28 +5128,32 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["app.py", "svc.py"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("app.py");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "from svc import helper\n\ndef run():\n    return helper()\n".as_bytes()).unwrap();
+            let bytes_src = "from svc import helper\n\ndef run():\n    return helper()\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("app.py".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let fp = ws.join("svc.py");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "def helper():\n    return 1\n".as_bytes()).unwrap();
+            let bytes_src = "def helper():\n    return 1\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("svc.py".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/python: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/python: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/python: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -4862,6 +5198,34 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/python: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/python: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/python: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/python: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/python: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "app.py::run#function" && e.dst == "svc.py::helper#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 4).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/python: hydrated graph expected 1 edge @L4, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/python: expected Published gen 1, got {other:?}")),
             }
@@ -4873,28 +5237,32 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["app.ts", "svc.ts"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("app.ts");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "import { helper } from './svc';\nexport function run(): number { return helper(); }\n".as_bytes()).unwrap();
+            let bytes_src = "import { helper } from './svc';\nexport function run(): number { return helper(); }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("app.ts".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let fp = ws.join("svc.ts");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "export function helper(): number { return 1; }\n".as_bytes()).unwrap();
+            let bytes_src = "export function helper(): number { return 1; }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("svc.ts".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/typescript: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/typescript: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/typescript: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -4939,6 +5307,34 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/typescript: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/typescript: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/typescript: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/typescript: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/typescript: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "app.ts::run#function" && e.dst == "svc.ts::helper#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 2).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/typescript: hydrated graph expected 1 edge @L2, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/typescript: expected Published gen 1, got {other:?}")),
             }
@@ -4950,28 +5346,32 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["app.js", "svc.js"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("app.js");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "import { helper } from './svc.js';\nexport function run() { return helper(); }\n".as_bytes()).unwrap();
+            let bytes_src = "import { helper } from './svc.js';\nexport function run() { return helper(); }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("app.js".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let fp = ws.join("svc.js");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "export function helper() { return 1; }\n".as_bytes()).unwrap();
+            let bytes_src = "export function helper() { return 1; }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("svc.js".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/javascript: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/javascript: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/javascript: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5016,6 +5416,34 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/javascript: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/javascript: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/javascript: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/javascript: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/javascript: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "app.js::run#function" && e.dst == "svc.js::helper#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 2).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/javascript: hydrated graph expected 1 edge @L2, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/javascript: expected Published gen 1, got {other:?}")),
             }
@@ -5027,28 +5455,32 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["src/lib.rs", "src/svc.rs"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("src/lib.rs");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "mod svc;\nuse svc::helper;\npub fn run() -> i32 { helper() }\n".as_bytes()).unwrap();
+            let bytes_src = "mod svc;\nuse svc::helper;\npub fn run() -> i32 { helper() }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("src/lib.rs".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let fp = ws.join("src/svc.rs");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "pub fn helper() -> i32 { 1 }\n".as_bytes()).unwrap();
+            let bytes_src = "pub fn helper() -> i32 { 1 }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("src/svc.rs".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/rust: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/rust: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/rust: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5093,6 +5525,34 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/rust: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/rust: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/rust: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/rust: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/rust: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "src/lib.rs::run#function" && e.dst == "src/svc.rs::helper#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 3).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/rust: hydrated graph expected 1 edge @L3, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/rust: expected Published gen 1, got {other:?}")),
             }
@@ -5104,28 +5564,31 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["go.mod", "main.go"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("go.mod");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "module example.com/app\ngo 1.21\n".as_bytes()).unwrap();
+            let bytes_src = "module example.com/app\ngo 1.21\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
             let fp = ws.join("main.go");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "package main\nfunc helper() int { return 1 }\nfunc run() int { return helper() }\n".as_bytes()).unwrap();
+            let bytes_src = "package main\nfunc helper() int { return 1 }\nfunc run() int { return helper() }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("main.go".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/go: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/go: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/go: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5170,6 +5633,34 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/go: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/go: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/go: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/go: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/go: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "main.go::run#function" && e.dst == "main.go::helper#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 3).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/go: hydrated graph expected 1 edge @L3, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/go: expected Published gen 1, got {other:?}")),
             }
@@ -5181,25 +5672,27 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["App.java"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("App.java");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "package app;\npublic class App {\n    static int helper() { return 1; }\n    static int run() { return helper(); }\n}\n".as_bytes()).unwrap();
+            let bytes_src = "package app;\npublic class App {\n    static int helper() { return 1; }\n    static int run() { return helper(); }\n}\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("App.java".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/java: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/java: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/java: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5244,6 +5737,34 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/java: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/java: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/java: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/java: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/java: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "App.java::App.run#method#4346a6c95410169c" && e.dst == "App.java::App.helper#method#4346a6c95410169c" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 4).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/java: hydrated graph expected 1 edge @L4, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/java: expected Published gen 1, got {other:?}")),
             }
@@ -5255,25 +5776,27 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["App.cs"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("App.cs");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "namespace App {\n    public class Svc {\n        public static int Helper() { return 1; }\n        public static int Run() { return Helper(); }\n    }\n}\n".as_bytes()).unwrap();
+            let bytes_src = "namespace App {\n    public class Svc {\n        public static int Helper() { return 1; }\n        public static int Run() { return Helper(); }\n    }\n}\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("App.cs".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/csharp: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/csharp: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/csharp: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5318,6 +5841,38 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/csharp: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    reset_csharp_thread_parse_stats();
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if csharp_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/csharp: ForceRecompute hydrated publish parsed source".to_string()); }
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/csharp: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/csharp: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    reset_csharp_thread_parse_stats();
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if csharp_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/csharp: direct SQLite hydration parsed source".to_string()); }
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/csharp: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/csharp: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "App.cs::App.Svc.Run#method#63eb37c69147b32f" && e.dst == "App.cs::App.Svc.Helper#method#63eb37c69147b32f" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 4).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/csharp: hydrated graph expected 1 edge @L4, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/csharp: expected Published gen 1, got {other:?}")),
             }
@@ -5329,25 +5884,27 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["main.sh"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("main.sh");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "#!/usr/bin/env bash\nhelper() { echo ok; }\nrun() { helper; }\n".as_bytes()).unwrap();
+            let bytes_src = "#!/usr/bin/env bash\nhelper() { echo ok; }\nrun() { helper; }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("main.sh".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/bash: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/bash: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/bash: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5392,6 +5949,38 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/bash: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    reset_bash_thread_parse_stats();
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if bash_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/bash: ForceRecompute hydrated publish parsed source".to_string()); }
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/bash: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/bash: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    reset_bash_thread_parse_stats();
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if bash_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/bash: direct SQLite hydration parsed source".to_string()); }
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/bash: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/bash: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "main.sh::run#function" && e.dst == "main.sh::helper#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 3).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/bash: hydrated graph expected 1 edge @L3, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/bash: expected Published gen 1, got {other:?}")),
             }
@@ -5403,28 +5992,32 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["api.h", "main.c"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("api.h");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "int svc(int x);\n".as_bytes()).unwrap();
+            let bytes_src = "int svc(int x);\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("api.h".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let fp = ws.join("main.c");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "#include \"api.h\"\nint svc(int x) { return x; }\nint run(void) { return svc(1); }\n".as_bytes()).unwrap();
+            let bytes_src = "#include \"api.h\"\nint svc(int x) { return x; }\nint run(void) { return svc(1); }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("main.c".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/c: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/c: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/c: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5469,6 +6062,38 @@ mod kt_enabled {
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/c: expected ReusedExisting gen 1, got {:?}", r2.outcome));
                     }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    reset_c_thread_parse_stats();
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if c_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/c: ForceRecompute hydrated publish parsed source".to_string()); }
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/c: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/c: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    reset_c_thread_parse_stats();
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if c_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/c: direct SQLite hydration parsed source".to_string()); }
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/c: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/c: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "main.c::run#function" && e.dst == "main.c::svc#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 3).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/c: hydrated graph expected 1 edge @L3, got {hyd_edge_cnt}"));
+                        }
+                    }
                 }
                 other => failures.push(format!("KT-PUB-06/c: expected Published gen 1, got {other:?}")),
             }
@@ -5480,28 +6105,32 @@ mod kt_enabled {
             let graphs = tmp.path().join("graphs");
             fs::create_dir_all(&ws).unwrap();
             let rel_paths = vec!["cpp_api.hpp", "cpp_main.cpp"];
+            let mut expected_src_digests: BTreeMap<String, String> = BTreeMap::new();
             let fp = ws.join("cpp_api.hpp");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "int cpp_fn(int x);\n".as_bytes()).unwrap();
+            let bytes_src = "int cpp_fn(int x);\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("cpp_api.hpp".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let fp = ws.join("cpp_main.cpp");
             if let Some(par) = fp.parent() { fs::create_dir_all(par).unwrap(); }
-            fs::write(&fp, "#include \"cpp_api.hpp\"\nint cpp_fn(int x) { return x; }\nint cpp_run() { return cpp_fn(1); }\n".as_bytes()).unwrap();
+            let bytes_src = "#include \"cpp_api.hpp\"\nint cpp_fn(int x) { return x; }\nint cpp_run() { return cpp_fn(1); }\n".as_bytes();
+            fs::write(&fp, bytes_src).unwrap();
+            expected_src_digests.insert("cpp_main.cpp".to_string(), hex::encode(blake3::hash(bytes_src).as_bytes()));
             let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
             if r1.cache_stats.load_outcome != CacheLoadOutcome::ColdMiss || r1.cache_stats.write_status != CacheWriteStatus::Written {
                 failures.push(format!("KT-PUB-06/cpp: expected ColdMiss+Written, got {:?}/{:?}", r1.cache_stats.load_outcome, r1.cache_stats.write_status));
             }
             match &r1.outcome {
                 PublishOutcome::Published { generation_id: 1, manifest: m1 } => {
+                    if m1.file_count as usize != expected_src_digests.len() || r1.cache_stats.cache_hits != 0 || r1.cache_stats.files_reparsed != m1.file_count as u64 {
+                        failures.push(format!("KT-PUB-06/cpp: cold stats mismatch file_count={} expected={} stats={:?}", m1.file_count, expected_src_digests.len(), r1.cache_stats));
+                    }
                     let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
                     let compat_key = IrCacheCompatKey::current_for_worktree(
                         layout.worktree_id.clone(),
                         enabled_implemented_langs_mask(),
                         RESOLUTION_PROFILE_ID_V1,
                     );
-                    let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
-                    if hyd_out != CacheLoadOutcome::Hit || hyd_opt.is_none() {
-                        failures.push(format!("KT-PUB-06/cpp: SQLite hydration expected Hit+Some, got {hyd_out:?}"));
-                    }
                     let owned = OwnedCsrView::from_bytes(&fs::read(layout.worktree_dir.join(&m1.snapshot_file)).unwrap()).unwrap();
                     let mmap = unsafe { MmapCsrView::open_latest(&layout) }.unwrap();
                     for rp in &rel_paths {
@@ -5545,6 +6174,38 @@ mod kt_enabled {
                     let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
                     if !matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }) {
                         failures.push(format!("KT-PUB-06/cpp: expected ReusedExisting gen 1, got {:?}", r2.outcome));
+                    }
+                    // KT-C-R03a Part A: Production ForceRecompute publish path verifies Hit & 0 reparses via PublishCacheStats + public counters
+                    reset_cpp_thread_parse_stats();
+                    let r_hyd = GraphPublisher::publish_worktree_with_community_policy(&ws, &graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute).unwrap();
+                    if cpp_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/cpp: ForceRecompute hydrated publish parsed source".to_string()); }
+                    if r_hyd.cache_stats.load_outcome != CacheLoadOutcome::Hit
+                        || r_hyd.cache_stats.reset_count != 0
+                        || r_hyd.cache_stats.cache_hits != m1.file_count as u64
+                        || r_hyd.cache_stats.cache_misses != 0
+                        || r_hyd.cache_stats.files_reparsed != 0
+                        || r_hyd.cache_stats.files_reresolved != 0 {
+                        failures.push(format!("KT-PUB-06/cpp: ForceRecompute expected Hit & 0 reparses, got {:?}", r_hyd.cache_stats));
+                    }
+                    if !matches!(&r_hyd.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count) {
+                        failures.push(format!("KT-PUB-06/cpp: ForceRecompute gen 2 manifest mismatch: {:?}", r_hyd.outcome));
+                    }
+                    // KT-C-R03a Part B: Delete source worktree on disk BEFORE SQLite hydration to prove 0 source parses
+                    fs::remove_dir_all(&ws).unwrap();
+                    assert!(!ws.exists());
+                    reset_cpp_thread_parse_stats();
+                    let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat_key, IrCacheLimits::default()).unwrap();
+                    if cpp_thread_parse_stats().file_parse_calls != 0 { failures.push("KT-PUB-06/cpp: direct SQLite hydration parsed source".to_string()); }
+                    if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || hyd_opt.is_none() {
+                        failures.push(format!("KT-PUB-06/cpp: SQLite hydration with deleted sources expected Hit/0 resets/Some, got {hyd_out:?} resets={hyd_resets}"));
+                    } else if let Some(hyd_ws) = hyd_opt {
+                        if hyd_ws.cached_file_digests_for_test() != expected_src_digests {
+                            failures.push(format!("KT-PUB-06/cpp: hydrated file digests mismatch expected={expected_src_digests:?} actual={:?}", hyd_ws.cached_file_digests_for_test()));
+                        }
+                        let hyd_edge_cnt = hyd_ws.graph().edges.iter().filter(|e| e.src == "cpp_main.cpp::cpp_run#function" && e.dst == "cpp_main.cpp::cpp_fn#function" && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == 3).count();
+                        if hyd_edge_cnt != 1 {
+                            failures.push(format!("KT-PUB-06/cpp: hydrated graph expected 1 edge @L3, got {hyd_edge_cnt}"));
+                        }
                     }
                 }
                 other => failures.push(format!("KT-PUB-06/cpp: expected Published gen 1, got {other:?}")),
