@@ -992,20 +992,36 @@ fn resolve_nominal_initializer(
 
     let caller_params = caller_param_specs(call, scope);
     let mut matched = Vec::new();
+    let mut unknowns = Vec::new();
     for &init_sym in inits {
         if init_sym.visibility == SwiftVisibility::Private
             && call.enclosing_type_key.as_deref() != Some(ty.key.as_str())
         {
             continue;
         }
-        if callable_matches_args(init_sym, &call.args, &caller_params) {
-            matched.push(init_sym);
+        let is_failable = init_sym
+            .full_sig
+            .as_deref()
+            .is_some_and(|s| s.starts_with("init?|") || s.starts_with("init!|"));
+        match classify_callable_applicability(init_sym, call, &caller_params, scope) {
+            CandidateApplicability::ProvenInapplicable => {}
+            CandidateApplicability::ProvenApplicable => {
+                if is_failable {
+                    unknowns.push((init_sym, UnresolvedRefReason::UnboundName));
+                } else {
+                    matched.push(init_sym);
+                }
+            }
+            CandidateApplicability::UnknownOrUnsupported(reason) => {
+                unknowns.push((init_sym, reason));
+            }
         }
     }
 
-    emit_callable_match_outcome(
+    emit_3state_resolution_outcome(
         call,
         &matched,
+        &unknowns,
         EdgeProvenanceKind::LexicalDirectCall,
         scope,
         edges,
@@ -1102,20 +1118,13 @@ fn resolve_type_qualified(
     };
 
     let caller_params = caller_param_specs(call, scope);
-    let mut saw_bare_class_func = false;
     let mut matched = Vec::new();
+    let mut unknowns = Vec::new();
     for &m in methods {
-        if m.cfg_guarded {
-            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-            return;
-        }
         match m.dispatch {
             Some(SwiftCallableDispatch::StaticMethod)
-            | Some(SwiftCallableDispatch::FinalClassMethod) => {}
-            Some(SwiftCallableDispatch::ClassMethod) => {
-                saw_bare_class_func = true;
-                continue;
-            }
+            | Some(SwiftCallableDispatch::FinalClassMethod)
+            | Some(SwiftCallableDispatch::ClassMethod) => {}
             _ => continue,
         }
         if m.visibility == SwiftVisibility::Private
@@ -1123,19 +1132,30 @@ fn resolve_type_qualified(
         {
             continue;
         }
-        if callable_matches_args(m, &call.args, &caller_params) {
-            matched.push(m);
+        let is_bare_class = m.dispatch == Some(SwiftCallableDispatch::ClassMethod);
+        match classify_callable_applicability(m, call, &caller_params, scope) {
+            CandidateApplicability::ProvenInapplicable => {}
+            CandidateApplicability::ProvenApplicable => {
+                if is_bare_class {
+                    unknowns.push((m, UnresolvedRefReason::DynamicCallee));
+                } else {
+                    matched.push(m);
+                }
+            }
+            CandidateApplicability::UnknownOrUnsupported(reason) => {
+                if is_bare_class && !matches!(reason, UnresolvedRefReason::MacroOrCfgUnsupported) {
+                    unknowns.push((m, UnresolvedRefReason::DynamicCallee));
+                } else {
+                    unknowns.push((m, reason));
+                }
+            }
         }
     }
 
-    if matched.is_empty() && saw_bare_class_func {
-        push_unres(UnresolvedRefReason::DynamicCallee, unresolved);
-        return;
-    }
-
-    emit_callable_match_outcome(
+    emit_3state_resolution_outcome(
         call,
         &matched,
+        &unknowns,
         EdgeProvenanceKind::ModuleQualifiedCall,
         scope,
         edges,
@@ -1219,13 +1239,9 @@ fn resolve_self_method(
     };
 
     let caller_params = caller_param_specs(call, scope);
-    let mut saw_dynamic = false;
     let mut matched = Vec::new();
+    let mut unknowns = Vec::new();
     for &m in methods {
-        if m.cfg_guarded {
-            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-            return;
-        }
         if !matches!(
             m.dispatch,
             Some(SwiftCallableDispatch::NormalMethod) | Some(SwiftCallableDispatch::FinalMethod)
@@ -1235,23 +1251,29 @@ fn resolve_self_method(
         let non_virtual = owner_ty.is_final_type
             || m.dispatch == Some(SwiftCallableDispatch::FinalMethod)
             || m.visibility == SwiftVisibility::Private;
-        if !non_virtual {
-            saw_dynamic = true;
-            continue;
-        }
-        if callable_matches_args(m, &call.args, &caller_params) {
-            matched.push(m);
+        match classify_callable_applicability(m, call, &caller_params, scope) {
+            CandidateApplicability::ProvenInapplicable => {}
+            CandidateApplicability::ProvenApplicable => {
+                if !non_virtual {
+                    unknowns.push((m, UnresolvedRefReason::DynamicReceiver));
+                } else {
+                    matched.push(m);
+                }
+            }
+            CandidateApplicability::UnknownOrUnsupported(reason) => {
+                if !non_virtual && !matches!(reason, UnresolvedRefReason::MacroOrCfgUnsupported) {
+                    unknowns.push((m, UnresolvedRefReason::DynamicReceiver));
+                } else {
+                    unknowns.push((m, reason));
+                }
+            }
         }
     }
 
-    if matched.is_empty() && saw_dynamic {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
-    }
-
-    emit_callable_match_outcome(
+    emit_3state_resolution_outcome(
         call,
         &matched,
+        &unknowns,
         EdgeProvenanceKind::SelfDirectMethodCall,
         scope,
         edges,
@@ -1333,11 +1355,8 @@ fn resolve_super_method<'a>(
 
     let caller_params = caller_param_specs(call, scope);
     let mut matched = Vec::new();
+    let mut unknowns = Vec::new();
     for &m in methods {
-        if m.cfg_guarded {
-            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-            return;
-        }
         if !matches!(
             m.dispatch,
             Some(SwiftCallableDispatch::NormalMethod) | Some(SwiftCallableDispatch::FinalMethod)
@@ -1348,14 +1367,17 @@ fn resolve_super_method<'a>(
         if m.visibility == SwiftVisibility::Private {
             continue;
         }
-        if callable_matches_args(m, &call.args, &caller_params) {
-            matched.push(m);
+        match classify_callable_applicability(m, call, &caller_params, scope) {
+            CandidateApplicability::ProvenInapplicable => {}
+            CandidateApplicability::ProvenApplicable => matched.push(m),
+            CandidateApplicability::UnknownOrUnsupported(reason) => unknowns.push((m, reason)),
         }
     }
 
-    emit_callable_match_outcome(
+    emit_3state_resolution_outcome(
         call,
         &matched,
+        &unknowns,
         EdgeProvenanceKind::SuperMethodDispatch,
         scope,
         edges,
@@ -1386,10 +1408,7 @@ fn resolve_callable_candidates(
         });
     };
 
-    if call.cfg_guarded
-        || scope.ext.file_has_unclosed_cfg
-        || cands.iter().any(|c| c.cfg_guarded)
-    {
+    if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
         push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
         return;
     }
@@ -1403,31 +1422,133 @@ fn resolve_callable_candidates(
         return;
     }
 
-    // Fail closed if any sibling overload in this block uses default/variadic/generic
+    // 3-state applicability classification (`SW-C-R01`):
+    // - `ProvenInapplicable` candidates are excluded cleanly without blocking siblings.
+    // - `UnknownOrUnsupported` competing candidates in the winning scope ALWAYS block resolution.
     let caller_params = caller_param_specs(call, scope);
     let mut matched = Vec::new();
-    let mut saw_non_file_local = false;
+    let mut unknowns = Vec::new();
     for &c in cands {
-        if require_file_local && !c.effective_file_local {
-            saw_non_file_local = true;
-            continue;
-        }
-        if callable_matches_args(c, &call.args, &caller_params) {
-            matched.push(c);
+        let non_file_local_reason = || UnresolvedRefReason::UnsupportedBuildConfig {
+            detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
+        };
+        match classify_callable_applicability(c, call, &caller_params, scope) {
+            CandidateApplicability::ProvenInapplicable => {}
+            CandidateApplicability::ProvenApplicable => {
+                if require_file_local && !c.effective_file_local {
+                    unknowns.push((c, non_file_local_reason()));
+                } else {
+                    matched.push(c);
+                }
+            }
+            CandidateApplicability::UnknownOrUnsupported(reason) => {
+                if require_file_local
+                    && !c.effective_file_local
+                    && matches!(reason, UnresolvedRefReason::UnboundName)
+                {
+                    unknowns.push((c, non_file_local_reason()));
+                } else {
+                    unknowns.push((c, reason));
+                }
+            }
         }
     }
 
-    if matched.is_empty() && saw_non_file_local {
-        push_unres(
-            UnresolvedRefReason::UnsupportedBuildConfig {
-                detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
-            },
-            unresolved,
-        );
+    emit_3state_resolution_outcome(call, &matched, &unknowns, provenance, scope, edges, unresolved, tag);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CandidateApplicability {
+    ProvenApplicable,
+    ProvenInapplicable,
+    UnknownOrUnsupported(UnresolvedRefReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgMatch {
+    ProvenMatch,
+    ProvenMismatch,
+    Unknown,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_3state_resolution_outcome(
+    call: &SwiftCallSite,
+    matched: &[&SwiftSymbol],
+    unknowns: &[(&SwiftSymbol, UnresolvedRefReason)],
+    provenance: EdgeProvenanceKind,
+    scope: &FileScope<'_>,
+    edges: &mut Vec<IrEdge>,
+    unresolved: &mut Vec<UnresolvedReference>,
+    tag: &'static str,
+) {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
+        unresolved.push(UnresolvedReference {
+            file: scope.ext.rel_path.clone(),
+            enclosing_symbol: Some(call.enclosing_symbol.clone()),
+            line: call.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: call.raw_target.clone(),
+            reason,
+        });
+    };
+
+    if unknowns
+        .iter()
+        .any(|(_, r)| matches!(r, UnresolvedRefReason::MacroOrCfgUnsupported))
+    {
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
         return;
     }
 
-    emit_callable_match_outcome(call, &matched, provenance, scope, edges, unresolved, tag);
+    if matched.is_empty() && unknowns.is_empty() {
+        push_unres(UnresolvedRefReason::UnboundName, unresolved);
+        return;
+    }
+
+    if !unknowns.is_empty() {
+        if let Some((_, reason)) = unknowns
+            .iter()
+            .find(|(_, r)| matches!(r, UnresolvedRefReason::UnsupportedBuildConfig { .. }))
+        {
+            push_unres(reason.clone(), unresolved);
+            return;
+        }
+        if unknowns
+            .iter()
+            .any(|(_, r)| matches!(r, UnresolvedRefReason::DynamicCallee))
+        {
+            push_unres(UnresolvedRefReason::DynamicCallee, unresolved);
+            return;
+        }
+        if unknowns
+            .iter()
+            .any(|(_, r)| matches!(r, UnresolvedRefReason::DynamicReceiver))
+        {
+            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+            return;
+        }
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        for m in matched {
+            candidates.insert(m.key.clone());
+        }
+        for (u, _) in unknowns {
+            candidates.insert(u.key.clone());
+        }
+        if candidates.len() >= 2 {
+            push_unres(
+                UnresolvedRefReason::AmbiguousTarget {
+                    candidates: candidates.into_iter().collect(),
+                },
+                unresolved,
+            );
+            return;
+        }
+        push_unres(unknowns[0].1.clone(), unresolved);
+        return;
+    }
+
+    emit_callable_match_outcome(call, matched, provenance, scope, edges, unresolved, tag);
 }
 
 fn emit_callable_match_outcome(
@@ -1484,17 +1605,30 @@ fn emit_callable_match_outcome(
     ));
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CallerParamEntry<'a> {
+    spec: &'a SwiftParamSpec,
+    fn_block_id: usize,
+    fn_header_start_byte: usize,
+}
+
 fn caller_param_specs<'a>(
     call: &SwiftCallSite,
     scope: &FileScope<'a>,
-) -> Vec<&'a SwiftParamSpec> {
+) -> Vec<CallerParamEntry<'a>> {
     let mut out = Vec::new();
     let mut cur = Some(call.block_id);
     while let Some(bid) = cur {
         if let Some(blk) = scope.blocks_by_id.get(&bid) {
             if let Some(ref ckey) = blk.owner_callable_key {
                 if let Some(sym) = scope.sym_by_key.get(ckey.as_str()) {
-                    out.extend(sym.params.iter());
+                    for spec in &sym.params {
+                        out.push(CallerParamEntry {
+                            spec,
+                            fn_block_id: bid,
+                            fn_header_start_byte: sym.header_start_byte,
+                        });
+                    }
                 }
             }
             cur = blk.parent_id;
@@ -1505,75 +1639,326 @@ fn caller_param_specs<'a>(
     out
 }
 
-fn callable_matches_args(
+fn classify_callable_applicability(
     cand: &SwiftSymbol,
-    args: &[SwiftCallArg],
-    caller_params: &[&SwiftParamSpec],
-) -> bool {
-    if cand.is_generic || cand.cfg_guarded || cand.has_parse_error {
-        return false;
+    call: &SwiftCallSite,
+    caller_params: &[CallerParamEntry<'_>],
+    scope: &FileScope<'_>,
+) -> CandidateApplicability {
+    if cand.cfg_guarded {
+        return CandidateApplicability::UnknownOrUnsupported(
+            UnresolvedRefReason::MacroOrCfgUnsupported,
+        );
     }
-    if cand
+    if cand.has_parse_error {
+        return CandidateApplicability::UnknownOrUnsupported(UnresolvedRefReason::UnboundName);
+    }
+
+    let args = &call.args;
+    let has_default = cand.params.iter().any(|p| p.has_default);
+    let has_variadic = cand.params.iter().any(|p| p.is_variadic);
+    let min_args = cand
         .params
         .iter()
-        .any(|p| p.has_default || p.is_variadic)
-    {
-        return false;
+        .filter(|p| !p.has_default && !p.is_variadic)
+        .count();
+    let max_args = if has_variadic {
+        None
+    } else {
+        Some(cand.params.len())
+    };
+    if args.len() < min_args || max_args.is_some_and(|m| args.len() > m) {
+        return CandidateApplicability::ProvenInapplicable;
     }
-    if cand.params.len() != args.len() {
-        return false;
+
+    if !labels_match_feasibly(&cand.params, args, has_default, has_variadic) {
+        return CandidateApplicability::ProvenInapplicable;
     }
+
+    if has_default || has_variadic {
+        if !flexible_params_type_feasible(&cand.params, args, call, caller_params, scope) {
+            return CandidateApplicability::ProvenInapplicable;
+        }
+        return CandidateApplicability::UnknownOrUnsupported(UnresolvedRefReason::UnboundName);
+    }
+
+    let mut saw_unknown = false;
     for (p, a) in cand.params.iter().zip(args.iter()) {
-        if p.external_label == "_" {
-            if a.label.is_some() {
-                return false;
-            }
-        } else if a.label.as_deref() != Some(p.external_label.as_str()) {
-            return false;
-        }
-        if !arg_matches_param_type(&a.kind, &p.norm_type, caller_params) {
-            return false;
+        match arg_matches_param_type(&a.kind, &p.norm_type, call, caller_params, scope) {
+            ArgMatch::ProvenMatch => {}
+            ArgMatch::ProvenMismatch => return CandidateApplicability::ProvenInapplicable,
+            ArgMatch::Unknown => saw_unknown = true,
         }
     }
-    true
+
+    if cand.is_generic || saw_unknown {
+        return CandidateApplicability::UnknownOrUnsupported(UnresolvedRefReason::UnboundName);
+    }
+
+    CandidateApplicability::ProvenApplicable
+}
+
+fn label_matches_param(arg_label: Option<&str>, param_external: &str) -> bool {
+    if param_external == "_" {
+        arg_label.is_none()
+    } else {
+        arg_label == Some(param_external)
+    }
+}
+
+fn labels_match_feasibly(
+    params: &[SwiftParamSpec],
+    args: &[SwiftCallArg],
+    has_default: bool,
+    has_variadic: bool,
+) -> bool {
+    if !has_default && !has_variadic {
+        return params.len() == args.len()
+            && params
+                .iter()
+                .zip(args.iter())
+                .all(|(p, a)| label_matches_param(a.label.as_deref(), &p.external_label));
+    }
+
+    let n = params.len();
+    let m = args.len();
+    let mut dp = vec![vec![false; m + 1]; n + 1];
+    dp[n][m] = true;
+    for i in (0..n).rev() {
+        let p = &params[i];
+        for j in (0..=m).rev() {
+            if p.is_variadic {
+                // Zero elements for variadic parameter
+                let mut ok = dp[i + 1][j];
+                // One or more elements: first takes param's external_label, rest are unlabeled
+                if !ok && j < m && label_matches_param(args[j].label.as_deref(), &p.external_label) {
+                    if dp[i + 1][j + 1] {
+                        ok = true;
+                    } else {
+                        for k in (j + 1)..m {
+                            if args[k].label.is_some() {
+                                break;
+                            }
+                            if dp[i + 1][k + 1] {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                dp[i][j] = ok;
+            } else {
+                let mut ok = p.has_default && dp[i + 1][j];
+                if !ok && j < m && label_matches_param(args[j].label.as_deref(), &p.external_label) {
+                    ok = dp[i + 1][j + 1];
+                }
+                dp[i][j] = ok;
+            }
+        }
+    }
+    dp[0][0]
+}
+
+fn flexible_params_type_feasible(
+    params: &[SwiftParamSpec],
+    args: &[SwiftCallArg],
+    call: &SwiftCallSite,
+    caller_params: &[CallerParamEntry<'_>],
+    scope: &FileScope<'_>,
+) -> bool {
+    let n = params.len();
+    let m = args.len();
+    let mut dp = vec![vec![false; m + 1]; n + 1];
+    dp[n][m] = true;
+    for i in (0..n).rev() {
+        let p = &params[i];
+        for j in (0..=m).rev() {
+            if p.is_variadic {
+                let mut ok = dp[i + 1][j];
+                if !ok
+                    && j < m
+                    && label_matches_param(args[j].label.as_deref(), &p.external_label)
+                    && arg_matches_param_type(&args[j].kind, &p.norm_type, call, caller_params, scope)
+                        != ArgMatch::ProvenMismatch
+                {
+                    if dp[i + 1][j + 1] {
+                        ok = true;
+                    } else {
+                        for k in (j + 1)..m {
+                            if args[k].label.is_some()
+                                || arg_matches_param_type(
+                                    &args[k].kind,
+                                    &p.norm_type,
+                                    call,
+                                    caller_params,
+                                    scope,
+                                ) == ArgMatch::ProvenMismatch
+                            {
+                                break;
+                            }
+                            if dp[i + 1][k + 1] {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                dp[i][j] = ok;
+            } else {
+                let mut ok = p.has_default && dp[i + 1][j];
+                if !ok
+                    && j < m
+                    && label_matches_param(args[j].label.as_deref(), &p.external_label)
+                    && arg_matches_param_type(&args[j].kind, &p.norm_type, call, caller_params, scope)
+                        != ArgMatch::ProvenMismatch
+                {
+                    ok = dp[i + 1][j + 1];
+                }
+                dp[i][j] = ok;
+            }
+        }
+    }
+    dp[0][0]
+}
+
+fn nominal_type_kind<'a>(norm_type: &str, scope: &FileScope<'a>) -> Option<&'a str> {
+    let cands = scope.top_types_by_name.get(norm_type)?;
+    if cands.len() != 1 {
+        return None;
+    }
+    let ty = cands[0];
+    if !ty.effective_file_local || ty.is_generic || ty.cfg_guarded {
+        return None;
+    }
+    if matches!(ty.kind.as_str(), "struct" | "enum" | "class") {
+        Some(ty.kind.as_str())
+    } else {
+        None
+    }
+}
+
+fn is_supported_swift_type(norm_type: &str, scope: &FileScope<'_>) -> bool {
+    matches!(norm_type, "Int" | "Double" | "Bool" | "String" | "Void")
+        || nominal_type_kind(norm_type, scope).is_some()
+}
+
+fn resolve_ident_param_type<'a>(
+    ident: &str,
+    call: &SwiftCallSite,
+    caller_params: &[CallerParamEntry<'a>],
+    scope: &FileScope<'_>,
+) -> Option<&'a str> {
+    // Find nearest parameter entry and verify no local `let`/`var` inside its block shadows it.
+    let entry = caller_params
+        .iter()
+        .find(|e| e.spec.internal_name.as_deref() == Some(ident))?;
+    let mut cur = Some(call.block_id);
+    while let Some(bid) = cur {
+        if let Some(list) = scope.bindings_by_block.get(&bid) {
+            for b in list {
+                if b.name == ident && b.decl_start_byte < call.byte_offset {
+                    if bid == entry.fn_block_id && b.decl_start_byte == entry.fn_header_start_byte {
+                        // Parameter binding itself
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+        if bid == entry.fn_block_id {
+            break;
+        }
+        cur = scope.blocks_by_id.get(&bid).and_then(|b| b.parent_id);
+    }
+    Some(entry.spec.norm_type.as_str())
 }
 
 fn arg_matches_param_type(
     kind: &SwiftArgKind,
     norm_type: &str,
-    caller_params: &[&SwiftParamSpec],
-) -> bool {
+    call: &SwiftCallSite,
+    caller_params: &[CallerParamEntry<'_>],
+    scope: &FileScope<'_>,
+) -> ArgMatch {
     match kind {
-        SwiftArgKind::IntLiteral => matches!(
-            norm_type,
-            "Int"
-                | "Int8"
-                | "Int16"
-                | "Int32"
-                | "Int64"
-                | "UInt"
-                | "UInt8"
-                | "UInt16"
-                | "UInt32"
-                | "UInt64"
-                | "Double"
-                | "Float"
-                | "Float32"
-                | "Float64"
-                | "CGFloat"
-        ),
-        SwiftArgKind::FloatLiteral => matches!(
-            norm_type,
-            "Double" | "Float" | "Float32" | "Float64" | "CGFloat"
-        ),
-        SwiftArgKind::StringLiteral => matches!(norm_type, "String" | "Substring"),
-        SwiftArgKind::BoolLiteral => norm_type == "Bool",
-        SwiftArgKind::NilLiteral => norm_type.ends_with('?'),
-        SwiftArgKind::IdentExpr(ident) => caller_params
-            .iter()
-            .find(|cp| cp.internal_name.as_deref() == Some(ident.as_str()))
-            .is_some_and(|cp| cp.norm_type == norm_type),
-        SwiftArgKind::UnknownExpr => false,
+        SwiftArgKind::IntLiteral => match norm_type {
+            "Int" => ArgMatch::ProvenMatch,
+            "Int8" | "Int16" | "Int32" | "Int64" | "UInt" | "UInt8" | "UInt16" | "UInt32"
+            | "UInt64" | "Double" | "Float" | "Float32" | "Float64" | "CGFloat" => {
+                ArgMatch::Unknown
+            }
+            "String" | "Bool" | "Void" => ArgMatch::ProvenMismatch,
+            _ => {
+                if nominal_type_kind(norm_type, scope).is_some() {
+                    ArgMatch::ProvenMismatch
+                } else {
+                    ArgMatch::Unknown
+                }
+            }
+        },
+        SwiftArgKind::FloatLiteral => match norm_type {
+            "Double" => ArgMatch::ProvenMatch,
+            "Float" | "Float32" | "Float64" | "CGFloat" => ArgMatch::Unknown,
+            "Int" | "String" | "Bool" | "Void" => ArgMatch::ProvenMismatch,
+            _ => {
+                if nominal_type_kind(norm_type, scope).is_some() {
+                    ArgMatch::ProvenMismatch
+                } else {
+                    ArgMatch::Unknown
+                }
+            }
+        },
+        SwiftArgKind::StringLiteral => match norm_type {
+            "String" => ArgMatch::ProvenMatch,
+            "Substring" => ArgMatch::Unknown,
+            "Int" | "Double" | "Bool" | "Void" => ArgMatch::ProvenMismatch,
+            _ => {
+                if nominal_type_kind(norm_type, scope).is_some() {
+                    ArgMatch::ProvenMismatch
+                } else {
+                    ArgMatch::Unknown
+                }
+            }
+        },
+        SwiftArgKind::BoolLiteral => match norm_type {
+            "Bool" => ArgMatch::ProvenMatch,
+            "Int" | "Double" | "String" | "Void" => ArgMatch::ProvenMismatch,
+            _ => {
+                if nominal_type_kind(norm_type, scope).is_some() {
+                    ArgMatch::ProvenMismatch
+                } else {
+                    ArgMatch::Unknown
+                }
+            }
+        },
+        SwiftArgKind::NilLiteral => {
+            if matches!(norm_type, "Int" | "Double" | "Bool" | "String" | "Void")
+                || nominal_type_kind(norm_type, scope).is_some()
+            {
+                ArgMatch::ProvenMismatch
+            } else {
+                ArgMatch::Unknown
+            }
+        }
+        SwiftArgKind::IdentExpr(ident) => {
+            let Some(arg_ty) = resolve_ident_param_type(ident, call, caller_params, scope) else {
+                return ArgMatch::Unknown;
+            };
+            if is_supported_swift_type(arg_ty, scope) && is_supported_swift_type(norm_type, scope) {
+                if arg_ty == norm_type {
+                    ArgMatch::ProvenMatch
+                } else if nominal_type_kind(arg_ty, scope) == Some("class")
+                    || nominal_type_kind(norm_type, scope) == Some("class")
+                {
+                    ArgMatch::Unknown
+                } else {
+                    ArgMatch::ProvenMismatch
+                }
+            } else {
+                ArgMatch::Unknown
+            }
+        }
+        SwiftArgKind::UnknownExpr => ArgMatch::Unknown,
     }
 }
 

@@ -99,12 +99,22 @@ fn project_rust_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<Str
         .collect()
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FastDeltaOutcome {
+pub enum FastDeltaOutcome {
     #[default]
     NotAttempted,
     Committed,
     ValidationRollbackFallback,
+    PostCheckRollback,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FullMergeOutcome {
+    #[default]
+    NotExecuted,
+    Committed,
     PostCheckRollback,
 }
 
@@ -1488,6 +1498,7 @@ pub struct WorkspaceGraphBuilder {
     swift_inventory: SwiftPhysicalInventory,
     swift_inventory_known: bool,
     last_apply_fast_delta_outcome: FastDeltaOutcome,
+    last_apply_full_merge_outcome: FullMergeOutcome,
 }
 
 fn workspace_waiter_key(ns: &str, raw_key: &str) -> String {
@@ -2154,6 +2165,7 @@ fn fast_delta_preconditions_met(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_and_verify_single_partition_delta<F>(
     ws_graph: &mut GraphIr,
     ns: &str,
@@ -2162,6 +2174,7 @@ fn stage_and_verify_single_partition_delta<F>(
     other_parts: &[(&str, &GraphIr)],
     post_merge_check: F,
     outcome: &mut FastDeltaOutcome,
+    full_merge_outcome: &mut FullMergeOutcome,
 ) -> Result<(), IrInvariantError>
 where
     F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
@@ -2177,6 +2190,7 @@ where
     }
 
     *outcome = FastDeltaOutcome::NotAttempted;
+    *full_merge_outcome = FullMergeOutcome::NotExecuted;
 
     if fast_delta_preconditions_met(ws_graph, ns, next_part, report, other_parts, &touched) {
         let (undo, ownership_ok) = stage_partition_delta_with_undo(ws_graph, ns, next_part, &touched);
@@ -2239,8 +2253,12 @@ where
     }
 
     let merged = merge_graph_irs(&all_parts)?;
-    post_merge_check(&merged)?;
+    if let Err(err) = post_merge_check(&merged) {
+        *full_merge_outcome = FullMergeOutcome::PostCheckRollback;
+        return Err(err);
+    }
     *ws_graph = merged;
+    *full_merge_outcome = FullMergeOutcome::Committed;
     Ok(())
 }
 
@@ -2471,6 +2489,29 @@ impl WorkspaceGraphBuilder {
         self.last_apply_fast_delta_outcome == FastDeltaOutcome::PostCheckRollback
     }
 
+    /// Documented read-only test-harness accessor (`#[doc(hidden)]`) observing the actual
+    /// `FastDeltaOutcome` recorded by the most recent `apply_changes_*` transaction (`SW-C-R03`).
+    #[doc(hidden)]
+    pub fn last_apply_fast_delta_outcome_for_test(&self) -> FastDeltaOutcome {
+        self.last_apply_fast_delta_outcome
+    }
+
+    /// Documented read-only test-harness accessor (`#[doc(hidden)]`) observing the actual
+    /// `FullMergeOutcome` recorded by the most recent `apply_changes_*` transaction (`SW-C-R03`).
+    #[doc(hidden)]
+    pub fn last_apply_full_merge_outcome_for_test(&self) -> FullMergeOutcome {
+        self.last_apply_full_merge_outcome
+    }
+
+    /// Documented read-only test-harness accessor (`#[doc(hidden)]`) exposing the retained
+    /// Swift partition `GraphIr` without altering production state (`SW-C-R03`).
+    #[doc(hidden)]
+    pub fn swift_partition_graph_for_test(&self) -> Option<&GraphIr> {
+        self.slots[PartitionKind::Swift.slot_idx()]
+            .as_ref()
+            .map(LanguagePartition::graph)
+    }
+
     /// Documented test-harness accessor (`#[doc(hidden)]`) returning the live retained manifests map
     /// for rollback verification (M10a/M10b).
     #[doc(hidden)]
@@ -2668,6 +2709,7 @@ impl WorkspaceGraphBuilder {
             swift_inventory: norm_swift_inventory,
             swift_inventory_known: true,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
+            last_apply_full_merge_outcome: FullMergeOutcome::NotExecuted,
         })
     }
 
@@ -2996,6 +3038,7 @@ impl WorkspaceGraphBuilder {
         F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
     {
         self.last_apply_fast_delta_outcome = FastDeltaOutcome::NotAttempted;
+        self.last_apply_full_merge_outcome = FullMergeOutcome::NotExecuted;
         let mut combined = IncrementalUpdateReport::default();
 
         let mut upd_manifests: [BTreeMap<String, Vec<u8>>; PARTITION_SLOTS] = Default::default();
@@ -3320,6 +3363,7 @@ impl WorkspaceGraphBuilder {
                 let target_kind = PartitionKind::ALL[target_idx];
                 let ws_graph = &mut self.graph;
                 let outcome_slot = &mut self.last_apply_fast_delta_outcome;
+                let full_merge_slot = &mut self.last_apply_full_merge_outcome;
                 let (left, mid_and_right) = self.slots.split_at_mut(target_idx);
                 let (target_slot, right) = mid_and_right.split_at_mut(1);
 
@@ -3365,6 +3409,7 @@ impl WorkspaceGraphBuilder {
                                         &other_parts,
                                         post_merge_check,
                                         outcome_slot,
+                                        full_merge_slot,
                                     )
                                 },
                             )?
@@ -3384,6 +3429,7 @@ impl WorkspaceGraphBuilder {
                                         &other_parts,
                                         post_merge_check,
                                         outcome_slot,
+                                        full_merge_slot,
                                     )
                                 },
                             )?
@@ -3403,6 +3449,7 @@ impl WorkspaceGraphBuilder {
                                         &other_parts,
                                         post_merge_check,
                                         outcome_slot,
+                                        full_merge_slot,
                                     )
                                 },
                             )?
@@ -3422,6 +3469,7 @@ impl WorkspaceGraphBuilder {
                                         &other_parts,
                                         post_merge_check,
                                         outcome_slot,
+                                        full_merge_slot,
                                     )
                                 },
                             )?
@@ -3440,6 +3488,7 @@ impl WorkspaceGraphBuilder {
                                     &other_parts,
                                     post_merge_check,
                                     outcome_slot,
+                                    full_merge_slot,
                                 )
                             },
                         )?,
@@ -3451,6 +3500,7 @@ impl WorkspaceGraphBuilder {
                 }
 
                 let _ = outcome_slot;
+                let _ = full_merge_slot;
                 combined.merge_from(single_report);
                 if target_empty {
                     self.slots[target_idx] = None;
@@ -3580,10 +3630,14 @@ impl WorkspaceGraphBuilder {
         }
 
         let merged = merge_graph_irs(&parts)?;
-        post_merge_check(&merged)?;
+        if let Err(err) = post_merge_check(&merged) {
+            self.last_apply_full_merge_outcome = FullMergeOutcome::PostCheckRollback;
+            return Err(err);
+        }
 
         // Commit transactionally ONLY after merge + validate_invariants() + post_merge_check succeed
         self.graph = merged;
+        self.last_apply_full_merge_outcome = FullMergeOutcome::Committed;
         if let Some(nm) = next_manifests {
             self.manifests = nm;
         }
@@ -3748,6 +3802,7 @@ impl WorkspaceGraphBuilder {
             swift_inventory,
             swift_inventory_known,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
+            last_apply_full_merge_outcome: FullMergeOutcome::NotExecuted,
         })
     }
 

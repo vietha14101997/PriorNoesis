@@ -44,18 +44,20 @@ fn p2c2_swift_disabled_feature_verification_unavailable() {
 #[cfg(feature = "lang-swift")]
 mod sw_enabled {
     use jev_graph::ir::{EdgeProvenanceKind, IrInvariantError, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason};
-    use jev_graph::ir_cache::{CacheLoadOutcome, CacheWriteStatus, IrCache, IrCacheCompatKey, CachePolicy};
+    use jev_graph::ir_cache::{CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey};
     use jev_graph::leiden::CommunityPolicy;
     use jev_graph::publish::{PublishError, PublishHooks};
-    use jev_graph::scanner::{scan_workspace_worktree_with_options, ScanHooks, ScanOptions, SnapshotScanError, SwiftPhysicalInventory, LANG_MASK_PYTHON, LANG_MASK_SWIFT};
-    #[cfg(feature = "lang-c")]
+    use jev_graph::scanner::{is_swift_candidate_path, is_swift_source_admitted, scan_workspace_worktree_with_options, ScanHooks, ScanOptions, SnapshotScanError, SwiftPhysicalInventory, LANG_MASK_PYTHON, LANG_MASK_SWIFT};
+#[cfg(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs"))]
+    use jev_graph::scanner::{LANG_MASK_BASH, LANG_MASK_C, LANG_MASK_CPP, LANG_MASK_CSHARP, LANG_MASK_GO, LANG_MASK_JAVA, LANG_MASK_JAVASCRIPT, LANG_MASK_KOTLIN, LANG_MASK_RUST, LANG_MASK_TYPESCRIPT, RESOLUTION_PROFILE_ID_V1};
+#[cfg(all(feature = "lang-c", not(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs"))))]
     use jev_graph::scanner::LANG_MASK_C;
-    #[cfg(feature = "lang-kotlin")]
+#[cfg(all(feature = "lang-kotlin", not(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs"))))]
     use jev_graph::scanner::LANG_MASK_KOTLIN;
     use jev_graph::swift_ir::SwiftGraphBuilder;
-    use jev_graph::swift_lang::{extract_swift_file, reset_swift_thread_parse_stats, swift_thread_parse_stats, SwiftParseStatus};
-    use jev_graph::workspace_ir::WorkspaceGraphBuilder;
-    use jev_graph::{compile_graph_ir_to_csr, serialize_framed_snapshot, Confidence, CsrHeaderMetadata, FileKind, GraphIndexView, GraphIr, GraphPublisher, IrIdentityStability, MmapCsrView, OwnedCsrView, PublishOptions, PublishOutcome, RelationKind, SnapshotValidationError, PREAMBLE_SIZE};
+    use jev_graph::swift_lang::{extract_swift_file, reset_swift_thread_parse_stats, swift_thread_parse_stats, SwiftParseStatus, SwiftSymbol};
+    use jev_graph::workspace_ir::{FastDeltaOutcome, FullMergeOutcome, WorkspaceGraphBuilder};
+    use jev_graph::{compile_graph_ir_to_csr, serialize_framed_snapshot, Confidence, CsrHeaderMetadata, FileKind, GraphIndexView, GraphIr, GraphOpenError, GraphPublisher, IrIdentityStability, MmapCsrView, OwnedCsrView, PublishOptions, PublishOutcome, RelationKind, SnapshotValidationError, PREAMBLE_SIZE};
     use jev_storage::{IrCacheDb, IrCacheLimits, StorageError, WorktreeCacheBuildLock};
     use jev_symbol::SymbolKey;
     use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +71,8 @@ mod sw_enabled {
         container: Option<&'static str>,
         name: &'static str,
         kind: &'static str,
+        full_sig: Option<&'static str>,
+        sig_hash: Option<&'static str>,
         is_module: bool,
         is_ordinal: bool,
     }
@@ -83,7 +87,27 @@ mod sw_enabled {
         site_line: u32,
     }
 
-    fn check_symbols(fid: &str, graph: &GraphIr, exps: &[ExpSym], subset_only: bool, failures: &mut Vec<String>) {
+    fn collect_swift_symbols(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, SwiftSymbol> {
+        let mut out = BTreeMap::new();
+        for (rel, bytes) in files {
+            if is_swift_candidate_path(rel) && is_swift_source_admitted(rel, bytes) {
+                let ext = extract_swift_file(rel, bytes);
+                for sym in ext.symbols {
+                    out.insert(sym.key.clone(), sym);
+                }
+            }
+        }
+        out
+    }
+
+    fn check_symbols(
+        fid: &str,
+        graph: &GraphIr,
+        swift_syms: &BTreeMap<String, SwiftSymbol>,
+        exps: &[ExpSym],
+        subset_only: bool,
+        failures: &mut Vec<String>,
+    ) {
         if !subset_only && graph.nodes.len() != exps.len() {
             let keys: Vec<&String> = graph.nodes.keys().collect();
             failures.push(format!("{fid}: expected {} symbols, got {}: {keys:?}", exps.len(), graph.nodes.len()));
@@ -106,10 +130,23 @@ mod sw_enabled {
             if sk.as_ref().map(|s| s.to_canonical_string()) != Some(n.canonical_key.clone()) {
                 failures.push(format!("{fid}: SymbolKey roundtrip failed for {}", n.canonical_key));
             }
-            if let Some(sk) = sk {
+            if let Some(ref sk) = sk {
                 if sk.has_ordinal_discriminator() != e.is_ordinal {
                     failures.push(format!("{fid}: has_ordinal_discriminator mismatch for {}", n.canonical_key));
                 }
+                if sk.sig_hash.as_deref() != e.sig_hash {
+                    failures.push(format!("{fid}: SymbolKey sig_hash {:?} != {:?} for {}", sk.sig_hash, e.sig_hash, e.canonical_key));
+                }
+            }
+            if let Some(ss) = swift_syms.get(e.canonical_key) {
+                if ss.full_sig.as_deref() != e.full_sig || ss.sig_hash.as_deref() != e.sig_hash {
+                    failures.push(format!("{fid}: SwiftSymbol sig mismatch for {}: got ({:?}, {:?}), exp ({:?}, {:?})", e.canonical_key, ss.full_sig, ss.sig_hash, e.full_sig, e.sig_hash));
+                }
+                if ss.container.as_deref() != e.container || ss.name != e.name || ss.kind != e.kind || ss.identity_stability != exp_st {
+                    failures.push(format!("{fid}: SwiftSymbol metadata mismatch for {}", e.canonical_key));
+                }
+            } else if !subset_only {
+                failures.push(format!("{fid}: missing SwiftSymbol entry for {}", e.canonical_key));
             }
             if !e.is_module && !n.has_parse_error {
                 let ok_fp = n.ast_v2_fp.as_deref().is_some_and(|fp| fp.starts_with("ast-v2:swift:1:1:") && fp.len() == "ast-v2:swift:1:1:".len() + 32);
@@ -231,11 +268,12 @@ mod sw_enabled {
             let wb_swift_nodes: BTreeMap<_, _> = wb.graph().nodes.iter().filter(|(_, n)| n.file_path.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
             let wb_swift_edges: BTreeSet<_> = wb.graph().edges.iter().filter(|ge| ge.src.split("::").next().is_some_and(|p| p.ends_with(".swift")) || ge.dst.split("::").next().is_some_and(|p| p.ends_with(".swift"))).cloned().collect();
             if wb_swift_files != sb.graph().files || wb_swift_nodes != sb.graph().nodes || wb_swift_edges != sb.graph().edges { failures.push("SW-C01a: dir vs map swift slice mismatch".to_string()); }
+            let swift_syms = collect_swift_symbols(&snap.sources);
             let exps = vec![
-                ExpSym { canonical_key: "Sources/App.swift::<module>#module", rel_path: "Sources/App.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "Sources/App.swift::okFn#function#1ce324a33f7a0baa", rel_path: "Sources/App.swift", container: None, name: "okFn", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Sources/App.swift::<module>#module", rel_path: "Sources/App.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Sources/App.swift::okFn#function#1ce324a33f7a0baa", rel_path: "Sources/App.swift", container: None, name: "okFn", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C01a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C01a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             check_edges("SW-C01a", sb.graph(), &[], &mut failures);
         }
         // SW-C01b: exact_bom_nul_rejection
@@ -267,11 +305,12 @@ mod sw_enabled {
             let wb_swift_nodes: BTreeMap<_, _> = wb.graph().nodes.iter().filter(|(_, n)| n.file_path.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
             let wb_swift_edges: BTreeSet<_> = wb.graph().edges.iter().filter(|ge| ge.src.split("::").next().is_some_and(|p| p.ends_with(".swift")) || ge.dst.split("::").next().is_some_and(|p| p.ends_with(".swift"))).cloned().collect();
             if wb_swift_files != sb.graph().files || wb_swift_nodes != sb.graph().nodes || wb_swift_edges != sb.graph().edges { failures.push("SW-C01b: dir vs map swift slice mismatch".to_string()); }
+            let swift_syms = collect_swift_symbols(&snap.sources);
             let exps = vec![
-                ExpSym { canonical_key: "Good.swift::<module>#module", rel_path: "Good.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "Good.swift::goodFn#function#1ce324a33f7a0baa", rel_path: "Good.swift", container: None, name: "goodFn", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Good.swift::<module>#module", rel_path: "Good.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Good.swift::goodFn#function#1ce324a33f7a0baa", rel_path: "Good.swift", container: None, name: "goodFn", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C01b", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C01b", sb.graph(), &swift_syms, &exps, false, &mut failures);
             check_edges("SW-C01b", sb.graph(), &[], &mut failures);
         }
         // SW-C01c: exact_invalid_utf8_rejection
@@ -302,11 +341,12 @@ mod sw_enabled {
             let wb_swift_nodes: BTreeMap<_, _> = wb.graph().nodes.iter().filter(|(_, n)| n.file_path.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
             let wb_swift_edges: BTreeSet<_> = wb.graph().edges.iter().filter(|ge| ge.src.split("::").next().is_some_and(|p| p.ends_with(".swift")) || ge.dst.split("::").next().is_some_and(|p| p.ends_with(".swift"))).cloned().collect();
             if wb_swift_files != sb.graph().files || wb_swift_nodes != sb.graph().nodes || wb_swift_edges != sb.graph().edges { failures.push("SW-C01c: dir vs map swift slice mismatch".to_string()); }
+            let swift_syms = collect_swift_symbols(&snap.sources);
             let exps = vec![
-                ExpSym { canonical_key: "GoodUtf8.swift::<module>#module", rel_path: "GoodUtf8.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "GoodUtf8.swift::goodUtf8#function#1ce324a33f7a0baa", rel_path: "GoodUtf8.swift", container: None, name: "goodUtf8", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "GoodUtf8.swift::<module>#module", rel_path: "GoodUtf8.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "GoodUtf8.swift::goodUtf8#function#1ce324a33f7a0baa", rel_path: "GoodUtf8.swift", container: None, name: "goodUtf8", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C01c", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C01c", sb.graph(), &swift_syms, &exps, false, &mut failures);
             check_edges("SW-C01c", sb.graph(), &[], &mut failures);
         }
         // SW-C01d: exact_descriptor_anchored_symlink_exclusion
@@ -344,10 +384,12 @@ mod sw_enabled {
                 fs::create_dir_all(&ws).unwrap();
                 fs::write(ws.join("Regular.swift"), files.get("Regular.swift").unwrap()).unwrap();
                 let st = Command::new("mkfifo").arg(ws.join("pipe.swift")).status().unwrap();
-                assert!(st.success());
-                let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() }).unwrap();
-                assert!(snap.skipped_special_files.iter().any(|s| s == "pipe.swift"));
-                assert!(!snap.sources.contains_key("pipe.swift"));
+                if st.success() {
+                    let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() }).unwrap();
+                    assert!(snap.skipped_special_files.iter().any(|s| s == "pipe.swift"));
+                    assert!(!snap.sources.contains_key("pipe.swift"));
+                    assert!(snap.sources.contains_key("Regular.swift"));
+                }
             }
         }
         // SW-C01f: exact_unreadable_source_fail_closed
@@ -360,14 +402,19 @@ mod sw_enabled {
                 let tmp = TempDir::new().unwrap();
                 let ws = tmp.path().join("ws");
                 fs::create_dir_all(&ws).unwrap();
-                let p = ws.join("Secret.swift");
-                fs::write(&p, files.get("Secret.swift").unwrap()).unwrap();
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
-                if fs::read(&p).is_err() {
-                    let res = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() });
-                    assert!(matches!(res, Err(SnapshotScanError::UnreadableEntry { .. })));
+                let up = ws.join("Secret.swift");
+                fs::write(&up, files.values().next().unwrap()).unwrap();
+                let mut perms = fs::metadata(&up).unwrap().permissions();
+                perms.set_mode(0o000);
+                fs::set_permissions(&up, perms).unwrap();
+                let is_root = fs::read(&up).is_ok();
+                if !is_root {
+                    let err = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() });
+                    assert!(matches!(err, Err(SnapshotScanError::UnreadableEntry { .. })));
                 }
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+                let mut restore = fs::metadata(&up).unwrap().permissions();
+                restore.set_mode(0o644);
+                fs::set_permissions(&up, restore).unwrap();
             }
         }
         // SW-C02a: exact_construct_identities_and_full_sig
@@ -376,26 +423,27 @@ mod sw_enabled {
             files.insert("Ids.swift".to_string(), vec![115u8, 116, 114, 117, 99, 116, 32, 80, 116, 32, 123, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 32, 125, 10, 102, 105, 110, 97, 108, 32, 99, 108, 97, 115, 115, 32, 66, 111, 120, 60, 84, 62, 32, 123, 32, 108, 101, 116, 32, 118, 58, 32, 84, 10, 105, 110, 105, 116, 40, 118, 58, 32, 84, 41, 32, 123, 32, 115, 101, 108, 102, 46, 118, 32, 61, 32, 118, 32, 125, 10, 100, 101, 105, 110, 105, 116, 32, 123, 125, 32, 125, 10, 101, 110, 117, 109, 32, 75, 105, 110, 100, 32, 123, 32, 99, 97, 115, 101, 32, 97, 44, 32, 98, 40, 99, 111, 100, 101, 58, 32, 73, 110, 116, 41, 32, 125, 10, 97, 99, 116, 111, 114, 32, 83, 116, 111, 114, 101, 32, 123, 32, 102, 117, 110, 99, 32, 112, 105, 110, 103, 40, 41, 32, 123, 125, 32, 125, 10, 112, 114, 111, 116, 111, 99, 111, 108, 32, 65, 112, 105, 32, 123, 125, 10, 102, 117, 110, 99, 32, 109, 111, 118, 101, 40, 102, 114, 111, 109, 32, 105, 110, 116, 101, 114, 110, 97, 108, 78, 97, 109, 101, 79, 110, 101, 58, 32, 73, 110, 116, 44, 32, 95, 32, 114, 97, 119, 58, 32, 83, 116, 114, 105, 110, 103, 41, 32, 116, 104, 114, 111, 119, 115, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 116, 101, 114, 110, 97, 108, 78, 97, 109, 101, 79, 110, 101, 32, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "Ids.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "Ids.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "Ids.swift::<module>#module", rel_path: "Ids.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Pt#struct", rel_path: "Ids.swift", container: None, name: "Pt", kind: "struct", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Pt.x#property", rel_path: "Ids.swift", container: Some("Pt"), name: "x", kind: "property", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Box#class", rel_path: "Ids.swift", container: None, name: "Box", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Box.v#property", rel_path: "Ids.swift", container: Some("Box"), name: "v", kind: "property", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Box.init#constructor#6efa26f9b84c40d3", rel_path: "Ids.swift", container: Some("Box"), name: "init", kind: "constructor", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Box.deinit#deinitializer", rel_path: "Ids.swift", container: Some("Box"), name: "deinit", kind: "deinitializer", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Kind#enum", rel_path: "Ids.swift", container: None, name: "Kind", kind: "enum", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Kind.a#enum_case#314fa4fede7b2acd", rel_path: "Ids.swift", container: Some("Kind"), name: "a", kind: "enum_case", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Kind.b#enum_case#0ed25bfd563e0b86", rel_path: "Ids.swift", container: Some("Kind"), name: "b", kind: "enum_case", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Store#actor", rel_path: "Ids.swift", container: None, name: "Store", kind: "actor", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Store.ping#method#1ce324a33f7a0baa", rel_path: "Ids.swift", container: Some("Store"), name: "ping", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::Api#protocol", rel_path: "Ids.swift", container: None, name: "Api", kind: "protocol", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Ids.swift::move#function#d3d86ff505dea8c9", rel_path: "Ids.swift", container: None, name: "move", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::<module>#module", rel_path: "Ids.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Pt#struct", rel_path: "Ids.swift", container: None, name: "Pt", kind: "struct", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Pt.x#property", rel_path: "Ids.swift", container: Some("Pt"), name: "x", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box#class", rel_path: "Ids.swift", container: None, name: "Box", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box.v#property", rel_path: "Ids.swift", container: Some("Box"), name: "v", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box.init#constructor#6efa26f9b84c40d3", rel_path: "Ids.swift", container: Some("Box"), name: "init", kind: "constructor", full_sig: Some("init||(v:T)|||"), sig_hash: Some("6efa26f9b84c40d3"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box.deinit#deinitializer", rel_path: "Ids.swift", container: Some("Box"), name: "deinit", kind: "deinitializer", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Kind#enum", rel_path: "Ids.swift", container: None, name: "Kind", kind: "enum", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Kind.a#enum_case#314fa4fede7b2acd", rel_path: "Ids.swift", container: Some("Kind"), name: "a", kind: "enum_case", full_sig: Some("enum_case|()"), sig_hash: Some("314fa4fede7b2acd"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Kind.b#enum_case#0ed25bfd563e0b86", rel_path: "Ids.swift", container: Some("Kind"), name: "b", kind: "enum_case", full_sig: Some("enum_case|(code:Int)"), sig_hash: Some("0ed25bfd563e0b86"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Store#actor", rel_path: "Ids.swift", container: None, name: "Store", kind: "actor", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Store.ping#method#1ce324a33f7a0baa", rel_path: "Ids.swift", container: Some("Store"), name: "ping", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Api#protocol", rel_path: "Ids.swift", container: None, name: "Api", kind: "protocol", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::move#function#d3d86ff505dea8c9", rel_path: "Ids.swift", container: None, name: "move", kind: "function", full_sig: Some("func||(from:Int,_:String)|throws|Int|"), sig_hash: Some("d3d86ff505dea8c9"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C02a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C02a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C02a", sb.graph(), &exp_edges, &mut failures);
@@ -408,21 +456,22 @@ mod sw_enabled {
             files.insert("DupExt.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 80, 116, 32, 123, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 32, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 102, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 103, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "DupExt.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "DupExt.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02b: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "DupExt.swift::<module>#module", rel_path: "DupExt.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "DupExt.swift::Pt#struct", rel_path: "DupExt.swift", container: None, name: "Pt", kind: "struct", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DupExt.swift::Pt.x#property", rel_path: "DupExt.swift", container: Some("Pt"), name: "x", kind: "property", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_1", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.f#method#97ab45e4164f4107_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "f", kind: "method", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.tag#property#38afc79af2deb0af_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "tag", kind: "property", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_2", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.g#method#97ab45e4164f4107_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "g", kind: "method", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.tag#property#38afc79af2deb0af_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "tag", kind: "property", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::<module>#module", rel_path: "DupExt.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt#struct", rel_path: "DupExt.swift", container: None, name: "Pt", kind: "struct", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt.x#property", rel_path: "DupExt.swift", container: Some("Pt"), name: "x", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_1", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", full_sig: Some("extension|Pt||"), sig_hash: Some("b8b81178c7e88c0c_1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.f#method#97ab45e4164f4107_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "f", kind: "method", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107_e1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.tag#property#38afc79af2deb0af_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "tag", kind: "property", full_sig: None, sig_hash: Some("38afc79af2deb0af_e1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_2", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", full_sig: Some("extension|Pt||"), sig_hash: Some("b8b81178c7e88c0c_2"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.g#method#97ab45e4164f4107_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "g", kind: "method", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107_e2"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.tag#property#38afc79af2deb0af_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "tag", kind: "property", full_sig: None, sig_hash: Some("38afc79af2deb0af_e2"), is_module: false, is_ordinal: true },
             ];
-            check_symbols("SW-C02b", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C02b", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C02b", sb.graph(), &exp_edges, &mut failures);
@@ -436,19 +485,20 @@ mod sw_enabled {
             files.insert("NestedOrd.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 41, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 41, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "NestedOrd.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02c: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "NestedOrd.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02c: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "NestedOrd.swift::<module>#module", rel_path: "NestedOrd.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "NestedOrd.swift::outer#function#1ce324a33f7a0baa_1", rel_path: "NestedOrd.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner#function#bbe5701de15192f6_p1", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_1"), name: "inner", kind: "function", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1.deep#function#184cc545fe451628_p1", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1"), name: "deep", kind: "function", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "NestedOrd.swift::outer#function#1ce324a33f7a0baa_2", rel_path: "NestedOrd.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner#function#02fa2a929071ab41_p2", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_2"), name: "inner", kind: "function", is_module: false, is_ordinal: true },
-                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2.deep#function#a4a19f49d5b33254_p2", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2"), name: "deep", kind: "function", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::<module>#module", rel_path: "NestedOrd.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "NestedOrd.swift::outer#function#1ce324a33f7a0baa_1", rel_path: "NestedOrd.swift", container: None, name: "outer", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa_1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner#function#bbe5701de15192f6_p1", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_1"), name: "inner", kind: "function", full_sig: Some("func||()||Int||parent_ord:1ce324a33f7a0baa_1"), sig_hash: Some("bbe5701de15192f6_p1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1.deep#function#184cc545fe451628_p1", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1"), name: "deep", kind: "function", full_sig: Some("func||()||Int||parent_ord:bbe5701de15192f6_p1"), sig_hash: Some("184cc545fe451628_p1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer#function#1ce324a33f7a0baa_2", rel_path: "NestedOrd.swift", container: None, name: "outer", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa_2"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner#function#02fa2a929071ab41_p2", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_2"), name: "inner", kind: "function", full_sig: Some("func||()||Int||parent_ord:1ce324a33f7a0baa_2"), sig_hash: Some("02fa2a929071ab41_p2"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2.deep#function#a4a19f49d5b33254_p2", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2"), name: "deep", kind: "function", full_sig: Some("func||()||Int||parent_ord:02fa2a929071ab41_p2"), sig_hash: Some("a4a19f49d5b33254_p2"), is_module: false, is_ordinal: true },
             ];
-            check_symbols("SW-C02c", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C02c", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C02c", sb.graph(), &exp_edges, &mut failures);
@@ -468,19 +518,20 @@ mod sw_enabled {
             files.insert("NestedDurableOverloads.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 120, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 110, 101, 114, 40, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 120, 58, 32, 83, 116, 114, 105, 110, 103, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 110, 101, 114, 40, 41, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "NestedDurableOverloads.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "NestedDurableOverloads.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02d: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "NestedDurableOverloads.swift::<module>#module", rel_path: "NestedDurableOverloads.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer#function#0ce84c48831de5a2", rel_path: "NestedDurableOverloads.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__0ce84c48831de5a2"), name: "inner", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__0ce84c48831de5a2.inner__97ab45e4164f4107"), name: "deep", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer#function#162fe159cd30e063", rel_path: "NestedDurableOverloads.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__162fe159cd30e063"), name: "inner", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__162fe159cd30e063.inner__97ab45e4164f4107"), name: "deep", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::<module>#module", rel_path: "NestedDurableOverloads.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer#function#0ce84c48831de5a2", rel_path: "NestedDurableOverloads.swift", container: None, name: "outer", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__0ce84c48831de5a2"), name: "inner", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__0ce84c48831de5a2.inner__97ab45e4164f4107"), name: "deep", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer#function#162fe159cd30e063", rel_path: "NestedDurableOverloads.swift", container: None, name: "outer", kind: "function", full_sig: Some("func||(x:String)||Int|"), sig_hash: Some("162fe159cd30e063"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__162fe159cd30e063"), name: "inner", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__162fe159cd30e063.inner__97ab45e4164f4107"), name: "deep", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C02d", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C02d", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner#function#97ab45e4164f4107", dst: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "NestedDurableOverloads.swift", site_line: 4 },
                 ExpEdge { src: "NestedDurableOverloads.swift::outer#function#0ce84c48831de5a2", dst: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "NestedDurableOverloads.swift", site_line: 6 },
@@ -498,15 +549,16 @@ mod sw_enabled {
             files.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "S1.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "S1.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "S1.swift::run#function#97ab45e4164f4107", rel_path: "S1.swift", container: None, name: "run", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::run#function#97ab45e4164f4107", rel_path: "S1.swift", container: None, name: "run", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C03a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C03a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
             ];
@@ -520,19 +572,20 @@ mod sw_enabled {
             files.insert("B.swift".to_string(), vec![108u8, 101, 116, 32, 111, 116, 104, 101, 114, 32, 61, 32, 48, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "A.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
-                if rel == "B.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "A.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03b: {rel} parse_status {:?} != Ok", ext.parse_status)); }
+                if rel == "B.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03b: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "A.swift::openInternal#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "openInternal", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "A.swift::pvt#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "pvt", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "A.swift::caller#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "B.swift::<module>#module", rel_path: "B.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "B.swift::other#variable", rel_path: "B.swift", container: None, name: "other", kind: "variable", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::openInternal#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "openInternal", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::pvt#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "pvt", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::caller#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::<module>#module", rel_path: "B.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::other#variable", rel_path: "B.swift", container: None, name: "other", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C03b", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C03b", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
             ];
@@ -548,15 +601,16 @@ mod sw_enabled {
             files.insert("SingleInternal.swift".to_string(), vec![102u8, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "SingleInternal.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03c: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "SingleInternal.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03c: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "SingleInternal.swift::<module>#module", rel_path: "SingleInternal.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "SingleInternal.swift::openInternal#function#97ab45e4164f4107", rel_path: "SingleInternal.swift", container: None, name: "openInternal", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "SingleInternal.swift::caller#function#97ab45e4164f4107", rel_path: "SingleInternal.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "SingleInternal.swift::<module>#module", rel_path: "SingleInternal.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "SingleInternal.swift::openInternal#function#97ab45e4164f4107", rel_path: "SingleInternal.swift", container: None, name: "openInternal", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "SingleInternal.swift::caller#function#97ab45e4164f4107", rel_path: "SingleInternal.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C03c", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C03c", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C03c", sb.graph(), &exp_edges, &mut failures);
@@ -571,18 +625,19 @@ mod sw_enabled {
             files.insert("S3.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 70, 32, 123, 10, 32, 32, 32, 32, 115, 116, 97, 116, 105, 99, 32, 102, 117, 110, 99, 32, 115, 116, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 99, 108, 97, 115, 115, 32, 102, 117, 110, 99, 32, 111, 118, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 102, 105, 110, 97, 108, 32, 99, 108, 97, 115, 115, 32, 102, 117, 110, 99, 32, 102, 99, 40, 41, 32, 123, 125, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 40, 41, 32, 123, 10, 32, 32, 32, 32, 70, 46, 115, 116, 40, 41, 10, 32, 32, 32, 32, 70, 46, 102, 99, 40, 41, 10, 32, 32, 32, 32, 70, 46, 111, 118, 40, 41, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "S3.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C04a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "S3.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C04a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "S3.swift::<module>#module", rel_path: "S3.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "S3.swift::F#class", rel_path: "S3.swift", container: None, name: "F", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S3.swift::F.st#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "st", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S3.swift::F.ov#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "ov", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S3.swift::F.fc#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "fc", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S3.swift::go#function#1ce324a33f7a0baa", rel_path: "S3.swift", container: None, name: "go", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::<module>#module", rel_path: "S3.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F#class", rel_path: "S3.swift", container: None, name: "F", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F.st#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "st", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F.ov#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "ov", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F.fc#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "fc", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::go#function#1ce324a33f7a0baa", rel_path: "S3.swift", container: None, name: "go", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C04a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C04a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "S3.swift::go#function#1ce324a33f7a0baa", dst: "S3.swift::F.st#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ModuleQualifiedCall, site_file: "S3.swift", site_line: 7 },
                 ExpEdge { src: "S3.swift::go#function#1ce324a33f7a0baa", dst: "S3.swift::F.fc#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ModuleQualifiedCall, site_file: "S3.swift", site_line: 8 },
@@ -599,18 +654,19 @@ mod sw_enabled {
             files.insert("S4.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 79, 112, 101, 110, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 121, 110, 77, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 102, 105, 110, 97, 108, 32, 102, 117, 110, 99, 32, 102, 105, 110, 77, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 77, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 102, 105, 110, 97, 108, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 102, 105, 110, 77, 40, 41, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 112, 118, 116, 77, 40, 41, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 100, 121, 110, 77, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "S4.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C05a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "S4.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C05a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "S4.swift::<module>#module", rel_path: "S4.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "S4.swift::OpenBase#class", rel_path: "S4.swift", container: None, name: "OpenBase", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S4.swift::OpenBase.dynM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "dynM", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S4.swift::OpenBase.finM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "finM", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S4.swift::OpenBase.pvtM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "pvtM", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S4.swift::OpenBase.caller#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "caller", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::<module>#module", rel_path: "S4.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase#class", rel_path: "S4.swift", container: None, name: "OpenBase", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.dynM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "dynM", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.finM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "finM", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.pvtM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "pvtM", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.caller#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "caller", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C05a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C05a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "S4.swift::OpenBase.caller#method#1ce324a33f7a0baa", dst: "S4.swift::OpenBase.finM#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::SelfDirectMethodCall, site_file: "S4.swift", site_line: 6 },
                 ExpEdge { src: "S4.swift::OpenBase.caller#method#1ce324a33f7a0baa", dst: "S4.swift::OpenBase.pvtM#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::SelfDirectMethodCall, site_file: "S4.swift", site_line: 7 },
@@ -627,17 +683,18 @@ mod sw_enabled {
             files.insert("S5a.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 109, 40, 41, 32, 123, 125, 10, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 83, 117, 98, 58, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 111, 118, 101, 114, 114, 105, 100, 101, 32, 102, 117, 110, 99, 32, 109, 40, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 117, 112, 101, 114, 46, 109, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "S5a.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C06a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "S5a.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C06a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "S5a.swift::<module>#module", rel_path: "S5a.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "S5a.swift::Base#class", rel_path: "S5a.swift", container: None, name: "Base", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S5a.swift::Base.m#method#1ce324a33f7a0baa", rel_path: "S5a.swift", container: Some("Base"), name: "m", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S5a.swift::Sub#class", rel_path: "S5a.swift", container: None, name: "Sub", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S5a.swift::Sub.m#method#1ce324a33f7a0baa", rel_path: "S5a.swift", container: Some("Sub"), name: "m", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::<module>#module", rel_path: "S5a.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Base#class", rel_path: "S5a.swift", container: None, name: "Base", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Base.m#method#1ce324a33f7a0baa", rel_path: "S5a.swift", container: Some("Base"), name: "m", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Sub#class", rel_path: "S5a.swift", container: None, name: "Sub", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Sub.m#method#1ce324a33f7a0baa", rel_path: "S5a.swift", container: Some("Sub"), name: "m", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C06a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C06a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "S5a.swift::Sub#class", dst: "S5a.swift::Base#class", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ExplicitClassBase, site_file: "S5a.swift", site_line: 4 },
                 ExpEdge { src: "S5a.swift::Sub.m#method#1ce324a33f7a0baa", dst: "S5a.swift::Base.m#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Inferred, provenance: EdgeProvenanceKind::SuperMethodDispatch, site_file: "S5a.swift", site_line: 6 },
@@ -651,19 +708,20 @@ mod sw_enabled {
             files.insert("S6.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 83, 121, 110, 116, 104, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 97, 58, 32, 73, 110, 116, 10, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 69, 120, 112, 108, 105, 99, 105, 116, 83, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 10, 32, 32, 32, 32, 105, 110, 105, 116, 40, 120, 58, 32, 73, 110, 116, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 120, 32, 61, 32, 120, 10, 32, 32, 32, 32, 125, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 40, 41, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 95, 32, 61, 32, 83, 121, 110, 116, 104, 40, 97, 58, 32, 49, 41, 10, 32, 32, 32, 32, 108, 101, 116, 32, 95, 32, 61, 32, 69, 120, 112, 108, 105, 99, 105, 116, 83, 40, 120, 58, 32, 50, 41, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "S6.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C07a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "S6.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C07a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "S6.swift::<module>#module", rel_path: "S6.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "S6.swift::Synth#struct", rel_path: "S6.swift", container: None, name: "Synth", kind: "struct", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S6.swift::Synth.a#property", rel_path: "S6.swift", container: Some("Synth"), name: "a", kind: "property", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S6.swift::ExplicitS#struct", rel_path: "S6.swift", container: None, name: "ExplicitS", kind: "struct", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S6.swift::ExplicitS.x#property", rel_path: "S6.swift", container: Some("ExplicitS"), name: "x", kind: "property", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S6.swift::ExplicitS.init#constructor#cb38b9247dd7afec", rel_path: "S6.swift", container: Some("ExplicitS"), name: "init", kind: "constructor", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S6.swift::go#function#1ce324a33f7a0baa", rel_path: "S6.swift", container: None, name: "go", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::<module>#module", rel_path: "S6.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::Synth#struct", rel_path: "S6.swift", container: None, name: "Synth", kind: "struct", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::Synth.a#property", rel_path: "S6.swift", container: Some("Synth"), name: "a", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::ExplicitS#struct", rel_path: "S6.swift", container: None, name: "ExplicitS", kind: "struct", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::ExplicitS.x#property", rel_path: "S6.swift", container: Some("ExplicitS"), name: "x", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::ExplicitS.init#constructor#cb38b9247dd7afec", rel_path: "S6.swift", container: Some("ExplicitS"), name: "init", kind: "constructor", full_sig: Some("init||(x:Int)|||"), sig_hash: Some("cb38b9247dd7afec"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::go#function#1ce324a33f7a0baa", rel_path: "S6.swift", container: None, name: "go", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C07a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C07a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "S6.swift::go#function#1ce324a33f7a0baa", dst: "S6.swift::ExplicitS.init#constructor#cb38b9247dd7afec", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S6.swift", site_line: 12 },
             ];
@@ -680,17 +738,18 @@ mod sw_enabled {
             files.insert("S8.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 112, 114, 111, 116, 111, 99, 111, 108, 32, 80, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 112, 114, 111, 116, 111, 99, 111, 108, 32, 81, 58, 32, 80, 32, 123, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 67, 32, 123, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 68, 58, 32, 67, 44, 32, 81, 32, 123, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "S8.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C08a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "S8.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C08a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "S8.swift::<module>#module", rel_path: "S8.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "S8.swift::P#protocol", rel_path: "S8.swift", container: None, name: "P", kind: "protocol", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S8.swift::Q#protocol", rel_path: "S8.swift", container: None, name: "Q", kind: "protocol", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S8.swift::C#class", rel_path: "S8.swift", container: None, name: "C", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "S8.swift::D#class", rel_path: "S8.swift", container: None, name: "D", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::<module>#module", rel_path: "S8.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::P#protocol", rel_path: "S8.swift", container: None, name: "P", kind: "protocol", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::Q#protocol", rel_path: "S8.swift", container: None, name: "Q", kind: "protocol", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::C#class", rel_path: "S8.swift", container: None, name: "C", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::D#class", rel_path: "S8.swift", container: None, name: "D", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C08a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C08a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "S8.swift::Q#protocol", dst: "S8.swift::P#protocol", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::InterfaceExtends, site_file: "S8.swift", site_line: 2 },
                 ExpEdge { src: "S8.swift::D#class", dst: "S8.swift::C#class", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ExplicitClassBase, site_file: "S8.swift", site_line: 4 },
@@ -706,21 +765,22 @@ mod sw_enabled {
             files.insert("DefB.swift".to_string(), vec![105u8, 109, 112, 111, 114, 116, 32, 77, 111, 100, 10, 112, 114, 105, 118, 97, 116, 101, 32, 97, 99, 116, 111, 114, 32, 65, 99, 116, 32, 123, 32, 102, 117, 110, 99, 32, 119, 111, 114, 107, 40, 41, 32, 123, 125, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 105, 110, 97, 108, 32, 99, 108, 97, 115, 115, 32, 84, 32, 123, 32, 102, 117, 110, 99, 32, 105, 110, 115, 116, 40, 41, 32, 123, 125, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 116, 58, 32, 84, 44, 32, 97, 58, 32, 65, 99, 116, 41, 32, 97, 115, 121, 110, 99, 32, 123, 10, 32, 32, 32, 32, 99, 114, 111, 115, 115, 70, 110, 40, 41, 10, 32, 32, 32, 32, 116, 46, 105, 110, 115, 116, 40, 41, 10, 32, 32, 32, 32, 97, 119, 97, 105, 116, 32, 97, 46, 119, 111, 114, 107, 40, 41, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "DefA.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C09a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
-                if rel == "DefB.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C09a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "DefA.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C09a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
+                if rel == "DefB.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C09a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "DefA.swift::<module>#module", rel_path: "DefA.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "DefA.swift::crossFn#function#1ce324a33f7a0baa", rel_path: "DefA.swift", container: None, name: "crossFn", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DefB.swift::<module>#module", rel_path: "DefB.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "DefB.swift::Act#actor", rel_path: "DefB.swift", container: None, name: "Act", kind: "actor", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DefB.swift::Act.work#method#1ce324a33f7a0baa", rel_path: "DefB.swift", container: Some("Act"), name: "work", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DefB.swift::T#class", rel_path: "DefB.swift", container: None, name: "T", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DefB.swift::T.inst#method#1ce324a33f7a0baa", rel_path: "DefB.swift", container: Some("T"), name: "inst", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DefB.swift::run#function#155c571b20f30080", rel_path: "DefB.swift", container: None, name: "run", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefA.swift::<module>#module", rel_path: "DefA.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DefA.swift::crossFn#function#1ce324a33f7a0baa", rel_path: "DefA.swift", container: None, name: "crossFn", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::<module>#module", rel_path: "DefB.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::Act#actor", rel_path: "DefB.swift", container: None, name: "Act", kind: "actor", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::Act.work#method#1ce324a33f7a0baa", rel_path: "DefB.swift", container: Some("Act"), name: "work", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::T#class", rel_path: "DefB.swift", container: None, name: "T", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::T.inst#method#1ce324a33f7a0baa", rel_path: "DefB.swift", container: Some("T"), name: "inst", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::run#function#155c571b20f30080", rel_path: "DefB.swift", container: None, name: "run", kind: "function", full_sig: Some("func||(t:T,a:Act)|async|Void|"), sig_hash: Some("155c571b20f30080"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C09a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C09a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C09a", sb.graph(), &exp_edges, &mut failures);
@@ -744,16 +804,17 @@ mod sw_enabled {
             files.insert("Lit.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 73, 110, 116, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 68, 111, 117, 98, 108, 101, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 116, 101, 115, 116, 76, 105, 116, 40, 41, 32, 123, 10, 32, 32, 32, 32, 111, 118, 40, 120, 58, 32, 52, 50, 41, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "Lit.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C10a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "Lit.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C10a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "Lit.swift::<module>#module", rel_path: "Lit.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "Lit.swift::ov#function#5ed6c33e9ebc20c6", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Lit.swift::ov#function#3ada3d22517ff2cb", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Lit.swift::testLit#function#1ce324a33f7a0baa", rel_path: "Lit.swift", container: None, name: "testLit", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::<module>#module", rel_path: "Lit.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::ov#function#5ed6c33e9ebc20c6", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", full_sig: Some("func||(x:Int)||Void|"), sig_hash: Some("5ed6c33e9ebc20c6"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::ov#function#3ada3d22517ff2cb", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", full_sig: Some("func||(x:Double)||Void|"), sig_hash: Some("3ada3d22517ff2cb"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::testLit#function#1ce324a33f7a0baa", rel_path: "Lit.swift", container: None, name: "testLit", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C10a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C10a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C10a", sb.graph(), &exp_edges, &mut failures);
@@ -769,17 +830,18 @@ mod sw_enabled {
             files.insert("CfgSplit.swift".to_string(), vec![35u8, 105, 102, 32, 70, 76, 65, 71, 10, 115, 116, 114, 117, 99, 116, 32, 83, 112, 108, 105, 116, 32, 123, 10, 35, 101, 108, 115, 101, 10, 99, 108, 97, 115, 115, 32, 83, 112, 108, 105, 116, 32, 123, 10, 35, 101, 110, 100, 105, 102, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 109, 101, 109, 98, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "CfgSplit.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11a: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
-                if rel == "CfgUnclosed.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "CfgSplit.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11a: {rel} parse_status {:?} != PartialError", ext.parse_status)); }
+                if rel == "CfgUnclosed.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "CfgUnclosed.swift::<module>#module", rel_path: "CfgUnclosed.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "CfgUnclosed.swift::hiddenUnclosed#function#1ce324a33f7a0baa", rel_path: "CfgUnclosed.swift", container: None, name: "hiddenUnclosed", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "CfgUnclosed.swift::callHidden#function#1ce324a33f7a0baa", rel_path: "CfgUnclosed.swift", container: None, name: "callHidden", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "CfgSplit.swift::<module>#module", rel_path: "CfgSplit.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "CfgUnclosed.swift::<module>#module", rel_path: "CfgUnclosed.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "CfgUnclosed.swift::hiddenUnclosed#function#1ce324a33f7a0baa", rel_path: "CfgUnclosed.swift", container: None, name: "hiddenUnclosed", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "CfgUnclosed.swift::callHidden#function#1ce324a33f7a0baa", rel_path: "CfgUnclosed.swift", container: None, name: "callHidden", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "CfgSplit.swift::<module>#module", rel_path: "CfgSplit.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
             ];
-            check_symbols("SW-C11a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C11a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C11a", sb.graph(), &exp_edges, &mut failures);
@@ -794,15 +856,16 @@ mod sw_enabled {
             files.insert("ConsecutiveInitErr.swift".to_string(), vec![99u8, 108, 97, 115, 115, 32, 66, 97, 115, 101, 32, 123, 32, 105, 110, 105, 116, 40, 99, 111, 100, 101, 58, 32, 73, 110, 116, 41, 32, 123, 125, 32, 99, 111, 110, 118, 101, 110, 105, 101, 110, 99, 101, 32, 105, 110, 105, 116, 40, 41, 32, 123, 32, 115, 101, 108, 102, 46, 105, 110, 105, 116, 40, 99, 111, 100, 101, 58, 32, 48, 41, 32, 125, 32, 100, 101, 105, 110, 105, 116, 32, 123, 125, 32, 125, 10, 115, 116, 114, 117, 99, 116, 32, 67, 104, 101, 99, 107, 101, 100, 32, 123, 32, 105, 110, 105, 116, 63, 40, 114, 97, 119, 58, 32, 83, 116, 114, 105, 110, 103, 41, 32, 123, 32, 105, 102, 32, 114, 97, 119, 46, 105, 115, 69, 109, 112, 116, 121, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 110, 105, 108, 32, 125, 32, 125, 32, 105, 110, 105, 116, 33, 40, 102, 111, 114, 99, 101, 100, 58, 32, 73, 110, 116, 41, 32, 123, 32, 115, 101, 108, 102, 46, 105, 110, 105, 116, 40, 114, 97, 119, 58, 32, 34, 120, 34, 41, 32, 125, 32, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "ConsecutiveInitErr.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11b: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
+                if rel == "ConsecutiveInitErr.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11b: {rel} parse_status {:?} != PartialError", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "ConsecutiveInitErr.swift::<module>#module", rel_path: "ConsecutiveInitErr.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "ConsecutiveInitErr.swift::Base#class", rel_path: "ConsecutiveInitErr.swift", container: None, name: "Base", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "ConsecutiveInitErr.swift::Checked#struct", rel_path: "ConsecutiveInitErr.swift", container: None, name: "Checked", kind: "struct", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "ConsecutiveInitErr.swift::<module>#module", rel_path: "ConsecutiveInitErr.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "ConsecutiveInitErr.swift::Base#class", rel_path: "ConsecutiveInitErr.swift", container: None, name: "Base", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "ConsecutiveInitErr.swift::Checked#struct", rel_path: "ConsecutiveInitErr.swift", container: None, name: "Checked", kind: "struct", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C11b", sb.graph(), &exps, true, &mut failures);
+            check_symbols("SW-C11b", sb.graph(), &swift_syms, &exps, true, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C11b", sb.graph(), &exp_edges, &mut failures);
@@ -816,15 +879,16 @@ mod sw_enabled {
             files.insert("UnterminatedComment.swift".to_string(), vec![47u8, 42, 32, 117, 110, 116, 101, 114, 109, 105, 110, 97, 116, 101, 100, 32, 47, 42, 32, 110, 101, 115, 116, 101, 100, 32, 99, 111, 109, 109, 101, 110, 116, 10, 102, 117, 110, 99, 32, 110, 111, 116, 82, 101, 97, 99, 104, 101, 100, 40, 41, 32, 123, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "MalformedDecl.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11c: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
-                if rel == "UnterminatedComment.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11c: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
+                if rel == "MalformedDecl.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11c: {rel} parse_status {:?} != PartialError", ext.parse_status)); }
+                if rel == "UnterminatedComment.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11c: {rel} parse_status {:?} != PartialError", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "MalformedDecl.swift::<module>#module", rel_path: "MalformedDecl.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "UnterminatedComment.swift::<module>#module", rel_path: "UnterminatedComment.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "MalformedDecl.swift::<module>#module", rel_path: "MalformedDecl.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "UnterminatedComment.swift::<module>#module", rel_path: "UnterminatedComment.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
             ];
-            check_symbols("SW-C11c", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C11c", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C11c", sb.graph(), &exp_edges, &mut failures);
@@ -841,26 +905,27 @@ mod sw_enabled {
             files.insert("NestedComments.swift".to_string(), vec![47u8, 47, 47, 32, 68, 111, 99, 32, 99, 111, 109, 109, 101, 110, 116, 10, 102, 117, 110, 99, 32, 118, 105, 115, 105, 98, 108, 101, 66, 101, 102, 111, 114, 101, 40, 41, 32, 123, 125, 10, 47, 42, 32, 108, 101, 118, 101, 108, 49, 32, 47, 42, 32, 108, 101, 118, 101, 108, 50, 32, 102, 117, 110, 99, 32, 104, 105, 100, 100, 101, 110, 73, 110, 115, 105, 100, 101, 78, 101, 115, 116, 101, 100, 67, 111, 109, 109, 101, 110, 116, 40, 41, 32, 123, 125, 32, 42, 47, 32, 115, 116, 105, 108, 108, 32, 108, 101, 118, 101, 108, 49, 32, 42, 47, 10, 102, 117, 110, 99, 32, 118, 105, 115, 105, 98, 108, 101, 65, 102, 116, 101, 114, 40, 41, 32, 123, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "RawStrings.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
-                if rel == "Interp.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
-                if rel == "NestedComments.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "RawStrings.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status {:?} != Ok", ext.parse_status)); }
+                if rel == "Interp.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status {:?} != Ok", ext.parse_status)); }
+                if rel == "NestedComments.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "RawStrings.swift::<module>#module", rel_path: "RawStrings.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "RawStrings.swift::r#variable", rel_path: "RawStrings.swift", container: None, name: "r", kind: "variable", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "RawStrings.swift::m#variable", rel_path: "RawStrings.swift", container: None, name: "m", kind: "variable", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "RawStrings.swift::rm#variable", rel_path: "RawStrings.swift", container: None, name: "rm", kind: "variable", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Interp.swift::<module>#module", rel_path: "Interp.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "Interp.swift::helper#function#97ab45e4164f4107", rel_path: "Interp.swift", container: None, name: "helper", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Interp.swift::s1#variable", rel_path: "Interp.swift", container: None, name: "s1", kind: "variable", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Interp.swift::s2#variable", rel_path: "Interp.swift", container: None, name: "s2", kind: "variable", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Interp.swift::s3#variable", rel_path: "Interp.swift", container: None, name: "s3", kind: "variable", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "NestedComments.swift::<module>#module", rel_path: "NestedComments.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "NestedComments.swift::visibleBefore#function#1ce324a33f7a0baa", rel_path: "NestedComments.swift", container: None, name: "visibleBefore", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "NestedComments.swift::visibleAfter#function#1ce324a33f7a0baa", rel_path: "NestedComments.swift", container: None, name: "visibleAfter", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "RawStrings.swift::<module>#module", rel_path: "RawStrings.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "RawStrings.swift::r#variable", rel_path: "RawStrings.swift", container: None, name: "r", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "RawStrings.swift::m#variable", rel_path: "RawStrings.swift", container: None, name: "m", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "RawStrings.swift::rm#variable", rel_path: "RawStrings.swift", container: None, name: "rm", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::<module>#module", rel_path: "Interp.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::helper#function#97ab45e4164f4107", rel_path: "Interp.swift", container: None, name: "helper", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::s1#variable", rel_path: "Interp.swift", container: None, name: "s1", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::s2#variable", rel_path: "Interp.swift", container: None, name: "s2", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::s3#variable", rel_path: "Interp.swift", container: None, name: "s3", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedComments.swift::<module>#module", rel_path: "NestedComments.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "NestedComments.swift::visibleBefore#function#1ce324a33f7a0baa", rel_path: "NestedComments.swift", container: None, name: "visibleBefore", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedComments.swift::visibleAfter#function#1ce324a33f7a0baa", rel_path: "NestedComments.swift", container: None, name: "visibleAfter", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C11d", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C11d", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C11d", sb.graph(), &exp_edges, &mut failures);
@@ -876,15 +941,16 @@ mod sw_enabled {
             files.insert("TypeMismatch.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 116, 97, 107, 101, 73, 110, 116, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 116, 97, 107, 101, 73, 110, 116, 40, 120, 58, 32, 34, 110, 111, 112, 101, 34, 41, 32, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "TypeMismatch.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "TypeMismatch.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12a: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "TypeMismatch.swift::<module>#module", rel_path: "TypeMismatch.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "TypeMismatch.swift::takeInt#function#0ce84c48831de5a2", rel_path: "TypeMismatch.swift", container: None, name: "takeInt", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "TypeMismatch.swift::caller#function#97ab45e4164f4107", rel_path: "TypeMismatch.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "TypeMismatch.swift::<module>#module", rel_path: "TypeMismatch.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "TypeMismatch.swift::takeInt#function#0ce84c48831de5a2", rel_path: "TypeMismatch.swift", container: None, name: "takeInt", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "TypeMismatch.swift::caller#function#97ab45e4164f4107", rel_path: "TypeMismatch.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C12a", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C12a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C12a", sb.graph(), &exp_edges, &mut failures);
@@ -899,15 +965,16 @@ mod sw_enabled {
             files.insert("DefaultArgOmit.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 119, 105, 116, 104, 68, 101, 102, 40, 97, 58, 32, 73, 110, 116, 44, 32, 98, 58, 32, 73, 110, 116, 32, 61, 32, 49, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 97, 32, 43, 32, 98, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 119, 105, 116, 104, 68, 101, 102, 40, 97, 58, 32, 49, 41, 32, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "DefaultArgOmit.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "DefaultArgOmit.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12b: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "DefaultArgOmit.swift::<module>#module", rel_path: "DefaultArgOmit.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "DefaultArgOmit.swift::withDef#function#1ea57a75dc9cbcfe", rel_path: "DefaultArgOmit.swift", container: None, name: "withDef", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "DefaultArgOmit.swift::caller#function#97ab45e4164f4107", rel_path: "DefaultArgOmit.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefaultArgOmit.swift::<module>#module", rel_path: "DefaultArgOmit.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DefaultArgOmit.swift::withDef#function#1ea57a75dc9cbcfe", rel_path: "DefaultArgOmit.swift", container: None, name: "withDef", kind: "function", full_sig: Some("func||(a:Int,b:Int)||Int|"), sig_hash: Some("1ea57a75dc9cbcfe"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefaultArgOmit.swift::caller#function#97ab45e4164f4107", rel_path: "DefaultArgOmit.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C12b", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C12b", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C12b", sb.graph(), &exp_edges, &mut failures);
@@ -922,15 +989,16 @@ mod sw_enabled {
             files.insert("Variadic.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 115, 117, 109, 65, 108, 108, 40, 95, 32, 120, 115, 58, 32, 73, 110, 116, 46, 46, 46, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 48, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 115, 117, 109, 65, 108, 108, 40, 49, 41, 32, 43, 32, 115, 117, 109, 65, 108, 108, 40, 49, 44, 32, 50, 41, 32, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "Variadic.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12c: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "Variadic.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12c: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "Variadic.swift::<module>#module", rel_path: "Variadic.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "Variadic.swift::sumAll#function#9d27a2e9bb7d3e6e", rel_path: "Variadic.swift", container: None, name: "sumAll", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Variadic.swift::caller#function#97ab45e4164f4107", rel_path: "Variadic.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Variadic.swift::<module>#module", rel_path: "Variadic.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Variadic.swift::sumAll#function#9d27a2e9bb7d3e6e", rel_path: "Variadic.swift", container: None, name: "sumAll", kind: "function", full_sig: Some("func||(_:Int...)||Int|"), sig_hash: Some("9d27a2e9bb7d3e6e"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Variadic.swift::caller#function#97ab45e4164f4107", rel_path: "Variadic.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C12c", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C12c", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
             ];
             check_edges("SW-C12c", sb.graph(), &exp_edges, &mut failures);
@@ -946,22 +1014,23 @@ mod sw_enabled {
             files.insert("PrivateAccess.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 115, 101, 99, 114, 101, 116, 40, 41, 32, 123, 125, 10, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 83, 117, 98, 58, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 116, 114, 121, 83, 101, 99, 114, 101, 116, 40, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 117, 112, 101, 114, 46, 115, 101, 99, 114, 101, 116, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
             for (rel, bytes) in &files {
                 let ext = extract_swift_file(rel, bytes);
-                if rel == "Shadow.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
-                if rel == "PrivateAccess.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "Shadow.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12d: {rel} parse_status {:?} != Ok", ext.parse_status)); }
+                if rel == "PrivateAccess.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12d: {rel} parse_status {:?} != Ok", ext.parse_status)); }
             }
             let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let swift_syms = collect_swift_symbols(&files);
             let exps = vec![
-                ExpSym { canonical_key: "Shadow.swift::<module>#module", rel_path: "Shadow.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "Shadow.swift::helper#function#0ce84c48831de5a2", rel_path: "Shadow.swift", container: None, name: "helper", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Shadow.swift::shadowParam#function#426211e613be6d0c", rel_path: "Shadow.swift", container: None, name: "shadowParam", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "Shadow.swift::shadowLocal#function#97ab45e4164f4107", rel_path: "Shadow.swift", container: None, name: "shadowLocal", kind: "function", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "PrivateAccess.swift::<module>#module", rel_path: "PrivateAccess.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                ExpSym { canonical_key: "PrivateAccess.swift::Base#class", rel_path: "PrivateAccess.swift", container: None, name: "Base", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "PrivateAccess.swift::Base.secret#method#1ce324a33f7a0baa", rel_path: "PrivateAccess.swift", container: Some("Base"), name: "secret", kind: "method", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "PrivateAccess.swift::Sub#class", rel_path: "PrivateAccess.swift", container: None, name: "Sub", kind: "class", is_module: false, is_ordinal: false },
-                ExpSym { canonical_key: "PrivateAccess.swift::Sub.trySecret#method#1ce324a33f7a0baa", rel_path: "PrivateAccess.swift", container: Some("Sub"), name: "trySecret", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Shadow.swift::<module>#module", rel_path: "Shadow.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Shadow.swift::helper#function#0ce84c48831de5a2", rel_path: "Shadow.swift", container: None, name: "helper", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Shadow.swift::shadowParam#function#426211e613be6d0c", rel_path: "Shadow.swift", container: None, name: "shadowParam", kind: "function", full_sig: Some("func||(helper:(Int)->Int)||Int|"), sig_hash: Some("426211e613be6d0c"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Shadow.swift::shadowLocal#function#97ab45e4164f4107", rel_path: "Shadow.swift", container: None, name: "shadowLocal", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::<module>#module", rel_path: "PrivateAccess.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Base#class", rel_path: "PrivateAccess.swift", container: None, name: "Base", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Base.secret#method#1ce324a33f7a0baa", rel_path: "PrivateAccess.swift", container: Some("Base"), name: "secret", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Sub#class", rel_path: "PrivateAccess.swift", container: None, name: "Sub", kind: "class", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Sub.trySecret#method#1ce324a33f7a0baa", rel_path: "PrivateAccess.swift", container: Some("Sub"), name: "trySecret", kind: "method", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            check_symbols("SW-C12d", sb.graph(), &exps, false, &mut failures);
+            check_symbols("SW-C12d", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
                 ExpEdge { src: "PrivateAccess.swift::Sub#class", dst: "PrivateAccess.swift::Base#class", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ExplicitClassBase, site_file: "PrivateAccess.swift", site_line: 4 },
             ];
@@ -991,23 +1060,179 @@ mod sw_enabled {
             assert!(b_ext.ast_v2_fp.as_deref().unwrap().starts_with("ast-v2:swift:1:1:"));
             assert_ne!(b_ext.body_fp, s_ext.body_fp);
             assert_ne!(b_ext.ast_v2_fp, s_ext.ast_v2_fp);
-            for (lbl, bytes) in [("Before", files.get("Before.swift").unwrap()), ("Trivia", files.get("AfterTriviaOnly.swift").unwrap()), ("Sem", files.get("AfterSemanticChange.swift").unwrap())] {
+            for (lbl, bytes) in [("SW-C13a/Before", files.get("Before.swift").unwrap()), ("SW-C13a/Trivia", files.get("AfterTriviaOnly.swift").unwrap()), ("SW-C13a/Sem", files.get("AfterSemanticChange.swift").unwrap())] {
                 let mut m = BTreeMap::new();
                 m.insert("Pair.swift".to_string(), bytes.clone());
                 let sb = SwiftGraphBuilder::build_from_sources(&m);
+                let swift_syms = collect_swift_symbols(&m);
                 let exps = vec![
-                    ExpSym { canonical_key: "Pair.swift::<module>#module", rel_path: "Pair.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
-                    ExpSym { canonical_key: "Pair.swift::compute#function#0ce84c48831de5a2", rel_path: "Pair.swift", container: None, name: "compute", kind: "function", is_module: false, is_ordinal: false },
+                    ExpSym { canonical_key: "Pair.swift::<module>#module", rel_path: "Pair.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                    ExpSym { canonical_key: "Pair.swift::compute#function#0ce84c48831de5a2", rel_path: "Pair.swift", container: None, name: "compute", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
                 ];
-                check_symbols(lbl, sb.graph(), &exps, false, &mut failures);
+                check_symbols(lbl, sb.graph(), &swift_syms, &exps, false, &mut failures);
             }
         }
         assert!(failures.is_empty(), "SW-C frozen fixture failures:\n{}", failures.join("\n"));
     }
 
     #[test]
+    fn p2c2_swift_r01_winning_scope_blockers_and_proven_exclusions() {
+        // 1. SW-S1a: competing generic blocks; proven-inapplicable generic does NOT block
+        {
+            let mut m_block = BTreeMap::new();
+            m_block.insert("S.swift".to_string(), b"private func f<T>(x: T) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            let sb_block = SwiftGraphBuilder::build_from_sources(&m_block);
+            assert!(sb_block.graph().edges.is_empty(), "competing generic must block edge");
+            assert!(sb_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
+
+            let mut m_inapp = BTreeMap::new();
+            m_inapp.insert("S.swift".to_string(), b"private func f<T>(y: T) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            let sb_inapp = SwiftGraphBuilder::build_from_sources(&m_inapp);
+            assert_eq!(sb_inapp.graph().edges.len(), 1, "proven-inapplicable generic must not block");
+            assert!(sb_inapp.graph().unresolved_references.is_empty());
+        }
+        // 2. SW-S1a: competing default & variadic block; proven-inapplicable default/variadic do NOT block
+        {
+            let mut m_def_block = BTreeMap::new();
+            m_def_block.insert("S.swift".to_string(), b"private func f(a: Int, b: Int = 1) {}\nprivate func f(a: Int) {}\nprivate func go() { f(a: 1) }\n".to_vec());
+            let sb_def_block = SwiftGraphBuilder::build_from_sources(&m_def_block);
+            assert!(sb_def_block.graph().edges.is_empty());
+            assert!(sb_def_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
+
+            let mut m_var_block = BTreeMap::new();
+            m_var_block.insert("S.swift".to_string(), b"private func f(_ xs: Int...) {}\nprivate func f(_ x: Int) {}\nprivate func go() { f(1) }\n".to_vec());
+            let sb_var_block = SwiftGraphBuilder::build_from_sources(&m_var_block);
+            assert!(sb_var_block.graph().edges.is_empty());
+            assert!(sb_var_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
+
+            let mut m_ok = BTreeMap::new();
+            m_ok.insert("S.swift".to_string(), b"private func f(z: Int, b: Int = 1) {}\nprivate func f(w: String...) {}\nprivate func f(a: Int) {}\nprivate func go() { f(a: 1) }\n".to_vec());
+            let sb_ok = SwiftGraphBuilder::build_from_sources(&m_ok);
+            assert_eq!(sb_ok.graph().edges.len(), 1);
+            assert!(sb_ok.graph().unresolved_references.is_empty());
+        }
+        // 3. SW-S1a: competing non-file-local contextual sibling blocks with UnsupportedBuildConfig; proven-inapplicable internal sibling does NOT
+        {
+            let mut m_nfl_block = BTreeMap::new();
+            m_nfl_block.insert("S.swift".to_string(), b"func f(x: Double) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            let sb_nfl_block = SwiftGraphBuilder::build_from_sources(&m_nfl_block);
+            assert!(sb_nfl_block.graph().edges.is_empty());
+            assert!(sb_nfl_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
+
+            let mut m_nfl_inapp = BTreeMap::new();
+            m_nfl_inapp.insert("S.swift".to_string(), b"func f(y: String) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            let sb_nfl_inapp = SwiftGraphBuilder::build_from_sources(&m_nfl_inapp);
+            assert_eq!(sb_nfl_inapp.graph().edges.len(), 1);
+            assert!(sb_nfl_inapp.graph().unresolved_references.is_empty());
+        }
+        // 4. SW-S1b: nested competing error/unsupported expression
+        {
+            let mut m_nested = BTreeMap::new();
+            m_nested.insert("S.swift".to_string(), b"private func outer() {\n    func f(x: Int) {}\n    func f(x: String) {}\n    f(x: unknownExpr())\n}\n".to_vec());
+            let sb_nested = SwiftGraphBuilder::build_from_sources(&m_nested);
+            assert!(sb_nested.graph().edges.is_empty());
+            assert!(sb_nested.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
+        }
+        // 5. SW-S3: competing bare `class func` blocks with DynamicCallee; proven-inapplicable bare `class func` does NOT
+        {
+            let mut m_s3_block = BTreeMap::new();
+            m_s3_block.insert("S.swift".to_string(), b"fileprivate class C {\n    static func m(x: Int) {}\n    class func m(x: Double) {}\n}\nprivate func go() { C.m(x: 1) }\n".to_vec());
+            let sb_s3_block = SwiftGraphBuilder::build_from_sources(&m_s3_block);
+            assert!(sb_s3_block.graph().edges.is_empty());
+            assert!(sb_s3_block.graph().unresolved_references.iter().any(|u| u.raw_target == "C.m" && matches!(u.reason, UnresolvedRefReason::DynamicCallee)));
+
+            let mut m_s3_ok = BTreeMap::new();
+            m_s3_ok.insert("S.swift".to_string(), b"fileprivate class C {\n    static func m(x: Int) {}\n    class func m(y: String) {}\n}\nprivate func go() { C.m(x: 1) }\n".to_vec());
+            let sb_s3_ok = SwiftGraphBuilder::build_from_sources(&m_s3_ok);
+            assert_eq!(sb_s3_ok.graph().edges.len(), 1);
+            assert!(sb_s3_ok.graph().unresolved_references.is_empty());
+        }
+        // 6. SW-S4: competing virtual method blocks with DynamicReceiver; proven-inapplicable virtual does NOT
+        {
+            let mut m_s4_block = BTreeMap::new();
+            m_s4_block.insert("S.swift".to_string(), b"fileprivate class C {\n    final func m(x: Int) {}\n    func m(x: Double) {}\n    final func go() { self.m(x: 1) }\n}\n".to_vec());
+            let sb_s4_block = SwiftGraphBuilder::build_from_sources(&m_s4_block);
+            assert!(sb_s4_block.graph().edges.is_empty());
+            assert!(sb_s4_block.graph().unresolved_references.iter().any(|u| u.raw_target == "self.m" && matches!(u.reason, UnresolvedRefReason::DynamicReceiver)));
+
+            let mut m_s4_ok = BTreeMap::new();
+            m_s4_ok.insert("S.swift".to_string(), b"fileprivate class C {\n    final func m(x: Int) {}\n    func m(y: String) {}\n    final func go() { self.m(x: 1) }\n}\n".to_vec());
+            let sb_s4_ok = SwiftGraphBuilder::build_from_sources(&m_s4_ok);
+            assert_eq!(sb_s4_ok.graph().edges.len(), 1);
+            assert!(sb_s4_ok.graph().unresolved_references.is_empty());
+        }
+        // 7. SW-S5a: competing generic/default super method blocks; proven-inapplicable generic does NOT
+        {
+            let mut m_s5_block = BTreeMap::new();
+            m_s5_block.insert("S.swift".to_string(), b"fileprivate class B {\n    func m(x: Int) {}\n    func m<T>(x: T) {}\n}\nfileprivate class D: B {\n    override func m(x: Int) { super.m(x: 1) }\n}\n".to_vec());
+            let sb_s5_block = SwiftGraphBuilder::build_from_sources(&m_s5_block);
+            assert!(!sb_s5_block.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
+            assert!(sb_s5_block.graph().unresolved_references.iter().any(|u| u.raw_target == "super.m" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
+
+            let mut m_s5_ok = BTreeMap::new();
+            m_s5_ok.insert("S.swift".to_string(), b"fileprivate class B {\n    func m(x: Int) {}\n    func m<T>(y: T) {}\n}\nfileprivate class D: B {\n    override func m(x: Int) { super.m(x: 1) }\n}\n".to_vec());
+            let sb_s5_ok = SwiftGraphBuilder::build_from_sources(&m_s5_ok);
+            assert_eq!(sb_s5_ok.graph().edges.iter().filter(|e| e.relation == RelationKind::Calls && e.provenance.kind == EdgeProvenanceKind::SuperMethodDispatch).count(), 1);
+            assert!(sb_s5_ok.graph().unresolved_references.is_empty());
+        }
+        // 8. SW-S6: competing failable/defaulted init blocks; proven-inapplicable defaulted init does NOT
+        {
+            let mut m_s6_block = BTreeMap::new();
+            m_s6_block.insert("S.swift".to_string(), b"fileprivate struct S {\n    init(x: Int) {}\n    init?(x: Int) {}\n}\nprivate func go() { let _ = S(x: 1) }\n".to_vec());
+            let sb_s6_block = SwiftGraphBuilder::build_from_sources(&m_s6_block);
+            assert!(sb_s6_block.graph().edges.is_empty());
+            assert!(sb_s6_block.graph().unresolved_references.iter().any(|u| u.raw_target == "S" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
+
+            let mut m_s6_ok = BTreeMap::new();
+            m_s6_ok.insert("S.swift".to_string(), b"fileprivate struct S {\n    init(x: Int) {}\n    init(z: String, y: Int = 0) {}\n}\nprivate func go() { let _ = S(x: 1) }\n".to_vec());
+            let sb_s6_ok = SwiftGraphBuilder::build_from_sources(&m_s6_ok);
+            assert_eq!(sb_s6_ok.graph().edges.len(), 1);
+            assert!(sb_s6_ok.graph().unresolved_references.is_empty());
+        }
+    }
+
+    #[test]
     fn p2c2_swift_m01_to_m10_5mode_inventory_and_rollbacks() {
         let mut failures: Vec<String> = Vec::new();
+        type ExpUnresTuple = (&'static str, Option<&'static str>, u32, UnresolvedRefKind, &'static str, &'static str, Option<&'static [&'static str]>);
+        #[allow(clippy::too_many_arguments)]
+        fn check_unresolved_list(
+            mid: &str,
+            graph: &GraphIr,
+            exp_unres: &[ExpUnresTuple],
+            failures: &mut Vec<String>,
+        ) {
+            if graph.unresolved_references.len() != exp_unres.len() {
+                failures.push(format!("{mid}: unresolved len {} != {}: {:?}", graph.unresolved_references.len(), exp_unres.len(), graph.unresolved_references));
+            }
+            for (file, enc, line, kind, target, tag, cands) in exp_unres {
+                let found = graph.unresolved_references.iter().any(|ur| {
+                    if ur.file != *file || ur.enclosing_symbol.as_deref() != *enc || ur.line != *line || ur.kind != *kind || ur.raw_target != *target {
+                        return false;
+                    }
+                    match (&ur.reason, *tag, *cands) {
+                        (UnresolvedRefReason::UnboundName, "UnboundName", _) => true,
+                        (UnresolvedRefReason::MacroOrCfgUnsupported, "MacroOrCfgUnsupported", _) => true,
+                        (UnresolvedRefReason::DynamicCallee, "DynamicCallee", _) => true,
+                        (UnresolvedRefReason::DynamicReceiver, "DynamicReceiver", _) => true,
+                        (UnresolvedRefReason::ExternalOrMissingModule, "ExternalOrMissingModule", _) => true,
+                        (UnresolvedRefReason::UnsupportedBuildConfig { .. }, "UnsupportedBuildConfig", _) => true,
+                        (UnresolvedRefReason::AmbiguousTarget { candidates }, "AmbiguousTarget", Some(exp_c)) => {
+                            let mut s = candidates.clone();
+                            s.sort();
+                            let mut e: Vec<String> = exp_c.iter().map(|x| (*x).to_string()).collect();
+                            e.sort();
+                            s == e
+                        }
+                        _ => false,
+                    }
+                });
+                if !found {
+                    failures.push(format!("{mid}: missing expected unresolved {target} ({tag}) in {:?}", graph.unresolved_references));
+                }
+            }
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn run_5mode_transition(
             mid: &str,
@@ -1020,17 +1245,30 @@ mod sw_enabled {
             exp_parsed_cnt: u64,
             exp_reresolved: &[&str],
             exp_reused: &[&str],
-            exp_fast_delta_rollback_flag: Option<bool>,
+            exp_fast_delta: FastDeltaOutcome,
+            exp_full_merge: FullMergeOutcome,
+            exp_body_fp_changed: &[&str],
+            exp_res_fp_changed: &[&str],
+            exp_file_res_fp_changed: &[&str],
+            exp_pre_syms: &[ExpSym],
+            exp_pre_edges: &[ExpEdge],
+            exp_pre_unres: &[ExpUnresTuple],
+            exp_post_syms: &[ExpSym],
             exp_post_edges: &[ExpEdge],
-            exp_post_unres_count: usize,
+            exp_post_unres: &[ExpUnresTuple],
             failures: &mut Vec<String>,
         ) {
             let pre_sig = sw_dirty_sig_for_sources(pre_files, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT);
             if pre_sig != exp_pre_sig { failures.push(format!("{mid}: pre dirty_sig {pre_sig} != {exp_pre_sig}")); }
             let post_sig = sw_dirty_sig_for_sources(post_files, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT);
             if post_sig != exp_post_sig { failures.push(format!("{mid}: post dirty_sig {post_sig} != {exp_post_sig}")); }
-            // Mode 1: Cold Pre + Mode 2: Live apply_changes
+            // Mode 1: Independent cold pre-state semantics + exact signature verification
+            let pre_syms_map = collect_swift_symbols(pre_files);
             let mut ws_live = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(pre_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            check_symbols(&format!("{mid}/Pre"), ws_live.graph(), &pre_syms_map, exp_pre_syms, false, failures);
+            check_edges(&format!("{mid}/Pre"), ws_live.graph(), exp_pre_edges, failures);
+            check_unresolved_list(&format!("{mid}/Pre"), ws_live.graph(), exp_pre_unres, failures);
+            // Mode 2: Live apply_changes
             reset_swift_thread_parse_stats();
             let rep_live = ws_live.apply_changes_with_swift_inventory_for_test(upd_delta, del_delta, &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
             let pcalls_live = swift_thread_parse_stats().file_parse_calls;
@@ -1041,13 +1279,16 @@ mod sw_enabled {
             if act_re != exp_reresolved { failures.push(format!("{mid}/Mode2: reresolved {act_re:?} != {exp_reresolved:?}")); }
             let act_ru: Vec<&str> = rep_live.unchanged_reused_files.iter().map(String::as_str).collect();
             if act_ru != exp_reused { failures.push(format!("{mid}/Mode2: reused {act_ru:?} != {exp_reused:?}")); }
-            if let Some(expect_rb) = exp_fast_delta_rollback_flag {
-                if ws_live.last_fast_delta_post_check_rollback_for_test() != expect_rb { failures.push(format!("{mid}/Mode2: unexpected rollback flag")); }
+            if ws_live.last_apply_fast_delta_outcome_for_test() != exp_fast_delta {
+                failures.push(format!("{mid}/Mode2: fast_delta {:?} != {exp_fast_delta:?}", ws_live.last_apply_fast_delta_outcome_for_test()));
+            }
+            if ws_live.last_apply_full_merge_outcome_for_test() != exp_full_merge {
+                failures.push(format!("{mid}/Mode2: full_merge {:?} != {exp_full_merge:?}", ws_live.last_apply_full_merge_outcome_for_test()));
             }
             if !ws_live.graph().dependencies.forward_deps.is_empty() || !ws_live.graph().dependencies.unresolved_module_waiters.is_empty() {
                 failures.push(format!("{mid}/Mode2: non-empty forward_deps/waiters"));
             }
-            // Mode 3: SQLite persist & hydrate
+            // Mode 3: SQLite persist & hydrate of pre-state (plus fingerprint row inspection)
             let tmp = TempDir::new().unwrap();
             let ws_dir = tmp.path().join("ws_dir");
             let graphs_dir = tmp.path().join("graphs");
@@ -1061,27 +1302,86 @@ mod sw_enabled {
             let compat = IrCacheCompatKey::current_default_for_layout(&layout);
             let ws_cold_pre = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(pre_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
             assert_eq!(IrCache::persist_workspace_snapshot_for_test(&layout, &compat, &ws_cold_pre, 1, &pre_sig, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+            let pre_db_rows: BTreeMap<String, (String, String, String)> = {
+                let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+                let guard = lock.acquire().unwrap();
+                let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                db.load_snapshot_v2().unwrap().unwrap().files.into_iter().map(|r| (r.rel_path, (r.body_fp, r.file_resolution_fp, r.resolution_fp))).collect()
+            };
             reset_swift_thread_parse_stats();
             let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat, IrCacheLimits::default()).unwrap();
             if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || swift_thread_parse_stats().file_parse_calls != 0 {
                 failures.push(format!("{mid}/Mode3: expected Hit/0/0, got {hyd_out:?}/{hyd_resets}/{}", swift_thread_parse_stats().file_parse_calls));
             }
-            // Mode 4: Hydrated apply_changes
+            // Mode 4: Hydrated apply_changes + exact reresolved/reused + outcome proof
             let mut ws_hyd = hyd_opt.unwrap();
+            if ws_hyd.graph() != ws_cold_pre.graph() {
+                failures.push(format!("{mid}/Mode3: hydrated graph != cold pre"));
+            }
             reset_swift_thread_parse_stats();
             let rep_hyd = ws_hyd.apply_changes_with_swift_inventory_for_test(upd_delta, del_delta, &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
             if rep_hyd.parsed_file_count != exp_parsed_cnt || swift_thread_parse_stats().file_parse_calls != exp_parsed_cnt {
                 failures.push(format!("{mid}/Mode4: hydrated parse mismatch"));
             }
-            // Mode 5: Cold post + dir equality
+            let act_hyd_re: Vec<&str> = rep_hyd.reresolved_files.iter().map(String::as_str).collect();
+            if act_hyd_re != exp_reresolved { failures.push(format!("{mid}/Mode4: reresolved {act_hyd_re:?} != {exp_reresolved:?}")); }
+            let act_hyd_ru: Vec<&str> = rep_hyd.unchanged_reused_files.iter().map(String::as_str).collect();
+            if act_hyd_ru != exp_reused { failures.push(format!("{mid}/Mode4: reused {act_hyd_ru:?} != {exp_reused:?}")); }
+            if ws_hyd.last_apply_fast_delta_outcome_for_test() != exp_fast_delta {
+                failures.push(format!("{mid}/Mode4: fast_delta {:?} != {exp_fast_delta:?}", ws_hyd.last_apply_fast_delta_outcome_for_test()));
+            }
+            if ws_hyd.last_apply_full_merge_outcome_for_test() != exp_full_merge {
+                failures.push(format!("{mid}/Mode4: full_merge {:?} != {exp_full_merge:?}", ws_hyd.last_apply_full_merge_outcome_for_test()));
+            }
+            if !ws_hyd.graph().dependencies.forward_deps.is_empty() || !ws_hyd.graph().dependencies.unresolved_module_waiters.is_empty() {
+                failures.push(format!("{mid}/Mode4: non-empty forward_deps/waiters"));
+            }
+            // Mode 5: Fresh cold post + dir equality + exact post symbols/edges/unresolved + fingerprint delta
+            let post_syms_map = collect_swift_symbols(post_files);
             let ws_cold_post = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(post_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
             let ws_dir_post = WorkspaceGraphBuilder::build_full_from_dir(&ws_dir).unwrap();
             if ws_live.graph() != ws_cold_post.graph() || ws_hyd.graph() != ws_cold_post.graph() || ws_dir_post.graph() != ws_cold_post.graph() {
                 failures.push(format!("{mid}/Mode5: live/hyd/cold/dir graph mismatch"));
             }
-            check_edges(mid, ws_cold_post.graph(), exp_post_edges, failures);
-            if ws_cold_post.graph().unresolved_references.len() != exp_post_unres_count {
-                failures.push(format!("{mid}: post unresolved {} != {exp_post_unres_count}", ws_cold_post.graph().unresolved_references.len()));
+            if let (Some(sw_live), Some(sw_cold)) = (ws_live.swift_partition_graph_for_test(), ws_cold_post.swift_partition_graph_for_test()) {
+                if sw_live != sw_cold { failures.push(format!("{mid}/Mode5: live swift partition != cold")); }
+            } else if !post_files.is_empty() {
+                failures.push(format!("{mid}/Mode5: missing swift partition"));
+            }
+            check_symbols(&format!("{mid}/Post"), ws_cold_post.graph(), &post_syms_map, exp_post_syms, false, failures);
+            check_edges(&format!("{mid}/Post"), ws_cold_post.graph(), exp_post_edges, failures);
+            check_unresolved_list(&format!("{mid}/Post"), ws_cold_post.graph(), exp_post_unres, failures);
+            let gr_post = tmp.path().join("graphs_post");
+            let layout_post = GraphPublisher::layout_for_worktree(&ws_dir, &gr_post).unwrap();
+            let compat_post = IrCacheCompatKey::current_default_for_layout(&layout_post);
+            assert_eq!(IrCache::persist_workspace_snapshot_for_test(&layout_post, &compat_post, &ws_cold_post, 1, &post_sig, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+            let post_db_rows: BTreeMap<String, (String, String, String)> = {
+                let mut lock = WorktreeCacheBuildLock::open(&layout_post).unwrap();
+                let guard = lock.acquire().unwrap();
+                let db = IrCacheDb::open_existing(&layout_post, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                db.load_snapshot_v2().unwrap().unwrap().files.into_iter().map(|r| (r.rel_path, (r.body_fp, r.file_resolution_fp, r.resolution_fp))).collect()
+            };
+            for (rel, (b_pre, fr_pre, r_pre)) in &pre_db_rows {
+                if let Some((b_post, fr_post, r_post)) = post_db_rows.get(rel) {
+                    let exp_b = exp_body_fp_changed.contains(&rel.as_str());
+                    let exp_fr = exp_file_res_fp_changed.contains(&rel.as_str());
+                    let exp_r = exp_res_fp_changed.contains(&rel.as_str());
+                    if (b_pre != b_post) != exp_b {
+                        failures.push(format!("{mid}/FP: body_fp changed={} != {exp_b} on {rel}", b_pre != b_post));
+                    }
+                    if (fr_pre != fr_post) != exp_fr {
+                        failures.push(format!("{mid}/FP: file_resolution_fp changed={} != {exp_fr} on {rel}", fr_pre != fr_post));
+                    }
+                    if (r_pre != r_post) != exp_r {
+                        failures.push(format!("{mid}/FP: resolution_fp changed={} != {exp_r} on {rel}", r_pre != r_post));
+                    }
+                }
+            }
+            if ws_live.swift_inventory_state_for_test() != (&SwiftPhysicalInventory::default(), true, !post_files.is_empty()) {
+                failures.push(format!("{mid}: live inventory state mismatch"));
+            }
+            if ws_hyd.swift_inventory_state_for_test() != (&SwiftPhysicalInventory::default(), true, !post_files.is_empty()) {
+                failures.push(format!("{mid}: hyd inventory state mismatch"));
             }
         }
 
@@ -1093,16 +1393,27 @@ mod sw_enabled {
             post_f.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 50, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10]);
             let mut upd = BTreeMap::new();
             upd.insert("S1.swift".to_string(), post_f.get("S1.swift").unwrap().clone());
-            let exp_edges = vec![
+            let pre_syms = vec![
+                ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::run#function#97ab45e4164f4107", rel_path: "S1.swift", container: None, name: "run", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
+            ];
+            let pre_edges = vec![
                 ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
             ];
-            run_5mode_transition("SW-M01", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "19231091c0cf9ca34bf07b985e6d9f6b", 1, &["S1.swift"], &[], None, &exp_edges, 0, &mut failures);
-            let mut wb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&pre_f, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
-            let before_sum = wb.graph().files.get("S1.swift").unwrap().clone();
-            wb.apply_changes_with_swift_inventory_for_test(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
-            let after_sum = wb.graph().files.get("S1.swift").unwrap().clone();
-            assert_ne!(before_sum.body_fp, after_sum.body_fp);
-            assert_eq!(before_sum.resolution_fp, after_sum.resolution_fp);
+            let pre_unres: &[ExpUnresTuple] = &[
+            ];
+            let post_syms = vec![
+                ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::run#function#97ab45e4164f4107", rel_path: "S1.swift", container: None, name: "run", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
+            ];
+            let post_edges = vec![
+                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
+            ];
+            let post_unres: &[ExpUnresTuple] = &[
+            ];
+            run_5mode_transition("SW-M01", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "19231091c0cf9ca34bf07b985e6d9f6b", 1, &["S1.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["S1.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M02
         {
@@ -1112,9 +1423,27 @@ mod sw_enabled {
             post_f.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 121, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 121, 10, 125, 10]);
             let mut upd = BTreeMap::new();
             upd.insert("S1.swift".to_string(), post_f.get("S1.swift").unwrap().clone());
-            let exp_edges = vec![
+            let pre_syms = vec![
+                ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::run#function#97ab45e4164f4107", rel_path: "S1.swift", container: None, name: "run", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
             ];
-            run_5mode_transition("SW-M02", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "5ec2daba5a570331accb0d7d4b6f70df", 1, &["S1.swift"], &[], None, &exp_edges, 1, &mut failures);
+            let pre_edges = vec![
+                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
+            ];
+            let pre_unres: &[ExpUnresTuple] = &[
+            ];
+            let post_syms = vec![
+                ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::run#function#97ab45e4164f4107", rel_path: "S1.swift", container: None, name: "run", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::inc#function#14479275d47147fa", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(y:Int)||Int|"), sig_hash: Some("14479275d47147fa"), is_module: false, is_ordinal: false },
+            ];
+            let post_edges = vec![
+            ];
+            let post_unres: &[ExpUnresTuple] = &[
+                ("S1.swift", Some("S1.swift::run#function#97ab45e4164f4107"), 2, UnresolvedRefKind::Call, "inc", "UnboundName", None),
+            ];
+            run_5mode_transition("SW-M02", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "5ec2daba5a570331accb0d7d4b6f70df", 1, &["S1.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["S1.swift"], &["S1.swift"], &["S1.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M03
         {
@@ -1124,9 +1453,34 @@ mod sw_enabled {
             post_f.insert("DupExt.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 80, 116, 32, 123, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 32, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 102, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 103, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 125, 10]);
             let mut upd = BTreeMap::new();
             upd.insert("DupExt.swift".to_string(), post_f.get("DupExt.swift").unwrap().clone());
-            let exp_edges = vec![
+            let pre_syms = vec![
+                ExpSym { canonical_key: "DupExt.swift::<module>#module", rel_path: "DupExt.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt#struct", rel_path: "DupExt.swift", container: None, name: "Pt", kind: "struct", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt.x#property", rel_path: "DupExt.swift", container: Some("Pt"), name: "x", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", full_sig: Some("extension|Pt||"), sig_hash: Some("b8b81178c7e88c0c"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c.f#method#97ab45e4164f4107", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c"), name: "f", kind: "method", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c.tag#property", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c"), name: "tag", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
             ];
-            run_5mode_transition("SW-M03", &pre_f, &post_f, &upd, &BTreeSet::new(), "ffc30e7c4b74bf77fae25d99525e6e92", "d45f8c1e777cff6f0bb4cad29e704da6", 1, &["DupExt.swift"], &[], None, &exp_edges, 0, &mut failures);
+            let pre_edges = vec![
+            ];
+            let pre_unres: &[ExpUnresTuple] = &[
+            ];
+            let post_syms = vec![
+                ExpSym { canonical_key: "DupExt.swift::<module>#module", rel_path: "DupExt.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt#struct", rel_path: "DupExt.swift", container: None, name: "Pt", kind: "struct", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt.x#property", rel_path: "DupExt.swift", container: Some("Pt"), name: "x", kind: "property", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_1", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", full_sig: Some("extension|Pt||"), sig_hash: Some("b8b81178c7e88c0c_1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.f#method#97ab45e4164f4107_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "f", kind: "method", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107_e1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.tag#property#38afc79af2deb0af_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "tag", kind: "property", full_sig: None, sig_hash: Some("38afc79af2deb0af_e1"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_2", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", full_sig: Some("extension|Pt||"), sig_hash: Some("b8b81178c7e88c0c_2"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.g#method#97ab45e4164f4107_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "g", kind: "method", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107_e2"), is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.tag#property#38afc79af2deb0af_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "tag", kind: "property", full_sig: None, sig_hash: Some("38afc79af2deb0af_e2"), is_module: false, is_ordinal: true },
+            ];
+            let post_edges = vec![
+            ];
+            let post_unres: &[ExpUnresTuple] = &[
+            ];
+            run_5mode_transition("SW-M03", &pre_f, &post_f, &upd, &BTreeSet::new(), "ffc30e7c4b74bf77fae25d99525e6e92", "d45f8c1e777cff6f0bb4cad29e704da6", 1, &["DupExt.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["DupExt.swift"], &["DupExt.swift"], &["DupExt.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M04
         {
@@ -1136,9 +1490,28 @@ mod sw_enabled {
             post_f.insert("Lit.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 73, 110, 116, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 68, 111, 117, 98, 108, 101, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 116, 101, 115, 116, 76, 105, 116, 40, 41, 32, 123, 10, 32, 32, 32, 32, 111, 118, 40, 120, 58, 32, 52, 50, 41, 10, 125, 10]);
             let mut upd = BTreeMap::new();
             upd.insert("Lit.swift".to_string(), post_f.get("Lit.swift").unwrap().clone());
-            let exp_edges = vec![
+            let pre_syms = vec![
+                ExpSym { canonical_key: "Lit.swift::<module>#module", rel_path: "Lit.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::ov#function#5ed6c33e9ebc20c6", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", full_sig: Some("func||(x:Int)||Void|"), sig_hash: Some("5ed6c33e9ebc20c6"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::testLit#function#1ce324a33f7a0baa", rel_path: "Lit.swift", container: None, name: "testLit", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            run_5mode_transition("SW-M04", &pre_f, &post_f, &upd, &BTreeSet::new(), "f9678f6a5c12710433bcd77d73234053", "b98a36e71e033b11956f4284765b8821", 1, &["Lit.swift"], &[], None, &exp_edges, 1, &mut failures);
+            let pre_edges = vec![
+                ExpEdge { src: "Lit.swift::testLit#function#1ce324a33f7a0baa", dst: "Lit.swift::ov#function#5ed6c33e9ebc20c6", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "Lit.swift", site_line: 3 },
+            ];
+            let pre_unres: &[ExpUnresTuple] = &[
+            ];
+            let post_syms = vec![
+                ExpSym { canonical_key: "Lit.swift::<module>#module", rel_path: "Lit.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::ov#function#5ed6c33e9ebc20c6", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", full_sig: Some("func||(x:Int)||Void|"), sig_hash: Some("5ed6c33e9ebc20c6"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::ov#function#3ada3d22517ff2cb", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", full_sig: Some("func||(x:Double)||Void|"), sig_hash: Some("3ada3d22517ff2cb"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::testLit#function#1ce324a33f7a0baa", rel_path: "Lit.swift", container: None, name: "testLit", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+            ];
+            let post_edges = vec![
+            ];
+            let post_unres: &[ExpUnresTuple] = &[
+                ("Lit.swift", Some("Lit.swift::testLit#function#1ce324a33f7a0baa"), 4, UnresolvedRefKind::Call, "ov", "AmbiguousTarget", Some(&["Lit.swift::ov#function#3ada3d22517ff2cb", "Lit.swift::ov#function#5ed6c33e9ebc20c6"])),
+            ];
+            run_5mode_transition("SW-M04", &pre_f, &post_f, &upd, &BTreeSet::new(), "f9678f6a5c12710433bcd77d73234053", "b98a36e71e033b11956f4284765b8821", 1, &["Lit.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Lit.swift"], &["Lit.swift"], &["Lit.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M06
         {
@@ -1148,9 +1521,27 @@ mod sw_enabled {
             post_f.insert("Cfg.swift".to_string(), vec![35u8, 105, 102, 32, 77, 73, 83, 83, 73, 78, 71, 95, 69, 78, 68, 73, 70, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 72, 105, 100, 100, 101, 110, 40, 41, 32, 123, 10, 32, 32, 32, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 10, 125, 10]);
             let mut upd = BTreeMap::new();
             upd.insert("Cfg.swift".to_string(), post_f.get("Cfg.swift").unwrap().clone());
-            let exp_edges = vec![
+            let pre_syms = vec![
+                ExpSym { canonical_key: "Cfg.swift::<module>#module", rel_path: "Cfg.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Cfg.swift::hiddenUnclosed#function#1ce324a33f7a0baa", rel_path: "Cfg.swift", container: None, name: "hiddenUnclosed", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Cfg.swift::callHidden#function#1ce324a33f7a0baa", rel_path: "Cfg.swift", container: None, name: "callHidden", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
-            run_5mode_transition("SW-M06", &pre_f, &post_f, &upd, &BTreeSet::new(), "d1a336d11f88cdfa7ad74c6f7c1cf7d1", "dc8463907ee505d6ebedbe8efd6bb689", 1, &["Cfg.swift"], &[], None, &exp_edges, 1, &mut failures);
+            let pre_edges = vec![
+                ExpEdge { src: "Cfg.swift::callHidden#function#1ce324a33f7a0baa", dst: "Cfg.swift::hiddenUnclosed#function#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "Cfg.swift", site_line: 3 },
+            ];
+            let pre_unres: &[ExpUnresTuple] = &[
+            ];
+            let post_syms = vec![
+                ExpSym { canonical_key: "Cfg.swift::<module>#module", rel_path: "Cfg.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Cfg.swift::hiddenUnclosed#function#1ce324a33f7a0baa", rel_path: "Cfg.swift", container: None, name: "hiddenUnclosed", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Cfg.swift::callHidden#function#1ce324a33f7a0baa", rel_path: "Cfg.swift", container: None, name: "callHidden", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
+            ];
+            let post_edges = vec![
+            ];
+            let post_unres: &[ExpUnresTuple] = &[
+                ("Cfg.swift", Some("Cfg.swift::callHidden#function#1ce324a33f7a0baa"), 4, UnresolvedRefKind::Call, "hiddenUnclosed", "MacroOrCfgUnsupported", None),
+            ];
+            run_5mode_transition("SW-M06", &pre_f, &post_f, &upd, &BTreeSet::new(), "d1a336d11f88cdfa7ad74c6f7c1cf7d1", "dc8463907ee505d6ebedbe8efd6bb689", 1, &["Cfg.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Cfg.swift"], &["Cfg.swift"], &["Cfg.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M08
         {
@@ -1162,9 +1553,27 @@ mod sw_enabled {
             post_f.insert("Cons.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10]);
             let mut upd = BTreeMap::new();
             upd.insert("Prov.swift".to_string(), post_f.get("Prov.swift").unwrap().clone());
-            let exp_edges = vec![
+            let pre_syms = vec![
+                ExpSym { canonical_key: "Prov.swift::<module>#module", rel_path: "Prov.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Prov.swift::a#function#97ab45e4164f4107", rel_path: "Prov.swift", container: None, name: "a", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Cons.swift::<module>#module", rel_path: "Cons.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Cons.swift::b#function#97ab45e4164f4107", rel_path: "Cons.swift", container: None, name: "b", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
             ];
-            run_5mode_transition("SW-M08", &pre_f, &post_f, &upd, &BTreeSet::new(), "9a9f7523c6fd3b30bbe4c01e50707bd8", "a89896b3d339933ec0eefd9a2e61887e", 1, &["Prov.swift"], &["Cons.swift"], None, &exp_edges, 0, &mut failures);
+            let pre_edges = vec![
+            ];
+            let pre_unres: &[ExpUnresTuple] = &[
+            ];
+            let post_syms = vec![
+                ExpSym { canonical_key: "Prov.swift::<module>#module", rel_path: "Prov.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Prov.swift::a#function#97ab45e4164f4107", rel_path: "Prov.swift", container: None, name: "a", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Cons.swift::<module>#module", rel_path: "Cons.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Cons.swift::b#function#97ab45e4164f4107", rel_path: "Cons.swift", container: None, name: "b", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+            ];
+            let post_edges = vec![
+            ];
+            let post_unres: &[ExpUnresTuple] = &[
+            ];
+            run_5mode_transition("SW-M08", &pre_f, &post_f, &upd, &BTreeSet::new(), "9a9f7523c6fd3b30bbe4c01e50707bd8", "a89896b3d339933ec0eefd9a2e61887e", 1, &["Prov.swift"], &["Cons.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Prov.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M09
         {
@@ -1270,11 +1679,153 @@ mod sw_enabled {
             upd.insert("Mod31.swift".to_string(), post_f.get("Mod31.swift").unwrap().clone());
             upd.insert("Mod32.swift".to_string(), post_f.get("Mod32.swift").unwrap().clone());
             upd.insert("Mod33.swift".to_string(), post_f.get("Mod33.swift").unwrap().clone());
-            let exp_edges = vec![
+            let pre_syms = vec![
+                ExpSym { canonical_key: "Mod01.swift::<module>#module", rel_path: "Mod01.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod01.swift::f01#function#97ab45e4164f4107", rel_path: "Mod01.swift", container: None, name: "f01", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod02.swift::<module>#module", rel_path: "Mod02.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod02.swift::f02#function#97ab45e4164f4107", rel_path: "Mod02.swift", container: None, name: "f02", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod03.swift::<module>#module", rel_path: "Mod03.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod03.swift::f03#function#97ab45e4164f4107", rel_path: "Mod03.swift", container: None, name: "f03", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod04.swift::<module>#module", rel_path: "Mod04.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod04.swift::f04#function#97ab45e4164f4107", rel_path: "Mod04.swift", container: None, name: "f04", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod05.swift::<module>#module", rel_path: "Mod05.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod05.swift::f05#function#97ab45e4164f4107", rel_path: "Mod05.swift", container: None, name: "f05", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod06.swift::<module>#module", rel_path: "Mod06.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod06.swift::f06#function#97ab45e4164f4107", rel_path: "Mod06.swift", container: None, name: "f06", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod07.swift::<module>#module", rel_path: "Mod07.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod07.swift::f07#function#97ab45e4164f4107", rel_path: "Mod07.swift", container: None, name: "f07", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod08.swift::<module>#module", rel_path: "Mod08.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod08.swift::f08#function#97ab45e4164f4107", rel_path: "Mod08.swift", container: None, name: "f08", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod09.swift::<module>#module", rel_path: "Mod09.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod09.swift::f09#function#97ab45e4164f4107", rel_path: "Mod09.swift", container: None, name: "f09", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod10.swift::<module>#module", rel_path: "Mod10.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod10.swift::f10#function#97ab45e4164f4107", rel_path: "Mod10.swift", container: None, name: "f10", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod11.swift::<module>#module", rel_path: "Mod11.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod11.swift::f11#function#97ab45e4164f4107", rel_path: "Mod11.swift", container: None, name: "f11", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod12.swift::<module>#module", rel_path: "Mod12.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod12.swift::f12#function#97ab45e4164f4107", rel_path: "Mod12.swift", container: None, name: "f12", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod13.swift::<module>#module", rel_path: "Mod13.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod13.swift::f13#function#97ab45e4164f4107", rel_path: "Mod13.swift", container: None, name: "f13", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod14.swift::<module>#module", rel_path: "Mod14.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod14.swift::f14#function#97ab45e4164f4107", rel_path: "Mod14.swift", container: None, name: "f14", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod15.swift::<module>#module", rel_path: "Mod15.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod15.swift::f15#function#97ab45e4164f4107", rel_path: "Mod15.swift", container: None, name: "f15", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod16.swift::<module>#module", rel_path: "Mod16.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod16.swift::f16#function#97ab45e4164f4107", rel_path: "Mod16.swift", container: None, name: "f16", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod17.swift::<module>#module", rel_path: "Mod17.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod17.swift::f17#function#97ab45e4164f4107", rel_path: "Mod17.swift", container: None, name: "f17", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod18.swift::<module>#module", rel_path: "Mod18.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod18.swift::f18#function#97ab45e4164f4107", rel_path: "Mod18.swift", container: None, name: "f18", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod19.swift::<module>#module", rel_path: "Mod19.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod19.swift::f19#function#97ab45e4164f4107", rel_path: "Mod19.swift", container: None, name: "f19", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod20.swift::<module>#module", rel_path: "Mod20.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod20.swift::f20#function#97ab45e4164f4107", rel_path: "Mod20.swift", container: None, name: "f20", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod21.swift::<module>#module", rel_path: "Mod21.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod21.swift::f21#function#97ab45e4164f4107", rel_path: "Mod21.swift", container: None, name: "f21", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod22.swift::<module>#module", rel_path: "Mod22.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod22.swift::f22#function#97ab45e4164f4107", rel_path: "Mod22.swift", container: None, name: "f22", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod23.swift::<module>#module", rel_path: "Mod23.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod23.swift::f23#function#97ab45e4164f4107", rel_path: "Mod23.swift", container: None, name: "f23", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod24.swift::<module>#module", rel_path: "Mod24.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod24.swift::f24#function#97ab45e4164f4107", rel_path: "Mod24.swift", container: None, name: "f24", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod25.swift::<module>#module", rel_path: "Mod25.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod25.swift::f25#function#97ab45e4164f4107", rel_path: "Mod25.swift", container: None, name: "f25", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod26.swift::<module>#module", rel_path: "Mod26.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod26.swift::f26#function#97ab45e4164f4107", rel_path: "Mod26.swift", container: None, name: "f26", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod27.swift::<module>#module", rel_path: "Mod27.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod27.swift::f27#function#97ab45e4164f4107", rel_path: "Mod27.swift", container: None, name: "f27", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod28.swift::<module>#module", rel_path: "Mod28.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod28.swift::f28#function#97ab45e4164f4107", rel_path: "Mod28.swift", container: None, name: "f28", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod29.swift::<module>#module", rel_path: "Mod29.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod29.swift::f29#function#97ab45e4164f4107", rel_path: "Mod29.swift", container: None, name: "f29", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod30.swift::<module>#module", rel_path: "Mod30.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod30.swift::f30#function#97ab45e4164f4107", rel_path: "Mod30.swift", container: None, name: "f30", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod31.swift::<module>#module", rel_path: "Mod31.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod31.swift::f31#function#97ab45e4164f4107", rel_path: "Mod31.swift", container: None, name: "f31", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod32.swift::<module>#module", rel_path: "Mod32.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod32.swift::f32#function#97ab45e4164f4107", rel_path: "Mod32.swift", container: None, name: "f32", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod33.swift::<module>#module", rel_path: "Mod33.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod33.swift::f33#function#97ab45e4164f4107", rel_path: "Mod33.swift", container: None, name: "f33", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
             ];
-            run_5mode_transition("SW-M09", &pre_f, &post_f, &upd, &BTreeSet::new(), "da865865e6f2ae2471b6297728b54578", "39979568be30e1c26a55abbd90cb19a1", 33, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], None, &exp_edges, 0, &mut failures);
+            let pre_edges = vec![
+            ];
+            let pre_unres: &[ExpUnresTuple] = &[
+            ];
+            let post_syms = vec![
+                ExpSym { canonical_key: "Mod01.swift::<module>#module", rel_path: "Mod01.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod01.swift::f01#function#97ab45e4164f4107", rel_path: "Mod01.swift", container: None, name: "f01", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod02.swift::<module>#module", rel_path: "Mod02.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod02.swift::f02#function#97ab45e4164f4107", rel_path: "Mod02.swift", container: None, name: "f02", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod03.swift::<module>#module", rel_path: "Mod03.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod03.swift::f03#function#97ab45e4164f4107", rel_path: "Mod03.swift", container: None, name: "f03", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod04.swift::<module>#module", rel_path: "Mod04.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod04.swift::f04#function#97ab45e4164f4107", rel_path: "Mod04.swift", container: None, name: "f04", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod05.swift::<module>#module", rel_path: "Mod05.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod05.swift::f05#function#97ab45e4164f4107", rel_path: "Mod05.swift", container: None, name: "f05", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod06.swift::<module>#module", rel_path: "Mod06.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod06.swift::f06#function#97ab45e4164f4107", rel_path: "Mod06.swift", container: None, name: "f06", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod07.swift::<module>#module", rel_path: "Mod07.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod07.swift::f07#function#97ab45e4164f4107", rel_path: "Mod07.swift", container: None, name: "f07", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod08.swift::<module>#module", rel_path: "Mod08.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod08.swift::f08#function#97ab45e4164f4107", rel_path: "Mod08.swift", container: None, name: "f08", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod09.swift::<module>#module", rel_path: "Mod09.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod09.swift::f09#function#97ab45e4164f4107", rel_path: "Mod09.swift", container: None, name: "f09", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod10.swift::<module>#module", rel_path: "Mod10.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod10.swift::f10#function#97ab45e4164f4107", rel_path: "Mod10.swift", container: None, name: "f10", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod11.swift::<module>#module", rel_path: "Mod11.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod11.swift::f11#function#97ab45e4164f4107", rel_path: "Mod11.swift", container: None, name: "f11", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod12.swift::<module>#module", rel_path: "Mod12.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod12.swift::f12#function#97ab45e4164f4107", rel_path: "Mod12.swift", container: None, name: "f12", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod13.swift::<module>#module", rel_path: "Mod13.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod13.swift::f13#function#97ab45e4164f4107", rel_path: "Mod13.swift", container: None, name: "f13", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod14.swift::<module>#module", rel_path: "Mod14.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod14.swift::f14#function#97ab45e4164f4107", rel_path: "Mod14.swift", container: None, name: "f14", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod15.swift::<module>#module", rel_path: "Mod15.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod15.swift::f15#function#97ab45e4164f4107", rel_path: "Mod15.swift", container: None, name: "f15", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod16.swift::<module>#module", rel_path: "Mod16.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod16.swift::f16#function#97ab45e4164f4107", rel_path: "Mod16.swift", container: None, name: "f16", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod17.swift::<module>#module", rel_path: "Mod17.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod17.swift::f17#function#97ab45e4164f4107", rel_path: "Mod17.swift", container: None, name: "f17", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod18.swift::<module>#module", rel_path: "Mod18.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod18.swift::f18#function#97ab45e4164f4107", rel_path: "Mod18.swift", container: None, name: "f18", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod19.swift::<module>#module", rel_path: "Mod19.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod19.swift::f19#function#97ab45e4164f4107", rel_path: "Mod19.swift", container: None, name: "f19", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod20.swift::<module>#module", rel_path: "Mod20.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod20.swift::f20#function#97ab45e4164f4107", rel_path: "Mod20.swift", container: None, name: "f20", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod21.swift::<module>#module", rel_path: "Mod21.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod21.swift::f21#function#97ab45e4164f4107", rel_path: "Mod21.swift", container: None, name: "f21", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod22.swift::<module>#module", rel_path: "Mod22.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod22.swift::f22#function#97ab45e4164f4107", rel_path: "Mod22.swift", container: None, name: "f22", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod23.swift::<module>#module", rel_path: "Mod23.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod23.swift::f23#function#97ab45e4164f4107", rel_path: "Mod23.swift", container: None, name: "f23", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod24.swift::<module>#module", rel_path: "Mod24.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod24.swift::f24#function#97ab45e4164f4107", rel_path: "Mod24.swift", container: None, name: "f24", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod25.swift::<module>#module", rel_path: "Mod25.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod25.swift::f25#function#97ab45e4164f4107", rel_path: "Mod25.swift", container: None, name: "f25", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod26.swift::<module>#module", rel_path: "Mod26.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod26.swift::f26#function#97ab45e4164f4107", rel_path: "Mod26.swift", container: None, name: "f26", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod27.swift::<module>#module", rel_path: "Mod27.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod27.swift::f27#function#97ab45e4164f4107", rel_path: "Mod27.swift", container: None, name: "f27", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod28.swift::<module>#module", rel_path: "Mod28.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod28.swift::f28#function#97ab45e4164f4107", rel_path: "Mod28.swift", container: None, name: "f28", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod29.swift::<module>#module", rel_path: "Mod29.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod29.swift::f29#function#97ab45e4164f4107", rel_path: "Mod29.swift", container: None, name: "f29", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod30.swift::<module>#module", rel_path: "Mod30.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod30.swift::f30#function#97ab45e4164f4107", rel_path: "Mod30.swift", container: None, name: "f30", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod31.swift::<module>#module", rel_path: "Mod31.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod31.swift::f31#function#97ab45e4164f4107", rel_path: "Mod31.swift", container: None, name: "f31", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod32.swift::<module>#module", rel_path: "Mod32.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod32.swift::f32#function#97ab45e4164f4107", rel_path: "Mod32.swift", container: None, name: "f32", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Mod33.swift::<module>#module", rel_path: "Mod33.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Mod33.swift::f33#function#97ab45e4164f4107", rel_path: "Mod33.swift", container: None, name: "f33", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+            ];
+            let post_edges = vec![
+            ];
+            let post_unres: &[ExpUnresTuple] = &[
+            ];
+            run_5mode_transition("SW-M09", &pre_f, &post_f, &upd, &BTreeSet::new(), "da865865e6f2ae2471b6297728b54578", "39979568be30e1c26a55abbd90cb19a1", 33, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], FastDeltaOutcome::NotAttempted, FullMergeOutcome::Committed, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
-        // SW-M05: Two-step B.swift addition + A.swift modifier flip across Modes 1..5
+        // SW-M05: Two transitions (Step A + Step B) BOTH across all 5 modes
         {
             let mut f0 = BTreeMap::new();
             f0.insert("A.swift".to_string(), vec![102u8, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
@@ -1286,20 +1837,48 @@ mod sw_enabled {
             d_a.insert("B.swift".to_string(), vec![108u8, 101, 116, 32, 111, 116, 104, 101, 114, 32, 61, 32, 48, 10]);
             let mut d_b = BTreeMap::new();
             d_b.insert("A.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
-            let mut wb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&f0, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
-            let ra = wb.apply_changes_with_swift_inventory_for_test(&d_a, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
-            assert_eq!(ra.parsed_file_count, 1);
-            assert_eq!(ra.reresolved_files, BTreeSet::from(["B.swift".to_string()]));
-            assert_eq!(ra.unchanged_reused_files, BTreeSet::from(["A.swift".to_string()]));
-            assert_eq!(wb.graph().edges.len(), 1);
-            assert_eq!(wb.graph().unresolved_references.len(), 1);
-            let rb = wb.apply_changes_with_swift_inventory_for_test(&d_b, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
-            assert_eq!(rb.parsed_file_count, 1);
-            assert_eq!(rb.reresolved_files, BTreeSet::from(["A.swift".to_string()]));
-            assert_eq!(rb.unchanged_reused_files, BTreeSet::from(["B.swift".to_string()]));
-            assert_eq!(wb.graph().edges.len(), 2);
-            assert!(wb.graph().unresolved_references.is_empty());
-            assert_eq!(sw_dirty_sig_for_sources(&f2, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT), "aa768553fd31b0a3c32aa90b2bde6023");
+            let m5_pre_syms = vec![
+                ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::openInternal#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "openInternal", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::pvt#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "pvt", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::caller#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+            ];
+            let m5_pre_edges = vec![
+                ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
+            ];
+            let m5_pre_unres: &[ExpUnresTuple] = &[
+                ("A.swift", Some("A.swift::caller#function#97ab45e4164f4107"), 3, UnresolvedRefKind::Call, "openInternal", "UnsupportedBuildConfig", None),
+            ];
+            let m5_mid_syms = vec![
+                ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::openInternal#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "openInternal", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::pvt#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "pvt", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::caller#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::<module>#module", rel_path: "B.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::other#variable", rel_path: "B.swift", container: None, name: "other", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+            ];
+            let m5_mid_edges = vec![
+                ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
+            ];
+            let m5_mid_unres: &[ExpUnresTuple] = &[
+                ("A.swift", Some("A.swift::caller#function#97ab45e4164f4107"), 3, UnresolvedRefKind::Call, "openInternal", "UnsupportedBuildConfig", None),
+            ];
+            let m5_post_syms = vec![
+                ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::openInternal#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "openInternal", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::pvt#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "pvt", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::caller#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "caller", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::<module>#module", rel_path: "B.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::other#variable", rel_path: "B.swift", container: None, name: "other", kind: "variable", full_sig: None, sig_hash: None, is_module: false, is_ordinal: false },
+            ];
+            let m5_post_edges = vec![
+                ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::openInternal#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
+                ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
+            ];
+            let m5_post_unres: &[ExpUnresTuple] = &[
+            ];
+            run_5mode_transition("SW-M05/StepA", &f0, &f1, &d_a, &BTreeSet::new(), "0e0fd2922c54bd33ba9690de26ec69b9", "e1429c47ad4313eb13705fb41b066623", 1, &["B.swift"], &["A.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &[], &[], &[], &m5_pre_syms, &m5_pre_edges, m5_pre_unres, &m5_mid_syms, &m5_mid_edges, m5_mid_unres, &mut failures);
+            run_5mode_transition("SW-M05/StepB", &f1, &f2, &d_b, &BTreeSet::new(), "e1429c47ad4313eb13705fb41b066623", "aa768553fd31b0a3c32aa90b2bde6023", 1, &["A.swift"], &["B.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["A.swift"], &["A.swift"], &["A.swift"], &m5_mid_syms, &m5_mid_edges, m5_mid_unres, &m5_post_syms, &m5_post_edges, m5_post_unres, &mut failures);
         }
         // SW-M07: 9-state SwiftPhysicalInventory & dirty_sig lifecycle
         {
@@ -1308,7 +1887,6 @@ mod sw_enabled {
             let py_src = b"def helper():\n    return 1\n".to_vec();
             let mut inv_bom = SwiftPhysicalInventory::default();
             inv_bom.rejected_swift_paths.insert("Bom.swift".to_string());
-            // State 1 & State 2 & State 7 & State 8
             let mut s_good = BTreeMap::new(); s_good.insert("Good.swift".to_string(), good_src.clone());
             assert_eq!(sw_dirty_sig_for_sources(&s_good, &inv_bom, LANG_MASK_SWIFT), "4aaa44b6064953e321be7e70340bb58a");
             let mut ws1 = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&s_good, &BTreeMap::new(), &inv_bom).unwrap();
@@ -1321,10 +1899,8 @@ mod sw_enabled {
             assert_eq!(sw_dirty_sig_for_sources(&BTreeMap::new(), &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT), "3ae8c6781dfb550b3315672364f2a1ea");
             let ws2 = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&BTreeMap::new(), &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
             assert_eq!(ws2.swift_inventory_state_for_test(), (&SwiftPhysicalInventory::default(), true, false));
-            // Recreate Good with retained Bom
             ws1.apply_changes_with_swift_inventory_for_test(&s_good, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&inv_bom)).unwrap();
             assert_eq!(ws1.graph().nodes.len(), 2);
-            // State 3, 4, 5, 6, 8 (requires lang-python enabled too)
             if cfg!(feature = "lang-python") {
                 let tmp = TempDir::new().unwrap();
                 let ws_p = tmp.path().join("ws_py");
@@ -1345,19 +1921,16 @@ mod sw_enabled {
                 let g_before = ws_hyd.graph().clone();
                 let man_before = ws_hyd.manifests_for_test().clone();
                 let dig_before = ws_hyd.cached_file_digests_for_test();
-                // State 4 & 5: DanglingEdgeSource + pre-state preserved
                 let err = ws_hyd.apply_changes_with_swift_inventory_for_test(&s_good, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), None);
                 assert!(matches!(err, Err(IrInvariantError::DanglingEdgeSource { .. })));
                 assert_eq!(ws_hyd.graph(), &g_before);
                 assert_eq!(ws_hyd.manifests_for_test(), &man_before);
                 assert_eq!(ws_hyd.cached_file_digests_for_test(), dig_before);
                 assert_eq!(ws_hyd.swift_inventory_state_for_test(), (&SwiftPhysicalInventory::default(), false, false));
-                // State 6: Authoritative recovery
                 ws_hyd.apply_changes_with_swift_inventory_for_test(&s_good, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&inv_bom)).unwrap();
                 assert_eq!(ws_hyd.swift_inventory_state_for_test(), (&inv_bom, true, true));
                 let mut py_sw = py_only.clone(); py_sw.insert("Good.swift".to_string(), good_src.clone());
                 assert_eq!(sw_dirty_sig_for_sources(&py_sw, &inv_bom, LANG_MASK_PYTHON | LANG_MASK_SWIFT), "0080fd00955bed93870f0bb46730ed07");
-                // State 8: Clean recovery
                 ws_hyd.apply_changes_with_swift_inventory_for_test(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
                 assert_eq!(ws_hyd.swift_inventory_state_for_test(), (&SwiftPhysicalInventory::default(), true, true));
                 assert_eq!(sw_dirty_sig_for_sources(&py_sw, &SwiftPhysicalInventory::default(), LANG_MASK_PYTHON | LANG_MASK_SWIFT), "e766c7efb707456508e0cee6abbc4235");
@@ -1413,14 +1986,12 @@ mod sw_enabled {
             let mut wm = BTreeMap::new(); wm.insert("Warm.swift".to_string(), wsrc);
             let wb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&wm, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
             IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb, 1, "8ab2b80b59cb4f811d64468dead647c4", IrCacheLimits::default()).unwrap();
-            // Delete worktree sources on disk; warm SQLite hydrate still Hits with 0 parses
             fs::remove_file(ws_dir.join("Warm.swift")).unwrap();
             reset_swift_thread_parse_stats();
             let (hopt, hout, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
             assert_eq!(hout, CacheLoadOutcome::Hit);
             assert!(hopt.is_some());
             assert_eq!(swift_thread_parse_stats().file_parse_calls, 0);
-            // IncompatibleReset on format_ver=2
             let row = {
                 let mut lock = WorktreeCacheBuildLock::open(&lay).unwrap();
                 let guard = lock.acquire().unwrap();
@@ -1435,7 +2006,6 @@ mod sw_enabled {
             let (h1, o1, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
             assert!(h1.is_none());
             assert_eq!(o1, CacheLoadOutcome::IncompatibleReset);
-            // CorruptReset on BADSWIRV magic
             IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb, 2, "8ab2b80b59cb4f811d64468dead647c4", IrCacheLimits::default()).unwrap();
             let mut bad_mag = row.parsed_payload.clone();
             bad_mag[0..8].copy_from_slice(b"BADSWIRV");
@@ -1446,7 +2016,7 @@ mod sw_enabled {
             assert!(h2.is_none());
             assert_eq!(o2, CacheLoadOutcome::CorruptReset);
         }
-        // RB-01..RB-04 Transactional Rollbacks
+        // RB-01..RB-04 Transactional Rollbacks (SW-C-R03 Sections 8 & 9)
         {
             let mut m8_pre: BTreeMap<String, Vec<u8>> = BTreeMap::new();
             m8_pre.insert("Prov.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 97, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10]);
@@ -1521,28 +2091,43 @@ mod sw_enabled {
             m9_upd.insert("Mod31.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 49, 32, 125, 10]);
             m9_upd.insert("Mod32.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 50, 32, 125, 10]);
             m9_upd.insert("Mod33.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 51, 32, 125, 10]);
-            for (rb_id, is_hydrated, expect_fd, pre_map, upd_map) in [
-                ("RB-01", false, true, &m8_pre, &m8_upd),
-                ("RB-02", true, true, &m8_pre, &m8_upd),
-                ("RB-03", false, false, &m9_pre, &m9_upd),
-                ("RB-04", true, false, &m9_pre, &m9_upd),
+            for (rb_id, is_hydrated, exp_fd_out, exp_fm_out, exp_rb_flag, exp_parses, pre_map, upd_map) in [
+                ("RB-01", false, FastDeltaOutcome::PostCheckRollback, FullMergeOutcome::NotExecuted, true, 1u64, &m8_pre, &m8_upd),
+                ("RB-02", true, FastDeltaOutcome::PostCheckRollback, FullMergeOutcome::NotExecuted, true, 1u64, &m8_pre, &m8_upd),
+                ("RB-03", false, FastDeltaOutcome::NotAttempted, FullMergeOutcome::PostCheckRollback, false, 33u64, &m9_pre, &m9_upd),
+                ("RB-04", true, FastDeltaOutcome::NotAttempted, FullMergeOutcome::PostCheckRollback, false, 33u64, &m9_pre, &m9_upd),
             ] {
                 let cold_pre = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(pre_map, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+                let tmp_guard = TempDir::new().unwrap();
+                let ws_dir = tmp_guard.path().join("ws");
+                let gr_dir = tmp_guard.path().join("gr");
+                fs::create_dir_all(&ws_dir).unwrap();
+                let lay = GraphPublisher::layout_for_worktree(&ws_dir, &gr_dir).unwrap();
+                let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+                let mut sqlite_before = None;
+                let mut hyd_pre_opt = None;
                 let mut ws = if is_hydrated {
-                    let tmp = TempDir::new().unwrap();
-                    let ws_dir = tmp.path().join("ws");
-                    let gr_dir = tmp.path().join("gr");
-                    fs::create_dir_all(&ws_dir).unwrap();
-                    let lay = GraphPublisher::layout_for_worktree(&ws_dir, &gr_dir).unwrap();
-                    let compat = IrCacheCompatKey::current_default_for_layout(&lay);
-                    IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &cold_pre, 1, "00000000000000000000000000000000", IrCacheLimits::default()).unwrap();
-                    let (hopt, hout, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
-                    assert_eq!(hout, CacheLoadOutcome::Hit);
-                    hopt.unwrap()
+                    assert_eq!(IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &cold_pre, 1, "00000000000000000000000000000000", IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+                    sqlite_before = Some({
+                        let mut lock = WorktreeCacheBuildLock::open(&lay).unwrap();
+                        let guard = lock.acquire().unwrap();
+                        let db = IrCacheDb::open_existing(&lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                        db.load_snapshot_v2().unwrap().unwrap()
+                    });
+                    reset_swift_thread_parse_stats();
+                    let (hopt, hout, hresets) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+                    assert_eq!(hout, CacheLoadOutcome::Hit, "{rb_id}");
+                    assert_eq!(hresets, 0, "{rb_id}");
+                    assert_eq!(swift_thread_parse_stats().file_parse_calls, 0, "{rb_id}");
+                    let hyd = hopt.unwrap();
+                    hyd_pre_opt = Some(hyd.clone());
+                    hyd
                 } else {
                     cold_pre.clone()
                 };
+                let exp_known_before = true;
                 let mut saw_staged = false;
+                reset_swift_thread_parse_stats();
                 let res = ws.apply_changes_with_swift_inventory_and_post_check_for_test(
                     upd_map, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default()),
                     |staged| {
@@ -1550,14 +2135,55 @@ mod sw_enabled {
                         Err(IrInvariantError::DanglingEdgeSource { src: format!("{rb_id}_forced_rollback") })
                     },
                 );
+                let rb_parses = swift_thread_parse_stats().file_parse_calls;
+                if rb_parses != exp_parses { failures.push(format!("{rb_id}: parses during rollback {rb_parses} != {exp_parses}")); }
                 if !matches!(res, Err(IrInvariantError::DanglingEdgeSource { .. })) { failures.push(format!("{rb_id}: expected rollback error")); }
                 if !saw_staged { failures.push(format!("{rb_id}: staged mutation not observed before rollback")); }
-                if ws.last_fast_delta_post_check_rollback_for_test() != expect_fd { failures.push(format!("{rb_id}: rollback flag mismatch")); }
-                if ws.graph() != cold_pre.graph() || ws.manifests_for_test() != cold_pre.manifests_for_test() || ws.cached_file_digests_for_test() != cold_pre.cached_file_digests_for_test() || ws.swift_inventory_state_for_test() != cold_pre.swift_inventory_state_for_test() {
+                if ws.last_apply_fast_delta_outcome_for_test() != exp_fd_out {
+                    failures.push(format!("{rb_id}: FastDeltaOutcome {:?} != {exp_fd_out:?}", ws.last_apply_fast_delta_outcome_for_test()));
+                }
+                if ws.last_apply_full_merge_outcome_for_test() != exp_fm_out {
+                    failures.push(format!("{rb_id}: FullMergeOutcome {:?} != {exp_fm_out:?}", ws.last_apply_full_merge_outcome_for_test()));
+                }
+                if ws.last_fast_delta_post_check_rollback_for_test() != exp_rb_flag {
+                    failures.push(format!("{rb_id}: rollback flag {} != {exp_rb_flag}", ws.last_fast_delta_post_check_rollback_for_test()));
+                }
+                if ws.graph() != cold_pre.graph()
+                    || ws.manifests_for_test() != cold_pre.manifests_for_test()
+                    || ws.cached_file_digests_for_test() != cold_pre.cached_file_digests_for_test()
+                    || ws.swift_inventory_state_for_test() != (&SwiftPhysicalInventory::default(), exp_known_before, true)
+                    || ws.swift_partition_graph_for_test() != cold_pre.swift_partition_graph_for_test()
+                {
                     failures.push(format!("{rb_id}: state not preserved across rollback"));
+                }
+                if let Some(ref hyd_pre) = hyd_pre_opt {
+                    if ws.swift_partition_graph_for_test() != hyd_pre.swift_partition_graph_for_test() {
+                        failures.push(format!("{rb_id}: swift partition mismatch vs hyd_pre"));
+                    }
+                }
+                if let Some(ref snap_before) = sqlite_before {
+                    let snap_after = {
+                        let mut lock = WorktreeCacheBuildLock::open(&lay).unwrap();
+                        let guard = lock.acquire().unwrap();
+                        let db = IrCacheDb::open_existing(&lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                        db.load_snapshot_v2().unwrap().unwrap()
+                    };
+                    if snap_before != &snap_after {
+                        failures.push(format!("{rb_id}: persisted SQLite snapshot mutated across rollback"));
+                    }
+                    reset_swift_thread_parse_stats();
+                    let (rehyd_opt, rehyd_out, rehyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+                    if rehyd_out != CacheLoadOutcome::Hit || rehyd_resets != 0 || swift_thread_parse_stats().file_parse_calls != 0 {
+                        failures.push(format!("{rb_id}: post-rollback rehydrate expected Hit/0/0, got {rehyd_out:?}/{rehyd_resets}/{}", swift_thread_parse_stats().file_parse_calls));
+                    }
+                    let rehyd = rehyd_opt.unwrap();
+                    if rehyd.graph() != cold_pre.graph() || rehyd.cached_file_digests_for_test() != cold_pre.cached_file_digests_for_test() {
+                        failures.push(format!("{rb_id}: post-rollback rehydrated graph/digests mismatch"));
+                    }
                 }
             }
         }
+
         assert!(failures.is_empty(), "SW-M01..M10/RB failures:\n{}", failures.join("\n"));
     }
 
@@ -1566,7 +2192,7 @@ mod sw_enabled {
         let sw_scan = ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() };
         let s1 = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10];
         let s1_g2 = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 57, 57, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10];
-        // SW-PUB-01
+        // SW-PUB-01: full CSR node/edge/capability & generation transition verification
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws1"); let gr = tmp.path().join("gr1");
@@ -1576,6 +2202,9 @@ mod sw_enabled {
             let r1 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
             let PublishOutcome::Published { generation_id: 1, manifest: m1 } = &r1.outcome else { panic!("PUB-01 g1"); };
             assert_eq!(m1.dirty_sig_hex, "669ba12e2a86e14cc648428e4997ea53");
+            assert_eq!(m1.file_count, 1);
+            assert_eq!(m1.node_count, 3);
+            assert_eq!(m1.edge_count, 1);
             assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
             assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
             assert_eq!(r1.cache_stats.files_reparsed, 1);
@@ -1583,8 +2212,26 @@ mod sw_enabled {
             let idx1 = fs::read(lay.worktree_dir.join(&m1.snapshot_file)).unwrap();
             let owned = OwnedCsrView::from_bytes(&idx1).unwrap();
             let mmap = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
-            assert_eq!(owned.file_capability("S1.swift").unwrap().call_graph, "swift_ast_v2_same_file");
-            assert_eq!(mmap.file_capability("S1.swift").unwrap().language, "swift");
+            assert_eq!(FileKind::from_rel_path("S1.swift"), FileKind::Swift);
+            let o_cap = owned.file_capability("S1.swift").unwrap();
+            let m_cap = mmap.file_capability("S1.swift").unwrap();
+            assert_eq!(o_cap, m_cap);
+            assert_eq!(o_cap.language, "swift");
+            assert_eq!(o_cap.analysis_tier, 1);
+            assert_eq!(o_cap.parse_status, "ok");
+            assert_eq!(o_cap.symbol_resolution, "ast_v2_local");
+            assert_eq!(o_cap.call_graph, "swift_ast_v2_same_file");
+            assert_eq!(o_cap.unresolved_references, 0);
+            for key in ["S1.swift::<module>#module", "S1.swift::run#function#97ab45e4164f4107", "S1.swift::inc#function#0ce84c48831de5a2"] {
+                assert!(owned.lookup_symbol(key).is_some(), "Owned missing {key}");
+                assert!(mmap.lookup_symbol(key).is_some(), "Mmap missing {key}");
+            }
+            let o_run = owned.lookup_symbol("S1.swift::run#function#97ab45e4164f4107").unwrap();
+            let o_inc = owned.lookup_symbol("S1.swift::inc#function#0ce84c48831de5a2").unwrap();
+            assert_eq!(owned.outgoing_compact_edges(o_run.id).iter().filter(|e| e.target_node == o_inc.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == 2).count(), 1);
+            let m_run = mmap.lookup_symbol("S1.swift::run#function#97ab45e4164f4107").unwrap();
+            let m_inc = mmap.lookup_symbol("S1.swift::inc#function#0ce84c48831de5a2").unwrap();
+            assert_eq!(mmap.outgoing_compact_edges(m_run.id).iter().filter(|e| e.target_node == m_inc.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == 2).count(), 1);
             assert_eq!(m1.payload_blake3, hex::encode(blake3::hash(&idx1[PREAMBLE_SIZE..]).as_bytes()));
             // Step 2: Warm Auto -> ReusedExisting
             let r2 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan).unwrap();
@@ -1601,6 +2248,9 @@ mod sw_enabled {
             let PublishOutcome::Published { generation_id: 3, manifest: m3 } = &r4.outcome else { panic!("PUB-01 g3"); };
             assert_eq!(m3.dirty_sig_hex, "90232de39ec1df632c4cad2d0108c258");
             assert_eq!(r4.cache_stats.files_reparsed, 1);
+            let idx3 = fs::read(lay.worktree_dir.join(&m3.snapshot_file)).unwrap();
+            assert!(OwnedCsrView::from_bytes(&idx3).is_ok());
+            assert_eq!(m3.payload_blake3, hex::encode(blake3::hash(&idx3[PREAMBLE_SIZE..]).as_bytes()));
         }
         // SW-PUB-02
         {
@@ -1619,7 +2269,7 @@ mod sw_enabled {
             assert_eq!(mt.dirty_sig_hex, "4aaa44b6064953e321be7e70340bb58a");
             assert_ne!(mc.dirty_sig_hex, mt.dirty_sig_hex);
         }
-        // SW-PUB-03 (Clarification A: ForceRecompute+CachePolicy::Enabled; Clarification B: serialize_framed_snapshot on CORR-04/05a/05b, raw byte flip on CORR-07)
+        // SW-PUB-03 (Clarifications A & B + CORR-03 publish rebuild + CORR-06a UnsafePath + recovery)
         {
             for case_id in ["CORR-01", "CORR-02a", "CORR-02b"] {
                 let tmp = TempDir::new().unwrap();
@@ -1652,31 +2302,59 @@ mod sw_enabled {
                 assert_eq!(hit.cache_stats.load_outcome, CacheLoadOutcome::Hit, "{case_id}");
                 assert_eq!(hit.cache_stats.files_reparsed, 0, "{case_id}");
             }
-            // CORR-03 already tested in State 9 + publish rebuild:
+            // CORR-03: publish-level cross-row SwiftPhysicalInventory tamper -> CorruptReset -> rebuild -> Hit
+            {
+                let tmp = TempDir::new().unwrap();
+                let ws_t = tmp.path().join("ws_t"); let gr_t = tmp.path().join("gr_t");
+                let ws_c = tmp.path().join("ws_c"); let gr_c = tmp.path().join("gr_c");
+                fs::create_dir_all(&ws_t).unwrap(); fs::create_dir_all(&ws_c).unwrap();
+                let g_b: &[u8] = &[112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 111, 100, 70, 110, 40, 41, 32, 123, 125, 10];
+                let b_b: &[u8] = &[239u8, 187, 191, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 111, 109, 70, 110, 40, 41, 32, 123, 125, 10];
+                fs::write(ws_t.join("Good.swift"), g_b).unwrap();
+                fs::write(ws_t.join("Good2.swift"), b"private func g2() {}\n").unwrap();
+                fs::write(ws_t.join("Bom.swift"), b_b).unwrap();
+                fs::write(ws_c.join("Good.swift"), g_b).unwrap();
+                fs::write(ws_c.join("Good2.swift"), b"private func g2() {}\n").unwrap();
+                GraphPublisher::publish_worktree_with_full_options(&ws_t, &gr_t, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                let lay_t = GraphPublisher::layout_for_worktree(&ws_t, &gr_t).unwrap();
+                let tainted_row = {
+                    let mut lock = WorktreeCacheBuildLock::open(&lay_t).unwrap();
+                    let guard = lock.acquire().unwrap();
+                    let db = IrCacheDb::open_existing(&lay_t, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                    db.load_snapshot_v2().unwrap().unwrap().files.into_iter().find(|r| r.rel_path == "Good2.swift").unwrap()
+                };
+                GraphPublisher::publish_worktree_with_full_options(&ws_c, &gr_c, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                let lay_c = GraphPublisher::layout_for_worktree(&ws_c, &gr_c).unwrap();
+                let out = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET resolved_payload=?, resolved_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'Good2.swift')); c.commit(); c.close()").arg(&lay_c.ir_cache_file).arg(hex::encode(&tainted_row.resolved_payload)).arg(&tainted_row.resolved_payload_blake3).output().unwrap();
+                assert!(out.status.success());
+                let rec3 = GraphPublisher::publish_worktree_with_full_options(&ws_c, &gr_c, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                assert_eq!(rec3.cache_stats.load_outcome, CacheLoadOutcome::CorruptReset);
+                assert_eq!(rec3.cache_stats.reset_count, 1);
+                assert_eq!(rec3.cache_stats.files_reparsed, 2);
+                let hit3 = GraphPublisher::publish_worktree_with_full_options(&ws_c, &gr_c, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                assert_eq!(hit3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+                assert_eq!(hit3.cache_stats.files_reparsed, 0);
+            }
             // CORR-04, 05a, 05b, 07 (CSR)
             let mut m1 = BTreeMap::new(); m1.insert("S1.swift".to_string(), s1.clone());
             let sb = SwiftGraphBuilder::build_from_sources(&m1);
             let mut snap = compile_graph_ir_to_csr(sb.graph(), CsrHeaderMetadata { generation_id: 1, git_oid_len: 0, git_head_oid: [0u8; 32], dirty_sig: [0u8; 16], built_at_unix: 0 }).unwrap();
-            // CORR-04: InvalidFileKind(19)
             snap.files[0].kind = 19;
             let (b04, _) = serialize_framed_snapshot(&snap).unwrap();
             assert!(matches!(OwnedCsrView::from_bytes(&b04), Err(SnapshotValidationError::InvalidFileKind(19))));
             snap.files[0].kind = FileKind::Swift as u8;
-            // CORR-05a: language=1 mismatch
             snap.file_capabilities[0].language = 1;
             let (b05a, _) = serialize_framed_snapshot(&snap).unwrap();
             assert!(matches!(OwnedCsrView::from_bytes(&b05a), Err(SnapshotValidationError::FileKindCapabilityMismatch { file_kind: 18, capability_language: 1, .. })));
             snap.file_capabilities[0].language = 12;
-            // CORR-05b: call_graph=12 mismatch
             snap.file_capabilities[0].call_graph = 12;
             let (b05b, _) = serialize_framed_snapshot(&snap).unwrap();
             assert!(matches!(OwnedCsrView::from_bytes(&b05b), Err(SnapshotValidationError::FileKindCapabilityMismatch { file_kind: 18, capability_language: 12, .. })));
             snap.file_capabilities[0].call_graph = 13;
-            // CORR-07: raw byte flip -> PayloadBlake3Mismatch
             let (mut b07, _) = serialize_framed_snapshot(&snap).unwrap();
             b07[PREAMBLE_SIZE + 8] ^= 0xFF;
             assert!(matches!(OwnedCsrView::from_bytes(&b07), Err(SnapshotValidationError::PayloadBlake3Mismatch)));
-            // CORR-06a & CORR-06b (Unix symlink security)
+            // CORR-06a & CORR-06b (Unix symlink security + exact UnsafePath classification + recovery)
             #[cfg(unix)]
             {
                 use std::os::unix::fs::symlink;
@@ -1692,8 +2370,14 @@ mod sw_enabled {
                 let snap_p = lay.worktree_dir.join(&m6.snapshot_file);
                 fs::remove_file(&snap_p).unwrap();
                 symlink(&ext_f, &snap_p).unwrap();
-                assert!(unsafe { MmapCsrView::open_latest(&lay) }.is_err());
+                let open_err = unsafe { MmapCsrView::open_latest(&lay) };
+                assert!(matches!(open_err, Err(GraphOpenError::Storage(StorageError::UnsafePath(_)))));
                 fs::remove_file(&snap_p).unwrap();
+                // Symlink-removal recovery for CORR-06a:
+                let rec_snap = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                assert!(matches!(rec_snap.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+                let mmap_ok = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
+                assert_eq!(mmap_ok.file_capability("S1.swift").unwrap().call_graph, "swift_ast_v2_same_file");
                 // CORR-06b: symlinked ir_cache.sqlite with ForceRecompute + CachePolicy::Enabled
                 fs::remove_file(&lay.ir_cache_file).unwrap();
                 let ext_db = tmp.path().join("ext.sqlite");
@@ -1704,9 +2388,11 @@ mod sw_enabled {
                 fs::remove_file(&lay.ir_cache_file).unwrap();
                 let clean = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
                 assert_eq!(clean.cache_stats.write_status, CacheWriteStatus::Written);
+                let warm_ok = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan).unwrap();
+                assert!(matches!(warm_ok.outcome, PublishOutcome::ReusedExisting { .. }));
             }
         }
-        // SW-PUB-04 (Kotlin + Swift coexistence)
+        // SW-PUB-04 (Kotlin + Swift coexistence: exact 10 nodes, 4 edges, 0 cross-lang edges, empty Swift deps/waiters)
         #[cfg(feature = "lang-kotlin")]
         {
             let tmp = TempDir::new().unwrap();
@@ -1720,13 +2406,32 @@ mod sw_enabled {
             let mask = LANG_MASK_KOTLIN | LANG_MASK_SWIFT;
             let opts = ScanOptions { enabled_langs_mask: mask, ..ScanOptions::default() };
             let r1 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
-            let PublishOutcome::Published { manifest: m4, .. } = &r1.outcome else { panic!("PUB-04"); };
+            let PublishOutcome::Published { generation_id: 1, manifest: m4 } = &r1.outcome else { panic!("PUB-04"); };
             assert_eq!(m4.dirty_sig_hex, "3fa09c834d30996a9b0da55dc970c5e5");
+            assert_eq!(m4.file_count, 3);
+            assert_eq!(m4.node_count, 10);
             assert_eq!(m4.edge_count, 4);
+            assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
             let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
-            let view = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
-            assert_eq!(view.file_capability("S1.swift").unwrap().language, "swift");
-            assert_eq!(view.file_capability("src/main/kotlin/app/Prov.kt").unwrap().language, "kotlin");
+            let idx4 = fs::read(lay.worktree_dir.join(&m4.snapshot_file)).unwrap();
+            let owned = OwnedCsrView::from_bytes(&idx4).unwrap();
+            let mmap = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
+            assert_eq!(FileKind::from_rel_path("src/main/kotlin/app/Prov.kt"), FileKind::Kotlin);
+            assert_eq!(FileKind::from_rel_path("src/main/kotlin/app/Use.kt"), FileKind::Kotlin);
+            assert_eq!(FileKind::from_rel_path("S1.swift"), FileKind::Swift);
+            assert_eq!(mmap.file_capability("S1.swift").unwrap().language, "swift");
+            assert_eq!(mmap.file_capability("src/main/kotlin/app/Prov.kt").unwrap().language, "kotlin");
+            assert_eq!(owned.file_capability("S1.swift"), mmap.file_capability("S1.swift"));
+            assert_eq!(owned.file_capability("src/main/kotlin/app/Prov.kt"), mmap.file_capability("src/main/kotlin/app/Prov.kt"));
+            let wb4 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert_eq!(wb4.graph().nodes.len(), 10);
+            assert_eq!(wb4.graph().edges.len(), 4);
+            assert_eq!(wb4.graph().edges.iter().filter(|e| e.provenance.site_file.ends_with(".kt")).count(), 3);
+            assert_eq!(wb4.graph().edges.iter().filter(|e| e.provenance.site_file.ends_with(".swift")).count(), 1);
+            assert_eq!(wb4.graph().edges.iter().filter(|e| wb4.graph().nodes.get(&e.src).unwrap().file_path.ends_with(".swift") != wb4.graph().nodes.get(&e.dst).unwrap().file_path.ends_with(".swift")).count(), 0);
+            assert!(wb4.swift_partition_graph_for_test().unwrap().dependencies.forward_deps.is_empty());
+            assert!(wb4.swift_partition_graph_for_test().unwrap().dependencies.unresolved_module_waiters.is_empty());
             let r2 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
             assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
             assert_eq!(r2.cache_stats.files_reparsed, 0);
@@ -1777,11 +2482,12 @@ mod sw_enabled {
         }
     }
 
-    #[cfg(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs"))]
+#[cfg(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs"))]
     #[test]
     fn p2c2_swift_pub_06_all_11_historical_witnesses() {
         struct HistWit {
             lang: &'static str,
+            scan_mask: u32,
             exp_lang_field: &'static str,
             exp_call_graph: &'static str,
             exp_kind: FileKind,
@@ -1789,6 +2495,7 @@ mod sw_enabled {
             files: &'static [(&'static str, &'static [u8])],
             src_key: &'static str,
             dst_key: &'static str,
+            exp_prov: EdgeProvenanceKind,
             site_line: u32,
         }
         const HIST_PYTHON_FILES: &[(&str, &[u8])] = &[
@@ -1833,46 +2540,106 @@ mod sw_enabled {
             ("src/main/kotlin/app/Use.kt", &[112u8, 97, 99, 107, 97, 103, 101, 32, 97, 112, 112, 10, 99, 108, 97, 115, 115, 32, 83, 117, 98, 32, 58, 32, 66, 97, 115, 101, 40, 41, 44, 32, 65, 112, 105, 10, 102, 117, 110, 32, 103, 111, 40, 41, 32, 123, 10, 32, 32, 32, 32, 112, 117, 98, 40, 41, 10, 125, 10]),
         ];
         let witnesses = vec![
-            HistWit { lang: "python", exp_lang_field: "python", exp_call_graph: "python_ast_v2_cross_file", exp_kind: FileKind::Python, primary_rel: "app.py", files: HIST_PYTHON_FILES, src_key: "app.py::run#function", dst_key: "svc.py::helper#function", site_line: 4 },
-            HistWit { lang: "typescript", exp_lang_field: "typescript", exp_call_graph: "typescript_ast_v2_cross_file", exp_kind: FileKind::TypeScript, primary_rel: "app.ts", files: HIST_TYPESCRIPT_FILES, src_key: "app.ts::run#function", dst_key: "svc.ts::helper#function", site_line: 2 },
-            HistWit { lang: "javascript", exp_lang_field: "javascript", exp_call_graph: "javascript_ast_v2_cross_file", exp_kind: FileKind::JavaScript, primary_rel: "app.js", files: HIST_JAVASCRIPT_FILES, src_key: "app.js::run#function", dst_key: "svc.js::helper#function", site_line: 2 },
-            HistWit { lang: "rust", exp_lang_field: "rust", exp_call_graph: "rust_ast_v2_cross_file", exp_kind: FileKind::Rust, primary_rel: "src/lib.rs", files: HIST_RUST_FILES, src_key: "src/lib.rs::run#function", dst_key: "src/svc.rs::helper#function", site_line: 3 },
-            HistWit { lang: "go", exp_lang_field: "go", exp_call_graph: "go_ast_v2_cross_file", exp_kind: FileKind::Go, primary_rel: "main.go", files: HIST_GO_FILES, src_key: "main.go::run#function", dst_key: "main.go::helper#function", site_line: 3 },
-            HistWit { lang: "java", exp_lang_field: "java", exp_call_graph: "java_ast_v2_cross_file", exp_kind: FileKind::Java, primary_rel: "App.java", files: HIST_JAVA_FILES, src_key: "App.java::App.run#method#4346a6c95410169c", dst_key: "App.java::App.helper#method#4346a6c95410169c", site_line: 4 },
-            HistWit { lang: "csharp", exp_lang_field: "csharp", exp_call_graph: "csharp_ast_v2_cross_file", exp_kind: FileKind::CSharp, primary_rel: "App.cs", files: HIST_CSHARP_FILES, src_key: "App.cs::App.Svc.Run#method#63eb37c69147b32f", dst_key: "App.cs::App.Svc.Helper#method#63eb37c69147b32f", site_line: 4 },
-            HistWit { lang: "bash", exp_lang_field: "bash", exp_call_graph: "bash_ast_v2_cross_file", exp_kind: FileKind::Bash, primary_rel: "main.sh", files: HIST_BASH_FILES, src_key: "main.sh::run#function", dst_key: "main.sh::helper#function", site_line: 3 },
-            HistWit { lang: "c", exp_lang_field: "c", exp_call_graph: "c_ast_v2_cross_file", exp_kind: FileKind::C, primary_rel: "main.c", files: HIST_C_FILES, src_key: "main.c::run#function", dst_key: "main.c::svc#function", site_line: 3 },
-            HistWit { lang: "cpp", exp_lang_field: "cpp", exp_call_graph: "cpp_ast_v2_cross_file", exp_kind: FileKind::Cpp, primary_rel: "cpp_main.cpp", files: HIST_CPP_FILES, src_key: "cpp_main.cpp::cpp_run#function", dst_key: "cpp_main.cpp::cpp_fn#function", site_line: 3 },
-            HistWit { lang: "kotlin", exp_lang_field: "kotlin", exp_call_graph: "kotlin_ast_v2_cross_file", exp_kind: FileKind::Kotlin, primary_rel: "src/main/kotlin/app/Use.kt", files: HIST_KT_FILES, src_key: "src/main/kotlin/app/Use.kt::go#function#4346a6c95410169c", dst_key: "src/main/kotlin/app/Prov.kt::pub#function#4346a6c95410169c", site_line: 4 },
+            HistWit { lang: "python", scan_mask: LANG_MASK_PYTHON, exp_lang_field: "python", exp_call_graph: "python_ast_v2_cross_file", exp_kind: FileKind::Python, primary_rel: "app.py", files: HIST_PYTHON_FILES, src_key: "app.py::run#function", dst_key: "svc.py::helper#function", exp_prov: EdgeProvenanceKind::ImportedDirectCall, site_line: 4 },
+            HistWit { lang: "typescript", scan_mask: LANG_MASK_TYPESCRIPT, exp_lang_field: "typescript", exp_call_graph: "typescript_ast_v2_cross_file", exp_kind: FileKind::TypeScript, primary_rel: "app.ts", files: HIST_TYPESCRIPT_FILES, src_key: "app.ts::run#function", dst_key: "svc.ts::helper#function", exp_prov: EdgeProvenanceKind::ImportedDirectCall, site_line: 2 },
+            HistWit { lang: "javascript", scan_mask: LANG_MASK_JAVASCRIPT, exp_lang_field: "javascript", exp_call_graph: "javascript_ast_v2_cross_file", exp_kind: FileKind::JavaScript, primary_rel: "app.js", files: HIST_JAVASCRIPT_FILES, src_key: "app.js::run#function", dst_key: "svc.js::helper#function", exp_prov: EdgeProvenanceKind::ImportedDirectCall, site_line: 2 },
+            HistWit { lang: "rust", scan_mask: LANG_MASK_RUST, exp_lang_field: "rust", exp_call_graph: "rust_ast_v2_cross_file", exp_kind: FileKind::Rust, primary_rel: "src/lib.rs", files: HIST_RUST_FILES, src_key: "src/lib.rs::run#function", dst_key: "src/svc.rs::helper#function", exp_prov: EdgeProvenanceKind::ImportedDirectCall, site_line: 3 },
+            HistWit { lang: "go", scan_mask: LANG_MASK_GO, exp_lang_field: "go", exp_call_graph: "go_ast_v2_cross_file", exp_kind: FileKind::Go, primary_rel: "main.go", files: HIST_GO_FILES, src_key: "main.go::run#function", dst_key: "main.go::helper#function", exp_prov: EdgeProvenanceKind::LexicalDirectCall, site_line: 3 },
+            HistWit { lang: "java", scan_mask: LANG_MASK_JAVA, exp_lang_field: "java", exp_call_graph: "java_ast_v2_cross_file", exp_kind: FileKind::Java, primary_rel: "App.java", files: HIST_JAVA_FILES, src_key: "App.java::App.run#method#4346a6c95410169c", dst_key: "App.java::App.helper#method#4346a6c95410169c", exp_prov: EdgeProvenanceKind::LexicalDirectCall, site_line: 4 },
+            HistWit { lang: "csharp", scan_mask: LANG_MASK_CSHARP, exp_lang_field: "csharp", exp_call_graph: "csharp_ast_v2_cross_file", exp_kind: FileKind::CSharp, primary_rel: "App.cs", files: HIST_CSHARP_FILES, src_key: "App.cs::App.Svc.Run#method#63eb37c69147b32f", dst_key: "App.cs::App.Svc.Helper#method#63eb37c69147b32f", exp_prov: EdgeProvenanceKind::LexicalDirectCall, site_line: 4 },
+            HistWit { lang: "bash", scan_mask: LANG_MASK_BASH, exp_lang_field: "bash", exp_call_graph: "bash_ast_v2_cross_file", exp_kind: FileKind::Bash, primary_rel: "main.sh", files: HIST_BASH_FILES, src_key: "main.sh::run#function", dst_key: "main.sh::helper#function", exp_prov: EdgeProvenanceKind::LexicalDirectCall, site_line: 3 },
+            HistWit { lang: "c", scan_mask: LANG_MASK_C, exp_lang_field: "c", exp_call_graph: "c_ast_v2_cross_file", exp_kind: FileKind::C, primary_rel: "main.c", files: HIST_C_FILES, src_key: "main.c::run#function", dst_key: "main.c::svc#function", exp_prov: EdgeProvenanceKind::LexicalDirectCall, site_line: 3 },
+            HistWit { lang: "cpp", scan_mask: LANG_MASK_CPP, exp_lang_field: "cpp", exp_call_graph: "cpp_ast_v2_cross_file", exp_kind: FileKind::Cpp, primary_rel: "cpp_main.cpp", files: HIST_CPP_FILES, src_key: "cpp_main.cpp::cpp_run#function", dst_key: "cpp_main.cpp::cpp_fn#function", exp_prov: EdgeProvenanceKind::LexicalDirectCall, site_line: 3 },
+            HistWit { lang: "kotlin", scan_mask: LANG_MASK_KOTLIN, exp_lang_field: "kotlin", exp_call_graph: "kotlin_ast_v2_cross_file", exp_kind: FileKind::Kotlin, primary_rel: "src/main/kotlin/app/Use.kt", files: HIST_KT_FILES, src_key: "src/main/kotlin/app/Use.kt::go#function#4346a6c95410169c", dst_key: "src/main/kotlin/app/Prov.kt::pub#function#4346a6c95410169c", exp_prov: EdgeProvenanceKind::LexicalDirectCall, site_line: 4 },
         ];
         for wit in witnesses {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws"); let gr = tmp.path().join("gr");
             fs::create_dir_all(&ws).unwrap();
+            let mut exp_digests: BTreeMap<String, String> = BTreeMap::new();
             for (rel, bytes) in wit.files {
                 let p = ws.join(rel);
                 if let Some(par) = p.parent() { fs::create_dir_all(par).unwrap(); }
                 fs::write(p, bytes).unwrap();
+                if *rel != "go.mod" {
+                    exp_digests.insert((*rel).to_string(), hex::encode(blake3::hash(bytes).as_bytes()));
+                }
             }
-            let r1 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            let scan_opts = ScanOptions { enabled_langs_mask: wit.scan_mask, ..ScanOptions::default() };
+            let r1 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), scan_opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
             let PublishOutcome::Published { generation_id: 1, manifest: m1 } = &r1.outcome else { panic!("PUB-06 {} g1", wit.lang); };
             assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss, "{}", wit.lang);
             assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written, "{}", wit.lang);
+            assert_eq!(r1.cache_stats.files_reparsed, m1.file_count as u64, "{}", wit.lang);
             let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
             let idx = fs::read(lay.worktree_dir.join(&m1.snapshot_file)).unwrap();
-            let _owned = OwnedCsrView::from_bytes(&idx).unwrap();
+            assert_eq!(m1.payload_blake3, hex::encode(blake3::hash(&idx[PREAMBLE_SIZE..]).as_bytes()), "{}", wit.lang);
+            let owned = OwnedCsrView::from_bytes(&idx).unwrap();
             let mmap = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
             assert_eq!(FileKind::from_rel_path(wit.primary_rel), wit.exp_kind, "{}", wit.lang);
-            let cap = mmap.file_capability(wit.primary_rel).unwrap();
-            assert_eq!(cap.language, wit.exp_lang_field, "{}", wit.lang);
-            assert_eq!(cap.call_graph, wit.exp_call_graph, "{}", wit.lang);
-            let wb = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
-            assert!(wb.graph().edges.iter().any(|e| e.src == wit.src_key && e.dst == wit.dst_key && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == wit.site_line), "missing edge for {}", wit.lang);
-            let r2 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
-            assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit, "{}", wit.lang);
+            let o_cap = owned.file_capability(wit.primary_rel).unwrap();
+            let m_cap = mmap.file_capability(wit.primary_rel).unwrap();
+            assert_eq!(o_cap, m_cap, "{}", wit.lang);
+            assert_eq!(o_cap.language, wit.exp_lang_field, "{}", wit.lang);
+            assert_eq!(o_cap.call_graph, wit.exp_call_graph, "{}", wit.lang);
+            let o_src = owned.lookup_symbol(wit.src_key).expect("owned src");
+            let o_dst = owned.lookup_symbol(wit.dst_key).expect("owned dst");
+            let m_src = mmap.lookup_symbol(wit.src_key).expect("mmap src");
+            let m_dst = mmap.lookup_symbol(wit.dst_key).expect("mmap dst");
+            assert_eq!(owned.outgoing_compact_edges(o_src.id).iter().filter(|e| e.target_node == o_dst.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == wit.site_line).count(), 1, "owned compact Calls {}", wit.lang);
+            assert_eq!(mmap.outgoing_compact_edges(m_src.id).iter().filter(|e| e.target_node == m_dst.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == wit.site_line).count(), 1, "mmap compact Calls {}", wit.lang);
+            // Descriptor-anchored warm ReusedExisting under exact witness scan mask
+            let r2 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), scan_opts).unwrap();
+            assert!(matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }), "{}", wit.lang);
             assert_eq!(r2.cache_stats.files_reparsed, 0, "{}", wit.lang);
-            let r3 = GraphPublisher::publish_worktree(&ws, &gr, &PublishOptions::default()).unwrap();
-            assert!(matches!(r3.outcome, PublishOutcome::ReusedExisting { .. }), "{}", wit.lang);
+            // ForceRecompute warm Hit (0 reparses)
+            let r3 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), scan_opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            assert!(matches!(&r3.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count), "{}", wit.lang);
+            assert_eq!(r3.cache_stats.load_outcome, CacheLoadOutcome::Hit, "{}", wit.lang);
+            assert_eq!(r3.cache_stats.files_reparsed, 0, "{}", wit.lang);
+            // Delete worktree on disk BEFORE SQLite hydration to prove 0 parses & verify hydrated graph semantics
+            fs::remove_dir_all(&ws).unwrap();
+            let compat = IrCacheCompatKey::current_for_worktree(&lay.worktree_id, wit.scan_mask, RESOLUTION_PROFILE_ID_V1);
+            let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+            assert_eq!(hyd_out, CacheLoadOutcome::Hit, "{}", wit.lang);
+            assert_eq!(hyd_resets, 0, "{}", wit.lang);
+            let hyd_ws = hyd_opt.unwrap();
+            assert_eq!(hyd_ws.cached_file_digests_for_test(), exp_digests, "{}", wit.lang);
+            assert!(hyd_ws.graph().edges.iter().any(|e| e.src == wit.src_key && e.dst == wit.dst_key && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.kind == wit.exp_prov && e.provenance.site_file == wit.primary_rel && e.provenance.site_line == wit.site_line), "missing hydrated edge w/ provenance for {}", wit.lang);
+            if wit.lang == "kotlin" {
+                let kt_syms = [
+                    ("src/main/kotlin/app/Prov.kt::<module>#module", "module", true),
+                    ("src/main/kotlin/app/Prov.kt::Api#interface", "interface", false),
+                    ("src/main/kotlin/app/Prov.kt::Base#class", "class", false),
+                    ("src/main/kotlin/app/Prov.kt::pub#function#4346a6c95410169c", "function", false),
+                    ("src/main/kotlin/app/Use.kt::<module>#module", "module", true),
+                    ("src/main/kotlin/app/Use.kt::Sub#class", "class", false),
+                    ("src/main/kotlin/app/Use.kt::go#function#4346a6c95410169c", "function", false),
+                ];
+                assert_eq!(hyd_ws.graph().nodes.len(), 7, "KT-C02a 7 symbols");
+                for (ck, knd, is_m) in kt_syms {
+                    let n = hyd_ws.graph().nodes.get(ck).expect("KT-C02a hydrated symbol");
+                    assert_eq!(n.kind, knd);
+                    assert_eq!(n.identity_kind == NodeIdentityKind::Module, is_m);
+                    assert!(owned.lookup_symbol(ck).is_some(), "Owned KT missing {ck}");
+                    assert!(mmap.lookup_symbol(ck).is_some(), "Mmap KT missing {ck}");
+                }
+                let kt_edges = [
+                    ("src/main/kotlin/app/Use.kt::Sub#class", "src/main/kotlin/app/Prov.kt::Base#class", RelationKind::Inherits, Confidence::Extracted, EdgeProvenanceKind::ExplicitClassBase, "src/main/kotlin/app/Use.kt", 2),
+                    ("src/main/kotlin/app/Use.kt::Sub#class", "src/main/kotlin/app/Prov.kt::Api#interface", RelationKind::Inherits, Confidence::Extracted, EdgeProvenanceKind::ImplementsInterface, "src/main/kotlin/app/Use.kt", 2),
+                    ("src/main/kotlin/app/Use.kt::go#function#4346a6c95410169c", "src/main/kotlin/app/Prov.kt::pub#function#4346a6c95410169c", RelationKind::Calls, Confidence::Extracted, EdgeProvenanceKind::LexicalDirectCall, "src/main/kotlin/app/Use.kt", 4),
+                ];
+                assert_eq!(hyd_ws.graph().edges.len(), 3, "KT-C02a 3 relationships");
+                for (src, dst, rel, conf, prov, sf, sl) in kt_edges {
+                    assert!(hyd_ws.graph().edges.iter().any(|e| e.src == src && e.dst == dst && e.relation == rel && e.confidence == conf && e.provenance.kind == prov && e.provenance.site_file == sf && e.provenance.site_line == sl), "KT-C02a missing edge {src} -> {dst}");
+                    let os = owned.lookup_symbol(src).unwrap();
+                    let od = owned.lookup_symbol(dst).unwrap();
+                    assert_eq!(owned.outgoing_compact_edges(os.id).iter().filter(|e| e.target_node == od.id.0 && e.relation == rel && e.confidence == conf && e.source_line == sl).count(), 1, "Owned KT edge {src} -> {dst}");
+                    let ms = mmap.lookup_symbol(src).unwrap();
+                    let md = mmap.lookup_symbol(dst).unwrap();
+                    assert_eq!(mmap.outgoing_compact_edges(ms.id).iter().filter(|e| e.target_node == md.id.0 && e.relation == rel && e.confidence == conf && e.source_line == sl).count(), 1, "Mmap KT edge {src} -> {dst}");
+                }
+            }
         }
         // Preserved C dirty signature witnesses under explicit LANG_MASK_C = 128
         {
