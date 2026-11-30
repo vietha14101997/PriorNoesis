@@ -1383,3 +1383,247 @@ fn d2_sem_bash_and_workspace_delta_controls() {
         .unwrap();
     assert!(wb.graph().edges.iter().any(|e| e.src == e.dst && e.relation == RelationKind::Calls));
 }
+
+#[test]
+fn d2_r01_cross_file_rust_trait_impl_public_hydration_and_parity() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_r01");
+    let graphs = tmp.path().join("gr_r01");
+    write_ws_file(
+        &ws,
+        "rs/Cargo.toml",
+        "[package]\nname = \"r01_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_ws_file(
+        &ws,
+        "rs/src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod c;\npub fn helper() -> i32 { 1 }\n",
+    );
+    write_ws_file(&ws, "rs/src/a.rs", "pub struct Foo;\n");
+    write_ws_file(
+        &ws,
+        "rs/src/b.rs",
+        "use crate::a::Foo;\npub trait LocalTrait {}\nimpl LocalTrait for Foo {}\n",
+    );
+    write_ws_file(
+        &ws,
+        "rs/src/c.rs",
+        "use crate::helper;\npub fn run() -> i32 { helper() }\n",
+    );
+
+    let cold = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+    assert!(cold.graph().edges.iter().any(|e| {
+        e.src == "rs/src/a.rs::Foo#struct"
+            && e.dst == "rs/src/b.rs::LocalTrait#trait"
+            && e.relation == RelationKind::Inherits
+            && e.provenance.kind == EdgeProvenanceKind::RustTraitImpl
+            && e.provenance.site_file == "rs/src/b.rs"
+    }));
+
+    let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+    assert!(matches!(r1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let compat = IrCacheCompatKey::current_default_for_layout(&layout);
+    let (hopt, out, reset_cnt) =
+        IrCache::load_and_hydrate_workspace_for_test(&layout, &compat, IrCacheLimits::default())
+            .unwrap();
+    assert_eq!(out, CacheLoadOutcome::Hit);
+    assert_eq!(reset_cnt, 0);
+    assert_eq!(hopt.unwrap().graph(), cold.graph());
+
+    // Subsequent edit on rs/src/c.rs preserves Hit (no CorruptReset) and cold/live/hydrated parity.
+    write_ws_file(
+        &ws,
+        "rs/src/c.rs",
+        "use crate::helper;\npub fn run() -> i32 { helper() + 1 }\n",
+    );
+    let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+    assert!(matches!(r2.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+    assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+    assert_eq!(r2.cache_stats.reset_count, 0);
+    assert_eq!(r2.cache_stats.files_reparsed, 1);
+
+    let cold_after = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+    let (hopt2, out2, _) =
+        IrCache::load_and_hydrate_workspace_for_test(&layout, &compat, IrCacheLimits::default())
+            .unwrap();
+    assert_eq!(out2, CacheLoadOutcome::Hit);
+    assert_eq!(hopt2.unwrap().graph(), cold_after.graph());
+}
+
+#[test]
+fn d2_r02_paths_rs_dependency_proof_and_inline_vs_file_super() {
+    // Part 1: Proof clauses A-E on exact crates/jev-core/src files.
+    let jev_core_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("jev-core");
+    let mut srcs = BTreeMap::new();
+    for fname in ["git.rs", "lib.rs", "paths.rs", "policy.rs", "secrets.rs", "session.rs"] {
+        srcs.insert(
+            format!("rs/src/{fname}"),
+            fs::read(jev_core_dir.join("src").join(fname)).unwrap(),
+        );
+    }
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "rs/Cargo.toml".to_string(),
+        fs::read(jev_core_dir.join("Cargo.toml")).unwrap(),
+    );
+
+    let mut live = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+    let g0 = live.graph();
+
+    // A/B/C: paths.rs has NO forward dep on rs/src/lib.rs and NO self-dep; no reverse_deps or RustGlobUseImport edge.
+    assert!(g0
+        .dependencies
+        .forward_deps
+        .get("rs/src/paths.rs")
+        .is_none_or(|d| !d.contains("rs/src/lib.rs") && !d.contains("rs/src/paths.rs")));
+    assert!(g0
+        .dependencies
+        .reverse_deps
+        .get("rs/src/lib.rs")
+        .is_none_or(|r| !r.contains("rs/src/paths.rs")));
+    assert!(!g0.edges.iter().any(|e| {
+        e.provenance.site_file == "rs/src/paths.rs"
+            && e.provenance.kind == EdgeProvenanceKind::RustGlobUseImport
+            && e.dst == "rs/src/lib.rs::<module>#module"
+    }));
+
+    // Persist and hydrate before body-only session.rs edit
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws_r02_core");
+    let graphs = tmp.path().join("gr_r02_core");
+    fs::create_dir_all(&ws).unwrap();
+    let lay = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+    IrCache::persist_workspace_snapshot_for_test(
+        &lay,
+        &compat,
+        &live,
+        1,
+        "66666666666666666666666666666666",
+        IrCacheLimits::default(),
+    )
+    .unwrap();
+    let (hopt, hout, _) =
+        IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default())
+            .unwrap();
+    assert_eq!(hout, CacheLoadOutcome::Hit);
+    let mut hydrated = hopt.unwrap();
+
+    let sess_str = String::from_utf8(srcs["rs/src/session.rs"].clone()).unwrap();
+    let sess_edited = sess_str.replacen(
+        "let s = val?.trim();",
+        "let s = val?.trim();\n    let _d2_r02_probe = 1usize + 2usize;",
+        1,
+    );
+    assert_ne!(sess_edited, sess_str);
+    let mut upd = BTreeMap::new();
+    upd.insert("rs/src/session.rs".to_string(), sess_edited.as_bytes().to_vec());
+    srcs.insert("rs/src/session.rs".to_string(), sess_edited.into_bytes());
+
+    let rep_live = live
+        .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let rep_hyd = hydrated
+        .apply_changes(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let cold_after =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
+
+    // D: Exact 5-file required re-resolution set
+    let expected_5: BTreeSet<String> = [
+        "rs/src/git.rs",
+        "rs/src/lib.rs",
+        "rs/src/policy.rs",
+        "rs/src/secrets.rs",
+        "rs/src/session.rs",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(rep_live.reresolved_files, expected_5);
+    assert_eq!(rep_hyd.reresolved_files, expected_5);
+
+    // E: Cold == live == hydrated exact graph & dependency agreement (paths.rs is not a missed dependent)
+    assert_eq!(live.graph(), cold_after.graph());
+    assert_eq!(hydrated.graph(), cold_after.graph());
+    assert_eq!(live.graph().dependencies, cold_after.graph().dependencies);
+    assert_eq!(hydrated.graph().dependencies, cold_after.graph().dependencies);
+
+    // Part 2: Independent minimal fixture distinguishing inline `mod` `super::*` vs file-backed child `mod` `super::*`
+    let mut min_srcs = BTreeMap::new();
+    min_srcs.insert(
+        "Cargo.toml".to_string(),
+        b"[package]\nname = \"super_distinction\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_vec(),
+    );
+    let mut code = BTreeMap::new();
+    code.insert(
+        "src/lib.rs".to_string(),
+        b"pub mod inline_host;\npub mod child_mod;\npub fn lib_fn() -> i32 { 1 }\n".to_vec(),
+    );
+    code.insert(
+        "src/inline_host.rs".to_string(),
+        b"pub fn host_fn() -> i32 { 2 }\n#[cfg(test)]\nmod inner {\n    use super::*;\n    pub fn f() -> i32 { host_fn() }\n}\n".to_vec(),
+    );
+    code.insert(
+        "src/child_mod.rs".to_string(),
+        b"use super::*;\npub fn c() -> i32 { lib_fn() }\n".to_vec(),
+    );
+
+    let mut min_live =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&code, &min_srcs).unwrap();
+    let mg = min_live.graph();
+    assert!(mg
+        .dependencies
+        .forward_deps
+        .get("src/inline_host.rs")
+        .is_none_or(|d| !d.contains("src/lib.rs") && !d.contains("src/inline_host.rs")));
+    assert!(mg.dependencies.forward_deps["src/child_mod.rs"].contains("src/lib.rs"));
+
+    let ws_min = tmp.path().join("ws_min");
+    let gr_min = tmp.path().join("gr_min");
+    fs::create_dir_all(&ws_min).unwrap();
+    let lay_min = GraphPublisher::layout_for_worktree(&ws_min, &gr_min).unwrap();
+    let compat_min = IrCacheCompatKey::current_default_for_layout(&lay_min);
+    IrCache::persist_workspace_snapshot_for_test(
+        &lay_min,
+        &compat_min,
+        &min_live,
+        1,
+        "77777777777777777777777777777777",
+        IrCacheLimits::default(),
+    )
+    .unwrap();
+    let (mh, mo, _) = IrCache::load_and_hydrate_workspace_for_test(
+        &lay_min,
+        &compat_min,
+        IrCacheLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(mo, CacheLoadOutcome::Hit);
+    let mut min_hyd = mh.unwrap();
+
+    // Subsequent edit on src/lib.rs that genuinely invalidates dependent file-backed child_mod.rs, NOT inline_host.rs.
+    let lib_v2 = b"pub mod inline_host;\npub mod child_mod;\npub fn lib_fn(x: i32) -> i32 { x + 1 }\npub fn extra() -> i32 { 3 }\n".to_vec();
+    let mut lib_upd = BTreeMap::new();
+    lib_upd.insert("src/lib.rs".to_string(), lib_v2.clone());
+    code.insert("src/lib.rs".to_string(), lib_v2);
+
+    let mrep_live = min_live
+        .apply_changes(&lib_upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let mrep_hyd = min_hyd
+        .apply_changes(&lib_upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let mcold_after =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&code, &min_srcs).unwrap();
+
+    assert!(mrep_live.reresolved_files.contains("src/child_mod.rs"));
+    assert!(!mrep_live.reresolved_files.contains("src/inline_host.rs"));
+    assert_eq!(mrep_live.reresolved_files, mrep_hyd.reresolved_files);
+    assert_eq!(min_live.graph(), mcold_after.graph());
+    assert_eq!(min_hyd.graph(), mcold_after.graph());
+    assert_eq!(min_live.graph().dependencies, mcold_after.graph().dependencies);
+    assert_eq!(min_hyd.graph().dependencies, mcold_after.graph().dependencies);
+}

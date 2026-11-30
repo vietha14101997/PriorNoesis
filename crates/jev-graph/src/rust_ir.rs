@@ -4339,7 +4339,7 @@ mod cache_codec {
         })
     }
 
-    fn encode_resolved(r: &ResolvedRustFile) -> Result<Vec<u8>, IrCacheError> {
+    pub(super) fn encode_resolved(r: &ResolvedRustFile) -> Result<Vec<u8>, IrCacheError> {
         let dto = ResolvedRustFileDto {
             summary: (&r.summary).into(),
             nodes: r.nodes.iter().map(Into::into).collect(),
@@ -4353,7 +4353,7 @@ mod cache_codec {
         encode_rkyv(&dto)
     }
 
-    fn decode_resolved(
+    pub(super) fn decode_resolved(
         bytes: &[u8],
         max_blob: usize,
         max_total: usize,
@@ -4506,11 +4506,53 @@ mod cache_codec {
                     }
                 }
                 for e in &resolved.edges {
-                    if e.provenance.site_file != h.rel_path || !e.src.starts_with(&expected_prefix)
+                    if e.provenance.site_file != h.rel_path {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated rust edge site_file mismatch for '{}': '{}' -> '{}' (site '{}')",
+                            h.rel_path, e.src, e.dst, e.provenance.site_file
+                        )));
+                    }
+                    let Some(src_key) = jev_symbol::SymbolKey::from_canonical_string(&e.src) else {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated rust edge invalid src key for '{}': '{}'",
+                            h.rel_path, e.src
+                        )));
+                    };
+                    let Some(dst_key) = jev_symbol::SymbolKey::from_canonical_string(&e.dst) else {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated rust edge invalid dst key for '{}': '{}'",
+                            h.rel_path, e.dst
+                        )));
+                    };
+                    if e.src.starts_with(&expected_prefix) {
+                        if src_key.rel_path != h.rel_path {
+                            return Err(IrCacheError::Integrity(format!(
+                                "hydrated rust edge src rel_path mismatch for '{}': '{}'",
+                                h.rel_path, e.src
+                            )));
+                        }
+                    } else {
+                        let valid_foreign_trait_impl =
+                            e.provenance.kind == EdgeProvenanceKind::RustTraitImpl
+                                && e.relation == RelationKind::Inherits
+                                && e.confidence == e.provenance.kind.expected_confidence()
+                                && src_key.rel_path != h.rel_path
+                                && src_key.rel_path.ends_with(".rs")
+                                && resolved.forward_file_deps.contains(&src_key.rel_path);
+                        if !valid_foreign_trait_impl {
+                            return Err(IrCacheError::Integrity(format!(
+                                "hydrated rust edge ownership mismatch for '{}': '{}' -> '{}' ({:?}/{:?})",
+                                h.rel_path, e.src, e.dst, e.relation, e.provenance.kind
+                            )));
+                        }
+                    }
+                    if dst_key.rel_path != h.rel_path
+                        && e.provenance.kind == EdgeProvenanceKind::RustTraitImpl
+                        && !resolved.forward_file_deps.contains(&dst_key.rel_path)
                     {
                         return Err(IrCacheError::Integrity(format!(
-                            "hydrated rust edge ownership mismatch for '{}': '{}' -> '{}'",
-                            h.rel_path, e.src, e.dst
+                            "hydrated rust RustTraitImpl missing dst dependency '{}' for '{}'",
+                            dst_key.rel_path, h.rel_path
                         )));
                     }
                 }
@@ -5509,5 +5551,148 @@ mod tests {
             g
         };
         assert_eq!(assemble(parsed_par), assemble(parsed_seq));
+    }
+
+    #[test]
+    fn d2_r01_rust_trait_impl_hydration_edge_ownership_matrix() {
+        use crate::ir_cache::HydratedPartitionFile;
+
+        let mut srcs = BTreeMap::new();
+        srcs.insert("src/lib.rs".to_string(), b"pub mod a;\npub mod b;\n".to_vec());
+        srcs.insert("src/a.rs".to_string(), b"pub struct Foo;\n".to_vec());
+        srcs.insert(
+            "src/b.rs".to_string(),
+            b"use crate::a::Foo;\npub trait LocalTrait {}\nimpl LocalTrait for Foo {}\n".to_vec(),
+        );
+
+        let rb = RustGraphBuilder::build_full_from_map(&srcs).unwrap();
+        let entries = rb.export_cache_entries().unwrap();
+        let hydrated: Vec<HydratedPartitionFile> = entries
+            .into_iter()
+            .map(|e| HydratedPartitionFile {
+                rel_path: e.rel_path,
+                partition: e.partition.to_string(),
+                content_blake3: e.content_blake3,
+                body_fp: e.body_fp,
+                file_resolution_fp: e.file_resolution_fp,
+                resolution_fp: e.resolution_fp,
+                resolution_completeness: e.resolution_completeness.to_string(),
+                parse_status: e.parse_status,
+                parse_error_count: e.parse_error_count,
+                has_wildcard_import: e.has_wildcard_import,
+                parsed_payload: e.parsed_payload,
+                resolved_payload: e.resolved_payload,
+                expected_file_deps: e.forward_file_deps,
+                expected_waiter_keys: e.unresolved_waiter_keys,
+            })
+            .collect();
+
+        // 1. Valid cross-file foreign-src RustTraitImpl hydration succeeds and equals cold GraphIr.
+        let refs_ok: Vec<&HydratedPartitionFile> = hydrated.iter().collect();
+        let mut acc = 0usize;
+        let hyd_ok = RustGraphBuilder::from_hydrated_entries(
+            &refs_ok,
+            BTreeMap::new(),
+            usize::MAX,
+            usize::MAX,
+            &mut acc,
+        )
+        .unwrap();
+        assert_eq!(hyd_ok.graph(), rb.graph());
+        assert!(hyd_ok.graph().edges.iter().any(|e| {
+            e.src == "src/a.rs::Foo#struct"
+                && e.provenance.site_file == "src/b.rs"
+                && e.provenance.kind == EdgeProvenanceKind::RustTraitImpl
+        }));
+
+        let decode_b = |rows: &[HydratedPartitionFile]| -> ResolvedRustFile {
+            let b_row = rows.iter().find(|r| r.rel_path == "src/b.rs").unwrap();
+            let mut dacc = 0usize;
+            cache_codec::decode_resolved(&b_row.resolved_payload, usize::MAX, usize::MAX, &mut dacc)
+                .unwrap()
+        };
+        let reencode_b = |rows: &mut Vec<HydratedPartitionFile>, res_b: &ResolvedRustFile| {
+            let b_row = rows.iter_mut().find(|r| r.rel_path == "src/b.rs").unwrap();
+            b_row.resolved_payload = cache_codec::encode_resolved(res_b).unwrap();
+            b_row.expected_file_deps = res_b.forward_file_deps.clone();
+        };
+
+        // Tamper 1: Foreign-source edge with non-RustTraitImpl provenance must fail with Integrity.
+        {
+            let mut tam = hydrated.clone();
+            let mut res_b = decode_b(&tam);
+            let mut new_edges = BTreeSet::new();
+            for mut e in std::mem::take(&mut res_b.edges) {
+                if e.src == "src/a.rs::Foo#struct" {
+                    e.provenance.kind = EdgeProvenanceKind::RustPathCall;
+                    e.confidence = e.provenance.kind.expected_confidence();
+                }
+                new_edges.insert(e);
+            }
+            res_b.edges = new_edges;
+            reencode_b(&mut tam, &res_b);
+            let refs: Vec<&HydratedPartitionFile> = tam.iter().collect();
+            let mut tacc = 0usize;
+            assert!(matches!(
+                RustGraphBuilder::from_hydrated_entries(&refs, BTreeMap::new(), usize::MAX, usize::MAX, &mut tacc),
+                Err(crate::ir_cache::IrCacheError::Integrity(_))
+            ));
+        }
+
+        // Tamper 2: Wrong relation on foreign-src RustTraitImpl edge must fail with Integrity.
+        {
+            let mut tam = hydrated.clone();
+            let mut res_b = decode_b(&tam);
+            let mut new_edges = BTreeSet::new();
+            for mut e in std::mem::take(&mut res_b.edges) {
+                if e.src == "src/a.rs::Foo#struct" {
+                    e.relation = RelationKind::Calls;
+                }
+                new_edges.insert(e);
+            }
+            res_b.edges = new_edges;
+            reencode_b(&mut tam, &res_b);
+            let refs: Vec<&HydratedPartitionFile> = tam.iter().collect();
+            let mut tacc = 0usize;
+            assert!(matches!(
+                RustGraphBuilder::from_hydrated_entries(&refs, BTreeMap::new(), usize::MAX, usize::MAX, &mut tacc),
+                Err(crate::ir_cache::IrCacheError::Integrity(_))
+            ));
+        }
+
+        // Tamper 3: Incorrect provenance.site_file ("src/a.rs" inside src/b.rs) must fail with Integrity.
+        {
+            let mut tam = hydrated.clone();
+            let mut res_b = decode_b(&tam);
+            let mut new_edges = BTreeSet::new();
+            for mut e in std::mem::take(&mut res_b.edges) {
+                if e.src == "src/a.rs::Foo#struct" {
+                    e.provenance.site_file = "src/a.rs".to_string();
+                }
+                new_edges.insert(e);
+            }
+            res_b.edges = new_edges;
+            reencode_b(&mut tam, &res_b);
+            let refs: Vec<&HydratedPartitionFile> = tam.iter().collect();
+            let mut tacc = 0usize;
+            assert!(matches!(
+                RustGraphBuilder::from_hydrated_entries(&refs, BTreeMap::new(), usize::MAX, usize::MAX, &mut tacc),
+                Err(crate::ir_cache::IrCacheError::Integrity(_))
+            ));
+        }
+
+        // Tamper 4: Missing required foreign-source dependency in forward_file_deps must fail with Integrity.
+        {
+            let mut tam = hydrated.clone();
+            let mut res_b = decode_b(&tam);
+            res_b.forward_file_deps.remove("src/a.rs");
+            reencode_b(&mut tam, &res_b);
+            let refs: Vec<&HydratedPartitionFile> = tam.iter().collect();
+            let mut tacc = 0usize;
+            assert!(matches!(
+                RustGraphBuilder::from_hydrated_entries(&refs, BTreeMap::new(), usize::MAX, usize::MAX, &mut tacc),
+                Err(crate::ir_cache::IrCacheError::Integrity(_))
+            ));
+        }
     }
 }

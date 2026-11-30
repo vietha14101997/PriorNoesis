@@ -611,7 +611,17 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
         jev_graph::ir::IrResolutionCompleteness::ConservativeApproximate
     );
     assert_eq!(rep_body.reparsed_files.len(), 1);
-    assert_eq!(rep_body.reresolved_files.len(), 6);
+    let expected_reresolved: BTreeSet<String> = [
+        "rs/src/git.rs",
+        "rs/src/lib.rs",
+        "rs/src/policy.rs",
+        "rs/src/secrets.rs",
+        "rs/src/session.rs",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(rep_body.reresolved_files, expected_reresolved);
     assert!(rep_body.conservative_fallback_triggered);
     assert!(
         !rep_body
@@ -631,7 +641,7 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
     assert_eq!(p3_b.cache_stats.reset_count, 0);
     assert_eq!(p3_b.cache_stats.write_status, CacheWriteStatus::Written);
     assert_eq!(p3.cache_stats.files_reparsed, 1);
-    assert_eq!(p3.cache_stats.files_reresolved, 6);
+    assert_eq!(p3.cache_stats.files_reresolved, 5);
     assert!(p3.cache_stats.community_count > 0);
     assert_eq!(p3.cache_stats.community_count, p3_b.cache_stats.community_count);
     assert_eq!(p3.cache_stats.community_recomputed, p3_b.cache_stats.community_recomputed);
