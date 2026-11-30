@@ -571,6 +571,14 @@ impl<'a> FileScope<'a> {
             if Some(bid) == stop_before_block {
                 break;
             }
+            if let Some(blk) = self.blocks_by_id.get(&bid) {
+                if blk
+                    .unmodeled_binding_after_byte
+                    .is_some_and(|off| off <= before_byte)
+                {
+                    return true;
+                }
+            }
             if let Some(list) = self.bindings_by_block.get(&bid) {
                 if list
                     .iter()
@@ -580,6 +588,53 @@ impl<'a> FileScope<'a> {
                 }
             }
             cur = self.blocks_by_id.get(&bid).and_then(|b| b.parent_id);
+        }
+        false
+    }
+
+    fn enclosing_type_member_callable(&self, call: &SwiftCallSite) -> Option<&'a SwiftSymbol> {
+        let owner_ty_key = call.enclosing_type_key.as_deref()?;
+        let mut cur = Some(call.block_id);
+        while let Some(bid) = cur {
+            let blk = self.blocks_by_id.get(&bid)?;
+            if !blk.in_callable_scope {
+                break;
+            }
+            if let Some(ref ckey) = blk.owner_callable_key {
+                if let Some(&sym) = self.sym_by_key.get(ckey.as_str()) {
+                    if sym.owner_type_key.as_deref() == Some(owner_ty_key)
+                        && matches!(sym.kind.as_str(), "method" | "constructor")
+                    {
+                        return Some(sym);
+                    }
+                }
+            }
+            cur = blk.parent_id;
+        }
+        None
+    }
+
+    fn is_generic_param_in_scope(&self, start_block: usize, name: &str) -> bool {
+        let mut cur = Some(start_block);
+        while let Some(bid) = cur {
+            let Some(blk) = self.blocks_by_id.get(&bid) else {
+                break;
+            };
+            if let Some(ref ckey) = blk.owner_callable_key {
+                if let Some(sym) = self.sym_by_key.get(ckey.as_str()) {
+                    if sym.generic_param_names.iter().any(|g| g == name) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(ref tkey) = blk.owner_type_key {
+                if let Some(sym) = self.sym_by_key.get(tkey.as_str()) {
+                    if sym.generic_param_names.iter().any(|g| g == name) {
+                        return true;
+                    }
+                }
+            }
+            cur = blk.parent_id;
         }
         false
     }
@@ -800,6 +855,16 @@ fn resolve_call_site<'a>(
         });
     };
 
+    // S2 + argument structure fail-closed gate BEFORE any candidate lookup or selection.
+    if call.has_trailing_closure || call.has_unsupported_args {
+        if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
+            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
+        } else {
+            push_unres(UnresolvedRefReason::UnboundName, unresolved);
+        }
+        return;
+    }
+
     match &call.form {
         SwiftCallForm::DirectUnqualified { callee_name } => {
             resolve_direct_unqualified(call, callee_name, scope, edges, unresolved);
@@ -850,12 +915,23 @@ fn resolve_direct_unqualified(
         });
     };
 
-    // Walk lexical callable chain for Form B nested func OR local variable shadowing.
+    // Walk ONLY the enclosing callable's lexical blocks (`blk.in_callable_scope == true`)
+    // for Form B nested func OR local binding / unmodeled-binding shadowing (`S3` + `S4`).
     let mut cur_bid = Some(call.block_id);
     while let Some(bid) = cur_bid {
         let Some(blk) = scope.blocks_by_id.get(&bid) else {
             break;
         };
+        if !blk.in_callable_scope {
+            break;
+        }
+        if blk
+            .unmodeled_binding_after_byte
+            .is_some_and(|off| off <= call.byte_offset)
+        {
+            push_unres(UnresolvedRefReason::DynamicCallee, unresolved);
+            return;
+        }
         if let Some(list) = scope.bindings_by_block.get(&bid) {
             if list
                 .iter()
@@ -865,29 +941,38 @@ fn resolve_direct_unqualified(
                 return;
             }
         }
-        if bid != 0 && blk.owner_callable_key.is_some() {
-            if let Some(nested) = scope.nested_funcs_by_block_name.get(&(bid, callee_name)) {
-                let declared_before: Vec<&SwiftSymbol> = nested
-                    .iter()
-                    .copied()
-                    .filter(|s| s.header_start_byte < call.byte_offset)
-                    .collect();
-                if !declared_before.is_empty() {
-                    resolve_callable_candidates(
-                        call,
-                        &declared_before,
-                        EdgeProvenanceKind::LexicalDirectCall,
-                        false, // Form B is already lexically owned by same callable
-                        scope,
-                        edges,
-                        unresolved,
-                        "SW-S1b",
-                    );
-                    return;
-                }
+        if let Some(nested) = scope.nested_funcs_by_block_name.get(&(bid, callee_name)) {
+            let declared_before: Vec<&SwiftSymbol> = nested
+                .iter()
+                .copied()
+                .filter(|s| s.header_start_byte < call.byte_offset)
+                .collect();
+            if !declared_before.is_empty() {
+                resolve_callable_candidates(
+                    call,
+                    &declared_before,
+                    EdgeProvenanceKind::LexicalDirectCall,
+                    false, // Form B is already lexically owned by same callable
+                    scope,
+                    edges,
+                    unresolved,
+                    "SW-S1b",
+                );
+                return;
             }
         }
         cur_bid = blk.parent_id;
+    }
+
+    // S4: Unqualified calls inside a nominal type or extension MUST NOT fall back to
+    // top-level file targets when member lookup is unproved.
+    if call.enclosing_type_key.is_some() {
+        if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
+            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
+        } else {
+            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+        }
+        return;
     }
 
     // Check top-level variable shadowing in file
@@ -963,6 +1048,10 @@ fn resolve_nominal_initializer(
     }
     if ty.cfg_guarded {
         push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
+        return;
+    }
+    if ty.is_generic || ty.enclosing_is_generic {
+        push_unres(UnresolvedRefReason::UnboundName, unresolved);
         return;
     }
     if !ty.effective_file_local {
@@ -1090,6 +1179,10 @@ fn resolve_type_qualified(
         push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
         return;
     }
+    if ty.is_generic || ty.enclosing_is_generic {
+        push_unres(UnresolvedRefReason::UnboundName, unresolved);
+        return;
+    }
     if !ty.effective_file_local {
         push_unres(
             UnresolvedRefReason::UnsupportedBuildConfig {
@@ -1195,6 +1288,24 @@ fn resolve_self_method(
         return;
     };
     if !matches!(owner_ty.kind.as_str(), "struct" | "enum" | "class") {
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+        return;
+    }
+    // S3 + S5: reject rebound `self` (e.g. `[weak self]`) or non-instance enclosing contexts (`static`/`class`).
+    if scope.has_local_binding_in_chain(call.block_id, None, "self", call.byte_offset) {
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+        return;
+    }
+    let Some(encl_member) = scope.enclosing_type_member_callable(call) else {
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+        return;
+    };
+    if !matches!(
+        encl_member.dispatch,
+        Some(SwiftCallableDispatch::NormalMethod)
+            | Some(SwiftCallableDispatch::FinalMethod)
+            | Some(SwiftCallableDispatch::Constructor)
+    ) {
         push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
         return;
     }
@@ -1306,9 +1417,27 @@ fn resolve_super_method<'a>(
         return;
     }
     let Some(ref sub_key) = call.enclosing_type_key else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
         return;
     };
+    // S3 + S5: reject rebound `self` or `super.m()` inside `static`/`class`/`final class` callable contexts.
+    if scope.has_local_binding_in_chain(call.block_id, None, "self", call.byte_offset) {
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+        return;
+    }
+    let Some(encl_member) = scope.enclosing_type_member_callable(call) else {
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+        return;
+    };
+    if !matches!(
+        encl_member.dispatch,
+        Some(SwiftCallableDispatch::NormalMethod)
+            | Some(SwiftCallableDispatch::FinalMethod)
+            | Some(SwiftCallableDispatch::Constructor)
+    ) {
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+        return;
+    }
     let Some(&super_ty) = resolved_superclass_by_sub.get(sub_key.as_str()) else {
         push_unres(UnresolvedRefReason::UnboundName, unresolved);
         return;
@@ -1467,7 +1596,6 @@ enum CandidateApplicability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArgMatch {
     ProvenMatch,
-    ProvenMismatch,
     Unknown,
 }
 
@@ -1608,6 +1736,7 @@ fn emit_callable_match_outcome(
 #[derive(Debug, Clone, Copy)]
 struct CallerParamEntry<'a> {
     spec: &'a SwiftParamSpec,
+    caller_sym: &'a SwiftSymbol,
     fn_block_id: usize,
     fn_header_start_byte: usize,
 }
@@ -1621,10 +1750,11 @@ fn caller_param_specs<'a>(
     while let Some(bid) = cur {
         if let Some(blk) = scope.blocks_by_id.get(&bid) {
             if let Some(ref ckey) = blk.owner_callable_key {
-                if let Some(sym) = scope.sym_by_key.get(ckey.as_str()) {
+                if let Some(&sym) = scope.sym_by_key.get(ckey.as_str()) {
                     for spec in &sym.params {
                         out.push(CallerParamEntry {
                             spec,
+                            caller_sym: sym,
                             fn_block_id: bid,
                             fn_header_start_byte: sym.header_start_byte,
                         });
@@ -1650,7 +1780,11 @@ fn classify_callable_applicability(
             UnresolvedRefReason::MacroOrCfgUnsupported,
         );
     }
-    if cand.has_parse_error {
+    if cand.has_parse_error
+        || cand.has_unparsed_or_pack_params
+        || call.has_trailing_closure
+        || call.has_unsupported_args
+    {
         return CandidateApplicability::UnknownOrUnsupported(UnresolvedRefReason::UnboundName);
     }
 
@@ -1675,23 +1809,23 @@ fn classify_callable_applicability(
         return CandidateApplicability::ProvenInapplicable;
     }
 
-    if has_default || has_variadic {
-        if !flexible_params_type_feasible(&cand.params, args, call, caller_params, scope) {
-            return CandidateApplicability::ProvenInapplicable;
-        }
+    if has_default || has_variadic || cand.is_generic || cand.enclosing_is_generic {
         return CandidateApplicability::UnknownOrUnsupported(UnresolvedRefReason::UnboundName);
     }
 
     let mut saw_unknown = false;
     for (p, a) in cand.params.iter().zip(args.iter()) {
-        match arg_matches_param_type(&a.kind, &p.norm_type, call, caller_params, scope) {
+        if p.has_unsupported_modifier {
+            saw_unknown = true;
+            continue;
+        }
+        match arg_matches_param_type(&a.kind, &p.norm_type, cand, call, caller_params, scope) {
             ArgMatch::ProvenMatch => {}
-            ArgMatch::ProvenMismatch => return CandidateApplicability::ProvenInapplicable,
             ArgMatch::Unknown => saw_unknown = true,
         }
     }
 
-    if cand.is_generic || saw_unknown {
+    if saw_unknown {
         return CandidateApplicability::UnknownOrUnsupported(UnresolvedRefReason::UnboundName);
     }
 
@@ -1759,101 +1893,56 @@ fn labels_match_feasibly(
     dp[0][0]
 }
 
-fn flexible_params_type_feasible(
-    params: &[SwiftParamSpec],
-    args: &[SwiftCallArg],
+fn resolve_proved_file_local_nominal<'a>(
+    norm_type: &str,
+    cand: &SwiftSymbol,
     call: &SwiftCallSite,
-    caller_params: &[CallerParamEntry<'_>],
-    scope: &FileScope<'_>,
-) -> bool {
-    let n = params.len();
-    let m = args.len();
-    let mut dp = vec![vec![false; m + 1]; n + 1];
-    dp[n][m] = true;
-    for i in (0..n).rev() {
-        let p = &params[i];
-        for j in (0..=m).rev() {
-            if p.is_variadic {
-                let mut ok = dp[i + 1][j];
-                if !ok
-                    && j < m
-                    && label_matches_param(args[j].label.as_deref(), &p.external_label)
-                    && arg_matches_param_type(&args[j].kind, &p.norm_type, call, caller_params, scope)
-                        != ArgMatch::ProvenMismatch
-                {
-                    if dp[i + 1][j + 1] {
-                        ok = true;
-                    } else {
-                        for k in (j + 1)..m {
-                            if args[k].label.is_some()
-                                || arg_matches_param_type(
-                                    &args[k].kind,
-                                    &p.norm_type,
-                                    call,
-                                    caller_params,
-                                    scope,
-                                ) == ArgMatch::ProvenMismatch
-                            {
-                                break;
-                            }
-                            if dp[i + 1][k + 1] {
-                                ok = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                dp[i][j] = ok;
-            } else {
-                let mut ok = p.has_default && dp[i + 1][j];
-                if !ok
-                    && j < m
-                    && label_matches_param(args[j].label.as_deref(), &p.external_label)
-                    && arg_matches_param_type(&args[j].kind, &p.norm_type, call, caller_params, scope)
-                        != ArgMatch::ProvenMismatch
-                {
-                    ok = dp[i + 1][j + 1];
-                }
-                dp[i][j] = ok;
-            }
-        }
+    scope: &FileScope<'a>,
+) -> Option<&'a str> {
+    if !scope.ext.imports.is_empty()
+        || scope.ext.typealias_names.contains(norm_type)
+        || scope.ext.nested_type_names.contains(norm_type)
+        || scope.ext.local_extension_targets.contains(norm_type)
+        || cand.generic_param_names.iter().any(|g| g == norm_type)
+        || scope.is_generic_param_in_scope(call.block_id, norm_type)
+    {
+        return None;
     }
-    dp[0][0]
-}
-
-fn nominal_type_kind<'a>(norm_type: &str, scope: &FileScope<'a>) -> Option<&'a str> {
     let cands = scope.top_types_by_name.get(norm_type)?;
     if cands.len() != 1 {
         return None;
     }
     let ty = cands[0];
-    if !ty.effective_file_local || ty.is_generic || ty.cfg_guarded {
+    if !ty.effective_file_local || ty.is_generic || ty.enclosing_is_generic || ty.cfg_guarded {
         return None;
     }
     if matches!(ty.kind.as_str(), "struct" | "enum" | "class") {
-        Some(ty.kind.as_str())
+        Some(ty.key.as_str())
     } else {
         None
     }
 }
 
-fn is_supported_swift_type(norm_type: &str, scope: &FileScope<'_>) -> bool {
-    matches!(norm_type, "Int" | "Double" | "Bool" | "String" | "Void")
-        || nominal_type_kind(norm_type, scope).is_some()
-}
-
-fn resolve_ident_param_type<'a>(
+fn resolve_ident_param_entry<'a>(
     ident: &str,
     call: &SwiftCallSite,
     caller_params: &[CallerParamEntry<'a>],
     scope: &FileScope<'_>,
-) -> Option<&'a str> {
-    // Find nearest parameter entry and verify no local `let`/`var` inside its block shadows it.
-    let entry = caller_params
+) -> Option<CallerParamEntry<'a>> {
+    // Find nearest parameter entry and verify no local binding or unmodeled binding shadows it.
+    let entry = *caller_params
         .iter()
         .find(|e| e.spec.internal_name.as_deref() == Some(ident))?;
     let mut cur = Some(call.block_id);
     while let Some(bid) = cur {
+        if let Some(blk) = scope.blocks_by_id.get(&bid) {
+            if blk
+                .unmodeled_binding_after_byte
+                .is_some_and(|off| off <= call.byte_offset)
+            {
+                return None;
+            }
+        }
         if let Some(list) = scope.bindings_by_block.get(&bid) {
             for b in list {
                 if b.name == ident && b.decl_start_byte < call.byte_offset {
@@ -1870,95 +1959,45 @@ fn resolve_ident_param_type<'a>(
         }
         cur = scope.blocks_by_id.get(&bid).and_then(|b| b.parent_id);
     }
-    Some(entry.spec.norm_type.as_str())
+    Some(entry)
 }
 
 fn arg_matches_param_type(
     kind: &SwiftArgKind,
     norm_type: &str,
+    cand: &SwiftSymbol,
     call: &SwiftCallSite,
     caller_params: &[CallerParamEntry<'_>],
     scope: &FileScope<'_>,
 ) -> ArgMatch {
     match kind {
-        SwiftArgKind::IntLiteral => match norm_type {
-            "Int" => ArgMatch::ProvenMatch,
-            "Int8" | "Int16" | "Int32" | "Int64" | "UInt" | "UInt8" | "UInt16" | "UInt32"
-            | "UInt64" | "Double" | "Float" | "Float32" | "Float64" | "CGFloat" => {
-                ArgMatch::Unknown
-            }
-            "String" | "Bool" | "Void" => ArgMatch::ProvenMismatch,
-            _ => {
-                if nominal_type_kind(norm_type, scope).is_some() {
-                    ArgMatch::ProvenMismatch
-                } else {
-                    ArgMatch::Unknown
-                }
-            }
-        },
-        SwiftArgKind::FloatLiteral => match norm_type {
-            "Double" => ArgMatch::ProvenMatch,
-            "Float" | "Float32" | "Float64" | "CGFloat" => ArgMatch::Unknown,
-            "Int" | "String" | "Bool" | "Void" => ArgMatch::ProvenMismatch,
-            _ => {
-                if nominal_type_kind(norm_type, scope).is_some() {
-                    ArgMatch::ProvenMismatch
-                } else {
-                    ArgMatch::Unknown
-                }
-            }
-        },
-        SwiftArgKind::StringLiteral => match norm_type {
-            "String" => ArgMatch::ProvenMatch,
-            "Substring" => ArgMatch::Unknown,
-            "Int" | "Double" | "Bool" | "Void" => ArgMatch::ProvenMismatch,
-            _ => {
-                if nominal_type_kind(norm_type, scope).is_some() {
-                    ArgMatch::ProvenMismatch
-                } else {
-                    ArgMatch::Unknown
-                }
-            }
-        },
-        SwiftArgKind::BoolLiteral => match norm_type {
-            "Bool" => ArgMatch::ProvenMatch,
-            "Int" | "Double" | "String" | "Void" => ArgMatch::ProvenMismatch,
-            _ => {
-                if nominal_type_kind(norm_type, scope).is_some() {
-                    ArgMatch::ProvenMismatch
-                } else {
-                    ArgMatch::Unknown
-                }
-            }
-        },
-        SwiftArgKind::NilLiteral => {
-            if matches!(norm_type, "Int" | "Double" | "Bool" | "String" | "Void")
-                || nominal_type_kind(norm_type, scope).is_some()
-            {
-                ArgMatch::ProvenMismatch
-            } else {
-                ArgMatch::Unknown
-            }
-        }
+        // S1-B strict module-open primitive & literal soundness:
+        // bare written primitives (`Int`, `Double`, `Bool`, `String`) and unproved qualified types
+        // NEVER prove stdlib identity, and nominal types may conform to ExpressibleBy*Literal.
+        SwiftArgKind::IntLiteral
+        | SwiftArgKind::FloatLiteral
+        | SwiftArgKind::StringLiteral
+        | SwiftArgKind::BoolLiteral
+        | SwiftArgKind::NilLiteral
+        | SwiftArgKind::UnknownExpr => ArgMatch::Unknown,
         SwiftArgKind::IdentExpr(ident) => {
-            let Some(arg_ty) = resolve_ident_param_type(ident, call, caller_params, scope) else {
+            let Some(entry) = resolve_ident_param_entry(ident, call, caller_params, scope) else {
                 return ArgMatch::Unknown;
             };
-            if is_supported_swift_type(arg_ty, scope) && is_supported_swift_type(norm_type, scope) {
-                if arg_ty == norm_type {
-                    ArgMatch::ProvenMatch
-                } else if nominal_type_kind(arg_ty, scope) == Some("class")
-                    || nominal_type_kind(norm_type, scope) == Some("class")
-                {
-                    ArgMatch::Unknown
-                } else {
-                    ArgMatch::ProvenMismatch
-                }
+            if entry.spec.has_unsupported_modifier
+                || entry.spec.is_variadic
+                || entry.caller_sym.is_generic
+                || entry.caller_sym.enclosing_is_generic
+                || entry.spec.norm_type != norm_type
+            {
+                return ArgMatch::Unknown;
+            }
+            if resolve_proved_file_local_nominal(norm_type, cand, call, scope).is_some() {
+                ArgMatch::ProvenMatch
             } else {
                 ArgMatch::Unknown
             }
         }
-        SwiftArgKind::UnknownExpr => ArgMatch::Unknown,
     }
 }
 
@@ -2023,6 +2062,7 @@ struct SwParamDto {
     norm_type: String,
     is_variadic: bool,
     has_default: bool,
+    has_unsupported_modifier: bool,
 }
 
 #[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
@@ -2040,6 +2080,8 @@ struct SwBlockDto {
     owner_type_key: Option<String>,
     start_byte: u64,
     end_byte: u64,
+    in_callable_scope: bool,
+    unmodeled_binding_after_byte: Option<u64>,
 }
 
 #[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
@@ -2077,6 +2119,8 @@ struct SwCallSiteDto {
     line: u32,
     args: Vec<SwCallArgDto>,
     cfg_guarded: bool,
+    has_trailing_closure: bool,
+    has_unsupported_args: bool,
 }
 
 #[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
@@ -2099,6 +2143,9 @@ struct SwSymbolDto {
     effective_file_local: bool,
     is_final_type: bool,
     is_generic: bool,
+    generic_param_names: Vec<String>,
+    enclosing_is_generic: bool,
+    has_unparsed_or_pack_params: bool,
     dispatch_tag: u8,
     params: Vec<SwParamDto>,
     full_sig: Option<String>,
@@ -2124,6 +2171,8 @@ struct SwParsedDto {
     file_has_unclosed_cfg: bool,
     imports: Vec<SwImportDto>,
     local_extension_targets: Vec<String>,
+    typealias_names: Vec<String>,
+    nested_type_names: Vec<String>,
     inheritance_entries: Vec<SwInheritDto>,
     symbols: Vec<SwSymbolDto>,
     blocks: Vec<SwBlockDto>,
@@ -2313,6 +2362,8 @@ fn ext_to_dto(ext: &SwiftFileExtraction) -> SwParsedDto {
             })
             .collect(),
         local_extension_targets: ext.local_extension_targets.iter().cloned().collect(),
+        typealias_names: ext.typealias_names.iter().cloned().collect(),
+        nested_type_names: ext.nested_type_names.iter().cloned().collect(),
         inheritance_entries: ext
             .inheritance_entries
             .iter()
@@ -2352,6 +2403,9 @@ fn ext_to_dto(ext: &SwiftFileExtraction) -> SwParsedDto {
                 effective_file_local: s.effective_file_local,
                 is_final_type: s.is_final_type,
                 is_generic: s.is_generic,
+                generic_param_names: s.generic_param_names.clone(),
+                enclosing_is_generic: s.enclosing_is_generic,
+                has_unparsed_or_pack_params: s.has_unparsed_or_pack_params,
                 dispatch_tag: match s.dispatch {
                     None => 0,
                     Some(SwiftCallableDispatch::NormalMethod) => 1,
@@ -2371,6 +2425,7 @@ fn ext_to_dto(ext: &SwiftFileExtraction) -> SwParsedDto {
                         norm_type: p.norm_type.clone(),
                         is_variadic: p.is_variadic,
                         has_default: p.has_default,
+                        has_unsupported_modifier: p.has_unsupported_modifier,
                     })
                     .collect(),
                 full_sig: s.full_sig.clone(),
@@ -2393,6 +2448,8 @@ fn ext_to_dto(ext: &SwiftFileExtraction) -> SwParsedDto {
                 owner_type_key: b.owner_type_key.clone(),
                 start_byte: b.start_byte as u64,
                 end_byte: b.end_byte as u64,
+                in_callable_scope: b.in_callable_scope,
+                unmodeled_binding_after_byte: b.unmodeled_binding_after_byte.map(|v| v as u64),
             })
             .collect(),
         local_bindings: ext
@@ -2459,6 +2516,8 @@ fn ext_to_dto(ext: &SwiftFileExtraction) -> SwParsedDto {
                         })
                         .collect(),
                     cfg_guarded: c.cfg_guarded,
+                    has_trailing_closure: c.has_trailing_closure,
+                    has_unsupported_args: c.has_unsupported_args,
                 }
             })
             .collect(),
@@ -2514,6 +2573,9 @@ fn dto_to_ext(d: SwParsedDto) -> Result<SwiftFileExtraction, IrCacheError> {
             effective_file_local: s.effective_file_local,
             is_final_type: s.is_final_type,
             is_generic: s.is_generic,
+            generic_param_names: s.generic_param_names,
+            enclosing_is_generic: s.enclosing_is_generic,
+            has_unparsed_or_pack_params: s.has_unparsed_or_pack_params,
             dispatch: match s.dispatch_tag {
                 1 => Some(SwiftCallableDispatch::NormalMethod),
                 2 => Some(SwiftCallableDispatch::FinalMethod),
@@ -2533,6 +2595,7 @@ fn dto_to_ext(d: SwParsedDto) -> Result<SwiftFileExtraction, IrCacheError> {
                     norm_type: p.norm_type,
                     is_variadic: p.is_variadic,
                     has_default: p.has_default,
+                    has_unsupported_modifier: p.has_unsupported_modifier,
                 })
                 .collect(),
             full_sig: s.full_sig,
@@ -2573,6 +2636,8 @@ fn dto_to_ext(d: SwParsedDto) -> Result<SwiftFileExtraction, IrCacheError> {
             })
             .collect(),
         local_extension_targets: d.local_extension_targets.into_iter().collect(),
+        typealias_names: d.typealias_names.into_iter().collect(),
+        nested_type_names: d.nested_type_names.into_iter().collect(),
         inheritance_entries: d
             .inheritance_entries
             .into_iter()
@@ -2595,6 +2660,8 @@ fn dto_to_ext(d: SwParsedDto) -> Result<SwiftFileExtraction, IrCacheError> {
                 owner_type_key: b.owner_type_key,
                 start_byte: b.start_byte as usize,
                 end_byte: b.end_byte as usize,
+                in_callable_scope: b.in_callable_scope,
+                unmodeled_binding_after_byte: b.unmodeled_binding_after_byte.map(|v| v as usize),
             })
             .collect(),
         local_bindings: d
@@ -2647,6 +2714,8 @@ fn dto_to_ext(d: SwParsedDto) -> Result<SwiftFileExtraction, IrCacheError> {
                         })
                         .collect(),
                     cfg_guarded: c.cfg_guarded,
+                    has_trailing_closure: c.has_trailing_closure,
+                    has_unsupported_args: c.has_unsupported_args,
                 }
             })
             .collect(),

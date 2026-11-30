@@ -43,7 +43,7 @@ fn p2c2_swift_disabled_feature_verification_unavailable() {
 
 #[cfg(feature = "lang-swift")]
 mod sw_enabled {
-    use jev_graph::ir::{EdgeProvenanceKind, IrInvariantError, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason};
+    use jev_graph::ir::{EdgeProvenanceKind, IrEdge, IrInvariantError, IrResolutionCompleteness, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason};
     use jev_graph::ir_cache::{CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey};
     use jev_graph::leiden::CommunityPolicy;
     use jev_graph::publish::{PublishError, PublishHooks};
@@ -58,7 +58,7 @@ mod sw_enabled {
     use jev_graph::swift_lang::{extract_swift_file, reset_swift_thread_parse_stats, swift_thread_parse_stats, SwiftParseStatus, SwiftSymbol};
     use jev_graph::workspace_ir::{FastDeltaOutcome, FullMergeOutcome, WorkspaceGraphBuilder};
     use jev_graph::{compile_graph_ir_to_csr, serialize_framed_snapshot, Confidence, CsrHeaderMetadata, FileKind, GraphIndexView, GraphIr, GraphOpenError, GraphPublisher, IrIdentityStability, MmapCsrView, OwnedCsrView, PublishOptions, PublishOutcome, RelationKind, SnapshotValidationError, PREAMBLE_SIZE};
-    use jev_storage::{IrCacheDb, IrCacheLimits, StorageError, WorktreeCacheBuildLock};
+    use jev_storage::{GraphWorktreeLayout, IrCacheDb, IrCacheLimits, IrCacheSnapshotV2, StorageError, WorktreeCacheBuildLock};
     use jev_symbol::SymbolKey;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -85,6 +85,44 @@ mod sw_enabled {
         provenance: EdgeProvenanceKind,
         site_file: &'static str,
         site_line: u32,
+    }
+
+    struct ExpUnres {
+        file: &'static str,
+        enclosing_symbol: Option<&'static str>,
+        line: u32,
+        kind: UnresolvedRefKind,
+        raw_target: &'static str,
+        tag: &'static str,
+        detail: Option<&'static str>,
+        candidates: Option<&'static [&'static str]>,
+    }
+
+    fn check_unresolved_exact(ctx_id: &str, graph: &GraphIr, exp_unres: &[ExpUnres], failures: &mut Vec<String>) {
+        if graph.unresolved_references.len() != exp_unres.len() {
+            failures.push(format!("{ctx_id}: unresolved len {} != {}: {:?}", graph.unresolved_references.len(), exp_unres.len(), graph.unresolved_references));
+        }
+        for u in exp_unres {
+            let found = graph.unresolved_references.iter().any(|ur| {
+                if ur.file != u.file || ur.enclosing_symbol.as_deref() != u.enclosing_symbol || ur.line != u.line || ur.kind != u.kind || ur.raw_target != u.raw_target {
+                    return false;
+                }
+                match (&ur.reason, u.tag, u.detail, u.candidates) {
+                    (UnresolvedRefReason::UnboundName, "UnboundName", _, _) => true,
+                    (UnresolvedRefReason::MacroOrCfgUnsupported, "MacroOrCfgUnsupported", _, _) => true,
+                    (UnresolvedRefReason::DynamicCallee, "DynamicCallee", _, _) => true,
+                    (UnresolvedRefReason::DynamicReceiver, "DynamicReceiver", _, _) => true,
+                    (UnresolvedRefReason::ExternalOrMissingModule, "ExternalOrMissingModule", _, _) => true,
+                    (UnresolvedRefReason::UnsupportedBuildConfig { detail }, "UnsupportedBuildConfig", Some(exp_d), _) => detail == exp_d,
+                    (UnresolvedRefReason::AmbiguousTarget { candidates }, "AmbiguousTarget", _, Some(exp_c)) => candidates.as_slice() == exp_c,
+                    (UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates }, "SnapshotOrdinalOnlyTarget", _, Some(exp_c)) => candidates.as_slice() == exp_c,
+                    _ => false,
+                }
+            });
+            if !found {
+                failures.push(format!("{ctx_id}: missing expected unresolved {} ({}, detail={:?}, cands={:?}) in {:?}", u.raw_target, u.tag, u.detail, u.candidates, graph.unresolved_references));
+            }
+        }
     }
 
     fn collect_swift_symbols(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, SwiftSymbol> {
@@ -503,10 +541,10 @@ mod sw_enabled {
             ];
             check_edges("SW-C02c", sb.graph(), &exp_edges, &mut failures);
             if sb.graph().unresolved_references.len() != 2 { failures.push(format!("SW-C02c: expected 2 unresolved, got {:?}", sb.graph().unresolved_references)); }
-            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "NestedOrd.swift" && ur.enclosing_symbol.as_deref() == Some("NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner#function#bbe5701de15192f6_p1") && ur.line == 4 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "deep" && matches!(&ur.reason, UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } if { let mut s = candidates.clone(); s.sort(); s == ["NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1.deep#function#184cc545fe451628_p1"] })) {
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "NestedOrd.swift" && ur.enclosing_symbol.as_deref() == Some("NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner#function#bbe5701de15192f6_p1") && ur.line == 4 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "deep" && matches!(&ur.reason, UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } if candidates.as_slice() == ["NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1.deep#function#184cc545fe451628_p1"])) {
                 failures.push(format!("SW-C02c: missing expected unresolved[0] {:?} in {:?}", "deep", sb.graph().unresolved_references));
             }
-            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "NestedOrd.swift" && ur.enclosing_symbol.as_deref() == Some("NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner#function#02fa2a929071ab41_p2") && ur.line == 10 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "deep" && matches!(&ur.reason, UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } if { let mut s = candidates.clone(); s.sort(); s == ["NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2.deep#function#a4a19f49d5b33254_p2"] })) {
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "NestedOrd.swift" && ur.enclosing_symbol.as_deref() == Some("NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner#function#02fa2a929071ab41_p2") && ur.line == 10 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "deep" && matches!(&ur.reason, UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } if candidates.as_slice() == ["NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2.deep#function#a4a19f49d5b33254_p2"])) {
                 failures.push(format!("SW-C02c: missing expected unresolved[1] {:?} in {:?}", "deep", sb.graph().unresolved_references));
             }
             if sb.graph().nodes.keys().any(|k| k.contains("outer.inner")) { failures.push("SW-C02c: prohibited symbol outer.inner".to_string()); }
@@ -560,10 +598,14 @@ mod sw_enabled {
             ];
             check_symbols("SW-C03a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
-                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
             ];
             check_edges("SW-C03a", sb.graph(), &exp_edges, &mut failures);
-            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C03a: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C03a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "S1.swift" && ur.enclosing_symbol.as_deref() == Some("S1.swift::run#function#97ab45e4164f4107") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "inc" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C03a: missing expected unresolved[0] {:?} in {:?}", "inc", sb.graph().unresolved_references));
+            }
+            let fsum = sb.graph().files.get("S1.swift").unwrap();
+            if fsum.resolution_completeness != IrResolutionCompleteness::ConservativeApproximate || fsum.capability.unresolved_references != 1 { failures.push(format!("SW-C03a erratum completeness/cap mismatch: {:?}", fsum)); }
         }
         // SW-C03b: exact_internal_rejected_even_without_closed_world_heuristic
         {
@@ -591,7 +633,7 @@ mod sw_enabled {
             ];
             check_edges("SW-C03b", sb.graph(), &exp_edges, &mut failures);
             if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C03b: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
-            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "A.swift" && ur.enclosing_symbol.as_deref() == Some("A.swift::caller#function#97ab45e4164f4107") && ur.line == 3 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "openInternal" && matches!(&ur.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })) {
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "A.swift" && ur.enclosing_symbol.as_deref() == Some("A.swift::caller#function#97ab45e4164f4107") && ur.line == 3 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "openInternal" && matches!(&ur.reason, UnresolvedRefReason::UnsupportedBuildConfig { detail } if detail == "declaration lacks file-local private/fileprivate scope proof")) {
                 failures.push(format!("SW-C03b: missing expected unresolved[0] {:?} in {:?}", "openInternal", sb.graph().unresolved_references));
             }
         }
@@ -615,7 +657,7 @@ mod sw_enabled {
             ];
             check_edges("SW-C03c", sb.graph(), &exp_edges, &mut failures);
             if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C03c: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
-            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "SingleInternal.swift" && ur.enclosing_symbol.as_deref() == Some("SingleInternal.swift::caller#function#97ab45e4164f4107") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "openInternal" && matches!(&ur.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })) {
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "SingleInternal.swift" && ur.enclosing_symbol.as_deref() == Some("SingleInternal.swift::caller#function#97ab45e4164f4107") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "openInternal" && matches!(&ur.reason, UnresolvedRefReason::UnsupportedBuildConfig { detail } if detail == "declaration lacks file-local private/fileprivate scope proof")) {
                 failures.push(format!("SW-C03c: missing expected unresolved[0] {:?} in {:?}", "openInternal", sb.graph().unresolved_references));
             }
         }
@@ -723,13 +765,17 @@ mod sw_enabled {
             ];
             check_symbols("SW-C07a", sb.graph(), &swift_syms, &exps, false, &mut failures);
             let exp_edges = vec![
-                ExpEdge { src: "S6.swift::go#function#1ce324a33f7a0baa", dst: "S6.swift::ExplicitS.init#constructor#cb38b9247dd7afec", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S6.swift", site_line: 12 },
             ];
             check_edges("SW-C07a", sb.graph(), &exp_edges, &mut failures);
-            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C07a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().unresolved_references.len() != 2 { failures.push(format!("SW-C07a: expected 2 unresolved, got {:?}", sb.graph().unresolved_references)); }
             if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "S6.swift" && ur.enclosing_symbol.as_deref() == Some("S6.swift::go#function#1ce324a33f7a0baa") && ur.line == 11 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "Synth" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
                 failures.push(format!("SW-C07a: missing expected unresolved[0] {:?} in {:?}", "Synth", sb.graph().unresolved_references));
             }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "S6.swift" && ur.enclosing_symbol.as_deref() == Some("S6.swift::go#function#1ce324a33f7a0baa") && ur.line == 12 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "ExplicitS" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C07a: missing expected unresolved[1] {:?} in {:?}", "ExplicitS", sb.graph().unresolved_references));
+            }
+            let fsum = sb.graph().files.get("S6.swift").unwrap();
+            if fsum.resolution_completeness != IrResolutionCompleteness::ConservativeApproximate || fsum.capability.unresolved_references != 2 { failures.push(format!("SW-C07a erratum completeness/cap mismatch: {:?}", fsum)); }
             if sb.graph().nodes.contains_key("S6.swift::Synth.init#constructor") { failures.push("SW-C07a: prohibited symbol S6.swift::Synth.init#constructor".to_string()); }
         }
         // SW-C08a: exact_sw_s8_file_local_inherits
@@ -819,7 +865,7 @@ mod sw_enabled {
             ];
             check_edges("SW-C10a", sb.graph(), &exp_edges, &mut failures);
             if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C10a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
-            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "Lit.swift" && ur.enclosing_symbol.as_deref() == Some("Lit.swift::testLit#function#1ce324a33f7a0baa") && ur.line == 4 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "ov" && matches!(&ur.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if { let mut s = candidates.clone(); s.sort(); s == ["Lit.swift::ov#function#3ada3d22517ff2cb", "Lit.swift::ov#function#5ed6c33e9ebc20c6"] })) {
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "Lit.swift" && ur.enclosing_symbol.as_deref() == Some("Lit.swift::testLit#function#1ce324a33f7a0baa") && ur.line == 4 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "ov" && matches!(&ur.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.as_slice() == ["Lit.swift::ov#function#3ada3d22517ff2cb", "Lit.swift::ov#function#5ed6c33e9ebc20c6"])) {
                 failures.push(format!("SW-C10a: missing expected unresolved[0] {:?} in {:?}", "ov", sb.graph().unresolved_references));
             }
         }
@@ -1077,158 +1123,367 @@ mod sw_enabled {
 
     #[test]
     fn p2c2_swift_r01_winning_scope_blockers_and_proven_exclusions() {
-        // 1. SW-S1a: competing generic blocks; proven-inapplicable generic does NOT block
+        let mut failures: Vec<String> = Vec::new();
+        // 1. SW-S1a: competing generic blocks; proven-inapplicable generic (external label / arity) does NOT block
         {
             let mut m_block = BTreeMap::new();
-            m_block.insert("S.swift".to_string(), b"private func f<T>(x: T) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            m_block.insert("S.swift".to_string(), b"private enum Tok {}\nprivate func f<T>(x: T) {}\nprivate func f(x: Tok) {}\nprivate func go(v: Tok) { f(x: v) }\n".to_vec());
             let sb_block = SwiftGraphBuilder::build_from_sources(&m_block);
-            assert!(sb_block.graph().edges.is_empty(), "competing generic must block edge");
-            assert!(sb_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
-
+            if !sb_block.graph().edges.is_empty() { failures.push("R01/1a expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/1a", sb_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#d78d2778909316c5"), line: 4, kind: UnresolvedRefKind::Call, raw_target: "f", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::f#function#c8fac5826e25bbdf", "S.swift::f#function#dfc66b1ee83ca8df"]) }], &mut failures);
             let mut m_inapp = BTreeMap::new();
-            m_inapp.insert("S.swift".to_string(), b"private func f<T>(y: T) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            m_inapp.insert("S.swift".to_string(), b"private enum Tok {}\nprivate func f<T>(y: T) {}\nprivate func f(x: Tok) {}\nprivate func go(v: Tok) { f(x: v) }\n".to_vec());
             let sb_inapp = SwiftGraphBuilder::build_from_sources(&m_inapp);
-            assert_eq!(sb_inapp.graph().edges.len(), 1, "proven-inapplicable generic must not block");
-            assert!(sb_inapp.graph().unresolved_references.is_empty());
+            if sb_inapp.graph().edges.len() != 1 || !sb_inapp.graph().unresolved_references.is_empty() { failures.push(format!("R01/1b: edges={:?} unres={:?}", sb_inapp.graph().edges, sb_inapp.graph().unresolved_references)); }
         }
-        // 2. SW-S1a: competing default & variadic block; proven-inapplicable default/variadic do NOT block
+        // 2. SW-S1a: competing default & variadic block; proven arity/label-inapplicable default/variadic do NOT block
         {
             let mut m_def_block = BTreeMap::new();
-            m_def_block.insert("S.swift".to_string(), b"private func f(a: Int, b: Int = 1) {}\nprivate func f(a: Int) {}\nprivate func go() { f(a: 1) }\n".to_vec());
+            m_def_block.insert("S.swift".to_string(), b"private func f(b: Int = 1) {}\nprivate func f() {}\nprivate func go() { f() }\n".to_vec());
             let sb_def_block = SwiftGraphBuilder::build_from_sources(&m_def_block);
-            assert!(sb_def_block.graph().edges.is_empty());
-            assert!(sb_def_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
-
+            if !sb_def_block.graph().edges.is_empty() { failures.push("R01/2a expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/2a", sb_def_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "f", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::f#function#1ce324a33f7a0baa", "S.swift::f#function#5ced6fbe7c9ae64b"]) }], &mut failures);
             let mut m_var_block = BTreeMap::new();
-            m_var_block.insert("S.swift".to_string(), b"private func f(_ xs: Int...) {}\nprivate func f(_ x: Int) {}\nprivate func go() { f(1) }\n".to_vec());
+            m_var_block.insert("S.swift".to_string(), b"private func f(_ xs: Int...) {}\nprivate func f() {}\nprivate func go() { f() }\n".to_vec());
             let sb_var_block = SwiftGraphBuilder::build_from_sources(&m_var_block);
-            assert!(sb_var_block.graph().edges.is_empty());
-            assert!(sb_var_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
-
+            if !sb_var_block.graph().edges.is_empty() { failures.push("R01/2b expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/2b", sb_var_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "f", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::f#function#1ce324a33f7a0baa", "S.swift::f#function#a9113764ae2ef0e5"]) }], &mut failures);
             let mut m_ok = BTreeMap::new();
-            m_ok.insert("S.swift".to_string(), b"private func f(z: Int, b: Int = 1) {}\nprivate func f(w: String...) {}\nprivate func f(a: Int) {}\nprivate func go() { f(a: 1) }\n".to_vec());
+            m_ok.insert("S.swift".to_string(), b"private enum Tok {}\nprivate func f(z: Tok, b: Int = 1) {}\nprivate func f(a: Tok, w: Tok...) {}\nprivate func f() {}\nprivate func go() { f() }\n".to_vec());
             let sb_ok = SwiftGraphBuilder::build_from_sources(&m_ok);
-            assert_eq!(sb_ok.graph().edges.len(), 1);
-            assert!(sb_ok.graph().unresolved_references.is_empty());
+            if sb_ok.graph().edges.len() != 1 || !sb_ok.graph().unresolved_references.is_empty() { failures.push(format!("R01/2c: edges={:?} unres={:?}", sb_ok.graph().edges, sb_ok.graph().unresolved_references)); }
         }
-        // 3. SW-S1a: competing non-file-local contextual sibling blocks with UnsupportedBuildConfig; proven-inapplicable internal sibling does NOT
+        // 3. SW-S1a: competing non-file-local sibling blocks with exact UnsupportedBuildConfig detail; arity/label-inapplicable internal does NOT
         {
             let mut m_nfl_block = BTreeMap::new();
-            m_nfl_block.insert("S.swift".to_string(), b"func f(x: Double) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            m_nfl_block.insert("S.swift".to_string(), b"private enum Tok {}\nfunc f(x: Tok) {}\nprivate func f(x: Tok) {}\nprivate func go(v: Tok) { f(x: v) }\n".to_vec());
             let sb_nfl_block = SwiftGraphBuilder::build_from_sources(&m_nfl_block);
-            assert!(sb_nfl_block.graph().edges.is_empty());
-            assert!(sb_nfl_block.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })));
-
+            if !sb_nfl_block.graph().edges.is_empty() { failures.push("R01/3a expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/3a", sb_nfl_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#d78d2778909316c5"), line: 4, kind: UnresolvedRefKind::Call, raw_target: "f", tag: "UnsupportedBuildConfig", detail: Some("declaration lacks file-local private/fileprivate scope proof"), candidates: None }], &mut failures);
             let mut m_nfl_inapp = BTreeMap::new();
-            m_nfl_inapp.insert("S.swift".to_string(), b"func f(y: String) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 1) }\n".to_vec());
+            m_nfl_inapp.insert("S.swift".to_string(), b"private enum Tok {}\nfunc f(y: Int) {}\nprivate func f(x: Tok) {}\nprivate func go(v: Tok) { f(x: v) }\n".to_vec());
             let sb_nfl_inapp = SwiftGraphBuilder::build_from_sources(&m_nfl_inapp);
-            assert_eq!(sb_nfl_inapp.graph().edges.len(), 1);
-            assert!(sb_nfl_inapp.graph().unresolved_references.is_empty());
+            if sb_nfl_inapp.graph().edges.len() != 1 || !sb_nfl_inapp.graph().unresolved_references.is_empty() { failures.push(format!("R01/3b: edges={:?} unres={:?}", sb_nfl_inapp.graph().edges, sb_nfl_inapp.graph().unresolved_references)); }
         }
-        // 4. SW-S1b: nested competing error/unsupported expression
+        // 4. SW-S1b: nested competing unknown expr
         {
             let mut m_nested = BTreeMap::new();
-            m_nested.insert("S.swift".to_string(), b"private func outer() {\n    func f(x: Int) {}\n    func f(x: String) {}\n    f(x: unknownExpr())\n}\n".to_vec());
+            m_nested.insert("S.swift".to_string(), b"private enum Tok {}\nprivate func outer() {\n    func f(x: Tok) {}\n    func f(x: String) {}\n    f(x: unknownExpr())\n}\n".to_vec());
             let sb_nested = SwiftGraphBuilder::build_from_sources(&m_nested);
-            assert!(sb_nested.graph().edges.is_empty());
-            assert!(sb_nested.graph().unresolved_references.iter().any(|u| u.raw_target == "f" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
+            if !sb_nested.graph().edges.is_empty() { failures.push("R01/4 expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/4", sb_nested.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::outer#function#1ce324a33f7a0baa"), line: 5, kind: UnresolvedRefKind::Call, raw_target: "f", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::outer__1ce324a33f7a0baa.f#function#c8fac5826e25bbdf", "S.swift::outer__1ce324a33f7a0baa.f#function#fa9112efa2ab7328"]) }, ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::outer#function#1ce324a33f7a0baa"), line: 5, kind: UnresolvedRefKind::Call, raw_target: "unknownExpr", tag: "UnboundName", detail: None, candidates: None }], &mut failures);
         }
-        // 5. SW-S3: competing bare `class func` blocks with DynamicCallee; proven-inapplicable bare `class func` does NOT
+        // 5. SW-S3: competing bare `class func` blocks with DynamicCallee; arity/label-inapplicable bare `class func` does NOT
         {
             let mut m_s3_block = BTreeMap::new();
-            m_s3_block.insert("S.swift".to_string(), b"fileprivate class C {\n    static func m(x: Int) {}\n    class func m(x: Double) {}\n}\nprivate func go() { C.m(x: 1) }\n".to_vec());
+            m_s3_block.insert("S.swift".to_string(), b"private enum Tok {}\nfileprivate class C {\n    static func m(x: Tok) {}\n    class func m(x: Tok) {}\n}\nprivate func go(v: Tok) { C.m(x: v) }\n".to_vec());
             let sb_s3_block = SwiftGraphBuilder::build_from_sources(&m_s3_block);
-            assert!(sb_s3_block.graph().edges.is_empty());
-            assert!(sb_s3_block.graph().unresolved_references.iter().any(|u| u.raw_target == "C.m" && matches!(u.reason, UnresolvedRefReason::DynamicCallee)));
-
+            if !sb_s3_block.graph().edges.is_empty() { failures.push("R01/5a expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/5a", sb_s3_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#d78d2778909316c5"), line: 6, kind: UnresolvedRefKind::Call, raw_target: "C.m", tag: "DynamicCallee", detail: None, candidates: None }], &mut failures);
             let mut m_s3_ok = BTreeMap::new();
-            m_s3_ok.insert("S.swift".to_string(), b"fileprivate class C {\n    static func m(x: Int) {}\n    class func m(y: String) {}\n}\nprivate func go() { C.m(x: 1) }\n".to_vec());
+            m_s3_ok.insert("S.swift".to_string(), b"private enum Tok {}\nfileprivate class C {\n    static func m(x: Tok) {}\n    class func m(y: Int) {}\n}\nprivate func go(v: Tok) { C.m(x: v) }\n".to_vec());
             let sb_s3_ok = SwiftGraphBuilder::build_from_sources(&m_s3_ok);
-            assert_eq!(sb_s3_ok.graph().edges.len(), 1);
-            assert!(sb_s3_ok.graph().unresolved_references.is_empty());
+            if sb_s3_ok.graph().edges.len() != 1 || !sb_s3_ok.graph().unresolved_references.is_empty() { failures.push(format!("R01/5b: edges={:?} unres={:?}", sb_s3_ok.graph().edges, sb_s3_ok.graph().unresolved_references)); }
         }
-        // 6. SW-S4: competing virtual method blocks with DynamicReceiver; proven-inapplicable virtual does NOT
+        // 6. SW-S4: competing virtual method blocks with DynamicReceiver; arity/label-inapplicable virtual does NOT
         {
             let mut m_s4_block = BTreeMap::new();
-            m_s4_block.insert("S.swift".to_string(), b"fileprivate class C {\n    final func m(x: Int) {}\n    func m(x: Double) {}\n    final func go() { self.m(x: 1) }\n}\n".to_vec());
+            m_s4_block.insert("S.swift".to_string(), b"private enum Tok {}\nfileprivate class C {\n    final func m(x: Tok) {}\n    func m(x: Int) {}\n    final func go(v: Tok) { self.m(x: v) }\n}\n".to_vec());
             let sb_s4_block = SwiftGraphBuilder::build_from_sources(&m_s4_block);
-            assert!(sb_s4_block.graph().edges.is_empty());
-            assert!(sb_s4_block.graph().unresolved_references.iter().any(|u| u.raw_target == "self.m" && matches!(u.reason, UnresolvedRefReason::DynamicReceiver)));
-
+            if !sb_s4_block.graph().edges.is_empty() { failures.push("R01/6a expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/6a", sb_s4_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::C.go#method#d78d2778909316c5"), line: 5, kind: UnresolvedRefKind::Call, raw_target: "self.m", tag: "DynamicReceiver", detail: None, candidates: None }], &mut failures);
             let mut m_s4_ok = BTreeMap::new();
-            m_s4_ok.insert("S.swift".to_string(), b"fileprivate class C {\n    final func m(x: Int) {}\n    func m(y: String) {}\n    final func go() { self.m(x: 1) }\n}\n".to_vec());
+            m_s4_ok.insert("S.swift".to_string(), b"fileprivate class C {\n    final func m() {}\n    func m(x: Int) {}\n    final func go() { self.m() }\n}\n".to_vec());
             let sb_s4_ok = SwiftGraphBuilder::build_from_sources(&m_s4_ok);
-            assert_eq!(sb_s4_ok.graph().edges.len(), 1);
-            assert!(sb_s4_ok.graph().unresolved_references.is_empty());
+            if sb_s4_ok.graph().edges.len() != 1 || !sb_s4_ok.graph().unresolved_references.is_empty() { failures.push(format!("R01/6b: edges={:?} unres={:?}", sb_s4_ok.graph().edges, sb_s4_ok.graph().unresolved_references)); }
         }
-        // 7. SW-S5a: competing generic/default super method blocks; proven-inapplicable generic does NOT
+        // 7. SW-S5a: competing generic/default super method blocks; proven label-inapplicable generic does NOT
         {
             let mut m_s5_block = BTreeMap::new();
-            m_s5_block.insert("S.swift".to_string(), b"fileprivate class B {\n    func m(x: Int) {}\n    func m<T>(x: T) {}\n}\nfileprivate class D: B {\n    override func m(x: Int) { super.m(x: 1) }\n}\n".to_vec());
+            m_s5_block.insert("S.swift".to_string(), b"private enum Tok {}\nfileprivate class B {\n    func m(x: Tok) {}\n    func m<T>(x: T) {}\n}\nfileprivate class D: B {\n    override func m(x: Tok) { super.m(x: x) }\n}\n".to_vec());
             let sb_s5_block = SwiftGraphBuilder::build_from_sources(&m_s5_block);
-            assert!(!sb_s5_block.graph().edges.iter().any(|e| e.relation == RelationKind::Calls));
-            assert!(sb_s5_block.graph().unresolved_references.iter().any(|u| u.raw_target == "super.m" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
-
+            if sb_s5_block.graph().edges.iter().any(|e| e.relation == RelationKind::Calls) { failures.push("R01/7a expected 0 Calls edges".to_string()); }
+            check_unresolved_exact("R01/7a", sb_s5_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::D.m#method#c8fac5826e25bbdf"), line: 7, kind: UnresolvedRefKind::Call, raw_target: "super.m", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::B.m#method#c8fac5826e25bbdf", "S.swift::B.m#method#dfc66b1ee83ca8df"]) }], &mut failures);
             let mut m_s5_ok = BTreeMap::new();
-            m_s5_ok.insert("S.swift".to_string(), b"fileprivate class B {\n    func m(x: Int) {}\n    func m<T>(y: T) {}\n}\nfileprivate class D: B {\n    override func m(x: Int) { super.m(x: 1) }\n}\n".to_vec());
+            m_s5_ok.insert("S.swift".to_string(), b"fileprivate class B {\n    func m() {}\n    func m<T>(y: T) {}\n}\nfileprivate class D: B {\n    override func m() { super.m() }\n}\n".to_vec());
             let sb_s5_ok = SwiftGraphBuilder::build_from_sources(&m_s5_ok);
-            assert_eq!(sb_s5_ok.graph().edges.iter().filter(|e| e.relation == RelationKind::Calls && e.provenance.kind == EdgeProvenanceKind::SuperMethodDispatch).count(), 1);
-            assert!(sb_s5_ok.graph().unresolved_references.is_empty());
+            if sb_s5_ok.graph().edges.iter().filter(|e| e.relation == RelationKind::Calls && e.provenance.kind == EdgeProvenanceKind::SuperMethodDispatch).count() != 1 || !sb_s5_ok.graph().unresolved_references.is_empty() { failures.push(format!("R01/7b: edges={:?} unres={:?}", sb_s5_ok.graph().edges, sb_s5_ok.graph().unresolved_references)); }
         }
-        // 8. SW-S6: competing failable/defaulted init blocks; proven-inapplicable defaulted init does NOT
+        // 8. SW-S6: competing failable/defaulted init blocks; proven arity/label-inapplicable defaulted init does NOT
         {
             let mut m_s6_block = BTreeMap::new();
-            m_s6_block.insert("S.swift".to_string(), b"fileprivate struct S {\n    init(x: Int) {}\n    init?(x: Int) {}\n}\nprivate func go() { let _ = S(x: 1) }\n".to_vec());
+            m_s6_block.insert("S.swift".to_string(), b"fileprivate struct S {\n    init() {}\n    init?() {}\n}\nprivate func go() { let _ = S() }\n".to_vec());
             let sb_s6_block = SwiftGraphBuilder::build_from_sources(&m_s6_block);
-            assert!(sb_s6_block.graph().edges.is_empty());
-            assert!(sb_s6_block.graph().unresolved_references.iter().any(|u| u.raw_target == "S" && matches!(&u.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if candidates.len() == 2)));
-
+            if !sb_s6_block.graph().edges.is_empty() { failures.push("R01/8a expected 0 edges".to_string()); }
+            check_unresolved_exact("R01/8a", sb_s6_block.graph(), &[ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 5, kind: UnresolvedRefKind::Call, raw_target: "S", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::S.init#constructor#882888796aee1986", "S.swift::S.init#constructor#bf5a7a15c47679b9"]) }], &mut failures);
             let mut m_s6_ok = BTreeMap::new();
-            m_s6_ok.insert("S.swift".to_string(), b"fileprivate struct S {\n    init(x: Int) {}\n    init(z: String, y: Int = 0) {}\n}\nprivate func go() { let _ = S(x: 1) }\n".to_vec());
+            m_s6_ok.insert("S.swift".to_string(), b"fileprivate struct S {\n    init() {}\n    init(z: String, y: Int = 0) {}\n}\nprivate func go() { let _ = S() }\n".to_vec());
             let sb_s6_ok = SwiftGraphBuilder::build_from_sources(&m_s6_ok);
-            assert_eq!(sb_s6_ok.graph().edges.len(), 1);
-            assert!(sb_s6_ok.graph().unresolved_references.is_empty());
+            if sb_s6_ok.graph().edges.len() != 1 || !sb_s6_ok.graph().unresolved_references.is_empty() { failures.push(format!("R01/8b: edges={:?} unres={:?}", sb_s6_ok.graph().edges, sb_s6_ok.graph().unresolved_references)); }
         }
+        assert!(failures.is_empty(), "SW-C R01 failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p2c2_swift_r02_s1b_to_s5_soundness_and_positive_non_regression() {
+        let mut failures: Vec<String> = Vec::new();
+        struct RegCase {
+            id: &'static str,
+            src: &'static [u8],
+            exp_calls: &'static [(&'static str, &'static str, EdgeProvenanceKind, u32)],
+            exp_unres: &'static [ExpUnres],
+        }
+        let cases: &[RegCase] = &[
+            // S1-B Positive non-regression: zero-arg SW-S6, zero-arg SW-S1a, proved file-local nominal IdentExpr, proved arity/label exclusion
+            RegCase {
+                id: "V5_S1B_POSITIVE_ZERO_ARG_AND_NOMINAL",
+                src: b"private enum Tok {}\nfileprivate struct Z { init() {} }\nprivate func pin() {}\nprivate func take(x: Tok) {}\nprivate func take(a: Int, b: Int) {}\nprivate func go(t: Tok) { let _ = Z(); pin(); take(x: t) }\n",
+                exp_calls: &[
+                    ("S.swift::go#function#22a4025017e2c270", "S.swift::Z.init#constructor#bf5a7a15c47679b9", EdgeProvenanceKind::LexicalDirectCall, 6),
+                    ("S.swift::go#function#22a4025017e2c270", "S.swift::pin#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 6),
+                    ("S.swift::go#function#22a4025017e2c270", "S.swift::take#function#c8fac5826e25bbdf", EdgeProvenanceKind::LexicalDirectCall, 6),
+                ],
+                exp_unres: &[],
+            },
+            // S1-B Negative: bare Int/Double/Bool/String & Swift.Int fail closed
+            RegCase {
+                id: "V5_S1B_BARE_AND_QUALIFIED_PRIMITIVE",
+                src: b"private func f(x: Int) {}\nprivate func g(x: Swift.Int) {}\nprivate func go() { f(x: 1); g(x: 2) }\n",
+                exp_calls: &[],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "f", tag: "UnboundName", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "g", tag: "UnboundName", detail: None, candidates: None },
+                ],
+            },
+            // S1-B Negative: literal-convertible nominal competing with Int -> AmbiguousTarget (canonical order, no type exclusion)
+            RegCase {
+                id: "V5_S1B_LITERAL_CONVERTIBLE_NOMINAL",
+                src: b"private struct MyNum {}\nprivate func f(x: MyNum) {}\nprivate func f(x: Int) {}\nprivate func go() { f(x: 42) }\n",
+                exp_calls: &[],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 4, kind: UnresolvedRefKind::Call, raw_target: "f", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::f#function#5ed6c33e9ebc20c6", "S.swift::f#function#92d866239e92b3fa"]) },
+                ],
+            },
+            // S1-B Negative: shadowed primitive, typealias overload ambiguity, enclosing generic owner, inout/@autoclosure/pack uncertainty
+            RegCase {
+                id: "V5_S1B_SHADOWED_PRIMITIVE_ALIAS_GENERIC_MODIFIERS",
+                src: b"fileprivate struct Int {}\nprivate enum Tok {}\nprivate typealias Alias = Tok\nprivate func h(x: Tok) {}\nprivate func h(x: Alias) {}\nprivate func k(x: Int) {}\nprivate func u(x: inout Tok) {}\nprivate func u(x: @autoclosure () -> Tok) {}\nfileprivate struct Box<T> {\n    private func m() {}\n    private func run() { self.m() }\n}\nprivate func test(t: Tok) { h(x: t); k(x: 42); u(x: &t) }\n",
+                exp_calls: &[],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Box.run#method#1ce324a33f7a0baa"), line: 11, kind: UnresolvedRefKind::Call, raw_target: "self.m", tag: "UnboundName", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::test#function#22a4025017e2c270"), line: 13, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::h#function#c8fac5826e25bbdf", "S.swift::h#function#e271aaac1add9249"]) },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::test#function#22a4025017e2c270"), line: 13, kind: UnresolvedRefKind::Call, raw_target: "k", tag: "UnboundName", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::test#function#22a4025017e2c270"), line: 13, kind: UnresolvedRefKind::Call, raw_target: "u", tag: "AmbiguousTarget", detail: None, candidates: Some(&["S.swift::u#function#418ca3975e5ec2fa", "S.swift::u#function#f44598563e2ea10f"]) },
+                ],
+            },
+            // S2 Trailing & Multiple Trailing Closures fail closed on outer call while preserving inner call-site resolution + non-trailing control
+            RegCase {
+                id: "V5_S2_TRAILING_AND_MULTI_TRAILING_CLOSURES",
+                src: b"private func inner() {}\nprivate func ok() {}\nprivate func run(_ f: () -> Void) {}\nprivate func run() {}\nprivate func req(x: Int, _ f: () -> Void) {}\nprivate func load(a: () -> Void, b: () -> Void) {}\nprivate func go() {\n    ok()\n    run { inner() }\n    req(x: 1) { inner() }\n    load {\n        inner()\n    } b: {\n        inner()\n    }\n}\n",
+                exp_calls: &[
+                    ("S.swift::go#function#1ce324a33f7a0baa", "S.swift::ok#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 8),
+                    ("S.swift::go#function#1ce324a33f7a0baa", "S.swift::inner#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 9),
+                    ("S.swift::go#function#1ce324a33f7a0baa", "S.swift::inner#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 10),
+                    ("S.swift::go#function#1ce324a33f7a0baa", "S.swift::inner#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 12),
+                    ("S.swift::go#function#1ce324a33f7a0baa", "S.swift::inner#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 14),
+                ],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 9, kind: UnresolvedRefKind::Call, raw_target: "run", tag: "UnboundName", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 10, kind: UnresolvedRefKind::Call, raw_target: "req", tag: "UnboundName", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#1ce324a33f7a0baa"), line: 11, kind: UnresolvedRefKind::Call, raw_target: "load", tag: "UnboundName", detail: None, candidates: None },
+                ],
+            },
+            // S3 If-let / guard-let / while-let / for-in lexical scoping
+            RegCase {
+                id: "V5_S3_IF_GUARD_WHILE_FOR",
+                src: b"private func h() {}\nprivate func tIf(c: Bool, o: Int?) {\n    if c, let h = o { h() } else { h() }\n    h()\n}\nprivate func tGuard(o: Int?) {\n    guard let h = o else { h(); return }\n    h()\n}\nprivate func tLoop(o: Int?, xs: [Int]) {\n    while let h = o { h() }\n    for h in xs { h() }\n    h()\n}\n",
+                exp_calls: &[
+                    ("S.swift::tIf#function#5bdc53d69ec700b4", "S.swift::h#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 3),
+                    ("S.swift::tIf#function#5bdc53d69ec700b4", "S.swift::h#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 4),
+                    ("S.swift::tGuard#function#ae21351954a7a8fb", "S.swift::h#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 7),
+                    ("S.swift::tLoop#function#d1401a56c0c5bc12", "S.swift::h#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 13),
+                ],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tIf#function#5bdc53d69ec700b4"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tGuard#function#ae21351954a7a8fb"), line: 8, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tLoop#function#d1401a56c0c5bc12"), line: 11, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tLoop#function#d1401a56c0c5bc12"), line: 12, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                ],
+            },
+            // S3 Do-catch (implicit & explicit), switch case-let, tuple, multi-binding, closure param & capture-list, and RHS ordering
+            RegCase {
+                id: "V5_S3_CATCH_CASE_TUPLE_MULTI_CLOSURE",
+                src: b"private func h() {}\nprivate func error() {}\nprivate func a() {}\nprivate func step() throws {}\nprivate func tDo() {\n    do { try step() } catch { error() }\n    error()\n    do { try step() } catch let h { h() }\n    h()\n}\nprivate func tCaseClosureTuple(v: Int?, p: (Int, Int)) {\n    switch v { case let h: h() }\n    h()\n    let _ = { (h: Int) in h() }\n    let _ = { [h = v] in h() }\n    let (a, z) = p\n    a()\n    let c = 1, h = h()\n    h()\n}\n",
+                exp_calls: &[
+                    ("S.swift::tDo#function#1ce324a33f7a0baa", "S.swift::step#function#4c7bc6dfc9781613", EdgeProvenanceKind::LexicalDirectCall, 6),
+                    ("S.swift::tDo#function#1ce324a33f7a0baa", "S.swift::error#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 7),
+                    ("S.swift::tDo#function#1ce324a33f7a0baa", "S.swift::step#function#4c7bc6dfc9781613", EdgeProvenanceKind::LexicalDirectCall, 8),
+                    ("S.swift::tDo#function#1ce324a33f7a0baa", "S.swift::h#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 9),
+                    ("S.swift::tCaseClosureTuple#function#a014dbdc8892a61f", "S.swift::h#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 13),
+                    ("S.swift::tCaseClosureTuple#function#a014dbdc8892a61f", "S.swift::h#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 18),
+                ],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tDo#function#1ce324a33f7a0baa"), line: 6, kind: UnresolvedRefKind::Call, raw_target: "error", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tDo#function#1ce324a33f7a0baa"), line: 8, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tCaseClosureTuple#function#a014dbdc8892a61f"), line: 12, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tCaseClosureTuple#function#a014dbdc8892a61f"), line: 14, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tCaseClosureTuple#function#a014dbdc8892a61f"), line: 15, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tCaseClosureTuple#function#a014dbdc8892a61f"), line: 17, kind: UnresolvedRefKind::Call, raw_target: "a", tag: "DynamicCallee", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::tCaseClosureTuple#function#a014dbdc8892a61f"), line: 19, kind: UnresolvedRefKind::Call, raw_target: "h", tag: "DynamicCallee", detail: None, candidates: None },
+                ],
+            },
+            // S3 Tok parameter rebound inside if-let blocks type-based applicability
+            RegCase {
+                id: "V5_S3_SHADOWED_TOK_PARAM_REBOUND",
+                src: b"private enum Tok {}\nprivate func take(x: Tok) {}\nprivate func go(t: Tok, o: Int?) {\n    if let t = o {\n        take(x: t)\n    } else {\n        take(x: t)\n    }\n}\n",
+                exp_calls: &[
+                    ("S.swift::go#function#9f4b82fddc8a0dda", "S.swift::take#function#c8fac5826e25bbdf", EdgeProvenanceKind::LexicalDirectCall, 7),
+                ],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::go#function#9f4b82fddc8a0dda"), line: 5, kind: UnresolvedRefKind::Call, raw_target: "take", tag: "UnboundName", detail: None, candidates: None },
+                ],
+            },
+            // S4 No top-level fallback from inside nominal types/extensions while preserving Form B nested lexical calls
+            RegCase {
+                id: "V5_S4_MEMBER_LOOKUP_AND_FORM_B",
+                src: b"private func topHelper() {}\nfileprivate class C {\n    func topHelper() {}\n    final func m() {\n        func localFn() {}\n        topHelper()\n        localFn()\n    }\n}\nextension C {\n    func extM() { topHelper() }\n}\n",
+                exp_calls: &[
+                    ("S.swift::C.m#method#1ce324a33f7a0baa", "S.swift::C.m__1ce324a33f7a0baa.localFn#function#1ce324a33f7a0baa", EdgeProvenanceKind::LexicalDirectCall, 7),
+                ],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::C.m#method#1ce324a33f7a0baa"), line: 6, kind: UnresolvedRefKind::Call, raw_target: "topHelper", tag: "DynamicReceiver", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::ext_C__c1ecfce5cece3a68.extM#method#1ce324a33f7a0baa"), line: 11, kind: UnresolvedRefKind::Call, raw_target: "topHelper", tag: "DynamicReceiver", detail: None, candidates: None },
+                ],
+            },
+            // S5 Reject self./super. in static/class callable contexts and [weak self] closures; keep positive instance & SW-S3 controls
+            RegCase {
+                id: "V5_S5_STATIC_CLASS_SELF_SUPER_AND_POSITIVE",
+                src: b"fileprivate class Base {\n    static func m() {}\n    func inst() {}\n}\nfileprivate class Sub: Base {\n    final func inst() {\n        self.inst()\n        super.inst()\n        Base.m()\n        let _ = { [weak self] in self.inst() }\n    }\n    static func sFn() {\n        func innerStatic() { self.m(); super.m() }\n        self.m()\n        super.m()\n    }\n    class func cFn() {\n        self.m()\n        super.m()\n    }\n}\n",
+                exp_calls: &[
+                    ("S.swift::Sub.inst#method#1ce324a33f7a0baa", "S.swift::Sub.inst#method#1ce324a33f7a0baa", EdgeProvenanceKind::SelfDirectMethodCall, 7),
+                    ("S.swift::Sub.inst#method#1ce324a33f7a0baa", "S.swift::Base.inst#method#1ce324a33f7a0baa", EdgeProvenanceKind::SuperMethodDispatch, 8),
+                    ("S.swift::Sub.inst#method#1ce324a33f7a0baa", "S.swift::Base.m#method#1ce324a33f7a0baa", EdgeProvenanceKind::ModuleQualifiedCall, 9),
+                ],
+                exp_unres: &[
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Sub.inst#method#1ce324a33f7a0baa"), line: 10, kind: UnresolvedRefKind::Call, raw_target: "self.inst", tag: "DynamicReceiver", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Sub.sFn__1ce324a33f7a0baa.innerStatic#function#1ce324a33f7a0baa"), line: 13, kind: UnresolvedRefKind::Call, raw_target: "self.m", tag: "DynamicReceiver", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Sub.sFn__1ce324a33f7a0baa.innerStatic#function#1ce324a33f7a0baa"), line: 13, kind: UnresolvedRefKind::Call, raw_target: "super.m", tag: "DynamicReceiver", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Sub.sFn#method#1ce324a33f7a0baa"), line: 14, kind: UnresolvedRefKind::Call, raw_target: "self.m", tag: "DynamicReceiver", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Sub.sFn#method#1ce324a33f7a0baa"), line: 15, kind: UnresolvedRefKind::Call, raw_target: "super.m", tag: "DynamicReceiver", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Sub.cFn#method#1ce324a33f7a0baa"), line: 18, kind: UnresolvedRefKind::Call, raw_target: "self.m", tag: "DynamicReceiver", detail: None, candidates: None },
+                    ExpUnres { file: "S.swift", enclosing_symbol: Some("S.swift::Sub.cFn#method#1ce324a33f7a0baa"), line: 19, kind: UnresolvedRefKind::Call, raw_target: "super.m", tag: "DynamicReceiver", detail: None, candidates: None },
+                ],
+            },
+        ];
+        for rc in cases {
+            let mut m = BTreeMap::new();
+            m.insert("S.swift".to_string(), rc.src.to_vec());
+            let sb = SwiftGraphBuilder::build_from_sources(&m);
+            let call_edges: Vec<&IrEdge> = sb.graph().edges.iter().filter(|e| e.relation == RelationKind::Calls).collect();
+            if call_edges.len() != rc.exp_calls.len() {
+                failures.push(format!("{}: calls len {} != {}: {:?}", rc.id, call_edges.len(), rc.exp_calls.len(), call_edges));
+            }
+            for &(src, dst, prov, line) in rc.exp_calls {
+                if !call_edges.iter().any(|e| e.src == src && e.dst == dst && e.provenance.kind == prov && e.provenance.site_line == line) {
+                    failures.push(format!("{}: missing call {src} -> {dst} ({prov:?} @L{line}) in {:?}", rc.id, call_edges));
+                }
+            }
+            check_unresolved_exact(rc.id, sb.graph(), rc.exp_unres, &mut failures);
+        }
+        assert!(failures.is_empty(), "SW-C V5 failures:\n{}", failures.join("\n"));
     }
 
     #[test]
     fn p2c2_swift_m01_to_m10_5mode_inventory_and_rollbacks() {
+        use std::collections::{BTreeMap as Map, BTreeSet};
         let mut failures: Vec<String> = Vec::new();
-        type ExpUnresTuple = (&'static str, Option<&'static str>, u32, UnresolvedRefKind, &'static str, &'static str, Option<&'static [&'static str]>);
+
         #[allow(clippy::too_many_arguments)]
-        fn check_unresolved_list(
-            mid: &str,
-            graph: &GraphIr,
-            exp_unres: &[ExpUnresTuple],
+        fn assert_persisted_snapshots_v2_equal(
+            label: &str,
+            snap_a: &IrCacheSnapshotV2,
+            lay_a: &GraphWorktreeLayout,
+            exp_gen_a: u64,
+            snap_b: &IrCacheSnapshotV2,
+            lay_b: &GraphWorktreeLayout,
+            exp_gen_b: u64,
+            exp_dirty_sig: &str,
             failures: &mut Vec<String>,
         ) {
-            if graph.unresolved_references.len() != exp_unres.len() {
-                failures.push(format!("{mid}: unresolved len {} != {}: {:?}", graph.unresolved_references.len(), exp_unres.len(), graph.unresolved_references));
+            let ma = &snap_a.meta;
+            let mb = &snap_b.meta;
+            if ma.legacy.updated_at_unix == 0 || mb.legacy.updated_at_unix == 0 {
+                failures.push(format!("{label}: updated_at_unix must be > 0"));
             }
-            for (file, enc, line, kind, target, tag, cands) in exp_unres {
-                let found = graph.unresolved_references.iter().any(|ur| {
-                    if ur.file != *file || ur.enclosing_symbol.as_deref() != *enc || ur.line != *line || ur.kind != *kind || ur.raw_target != *target {
-                        return false;
-                    }
-                    match (&ur.reason, *tag, *cands) {
-                        (UnresolvedRefReason::UnboundName, "UnboundName", _) => true,
-                        (UnresolvedRefReason::MacroOrCfgUnsupported, "MacroOrCfgUnsupported", _) => true,
-                        (UnresolvedRefReason::DynamicCallee, "DynamicCallee", _) => true,
-                        (UnresolvedRefReason::DynamicReceiver, "DynamicReceiver", _) => true,
-                        (UnresolvedRefReason::ExternalOrMissingModule, "ExternalOrMissingModule", _) => true,
-                        (UnresolvedRefReason::UnsupportedBuildConfig { .. }, "UnsupportedBuildConfig", _) => true,
-                        (UnresolvedRefReason::AmbiguousTarget { candidates }, "AmbiguousTarget", Some(exp_c)) => {
-                            let mut s = candidates.clone();
-                            s.sort();
-                            let mut e: Vec<String> = exp_c.iter().map(|x| (*x).to_string()).collect();
-                            e.sort();
-                            s == e
-                        }
-                        _ => false,
-                    }
-                });
-                if !found {
-                    failures.push(format!("{mid}: missing expected unresolved {target} ({tag}) in {:?}", graph.unresolved_references));
+            if ma.legacy.worktree_id != lay_a.worktree_id || mb.legacy.worktree_id != lay_b.worktree_id {
+                failures.push(format!("{label}: persisted meta worktree_id mismatch vs own layout"));
+            }
+            if ma.legacy.last_generation_id != exp_gen_a || mb.legacy.last_generation_id != exp_gen_b {
+                failures.push(format!("{label}: generation_id mismatch ({} vs {exp_gen_a}, {} vs {exp_gen_b})", ma.legacy.last_generation_id, mb.legacy.last_generation_id));
+            }
+            if ma.legacy.builder_semantics_ver != mb.legacy.builder_semantics_ver
+                || ma.legacy.ir_codec_version != mb.legacy.ir_codec_version
+                || ma.legacy.normalizer_ver != mb.legacy.normalizer_ver
+                || ma.legacy.py_grammar_epoch != mb.legacy.py_grammar_epoch
+                || ma.legacy.ts_grammar_epoch != mb.legacy.ts_grammar_epoch
+                || ma.legacy.js_grammar_epoch != mb.legacy.js_grammar_epoch
+                || ma.legacy.rs_grammar_epoch != mb.legacy.rs_grammar_epoch
+                || ma.legacy.enabled_langs_mask != mb.legacy.enabled_langs_mask
+                || ma.legacy.resolution_profile_id != mb.legacy.resolution_profile_id
+                || ma.legacy.last_dirty_sig_hex != mb.legacy.last_dirty_sig_hex
+                || ma.legacy.last_dirty_sig_hex != exp_dirty_sig
+                || ma.legacy.community_state_blake3 != mb.legacy.community_state_blake3
+                || ma.legacy.community_state_blob != mb.legacy.community_state_blob
+            {
+                failures.push(format!("{label}: cache_meta non-volatile fields mismatch"));
+            }
+            if ma.grammar_epochs != mb.grammar_epochs || ma.grammar_epochs_json != mb.grammar_epochs_json {
+                failures.push(format!("{label}: grammar_epochs mismatch"));
+            }
+            let exp_ge_a = jev_storage::compute_grammar_epochs_blake3(&lay_a.worktree_id, &ma.grammar_epochs_json);
+            let exp_ge_b = jev_storage::compute_grammar_epochs_blake3(&lay_b.worktree_id, &mb.grammar_epochs_json);
+            if ma.grammar_epochs_blake3 != exp_ge_a || mb.grammar_epochs_blake3 != exp_ge_b {
+                failures.push(format!("{label}: grammar_epochs_blake3 mismatch"));
+            }
+            if snap_a.manifests != snap_b.manifests {
+                failures.push(format!("{label}: cached_manifests mismatch"));
+            }
+            if snap_a.file_deps != snap_b.file_deps {
+                failures.push(format!("{label}: file_deps mismatch"));
+            }
+            if snap_a.unresolved_waiters != snap_b.unresolved_waiters {
+                failures.push(format!("{label}: unresolved_waiters mismatch"));
+            }
+            let map_a: Map<&str, &jev_storage::CachedFileRow> = snap_a.files.iter().map(|r| (r.rel_path.as_str(), r)).collect();
+            let map_b: Map<&str, &jev_storage::CachedFileRow> = snap_b.files.iter().map(|r| (r.rel_path.as_str(), r)).collect();
+            let keys_a: BTreeSet<&str> = map_a.keys().copied().collect();
+            let keys_b: BTreeSet<&str> = map_b.keys().copied().collect();
+            if keys_a != keys_b {
+                failures.push(format!("{label}: cached_files key set {keys_a:?} != {keys_b:?}"));
+                return;
+            }
+            for k in keys_a {
+                let fa = map_a[k];
+                let fb = map_b[k];
+                if fa.updated_at_unix == 0 || fb.updated_at_unix == 0 {
+                    failures.push(format!("{label}/{k}: cached_files updated_at_unix must be > 0"));
+                }
+                if fa.rel_path != fb.rel_path
+                    || fa.partition != fb.partition
+                    || fa.content_blake3 != fb.content_blake3
+                    || fa.body_fp != fb.body_fp
+                    || fa.file_resolution_fp != fb.file_resolution_fp
+                    || fa.resolution_fp != fb.resolution_fp
+                    || fa.resolution_completeness != fb.resolution_completeness
+                    || fa.parse_status != fb.parse_status
+                    || fa.parse_error_count != fb.parse_error_count
+                    || fa.has_wildcard_import != fb.has_wildcard_import
+                    || fa.parsed_payload_blake3 != fb.parsed_payload_blake3
+                    || fa.parsed_payload != fb.parsed_payload
+                    || fa.resolved_payload_blake3 != fb.resolved_payload_blake3
+                    || fa.resolved_payload != fb.resolved_payload
+                {
+                    failures.push(format!("{label}/{k}: cached_files non-timestamp row mismatch"));
                 }
             }
         }
@@ -1248,14 +1503,17 @@ mod sw_enabled {
             exp_fast_delta: FastDeltaOutcome,
             exp_full_merge: FullMergeOutcome,
             exp_body_fp_changed: &[&str],
+            exp_ast_v2_fp_changed: &[&str],
             exp_res_fp_changed: &[&str],
             exp_file_res_fp_changed: &[&str],
+            exp_added_files: &[&str],
+            exp_removed_files: &[&str],
             exp_pre_syms: &[ExpSym],
             exp_pre_edges: &[ExpEdge],
-            exp_pre_unres: &[ExpUnresTuple],
+            exp_pre_unres: &[ExpUnres],
             exp_post_syms: &[ExpSym],
             exp_post_edges: &[ExpEdge],
-            exp_post_unres: &[ExpUnresTuple],
+            exp_post_unres: &[ExpUnres],
             failures: &mut Vec<String>,
         ) {
             let pre_sig = sw_dirty_sig_for_sources(pre_files, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT);
@@ -1265,9 +1523,10 @@ mod sw_enabled {
             // Mode 1: Independent cold pre-state semantics + exact signature verification
             let pre_syms_map = collect_swift_symbols(pre_files);
             let mut ws_live = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(pre_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
-            check_symbols(&format!("{mid}/Pre"), ws_live.graph(), &pre_syms_map, exp_pre_syms, false, failures);
-            check_edges(&format!("{mid}/Pre"), ws_live.graph(), exp_pre_edges, failures);
-            check_unresolved_list(&format!("{mid}/Pre"), ws_live.graph(), exp_pre_unres, failures);
+            let pre_graph_ref = ws_live.graph().clone();
+            check_symbols(&format!("{mid}/Pre"), &pre_graph_ref, &pre_syms_map, exp_pre_syms, false, failures);
+            check_edges(&format!("{mid}/Pre"), &pre_graph_ref, exp_pre_edges, failures);
+            check_unresolved_exact(&format!("{mid}/Pre"), &pre_graph_ref, exp_pre_unres, failures);
             // Mode 2: Live apply_changes
             reset_swift_thread_parse_stats();
             let rep_live = ws_live.apply_changes_with_swift_inventory_for_test(upd_delta, del_delta, &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
@@ -1336,45 +1595,106 @@ mod sw_enabled {
             if !ws_hyd.graph().dependencies.forward_deps.is_empty() || !ws_hyd.graph().dependencies.unresolved_module_waiters.is_empty() {
                 failures.push(format!("{mid}/Mode4: non-empty forward_deps/waiters"));
             }
-            // Mode 5: Fresh cold post + dir equality + exact post symbols/edges/unresolved + fingerprint delta
+            // Mode 5: Fresh cold post + dir equality + exact post symbols/edges/unresolved + V2 SQLite persist/compare/rehydrate
             let post_syms_map = collect_swift_symbols(post_files);
             let ws_cold_post = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(post_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
             let ws_dir_post = WorkspaceGraphBuilder::build_full_from_dir(&ws_dir).unwrap();
             if ws_live.graph() != ws_cold_post.graph() || ws_hyd.graph() != ws_cold_post.graph() || ws_dir_post.graph() != ws_cold_post.graph() {
                 failures.push(format!("{mid}/Mode5: live/hyd/cold/dir graph mismatch"));
             }
-            if let (Some(sw_live), Some(sw_cold)) = (ws_live.swift_partition_graph_for_test(), ws_cold_post.swift_partition_graph_for_test()) {
-                if sw_live != sw_cold { failures.push(format!("{mid}/Mode5: live swift partition != cold")); }
+            if let (Some(sw_live), Some(sw_hyd), Some(sw_cold)) = (ws_live.swift_partition_graph_for_test(), ws_hyd.swift_partition_graph_for_test(), ws_cold_post.swift_partition_graph_for_test()) {
+                if sw_live != sw_cold || sw_hyd != sw_cold { failures.push(format!("{mid}/Mode5: live/hyd swift partition != cold")); }
             } else if !post_files.is_empty() {
                 failures.push(format!("{mid}/Mode5: missing swift partition"));
             }
             check_symbols(&format!("{mid}/Post"), ws_cold_post.graph(), &post_syms_map, exp_post_syms, false, failures);
             check_edges(&format!("{mid}/Post"), ws_cold_post.graph(), exp_post_edges, failures);
-            check_unresolved_list(&format!("{mid}/Post"), ws_cold_post.graph(), exp_post_unres, failures);
+            check_unresolved_exact(&format!("{mid}/Post"), ws_cold_post.graph(), exp_post_unres, failures);
+
+            // V2: Persist Mode 2 live, Mode 4 hydrated, and Mode 5 cold post into SEPARATE SQLite layouts for SAME ws_dir
+            let gr_m2 = tmp.path().join("graphs_m2");
+            let gr_m4 = tmp.path().join("graphs_m4");
             let gr_post = tmp.path().join("graphs_post");
-            let layout_post = GraphPublisher::layout_for_worktree(&ws_dir, &gr_post).unwrap();
-            let compat_post = IrCacheCompatKey::current_default_for_layout(&layout_post);
-            assert_eq!(IrCache::persist_workspace_snapshot_for_test(&layout_post, &compat_post, &ws_cold_post, 1, &post_sig, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
-            let post_db_rows: BTreeMap<String, (String, String, String)> = {
-                let mut lock = WorktreeCacheBuildLock::open(&layout_post).unwrap();
+            let lay_m2 = GraphPublisher::layout_for_worktree(&ws_dir, &gr_m2).unwrap();
+            let lay_m4 = GraphPublisher::layout_for_worktree(&ws_dir, &gr_m4).unwrap();
+            let lay_post = GraphPublisher::layout_for_worktree(&ws_dir, &gr_post).unwrap();
+            let compat_m2 = IrCacheCompatKey::current_default_for_layout(&lay_m2);
+            let compat_m4 = IrCacheCompatKey::current_default_for_layout(&lay_m4);
+            let compat_post = IrCacheCompatKey::current_default_for_layout(&lay_post);
+            assert_eq!(IrCache::persist_workspace_snapshot_for_test(&lay_m2, &compat_m2, &ws_live, 2, &post_sig, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+            assert_eq!(IrCache::persist_workspace_snapshot_for_test(&lay_m4, &compat_m4, &ws_hyd, 2, &post_sig, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+            assert_eq!(IrCache::persist_workspace_snapshot_for_test(&lay_post, &compat_post, &ws_cold_post, 1, &post_sig, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+            let load_snap_v2 = |lay: &GraphWorktreeLayout| {
+                let mut lock = WorktreeCacheBuildLock::open(lay).unwrap();
                 let guard = lock.acquire().unwrap();
-                let db = IrCacheDb::open_existing(&layout_post, IrCacheLimits::default(), &guard).unwrap().unwrap();
-                db.load_snapshot_v2().unwrap().unwrap().files.into_iter().map(|r| (r.rel_path, (r.body_fp, r.file_resolution_fp, r.resolution_fp))).collect()
+                let db = IrCacheDb::open_existing(lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                db.load_snapshot_v2().unwrap().unwrap()
             };
-            for (rel, (b_pre, fr_pre, r_pre)) in &pre_db_rows {
-                if let Some((b_post, fr_post, r_post)) = post_db_rows.get(rel) {
-                    let exp_b = exp_body_fp_changed.contains(&rel.as_str());
-                    let exp_fr = exp_file_res_fp_changed.contains(&rel.as_str());
-                    let exp_r = exp_res_fp_changed.contains(&rel.as_str());
-                    if (b_pre != b_post) != exp_b {
-                        failures.push(format!("{mid}/FP: body_fp changed={} != {exp_b} on {rel}", b_pre != b_post));
+            let snap_m2 = load_snap_v2(&lay_m2);
+            let snap_m4 = load_snap_v2(&lay_m4);
+            let snap_m5 = load_snap_v2(&lay_post);
+            assert_persisted_snapshots_v2_equal(&format!("{mid}/V2(Mode2 vs Mode5)"), &snap_m2, &lay_m2, 2, &snap_m5, &lay_post, 1, &post_sig, failures);
+            assert_persisted_snapshots_v2_equal(&format!("{mid}/V2(Mode4 vs Mode5)"), &snap_m4, &lay_m4, 2, &snap_m5, &lay_post, 1, &post_sig, failures);
+
+            // V2: Rehydrate persisted Mode 2 and Mode 4 against post ws_dir -> Hit / 0 resets / 0 source parses / exact GraphIR & inventory
+            for (re_lbl, re_lay, re_compat) in [("RehydMode2", &lay_m2, &compat_m2), ("RehydMode4", &lay_m4, &compat_m4)] {
+                reset_swift_thread_parse_stats();
+                let (ropt, rout, rresets) = IrCache::load_and_hydrate_workspace_for_test(re_lay, re_compat, IrCacheLimits::default()).unwrap();
+                if rout != CacheLoadOutcome::Hit || rresets != 0 || swift_thread_parse_stats().file_parse_calls != 0 {
+                    failures.push(format!("{mid}/{re_lbl}: expected Hit/0/0, got {rout:?}/{rresets}/{}", swift_thread_parse_stats().file_parse_calls));
+                } else {
+                    let rhyd = ropt.unwrap();
+                    if rhyd.graph() != ws_cold_post.graph()
+                        || rhyd.swift_inventory_state_for_test() != ws_cold_post.swift_inventory_state_for_test()
+                        || rhyd.swift_partition_graph_for_test() != ws_cold_post.swift_partition_graph_for_test()
+                    {
+                        failures.push(format!("{mid}/{re_lbl}: rehydrated GraphIR/inventory/partition != Mode 5 cold"));
                     }
-                    if (fr_pre != fr_post) != exp_fr {
-                        failures.push(format!("{mid}/FP: file_resolution_fp changed={} != {exp_fr} on {rel}", fr_pre != fr_post));
-                    }
-                    if (r_pre != r_post) != exp_r {
-                        failures.push(format!("{mid}/FP: resolution_fp changed={} != {exp_r} on {rel}", r_pre != r_post));
-                    }
+                }
+            }
+
+            // V2: Explicit added/removed file sets & ast_v2_fp + DB fingerprint delta checks (never skip missing keys silently)
+            let post_db_rows: BTreeMap<String, (String, String, String)> = snap_m5.files.iter().map(|r| (r.rel_path.clone(), (r.body_fp.clone(), r.file_resolution_fp.clone(), r.resolution_fp.clone()))).collect();
+            let pre_key_set: BTreeSet<&str> = pre_db_rows.keys().map(String::as_str).collect();
+            let post_key_set: BTreeSet<&str> = post_db_rows.keys().map(String::as_str).collect();
+            let act_added: BTreeSet<&str> = post_key_set.difference(&pre_key_set).copied().collect();
+            let exp_added_set: BTreeSet<&str> = exp_added_files.iter().copied().collect();
+            if act_added != exp_added_set {
+                failures.push(format!("{mid}/Files: added {act_added:?} != {exp_added_set:?}"));
+            }
+            let act_removed: BTreeSet<&str> = pre_key_set.difference(&post_key_set).copied().collect();
+            let exp_removed_set: BTreeSet<&str> = exp_removed_files.iter().copied().collect();
+            if act_removed != exp_removed_set {
+                failures.push(format!("{mid}/Files: removed {act_removed:?} != {exp_removed_set:?}"));
+            }
+            let common_keys: BTreeSet<&str> = pre_key_set.intersection(&post_key_set).copied().collect();
+            let exp_all_fps: BTreeSet<&str> = exp_body_fp_changed.iter().chain(exp_ast_v2_fp_changed.iter()).chain(exp_res_fp_changed.iter()).chain(exp_file_res_fp_changed.iter()).copied().collect();
+            for k in &exp_all_fps {
+                if !common_keys.contains(k) {
+                    failures.push(format!("{mid}/FP: expected changed key {k} missing from common pre/post file set {common_keys:?}"));
+                }
+            }
+            for rel in common_keys {
+                let (b_pre, fr_pre, r_pre) = &pre_db_rows[rel];
+                let (b_post, fr_post, r_post) = &post_db_rows[rel];
+                let exp_b = exp_body_fp_changed.contains(&rel);
+                let exp_fr = exp_file_res_fp_changed.contains(&rel);
+                let exp_r = exp_res_fp_changed.contains(&rel);
+                let exp_ast = exp_ast_v2_fp_changed.contains(&rel);
+                if (b_pre != b_post) != exp_b {
+                    failures.push(format!("{mid}/FP: body_fp changed={} != {exp_b} on {rel}", b_pre != b_post));
+                }
+                if (fr_pre != fr_post) != exp_fr {
+                    failures.push(format!("{mid}/FP: file_resolution_fp changed={} != {exp_fr} on {rel}", fr_pre != fr_post));
+                }
+                if (r_pre != r_post) != exp_r {
+                    failures.push(format!("{mid}/FP: resolution_fp changed={} != {exp_r} on {rel}", r_pre != r_post));
+                }
+                let pre_mod_key = format!("{rel}::<module>#module");
+                let pre_ast_fp = pre_graph_ref.nodes.get(&pre_mod_key).and_then(|n| n.ast_v2_fp.as_deref());
+                let post_ast_fp = ws_cold_post.graph().nodes.get(&pre_mod_key).and_then(|n| n.ast_v2_fp.as_deref());
+                if pre_ast_fp.is_none() || post_ast_fp.is_none() || (pre_ast_fp != post_ast_fp) != exp_ast {
+                    failures.push(format!("{mid}/FP: ast_v2_fp changed={:?} (pre={pre_ast_fp:?}, post={post_ast_fp:?}) != {exp_ast} on {rel}", pre_ast_fp != post_ast_fp));
                 }
             }
             if ws_live.swift_inventory_state_for_test() != (&SwiftPhysicalInventory::default(), true, !post_files.is_empty()) {
@@ -1399,9 +1719,9 @@ mod sw_enabled {
                 ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
             ];
             let pre_edges = vec![
-                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
             ];
-            let pre_unres: &[ExpUnresTuple] = &[
+            let pre_unres: &[ExpUnres] = &[
+                ExpUnres { file: "S1.swift", enclosing_symbol: Some("S1.swift::run#function#97ab45e4164f4107"), line: 2, kind: UnresolvedRefKind::Call, raw_target: "inc", tag: "UnboundName", detail: None, candidates: None },
             ];
             let post_syms = vec![
                 ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1409,11 +1729,11 @@ mod sw_enabled {
                 ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
             ];
             let post_edges = vec![
-                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
             ];
-            let post_unres: &[ExpUnresTuple] = &[
+            let post_unres: &[ExpUnres] = &[
+                ExpUnres { file: "S1.swift", enclosing_symbol: Some("S1.swift::run#function#97ab45e4164f4107"), line: 2, kind: UnresolvedRefKind::Call, raw_target: "inc", tag: "UnboundName", detail: None, candidates: None },
             ];
-            run_5mode_transition("SW-M01", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "19231091c0cf9ca34bf07b985e6d9f6b", 1, &["S1.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["S1.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
+            run_5mode_transition("SW-M01", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "19231091c0cf9ca34bf07b985e6d9f6b", 1, &["S1.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["S1.swift"], &["S1.swift"], &[], &[], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M02
         {
@@ -1429,9 +1749,9 @@ mod sw_enabled {
                 ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", full_sig: Some("func||(x:Int)||Int|"), sig_hash: Some("0ce84c48831de5a2"), is_module: false, is_ordinal: false },
             ];
             let pre_edges = vec![
-                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
             ];
-            let pre_unres: &[ExpUnresTuple] = &[
+            let pre_unres: &[ExpUnres] = &[
+                ExpUnres { file: "S1.swift", enclosing_symbol: Some("S1.swift::run#function#97ab45e4164f4107"), line: 2, kind: UnresolvedRefKind::Call, raw_target: "inc", tag: "UnboundName", detail: None, candidates: None },
             ];
             let post_syms = vec![
                 ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1440,10 +1760,10 @@ mod sw_enabled {
             ];
             let post_edges = vec![
             ];
-            let post_unres: &[ExpUnresTuple] = &[
-                ("S1.swift", Some("S1.swift::run#function#97ab45e4164f4107"), 2, UnresolvedRefKind::Call, "inc", "UnboundName", None),
+            let post_unres: &[ExpUnres] = &[
+                ExpUnres { file: "S1.swift", enclosing_symbol: Some("S1.swift::run#function#97ab45e4164f4107"), line: 2, kind: UnresolvedRefKind::Call, raw_target: "inc", tag: "UnboundName", detail: None, candidates: None },
             ];
-            run_5mode_transition("SW-M02", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "5ec2daba5a570331accb0d7d4b6f70df", 1, &["S1.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["S1.swift"], &["S1.swift"], &["S1.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
+            run_5mode_transition("SW-M02", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "5ec2daba5a570331accb0d7d4b6f70df", 1, &["S1.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["S1.swift"], &["S1.swift"], &["S1.swift"], &["S1.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M03
         {
@@ -1463,7 +1783,7 @@ mod sw_enabled {
             ];
             let pre_edges = vec![
             ];
-            let pre_unres: &[ExpUnresTuple] = &[
+            let pre_unres: &[ExpUnres] = &[
             ];
             let post_syms = vec![
                 ExpSym { canonical_key: "DupExt.swift::<module>#module", rel_path: "DupExt.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1478,9 +1798,9 @@ mod sw_enabled {
             ];
             let post_edges = vec![
             ];
-            let post_unres: &[ExpUnresTuple] = &[
+            let post_unres: &[ExpUnres] = &[
             ];
-            run_5mode_transition("SW-M03", &pre_f, &post_f, &upd, &BTreeSet::new(), "ffc30e7c4b74bf77fae25d99525e6e92", "d45f8c1e777cff6f0bb4cad29e704da6", 1, &["DupExt.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["DupExt.swift"], &["DupExt.swift"], &["DupExt.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
+            run_5mode_transition("SW-M03", &pre_f, &post_f, &upd, &BTreeSet::new(), "ffc30e7c4b74bf77fae25d99525e6e92", "d45f8c1e777cff6f0bb4cad29e704da6", 1, &["DupExt.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["DupExt.swift"], &["DupExt.swift"], &["DupExt.swift"], &["DupExt.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M04
         {
@@ -1496,9 +1816,9 @@ mod sw_enabled {
                 ExpSym { canonical_key: "Lit.swift::testLit#function#1ce324a33f7a0baa", rel_path: "Lit.swift", container: None, name: "testLit", kind: "function", full_sig: Some("func||()||Void|"), sig_hash: Some("1ce324a33f7a0baa"), is_module: false, is_ordinal: false },
             ];
             let pre_edges = vec![
-                ExpEdge { src: "Lit.swift::testLit#function#1ce324a33f7a0baa", dst: "Lit.swift::ov#function#5ed6c33e9ebc20c6", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "Lit.swift", site_line: 3 },
             ];
-            let pre_unres: &[ExpUnresTuple] = &[
+            let pre_unres: &[ExpUnres] = &[
+                ExpUnres { file: "Lit.swift", enclosing_symbol: Some("Lit.swift::testLit#function#1ce324a33f7a0baa"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "ov", tag: "UnboundName", detail: None, candidates: None },
             ];
             let post_syms = vec![
                 ExpSym { canonical_key: "Lit.swift::<module>#module", rel_path: "Lit.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1508,10 +1828,10 @@ mod sw_enabled {
             ];
             let post_edges = vec![
             ];
-            let post_unres: &[ExpUnresTuple] = &[
-                ("Lit.swift", Some("Lit.swift::testLit#function#1ce324a33f7a0baa"), 4, UnresolvedRefKind::Call, "ov", "AmbiguousTarget", Some(&["Lit.swift::ov#function#3ada3d22517ff2cb", "Lit.swift::ov#function#5ed6c33e9ebc20c6"])),
+            let post_unres: &[ExpUnres] = &[
+                ExpUnres { file: "Lit.swift", enclosing_symbol: Some("Lit.swift::testLit#function#1ce324a33f7a0baa"), line: 4, kind: UnresolvedRefKind::Call, raw_target: "ov", tag: "AmbiguousTarget", detail: None, candidates: Some(&["Lit.swift::ov#function#3ada3d22517ff2cb", "Lit.swift::ov#function#5ed6c33e9ebc20c6"]) },
             ];
-            run_5mode_transition("SW-M04", &pre_f, &post_f, &upd, &BTreeSet::new(), "f9678f6a5c12710433bcd77d73234053", "b98a36e71e033b11956f4284765b8821", 1, &["Lit.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Lit.swift"], &["Lit.swift"], &["Lit.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
+            run_5mode_transition("SW-M04", &pre_f, &post_f, &upd, &BTreeSet::new(), "f9678f6a5c12710433bcd77d73234053", "b98a36e71e033b11956f4284765b8821", 1, &["Lit.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Lit.swift"], &["Lit.swift"], &["Lit.swift"], &["Lit.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M06
         {
@@ -1529,7 +1849,7 @@ mod sw_enabled {
             let pre_edges = vec![
                 ExpEdge { src: "Cfg.swift::callHidden#function#1ce324a33f7a0baa", dst: "Cfg.swift::hiddenUnclosed#function#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "Cfg.swift", site_line: 3 },
             ];
-            let pre_unres: &[ExpUnresTuple] = &[
+            let pre_unres: &[ExpUnres] = &[
             ];
             let post_syms = vec![
                 ExpSym { canonical_key: "Cfg.swift::<module>#module", rel_path: "Cfg.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1538,10 +1858,10 @@ mod sw_enabled {
             ];
             let post_edges = vec![
             ];
-            let post_unres: &[ExpUnresTuple] = &[
-                ("Cfg.swift", Some("Cfg.swift::callHidden#function#1ce324a33f7a0baa"), 4, UnresolvedRefKind::Call, "hiddenUnclosed", "MacroOrCfgUnsupported", None),
+            let post_unres: &[ExpUnres] = &[
+                ExpUnres { file: "Cfg.swift", enclosing_symbol: Some("Cfg.swift::callHidden#function#1ce324a33f7a0baa"), line: 4, kind: UnresolvedRefKind::Call, raw_target: "hiddenUnclosed", tag: "MacroOrCfgUnsupported", detail: None, candidates: None },
             ];
-            run_5mode_transition("SW-M06", &pre_f, &post_f, &upd, &BTreeSet::new(), "d1a336d11f88cdfa7ad74c6f7c1cf7d1", "dc8463907ee505d6ebedbe8efd6bb689", 1, &["Cfg.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Cfg.swift"], &["Cfg.swift"], &["Cfg.swift"], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
+            run_5mode_transition("SW-M06", &pre_f, &post_f, &upd, &BTreeSet::new(), "d1a336d11f88cdfa7ad74c6f7c1cf7d1", "dc8463907ee505d6ebedbe8efd6bb689", 1, &["Cfg.swift"], &[], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Cfg.swift"], &["Cfg.swift"], &["Cfg.swift"], &["Cfg.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M08
         {
@@ -1561,7 +1881,7 @@ mod sw_enabled {
             ];
             let pre_edges = vec![
             ];
-            let pre_unres: &[ExpUnresTuple] = &[
+            let pre_unres: &[ExpUnres] = &[
             ];
             let post_syms = vec![
                 ExpSym { canonical_key: "Prov.swift::<module>#module", rel_path: "Prov.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1571,9 +1891,9 @@ mod sw_enabled {
             ];
             let post_edges = vec![
             ];
-            let post_unres: &[ExpUnresTuple] = &[
+            let post_unres: &[ExpUnres] = &[
             ];
-            run_5mode_transition("SW-M08", &pre_f, &post_f, &upd, &BTreeSet::new(), "9a9f7523c6fd3b30bbe4c01e50707bd8", "a89896b3d339933ec0eefd9a2e61887e", 1, &["Prov.swift"], &["Cons.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Prov.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
+            run_5mode_transition("SW-M08", &pre_f, &post_f, &upd, &BTreeSet::new(), "9a9f7523c6fd3b30bbe4c01e50707bd8", "a89896b3d339933ec0eefd9a2e61887e", 1, &["Prov.swift"], &["Cons.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["Prov.swift"], &["Prov.swift"], &[], &[], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
         // SW-M09
         {
@@ -1749,7 +2069,7 @@ mod sw_enabled {
             ];
             let pre_edges = vec![
             ];
-            let pre_unres: &[ExpUnresTuple] = &[
+            let pre_unres: &[ExpUnres] = &[
             ];
             let post_syms = vec![
                 ExpSym { canonical_key: "Mod01.swift::<module>#module", rel_path: "Mod01.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1821,11 +2141,11 @@ mod sw_enabled {
             ];
             let post_edges = vec![
             ];
-            let post_unres: &[ExpUnresTuple] = &[
+            let post_unres: &[ExpUnres] = &[
             ];
-            run_5mode_transition("SW-M09", &pre_f, &post_f, &upd, &BTreeSet::new(), "da865865e6f2ae2471b6297728b54578", "39979568be30e1c26a55abbd90cb19a1", 33, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], FastDeltaOutcome::NotAttempted, FullMergeOutcome::Committed, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
+            run_5mode_transition("SW-M09", &pre_f, &post_f, &upd, &BTreeSet::new(), "da865865e6f2ae2471b6297728b54578", "39979568be30e1c26a55abbd90cb19a1", 33, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], FastDeltaOutcome::NotAttempted, FullMergeOutcome::Committed, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], &[], &[], &[], &pre_syms, &pre_edges, pre_unres, &post_syms, &post_edges, post_unres, &mut failures);
         }
-        // SW-M05: Two transitions (Step A + Step B) BOTH across all 5 modes
+        // SW-M05 (Step A add + Step B edit) & V2 File Removal Transition (mid -> pre deleting B.swift)
         {
             let mut f0 = BTreeMap::new();
             f0.insert("A.swift".to_string(), vec![102u8, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
@@ -1837,6 +2157,7 @@ mod sw_enabled {
             d_a.insert("B.swift".to_string(), vec![108u8, 101, 116, 32, 111, 116, 104, 101, 114, 32, 61, 32, 48, 10]);
             let mut d_b = BTreeMap::new();
             d_b.insert("A.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
+            let d_rem = BTreeSet::from(["B.swift".to_string()]);
             let m5_pre_syms = vec![
                 ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
                 ExpSym { canonical_key: "A.swift::openInternal#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "openInternal", kind: "function", full_sig: Some("func||()||Int|"), sig_hash: Some("97ab45e4164f4107"), is_module: false, is_ordinal: false },
@@ -1846,8 +2167,8 @@ mod sw_enabled {
             let m5_pre_edges = vec![
                 ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
             ];
-            let m5_pre_unres: &[ExpUnresTuple] = &[
-                ("A.swift", Some("A.swift::caller#function#97ab45e4164f4107"), 3, UnresolvedRefKind::Call, "openInternal", "UnsupportedBuildConfig", None),
+            let m5_pre_unres: &[ExpUnres] = &[
+                ExpUnres { file: "A.swift", enclosing_symbol: Some("A.swift::caller#function#97ab45e4164f4107"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "openInternal", tag: "UnsupportedBuildConfig", detail: Some("declaration lacks file-local private/fileprivate scope proof"), candidates: None },
             ];
             let m5_mid_syms = vec![
                 ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1860,8 +2181,8 @@ mod sw_enabled {
             let m5_mid_edges = vec![
                 ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
             ];
-            let m5_mid_unres: &[ExpUnresTuple] = &[
-                ("A.swift", Some("A.swift::caller#function#97ab45e4164f4107"), 3, UnresolvedRefKind::Call, "openInternal", "UnsupportedBuildConfig", None),
+            let m5_mid_unres: &[ExpUnres] = &[
+                ExpUnres { file: "A.swift", enclosing_symbol: Some("A.swift::caller#function#97ab45e4164f4107"), line: 3, kind: UnresolvedRefKind::Call, raw_target: "openInternal", tag: "UnsupportedBuildConfig", detail: Some("declaration lacks file-local private/fileprivate scope proof"), candidates: None },
             ];
             let m5_post_syms = vec![
                 ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", full_sig: None, sig_hash: None, is_module: true, is_ordinal: false },
@@ -1875,10 +2196,11 @@ mod sw_enabled {
                 ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::openInternal#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
                 ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
             ];
-            let m5_post_unres: &[ExpUnresTuple] = &[
+            let m5_post_unres: &[ExpUnres] = &[
             ];
-            run_5mode_transition("SW-M05/StepA", &f0, &f1, &d_a, &BTreeSet::new(), "0e0fd2922c54bd33ba9690de26ec69b9", "e1429c47ad4313eb13705fb41b066623", 1, &["B.swift"], &["A.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &[], &[], &[], &m5_pre_syms, &m5_pre_edges, m5_pre_unres, &m5_mid_syms, &m5_mid_edges, m5_mid_unres, &mut failures);
-            run_5mode_transition("SW-M05/StepB", &f1, &f2, &d_b, &BTreeSet::new(), "e1429c47ad4313eb13705fb41b066623", "aa768553fd31b0a3c32aa90b2bde6023", 1, &["A.swift"], &["B.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["A.swift"], &["A.swift"], &["A.swift"], &m5_mid_syms, &m5_mid_edges, m5_mid_unres, &m5_post_syms, &m5_post_edges, m5_post_unres, &mut failures);
+            run_5mode_transition("SW-M05/StepA", &f0, &f1, &d_a, &BTreeSet::new(), "0e0fd2922c54bd33ba9690de26ec69b9", "e1429c47ad4313eb13705fb41b066623", 1, &["B.swift"], &["A.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &[], &[], &[], &[], &["B.swift"], &[], &m5_pre_syms, &m5_pre_edges, m5_pre_unres, &m5_mid_syms, &m5_mid_edges, m5_mid_unres, &mut failures);
+            run_5mode_transition("SW-M05/StepB", &f1, &f2, &d_b, &BTreeSet::new(), "e1429c47ad4313eb13705fb41b066623", "aa768553fd31b0a3c32aa90b2bde6023", 1, &["A.swift"], &["B.swift"], FastDeltaOutcome::Committed, FullMergeOutcome::NotExecuted, &["A.swift"], &["A.swift"], &["A.swift"], &["A.swift"], &[], &[], &m5_mid_syms, &m5_mid_edges, m5_mid_unres, &m5_post_syms, &m5_post_edges, m5_post_unres, &mut failures);
+            run_5mode_transition("V2/FileRemoval", &f1, &f0, &BTreeMap::new(), &d_rem, "e1429c47ad4313eb13705fb41b066623", "0e0fd2922c54bd33ba9690de26ec69b9", 0, &[], &["A.swift"], FastDeltaOutcome::NotAttempted, FullMergeOutcome::Committed, &[], &[], &[], &[], &[], &["B.swift"], &m5_mid_syms, &m5_mid_edges, m5_mid_unres, &m5_pre_syms, &m5_pre_edges, m5_pre_unres, &mut failures);
         }
         // SW-M07: 9-state SwiftPhysicalInventory & dirty_sig lifecycle
         {
@@ -1985,12 +2307,14 @@ mod sw_enabled {
             let compat = IrCacheCompatKey::current_default_for_layout(&lay);
             let mut wm = BTreeMap::new(); wm.insert("Warm.swift".to_string(), wsrc);
             let wb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&wm, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            assert!(wb.graph().edges.is_empty());
+            assert!(wb.graph().unresolved_references.is_empty());
             IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb, 1, "8ab2b80b59cb4f811d64468dead647c4", IrCacheLimits::default()).unwrap();
             fs::remove_file(ws_dir.join("Warm.swift")).unwrap();
             reset_swift_thread_parse_stats();
             let (hopt, hout, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
             assert_eq!(hout, CacheLoadOutcome::Hit);
-            assert!(hopt.is_some());
+            assert_eq!(hopt.unwrap().graph(), wb.graph());
             assert_eq!(swift_thread_parse_stats().file_parse_calls, 0);
             let row = {
                 let mut lock = WorktreeCacheBuildLock::open(&lay).unwrap();
@@ -2016,7 +2340,7 @@ mod sw_enabled {
             assert!(h2.is_none());
             assert_eq!(o2, CacheLoadOutcome::CorruptReset);
         }
-        // RB-01..RB-04 Transactional Rollbacks (SW-C-R03 Sections 8 & 9)
+        // RB-01..RB-04 Transactional Rollbacks
         {
             let mut m8_pre: BTreeMap<String, Vec<u8>> = BTreeMap::new();
             m8_pre.insert("Prov.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 97, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10]);
@@ -2184,7 +2508,7 @@ mod sw_enabled {
             }
         }
 
-        assert!(failures.is_empty(), "SW-M01..M10/RB failures:\n{}", failures.join("\n"));
+        assert!(failures.is_empty(), "SW-M01..M11/RB failures:\n{}", failures.join("\n"));
     }
 
     #[test]
@@ -2192,7 +2516,7 @@ mod sw_enabled {
         let sw_scan = ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() };
         let s1 = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10];
         let s1_g2 = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 57, 57, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10];
-        // SW-PUB-01: full CSR node/edge/capability & generation transition verification
+        // SW-PUB-01: full CSR node/edge/capability & generation transition verification (S1-B erratum: 0 edges, 1 unresolved)
         {
             let tmp = TempDir::new().unwrap();
             let ws = tmp.path().join("ws1"); let gr = tmp.path().join("gr1");
@@ -2204,7 +2528,7 @@ mod sw_enabled {
             assert_eq!(m1.dirty_sig_hex, "669ba12e2a86e14cc648428e4997ea53");
             assert_eq!(m1.file_count, 1);
             assert_eq!(m1.node_count, 3);
-            assert_eq!(m1.edge_count, 1);
+            assert_eq!(m1.edge_count, 0);
             assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
             assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
             assert_eq!(r1.cache_stats.files_reparsed, 1);
@@ -2221,17 +2545,13 @@ mod sw_enabled {
             assert_eq!(o_cap.parse_status, "ok");
             assert_eq!(o_cap.symbol_resolution, "ast_v2_local");
             assert_eq!(o_cap.call_graph, "swift_ast_v2_same_file");
-            assert_eq!(o_cap.unresolved_references, 0);
+            assert_eq!(o_cap.unresolved_references, 1);
             for key in ["S1.swift::<module>#module", "S1.swift::run#function#97ab45e4164f4107", "S1.swift::inc#function#0ce84c48831de5a2"] {
                 assert!(owned.lookup_symbol(key).is_some(), "Owned missing {key}");
                 assert!(mmap.lookup_symbol(key).is_some(), "Mmap missing {key}");
             }
-            let o_run = owned.lookup_symbol("S1.swift::run#function#97ab45e4164f4107").unwrap();
-            let o_inc = owned.lookup_symbol("S1.swift::inc#function#0ce84c48831de5a2").unwrap();
-            assert_eq!(owned.outgoing_compact_edges(o_run.id).iter().filter(|e| e.target_node == o_inc.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == 2).count(), 1);
-            let m_run = mmap.lookup_symbol("S1.swift::run#function#97ab45e4164f4107").unwrap();
-            let m_inc = mmap.lookup_symbol("S1.swift::inc#function#0ce84c48831de5a2").unwrap();
-            assert_eq!(mmap.outgoing_compact_edges(m_run.id).iter().filter(|e| e.target_node == m_inc.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == 2).count(), 1);
+            assert_eq!(owned.edge_count(), 0);
+            assert_eq!(mmap.edge_count(), 0);
             assert_eq!(m1.payload_blake3, hex::encode(blake3::hash(&idx1[PREAMBLE_SIZE..]).as_bytes()));
             // Step 2: Warm Auto -> ReusedExisting
             let r2 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan).unwrap();
@@ -2269,7 +2589,7 @@ mod sw_enabled {
             assert_eq!(mt.dirty_sig_hex, "4aaa44b6064953e321be7e70340bb58a");
             assert_ne!(mc.dirty_sig_hex, mt.dirty_sig_hex);
         }
-        // SW-PUB-03 (Clarifications A & B + CORR-03 publish rebuild + CORR-06a UnsafePath + recovery)
+        // SW-PUB-03 (Clarifications A & B + CORR-03 publish rebuild + CORR-06a/b UnsafePath + recovery; S1-B erratum on rebuilt S1)
         {
             for case_id in ["CORR-01", "CORR-02a", "CORR-02b"] {
                 let tmp = TempDir::new().unwrap();
@@ -2298,11 +2618,15 @@ mod sw_enabled {
                 assert_eq!(rec.cache_stats.load_outcome, exp_load, "{case_id}");
                 assert_eq!(rec.cache_stats.reset_count, 1, "{case_id}");
                 assert_eq!(rec.cache_stats.files_reparsed, 1, "{case_id}");
+                let PublishOutcome::Published { manifest: rec_m, .. } = &rec.outcome else { panic!("{case_id} rebuild"); };
+                assert_eq!(rec_m.edge_count, 0);
+                let rec_mmap = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
+                assert_eq!(rec_mmap.file_capability("S1.swift").unwrap().unresolved_references, 1);
                 let hit = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
                 assert_eq!(hit.cache_stats.load_outcome, CacheLoadOutcome::Hit, "{case_id}");
                 assert_eq!(hit.cache_stats.files_reparsed, 0, "{case_id}");
             }
-            // CORR-03: publish-level cross-row SwiftPhysicalInventory tamper -> CorruptReset -> rebuild -> Hit
+            // CORR-03
             {
                 let tmp = TempDir::new().unwrap();
                 let ws_t = tmp.path().join("ws_t"); let gr_t = tmp.path().join("gr_t");
@@ -2373,12 +2697,10 @@ mod sw_enabled {
                 let open_err = unsafe { MmapCsrView::open_latest(&lay) };
                 assert!(matches!(open_err, Err(GraphOpenError::Storage(StorageError::UnsafePath(_)))));
                 fs::remove_file(&snap_p).unwrap();
-                // Symlink-removal recovery for CORR-06a:
                 let rec_snap = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
                 assert!(matches!(rec_snap.outcome, PublishOutcome::Published { generation_id: 2, .. }));
                 let mmap_ok = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
                 assert_eq!(mmap_ok.file_capability("S1.swift").unwrap().call_graph, "swift_ast_v2_same_file");
-                // CORR-06b: symlinked ir_cache.sqlite with ForceRecompute + CachePolicy::Enabled
                 fs::remove_file(&lay.ir_cache_file).unwrap();
                 let ext_db = tmp.path().join("ext.sqlite");
                 fs::write(&ext_db, b"").unwrap();
@@ -2392,7 +2714,7 @@ mod sw_enabled {
                 assert!(matches!(warm_ok.outcome, PublishOutcome::ReusedExisting { .. }));
             }
         }
-        // SW-PUB-04 (Kotlin + Swift coexistence: exact 10 nodes, 4 edges, 0 cross-lang edges, empty Swift deps/waiters)
+        // SW-PUB-04 (Kotlin + Swift coexistence; S1-B erratum: 10 nodes, 3 Kotlin edges, 0 Swift edges, 1 S1 unresolved)
         #[cfg(feature = "lang-kotlin")]
         {
             let tmp = TempDir::new().unwrap();
@@ -2410,7 +2732,7 @@ mod sw_enabled {
             assert_eq!(m4.dirty_sig_hex, "3fa09c834d30996a9b0da55dc970c5e5");
             assert_eq!(m4.file_count, 3);
             assert_eq!(m4.node_count, 10);
-            assert_eq!(m4.edge_count, 4);
+            assert_eq!(m4.edge_count, 3);
             assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
             assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
             let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
@@ -2421,14 +2743,15 @@ mod sw_enabled {
             assert_eq!(FileKind::from_rel_path("src/main/kotlin/app/Use.kt"), FileKind::Kotlin);
             assert_eq!(FileKind::from_rel_path("S1.swift"), FileKind::Swift);
             assert_eq!(mmap.file_capability("S1.swift").unwrap().language, "swift");
+            assert_eq!(mmap.file_capability("S1.swift").unwrap().unresolved_references, 1);
             assert_eq!(mmap.file_capability("src/main/kotlin/app/Prov.kt").unwrap().language, "kotlin");
             assert_eq!(owned.file_capability("S1.swift"), mmap.file_capability("S1.swift"));
             assert_eq!(owned.file_capability("src/main/kotlin/app/Prov.kt"), mmap.file_capability("src/main/kotlin/app/Prov.kt"));
             let wb4 = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
             assert_eq!(wb4.graph().nodes.len(), 10);
-            assert_eq!(wb4.graph().edges.len(), 4);
+            assert_eq!(wb4.graph().edges.len(), 3);
             assert_eq!(wb4.graph().edges.iter().filter(|e| e.provenance.site_file.ends_with(".kt")).count(), 3);
-            assert_eq!(wb4.graph().edges.iter().filter(|e| e.provenance.site_file.ends_with(".swift")).count(), 1);
+            assert_eq!(wb4.graph().edges.iter().filter(|e| e.provenance.site_file.ends_with(".swift")).count(), 0);
             assert_eq!(wb4.graph().edges.iter().filter(|e| wb4.graph().nodes.get(&e.src).unwrap().file_path.ends_with(".swift") != wb4.graph().nodes.get(&e.dst).unwrap().file_path.ends_with(".swift")).count(), 0);
             assert!(wb4.swift_partition_graph_for_test().unwrap().dependencies.forward_deps.is_empty());
             assert!(wb4.swift_partition_graph_for_test().unwrap().dependencies.unresolved_module_waiters.is_empty());
@@ -2436,7 +2759,7 @@ mod sw_enabled {
             assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
             assert_eq!(r2.cache_stats.files_reparsed, 0);
         }
-        // SW-PUB-05 (Mixed Swift + C .h isolation & C-only dirty sig preservation)
+        // SW-PUB-05 (Mixed Swift + C .h isolation & C-only dirty sig preservation; S1-B erratum: 2 C edges, 0 Swift edges, 1 S1 unresolved)
         #[cfg(feature = "lang-c")]
         {
             let tmp = TempDir::new().unwrap();
@@ -2463,14 +2786,16 @@ mod sw_enabled {
             assert_eq!(view.file_capability("api.h").unwrap().language, "c");
             assert_eq!(view.file_capability("main.c").unwrap().language, "c");
             assert_eq!(view.file_capability("S1.swift").unwrap().language, "swift");
+            assert_eq!(view.file_capability("S1.swift").unwrap().unresolved_references, 1);
             let idx = fs::read(lay.worktree_dir.join(&mm.snapshot_file)).unwrap();
             let owned = OwnedCsrView::from_bytes(&idx).unwrap();
             assert_eq!(FileKind::from_rel_path("api.h"), FileKind::CHeader);
             assert_eq!(FileKind::from_rel_path("main.c"), FileKind::C);
             assert_eq!(FileKind::from_rel_path("S1.swift"), FileKind::Swift);
-            assert_eq!(owned.edge_count(), 3);
+            assert_eq!(owned.edge_count(), 2);
             let wb_mix = WorkspaceGraphBuilder::build_full_from_dir(&ws_mix).unwrap();
-            assert_eq!(wb_mix.graph().edges.len(), 3);
+            assert_eq!(wb_mix.graph().edges.len(), 2);
+            assert_eq!(wb_mix.graph().edges.iter().filter(|e| !e.provenance.site_file.ends_with(".swift")).count(), 2);
             let swift_nodes_for_dot_h = wb_mix.graph().nodes.values().filter(|n| n.file_path.ends_with(".h") && n.ast_v2_fp.as_deref().is_some_and(|fp| fp.starts_with("ast-v2:swift:"))).count();
             assert_eq!(swift_nodes_for_dot_h, 0);
             let cross_lang_edges = wb_mix.graph().edges.iter().filter(|ge| {
@@ -2588,16 +2913,13 @@ mod sw_enabled {
             let m_dst = mmap.lookup_symbol(wit.dst_key).expect("mmap dst");
             assert_eq!(owned.outgoing_compact_edges(o_src.id).iter().filter(|e| e.target_node == o_dst.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == wit.site_line).count(), 1, "owned compact Calls {}", wit.lang);
             assert_eq!(mmap.outgoing_compact_edges(m_src.id).iter().filter(|e| e.target_node == m_dst.id.0 && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.source_line == wit.site_line).count(), 1, "mmap compact Calls {}", wit.lang);
-            // Descriptor-anchored warm ReusedExisting under exact witness scan mask
             let r2 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), scan_opts).unwrap();
             assert!(matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }), "{}", wit.lang);
             assert_eq!(r2.cache_stats.files_reparsed, 0, "{}", wit.lang);
-            // ForceRecompute warm Hit (0 reparses)
             let r3 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), scan_opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
             assert!(matches!(&r3.outcome, PublishOutcome::Published { generation_id: 2, manifest: m2 } if m2.dirty_sig_hex == m1.dirty_sig_hex && m2.node_count == m1.node_count && m2.edge_count == m1.edge_count && m2.file_count == m1.file_count), "{}", wit.lang);
             assert_eq!(r3.cache_stats.load_outcome, CacheLoadOutcome::Hit, "{}", wit.lang);
             assert_eq!(r3.cache_stats.files_reparsed, 0, "{}", wit.lang);
-            // Delete worktree on disk BEFORE SQLite hydration to prove 0 parses & verify hydrated graph semantics
             fs::remove_dir_all(&ws).unwrap();
             let compat = IrCacheCompatKey::current_for_worktree(&lay.worktree_id, wit.scan_mask, RESOLUTION_PROFILE_ID_V1);
             let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
@@ -2641,6 +2963,7 @@ mod sw_enabled {
                 }
             }
         }
+
         // Preserved C dirty signature witnesses under explicit LANG_MASK_C = 128
         {
             let tmp1 = TempDir::new().unwrap();

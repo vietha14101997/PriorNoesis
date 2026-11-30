@@ -84,6 +84,7 @@ pub struct SwiftParamSpec {
     pub norm_type: String,
     pub is_variadic: bool,
     pub has_default: bool,
+    pub has_unsupported_modifier: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +102,8 @@ pub struct SwiftLexicalBlock {
     pub owner_type_key: Option<String>,
     pub start_byte: usize,
     pub end_byte: usize,
+    pub in_callable_scope: bool,
+    pub unmodeled_binding_after_byte: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +171,8 @@ pub struct SwiftCallSite {
     pub line: u32,
     pub args: Vec<SwiftCallArg>,
     pub cfg_guarded: bool,
+    pub has_trailing_closure: bool,
+    pub has_unsupported_args: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +196,9 @@ pub struct SwiftSymbol {
     pub effective_file_local: bool,
     pub is_final_type: bool,
     pub is_generic: bool,
+    pub generic_param_names: Vec<String>,
+    pub enclosing_is_generic: bool,
+    pub has_unparsed_or_pack_params: bool,
     pub dispatch: Option<SwiftCallableDispatch>,
     pub params: Vec<SwiftParamSpec>,
     pub full_sig: Option<String>,
@@ -216,6 +224,8 @@ pub struct SwiftFileExtraction {
     pub file_has_unclosed_cfg: bool,
     pub imports: Vec<SwiftImport>,
     pub local_extension_targets: BTreeSet<String>,
+    pub typealias_names: BTreeSet<String>,
+    pub nested_type_names: BTreeSet<String>,
     pub inheritance_entries: Vec<SwiftInheritanceEntry>,
     pub symbols: Vec<SwiftSymbol>,
     pub blocks: Vec<SwiftLexicalBlock>,
@@ -245,6 +255,9 @@ struct PendingSymbol {
     effective_file_local: bool,
     is_final_type: bool,
     is_generic: bool,
+    generic_param_names: Vec<String>,
+    enclosing_is_generic: bool,
+    has_unparsed_or_pack_params: bool,
     dispatch: Option<SwiftCallableDispatch>,
     params: Vec<SwiftParamSpec>,
     has_parse_error: bool,
@@ -277,6 +290,8 @@ struct RawCallSite {
     line: u32,
     args: Vec<SwiftCallArg>,
     cfg_guarded: bool,
+    has_trailing_closure: bool,
+    has_unsupported_args: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +322,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             file_has_unclosed_cfg: false,
             imports: Vec::new(),
             local_extension_targets: BTreeSet::new(),
+            typealias_names: BTreeSet::new(),
+            nested_type_names: BTreeSet::new(),
             inheritance_entries: Vec::new(),
             symbols: Vec::new(),
             blocks: Vec::new(),
@@ -330,6 +347,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
                 file_has_unclosed_cfg: false,
                 imports: Vec::new(),
                 local_extension_targets: BTreeSet::new(),
+                typealias_names: BTreeSet::new(),
+                nested_type_names: BTreeSet::new(),
                 inheritance_entries: Vec::new(),
                 symbols: Vec::new(),
                 blocks: Vec::new(),
@@ -355,6 +374,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             file_has_unclosed_cfg: false,
             imports: Vec::new(),
             local_extension_targets: BTreeSet::new(),
+            typealias_names: BTreeSet::new(),
+            nested_type_names: BTreeSet::new(),
             inheritance_entries: Vec::new(),
             symbols: Vec::new(),
             blocks: Vec::new(),
@@ -377,6 +398,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             file_has_unclosed_cfg: false,
             imports: Vec::new(),
             local_extension_targets: BTreeSet::new(),
+            typealias_names: BTreeSet::new(),
+            nested_type_names: BTreeSet::new(),
             inheritance_entries: Vec::new(),
             symbols: Vec::new(),
             blocks: Vec::new(),
@@ -408,11 +431,15 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             owner_type_key: None,
             start_byte: 0,
             end_byte: bytes.len(),
+            in_callable_scope: false,
+            unmodeled_binding_after_byte: None,
         }],
         local_bindings: Vec::new(),
         pending: Vec::new(),
         imports: Vec::new(),
         local_extension_targets: BTreeSet::new(),
+        typealias_names: BTreeSet::new(),
+        nested_type_names: BTreeSet::new(),
         raw_inherits: Vec::new(),
         raw_calls: Vec::new(),
         cfg_depth: 0,
@@ -444,6 +471,9 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
         effective_file_local: false,
         is_final_type: false,
         is_generic: false,
+        generic_param_names: Vec::new(),
+        enclosing_is_generic: false,
+        has_unparsed_or_pack_params: false,
         dispatch: None,
         params: Vec::new(),
         has_parse_error: parse_error_count > 0 || root.has_error(),
@@ -453,7 +483,7 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
         fingerprint: ast_v2_fp.clone(),
     });
 
-    extract_source_children(root, 0, None, false, false, 0, &mut ctx);
+    extract_source_children(root, 0, None, false, false, false, 0, &mut ctx);
     if ctx.cfg_depth > 0 {
         ctx.unclosed_cfg = true;
     }
@@ -503,6 +533,9 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
                 effective_file_local: p.effective_file_local,
                 is_final_type: p.is_final_type,
                 is_generic: p.is_generic,
+                generic_param_names: p.generic_param_names,
+                enclosing_is_generic: p.enclosing_is_generic,
+                has_unparsed_or_pack_params: p.has_unparsed_or_pack_params,
                 dispatch: p.dispatch,
                 params: p.params,
                 full_sig: r.full_sig_stored.clone(),
@@ -551,6 +584,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
                 line: c.line,
                 args: c.args,
                 cfg_guarded: c.cfg_guarded,
+                has_trailing_closure: c.has_trailing_closure,
+                has_unsupported_args: c.has_unsupported_args,
             })
         })
         .collect();
@@ -567,6 +602,8 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
         file_has_unclosed_cfg: ctx.unclosed_cfg,
         imports: ctx.imports,
         local_extension_targets: ctx.local_extension_targets,
+        typealias_names: ctx.typealias_names,
+        nested_type_names: ctx.nested_type_names,
         inheritance_entries,
         symbols,
         blocks,
@@ -583,6 +620,8 @@ struct ExtractCtx<'a> {
     pending: Vec<PendingSymbol>,
     imports: Vec<SwiftImport>,
     local_extension_targets: BTreeSet<String>,
+    typealias_names: BTreeSet<String>,
+    nested_type_names: BTreeSet<String>,
     raw_inherits: Vec<RawInheritanceEntry>,
     raw_calls: Vec<RawCallSite>,
     cfg_depth: usize,
@@ -805,11 +844,54 @@ fn node_contains_directive(node: Node<'_>) -> bool {
     }
 }
 
+fn extract_type_parameter_names(node: Node<'_>, src: &[u8]) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if ch.kind() == "type_parameter" {
+            if let Some(nn) = ch.child_by_field_name("name") {
+                let raw = normalize_ws_compact(node_text(nn, src));
+                if !raw.is_empty() {
+                    names.insert(raw);
+                }
+            } else {
+                let mut tcur = ch.walk();
+                for sub in ch.children(&mut tcur) {
+                    if matches!(sub.kind(), "type_identifier" | "simple_identifier") {
+                        let raw = normalize_ws_compact(node_text(sub, src));
+                        if !raw.is_empty() {
+                            names.insert(raw);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+fn record_typealias_or_assoc_name(node: Node<'_>, ctx: &mut ExtractCtx<'_>) {
+    if node_has_error_or_missing(node) || node_contains_directive(node) {
+        count_directives_in_skipped(node, ctx);
+        return;
+    }
+    if let Some(nn) = node.child_by_field_name("name") {
+        let raw = normalize_ws_compact(node_text(nn, ctx.source));
+        let base = raw.split('<').next().unwrap_or(&raw).trim();
+        if !base.is_empty() {
+            ctx.typealias_names.insert(base.to_string());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_source_children<'a>(
     container_node: Node<'a>,
     parent_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     inside_callable: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
@@ -834,11 +916,15 @@ fn extract_source_children<'a>(
                     }
                 }
             }
+            "typealias_declaration" | "associatedtype_declaration" => {
+                record_typealias_or_assoc_name(child, ctx);
+            }
             "class_declaration" => {
                 extract_class_like_decl(
                     child,
                     parent_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     inside_callable,
                     block_id,
                     ctx,
@@ -849,6 +935,7 @@ fn extract_source_children<'a>(
                     child,
                     parent_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     inside_callable,
                     block_id,
                     ctx,
@@ -860,6 +947,7 @@ fn extract_source_children<'a>(
                     parent_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     inside_callable,
                     block_id,
                     ctx,
@@ -871,6 +959,7 @@ fn extract_source_children<'a>(
                     parent_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     block_id,
                     ctx,
                 );
@@ -881,6 +970,7 @@ fn extract_source_children<'a>(
                     parent_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     block_id,
                     ctx,
                 );
@@ -891,6 +981,7 @@ fn extract_source_children<'a>(
                     parent_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     inside_callable,
                     block_id,
                     ctx,
@@ -903,6 +994,7 @@ fn extract_source_children<'a>(
                         parent_temp_id,
                         owner_type_temp_id,
                         enclosing_is_file_local,
+                        enclosing_is_generic,
                         block_id,
                         ctx,
                     );
@@ -914,6 +1006,7 @@ fn extract_source_children<'a>(
                     parent_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     inside_callable,
                     block_id,
                     ctx,
@@ -926,6 +1019,7 @@ fn extract_source_children<'a>(
                         parent_temp_id,
                         owner_type_temp_id,
                         enclosing_is_file_local,
+                        enclosing_is_generic,
                         block_id,
                         ctx,
                     );
@@ -1062,10 +1156,12 @@ fn normalize_generics_text(raw: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_class_like_decl<'a>(
     node: Node<'a>,
     parent_temp_id: usize,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     inside_callable: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
@@ -1098,6 +1194,7 @@ fn extract_class_like_decl<'a>(
     let mut inherits: Vec<(String, u32)> = Vec::new();
     let mut where_text = String::new();
     let mut generics_text = String::new();
+    let mut generic_param_names = Vec::new();
     let mut body_node: Option<Node<'_>> = None;
 
     let mut cursor = node.walk();
@@ -1116,6 +1213,7 @@ fn extract_class_like_decl<'a>(
             }
             "type_parameters" => {
                 generics_text = normalize_generics_text(node_text(child, ctx.source));
+                generic_param_names = extract_type_parameter_names(child, ctx.source);
             }
             "class_body" | "enum_class_body" => {
                 body_node = Some(child);
@@ -1124,6 +1222,12 @@ fn extract_class_like_decl<'a>(
         }
     }
 
+    if !is_extension && (parent_temp_id != 0 || inside_callable) {
+        ctx.nested_type_names.insert(raw_name.clone());
+    }
+
+    let is_generic = !generics_text.is_empty();
+    let child_enclosing_is_generic = enclosing_is_generic || is_generic;
     let cfg_guarded = ctx.cfg_depth > 0;
     let fp = compute_swift_ast_v2_reusing(node, ctx.source, &mut ctx.hash_cursor, &mut ctx.hash_buf).ok();
 
@@ -1173,7 +1277,10 @@ fn extract_class_like_decl<'a>(
         visibility: vis,
         effective_file_local,
         is_final_type,
-        is_generic: !generics_text.is_empty(),
+        is_generic,
+        generic_param_names,
+        enclosing_is_generic,
+        has_unparsed_or_pack_params: false,
         dispatch: None,
         params: Vec::new(),
         has_parse_error: node.has_error(),
@@ -1204,12 +1311,15 @@ fn extract_class_like_decl<'a>(
             owner_type_key: Some(temp_id.to_string()),
             start_byte: body.start_byte(),
             end_byte: body.end_byte(),
+            in_callable_scope: false,
+            unmodeled_binding_after_byte: None,
         });
         extract_source_children(
             body,
             temp_id,
             Some(temp_id),
             effective_file_local,
+            child_enclosing_is_generic,
             inside_callable,
             child_block_id,
             ctx,
@@ -1221,6 +1331,7 @@ fn extract_protocol_decl<'a>(
     node: Node<'a>,
     parent_temp_id: usize,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     inside_callable: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
@@ -1236,6 +1347,9 @@ fn extract_protocol_decl<'a>(
     if raw_name.is_empty() {
         return;
     }
+    if parent_temp_id != 0 || inside_callable {
+        ctx.nested_type_names.insert(raw_name.clone());
+    }
     let mods = parse_decl_modifiers(node, ctx.source);
     let vis = mods.visibility.unwrap_or(SwiftVisibility::DefaultInternal);
     let effective_file_local = vis.is_file_local() || enclosing_is_file_local;
@@ -1243,6 +1357,8 @@ fn extract_protocol_decl<'a>(
     let fp = compute_swift_ast_v2_reusing(node, ctx.source, &mut ctx.hash_cursor, &mut ctx.hash_buf).ok();
 
     let mut inherits: Vec<(String, u32)> = Vec::new();
+    let mut generic_param_names = Vec::new();
+    let mut is_generic = false;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "inheritance_specifier" {
@@ -1250,6 +1366,16 @@ fn extract_protocol_decl<'a>(
                 let t = normalize_ws_compact(node_text(inh, ctx.source));
                 if !t.is_empty() {
                     inherits.push((t, child.start_position().row as u32 + 1));
+                }
+            }
+        } else if child.kind() == "type_parameters" {
+            is_generic = true;
+            generic_param_names = extract_type_parameter_names(child, ctx.source);
+        } else if child.kind() == "protocol_body" {
+            let mut pcur = child.walk();
+            for pch in child.children(&mut pcur) {
+                if pch.kind() == "associatedtype_declaration" || pch.kind() == "typealias_declaration" {
+                    record_typealias_or_assoc_name(pch, ctx);
                 }
             }
         }
@@ -1276,7 +1402,10 @@ fn extract_protocol_decl<'a>(
         visibility: vis,
         effective_file_local,
         is_final_type: false,
-        is_generic: false,
+        is_generic,
+        generic_param_names,
+        enclosing_is_generic,
+        has_unparsed_or_pack_params: false,
         dispatch: None,
         params: Vec::new(),
         has_parse_error: node.has_error(),
@@ -1330,13 +1459,43 @@ fn normalize_type_constraints(node: Node<'_>, src: &[u8]) -> String {
     normalize_ws_compact(stripped)
 }
 
-fn parse_parameter_node(node: Node<'_>, src: &[u8]) -> Option<SwiftParamSpec> {
+fn node_contains_any_kind(node: Node<'_>, kinds: &[&str]) -> bool {
+    let mut cursor = node.walk();
+    let mut depth = 0usize;
+    loop {
+        if kinds.contains(&cursor.node().kind()) {
+            return true;
+        }
+        if cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return false;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+        }
+    }
+}
+
+fn parse_parameter_node(
+    node: Node<'_>,
+    src: &[u8],
+    has_preceding_attr: bool,
+) -> (Option<SwiftParamSpec>, bool) {
     let mut external_label: Option<String> = None;
     let mut internal_name: Option<String> = None;
     let mut type_parts: Vec<String> = Vec::new();
     let mut saw_underscore = false;
     let mut saw_colon = false;
     let mut is_variadic = false;
+    let mut has_unsupported_modifier = has_preceding_attr;
+    let mut has_pack = node_contains_any_kind(node, &["type_pack_expansion", "value_parameter_pack", "type_parameter_pack"]);
 
     for idx in 0..node.child_count() {
         let Some(child) = node.child(idx) else {
@@ -1363,8 +1522,16 @@ fn parse_parameter_node(node: Node<'_>, src: &[u8]) -> Option<SwiftParamSpec> {
                     external_label = internal_name.take();
                 }
                 internal_name = Some(txt.to_string());
+            } else if matches!(kind, "parameter_modifiers" | "parameter_modifier") {
+                has_unsupported_modifier = true;
             }
         } else {
+            if matches!(kind, "parameter_modifiers" | "parameter_modifier" | "attribute") {
+                has_unsupported_modifier = true;
+            }
+            if matches!(kind, "type_pack_expansion" | "value_parameter_pack" | "type_parameter_pack") {
+                has_pack = true;
+            }
             let norm = normalize_ws_compact(txt);
             if !norm.is_empty() {
                 type_parts.push(norm);
@@ -1387,16 +1554,20 @@ fn parse_parameter_node(node: Node<'_>, src: &[u8]) -> Option<SwiftParamSpec> {
         ty_str.push_str("...");
     }
     if ty_str.is_empty() {
-        return None;
+        return (None, true);
     }
 
-    Some(SwiftParamSpec {
-        external_label: lbl,
-        internal_name,
-        norm_type: ty_str,
-        is_variadic,
-        has_default: false,
-    })
+    (
+        Some(SwiftParamSpec {
+            external_label: lbl,
+            internal_name,
+            norm_type: ty_str,
+            is_variadic,
+            has_default: false,
+            has_unsupported_modifier,
+        }),
+        has_pack,
+    )
 }
 
 fn format_param_tuple(params: &[SwiftParamSpec]) -> String {
@@ -1407,11 +1578,13 @@ fn format_param_tuple(params: &[SwiftParamSpec]) -> String {
     format!("({})", items.join(","))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_function_decl<'a>(
     node: Node<'a>,
     parent_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     inside_callable: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
@@ -1423,6 +1596,7 @@ fn extract_function_decl<'a>(
 
     let mut fn_name_node: Option<Node<'_>> = None;
     let mut generics_text = String::new();
+    let mut generic_param_names = Vec::new();
     let mut params: Vec<SwiftParamSpec> = Vec::new();
     let mut effects: Vec<String> = Vec::new();
     let mut return_type = String::new();
@@ -1430,6 +1604,8 @@ fn extract_function_decl<'a>(
     let mut body_node: Option<Node<'_>> = None;
     let mut saw_arrow = false;
     let mut saw_param_or_lparen = false;
+    let mut pending_param_attr = false;
+    let mut has_unparsed_or_pack_params = false;
 
     for idx in 0..node.child_count() {
         let Some(child) = node.child(idx) else {
@@ -1457,16 +1633,28 @@ fn extract_function_decl<'a>(
         }
         match k {
             "modifiers" => {}
+            "attribute" if saw_param_or_lparen && !saw_arrow => {
+                pending_param_attr = true;
+            }
             "simple_identifier" if fn_name_node.is_none() && !saw_param_or_lparen && !saw_arrow => {
                 fn_name_node = Some(child);
             }
             "type_parameters" => {
                 generics_text = normalize_generics_text(node_text(child, ctx.source));
+                generic_param_names = extract_type_parameter_names(child, ctx.source);
             }
             "parameter" => {
                 saw_param_or_lparen = true;
-                if let Some(p) = parse_parameter_node(child, ctx.source) {
+                let (parsed, unparsed_or_pack) =
+                    parse_parameter_node(child, ctx.source, pending_param_attr);
+                pending_param_attr = false;
+                if unparsed_or_pack {
+                    has_unparsed_or_pack_params = true;
+                }
+                if let Some(p) = parsed {
                     params.push(p);
+                } else {
+                    has_unparsed_or_pack_params = true;
                 }
             }
             "throws" | "throws_clause" => {
@@ -1525,6 +1713,8 @@ fn extract_function_decl<'a>(
     };
 
     let effective_file_local = vis.is_file_local() || enclosing_is_file_local;
+    let is_generic = !generics_text.is_empty();
+    let body_is_generic = enclosing_is_generic || is_generic;
     let params_tuple = format_param_tuple(&params);
     let eff_str = effects.join(" ");
     let full_sig = format!("func|{generics_text}|{params_tuple}|{eff_str}|{return_type}|{where_text}");
@@ -1556,7 +1746,10 @@ fn extract_function_decl<'a>(
         visibility: vis,
         effective_file_local,
         is_final_type: false,
-        is_generic: !generics_text.is_empty(),
+        is_generic,
+        generic_param_names,
+        enclosing_is_generic,
+        has_unparsed_or_pack_params,
         dispatch: Some(dispatch),
         params: params.clone(),
         has_parse_error: false,
@@ -1575,6 +1768,8 @@ fn extract_function_decl<'a>(
             owner_type_key: owner_type_temp_id.map(|t| t.to_string()),
             start_byte: body.start_byte(),
             end_byte: body.end_byte(),
+            in_callable_scope: true,
+            unmodeled_binding_after_byte: None,
         });
         for p in &params {
             if let Some(ref iname) = p.internal_name {
@@ -1592,6 +1787,7 @@ fn extract_function_decl<'a>(
             temp_id,
             owner_type_temp_id,
             effective_file_local,
+            body_is_generic,
             true,
             fn_block_id,
             ctx,
@@ -1599,11 +1795,13 @@ fn extract_function_decl<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_init_decl<'a>(
     node: Node<'a>,
     parent_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
 ) {
@@ -1619,11 +1817,15 @@ fn extract_init_decl<'a>(
 
     let mut failable_mark = "";
     let mut generics_text = String::new();
+    let mut generic_param_names = Vec::new();
     let mut params: Vec<SwiftParamSpec> = Vec::new();
     let mut effects: Vec<String> = Vec::new();
     let mut where_text = String::new();
     let mut body_node: Option<Node<'_>> = None;
     let mut init_name_span = (node.start_byte(), (node.start_byte() + 4).min(node.end_byte()));
+    let mut pending_param_attr = false;
+    let mut has_unparsed_or_pack_params = false;
+    let mut saw_lparen = false;
 
     for idx in 0..node.child_count() {
         let Some(child) = node.child(idx) else {
@@ -1640,6 +1842,7 @@ fn extract_init_decl<'a>(
         }
         if !child.is_named() {
             match txt {
+                "(" => saw_lparen = true,
                 "init" => init_name_span = (child.start_byte(), child.end_byte()),
                 "?" => failable_mark = "?",
                 "!" => failable_mark = "!",
@@ -1652,12 +1855,25 @@ fn extract_init_decl<'a>(
         }
         match k {
             "bang" => failable_mark = "!",
+            "attribute" if saw_lparen => {
+                pending_param_attr = true;
+            }
             "type_parameters" => {
                 generics_text = normalize_generics_text(node_text(child, ctx.source));
+                generic_param_names = extract_type_parameter_names(child, ctx.source);
             }
             "parameter" => {
-                if let Some(p) = parse_parameter_node(child, ctx.source) {
+                saw_lparen = true;
+                let (parsed, unparsed_or_pack) =
+                    parse_parameter_node(child, ctx.source, pending_param_attr);
+                pending_param_attr = false;
+                if unparsed_or_pack {
+                    has_unparsed_or_pack_params = true;
+                }
+                if let Some(p) = parsed {
                     params.push(p);
+                } else {
+                    has_unparsed_or_pack_params = true;
                 }
             }
             "throws" | "throws_clause" => {
@@ -1680,6 +1896,8 @@ fn extract_init_decl<'a>(
     let mods = parse_decl_modifiers(node, ctx.source);
     let vis = mods.visibility.unwrap_or(SwiftVisibility::DefaultInternal);
     let effective_file_local = vis.is_file_local() || enclosing_is_file_local;
+    let is_generic = !generics_text.is_empty();
+    let body_is_generic = enclosing_is_generic || is_generic;
     let params_tuple = format_param_tuple(&params);
     let eff_str = effects.join(" ");
     let full_sig = format!("init{failable_mark}|{generics_text}|{params_tuple}|{eff_str}||{where_text}");
@@ -1711,7 +1929,10 @@ fn extract_init_decl<'a>(
         visibility: vis,
         effective_file_local,
         is_final_type: false,
-        is_generic: !generics_text.is_empty(),
+        is_generic,
+        generic_param_names,
+        enclosing_is_generic,
+        has_unparsed_or_pack_params,
         dispatch: Some(SwiftCallableDispatch::Constructor),
         params: params.clone(),
         has_parse_error: false,
@@ -1730,6 +1951,8 @@ fn extract_init_decl<'a>(
             owner_type_key: owner_type_temp_id.map(|t| t.to_string()),
             start_byte: body.start_byte(),
             end_byte: body.end_byte(),
+            in_callable_scope: true,
+            unmodeled_binding_after_byte: None,
         });
         for p in &params {
             if let Some(ref iname) = p.internal_name {
@@ -1747,6 +1970,7 @@ fn extract_init_decl<'a>(
             temp_id,
             owner_type_temp_id,
             effective_file_local,
+            body_is_generic,
             true,
             fn_block_id,
             ctx,
@@ -1759,6 +1983,7 @@ fn extract_deinit_decl<'a>(
     parent_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
 ) {
@@ -1789,6 +2014,9 @@ fn extract_deinit_decl<'a>(
         effective_file_local: enclosing_is_file_local,
         is_final_type: false,
         is_generic: false,
+        generic_param_names: Vec::new(),
+        enclosing_is_generic,
+        has_unparsed_or_pack_params: false,
         dispatch: None,
         params: Vec::new(),
         has_parse_error: node.has_error(),
@@ -1799,11 +2027,77 @@ fn extract_deinit_decl<'a>(
     });
 }
 
+fn collect_pattern_bound_idents(
+    node: Node<'_>,
+    src: &[u8],
+    out_idents: &mut Vec<String>,
+) -> bool {
+    match node.kind() {
+        "wildcard_pattern" | "value_binding_pattern" | "type_annotation" => true,
+        "pattern" => {
+            let mut modeled = true;
+            for idx in 0..node.child_count() {
+                let Some(ch) = node.child(idx) else {
+                    continue;
+                };
+                if !ch.is_named() {
+                    continue;
+                }
+                let f = node.field_name_for_child(idx as u32);
+                if f == Some("bound_identifier") {
+                    let ident = node_text(ch, src).trim().to_string();
+                    if !ident.is_empty() && ident != "_" {
+                        out_idents.push(ident);
+                    }
+                    continue;
+                }
+                match ch.kind() {
+                    "value_binding_pattern" | "wildcard_pattern" | "type_annotation" => {}
+                    "simple_identifier" => {
+                        // Tuple element labels like `(x: a, y: b)` appear as a simple_identifier
+                        // immediately before `:`; check next sibling token.
+                        let is_tuple_label = node
+                            .child(idx + 1)
+                            .is_some_and(|nxt| !nxt.is_named() && node_text(nxt, src).trim() == ":");
+                        if !is_tuple_label {
+                            let ident = node_text(ch, src).trim().to_string();
+                            if !ident.is_empty() && ident != "_" {
+                                out_idents.push(ident);
+                            }
+                        }
+                    }
+                    "pattern" => {
+                        if !collect_pattern_bound_idents(ch, src, out_idents) {
+                            modeled = false;
+                        }
+                    }
+                    _ => {
+                        modeled = false;
+                    }
+                }
+            }
+            modeled
+        }
+        _ => false,
+    }
+}
+
+fn mark_unmodeled_binding(ctx: &mut ExtractCtx<'_>, block_id: usize, byte: usize) {
+    if let Some(blk) = ctx.blocks.get_mut(block_id) {
+        blk.unmodeled_binding_after_byte = Some(
+            blk.unmodeled_binding_after_byte
+                .map_or(byte, |prev| prev.min(byte)),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_property_decl<'a>(
     node: Node<'a>,
     parent_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     inside_callable: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
@@ -1812,8 +2106,70 @@ fn extract_property_decl<'a>(
         count_directives_in_skipped(node, ctx);
         return;
     }
+    if inside_callable {
+        let flush_pat = |pat: Node<'_>, decl_byte: usize, ctx: &mut ExtractCtx<'_>| {
+            let mut idents = Vec::new();
+            let modeled = collect_pattern_bound_idents(pat, ctx.source, &mut idents);
+            for ident in idents {
+                ctx.local_bindings.push(SwiftLocalBinding {
+                    block_id,
+                    name: ident,
+                    decl_start_byte: decl_byte,
+                });
+            }
+            if !modeled {
+                mark_unmodeled_binding(ctx, block_id, decl_byte);
+            }
+        };
+        let mut pending_pat: Option<Node<'_>> = None;
+        let mut saw_any_pat = false;
+        for idx in 0..node.child_count() {
+            let Some(child) = node.child(idx) else {
+                continue;
+            };
+            let f = node.field_name_for_child(idx as u32);
+            if f == Some("name") {
+                if let Some(prev) = pending_pat.take() {
+                    let prev_end = prev.end_byte();
+                    flush_pat(prev, prev_end, ctx);
+                }
+                saw_any_pat = true;
+                pending_pat = Some(child);
+            } else if f == Some("value")
+                || f == Some("computed_value")
+                || child.kind() == "computed_property"
+                || child.kind() == "willset_didset_block"
+            {
+                scan_callable_stmt_node(
+                    child,
+                    parent_temp_id,
+                    owner_type_temp_id,
+                    enclosing_is_file_local,
+                    enclosing_is_generic,
+                    block_id,
+                    ctx,
+                );
+                if let Some(prev) = pending_pat.take() {
+                    flush_pat(prev, child.end_byte(), ctx);
+                }
+            } else if !child.is_named() && node_text(child, ctx.source).trim() == "," {
+                if let Some(prev) = pending_pat.take() {
+                    let prev_end = prev.end_byte();
+                    flush_pat(prev, prev_end, ctx);
+                }
+            }
+        }
+        if let Some(prev) = pending_pat.take() {
+            let prev_end = prev.end_byte();
+            flush_pat(prev, prev_end, ctx);
+        }
+        if !saw_any_pat {
+            mark_unmodeled_binding(ctx, block_id, node.start_byte());
+        }
+        return;
+    }
+
     let mut name_node: Option<Node<'_>> = None;
-    let mut value_node: Option<Node<'_>> = None;
     for idx in 0..node.child_count() {
         let Some(child) = node.child(idx) else {
             continue;
@@ -1823,33 +2179,7 @@ fn extract_property_decl<'a>(
             if let Some(idn) = child.child_by_field_name("bound_identifier") {
                 name_node = Some(idn);
             }
-        } else if f == Some("value") {
-            value_node = Some(child);
         }
-    }
-
-    if inside_callable {
-        if let Some(nn) = name_node {
-            let ident = node_text(nn, ctx.source).trim().to_string();
-            if !ident.is_empty() && ident != "_" {
-                ctx.local_bindings.push(SwiftLocalBinding {
-                    block_id,
-                    name: ident,
-                    decl_start_byte: node.start_byte(),
-                });
-            }
-        }
-        if let Some(val) = value_node {
-            scan_callable_stmt_node(
-                val,
-                parent_temp_id,
-                owner_type_temp_id,
-                enclosing_is_file_local,
-                block_id,
-                ctx,
-            );
-        }
-        return;
     }
 
     let Some(nn) = name_node else {
@@ -1891,6 +2221,9 @@ fn extract_property_decl<'a>(
         effective_file_local: vis.is_file_local() || enclosing_is_file_local,
         is_final_type: false,
         is_generic: false,
+        generic_param_names: Vec::new(),
+        enclosing_is_generic,
+        has_unparsed_or_pack_params: false,
         dispatch: None,
         params: Vec::new(),
         has_parse_error: node.has_error(),
@@ -1906,6 +2239,7 @@ fn extract_enum_entries<'a>(
     parent_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
 ) {
@@ -1963,6 +2297,9 @@ fn extract_enum_entries<'a>(
             effective_file_local: enclosing_is_file_local,
             is_final_type: false,
             is_generic: false,
+            generic_param_names: Vec::new(),
+            enclosing_is_generic,
+            has_unparsed_or_pack_params: false,
             dispatch: None,
             params: Vec::new(),
             has_parse_error: false,
@@ -1998,11 +2335,204 @@ fn format_enum_payload(node: Node<'_>, src: &[u8]) -> String {
     format!("({})", items.join(","))
 }
 
+fn push_callable_child_block(
+    ctx: &mut ExtractCtx<'_>,
+    parent_block_id: usize,
+    owner_type_temp_id: Option<usize>,
+    start_byte: usize,
+    end_byte: usize,
+) -> usize {
+    let bid = ctx.blocks.len();
+    ctx.blocks.push(SwiftLexicalBlock {
+        id: bid,
+        parent_id: Some(parent_block_id),
+        owner_callable_key: None,
+        owner_type_key: owner_type_temp_id.map(|t| t.to_string()),
+        start_byte,
+        end_byte,
+        in_callable_scope: true,
+        unmodeled_binding_after_byte: None,
+    });
+    bid
+}
+
+fn collect_switch_pattern_bindings(
+    node: Node<'_>,
+    src: &[u8],
+    out_idents: &mut Vec<String>,
+) -> (bool, bool) {
+    // Returns (saw_binding_construct, all_modeled)
+    let mut saw_binding = false;
+    let mut all_modeled = true;
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        match cur.kind() {
+            "value_binding_pattern" => {
+                saw_binding = true;
+            }
+            "pattern" => {
+                for idx in 0..cur.child_count() {
+                    let Some(ch) = cur.child(idx) else {
+                        continue;
+                    };
+                    if cur.field_name_for_child(idx as u32) == Some("bound_identifier") {
+                        saw_binding = true;
+                        let id = node_text(ch, src).trim().to_string();
+                        if !id.is_empty() && id != "_" {
+                            out_idents.push(id);
+                        }
+                    } else if ch.kind() == "value_binding_pattern" {
+                        saw_binding = true;
+                    } else if ch.kind() == "pattern" {
+                        stack.push(ch);
+                    } else if matches!(ch.kind(), "wildcard_pattern" | "type_annotation")
+                        || !ch.is_named()
+                    {
+                    } else if ch.kind() == "type_casting_pattern" {
+                        saw_binding = true;
+                        all_modeled = false;
+                    } else {
+                        // Associated value or enum case sub-pattern: keep descending into child patterns if present
+                        if node_contains_any_kind(ch, &["value_binding_pattern", "pattern"]) {
+                            saw_binding = true;
+                            stack.push(ch);
+                        }
+                    }
+                }
+            }
+            "switch_pattern" => {
+                let mut kcur = cur.walk();
+                for ch in cur.children(&mut kcur) {
+                    if ch.is_named() {
+                        stack.push(ch);
+                    }
+                }
+            }
+            _ => {
+                if node_contains_any_kind(cur, &["value_binding_pattern", "pattern"]) {
+                    let mut kcur = cur.walk();
+                    for ch in cur.children(&mut kcur) {
+                        if ch.kind() == "value_binding_pattern" {
+                            saw_binding = true;
+                        } else if matches!(ch.kind(), "pattern" | "switch_pattern")
+                            || node_contains_any_kind(ch, &["value_binding_pattern", "pattern"])
+                        {
+                            stack.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (saw_binding, all_modeled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_condition_nodes_collecting<'a>(
+    cond_nodes: &[Node<'a>],
+    cond_fields: &[Option<&'static str>],
+    parent_temp_id: usize,
+    owner_type_temp_id: Option<usize>,
+    enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
+    outer_block_id: usize,
+    ctx: &mut ExtractCtx<'a>,
+) -> (Vec<String>, bool) {
+    let mut cond_scope_block = outer_block_id;
+    let mut all_bound_idents: Vec<String> = Vec::new();
+    let mut all_modeled = true;
+    let mut pending_binding_idents: Vec<String> = Vec::new();
+    let mut pending_modeled = true;
+    let mut saw_binding_in_item = false;
+
+    for (&ch, &fld) in cond_nodes.iter().zip(cond_fields.iter()) {
+        if !ch.is_named() {
+            let txt = node_text(ch, ctx.source).trim();
+            if txt == ","
+                && (saw_binding_in_item
+                    || !pending_bound_idents_empty(&pending_binding_idents)
+                    || !pending_modeled)
+            {
+                if cond_scope_block == outer_block_id {
+                        cond_scope_block = push_callable_child_block(
+                            ctx,
+                            outer_block_id,
+                            owner_type_temp_id,
+                            ch.start_byte(),
+                            ch.end_byte(),
+                        );
+                    }
+                    for id in pending_binding_idents.drain(..) {
+                        all_bound_idents.push(id.clone());
+                        ctx.local_bindings.push(SwiftLocalBinding {
+                            block_id: cond_scope_block,
+                            name: id,
+                            decl_start_byte: 0,
+                        });
+                    }
+                    if !pending_modeled {
+                        all_modeled = false;
+                        mark_unmodeled_binding(ctx, cond_scope_block, 0);
+                    }
+                    pending_modeled = true;
+                    saw_binding_in_item = false;
+            }
+            continue;
+        }
+        if fld == Some("bound_identifier") {
+            saw_binding_in_item = true;
+            let id = node_text(ch, ctx.source).trim().to_string();
+            if !id.is_empty() && id != "_" {
+                pending_binding_idents.push(id);
+            }
+            continue;
+        }
+        match ch.kind() {
+            "value_binding_pattern" => {
+                saw_binding_in_item = true;
+            }
+            "pattern" => {
+                saw_binding_in_item = true;
+                if !collect_pattern_bound_idents(ch, ctx.source, &mut pending_binding_idents) {
+                    pending_modeled = false;
+                }
+            }
+            "type_annotation" | "availability_condition" => {}
+            _ => {
+                // Evaluate RHS condition expression BEFORE the current binding enters scope,
+                // while still seeing earlier comma-separated condition bindings.
+                scan_callable_stmt_node(
+                    ch,
+                    parent_temp_id,
+                    owner_type_temp_id,
+                    enclosing_is_file_local,
+                    enclosing_is_generic,
+                    cond_scope_block,
+                    ctx,
+                );
+            }
+        }
+    }
+    if saw_binding_in_item || !pending_binding_idents.is_empty() || !pending_modeled {
+        all_bound_idents.extend(pending_binding_idents);
+        if !pending_modeled {
+            all_modeled = false;
+        }
+    }
+    (all_bound_idents, all_modeled)
+}
+
+fn pending_bound_idents_empty(v: &[String]) -> bool {
+    v.is_empty()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_callable_stmt_node<'a>(
     node: Node<'a>,
     enclosing_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
+    enclosing_is_generic: bool,
     block_id: usize,
     ctx: &mut ExtractCtx<'a>,
 ) {
@@ -2021,12 +2551,16 @@ fn scan_callable_stmt_node<'a>(
             update_directive_depth(node, ctx);
         }
         "ERROR" => {}
+        "typealias_declaration" | "associatedtype_declaration" => {
+            record_typealias_or_assoc_name(node, ctx);
+        }
         "function_declaration" => {
             extract_function_decl(
                 node,
                 enclosing_temp_id,
                 owner_type_temp_id,
                 enclosing_is_file_local,
+                enclosing_is_generic,
                 true,
                 block_id,
                 ctx,
@@ -2037,6 +2571,7 @@ fn scan_callable_stmt_node<'a>(
                 node,
                 enclosing_temp_id,
                 enclosing_is_file_local,
+                enclosing_is_generic,
                 true,
                 block_id,
                 ctx,
@@ -2047,6 +2582,7 @@ fn scan_callable_stmt_node<'a>(
                 node,
                 enclosing_temp_id,
                 enclosing_is_file_local,
+                enclosing_is_generic,
                 true,
                 block_id,
                 ctx,
@@ -2058,31 +2594,527 @@ fn scan_callable_stmt_node<'a>(
                 enclosing_temp_id,
                 owner_type_temp_id,
                 enclosing_is_file_local,
+                enclosing_is_generic,
                 true,
                 block_id,
                 ctx,
             );
         }
-        "lambda_literal" => {
-            let lam_block = ctx.blocks.len();
-            ctx.blocks.push(SwiftLexicalBlock {
-                id: lam_block,
-                parent_id: Some(block_id),
-                owner_callable_key: Some(enclosing_temp_id.to_string()),
-                owner_type_key: owner_type_temp_id.map(|t| t.to_string()),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-            });
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
+        "if_statement" => {
+            let mut cond_nodes = Vec::new();
+            let mut cond_fields = Vec::new();
+            let mut then_nodes = Vec::new();
+            let mut else_nodes = Vec::new();
+            let mut in_then = false;
+            let mut in_else = false;
+            for idx in 0..node.child_count() {
+                let Some(ch) = node.child(idx) else {
+                    continue;
+                };
+                if !in_else && (ch.kind() == "else" || node_text(ch, ctx.source).trim() == "else") {
+                    in_else = true;
+                    in_then = false;
+                    continue;
+                }
+                if !in_then && !in_else && !ch.is_named() && node_text(ch, ctx.source).trim() == "{" {
+                    in_then = true;
+                    continue;
+                }
+                if in_else {
+                    else_nodes.push(ch);
+                } else if in_then {
+                    then_nodes.push(ch);
+                } else {
+                    cond_nodes.push(ch);
+                    cond_fields.push(node.field_name_for_child(idx as u32));
+                }
+            }
+            let (bound, modeled) = scan_condition_nodes_collecting(
+                &cond_nodes,
+                &cond_fields,
+                enclosing_temp_id,
+                owner_type_temp_id,
+                enclosing_is_file_local,
+                enclosing_is_generic,
+                block_id,
+                ctx,
+            );
+            let then_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            for id in bound {
+                ctx.local_bindings.push(SwiftLocalBinding {
+                    block_id: then_blk,
+                    name: id,
+                    decl_start_byte: node.start_byte(),
+                });
+            }
+            if !modeled {
+                mark_unmodeled_binding(ctx, then_blk, node.start_byte());
+            }
+            for ch in then_nodes {
                 scan_callable_stmt_node(
                     ch,
                     enclosing_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
-                    lam_block,
+                    enclosing_is_generic,
+                    then_blk,
                     ctx,
                 );
+            }
+            if !else_nodes.is_empty() {
+                let else_blk = push_callable_child_block(
+                    ctx,
+                    block_id,
+                    owner_type_temp_id,
+                    node.start_byte(),
+                    node.end_byte(),
+                );
+                for ch in else_nodes {
+                    scan_callable_stmt_node(
+                        ch,
+                        enclosing_temp_id,
+                        owner_type_temp_id,
+                        enclosing_is_file_local,
+                        enclosing_is_generic,
+                        else_blk,
+                        ctx,
+                    );
+                }
+            }
+        }
+        "guard_statement" => {
+            let mut cond_nodes = Vec::new();
+            let mut cond_fields = Vec::new();
+            let mut else_nodes = Vec::new();
+            let mut in_else = false;
+            for idx in 0..node.child_count() {
+                let Some(ch) = node.child(idx) else {
+                    continue;
+                };
+                if !in_else && (ch.kind() == "else" || node_text(ch, ctx.source).trim() == "else") {
+                    in_else = true;
+                    continue;
+                }
+                if in_else {
+                    else_nodes.push(ch);
+                } else {
+                    cond_nodes.push(ch);
+                    cond_fields.push(node.field_name_for_child(idx as u32));
+                }
+            }
+            let (bound, modeled) = scan_condition_nodes_collecting(
+                &cond_nodes,
+                &cond_fields,
+                enclosing_temp_id,
+                owner_type_temp_id,
+                enclosing_is_file_local,
+                enclosing_is_generic,
+                block_id,
+                ctx,
+            );
+            // Else branch MUST NOT see guard-let bindings
+            let else_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            for ch in else_nodes {
+                scan_callable_stmt_node(
+                    ch,
+                    enclosing_temp_id,
+                    owner_type_temp_id,
+                    enclosing_is_file_local,
+                    enclosing_is_generic,
+                    else_blk,
+                    ctx,
+                );
+            }
+            // Enclosing block sees guard-let bindings strictly AFTER guard_statement ends
+            for id in bound {
+                ctx.local_bindings.push(SwiftLocalBinding {
+                    block_id,
+                    name: id,
+                    decl_start_byte: node.end_byte(),
+                });
+            }
+            if !modeled {
+                mark_unmodeled_binding(ctx, block_id, node.end_byte());
+            }
+        }
+        "while_statement" => {
+            let mut cond_nodes = Vec::new();
+            let mut cond_fields = Vec::new();
+            let mut body_nodes = Vec::new();
+            let mut in_body = false;
+            for idx in 0..node.child_count() {
+                let Some(ch) = node.child(idx) else {
+                    continue;
+                };
+                if !in_body && !ch.is_named() && node_text(ch, ctx.source).trim() == "{" {
+                    in_body = true;
+                    continue;
+                }
+                if in_body {
+                    body_nodes.push(ch);
+                } else {
+                    cond_nodes.push(ch);
+                    cond_fields.push(node.field_name_for_child(idx as u32));
+                }
+            }
+            let (bound, modeled) = scan_condition_nodes_collecting(
+                &cond_nodes,
+                &cond_fields,
+                enclosing_temp_id,
+                owner_type_temp_id,
+                enclosing_is_file_local,
+                enclosing_is_generic,
+                block_id,
+                ctx,
+            );
+            let loop_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            for id in bound {
+                ctx.local_bindings.push(SwiftLocalBinding {
+                    block_id: loop_blk,
+                    name: id,
+                    decl_start_byte: node.start_byte(),
+                });
+            }
+            if !modeled {
+                mark_unmodeled_binding(ctx, loop_blk, node.start_byte());
+            }
+            for ch in body_nodes {
+                scan_callable_stmt_node(
+                    ch,
+                    enclosing_temp_id,
+                    owner_type_temp_id,
+                    enclosing_is_file_local,
+                    enclosing_is_generic,
+                    loop_blk,
+                    ctx,
+                );
+            }
+        }
+        "repeat_while_statement" => {
+            let body_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.kind() == "statements" {
+                    scan_callable_stmt_node(
+                        ch,
+                        enclosing_temp_id,
+                        owner_type_temp_id,
+                        enclosing_is_file_local,
+                        enclosing_is_generic,
+                        body_blk,
+                        ctx,
+                    );
+                } else {
+                    scan_callable_stmt_node(
+                        ch,
+                        enclosing_temp_id,
+                        owner_type_temp_id,
+                        enclosing_is_file_local,
+                        enclosing_is_generic,
+                        block_id,
+                        ctx,
+                    );
+                }
+            }
+        }
+        "for_statement" => {
+            let mut item_pat: Option<Node<'_>> = None;
+            let mut body_nodes = Vec::new();
+            for idx in 0..node.child_count() {
+                let Some(ch) = node.child(idx) else {
+                    continue;
+                };
+                match node.field_name_for_child(idx as u32) {
+                    Some("collection") => {
+                        scan_callable_stmt_node(
+                            ch,
+                            enclosing_temp_id,
+                            owner_type_temp_id,
+                            enclosing_is_file_local,
+                            enclosing_is_generic,
+                            block_id,
+                            ctx,
+                        );
+                    }
+                    Some("item") => {
+                        item_pat = Some(ch);
+                    }
+                    _ => {
+                        if matches!(ch.kind(), "statements" | "where_clause") {
+                            body_nodes.push(ch);
+                        }
+                    }
+                }
+            }
+            let for_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            if let Some(pat) = item_pat {
+                let mut idents = Vec::new();
+                let modeled = collect_pattern_bound_idents(pat, ctx.source, &mut idents);
+                for id in idents {
+                    ctx.local_bindings.push(SwiftLocalBinding {
+                        block_id: for_blk,
+                        name: id,
+                        decl_start_byte: node.start_byte(),
+                    });
+                }
+                if !modeled {
+                    mark_unmodeled_binding(ctx, for_blk, node.start_byte());
+                }
+            } else {
+                mark_unmodeled_binding(ctx, for_blk, node.start_byte());
+            }
+            for ch in body_nodes {
+                scan_callable_stmt_node(
+                    ch,
+                    enclosing_temp_id,
+                    owner_type_temp_id,
+                    enclosing_is_file_local,
+                    enclosing_is_generic,
+                    for_blk,
+                    ctx,
+                );
+            }
+        }
+        "do_statement" => {
+            let do_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.kind() == "catch_block" {
+                    scan_callable_stmt_node(
+                        ch,
+                        enclosing_temp_id,
+                        owner_type_temp_id,
+                        enclosing_is_file_local,
+                        enclosing_is_generic,
+                        block_id,
+                        ctx,
+                    );
+                } else {
+                    scan_callable_stmt_node(
+                        ch,
+                        enclosing_temp_id,
+                        owner_type_temp_id,
+                        enclosing_is_file_local,
+                        enclosing_is_generic,
+                        do_blk,
+                        ctx,
+                    );
+                }
+            }
+        }
+        "catch_block" => {
+            let catch_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            if let Some(err_pat) = node.child_by_field_name("error") {
+                let mut idents = Vec::new();
+                let modeled = collect_pattern_bound_idents(err_pat, ctx.source, &mut idents);
+                for id in idents {
+                    ctx.local_bindings.push(SwiftLocalBinding {
+                        block_id: catch_blk,
+                        name: id,
+                        decl_start_byte: node.start_byte(),
+                    });
+                }
+                if !modeled {
+                    mark_unmodeled_binding(ctx, catch_blk, node.start_byte());
+                }
+            } else {
+                // Implicit Swift `error` constant inside catch block without pattern
+                ctx.local_bindings.push(SwiftLocalBinding {
+                    block_id: catch_blk,
+                    name: "error".to_string(),
+                    decl_start_byte: node.start_byte(),
+                });
+            }
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if node.child_by_field_name("error").is_some_and(|e| e.id() == ch.id()) {
+                    continue;
+                }
+                scan_callable_stmt_node(
+                    ch,
+                    enclosing_temp_id,
+                    owner_type_temp_id,
+                    enclosing_is_file_local,
+                    enclosing_is_generic,
+                    catch_blk,
+                    ctx,
+                );
+            }
+        }
+        "switch_entry" => {
+            let case_blk = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            let mut saw_colon = false;
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if !saw_colon && !ch.is_named() && node_text(ch, ctx.source).trim() == ":" {
+                    saw_colon = true;
+                    continue;
+                }
+                if ch.kind() == "switch_pattern" {
+                    let mut idents = Vec::new();
+                    let (saw_b, modeled) = collect_switch_pattern_bindings(ch, ctx.source, &mut idents);
+                    for id in idents {
+                        ctx.local_bindings.push(SwiftLocalBinding {
+                            block_id: case_blk,
+                            name: id,
+                            decl_start_byte: node.start_byte(),
+                        });
+                    }
+                    if saw_b && !modeled {
+                        mark_unmodeled_binding(ctx, case_blk, node.start_byte());
+                    }
+                } else {
+                    scan_callable_stmt_node(
+                        ch,
+                        enclosing_temp_id,
+                        owner_type_temp_id,
+                        enclosing_is_file_local,
+                        enclosing_is_generic,
+                        case_blk,
+                        ctx,
+                    );
+                }
+            }
+        }
+        "lambda_literal" => {
+            let lam_block = push_callable_child_block(
+                ctx,
+                block_id,
+                owner_type_temp_id,
+                node.start_byte(),
+                node.end_byte(),
+            );
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                match ch.kind() {
+                    "capture_list" => {
+                        let mut ccur = ch.walk();
+                        for item in ch.children(&mut ccur) {
+                            if item.kind() != "capture_list_item" {
+                                continue;
+                            }
+                            if let Some(val) = item.child_by_field_name("value") {
+                                scan_callable_stmt_node(
+                                    val,
+                                    enclosing_temp_id,
+                                    owner_type_temp_id,
+                                    enclosing_is_file_local,
+                                    enclosing_is_generic,
+                                    block_id,
+                                    ctx,
+                                );
+                            }
+                            if let Some(name_n) = item.child_by_field_name("name") {
+                                let nm = node_text(name_n, ctx.source).trim().to_string();
+                                if name_n.kind() == "simple_identifier" && !nm.is_empty() && nm != "_" {
+                                    ctx.local_bindings.push(SwiftLocalBinding {
+                                        block_id: lam_block,
+                                        name: nm,
+                                        decl_start_byte: node.start_byte(),
+                                    });
+                                } else if name_n.kind() == "self_expression" {
+                                    let has_own = item
+                                        .children(&mut item.walk())
+                                        .any(|sub| sub.kind() == "ownership_modifier");
+                                    if has_own {
+                                        ctx.local_bindings.push(SwiftLocalBinding {
+                                            block_id: lam_block,
+                                            name: "self".to_string(),
+                                            decl_start_byte: node.start_byte(),
+                                        });
+                                    }
+                                }
+                            } else {
+                                mark_unmodeled_binding(ctx, lam_block, node.start_byte());
+                            }
+                        }
+                    }
+                    "lambda_function_type" => {
+                        let mut stack = vec![ch];
+                        while let Some(cur_l) = stack.pop() {
+                            if cur_l.kind() == "lambda_parameter" {
+                                if let Some(pn) = cur_l.child_by_field_name("name") {
+                                    let nm = node_text(pn, ctx.source).trim().to_string();
+                                    if pn.kind() == "simple_identifier" && !nm.is_empty() && nm != "_" {
+                                        ctx.local_bindings.push(SwiftLocalBinding {
+                                            block_id: lam_block,
+                                            name: nm,
+                                            decl_start_byte: node.start_byte(),
+                                        });
+                                    } else {
+                                        mark_unmodeled_binding(ctx, lam_block, node.start_byte());
+                                    }
+                                }
+                            } else {
+                                let mut lcur = cur_l.walk();
+                                for sub in cur_l.children(&mut lcur) {
+                                    if sub.is_named() {
+                                        stack.push(sub);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        scan_callable_stmt_node(
+                            ch,
+                            enclosing_temp_id,
+                            owner_type_temp_id,
+                            enclosing_is_file_local,
+                            enclosing_is_generic,
+                            lam_block,
+                            ctx,
+                        );
+                    }
+                }
             }
         }
         "call_expression" => {
@@ -2094,6 +3126,7 @@ fn scan_callable_stmt_node<'a>(
                     enclosing_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     block_id,
                     ctx,
                 );
@@ -2107,6 +3140,7 @@ fn scan_callable_stmt_node<'a>(
                     enclosing_temp_id,
                     owner_type_temp_id,
                     enclosing_is_file_local,
+                    enclosing_is_generic,
                     block_id,
                     ctx,
                 );
@@ -2156,9 +3190,9 @@ fn record_call_expression(
             break;
         }
     }
-    let args = suffix_node
+    let (args, has_trailing_closure, has_unsupported_args) = suffix_node
         .map(|s| parse_call_arguments(s, ctx.source))
-        .unwrap_or_default();
+        .unwrap_or((Vec::new(), false, false));
 
     let (form, raw_target) = match callee.kind() {
         "simple_identifier" => {
@@ -2245,18 +3279,33 @@ fn record_call_expression(
         line: node.start_position().row as u32 + 1,
         args,
         cfg_guarded: ctx.cfg_depth > 0,
+        has_trailing_closure,
+        has_unsupported_args,
     });
 }
 
-fn parse_call_arguments(suffix_node: Node<'_>, src: &[u8]) -> Vec<SwiftCallArg> {
+fn parse_call_arguments(suffix_node: Node<'_>, src: &[u8]) -> (Vec<SwiftCallArg>, bool, bool) {
     let mut out = Vec::new();
+    let mut has_trailing_closure = false;
+    let mut has_unsupported_args = false;
     let mut cur = suffix_node.walk();
     for ch in suffix_node.children(&mut cur) {
+        if ch.kind() == "lambda_literal" {
+            has_trailing_closure = true;
+            continue;
+        }
+        if ch.kind() == "ERROR" || ch.is_missing() {
+            has_unsupported_args = true;
+            continue;
+        }
         if ch.kind() == "value_arguments" {
             let mut acur = ch.walk();
             for arg_node in ch.children(&mut acur) {
                 if arg_node.kind() != "value_argument" {
                     continue;
+                }
+                if arg_node.has_error() || arg_node.is_missing() {
+                    has_unsupported_args = true;
                 }
                 let mut label: Option<String> = None;
                 let mut val_node: Option<Node<'_>> = None;
@@ -2273,9 +3322,15 @@ fn parse_call_arguments(suffix_node: Node<'_>, src: &[u8]) -> Vec<SwiftCallArg> 
                         }
                         Some("value") => {
                             val_node = Some(part);
+                            if part.kind() == "value_pack_expansion" {
+                                has_unsupported_args = true;
+                            }
                         }
                         _ => {}
                     }
+                }
+                if val_node.is_none() {
+                    has_unsupported_args = true;
                 }
                 let kind = val_node
                     .map(|v| classify_arg_expr(v, src))
@@ -2284,7 +3339,7 @@ fn parse_call_arguments(suffix_node: Node<'_>, src: &[u8]) -> Vec<SwiftCallArg> 
             }
         }
     }
-    out
+    (out, has_trailing_closure, has_unsupported_args)
 }
 
 fn classify_arg_expr(v: Node<'_>, src: &[u8]) -> SwiftArgKind {
