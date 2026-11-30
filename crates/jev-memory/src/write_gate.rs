@@ -9,7 +9,7 @@ use jev_symbol::{
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -300,6 +300,36 @@ pub fn has_polarity_conflict(a: &str, b: &str) -> bool {
     (inter / union) >= 0.50
 }
 
+fn anchor_corroboration_sig(anchors: &[MemoryAnchor]) -> HashSet<(String, String, Option<String>)> {
+    anchors
+        .iter()
+        .map(|a| {
+            let id_key = a
+                .canonical_key
+                .clone()
+                .unwrap_or_else(|| clean_symbol_name(a.symbol_name.as_deref()));
+            let eff_fp = a.fp_v2_ast.clone().or_else(|| a.fp_v1_legacy.clone());
+            (a.file_path.clone(), id_key, eff_fp)
+        })
+        .collect()
+}
+
+fn scope_and_anchor_sig_compatible(
+    existing: &MemoryShard,
+    built_anchors: &[MemoryAnchor],
+    eff_scope: ShardScope,
+) -> bool {
+    if existing.scope != eff_scope {
+        return false;
+    }
+    if eff_scope == ShardScope::RevisionBound {
+        let ex_sig = anchor_corroboration_sig(&existing.anchors);
+        let new_sig = anchor_corroboration_sig(built_anchors);
+        return !ex_sig.is_empty() && ex_sig == new_sig;
+    }
+    built_anchors.is_empty() && existing.anchors.is_empty()
+}
+
 pub fn anchors_compatible_for_corroboration(
     existing: &MemoryShard,
     built_anchors: &[MemoryAnchor],
@@ -307,45 +337,70 @@ pub fn anchors_compatible_for_corroboration(
     repo_root: &Path,
     source_commit: Option<&str>,
 ) -> bool {
-    if existing.scope != eff_scope {
+    if !scope_and_anchor_sig_compatible(existing, built_anchors, eff_scope) {
         return false;
     }
     if eff_scope == ShardScope::RevisionBound {
-        let ex_sig: HashSet<(String, String, Option<String>)> = existing
-            .anchors
-            .iter()
-            .map(|a| {
-                let id_key = a
-                    .canonical_key
-                    .clone()
-                    .unwrap_or_else(|| clean_symbol_name(a.symbol_name.as_deref()));
-                let eff_fp = a.fp_v2_ast.clone().or_else(|| a.fp_v1_legacy.clone());
-                (a.file_path.clone(), id_key, eff_fp)
-            })
-            .collect();
-        let new_sig: HashSet<(String, String, Option<String>)> = built_anchors
-            .iter()
-            .map(|a| {
-                let id_key = a
-                    .canonical_key
-                    .clone()
-                    .unwrap_or_else(|| clean_symbol_name(a.symbol_name.as_deref()));
-                let eff_fp = a.fp_v2_ast.clone().or_else(|| a.fp_v1_legacy.clone());
-                (a.file_path.clone(), id_key, eff_fp)
-            })
-            .collect();
-        if ex_sig.is_empty() || ex_sig != new_sig {
-            return false;
-        }
         if let Some(sc) = source_commit {
             let Some(ref ex_c) = existing.source_commit else {
                 return false;
             };
             return check_git_ancestry(repo_root, ex_c, sc) == AncestryStatus::Ancestor;
         }
-        return true;
     }
-    built_anchors.is_empty() && existing.anchors.is_empty()
+    true
+}
+
+/// Phase-A helper: evaluates corroboration eligibility while populating a lock-free per-request
+/// `ancestry_cache` (keyed by existing shard's `source_commit`, since `repo_root` & `source_commit`
+/// are fixed for the request). Runs strictly OUTSIDE any SQLite transaction.
+pub(crate) fn anchors_compatible_with_ancestry_cache(
+    existing: &MemoryShard,
+    built_anchors: &[MemoryAnchor],
+    eff_scope: ShardScope,
+    repo_root: &Path,
+    source_commit: Option<&str>,
+    ancestry_cache: &mut HashMap<String, bool>,
+) -> bool {
+    if !scope_and_anchor_sig_compatible(existing, built_anchors, eff_scope) {
+        return false;
+    }
+    if eff_scope == ShardScope::RevisionBound {
+        if let Some(sc) = source_commit {
+            let Some(ref ex_c) = existing.source_commit else {
+                return false;
+            };
+            if let Some(&cached) = ancestry_cache.get(ex_c) {
+                return cached;
+            }
+            let is_anc = check_git_ancestry(repo_root, ex_c, sc) == AncestryStatus::Ancestor;
+            ancestry_cache.insert(ex_c.clone(), is_anc);
+            return is_anc;
+        }
+    }
+    true
+}
+
+/// Pure in-memory corroboration eligibility check for bounded in-tx local reevaluation:
+/// NEVER spawns `git` or performs I/O. Returns `None` if an uncached `check_git_ancestry`
+/// check is required so the caller can fail closed (drop tx and retry outside DB locks).
+pub(crate) fn anchors_compatible_without_git(
+    existing: &MemoryShard,
+    built_anchors: &[MemoryAnchor],
+    eff_scope: ShardScope,
+    source_commit: Option<&str>,
+    ancestry_cache: &HashMap<String, bool>,
+) -> Option<bool> {
+    if !scope_and_anchor_sig_compatible(existing, built_anchors, eff_scope) {
+        return Some(false);
+    }
+    if eff_scope == ShardScope::RevisionBound && source_commit.is_some() {
+        let Some(ref ex_c) = existing.source_commit else {
+            return Some(false);
+        };
+        return ancestry_cache.get(ex_c).copied();
+    }
+    Some(true)
 }
 
 #[derive(Debug, Clone)]
@@ -544,4 +599,77 @@ pub fn evaluate_supersedes_and_duplicates(
         semantic_verified: true,
         jev_calls: 1,
     }
+}
+
+/// Pure in-memory bounded reevaluation for `backend.is_none()` inside `BEGIN IMMEDIATE` on
+/// revision mismatch (ADR-005 compliant: zero backend/network/subprocess/Git calls).
+/// Matches `evaluate_supersedes_and_duplicates(..., backend: None, ...)` behavior identically,
+/// returning `None` if an uncached Git ancestry check is required for an exact duplicate candidate.
+pub(crate) fn evaluate_local_only_in_tx(
+    statement: &str,
+    candidate_existing: &[MemoryShard],
+    built_anchors: &[MemoryAnchor],
+    eff_scope: ShardScope,
+    source_commit: Option<&str>,
+    ancestry_cache: &HashMap<String, bool>,
+) -> Option<SemanticEvaluation> {
+    if candidate_existing.is_empty() {
+        return Some(SemanticEvaluation {
+            dup_id: None,
+            sup_ids: Vec::new(),
+            conflict_ids: Vec::new(),
+            rejected_non_durable: false,
+            semantic_verified: false,
+            jev_calls: 0,
+        });
+    }
+
+    let exact_new: String = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm_new = exact_new.to_ascii_lowercase();
+
+    for ex in candidate_existing {
+        let exact_ex: String = ex.statement.split_whitespace().collect::<Vec<_>>().join(" ");
+        if exact_new == exact_ex {
+            let compat = anchors_compatible_without_git(
+                ex,
+                built_anchors,
+                eff_scope,
+                source_commit,
+                ancestry_cache,
+            )?;
+            if compat {
+                return Some(SemanticEvaluation {
+                    dup_id: Some(ex.id.clone()),
+                    sup_ids: Vec::new(),
+                    conflict_ids: Vec::new(),
+                    rejected_non_durable: false,
+                    semantic_verified: true,
+                    jev_calls: 0,
+                });
+            }
+        }
+    }
+
+    let mut ranked: Vec<&MemoryShard> = candidate_existing.iter().collect();
+    ranked.sort_by(|a, b| {
+        let ja = jaccard(&norm_new, &a.statement.to_ascii_lowercase());
+        let jb = jaccard(&norm_new, &b.statement.to_ascii_lowercase());
+        jb.partial_cmp(&ja).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ranked.truncate(8);
+
+    let local_conflicts: Vec<String> = ranked
+        .iter()
+        .filter(|ex| has_polarity_conflict(&norm_new, &ex.statement.to_ascii_lowercase()))
+        .map(|ex| ex.id.clone())
+        .collect();
+
+    Some(SemanticEvaluation {
+        dup_id: None,
+        sup_ids: Vec::new(),
+        conflict_ids: local_conflicts,
+        rejected_non_durable: false,
+        semantic_verified: false,
+        jev_calls: 0,
+    })
 }

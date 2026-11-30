@@ -1,7 +1,7 @@
 use crate::write_gate::{
-    anchors_compatible_for_corroboration, assign_anchor_ids, build_validated_anchors_with_resolver,
-    classify_evidence, evaluate_supersedes_and_duplicates, is_ephemeral_statement,
-    SemanticEvaluation,
+    anchors_compatible_with_ancestry_cache, assign_anchor_ids, build_validated_anchors_with_resolver,
+    classify_evidence, evaluate_local_only_in_tx, evaluate_supersedes_and_duplicates,
+    is_ephemeral_statement, SemanticEvaluation,
 };
 use crate::{
     MemoryAnchor, MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
@@ -21,7 +21,76 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_CAS_RETRIES: usize = 16;
 const MAX_BUSY_RETRIES: usize = 8;
+const MAX_IN_TX_REVALIDATION_CANDIDATES: usize = 256;
 static NEXT_SHARD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CasUpsertTelemetry {
+    pub cas_retries: u32,
+    pub jev_calls: u32,
+    pub revision_mismatches: u32,
+    pub busy_retries: u32,
+    pub busy_failed: bool,
+    pub exhausted: bool,
+    pub revalidation_attempts: u32,
+    pub revalidation_reused_unchanged: u32,
+    pub revalidation_local_reevaluated: u32,
+    pub revalidation_fallback_backend_changed: u32,
+    pub revalidation_fallback_uncached_ancestry: u32,
+    pub revalidation_fallback_candidate_cap: u32,
+    pub initial_expected_rev: i64,
+    pub committed_rev: Option<i64>,
+    pub snapshot_age_at_commit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnchorDecisionInput {
+    file_path: String,
+    symbol_name: Option<String>,
+    canonical_key: Option<String>,
+    signature_hash: Option<String>,
+    fp_v1_legacy: Option<String>,
+    fp_v2_ast: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShardDecisionInput {
+    id: String,
+    kind: ShardKind,
+    status: ShardStatus,
+    statement: String,
+    scope: ShardScope,
+    trust: TrustTier,
+    source_commit: Option<String>,
+    anchors: Vec<AnchorDecisionInput>,
+}
+
+fn build_scope_decision_inputs(same_scope: &[MemoryShard]) -> Vec<ShardDecisionInput> {
+    same_scope
+        .iter()
+        .map(|s| ShardDecisionInput {
+            id: s.id.clone(),
+            kind: s.kind,
+            status: s.status,
+            statement: s.statement.clone(),
+            scope: s.scope,
+            trust: s.trust,
+            source_commit: s.source_commit.clone(),
+            anchors: s
+                .anchors
+                .iter()
+                .map(|a| AnchorDecisionInput {
+                    file_path: a.file_path.clone(),
+                    symbol_name: a.symbol_name.clone(),
+                    canonical_key: a.canonical_key.clone(),
+                    signature_hash: a.signature_hash.clone(),
+                    fp_v1_legacy: a.fp_v1_legacy.clone(),
+                    fp_v2_ast: a.fp_v2_ast.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct UpsertRequest {
@@ -57,7 +126,7 @@ pub fn load_store_shards(conn: &Connection, store_key: &str) -> Result<Vec<Memor
     let mut stmt = conn.prepare(
         "SELECT id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
                 evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by, created_at, updated_at
-         FROM memory_shards WHERE store_key = ?1 ORDER BY created_at ASC",
+         FROM memory_shards WHERE store_key = ?1 ORDER BY created_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map(params![store_key], |r| {
         Ok((
@@ -429,6 +498,271 @@ pub fn load_recall_candidate_shards(
     Ok(shards)
 }
 
+#[derive(Debug)]
+struct RelevantUpsertShards {
+    same_scope: Vec<MemoryShard>,
+    mutation_shards: Vec<MemoryShard>,
+}
+
+/// Indexed, bounded loader for active `same_scope` shards and active `explicit_supersedes`
+/// targets within `store_key`, avoiding O(N) full-store scans inside `BEGIN IMMEDIATE` and
+/// enforcing `max_scope_candidates` prior to hydrating rows.
+fn load_relevant_upsert_shards(
+    conn: &Connection,
+    store_key: &str,
+    target_files: &HashSet<String>,
+    explicit_supersedes: &[String],
+    max_scope_candidates: Option<usize>,
+) -> Result<Option<RelevantUpsertShards>, MemoryError> {
+    let mut same_scope_ids: HashSet<String> = HashSet::new();
+
+    if target_files.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memory_shards
+             WHERE store_key = ?1 AND status = 'active' AND kind = 'OWNER_PREFERENCE'",
+        )?;
+        let rows = stmt.query_map(params![store_key], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            same_scope_ids.insert(r?);
+        }
+    } else {
+        let mut files_vec: Vec<String> = target_files.iter().cloned().collect();
+        files_vec.sort();
+        for chunk in files_vec.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT DISTINCT s.id
+                 FROM memory_shards s
+                 JOIN memory_anchors a ON a.shard_id = s.id
+                 WHERE s.store_key = ?1 AND s.status = 'active' AND a.file_path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut bind_vals: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+            bind_vals.push(store_key.to_string());
+            bind_vals.extend(chunk.iter().cloned());
+            let rows = stmt.query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))?;
+            for r in rows {
+                same_scope_ids.insert(r?);
+            }
+        }
+    }
+
+    if let Some(cap) = max_scope_candidates {
+        if same_scope_ids.len() > cap {
+            return Ok(None);
+        }
+    }
+
+    let mut all_ids: HashSet<String> = same_scope_ids.clone();
+    if !explicit_supersedes.is_empty() {
+        let mut sup_vec: Vec<String> = explicit_supersedes.to_vec();
+        sup_vec.sort();
+        sup_vec.dedup();
+        for chunk in sup_vec.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id FROM memory_shards
+                 WHERE store_key = ?1 AND status = 'active' AND id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut bind_vals: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+            bind_vals.push(store_key.to_string());
+            bind_vals.extend(chunk.iter().cloned());
+            let rows = stmt.query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))?;
+            for r in rows {
+                all_ids.insert(r?);
+            }
+        }
+    }
+
+    if all_ids.is_empty() {
+        return Ok(Some(RelevantUpsertShards {
+            same_scope: Vec::new(),
+            mutation_shards: Vec::new(),
+        }));
+    }
+
+    let mut id_vec: Vec<String> = all_ids.into_iter().collect();
+    id_vec.sort();
+
+    let mut raw_shards: Vec<(i64, MemoryShard)> = Vec::with_capacity(id_vec.len());
+    for chunk in id_vec.chunks(200) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT rowid, id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
+                    evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by, created_at, updated_at
+             FROM memory_shards WHERE id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, u32>(12)?,
+                r.get::<_, u32>(13)?,
+                r.get::<_, Option<String>>(14)?,
+                r.get::<_, f64>(15)?,
+                r.get::<_, f64>(16)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                rowid,
+                id,
+                sk,
+                kind_s,
+                statement,
+                scope_s,
+                trust_s,
+                status_s,
+                source_commit,
+                recorded_branch,
+                ev_raw,
+                ev_meta_s,
+                corr_cnt,
+                version,
+                superseded_by,
+                created_at,
+                updated_at,
+            ) = row?;
+            raw_shards.push((
+                rowid,
+                MemoryShard {
+                    id,
+                    store_key: sk,
+                    kind: ShardKind::parse_strict(&kind_s).unwrap_or(ShardKind::HiddenInvariant),
+                    statement,
+                    scope: ShardScope::parse_strict(&scope_s).unwrap_or(ShardScope::Repository),
+                    trust: TrustTier::parse_lossy(&trust_s),
+                    status: ShardStatus::parse_lossy(&status_s),
+                    source_commit,
+                    recorded_branch,
+                    evidence_raw: ev_raw.unwrap_or_else(|| "unspecified".to_string()),
+                    evidence_meta: serde_json::from_str(&ev_meta_s)
+                        .unwrap_or(Value::Object(Default::default())),
+                    corroboration_count: corr_cnt,
+                    version,
+                    superseded_by,
+                    created_at,
+                    updated_at,
+                    anchors: Vec::new(),
+                    conflicts_with: Vec::new(),
+                    supersedes_candidates: Vec::new(),
+                    supersedes: Vec::new(),
+                },
+            ));
+        }
+    }
+
+    raw_shards.sort_by(|(ra, a), (rb, b)| {
+        a.created_at
+            .total_cmp(&b.created_at)
+            .then_with(|| ra.cmp(rb))
+    });
+    let mut mutation_shards: Vec<MemoryShard> = raw_shards.into_iter().map(|(_, s)| s).collect();
+    let mut idx_by_id: HashMap<String, usize> = HashMap::with_capacity(mutation_shards.len());
+    for (idx, s) in mutation_shards.iter().enumerate() {
+        idx_by_id.insert(s.id.clone(), idx);
+    }
+
+    for chunk in id_vec.chunks(200) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let asql = format!(
+            "SELECT anchor_id, shard_id, file_path, symbol_name, canonical_key,
+                    signature_hash, fp_v1_legacy, fp_v2_ast, last_state
+             FROM memory_anchors WHERE shard_id IN ({placeholders}) ORDER BY shard_id, anchor_idx ASC"
+        );
+        let mut astmt = conn.prepare(&asql)?;
+        let arows = astmt.query_map(params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        for arow in arows {
+            let (aid, sid, fp, sym, ckey, shash, fp1, fp2, lstate) = arow?;
+            if let Some(&idx) = idx_by_id.get(&sid) {
+                let state = serde_json::from_str(&format!("\"{lstate}\""))
+                    .unwrap_or(AnchorState::AnchorUnchanged);
+                mutation_shards[idx].anchors.push(MemoryAnchor {
+                    anchor_id: aid,
+                    file_path: fp,
+                    symbol_name: sym,
+                    canonical_key: ckey,
+                    signature_hash: shash,
+                    fp_v1_legacy: fp1,
+                    fp_v2_ast: fp2,
+                    last_state: state,
+                });
+            }
+        }
+
+        let lsql = format!(
+            "SELECT src_shard_id, dst_shard_id, link_type
+             FROM memory_links WHERE src_shard_id IN ({placeholders})"
+        );
+        let mut lstmt = conn.prepare(&lsql)?;
+        let lrows = lstmt.query_map(params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for lrow in lrows {
+            let (src, dst, ltype) = lrow?;
+            if let Some(&idx) = idx_by_id.get(&src) {
+                match ltype.as_str() {
+                    "conflicts_with" => mutation_shards[idx].conflicts_with.push(dst),
+                    "supersedes_candidate" => mutation_shards[idx].supersedes_candidates.push(dst),
+                    "superseded_by" => mutation_shards[idx].supersedes.push(dst),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let same_scope: Vec<MemoryShard> = mutation_shards
+        .iter()
+        .filter(|s| same_scope_ids.contains(&s.id))
+        .cloned()
+        .collect();
+
+    Ok(Some(RelevantUpsertShards {
+        same_scope,
+        mutation_shards,
+    }))
+}
+
 /// Shared namespace mutation wrapper guaranteeing every state change bumps `memory_store_revisions` (P0-06).
 pub(crate) fn with_namespace_write_tx<T, F>(
     sdb: &mut StateDb,
@@ -481,6 +815,34 @@ pub fn upsert_memory_shard_with_resolver(
     req: &UpsertRequest,
     backend: Option<&dyn DecisionBackend>,
     resolver: &dyn AnchorResolver,
+) -> Result<UpsertOutcome, MemoryError> {
+    upsert_memory_shard_with_telemetry(storage, req, backend, resolver, None)
+}
+
+pub fn upsert_memory_shard_with_telemetry(
+    storage: &StorageManager,
+    req: &UpsertRequest,
+    backend: Option<&dyn DecisionBackend>,
+    resolver: &dyn AnchorResolver,
+    telemetry_out: Option<&mut CasUpsertTelemetry>,
+) -> Result<UpsertOutcome, MemoryError> {
+    let mut telemetry = CasUpsertTelemetry::default();
+    let res = upsert_memory_shard_inner(storage, req, backend, resolver, &mut telemetry);
+    if res.is_ok() {
+        telemetry.jev_calls = res.as_ref().map(|o| o.jev_calls).unwrap_or(telemetry.jev_calls);
+    }
+    if let Some(slot) = telemetry_out {
+        *slot = telemetry;
+    }
+    res
+}
+
+fn upsert_memory_shard_inner(
+    storage: &StorageManager,
+    req: &UpsertRequest,
+    backend: Option<&dyn DecisionBackend>,
+    resolver: &dyn AnchorResolver,
+    telemetry: &mut CasUpsertTelemetry,
 ) -> Result<UpsertOutcome, MemoryError> {
     let clean_stmt: String = req.statement.split_whitespace().collect::<Vec<_>>().join(" ");
     let stmt_len = clean_stmt.chars().count();
@@ -544,13 +906,16 @@ pub fn upsert_memory_shard_with_resolver(
 
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     let check_durability = !req.owner_confirmed && !req.skip_durability_gate;
-    let mut prev_scope_sig: Option<Vec<(String, String, String, String)>> = None;
+    let mut prev_scope_inputs: Option<Vec<ShardDecisionInput>> = None;
     let mut prev_eval: Option<SemanticEvaluation> = None;
-    let mut total_jev_calls = 0u32;
+    let mut ancestry_cache: HashMap<String, bool> = HashMap::new();
+    let mut initial_expected_rev: Option<i64> = None;
 
     for cas_attempt in 0..MAX_CAS_RETRIES {
+        telemetry.cas_retries = cas_attempt as u32;
+
         // Phase A: Single read snapshot transaction (dropped BEFORE any JEV HTTP call!)
-        let (expected_rev, shards) = {
+        let (expected_rev, loaded_relevant) = {
             let rtx = sdb
                 .conn_mut()
                 .transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -561,62 +926,55 @@ pub fn upsert_memory_shard_with_resolver(
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let loaded = load_store_shards(&rtx, &store_ctx.store_key)?;
+            let loaded = load_relevant_upsert_shards(
+                &rtx,
+                &store_ctx.store_key,
+                &target_files,
+                &req.explicit_supersedes,
+                None,
+            )?
+            .expect("uncapped Phase-A load");
             drop(rtx);
             (rev, loaded)
         };
+        if initial_expected_rev.is_none() {
+            initial_expected_rev = Some(expected_rev);
+            telemetry.initial_expected_rev = expected_rev;
+        }
 
-        let same_scope: Vec<MemoryShard> = shards
+        let phase_a_inputs = build_scope_decision_inputs(&loaded_relevant.same_scope);
+
+        let dup_eligible_ids: HashSet<String> = loaded_relevant
+            .same_scope
             .iter()
             .filter(|s| {
-                s.status == ShardStatus::Active
-                    && ((target_files.is_empty() && s.kind == ShardKind::OwnerPreference)
-                        || s.anchors.iter().any(|a| target_files.contains(&a.file_path)))
-            })
-            .cloned()
-            .collect();
-
-        let same_scope_sig: Vec<(String, String, String, String)> = same_scope
-            .iter()
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    s.status.as_str().to_string(),
-                    s.statement.clone(),
-                    s.trust.as_str().to_string(),
-                )
-            })
-            .collect();
-
-        let dup_eligible_ids: HashSet<String> = same_scope
-            .iter()
-            .filter(|s| {
-                anchors_compatible_for_corroboration(
+                anchors_compatible_with_ancestry_cache(
                     s,
                     &built_anchors,
                     eff_scope,
                     &eff_root,
                     source_commit.as_deref(),
+                    &mut ancestry_cache,
                 )
             })
             .map(|s| s.id.clone())
             .collect();
 
-        // Phase B: Lock-free JEV evaluation OUTSIDE any SQLite transaction; reuse if same_scope unchanged!
-        let eval = if prev_scope_sig.as_ref() == Some(&same_scope_sig) {
-            prev_eval.clone().expect("prev_eval set when sig matches")
+        // Phase B: Lock-free JEV evaluation OUTSIDE any SQLite transaction; reuse if decision inputs unchanged!
+        let eval = if prev_scope_inputs.as_ref() == Some(&phase_a_inputs) {
+            prev_eval.clone().expect("prev_eval set when decision inputs match")
         } else {
             let fresh = evaluate_supersedes_and_duplicates(
                 &clean_stmt,
                 req.kind,
-                &same_scope,
+                &loaded_relevant.same_scope,
                 &eff_root,
                 backend,
                 &dup_eligible_ids,
                 check_durability,
             );
-            total_jev_calls += fresh.jev_calls;
-            prev_scope_sig = Some(same_scope_sig);
+            telemetry.jev_calls += fresh.jev_calls;
+            prev_scope_inputs = Some(phase_a_inputs.clone());
             prev_eval = Some(fresh.clone());
             fresh
         };
@@ -628,17 +986,17 @@ pub fn upsert_memory_shard_with_resolver(
             ));
         }
 
-        let mut ev_meta_final = ev_meta.clone();
-        if let Some(obj) = ev_meta_final.as_object_mut() {
+        let mut base_ev_meta_final = ev_meta.clone();
+        if let Some(obj) = base_ev_meta_final.as_object_mut() {
             obj.insert(
                 "semantic_verified".to_string(),
                 serde_json::Value::Bool(eval.semantic_verified),
             );
         }
 
-        let mut sup_set: HashSet<String> = req.explicit_supersedes.iter().cloned().collect();
+        let mut base_sup_set: HashSet<String> = req.explicit_supersedes.iter().cloned().collect();
         for sid in &eval.sup_ids {
-            sup_set.insert(sid.clone());
+            base_sup_set.insert(sid.clone());
         }
 
         // Phase C: Optimistic CAS commit (`BEGIN IMMEDIATE`, separating SQLITE_BUSY from CAS revision mismatch)
@@ -656,6 +1014,7 @@ pub fn upsert_memory_shard_with_resolver(
                 Err(e) => {
                     let se = jev_storage::StorageError::map_sqlite(e, budget_ms);
                     if se.is_busy() && busy_try + 1 < MAX_BUSY_RETRIES {
+                        telemetry.busy_retries += 1;
                         let jitter = ((std::process::id() as u64)
                             .wrapping_add(busy_try as u64)
                             .wrapping_add(cas_attempt as u64))
@@ -664,6 +1023,9 @@ pub fn upsert_memory_shard_with_resolver(
                             (2u64 << busy_try.min(4)) + jitter,
                         ));
                         continue;
+                    }
+                    if se.is_busy() {
+                        telemetry.busy_failed = true;
                     }
                     return Err(se.into());
                 }
@@ -679,16 +1041,97 @@ pub fn upsert_memory_shard_with_resolver(
                 params![&store_ctx.store_key],
                 |r| r.get(0),
             )?;
-            if current_rev != expected_rev {
-                drop(tx);
-                cas_conflict = true;
-                break;
-            }
+
+            let (active_eval, active_ev_meta_final, active_sup_set, active_mutation_shards) =
+                if current_rev == expected_rev {
+                    (
+                        eval.clone(),
+                        base_ev_meta_final.clone(),
+                        base_sup_set.clone(),
+                        loaded_relevant.mutation_shards.clone(),
+                    )
+                } else {
+                    telemetry.revision_mismatches += 1;
+                    telemetry.revalidation_attempts += 1;
+
+                    let Some(fresh_relevant) = load_relevant_upsert_shards(
+                        &tx,
+                        &store_ctx.store_key,
+                        &target_files,
+                        &req.explicit_supersedes,
+                        Some(MAX_IN_TX_REVALIDATION_CANDIDATES),
+                    )?
+                    else {
+                        telemetry.revalidation_fallback_candidate_cap += 1;
+                        drop(tx);
+                        cas_conflict = true;
+                        break;
+                    };
+
+                    let fresh_inputs = build_scope_decision_inputs(&fresh_relevant.same_scope);
+                    if fresh_inputs == phase_a_inputs {
+                        // Path 1: All decision inputs in same_scope are demonstrably identical;
+                        // safely reuse Phase B evaluation against fresh authoritative rows.
+                        telemetry.revalidation_reused_unchanged += 1;
+                        (
+                            eval.clone(),
+                            base_ev_meta_final.clone(),
+                            base_sup_set.clone(),
+                            fresh_relevant.mutation_shards,
+                        )
+                    } else if backend.is_none() {
+                        // Path 2: Bounded pure in-memory local reevaluation (zero backend/network/Git).
+                        let Some(fresh_local_eval) = evaluate_local_only_in_tx(
+                            &clean_stmt,
+                            &fresh_relevant.same_scope,
+                            &built_anchors,
+                            eff_scope,
+                            source_commit.as_deref(),
+                            &ancestry_cache,
+                        ) else {
+                            telemetry.revalidation_fallback_uncached_ancestry += 1;
+                            drop(tx);
+                            cas_conflict = true;
+                            break;
+                        };
+                        telemetry.revalidation_local_reevaluated += 1;
+
+                        let mut fresh_ev_meta = ev_meta.clone();
+                        if let Some(obj) = fresh_ev_meta.as_object_mut() {
+                            obj.insert(
+                                "semantic_verified".to_string(),
+                                serde_json::Value::Bool(fresh_local_eval.semantic_verified),
+                            );
+                        }
+                        let mut fresh_sup_set: HashSet<String> =
+                            req.explicit_supersedes.iter().cloned().collect();
+                        for sid in &fresh_local_eval.sup_ids {
+                            fresh_sup_set.insert(sid.clone());
+                        }
+                        (
+                            fresh_local_eval,
+                            fresh_ev_meta,
+                            fresh_sup_set,
+                            fresh_relevant.mutation_shards,
+                        )
+                    } else {
+                        // Decision inputs changed and external backend evaluation is required:
+                        // never invoke DecisionBackend inside BEGIN IMMEDIATE (ADR-005).
+                        telemetry.revalidation_fallback_backend_changed += 1;
+                        drop(tx);
+                        cas_conflict = true;
+                        break;
+                    }
+                };
 
             // Handle corroboration if exact/semantic duplicate without supersession or conflict
-            if let Some(ref dup_id) = eval.dup_id {
-                if sup_set.is_empty() && !eval.conflict_ids.contains(dup_id) {
-                    if let Some(mut existing) = shards.iter().find(|s| &s.id == dup_id).cloned() {
+            if let Some(ref dup_id) = active_eval.dup_id {
+                if active_sup_set.is_empty() && !active_eval.conflict_ids.contains(dup_id) {
+                    if let Some(mut existing) = active_mutation_shards
+                        .iter()
+                        .find(|s| &s.id == dup_id && s.status == ShardStatus::Active)
+                        .cloned()
+                    {
                         existing.corroboration_count += 1;
                         existing.updated_at = now;
                         existing.version += 1;
@@ -701,7 +1144,7 @@ pub fn upsert_memory_shard_with_resolver(
                                 .unwrap_or("unspecified")
                                 .trim()
                                 .to_string();
-                            existing.evidence_meta = ev_meta_final.clone();
+                            existing.evidence_meta = active_ev_meta_final.clone();
                         }
                         let ev_meta_s = serde_json::to_string(&existing.evidence_meta)?;
                         tx.execute(
@@ -721,6 +1164,9 @@ pub fn upsert_memory_shard_with_resolver(
                         )?;
                         bump_revision(&tx, &store_ctx.store_key, now)?;
                         tx.commit()?;
+                        telemetry.committed_rev = Some(current_rev + 1);
+                        telemetry.snapshot_age_at_commit =
+                            Some(current_rev - telemetry.initial_expected_rev);
                         committed_outcome = Some(UpsertOutcome {
                             ok: true,
                             action: "corroborated".to_string(),
@@ -731,7 +1177,7 @@ pub fn upsert_memory_shard_with_resolver(
                             store_key: store_ctx.store_key.clone(),
                             code_root: eff_root.to_string_lossy().into_owned(),
                             cas_retries: cas_attempt as u32,
-                            jev_calls: total_jev_calls,
+                            jev_calls: telemetry.jev_calls,
                         });
                         break;
                     }
@@ -756,10 +1202,10 @@ pub fn upsert_memory_shard_with_resolver(
 
             let mut applied_sup = Vec::new();
             let mut sup_candidates = Vec::new();
-            let mut conflicts_with = eval.conflict_ids.clone();
+            let mut conflicts_with = active_eval.conflict_ids.clone();
             let mut deferred_conflict_links: Vec<(String, String)> = Vec::new();
 
-            for s in &shards {
+            for s in &active_mutation_shards {
                 if s.status != ShardStatus::Active {
                     continue;
                 }
@@ -767,7 +1213,7 @@ pub fn upsert_memory_shard_with_resolver(
                     deferred_conflict_links.push((s.id.clone(), new_id.clone()));
                     deferred_conflict_links.push((new_id.clone(), s.id.clone()));
                 }
-                if !sup_set.contains(&s.id) {
+                if !active_sup_set.contains(&s.id) {
                     continue;
                 }
                 // R2-20: Lower-authority shard cannot supersede higher-authority shard
@@ -808,7 +1254,7 @@ pub fn upsert_memory_shard_with_resolver(
                 .unwrap_or("unspecified")
                 .trim()
                 .to_string();
-            let ev_meta_s = serde_json::to_string(&ev_meta_final)?;
+            let ev_meta_s = serde_json::to_string(&active_ev_meta_final)?;
 
             tx.execute(
                 "INSERT INTO memory_shards
@@ -865,6 +1311,8 @@ pub fn upsert_memory_shard_with_resolver(
 
             bump_revision(&tx, &store_ctx.store_key, now)?;
             tx.commit()?;
+            telemetry.committed_rev = Some(current_rev + 1);
+            telemetry.snapshot_age_at_commit = Some(current_rev - telemetry.initial_expected_rev);
 
             let shard = MemoryShard {
                 id: new_id,
@@ -877,7 +1325,7 @@ pub fn upsert_memory_shard_with_resolver(
                 source_commit: source_commit.clone(),
                 recorded_branch: recorded_branch.clone(),
                 evidence_raw: ev_raw,
-                evidence_meta: ev_meta_final,
+                evidence_meta: active_ev_meta_final,
                 corroboration_count: 1,
                 version: 1,
                 superseded_by: None,
@@ -900,7 +1348,7 @@ pub fn upsert_memory_shard_with_resolver(
                 store_key: store_ctx.store_key.clone(),
                 code_root: eff_root.to_string_lossy().into_owned(),
                 cas_retries: cas_attempt as u32,
-                jev_calls: total_jev_calls,
+                jev_calls: telemetry.jev_calls,
             });
             break;
         }
@@ -915,9 +1363,11 @@ pub fn upsert_memory_shard_with_resolver(
             ));
             continue;
         }
+        telemetry.exhausted = true;
         return Err(MemoryError::CasConflictExhausted);
     }
 
+    telemetry.exhausted = true;
     Err(MemoryError::CasConflictExhausted)
 }
 
@@ -949,4 +1399,86 @@ pub fn bump_revision(
         params![store_key, now],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_local_only_in_tx_returns_none_when_exact_dup_requires_uncached_git_ancestry() {
+        let existing = MemoryShard {
+            id: "mem_existing_01".to_string(),
+            store_key: "git::/tmp/repo/.git".to_string(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Keep lock-free JEV evaluation outside SQLite write locks".to_string(),
+            scope: ShardScope::RevisionBound,
+            trust: TrustTier::ReferenceConfirmed,
+            status: ShardStatus::Active,
+            source_commit: Some("abcdef1234567890".to_string()),
+            recorded_branch: Some("main".to_string()),
+            evidence_raw: "commit:abcdef1234567890".to_string(),
+            evidence_meta: Value::Object(Default::default()),
+            corroboration_count: 1,
+            version: 1,
+            superseded_by: None,
+            created_at: 1.0,
+            updated_at: 1.0,
+            anchors: vec![MemoryAnchor {
+                anchor_id: "anc_1".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                symbol_name: Some("run".to_string()),
+                canonical_key: Some("src/lib.rs::run#function".to_string()),
+                signature_hash: None,
+                fp_v1_legacy: Some("v1fp".to_string()),
+                fp_v2_ast: None,
+                last_state: AnchorState::AnchorUnchanged,
+            }],
+            conflicts_with: Vec::new(),
+            supersedes_candidates: Vec::new(),
+            supersedes: Vec::new(),
+        };
+        let built = existing.anchors.clone();
+        let empty_cache = HashMap::new();
+        let res = evaluate_local_only_in_tx(
+            "Keep lock-free JEV evaluation outside SQLite write locks",
+            std::slice::from_ref(&existing),
+            &built,
+            ShardScope::RevisionBound,
+            Some("1111111111111111"),
+            &empty_cache,
+        );
+        assert!(res.is_none(), "must fail closed when git ancestry is uncached");
+
+        let mut warm_cache = HashMap::new();
+        warm_cache.insert("abcdef1234567890".to_string(), true);
+        let res_cached = evaluate_local_only_in_tx(
+            "Keep lock-free JEV evaluation outside SQLite write locks",
+            &[existing],
+            &built,
+            ShardScope::RevisionBound,
+            Some("1111111111111111"),
+            &warm_cache,
+        );
+        assert_eq!(
+            res_cached.and_then(|e| e.dup_id).as_deref(),
+            Some("mem_existing_01")
+        );
+    }
+
+    #[test]
+    fn with_namespace_write_tx_propagates_busy_timeout_on_exclusive_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.sqlite");
+        let holder = StateDb::open(&db_path, LockWaitBudget::SilentHookMs(15)).unwrap();
+        holder.conn().execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let mut contender = StateDb::open(&db_path, LockWaitBudget::SilentHookMs(15)).unwrap();
+        let err = with_namespace_write_tx(&mut contender, "git::/tmp/repo/.git", |_tx, _now| {
+            Ok(((), true))
+        })
+        .unwrap_err();
+        assert!(matches!(err, MemoryError::Storage(jev_storage::StorageError::BusyTimeout { .. })));
+        holder.conn().execute_batch("ROLLBACK;").unwrap();
+    }
 }
