@@ -4294,11 +4294,18 @@ impl CSharpGraphBuilder {
                                     if entry.file != *file {
                                         forward_file_deps.insert(entry.file.clone());
                                     }
+                                    let prov = if owner_sym.kind == "interface" {
+                                        EdgeProvenanceKind::InterfaceExtends
+                                    } else if target_sym.kind == "interface" {
+                                        EdgeProvenanceKind::ImplementsInterface
+                                    } else {
+                                        EdgeProvenanceKind::ExplicitClassBase
+                                    };
                                     edges.push(IrEdge::new(
                                         h.owner_canonical_key.clone(),
                                         sym_canonical_key(target_sym),
                                         RelationKind::Inherits,
-                                        EdgeProvenanceKind::ExplicitClassBase,
+                                        prov,
                                         file.clone(),
                                         owner_sym.start_line,
                                         vec![h.target_type.clone()],
@@ -5204,13 +5211,17 @@ impl CSharpGraphBuilder {
                 capability: FileCapability {
                     language: "csharp".to_string(),
                     analysis_tier: 1, // D-CS-B2 Option 1
-                    parse_status: if ext.parse_error_count == 0 {
-                        "ok".to_string()
+                    parse_status: ext.parse_status.as_str().to_string(),
+                    symbol_resolution: if ext.parse_status == crate::csharp_lang::CSharpParseStatus::Failed {
+                        "unavailable".to_string()
                     } else {
-                        "partial_error".to_string()
+                        "ast_v2_local".to_string()
                     },
-                    symbol_resolution: "ast_v2_local".to_string(),
-                    call_graph: "csharp_ast_v2_cross_file".to_string(),
+                    call_graph: if ext.parse_status == crate::csharp_lang::CSharpParseStatus::Failed {
+                        "unavailable".to_string()
+                    } else {
+                        "csharp_ast_v2_cross_file".to_string()
+                    },
                     unresolved_references: unresolved.len() as u32,
                 },
             };
@@ -5539,7 +5550,7 @@ impl CSharpGraphBuilder {
                 source_bytes: rf.source_bytes.clone(),
                 extract: CsFileExtractDto::from_extraction(&rf.extract),
             };
-            let resolved_dto = CsResolvedFileDto::from_resolved(rf);
+            let resolved_dto = CsResolvedFileDto::from_resolved(rf)?;
             let parsed_payload = frame_csirv_payload(encode_rkyv(&parsed_dto)?);
             let resolved_payload = frame_csirv_payload(encode_rkyv(&resolved_dto)?);
             let comp_str = match rf.summary.resolution_completeness {
@@ -6678,27 +6689,49 @@ struct CsResolvedFileDto {
     unresolved_waiters: Vec<String>,
 }
 
-fn encode_cs_prov(kind: EdgeProvenanceKind) -> u8 {
+fn encode_cs_prov(kind: EdgeProvenanceKind) -> Result<u8, IrCacheError> {
     match kind {
-        EdgeProvenanceKind::ExplicitClassBase => 0,
-        EdgeProvenanceKind::TypeAnnotationReference => 1,
-        EdgeProvenanceKind::ImportedDirectCall => 2,
-        _ => 3,
+        EdgeProvenanceKind::ExplicitClassBase => Ok(0),
+        EdgeProvenanceKind::TypeAnnotationReference => Ok(1),
+        EdgeProvenanceKind::ImportedDirectCall => Ok(2),
+        EdgeProvenanceKind::LexicalDirectCall => Ok(3),
+        EdgeProvenanceKind::ImplementsInterface => Ok(4),
+        EdgeProvenanceKind::InterfaceExtends => Ok(5),
+        other => Err(IrCacheError::Codec(format!(
+            "unsupported C# EdgeProvenanceKind tag: {other:?}"
+        ))),
     }
 }
 
-fn decode_cs_prov(v: u8) -> EdgeProvenanceKind {
+fn decode_cs_prov(v: u8) -> Result<EdgeProvenanceKind, IrCacheError> {
     match v {
-        0 => EdgeProvenanceKind::ExplicitClassBase,
-        1 => EdgeProvenanceKind::TypeAnnotationReference,
-        2 => EdgeProvenanceKind::ImportedDirectCall,
-        _ => EdgeProvenanceKind::LexicalDirectCall,
+        0 => Ok(EdgeProvenanceKind::ExplicitClassBase),
+        1 => Ok(EdgeProvenanceKind::TypeAnnotationReference),
+        2 => Ok(EdgeProvenanceKind::ImportedDirectCall),
+        3 => Ok(EdgeProvenanceKind::LexicalDirectCall),
+        4 => Ok(EdgeProvenanceKind::ImplementsInterface),
+        5 => Ok(EdgeProvenanceKind::InterfaceExtends),
+        other => Err(IrCacheError::Codec(format!(
+            "invalid C# EdgeProvenanceKind tag: {other}"
+        ))),
     }
 }
 
 impl CsResolvedFileDto {
-    fn from_resolved(rf: &CSharpResolvedFile) -> Self {
-        Self {
+    fn from_resolved(rf: &CSharpResolvedFile) -> Result<Self, IrCacheError> {
+        let mut edges = Vec::with_capacity(rf.edges.len());
+        for e in &rf.edges {
+            edges.push((
+                e.src.clone(),
+                e.dst.clone(),
+                e.relation as u8,
+                encode_cs_prov(e.provenance.kind)?,
+                e.provenance.site_file.clone(),
+                e.provenance.site_line,
+                e.provenance.evidence.clone(),
+            ));
+        }
+        Ok(Self {
             compat_ver: CSHARP_SEMANTICS_COMPAT_VER,
             grammar_epoch: crate::ast_v2::CSHARP_GRAMMAR_EPOCH,
             rel_path: rf.rel_path.clone(),
@@ -6737,21 +6770,7 @@ impl CsResolvedFileDto {
                     docstring: n.docstring.clone(),
                 })
                 .collect(),
-            edges: rf
-                .edges
-                .iter()
-                .map(|e| {
-                    (
-                        e.src.clone(),
-                        e.dst.clone(),
-                        e.relation as u8,
-                        encode_cs_prov(e.provenance.kind),
-                        e.provenance.site_file.clone(),
-                        e.provenance.site_line,
-                        e.provenance.evidence.clone(),
-                    )
-                })
-                .collect(),
+            edges,
             unresolved: rf
                 .unresolved
                 .iter()
@@ -6798,7 +6817,7 @@ impl CsResolvedFileDto {
                 .collect(),
             forward_file_deps: rf.forward_file_deps.iter().cloned().collect(),
             unresolved_waiters: rf.unresolved_waiters.iter().cloned().collect(),
-        }
+        })
     }
 
     fn into_resolved(
@@ -6837,21 +6856,26 @@ impl CsResolvedFileDto {
                 },
             );
         }
-        let edges = self
-            .edges
-            .into_iter()
-            .map(|(src, dst, rel, pk, sfile, sline, ev)| {
-                let relation = match rel {
-                    0 => RelationKind::Calls,
-                    1 => RelationKind::ImportsFrom,
-                    2 => RelationKind::Inherits,
-                    3 => RelationKind::References,
-                    4 => RelationKind::IndirectCall,
-                    _ => RelationKind::RationaleFor,
-                };
-                IrEdge::new(src, dst, relation, decode_cs_prov(pk), sfile, sline, ev)
-            })
-            .collect();
+        let mut edges = Vec::with_capacity(self.edges.len());
+        for (src, dst, rel, pk, sfile, sline, ev) in self.edges {
+            let relation = match rel {
+                0 => RelationKind::Calls,
+                1 => RelationKind::ImportsFrom,
+                2 => RelationKind::Inherits,
+                3 => RelationKind::References,
+                4 => RelationKind::IndirectCall,
+                _ => RelationKind::RationaleFor,
+            };
+            edges.push(IrEdge::new(
+                src,
+                dst,
+                relation,
+                decode_cs_prov(pk)?,
+                sfile,
+                sline,
+                ev,
+            ));
+        }
         let mut unresolved: Vec<UnresolvedReference> = self
             .unresolved
             .into_iter()
@@ -6903,9 +6927,23 @@ impl CsResolvedFileDto {
                 capability: FileCapability {
                     language: "csharp".to_string(),
                     analysis_tier: 1,
-                    parse_status: self.cap_parse_status,
-                    symbol_resolution: "ast_v2_local".to_string(),
-                    call_graph: "csharp_ast_v2_cross_file".to_string(),
+                    parse_status: self.cap_parse_status.clone(),
+                    symbol_resolution: if matches!(
+                        self.cap_parse_status.as_str(),
+                        "failed" | "unavailable"
+                    ) {
+                        "unavailable".to_string()
+                    } else {
+                        "ast_v2_local".to_string()
+                    },
+                    call_graph: if matches!(
+                        self.cap_parse_status.as_str(),
+                        "failed" | "unavailable"
+                    ) {
+                        "unavailable".to_string()
+                    } else {
+                        "csharp_ast_v2_cross_file".to_string()
+                    },
                     unresolved_references: cap_unresolved_count,
                 },
             },

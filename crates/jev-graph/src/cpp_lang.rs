@@ -60,7 +60,7 @@ impl CppParseStatus {
         match self {
             Self::Ok => "ok",
             Self::PartialError => "partial_error",
-            Self::Error => "error",
+            Self::Error => "failed",
             Self::Unavailable => "unavailable",
         }
     }
@@ -1131,6 +1131,7 @@ struct ExtractCtx<'a> {
     includes: Vec<CppIncludeSite>,
     items: Vec<CppTopLevelItem>,
     calls: Vec<CppCallSite>,
+    call_enclosing_sym_idx: Vec<Option<usize>>,
     pending_syms: Vec<PendingCppSym>,
     dup_func_keys: BTreeMap<(Option<String>, String, String), usize>,
 }
@@ -2381,6 +2382,7 @@ impl<'a> ExtractCtx<'a> {
             }
             .to_canonical_string();
             minted_ck = Some(tentative_ck);
+            let minted_sym_idx = Some(self.pending_syms.len());
             self.pending_syms.push(PendingCppSym {
                 container,
                 name: base_name,
@@ -2398,9 +2400,11 @@ impl<'a> ExtractCtx<'a> {
                 is_class_item: false,
                 is_alias_item: false,
             });
+            let _ = minted_sym_idx;
         }
 
         if let Some(body) = node.child_by_field_name("body") {
+            let enclosing_sym_idx = minted_ck.as_ref().map(|_| self.pending_syms.len() - 1);
             let mut params_scope = LocalScope {
                 vars: BTreeMap::new(),
                 non_func_shadow: BTreeSet::new(),
@@ -2418,6 +2422,7 @@ impl<'a> ExtractCtx<'a> {
                 &mut scopes,
                 &mut enclosing_calls,
                 minted_ck.as_deref(),
+                enclosing_sym_idx,
                 &eff_ns,
                 &eff_class_chain,
                 is_const_method,
@@ -2612,6 +2617,7 @@ impl<'a> ExtractCtx<'a> {
         scopes: &mut Vec<LocalScope>,
         enclosing_calls: &mut Vec<String>,
         enclosing_ck: Option<&str>,
+        enclosing_sym_idx: Option<usize>,
         enclosing_ns: &[String],
         enclosing_class_chain: &[String],
         enclosing_is_const_method: bool,
@@ -2634,6 +2640,7 @@ impl<'a> ExtractCtx<'a> {
                     scopes,
                     enclosing_calls,
                     enclosing_ck,
+                    enclosing_sym_idx,
                     enclosing_ns,
                     enclosing_class_chain,
                     enclosing_is_const_method,
@@ -2756,6 +2763,7 @@ impl<'a> ExtractCtx<'a> {
                             scopes,
                             enclosing_calls,
                             enclosing_ck,
+                            enclosing_sym_idx,
                             enclosing_ns,
                             enclosing_class_chain,
                             enclosing_is_const_method,
@@ -2776,6 +2784,7 @@ impl<'a> ExtractCtx<'a> {
                 scopes,
                 enclosing_calls,
                 enclosing_ck,
+                enclosing_sym_idx,
                 enclosing_ns,
                 enclosing_class_chain,
                 enclosing_is_const_method,
@@ -2784,6 +2793,24 @@ impl<'a> ExtractCtx<'a> {
                 enclosing_has_parse_error,
                 enclosing_is_conditional,
             );
+            if let Some(fn_node) = node.child_by_field_name("function") {
+                if fn_node.kind() != "identifier" {
+                    self.collect_calls_in_block(
+                        fn_node,
+                        scopes,
+                        enclosing_calls,
+                        enclosing_ck,
+                        enclosing_sym_idx,
+                        enclosing_ns,
+                        enclosing_class_chain,
+                        enclosing_is_const_method,
+                        enclosing_is_static_method,
+                        enclosing_is_internal_linkage,
+                        enclosing_has_parse_error,
+                        enclosing_is_conditional,
+                    );
+                }
+            }
             if let Some(arg_list) = node.child_by_field_name("arguments") {
                 if let Some(ref c) = pushed_callee {
                     enclosing_calls.push(c.clone());
@@ -2793,6 +2820,7 @@ impl<'a> ExtractCtx<'a> {
                     scopes,
                     enclosing_calls,
                     enclosing_ck,
+                    enclosing_sym_idx,
                     enclosing_ns,
                     enclosing_class_chain,
                     enclosing_is_const_method,
@@ -2820,6 +2848,7 @@ impl<'a> ExtractCtx<'a> {
                 scopes,
                 enclosing_calls,
                 enclosing_ck,
+                enclosing_sym_idx,
                 enclosing_ns,
                 enclosing_class_chain,
                 enclosing_is_const_method,
@@ -2835,9 +2864,10 @@ impl<'a> ExtractCtx<'a> {
     fn record_call_site(
         &mut self,
         call_node: Node<'_>,
-        scopes: &[LocalScope],
+        scopes: &mut Vec<LocalScope>,
         enclosing_calls: &[String],
         enclosing_ck: Option<&str>,
+        enclosing_sym_idx: Option<usize>,
         enclosing_ns: &[String],
         enclosing_class_chain: &[String],
         enclosing_is_const_method: bool,
@@ -2938,6 +2968,7 @@ impl<'a> ExtractCtx<'a> {
         }
 
         let ret_outer = callee_name.clone();
+        self.call_enclosing_sym_idx.push(enclosing_sym_idx);
         self.calls.push(CppCallSite {
             enclosing_func_ck: enclosing_ck.map(ToString::to_string),
             enclosing_ns: enclosing_ns.to_vec(),
@@ -3153,6 +3184,7 @@ pub fn extract_cpp_file_with_parser(
         includes: Vec::new(),
         items: Vec::new(),
         calls: Vec::new(),
+        call_enclosing_sym_idx: Vec::new(),
         pending_syms: Vec::new(),
         dup_func_keys: BTreeMap::new(),
     };
@@ -3181,7 +3213,6 @@ pub fn extract_cpp_file_with_parser(
         .collect();
     let assigned = assign_sig_hashes(&sig_cands);
 
-    let mut old_to_new_ck: BTreeMap<String, String> = BTreeMap::new();
     let mut symbols = Vec::with_capacity(ctx.pending_syms.len());
     for (ps, (sig_hash_opt, is_ordinal)) in ctx.pending_syms.into_iter().zip(assigned) {
         let eff_stability = if ps.is_conditional || ps.has_parse_error || ps.is_template || is_ordinal {
@@ -3197,15 +3228,6 @@ pub fn extract_cpp_file_with_parser(
             sig_hash: sig_hash_opt,
         };
         let ck_str = key.to_canonical_string();
-        let base_ck = SymbolKey {
-            rel_path: norm_rel.clone(),
-            container: ps.container.clone(),
-            name: ps.name.clone(),
-            kind: ps.kind.clone(),
-            sig_hash: None,
-        }
-        .to_canonical_string();
-        old_to_new_ck.insert(base_ck, ck_str.clone());
         if let Some(idx) = ps.item_idx {
             match &mut ctx.items[idx] {
                 CppTopLevelItem::FuncDef(fd) => fd.canonical_key = Some(ck_str.clone()),
@@ -3229,10 +3251,10 @@ pub fn extract_cpp_file_with_parser(
         });
     }
 
-    for c in &mut ctx.calls {
-        if let Some(ref old_ck) = c.enclosing_func_ck {
-            if let Some(new_ck) = old_to_new_ck.get(old_ck) {
-                c.enclosing_func_ck = Some(new_ck.clone());
+    for (c, sym_idx_opt) in ctx.calls.iter_mut().zip(ctx.call_enclosing_sym_idx) {
+        if let Some(sym_idx) = sym_idx_opt {
+            if let Some(sym) = symbols.get(sym_idx) {
+                c.enclosing_func_ck = Some(sym.key.to_canonical_string());
             }
         }
     }

@@ -740,12 +740,34 @@ fn collect_type_params_for_enclosing(
         for tp in &s.type_params {
             out.insert(tp.name.clone());
         }
+        if s.modifiers.is_static {
+            return out;
+        }
     }
-    for s in &file.ext.symbols {
-        if enclosing_qnames.iter().any(|q| q == &s.qualified_name) {
-            for tp in &s.type_params {
-                out.insert(tp.name.clone());
+    let sym_is_same = |s: &JavaSymbol| extra_sym.is_some_and(|e| std::ptr::eq(s, e));
+    let stops_enclosing = |s: &JavaSymbol| {
+        s.modifiers.is_static
+            || matches!(
+                s.kind.as_str(),
+                "interface" | "enum" | "record" | "annotation"
+            )
+    };
+    for q in enclosing_qnames.iter().rev() {
+        let mut crossed_static_boundary = false;
+        for s in &file.ext.symbols {
+            if &s.qualified_name == q {
+                for tp in &s.type_params {
+                    out.insert(tp.name.clone());
+                }
+                if sym_is_same(s) && stops_enclosing(s) {
+                    crossed_static_boundary = true;
+                } else if !sym_is_same(s) && stops_enclosing(s) {
+                    crossed_static_boundary = true;
+                }
             }
+        }
+        if crossed_static_boundary {
+            break;
         }
     }
     out
@@ -2154,6 +2176,9 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
 
     // Heritage resolution -> Inherits edges
     for h in &parsed.ext.heritage {
+        if h.kind == JavaHeritageKind::Permits {
+            continue;
+        }
         let owner_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), &h.owner_qualified_name);
         let owner_node_key = model
             .types_by_fqn
@@ -2220,22 +2245,28 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
         let Some(src_key) = tr.enclosing_symbol.clone() else {
             continue;
         };
-        let enc = parsed
+        let decl_sym = parsed
             .ext
             .symbols
             .iter()
-            .find(|s| s.key.to_canonical_string() == src_key)
+            .find(|s| s.key.to_canonical_string() == src_key);
+        let enc = decl_sym
             .and_then(|s| s.container.clone().or_else(|| Some(s.qualified_name.clone())))
             .map(|q| enclosing_qname_prefixes(&q))
             .unwrap_or_default();
-        // Skip type parameters in enclosing symbol/type
-        let is_tparam = parsed
-            .ext
-            .symbols
-            .iter()
-            .find(|s| s.key.to_canonical_string() == src_key)
-            .is_some_and(|s| s.type_params.iter().any(|tp| tp.name == tr.type_expr));
-        if is_tparam {
+        // Skip type parameters in enclosing symbol/type (respecting JLS static boundaries)
+        let visible_tps = collect_type_params_for_enclosing(parsed, &enc, decl_sym);
+        let base_type = tr
+            .type_expr
+            .trim()
+            .split('<')
+            .next()
+            .unwrap_or(&tr.type_expr)
+            .split('[')
+            .next()
+            .unwrap_or(&tr.type_expr)
+            .trim();
+        if visible_tps.contains(base_type) {
             continue;
         }
         match resolve_type_name(model, parsed, &enc, &tr.type_expr, &mut deps, &mut waiters) {
@@ -2320,6 +2351,18 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                     }
                 }
                 JavaBodyEvent::TypeRef { type_expr, line } => {
+                    let base_type = type_expr
+                        .trim()
+                        .split('<')
+                        .next()
+                        .unwrap_or(type_expr)
+                        .split('[')
+                        .next()
+                        .unwrap_or(type_expr)
+                        .trim();
+                    if caller_tps.contains(base_type) {
+                        continue;
+                    }
                     match resolve_type_name(
                         model,
                         parsed,
@@ -2370,30 +2413,12 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                     ) {
                         TypeLookupOutcome::Resolved(te) => {
                             let simple = target_type.rsplit('.').next().unwrap_or(target_type);
-                            let ctors: Vec<&CallableEntry> = model
+                            let declared_ctors: Vec<&CallableEntry> = model
                                 .callables_by_owner
                                 .get(&(te.id(), simple.to_string()))
-                                .map(|v| {
-                                    v.iter()
-                                        .filter(|c| {
-                                            c.sym.kind == "constructor"
-                                                && check_member_accessibility(
-                                                    parsed,
-                                                    owner_top,
-                                                    &enclosing_supers,
-                                                    MemberAccessContext::Constructor,
-                                                    c.sym.modifiers.visibility,
-                                                    c.sym.modifiers.is_static,
-                                                    &c.top_level_owner,
-                                                    &c.owner_id(),
-                                                    c.package_name.as_deref(),
-                                                    &c.root,
-                                                )
-                                        })
-                                        .collect()
-                                })
+                                .map(|v| v.iter().filter(|c| c.sym.kind == "constructor").collect())
                                 .unwrap_or_default();
-                            if ctors.is_empty() {
+                            if declared_ctors.is_empty() {
                                 // D2: No synthetic implicit constructor nodes and no Calls edges targeting type nodes!
                                 if te.stability == IrIdentityStability::DurableCanonical {
                                     edges.insert(IrEdge::new(
@@ -2407,72 +2432,100 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                                     ));
                                 }
                             } else {
-                                let locals = flat_locals(&scopes);
-                                match select_unique_callable_target(
-                                    &ctors,
-                                    args,
-                                    model,
-                                    parsed,
-                                    &enc_type_qnames,
-                                    &caller_tps,
-                                    &locals,
-                                    &mut deps,
-                                    &mut waiters,
-                                ) {
-                                    Ok((Some(winner), conf)) => {
-                                        if winner.sym.identity_stability
-                                            == IrIdentityStability::SnapshotOrdinalOnly
-                                        {
+                                let ctors: Vec<&CallableEntry> = declared_ctors
+                                    .into_iter()
+                                    .filter(|c| {
+                                        check_member_accessibility(
+                                            parsed,
+                                            owner_top,
+                                            &enclosing_supers,
+                                            MemberAccessContext::Constructor,
+                                            c.sym.modifiers.visibility,
+                                            c.sym.modifiers.is_static,
+                                            &c.top_level_owner,
+                                            &c.owner_id(),
+                                            c.package_name.as_deref(),
+                                            &c.root,
+                                        )
+                                    })
+                                    .collect();
+                                if ctors.is_empty() {
+                                    unresolved.insert(UnresolvedReference {
+                                        file: parsed.rel_path.clone(),
+                                        enclosing_symbol: Some(src_key.clone()),
+                                        line: *line,
+                                        kind: UnresolvedRefKind::Call,
+                                        raw_target: format!("new {target_type}"),
+                                        reason: UnresolvedRefReason::SymbolNotFoundInModule,
+                                    });
+                                } else {
+                                    let locals = flat_locals(&scopes);
+                                    match select_unique_callable_target(
+                                        &ctors,
+                                        args,
+                                        model,
+                                        parsed,
+                                        &enc_type_qnames,
+                                        &caller_tps,
+                                        &locals,
+                                        &mut deps,
+                                        &mut waiters,
+                                    ) {
+                                        Ok((Some(winner), conf)) => {
+                                            if winner.sym.identity_stability
+                                                == IrIdentityStability::SnapshotOrdinalOnly
+                                            {
+                                                unresolved.insert(UnresolvedReference {
+                                                    file: parsed.rel_path.clone(),
+                                                    enclosing_symbol: Some(src_key.clone()),
+                                                    line: *line,
+                                                    kind: UnresolvedRefKind::Call,
+                                                    raw_target: format!("new {target_type}"),
+                                                    reason:
+                                                        UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                                            candidates: vec![winner
+                                                                .sym
+                                                                .key
+                                                                .to_canonical_string()],
+                                                        },
+                                                });
+                                            } else {
+                                                let prov = if conf == Confidence::Extracted {
+                                                    EdgeProvenanceKind::LexicalDirectCall
+                                                } else {
+                                                    EdgeProvenanceKind::ConstructorBindingMethodDispatch
+                                                };
+                                                edges.insert(IrEdge::new(
+                                                    src_key.clone(),
+                                                    winner.sym.key.to_canonical_string(),
+                                                    RelationKind::Calls,
+                                                    prov,
+                                                    parsed.rel_path.clone(),
+                                                    *line,
+                                                    vec![format!("new {target_type}")],
+                                                ));
+                                            }
+                                        }
+                                        Ok((None, _)) => {
                                             unresolved.insert(UnresolvedReference {
                                                 file: parsed.rel_path.clone(),
                                                 enclosing_symbol: Some(src_key.clone()),
                                                 line: *line,
                                                 kind: UnresolvedRefKind::Call,
                                                 raw_target: format!("new {target_type}"),
-                                                reason:
-                                                    UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
-                                                        candidates: vec![winner
-                                                            .sym
-                                                            .key
-                                                            .to_canonical_string()],
-                                                    },
+                                                reason: UnresolvedRefReason::SymbolNotFoundInModule,
                                             });
-                                        } else {
-                                            let prov = if conf == Confidence::Extracted {
-                                                EdgeProvenanceKind::LexicalDirectCall
-                                            } else {
-                                                EdgeProvenanceKind::ConstructorBindingMethodDispatch
-                                            };
-                                            edges.insert(IrEdge::new(
-                                                src_key.clone(),
-                                                winner.sym.key.to_canonical_string(),
-                                                RelationKind::Calls,
-                                                prov,
-                                                parsed.rel_path.clone(),
-                                                *line,
-                                                vec![format!("new {target_type}")],
-                                            ));
                                         }
-                                    }
-                                    Ok((None, _)) => {
-                                        unresolved.insert(UnresolvedReference {
-                                            file: parsed.rel_path.clone(),
-                                            enclosing_symbol: Some(src_key.clone()),
-                                            line: *line,
-                                            kind: UnresolvedRefKind::Call,
-                                            raw_target: format!("new {target_type}"),
-                                            reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                                        });
-                                    }
-                                    Err(reason) => {
-                                        unresolved.insert(UnresolvedReference {
-                                            file: parsed.rel_path.clone(),
-                                            enclosing_symbol: Some(src_key.clone()),
-                                            line: *line,
-                                            kind: UnresolvedRefKind::Call,
-                                            raw_target: format!("new {target_type}"),
-                                            reason,
-                                        });
+                                        Err(reason) => {
+                                            unresolved.insert(UnresolvedReference {
+                                                file: parsed.rel_path.clone(),
+                                                enclosing_symbol: Some(src_key.clone()),
+                                                line: *line,
+                                                kind: UnresolvedRefKind::Call,
+                                                raw_target: format!("new {target_type}"),
+                                                reason,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -3448,14 +3501,17 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
     }
 
     deps.remove(&parsed.rel_path);
-    let completeness = if parsed.ext.has_wildcard_import {
+    let completeness = if parsed.ext.has_wildcard_import
+        || parsed.ext.parse_error_count > 0
+        || parsed.ext.parse_status != JavaParseStatus::Ok
+    {
         IrResolutionCompleteness::ConservativeApproximate
     } else {
         IrResolutionCompleteness::Complete
     };
     let capability = FileCapability {
         language: "java".to_string(),
-        analysis_tier: 2,
+        analysis_tier: 1,
         parse_status: parsed.ext.parse_status.as_str().to_string(),
         symbol_resolution: if parsed.ext.parse_status == JavaParseStatus::Failed {
             "unavailable".to_string()
@@ -3565,7 +3621,7 @@ impl JavaGraphBuilder {
                     parse_error_count: 0,
                     capability: FileCapability {
                         language: "java".into(),
-                        analysis_tier: 2,
+                        analysis_tier: 1,
                         parse_status: "ok".into(),
                         symbol_resolution: "ast_v2_local".into(),
                         call_graph: "java_ast_v2_cross_file".into(),
@@ -3663,7 +3719,8 @@ impl JavaGraphBuilder {
         F: FnOnce(&GraphIr, &IncrementalUpdateReport) -> Result<(), IrInvariantError>,
     {
         let mut next_files = self.files.clone();
-        let mut parser = new_java_parser();
+        let mut parser: Option<Option<tree_sitter::Parser>> = None;
+        let mut parse_call_count = 0u64;
         let mut report = IncrementalUpdateReport::default();
 
         let mut changed_or_removed_res: BTreeSet<String> = BTreeSet::new();
@@ -3693,7 +3750,9 @@ impl JavaGraphBuilder {
                 }
             }
             report.reparsed_files.insert(rel.clone());
-            let ext = extract_java_file_with_parser(parser.as_mut(), &rel, bytes);
+            parse_call_count += 1;
+            let p_opt = parser.get_or_insert_with(new_java_parser);
+            let ext = extract_java_file_with_parser(p_opt.as_mut(), &rel, bytes);
             let root = classify_java_source_root(&rel);
             if rel.ends_with("module-info.java") {
                 module_info_changed = true;
@@ -3729,7 +3788,7 @@ impl JavaGraphBuilder {
                         parse_error_count: 0,
                         capability: FileCapability {
                             language: "java".into(),
-                            analysis_tier: 2,
+                            analysis_tier: 1,
                             parse_status: "ok".into(),
                             symbol_resolution: "ast_v2_local".into(),
                             call_graph: "java_ast_v2_cross_file".into(),
@@ -3845,15 +3904,31 @@ impl JavaGraphBuilder {
 
         let next_graph = assemble_java_graph_ir(&next_files)?;
         let surviving: BTreeSet<String> = next_files.keys().cloned().collect();
+        let unchanged_reused_files: BTreeSet<String> = surviving
+            .difference(&report.reresolved_files)
+            .cloned()
+            .collect();
+        let parse_reused_file_count = surviving.difference(&report.reparsed_files).count() as u64;
+        let fully_reused_file_count = unchanged_reused_files.len() as u64;
+        report.unchanged_reused_files = unchanged_reused_files;
+        report.parsed_file_count = report.reparsed_files.len() as u64;
+        report.parse_reused_file_count = parse_reused_file_count;
+        report.resolved_file_count = report.reresolved_files.len() as u64;
+        report.fully_reused_file_count = fully_reused_file_count;
+        report.parser_init_count = if parser.is_some() { 1 } else { 0 };
+        report.parse_call_count = parse_call_count;
         let approx_changed: BTreeSet<String> = changed_or_removed_res
             .iter()
             .filter(|f| {
-                self.files
-                    .get(*f)
-                    .is_some_and(|e| e.parsed.ext.has_wildcard_import)
-                    || next_files
-                        .get(*f)
-                        .is_some_and(|e| e.parsed.ext.has_wildcard_import)
+                self.files.get(*f).is_some_and(|e| {
+                    e.parsed.ext.has_wildcard_import
+                        || e.parsed.ext.parse_error_count > 0
+                        || e.parsed.ext.parse_status != JavaParseStatus::Ok
+                }) || next_files.get(*f).is_some_and(|e| {
+                    e.parsed.ext.has_wildcard_import
+                        || e.parsed.ext.parse_error_count > 0
+                        || e.parsed.ext.parse_status != JavaParseStatus::Ok
+                })
             })
             .cloned()
             .collect();

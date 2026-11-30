@@ -807,14 +807,14 @@ fn match_nonpy_by_hint<'a>(
         return NonPyMatch::NotFound;
     };
     let cleaned = clean_symbol_name(Some(raw_sym));
-    let trimmed = cleaned.trim_start_matches('.');
+    let normalized_rust = cleaned.replace("::", ".");
+    let trimmed = normalized_rust.trim_start_matches('.');
     if trimmed.is_empty() {
         return NonPyMatch::NotFound;
     }
-    let normalized_rust = trimmed.replace("::", ".");
-    let (container, name) = match normalized_rust.rsplit_once('.') {
+    let (container, name) = match trimmed.rsplit_once('.') {
         Some((c, n)) => (Some(c), n),
-        None => (None, normalized_rust.as_str()),
+        None => (None, trimmed),
     };
     let matches: Vec<NonPySymbolRef<'a>> = syms
         .iter()
@@ -2056,7 +2056,8 @@ impl AnchorResolver for UnifiedSymbolResolver {
         ))]
         if let Some(res) = self.with_nonpy_symbols(rel_path, source_bytes, |parse_ok, syms| {
             let matched = if cleaned.contains("::")
-                && (!Self::is_rust_path(rel_path) || cleaned.contains('#'))
+                && (!(Self::is_rust_path(rel_path) || Self::is_cpp_path(rel_path))
+                    || cleaned.contains('#'))
             {
                 match_nonpy_by_canonical_key(syms, parse_ok, rel_path, &cleaned, None)
             } else {

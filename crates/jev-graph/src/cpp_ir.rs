@@ -30,12 +30,21 @@ pub const CPP_IR_CACHE_FORMAT_VER: u32 = 2;
 pub const CPP_IR_CACHE_HEADER_LEN: usize = 12;
 
 fn cpp_capability(parse_status: CppParseStatus, unresolved_references: u32) -> FileCapability {
+    let is_unavail = matches!(parse_status, CppParseStatus::Error | CppParseStatus::Unavailable);
     FileCapability {
         language: "cpp".to_string(),
         analysis_tier: 1,
         parse_status: parse_status.as_str().to_string(),
-        symbol_resolution: "ast_v2_local".to_string(),
-        call_graph: "cpp_ast_v2_cross_file".to_string(),
+        symbol_resolution: if is_unavail {
+            "unavailable".to_string()
+        } else {
+            "ast_v2_local".to_string()
+        },
+        call_graph: if is_unavail {
+            "unavailable".to_string()
+        } else {
+            "cpp_ast_v2_cross_file".to_string()
+        },
         unresolved_references,
     }
 }
@@ -395,6 +404,9 @@ impl CppGraphBuilder {
                     }
                     let mut all_agree = true;
                     for tu_root in &tus {
+                        if *tu_root != *hdr_path {
+                            hdr_res.deps.insert(tu_root.clone());
+                        }
                         let ok = if edge.relation == RelationKind::Calls {
                             tu_agrees_on_header_call(tu_root, hdr_ext, &edge, &self.extractions, &ctx)
                         } else {
@@ -3396,8 +3408,22 @@ fn resolve_static_member_call(
             }
         }
     }
-    if defs.len() != 1 {
+    if defs.is_empty() {
         push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
+        return;
+    }
+    if defs.len() > 1 {
+        let mut cands: Vec<String> = defs
+            .iter()
+            .filter_map(|d| d.def.canonical_key.clone())
+            .collect();
+        cands.sort();
+        cands.dedup();
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+        );
         return;
     }
     let entry = &defs[0];
@@ -3892,8 +3918,22 @@ fn resolve_unqualified_static_member_call(
             }
         }
     }
-    if defs.len() != 1 {
+    if defs.is_empty() {
         push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
+        return;
+    }
+    if defs.len() > 1 {
+        let mut cands: Vec<String> = defs
+            .iter()
+            .filter_map(|d| d.def.canonical_key.clone())
+            .collect();
+        cands.sort();
+        cands.dedup();
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+        );
         return;
     }
     let entry = &defs[0];
@@ -4214,8 +4254,22 @@ fn resolve_same_class_member_call(
             }
         }
     }
-    if defs.len() != 1 {
+    if defs.is_empty() {
         push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
+        return;
+    }
+    if defs.len() > 1 {
+        let mut cands: Vec<String> = defs
+            .iter()
+            .filter_map(|d| d.def.canonical_key.clone())
+            .collect();
+        cands.sort();
+        cands.dedup();
+        push_unres(
+            res,
+            is_complete,
+            UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+        );
         return;
     }
     let entry = &defs[0];
@@ -5978,9 +6032,17 @@ fn decode_cpp_resolved_v1(
         capability: FileCapability {
             language: "cpp".to_string(),
             analysis_tier: 1,
-            parse_status: dto.parse_status,
-            symbol_resolution: "ast_v2_local".to_string(),
-            call_graph: "cpp_ast_v2_cross_file".to_string(),
+            parse_status: dto.parse_status.clone(),
+            symbol_resolution: if matches!(dto.parse_status.as_str(), "failed" | "unavailable") {
+                "unavailable".to_string()
+            } else {
+                "ast_v2_local".to_string()
+            },
+            call_graph: if matches!(dto.parse_status.as_str(), "failed" | "unavailable") {
+                "unavailable".to_string()
+            } else {
+                "cpp_ast_v2_cross_file".to_string()
+            },
             unresolved_references: unresolved_count,
         },
     };

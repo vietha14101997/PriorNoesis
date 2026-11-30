@@ -1564,6 +1564,16 @@ fn walk_stmt_for_calls(
                     enclosing_calls.push(raw_target);
                     true
                 } else {
+                    walk_stmt_for_calls(
+                        fn_node,
+                        func_def_idx,
+                        symbol_idx,
+                        source,
+                        scopes,
+                        enclosing_calls,
+                        out_calls,
+                        has_body_preproc_hazard,
+                    );
                     false
                 };
                 if let Some(args) = node.child_by_field_name("arguments") {

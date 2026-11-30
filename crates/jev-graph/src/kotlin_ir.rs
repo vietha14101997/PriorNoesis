@@ -462,6 +462,7 @@ impl KotlinGraphBuilder {
                 max_blob_bytes,
                 max_total_bytes,
                 decoded_acc,
+                ext.parse_status,
             )?;
             if ext.body_fp != entry.content_blake3
                 || ext.body_fp != entry.body_fp
@@ -475,6 +476,7 @@ impl KotlinGraphBuilder {
             }
             if res.file_deps != entry.expected_file_deps
                 || res.waiter_keys != entry.expected_waiter_keys
+                || res.summary.capability.parse_status != entry.parse_status
             {
                 return Err(IrCacheError::Integrity(format!(
                     "mismatched Kotlin file_deps/waiters for '{}'",
@@ -1187,8 +1189,16 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
             language: "kotlin".to_string(),
             analysis_tier: 1,
             parse_status: ext.parse_status.as_str().to_string(),
-            symbol_resolution: "ast_v2_local".to_string(),
-            call_graph: "kotlin_ast_v2_cross_file".to_string(),
+            symbol_resolution: if ext.parse_status == KotlinParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "ast_v2_local".to_string()
+            },
+            call_graph: if ext.parse_status == KotlinParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "kotlin_ast_v2_cross_file".to_string()
+            },
             unresolved_references: unresolved.len() as u32,
         },
     };
@@ -3382,6 +3392,7 @@ fn decode_kt_resolved_v1(
     max_blob_bytes: usize,
     max_total_bytes: usize,
     decoded_acc: &mut usize,
+    parse_status: KotlinParseStatus,
 ) -> Result<(FileResolutionOutput, KotlinPhysicalInventory), IrCacheError> {
     if bytes.len() > max_blob_bytes {
         return Err(IrCacheError::CapExceeded("KTIRV resolved blob exceeds max_blob_bytes".to_string()));
@@ -3405,7 +3416,7 @@ fn decode_kt_resolved_v1(
     aligned.extend_from_slice(body);
     let dto = rkyv::from_bytes::<KtResolvedDto, rancor::Error>(&aligned)
         .map_err(|e| IrCacheError::Codec(format!("KTIRV resolved decode failed: {e}")))?;
-    Ok(dto_to_res(dto))
+    Ok(dto_to_res(dto, parse_status))
 }
 
 // ---------------------------------------------------------------------------
@@ -4020,7 +4031,10 @@ fn res_to_dto(res: &FileResolutionOutput, inv: &KotlinPhysicalInventory) -> KtRe
     }
 }
 
-fn dto_to_res(d: KtResolvedDto) -> (FileResolutionOutput, KotlinPhysicalInventory) {
+fn dto_to_res(
+    d: KtResolvedDto,
+    parse_status: KotlinParseStatus,
+) -> (FileResolutionOutput, KotlinPhysicalInventory) {
     let nodes = d
         .nodes
         .into_iter()
@@ -4130,13 +4144,17 @@ fn dto_to_res(d: KtResolvedDto) -> (FileResolutionOutput, KotlinPhysicalInventor
         capability: FileCapability {
             language: "kotlin".to_string(),
             analysis_tier: 1,
-            parse_status: if d.summary_parse_err_cnt == 0 {
-                "ok".to_string()
+            parse_status: parse_status.as_str().to_string(),
+            symbol_resolution: if parse_status == KotlinParseStatus::Failed {
+                "unavailable".to_string()
             } else {
-                "partial_error".to_string()
+                "ast_v2_local".to_string()
             },
-            symbol_resolution: "ast_v2_local".to_string(),
-            call_graph: "kotlin_ast_v2_cross_file".to_string(),
+            call_graph: if parse_status == KotlinParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "kotlin_ast_v2_cross_file".to_string()
+            },
             unresolved_references: unresolved.len() as u32,
         },
     };

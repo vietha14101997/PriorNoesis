@@ -933,22 +933,26 @@ fn resolve_direct_unqualified(
             }
         }
         if let Some(nested) = scope.nested_funcs_by_block_name.get(&(bid, callee_name)) {
-            let declared_before: Vec<&SwiftSymbol> = nested
-                .iter()
-                .copied()
-                .filter(|s| s.header_start_byte < call.byte_offset)
-                .collect();
-            if !declared_before.is_empty() {
-                resolve_callable_candidates(
-                    call,
-                    &declared_before,
-                    EdgeProvenanceKind::LexicalDirectCall,
-                    false, // Form B is already lexically owned by same callable
-                    scope,
-                    edges,
-                    unresolved,
-                    "SW-S1b",
-                );
+            if !nested.is_empty() {
+                let declared_before: Vec<&SwiftSymbol> = nested
+                    .iter()
+                    .copied()
+                    .filter(|s| s.header_start_byte < call.byte_offset)
+                    .collect();
+                if !declared_before.is_empty() && declared_before.len() == nested.len() {
+                    resolve_callable_candidates(
+                        call,
+                        &declared_before,
+                        EdgeProvenanceKind::LexicalDirectCall,
+                        false, // Form B is already lexically owned by same callable
+                        scope,
+                        edges,
+                        unresolved,
+                        "SW-S1b",
+                    );
+                } else {
+                    push_unres(UnresolvedRefReason::UnboundName, unresolved);
+                }
                 return;
             }
         }

@@ -1987,15 +1987,37 @@ fn resolve_c_call_site(
                 let mut cand_keys: Vec<String> =
                     cands.iter().map(|c| c.canonical_key.clone()).collect();
                 cand_keys.sort();
+                cand_keys.dedup();
+                if cand_keys.len() == 1 {
+                    res.waiters.insert(format!("sym:{callee}"));
+                    push_unres(
+                        res,
+                        UnresolvedRefReason::UnsupportedBuildConfig {
+                            detail: "header-included definition appears across multiple translation units"
+                                .to_string(),
+                        },
+                    );
+                } else {
+                    push_unres(
+                        res,
+                        UnresolvedRefReason::AmbiguousTarget {
+                            candidates: cand_keys,
+                        },
+                    );
+                }
+                return;
+            }
+            let cand = &cands[0];
+            if cand.from_included_header {
+                res.waiters.insert(format!("sym:{callee}"));
                 push_unres(
                     res,
-                    UnresolvedRefReason::AmbiguousTarget {
-                        candidates: cand_keys,
+                    UnresolvedRefReason::UnsupportedBuildConfig {
+                        detail: "provider definition only visible from included header".to_string(),
                     },
                 );
                 return;
             }
-            let cand = &cands[0];
             if !cand.is_durable {
                 res.waiters.insert(format!("sym:{callee}"));
                 push_unres(

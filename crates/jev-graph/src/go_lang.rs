@@ -1966,7 +1966,7 @@ pub fn extract_go_file_with_parser(
                                 decl_type_params_by_idx.push((sym_idx, tps));
                             }
                             let line = (spec.start_position().row + 1) as u32;
-                            for tr in extract_all_named_type_refs_from_node(tp, source_bytes) {
+                            for tr in extract_all_named_type_refs_keeping_predeclared(tp, source_bytes) {
                                 type_refs.push(GoTypeRefSite {
                                     enclosing_symbol: Some(sym_key_str.clone()),
                                     type_expr: tr,
@@ -2402,7 +2402,7 @@ pub fn extract_go_file_with_parser(
                         });
                         if let Some(t_node) = t_node_opt {
                             let line = (spec.start_position().row + 1) as u32;
-                            for tr in extract_all_named_type_refs_from_node(t_node, source_bytes) {
+                            for tr in extract_all_named_type_refs_keeping_predeclared(t_node, source_bytes) {
                                 type_refs.push(GoTypeRefSite {
                                     enclosing_symbol: Some(sym_key_str.clone()),
                                     type_expr: tr,
