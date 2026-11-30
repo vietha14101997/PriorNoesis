@@ -13,6 +13,9 @@ use crate::java_ir::JavaGraphBuilder;
 #[cfg(feature = "lang-kotlin")]
 use crate::kotlin_ir::KotlinGraphBuilder;
 use crate::scanner::KotlinPhysicalInventory;
+#[cfg(feature = "lang-swift")]
+use crate::swift_ir::SwiftGraphBuilder;
+use crate::scanner::SwiftPhysicalInventory;
 use crate::ir::{
     FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
     IrEdge, IrInvariantError, IrNode, UnresolvedReference,
@@ -105,7 +108,7 @@ pub(crate) enum FastDeltaOutcome {
     PostCheckRollback,
 }
 
-pub(crate) const PARTITION_SLOTS: usize = 10;
+pub(crate) const PARTITION_SLOTS: usize = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum PartitionKind {
@@ -119,6 +122,7 @@ pub(crate) enum PartitionKind {
     C = 7,
     Cpp = 8,
     Kotlin = 9,
+    Swift = 10,
 }
 
 impl PartitionKind {
@@ -133,6 +137,7 @@ impl PartitionKind {
         Self::C,
         Self::Cpp,
         Self::Kotlin,
+        Self::Swift,
     ];
 
     pub const fn slot_idx(self) -> usize {
@@ -151,6 +156,7 @@ impl PartitionKind {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
         }
     }
 
@@ -166,6 +172,7 @@ impl PartitionKind {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Kotlin => "kt",
+            Self::Swift => "sw",
         }
     }
 
@@ -181,6 +188,7 @@ impl PartitionKind {
                 | Self::C
                 | Self::Cpp
                 | Self::Kotlin
+                | Self::Swift
         )
     }
 
@@ -196,6 +204,7 @@ impl PartitionKind {
             Self::C => cfg!(feature = "lang-c"),
             Self::Cpp => cfg!(feature = "lang-cpp"),
             Self::Kotlin => cfg!(feature = "lang-kotlin"),
+            Self::Swift => cfg!(feature = "lang-swift"),
         }
     }
 
@@ -211,6 +220,7 @@ impl PartitionKind {
             "c" => Some(Self::C),
             "cpp" => Some(Self::Cpp),
             "kotlin" => Some(Self::Kotlin),
+            "swift" => Some(Self::Swift),
             _ => None,
         }
     }
@@ -248,6 +258,8 @@ impl PartitionKind {
             Some(Self::Cpp)
         } else if crate::scanner::is_kotlin_candidate_path(norm_rel) {
             Some(Self::Kotlin)
+        } else if crate::scanner::is_swift_candidate_path(norm_rel) {
+            Some(Self::Swift)
         } else if norm_rel.ends_with(".ts")
             || norm_rel.ends_with(".tsx")
             || norm_rel.ends_with(".mts")
@@ -277,6 +289,7 @@ impl PartitionKind {
             Self::C => cfg!(feature = "lang-c"),
             Self::Cpp => cfg!(feature = "lang-cpp"),
             Self::Kotlin => cfg!(feature = "lang-kotlin"),
+            Self::Swift => cfg!(feature = "lang-swift"),
             Self::TsJs => {
                 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
                 {
@@ -744,6 +757,8 @@ enum PartitionInstance {
     Cpp(Box<CppGraphBuilder>),
     #[cfg(feature = "lang-kotlin")]
     Kotlin(Box<KotlinGraphBuilder>),
+    #[cfg(feature = "lang-swift")]
+    Swift(Box<SwiftGraphBuilder>),
 }
 
 impl LanguagePartition for PartitionInstance {
@@ -769,6 +784,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Cpp(b) => LanguagePartition::graph(b.as_ref()),
             #[cfg(feature = "lang-kotlin")]
             Self::Kotlin(b) => LanguagePartition::graph(b.as_ref()),
+            #[cfg(feature = "lang-swift")]
+            Self::Swift(b) => LanguagePartition::graph(b.as_ref()),
         }
     }
 
@@ -874,6 +891,15 @@ impl LanguagePartition for PartitionInstance {
                 removed_manifests,
                 check_fn,
             ),
+            #[cfg(feature = "lang-swift")]
+            Self::Swift(b) => LanguagePartition::apply_changes_with_staged_check(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+                check_fn,
+            ),
         }
     }
 
@@ -965,6 +991,14 @@ impl LanguagePartition for PartitionInstance {
                 updated_manifests,
                 removed_manifests,
             ),
+            #[cfg(feature = "lang-swift")]
+            Self::Swift(b) => LanguagePartition::apply_changes_partition(
+                b.as_mut(),
+                updated_sources,
+                removed_sources,
+                updated_manifests,
+                removed_manifests,
+            ),
         }
     }
 
@@ -992,6 +1026,8 @@ impl LanguagePartition for PartitionInstance {
             Self::Cpp(b) => LanguagePartition::export_cache_entries(b.as_ref()),
             #[cfg(feature = "lang-kotlin")]
             Self::Kotlin(b) => LanguagePartition::export_cache_entries(b.as_ref()),
+            #[cfg(feature = "lang-swift")]
+            Self::Swift(b) => LanguagePartition::export_cache_entries(b.as_ref()),
         }
     }
 }
@@ -1003,6 +1039,7 @@ fn build_partition_from_sources_with_inventories(
     c_rejected_header_paths: &BTreeSet<String>,
     cpp_rejected_header_paths: &BTreeSet<String>,
     kotlin_inventory: &KotlinPhysicalInventory,
+    swift_inventory: &SwiftPhysicalInventory,
 ) -> Result<Option<PartitionInstance>, IrInvariantError> {
     if sources.is_empty() {
         return Ok(None);
@@ -1164,6 +1201,24 @@ fn build_partition_from_sources_with_inventories(
             #[cfg(not(feature = "lang-kotlin"))]
             {
                 let _ = (all_manifests, kotlin_inventory);
+                Ok(None)
+            }
+        }
+        PartitionKind::Swift => {
+            #[cfg(feature = "lang-swift")]
+            {
+                let _ = all_manifests;
+                let builder =
+                    SwiftGraphBuilder::build_from_sources_with_inventory(sources, swift_inventory);
+                if builder.graph().files.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PartitionInstance::Swift(Box::new(builder))))
+                }
+            }
+            #[cfg(not(feature = "lang-swift"))]
+            {
+                let _ = (all_manifests, swift_inventory);
                 Ok(None)
             }
         }
@@ -1395,6 +1450,27 @@ fn hydrate_partition_from_entries(
                 ))
             }
         }
+        PartitionKind::Swift => {
+            #[cfg(feature = "lang-swift")]
+            {
+                let _ = all_manifests;
+                Ok(Some(PartitionInstance::Swift(Box::new(
+                    SwiftGraphBuilder::from_hydrated_entries(
+                        entries,
+                        max_blob_bytes,
+                        max_total_bytes,
+                        decoded_acc,
+                    )?,
+                ))))
+            }
+            #[cfg(not(feature = "lang-swift"))]
+            {
+                let _ = (all_manifests, max_blob_bytes, max_total_bytes, decoded_acc);
+                Err(crate::ir_cache::IrCacheError::Integrity(
+                    "cached swift entries present while lang-swift is disabled".to_string(),
+                ))
+            }
+        }
     }
 }
 
@@ -1409,6 +1485,8 @@ pub struct WorkspaceGraphBuilder {
     cpp_rejected_inventory_known: bool,
     kotlin_inventory: KotlinPhysicalInventory,
     kotlin_inventory_known: bool,
+    swift_inventory: SwiftPhysicalInventory,
+    swift_inventory_known: bool,
     last_apply_fast_delta_outcome: FastDeltaOutcome,
 }
 
@@ -1434,6 +1512,13 @@ fn workspace_waiter_key(ns: &str, raw_key: &str) -> String {
                 raw_key.to_string()
             } else {
                 format!("kt:{raw_key}")
+            }
+        }
+        "sw" => {
+            if raw_key.starts_with("sw:") {
+                raw_key.to_string()
+            } else {
+                format!("sw:{raw_key}")
             }
         }
         _ => format!("{ns}:{raw_key}"),
@@ -2281,6 +2366,7 @@ impl WorkspaceGraphBuilder {
             None,
             None,
             next_kotlin_inventory,
+            None,
             post_merge_check,
         )
     }
@@ -2293,6 +2379,88 @@ impl WorkspaceGraphBuilder {
             &self.kotlin_inventory,
             self.kotlin_inventory_known,
             self.slots[PartitionKind::Kotlin.slot_idx()].is_some(),
+        )
+    }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.2 Level 1
+    /// map-based authoritative Swift inventory construction (`build_full_from_map_with_manifests_and_all_inventories`).
+    /// Only exposes existing `pub(crate)` authoritative construction to integration tests in `tests/`.
+    #[doc(hidden)]
+    pub fn build_full_from_map_with_swift_inventory_for_test(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        swift_inventory: &SwiftPhysicalInventory,
+    ) -> Result<Self, IrInvariantError> {
+        Self::build_full_from_map_with_manifests_and_all_inventories(
+            sources,
+            manifests,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &KotlinPhysicalInventory::default(),
+            swift_inventory,
+        )
+    }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.2 Level 1
+    /// incremental updates carrying an explicit `Option<&SwiftPhysicalInventory>` delta (`apply_changes_with_all_inventories`).
+    #[doc(hidden)]
+    pub fn apply_changes_with_swift_inventory_for_test(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_files: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        next_swift_inventory: Option<&SwiftPhysicalInventory>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_with_all_inventories(
+            updated_sources,
+            removed_files,
+            updated_manifests,
+            removed_manifests,
+            None,
+            None,
+            None,
+            next_swift_inventory,
+        )
+    }
+
+    /// Documented test-harness wrapper (`#[doc(hidden)]`) for Phase 2C.2 Level 1
+    /// RB-01..RB-04 transactional rollback tests (`apply_changes_internal` with explicit `next_swift_inventory` and `post_merge_check`).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_changes_with_swift_inventory_and_post_check_for_test<F>(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_files: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        next_swift_inventory: Option<&SwiftPhysicalInventory>,
+        post_merge_check: F,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError>
+    where
+        F: FnOnce(&GraphIr) -> Result<(), IrInvariantError>,
+    {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_files,
+            updated_manifests,
+            removed_manifests,
+            None,
+            None,
+            None,
+            next_swift_inventory,
+            post_merge_check,
+        )
+    }
+
+    /// Documented test-harness accessor (`#[doc(hidden)]`) returning
+    /// `(swift_inventory, swift_inventory_known, has_swift_partition)` for SW-M07/RB assertions.
+    #[doc(hidden)]
+    pub fn swift_inventory_state_for_test(&self) -> (&SwiftPhysicalInventory, bool, bool) {
+        (
+            &self.swift_inventory,
+            self.swift_inventory_known,
+            self.slots[PartitionKind::Swift.slot_idx()].is_some(),
         )
     }
 
@@ -2322,6 +2490,24 @@ impl WorkspaceGraphBuilder {
         c_rejected_header_paths: &BTreeSet<String>,
         cpp_rejected_header_paths: &BTreeSet<String>,
         kotlin_inventory: &KotlinPhysicalInventory,
+    ) -> Result<Self, IrInvariantError> {
+        Self::build_full_from_map_with_manifests_and_all_inventories(
+            sources,
+            manifests,
+            c_rejected_header_paths,
+            cpp_rejected_header_paths,
+            kotlin_inventory,
+            &SwiftPhysicalInventory::default(),
+        )
+    }
+
+    pub(crate) fn build_full_from_map_with_manifests_and_all_inventories(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        c_rejected_header_paths: &BTreeSet<String>,
+        cpp_rejected_header_paths: &BTreeSet<String>,
+        kotlin_inventory: &KotlinPhysicalInventory,
+        swift_inventory: &SwiftPhysicalInventory,
     ) -> Result<Self, IrInvariantError> {
         let mut norm_manifests = BTreeMap::new();
         for (rel, bytes) in manifests {
@@ -2422,6 +2608,31 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-kotlin"))]
         let _ = kotlin_inventory;
 
+        #[allow(unused_mut)]
+        let mut norm_swift_inventory = SwiftPhysicalInventory::default();
+        #[cfg(feature = "lang-swift")]
+        {
+            for raw_rej in &swift_inventory.rejected_swift_paths {
+                let rel = normalize_ws_rel_path(raw_rej);
+                if crate::scanner::is_swift_candidate_path(&rel)
+                    && !per_part_sources[PartitionKind::Swift.slot_idx()]
+                        .get(&rel)
+                        .is_some_and(|b| crate::scanner::is_swift_source_admitted(&rel, b))
+                {
+                    norm_swift_inventory.rejected_swift_paths.insert(rel);
+                }
+            }
+            for (rel, bytes) in &per_part_sources[PartitionKind::Swift.slot_idx()] {
+                if crate::scanner::is_swift_candidate_path(rel)
+                    && !crate::scanner::is_swift_source_admitted(rel, bytes)
+                {
+                    norm_swift_inventory.rejected_swift_paths.insert(rel.clone());
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-swift"))]
+        let _ = swift_inventory;
+
         let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
@@ -2432,6 +2643,7 @@ impl WorkspaceGraphBuilder {
                 &norm_c_rejected,
                 &norm_cpp_rejected,
                 &norm_kotlin_inventory,
+                &norm_swift_inventory,
             )?;
         }
 
@@ -2453,6 +2665,8 @@ impl WorkspaceGraphBuilder {
             cpp_rejected_inventory_known: true,
             kotlin_inventory: norm_kotlin_inventory,
             kotlin_inventory_known: true,
+            swift_inventory: norm_swift_inventory,
+            swift_inventory_known: true,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -2463,6 +2677,7 @@ impl WorkspaceGraphBuilder {
         let mut c_rejected_header_paths = BTreeSet::new();
         let mut cpp_rejected_header_paths = BTreeSet::new();
         let mut kotlin_inventory = KotlinPhysicalInventory::default();
+        let mut swift_inventory = SwiftPhysicalInventory::default();
         #[allow(clippy::too_many_arguments)]
         fn walk(
             base: &Path,
@@ -2473,11 +2688,13 @@ impl WorkspaceGraphBuilder {
             suppress_c: bool,
             suppress_cpp: bool,
             suppress_kotlin: bool,
+            suppress_swift: bool,
             sources: &mut BTreeMap<String, Vec<u8>>,
             manifests: &mut BTreeMap<String, Vec<u8>>,
             c_rejected_header_paths: &mut BTreeSet<String>,
             cpp_rejected_header_paths: &mut BTreeSet<String>,
             kotlin_inventory: &mut KotlinPhysicalInventory,
+            swift_inventory: &mut SwiftPhysicalInventory,
         ) -> Result<(), std::io::Error> {
             let dir_has_go_mod = cfg!(feature = "lang-go") && dir.join("go.mod").is_file();
             let dir_has_csproj = cfg!(feature = "lang-csharp")
@@ -2510,6 +2727,8 @@ impl WorkspaceGraphBuilder {
                         let child_suppress_c = suppress_c || nstr.starts_with("cmake-build-");
                         let child_suppress_cpp = suppress_cpp || nstr.starts_with("cmake-build-");
                         let child_suppress_kotlin = suppress_kotlin || nstr.as_ref() == ".gradle";
+                        let child_suppress_swift =
+                            suppress_swift || matches!(nstr.as_ref(), ".build" | ".swiftpm");
                         walk(
                             base,
                             &p,
@@ -2519,11 +2738,13 @@ impl WorkspaceGraphBuilder {
                             child_suppress_c,
                             child_suppress_cpp,
                             child_suppress_kotlin,
+                            child_suppress_swift,
                             sources,
                             manifests,
                             c_rejected_header_paths,
                             cpp_rejected_header_paths,
                             kotlin_inventory,
+                            swift_inventory,
                         )?;
                     }
                 } else if p.is_file() {
@@ -2568,6 +2789,10 @@ impl WorkspaceGraphBuilder {
                         if suppress_kotlin && pk == PartitionKind::Kotlin {
                             continue;
                         }
+                        #[cfg(feature = "lang-swift")]
+                        if suppress_swift && pk == PartitionKind::Swift {
+                            continue;
+                        }
                         let bytes = std::fs::read(&p)?;
                         if pk == PartitionKind::Bash
                             && !crate::scanner::is_bash_source_admitted(&rel, &bytes)
@@ -2596,6 +2821,12 @@ impl WorkspaceGraphBuilder {
                             kotlin_inventory.rejected_kt_paths.insert(rel);
                             continue;
                         }
+                        if pk == PartitionKind::Swift
+                            && !crate::scanner::is_swift_source_admitted(&rel, &bytes)
+                        {
+                            swift_inventory.rejected_swift_paths.insert(rel);
+                            continue;
+                        }
                         let _ = pk;
                         sources.insert(rel, bytes);
                     }
@@ -2612,18 +2843,21 @@ impl WorkspaceGraphBuilder {
             false,
             false,
             false,
+            false,
             &mut sources,
             &mut manifests,
             &mut c_rejected_header_paths,
             &mut cpp_rejected_header_paths,
             &mut kotlin_inventory,
+            &mut swift_inventory,
         )?;
-        Self::build_full_from_map_with_manifests_and_inventories(
+        Self::build_full_from_map_with_manifests_and_all_inventories(
             &sources,
             &manifests,
             &c_rejected_header_paths,
             &cpp_rejected_header_paths,
             &kotlin_inventory,
+            &swift_inventory,
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
@@ -2640,6 +2874,7 @@ impl WorkspaceGraphBuilder {
             removed_sources,
             updated_manifests,
             removed_manifests,
+            None,
             None,
             None,
             None,
@@ -2665,11 +2900,12 @@ impl WorkspaceGraphBuilder {
             next_c_rejected_headers,
             next_cpp_rejected_headers,
             None,
+            None,
             |_| Ok(()),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn apply_changes_with_inventories(
         &mut self,
         updated_sources: &BTreeMap<String, Vec<u8>>,
@@ -2688,6 +2924,32 @@ impl WorkspaceGraphBuilder {
             next_c_rejected_headers,
             next_cpp_rejected_headers,
             next_kotlin_inventory,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_changes_with_all_inventories(
+        &mut self,
+        updated_sources: &BTreeMap<String, Vec<u8>>,
+        removed_sources: &BTreeSet<String>,
+        updated_manifests: &BTreeMap<String, Vec<u8>>,
+        removed_manifests: &BTreeSet<String>,
+        next_c_rejected_headers: Option<&BTreeSet<String>>,
+        next_cpp_rejected_headers: Option<&BTreeSet<String>>,
+        next_kotlin_inventory: Option<&KotlinPhysicalInventory>,
+        next_swift_inventory: Option<&SwiftPhysicalInventory>,
+    ) -> Result<IncrementalUpdateReport, IrInvariantError> {
+        self.apply_changes_internal(
+            updated_sources,
+            removed_sources,
+            updated_manifests,
+            removed_manifests,
+            next_c_rejected_headers,
+            next_cpp_rejected_headers,
+            next_kotlin_inventory,
+            next_swift_inventory,
             |_| Ok(()),
         )
     }
@@ -2712,6 +2974,7 @@ impl WorkspaceGraphBuilder {
             None,
             None,
             None,
+            None,
             post_check,
         )
     }
@@ -2726,6 +2989,7 @@ impl WorkspaceGraphBuilder {
         next_c_rejected_headers: Option<&BTreeSet<String>>,
         next_cpp_rejected_headers: Option<&BTreeSet<String>>,
         next_kotlin_inventory: Option<&KotlinPhysicalInventory>,
+        next_swift_inventory: Option<&SwiftPhysicalInventory>,
         post_merge_check: F,
     ) -> Result<IncrementalUpdateReport, IrInvariantError>
     where
@@ -2912,6 +3176,42 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-kotlin"))]
         let _ = next_kotlin_inventory;
 
+        #[allow(unused_mut)]
+        let mut next_swift_inv = self.swift_inventory.clone();
+        #[allow(unused_mut)]
+        let mut next_swift_inv_known = self.swift_inventory_known;
+        #[cfg(feature = "lang-swift")]
+        {
+            let sw_idx = PartitionKind::Swift.slot_idx();
+            if let Some(explicit) = next_swift_inventory {
+                next_swift_inv.rejected_swift_paths.clear();
+                for raw_r in &explicit.rejected_swift_paths {
+                    let r = normalize_ws_rel_path(raw_r);
+                    if crate::scanner::is_swift_candidate_path(&r)
+                        && !upd_sources[sw_idx]
+                            .get(&r)
+                            .is_some_and(|b| crate::scanner::is_swift_source_admitted(&r, b))
+                    {
+                        next_swift_inv.rejected_swift_paths.insert(r);
+                    }
+                }
+                next_swift_inv_known = true;
+            } else {
+                for rem_p in &rem_sources[sw_idx] {
+                    next_swift_inv.rejected_swift_paths.remove(rem_p);
+                }
+                for (upd_p, bytes) in &upd_sources[sw_idx] {
+                    if crate::scanner::is_swift_source_admitted(upd_p, bytes) {
+                        next_swift_inv.rejected_swift_paths.remove(upd_p);
+                    } else if crate::scanner::is_swift_candidate_path(upd_p) {
+                        next_swift_inv.rejected_swift_paths.insert(upd_p.clone());
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "lang-swift"))]
+        let _ = next_swift_inventory;
+
         let mut changed = [false; PARTITION_SLOTS];
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
@@ -2974,6 +3274,25 @@ impl WorkspaceGraphBuilder {
             if let Some(PartitionInstance::Kotlin(ref kt_builder)) = self.slots[kt_idx] {
                 if kt_builder.known_kotlin_inventory() != &next_kt_inv {
                     changed[kt_idx] = true;
+                }
+            }
+        }
+        #[cfg(feature = "lang-swift")]
+        {
+            let sw_idx = PartitionKind::Swift.slot_idx();
+            if !next_swift_inv_known
+                && self.slots[sw_idx].is_none()
+                && upd_sources[sw_idx]
+                    .iter()
+                    .any(|(r, b)| crate::scanner::is_swift_source_admitted(r, b))
+            {
+                return Err(IrInvariantError::DanglingEdgeSource {
+                    src: "cannot create Swift partition via delta-only apply_changes on hydrated workspace with unknown Swift inventory".to_string(),
+                });
+            }
+            if let Some(PartitionInstance::Swift(ref sw_builder)) = self.slots[sw_idx] {
+                if sw_builder.known_swift_inventory() != &next_swift_inv {
+                    changed[sw_idx] = true;
                 }
             }
         }
@@ -3088,6 +3407,25 @@ impl WorkspaceGraphBuilder {
                                 },
                             )?
                         }
+                        #[cfg(feature = "lang-swift")]
+                        (PartitionKind::Swift, PartitionInstance::Swift(ref mut swb)) => {
+                            swb.apply_changes_with_inventory(
+                                &upd_sources[target_idx],
+                                &rem_sources[target_idx],
+                                Some(&next_swift_inv),
+                                |g, rep| {
+                                    stage_and_verify_single_partition_delta(
+                                        ws_graph,
+                                        target_kind.waiter_ns(),
+                                        g,
+                                        rep,
+                                        &other_parts,
+                                        post_merge_check,
+                                        outcome_slot,
+                                    )
+                                },
+                            )?
+                        }
                         (_, other_b) => other_b.apply_changes_with_staged_check(
                             &upd_sources[target_idx],
                             &rem_sources[target_idx],
@@ -3126,6 +3464,8 @@ impl WorkspaceGraphBuilder {
                 self.cpp_rejected_inventory_known = next_cpp_rej_known;
                 self.kotlin_inventory = next_kt_inv;
                 self.kotlin_inventory_known = next_kt_inv_known;
+                self.swift_inventory = next_swift_inv;
+                self.swift_inventory_known = next_swift_inv_known;
                 return Ok(combined);
             }
         }
@@ -3165,6 +3505,15 @@ impl WorkspaceGraphBuilder {
                                 |_, _| Ok(()),
                             )?
                         }
+                        #[cfg(feature = "lang-swift")]
+                        (PartitionKind::Swift, PartitionInstance::Swift(ref mut swb)) => {
+                            swb.apply_changes_with_inventory(
+                                &upd_sources[idx],
+                                &rem_sources[idx],
+                                Some(&next_swift_inv),
+                                |_, _| Ok(()),
+                            )?
+                        }
                         (_, other_b) => other_b.apply_changes_partition(
                             &upd_sources[idx],
                             &rem_sources[idx],
@@ -3184,6 +3533,7 @@ impl WorkspaceGraphBuilder {
                         &next_c_rej,
                         &next_cpp_rej,
                         &next_kt_inv,
+                        &next_swift_inv,
                     )? {
                         let n = b.graph().files.len() as u64;
                         combined.parsed_file_count += n;
@@ -3243,6 +3593,8 @@ impl WorkspaceGraphBuilder {
         self.cpp_rejected_inventory_known = next_cpp_rej_known;
         self.kotlin_inventory = next_kt_inv;
         self.kotlin_inventory_known = next_kt_inv_known;
+        self.swift_inventory = next_swift_inv;
+        self.swift_inventory_known = next_swift_inv_known;
         for (idx, next) in next_slots.into_iter().enumerate() {
             if changed[idx] {
                 self.slots[idx] = next;
@@ -3367,6 +3719,22 @@ impl WorkspaceGraphBuilder {
                 (KotlinPhysicalInventory::default(), true)
             }
         };
+        let (swift_inventory, swift_inventory_known) = {
+            #[cfg(feature = "lang-swift")]
+            {
+                if let Some(PartitionInstance::Swift(ref swb)) =
+                    slots[PartitionKind::Swift.slot_idx()]
+                {
+                    (swb.known_swift_inventory().clone(), true)
+                } else {
+                    (SwiftPhysicalInventory::default(), false)
+                }
+            }
+            #[cfg(not(feature = "lang-swift"))]
+            {
+                (SwiftPhysicalInventory::default(), true)
+            }
+        };
         Ok(Self {
             graph,
             manifests: norm_manifests,
@@ -3377,6 +3745,8 @@ impl WorkspaceGraphBuilder {
             cpp_rejected_inventory_known,
             kotlin_inventory,
             kotlin_inventory_known,
+            swift_inventory,
+            swift_inventory_known,
             last_apply_fast_delta_outcome: FastDeltaOutcome::NotAttempted,
         })
     }
@@ -3434,6 +3804,7 @@ mod tests {
                 &BTreeSet::new(),
                 &upd_manifests,
                 &BTreeSet::new(),
+                None,
                 None,
                 None,
                 None,

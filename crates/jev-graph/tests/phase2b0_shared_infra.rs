@@ -432,6 +432,9 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
         if cfg!(feature = "lang-kotlin") {
             expected_map.insert("kotlin", 1u32);
         }
+        if cfg!(feature = "lang-swift") {
+            expected_map.insert("swift", 1u32);
+        }
         let expected_epochs = format!(
             "{{{}}}",
             expected_map
@@ -822,6 +825,11 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
             jev_graph::scanner::LANG_MASK_KOTLIN
         } else {
             0
+        }
+        | if cfg!(feature = "lang-swift") {
+            jev_graph::scanner::LANG_MASK_SWIFT
+        } else {
+            0
         };
     assert_eq!(enabled_implemented_langs_mask(), expected_impl_mask);
     let mut expected_epochs = vec![
@@ -838,8 +846,11 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     ];
     if cfg!(feature = "lang-kotlin") {
         expected_epochs.push("kotlin");
-        expected_epochs.sort();
     }
+    if cfg!(feature = "lang-swift") {
+        expected_epochs.push("swift");
+    }
+    expected_epochs.sort();
     assert_eq!(
         implemented_grammar_epochs().keys().cloned().collect::<Vec<_>>(),
         expected_epochs
@@ -855,7 +866,7 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     seed_tier1a_worktree(&ws_unimpl);
 
     fs::write(ws_b.join("lib.hpp"), "int cpp_fn();\n").unwrap();
-    fs::write(ws_unimpl.join("lib.swift"), "func swiftFn() -> Int { return 1 }\n").unwrap();
+    fs::write(ws_unimpl.join("lib.zig"), "pub fn zigFn() i32 { return 1; }\n").unwrap();
 
     let tier1a_only_opts = ScanOptions {
         enabled_langs_mask: enabled_tier1a_langs_mask(),
@@ -899,5 +910,9 @@ fn ckpt_2b0_tier1b_grammars_registered_and_abi_valid_without_advertising_adapter
     assert_eq!(
         UnifiedSymbolResolver::expected_ast_v2_lang_for_path("App.kt"),
         Some("kotlin")
+    );
+    assert_eq!(
+        UnifiedSymbolResolver::expected_ast_v2_lang_for_path("App.swift"),
+        Some("swift")
     );
 }

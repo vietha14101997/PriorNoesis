@@ -9,7 +9,8 @@
     feature = "lang-c",
     feature = "lang-cpp",
     feature = "lang-bash",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub mod ast_v2;
 #[cfg(feature = "lang-bash")]
@@ -58,7 +59,8 @@ pub mod mmap_view;
     feature = "lang-c",
     feature = "lang-cpp",
     feature = "lang-bash",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub mod publish;
 #[cfg(feature = "lang-python")]
@@ -70,6 +72,10 @@ pub mod rust_ir;
 #[cfg(feature = "lang-rust")]
 pub mod rust_lang;
 pub mod scanner;
+#[cfg(feature = "lang-swift")]
+pub mod swift_ir;
+#[cfg(feature = "lang-swift")]
+pub mod swift_lang;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 pub mod ts_js;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -86,7 +92,8 @@ pub mod unified;
     feature = "lang-c",
     feature = "lang-cpp",
     feature = "lang-bash",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub mod workspace_ir;
 
@@ -123,7 +130,8 @@ pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
     feature = "lang-c",
     feature = "lang-cpp",
     feature = "lang-bash",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
@@ -141,6 +149,10 @@ pub use go_ir::GoGraphBuilder;
 pub use java_ir::JavaGraphBuilder;
 #[cfg(feature = "lang-kotlin")]
 pub use kotlin_ir::KotlinGraphBuilder;
+#[cfg(feature = "lang-swift")]
+pub use swift_ir::SwiftGraphBuilder;
+#[cfg(feature = "lang-swift")]
+pub use scanner::SwiftPhysicalInventory;
 pub use ir::{
     EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr,
     IncrementalUpdateReport, InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError,
@@ -165,7 +177,8 @@ pub use unified::UnifiedSymbolResolver;
     feature = "lang-c",
     feature = "lang-cpp",
     feature = "lang-bash",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 pub use workspace_ir::WorkspaceGraphBuilder;
 

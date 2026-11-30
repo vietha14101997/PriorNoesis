@@ -14,6 +14,7 @@ pub enum LanguageId {
     Cpp,
     Bash,
     Kotlin,
+    Swift,
 }
 
 impl LanguageId {
@@ -30,6 +31,7 @@ impl LanguageId {
             Self::Cpp => "cpp",
             Self::Bash => "bash",
             Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
         }
     }
 }
@@ -122,7 +124,12 @@ const KOTLIN_EPOCH: Option<u32> = Some(crate::ast_v2::KOTLIN_GRAMMAR_EPOCH);
 #[cfg(not(feature = "lang-kotlin"))]
 const KOTLIN_EPOCH: Option<u32> = None;
 
-pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 11] = [
+#[cfg(feature = "lang-swift")]
+const SWIFT_EPOCH: Option<u32> = Some(crate::ast_v2::SWIFT_GRAMMAR_EPOCH);
+#[cfg(not(feature = "lang-swift"))]
+const SWIFT_EPOCH: Option<u32> = None;
+
+pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 12] = [
     LanguageDescriptor {
         id: LanguageId::Python,
         canonical_name: "python",
@@ -222,6 +229,15 @@ pub const REGISTERED_LANGUAGES: [LanguageDescriptor; 11] = [
         grammar_compiled: cfg!(feature = "lang-kotlin"),
         grammar_epoch: KOTLIN_EPOCH,
     },
+    LanguageDescriptor {
+        id: LanguageId::Swift,
+        canonical_name: "swift",
+        tier: LanguageTier::Tier2,
+        mask_bit: crate::scanner::LANG_MASK_SWIFT,
+        support_status: LanguageSupportStatus::Implemented,
+        grammar_compiled: cfg!(feature = "lang-swift"),
+        grammar_epoch: SWIFT_EPOCH,
+    },
 ];
 
 pub fn all_registered_languages() -> &'static [LanguageDescriptor] {
@@ -285,7 +301,8 @@ pub fn verify_compiled_grammar_abi(lang: LanguageId) -> Result<bool, String> {
         feature = "lang-c",
         feature = "lang-cpp",
         feature = "lang-bash",
-        feature = "lang-kotlin"
+        feature = "lang-kotlin",
+        feature = "lang-swift"
     )))]
     {
         let _ = lang;
@@ -303,7 +320,8 @@ pub fn verify_compiled_grammar_abi(lang: LanguageId) -> Result<bool, String> {
         feature = "lang-c",
         feature = "lang-cpp",
         feature = "lang-bash",
-        feature = "lang-kotlin"
+        feature = "lang-kotlin",
+        feature = "lang-swift"
     ))]
     {
         let pair: Option<(tree_sitter::Language, &'static str)> = match lang {
@@ -432,6 +450,16 @@ pub fn verify_compiled_grammar_abi(lang: LanguageId) -> Result<bool, String> {
                     None
                 }
             }
+            LanguageId::Swift => {
+                #[cfg(feature = "lang-swift")]
+                {
+                    Some((tree_sitter_swift::LANGUAGE.into(), "func ok() -> Int { 1 }\n"))
+                }
+                #[cfg(not(feature = "lang-swift"))]
+                {
+                    None
+                }
+            }
         };
 
         let Some((ts_lang, snippet)) = pair else {
@@ -473,6 +501,7 @@ mod tests {
                         | LanguageId::Cpp
                         | LanguageId::Bash
                         | LanguageId::Kotlin
+                        | LanguageId::Swift
                 ) {
                     assert_eq!(desc.support_status, LanguageSupportStatus::Implemented);
                     assert_eq!(desc.is_active_implemented(), desc.grammar_compiled);
@@ -519,6 +548,11 @@ mod tests {
             }
             | if cfg!(feature = "lang-kotlin") {
                 crate::scanner::LANG_MASK_KOTLIN
+            } else {
+                0
+            }
+            | if cfg!(feature = "lang-swift") {
+                crate::scanner::LANG_MASK_SWIFT
             } else {
                 0
             };

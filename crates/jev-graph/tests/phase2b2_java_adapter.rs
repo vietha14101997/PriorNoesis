@@ -569,11 +569,11 @@ fn p2b2_jb_registry_activated_and_csr_file_kind() {
     let view = OwnedCsrView::from_bytes(&bytes).unwrap();
     assert_eq!(view.file_capability("App.java").unwrap().language, "java");
 
-    snap.files[0].kind = 18;
+    snap.files[0].kind = 19;
     let (bad_bytes, _) = serialize_framed_snapshot(&snap).unwrap();
     assert!(matches!(
         OwnedCsrView::from_bytes(&bad_bytes),
-        Err(SnapshotValidationError::InvalidFileKind(18))
+        Err(SnapshotValidationError::InvalidFileKind(19))
     ));
 }
 

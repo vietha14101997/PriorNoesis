@@ -1,0 +1,1899 @@
+#![allow(clippy::too_many_lines)]
+
+#[cfg(not(feature = "lang-swift"))]
+#[test]
+fn p2c2_swift_disabled_feature_verification_unavailable() {
+    use jev_graph::lang_registry::{descriptor_for, LanguageId, LanguageSupportStatus, LanguageTier};
+    use jev_graph::scanner::{enabled_implemented_langs_mask, scan_workspace_worktree_with_options, ScanHooks, ScanOptions, LANG_MASK_SWIFT};
+    use jev_graph::unified::UnifiedSymbolResolver;
+    use jev_symbol::{AnchorResolver, AnchorState, AnchorVerifyInput};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let desc = descriptor_for(LanguageId::Swift);
+    assert_eq!(desc.canonical_name, "swift");
+    assert_eq!(desc.tier, LanguageTier::Tier2);
+    assert_eq!(desc.support_status, LanguageSupportStatus::Implemented);
+    assert!(!desc.grammar_compiled);
+    assert_eq!(enabled_implemented_langs_mask() & LANG_MASK_SWIFT, 0);
+
+    let src = b"private func run() -> Int { return 1 }\n";
+    let resolver = UnifiedSymbolResolver::new();
+    let v = resolver.verify_anchor_bytes(
+        &AnchorVerifyInput {
+            rel_path: "S1.swift",
+            symbol_name: Some("run"),
+            canonical_key: Some("S1.swift::run#function#97ab45e4164f4107"),
+            signature_hash: Some("97ab45e4164f4107"),
+            fp_v1_legacy: None,
+            fp_v2_ast: Some("ast-v2:swift:1:1:0123456789abcdef0123456789abcdef"),
+        },
+        src,
+    );
+    assert_eq!(v.state, AnchorState::VerificationUnavailable);
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("S1.swift"), src).unwrap();
+    let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions::default()).unwrap();
+    assert!(!snap.sources.contains_key("S1.swift"));
+    assert!(snap.swift_inventory.rejected_swift_paths.is_empty());
+}
+
+#[cfg(feature = "lang-swift")]
+mod sw_enabled {
+    use jev_graph::ir::{EdgeProvenanceKind, IrInvariantError, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason};
+    use jev_graph::ir_cache::{CacheLoadOutcome, CacheWriteStatus, IrCache, IrCacheCompatKey, CachePolicy};
+    use jev_graph::leiden::CommunityPolicy;
+    use jev_graph::publish::{PublishError, PublishHooks};
+    use jev_graph::scanner::{scan_workspace_worktree_with_options, ScanHooks, ScanOptions, SnapshotScanError, SwiftPhysicalInventory, LANG_MASK_PYTHON, LANG_MASK_SWIFT};
+    #[cfg(feature = "lang-c")]
+    use jev_graph::scanner::LANG_MASK_C;
+    #[cfg(feature = "lang-kotlin")]
+    use jev_graph::scanner::LANG_MASK_KOTLIN;
+    use jev_graph::swift_ir::SwiftGraphBuilder;
+    use jev_graph::swift_lang::{extract_swift_file, reset_swift_thread_parse_stats, swift_thread_parse_stats, SwiftParseStatus};
+    use jev_graph::workspace_ir::WorkspaceGraphBuilder;
+    use jev_graph::{compile_graph_ir_to_csr, serialize_framed_snapshot, Confidence, CsrHeaderMetadata, FileKind, GraphIndexView, GraphIr, GraphPublisher, IrIdentityStability, MmapCsrView, OwnedCsrView, PublishOptions, PublishOutcome, RelationKind, SnapshotValidationError, PREAMBLE_SIZE};
+    use jev_storage::{IrCacheDb, IrCacheLimits, StorageError, WorktreeCacheBuildLock};
+    use jev_symbol::SymbolKey;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    struct ExpSym {
+        canonical_key: &'static str,
+        rel_path: &'static str,
+        container: Option<&'static str>,
+        name: &'static str,
+        kind: &'static str,
+        is_module: bool,
+        is_ordinal: bool,
+    }
+
+    struct ExpEdge {
+        src: &'static str,
+        dst: &'static str,
+        relation: RelationKind,
+        confidence: Confidence,
+        provenance: EdgeProvenanceKind,
+        site_file: &'static str,
+        site_line: u32,
+    }
+
+    fn check_symbols(fid: &str, graph: &GraphIr, exps: &[ExpSym], subset_only: bool, failures: &mut Vec<String>) {
+        if !subset_only && graph.nodes.len() != exps.len() {
+            let keys: Vec<&String> = graph.nodes.keys().collect();
+            failures.push(format!("{fid}: expected {} symbols, got {}: {keys:?}", exps.len(), graph.nodes.len()));
+        }
+        for e in exps {
+            let Some(n) = graph.nodes.get(e.canonical_key) else {
+                let keys: Vec<&String> = graph.nodes.keys().collect();
+                failures.push(format!("{fid}: missing expected symbol {} (actual={keys:?})", e.canonical_key));
+                continue;
+            };
+            if n.file_path != e.rel_path || n.container.as_deref() != e.container || n.name != e.name || n.kind != e.kind {
+                failures.push(format!("{fid}: field mismatch for {}: {n:?}", e.canonical_key));
+            }
+            let exp_ik = if e.is_module { NodeIdentityKind::Module } else { NodeIdentityKind::Symbol };
+            let exp_st = if e.is_ordinal { IrIdentityStability::SnapshotOrdinalOnly } else { IrIdentityStability::DurableCanonical };
+            if n.identity_kind != exp_ik || n.identity_stability != exp_st {
+                failures.push(format!("{fid}: identity meta mismatch for {}", e.canonical_key));
+            }
+            let sk = SymbolKey::from_canonical_string(&n.canonical_key);
+            if sk.as_ref().map(|s| s.to_canonical_string()) != Some(n.canonical_key.clone()) {
+                failures.push(format!("{fid}: SymbolKey roundtrip failed for {}", n.canonical_key));
+            }
+            if let Some(sk) = sk {
+                if sk.has_ordinal_discriminator() != e.is_ordinal {
+                    failures.push(format!("{fid}: has_ordinal_discriminator mismatch for {}", n.canonical_key));
+                }
+            }
+            if !e.is_module && !n.has_parse_error {
+                let ok_fp = n.ast_v2_fp.as_deref().is_some_and(|fp| fp.starts_with("ast-v2:swift:1:1:") && fp.len() == "ast-v2:swift:1:1:".len() + 32);
+                if !ok_fp {
+                    failures.push(format!("{fid}: invalid ast_v2_fp {:?} for {}", n.ast_v2_fp, e.canonical_key));
+                }
+            }
+        }
+    }
+
+    fn check_edges(fid: &str, graph: &GraphIr, exps: &[ExpEdge], failures: &mut Vec<String>) {
+        if graph.edges.len() != exps.len() {
+            failures.push(format!("{fid}: expected {} edges, got {}: {:?}", exps.len(), graph.edges.len(), graph.edges));
+        }
+        for e in exps {
+            let found = graph.edges.iter().any(|ge| {
+                ge.src == e.src
+                    && ge.dst == e.dst
+                    && ge.relation == e.relation
+                    && ge.confidence == e.confidence
+                    && ge.provenance.kind == e.provenance
+                    && ge.provenance.site_file == e.site_file
+                    && ge.provenance.site_line == e.site_line
+            });
+            if !found {
+                failures.push(format!("{fid}: missing edge {} -> {} ({:?}) in {:?}", e.src, e.dst, e.provenance, graph.edges));
+            }
+        }
+    }
+
+    fn sw_dirty_sig_for_sources(sources: &BTreeMap<String, Vec<u8>>, rej: &SwiftPhysicalInventory, mask: u32) -> String {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        for (rel, bytes) in sources {
+            let p = ws.join(rel);
+            if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+            fs::write(p, bytes).unwrap();
+        }
+        for r in &rej.rejected_swift_paths {
+            let p = ws.join(r);
+            if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+            let mut b = vec![0xEF, 0xBB, 0xBF];
+            b.extend_from_slice(b"private func rej() {}\n");
+            fs::write(p, b).unwrap();
+        }
+        let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: mask, ..ScanOptions::default() }).unwrap();
+        hex::encode(snap.digest.dirty_sig)
+    }
+
+    fn frame_part_b3(h: &mut blake3::Hasher, tag: &[u8], data: &[u8]) {
+        h.update(&(tag.len() as u32).to_le_bytes());
+        h.update(tag);
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(data);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn framed_blob_b3(
+        kind_tag: &[u8],
+        rel_path: &str,
+        partition: &str,
+        content_blake3: &str,
+        body_fp: &str,
+        file_resolution_fp: &str,
+        resolution_fp: &str,
+        parse_status: &str,
+        completeness: &str,
+        payload: &[u8],
+    ) -> String {
+        let mut h = blake3::Hasher::new();
+        frame_part_b3(&mut h, b"KIND", kind_tag);
+        frame_part_b3(&mut h, b"PATH", rel_path.as_bytes());
+        frame_part_b3(&mut h, b"PART", partition.as_bytes());
+        frame_part_b3(&mut h, b"CBLK", content_blake3.as_bytes());
+        frame_part_b3(&mut h, b"BFP", body_fp.as_bytes());
+        frame_part_b3(&mut h, b"FRFP", file_resolution_fp.as_bytes());
+        frame_part_b3(&mut h, b"RFP", resolution_fp.as_bytes());
+        frame_part_b3(&mut h, b"PSTS", parse_status.as_bytes());
+        frame_part_b3(&mut h, b"COMP", completeness.as_bytes());
+        frame_part_b3(&mut h, b"DATA", payload);
+        hex::encode(h.finalize().as_bytes())
+    }
+
+    #[test]
+    fn p2c2_swift_frozen_concrete_fixtures() {
+        let mut failures: Vec<String> = Vec::new();
+        // SW-C01a: exact_admission_and_exclusions
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Package.swift".to_string(), vec![47u8, 47, 32, 115, 119, 105, 102, 116, 45, 116, 111, 111, 108, 115, 45, 118, 101, 114, 115, 105, 111, 110, 58, 53, 46, 57, 10, 108, 101, 116, 32, 120, 32, 61, 32, 49, 10]);
+            files.insert("Package@swift-5.9.swift".to_string(), vec![47u8, 47, 32, 111, 118, 101, 114, 114, 105, 100, 101, 10]);
+            files.insert("Sources/.build/Gen.swift".to_string(), vec![102u8, 117, 110, 99, 32, 105, 110, 115, 105, 100, 101, 66, 117, 105, 108, 100, 40, 41, 32, 123, 125, 10]);
+            files.insert("Sources/.swiftpm/Cfg.swift".to_string(), vec![102u8, 117, 110, 99, 32, 105, 110, 115, 105, 100, 101, 83, 119, 105, 102, 116, 112, 109, 40, 41, 32, 123, 125, 10]);
+            files.insert("Sources/App.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 107, 70, 110, 40, 41, 32, 123, 125, 10]);
+            files.insert("Sources/Header.h".to_string(), vec![105u8, 110, 116, 32, 99, 95, 104, 100, 114, 40, 118, 111, 105, 100, 41, 59, 10]);
+            files.insert("Sources/IgnoreMe.SWIFT".to_string(), vec![102u8, 117, 110, 99, 32, 105, 103, 110, 111, 114, 101, 100, 85, 112, 112, 101, 114, 40, 41, 32, 123, 125, 10]);
+            files.insert("Sources/Objc.m".to_string(), vec![64u8, 105, 110, 116, 101, 114, 102, 97, 99, 101, 32, 65, 32, 64, 101, 110, 100, 10]);
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            for (rel, bytes) in &files {
+                let p = ws.join(rel);
+                if let Some(par) = p.parent() { fs::create_dir_all(par).unwrap(); }
+                fs::write(p, bytes).unwrap();
+            }
+            let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() }).unwrap();
+            let exp_adm: Vec<&str> = vec!["Sources/App.swift"];
+            let act_adm: Vec<&str> = snap.sources.keys().map(String::as_str).collect();
+            if act_adm != exp_adm { failures.push(format!("SW-C01a: admitted {act_adm:?} != {exp_adm:?}")); }
+            let exp_rej: Vec<&str> = vec![];
+            let act_rej: Vec<&str> = snap.swift_inventory.rejected_swift_paths.iter().map(String::as_str).collect();
+            if act_rej != exp_rej { failures.push(format!("SW-C01a: rej {act_rej:?} != {exp_rej:?}")); }
+            let sb = SwiftGraphBuilder::build_from_sources_with_inventory(&snap.sources, &snap.swift_inventory);
+            let mb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&snap.sources, &BTreeMap::new(), &snap.swift_inventory).unwrap();
+            if sb.graph() != mb.graph() { failures.push("SW-C01a: swift vs map mismatch".to_string()); }
+            let wb = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            let wb_swift_files: BTreeMap<_, _> = wb.graph().files.iter().filter(|(p, _)| p.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let wb_swift_nodes: BTreeMap<_, _> = wb.graph().nodes.iter().filter(|(_, n)| n.file_path.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let wb_swift_edges: BTreeSet<_> = wb.graph().edges.iter().filter(|ge| ge.src.split("::").next().is_some_and(|p| p.ends_with(".swift")) || ge.dst.split("::").next().is_some_and(|p| p.ends_with(".swift"))).cloned().collect();
+            if wb_swift_files != sb.graph().files || wb_swift_nodes != sb.graph().nodes || wb_swift_edges != sb.graph().edges { failures.push("SW-C01a: dir vs map swift slice mismatch".to_string()); }
+            let exps = vec![
+                ExpSym { canonical_key: "Sources/App.swift::<module>#module", rel_path: "Sources/App.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Sources/App.swift::okFn#function#1ce324a33f7a0baa", rel_path: "Sources/App.swift", container: None, name: "okFn", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C01a", sb.graph(), &exps, false, &mut failures);
+            check_edges("SW-C01a", sb.graph(), &[], &mut failures);
+        }
+        // SW-C01b: exact_bom_nul_rejection
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Bom.swift".to_string(), vec![239u8, 187, 191, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 111, 109, 70, 110, 40, 41, 32, 123, 125, 10]);
+            files.insert("Good.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 111, 100, 70, 110, 40, 41, 32, 123, 125, 10]);
+            files.insert("Nul.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 110, 117, 108, 70, 110, 40, 41, 32, 123, 125, 0, 10]);
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            for (rel, bytes) in &files {
+                let p = ws.join(rel);
+                if let Some(par) = p.parent() { fs::create_dir_all(par).unwrap(); }
+                fs::write(p, bytes).unwrap();
+            }
+            let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() }).unwrap();
+            let exp_adm: Vec<&str> = vec!["Good.swift"];
+            let act_adm: Vec<&str> = snap.sources.keys().map(String::as_str).collect();
+            if act_adm != exp_adm { failures.push(format!("SW-C01b: admitted {act_adm:?} != {exp_adm:?}")); }
+            let exp_rej: Vec<&str> = vec!["Bom.swift", "Nul.swift"];
+            let act_rej: Vec<&str> = snap.swift_inventory.rejected_swift_paths.iter().map(String::as_str).collect();
+            if act_rej != exp_rej { failures.push(format!("SW-C01b: rej {act_rej:?} != {exp_rej:?}")); }
+            let sb = SwiftGraphBuilder::build_from_sources_with_inventory(&snap.sources, &snap.swift_inventory);
+            let mb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&snap.sources, &BTreeMap::new(), &snap.swift_inventory).unwrap();
+            if sb.graph() != mb.graph() { failures.push("SW-C01b: swift vs map mismatch".to_string()); }
+            let wb = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            let wb_swift_files: BTreeMap<_, _> = wb.graph().files.iter().filter(|(p, _)| p.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let wb_swift_nodes: BTreeMap<_, _> = wb.graph().nodes.iter().filter(|(_, n)| n.file_path.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let wb_swift_edges: BTreeSet<_> = wb.graph().edges.iter().filter(|ge| ge.src.split("::").next().is_some_and(|p| p.ends_with(".swift")) || ge.dst.split("::").next().is_some_and(|p| p.ends_with(".swift"))).cloned().collect();
+            if wb_swift_files != sb.graph().files || wb_swift_nodes != sb.graph().nodes || wb_swift_edges != sb.graph().edges { failures.push("SW-C01b: dir vs map swift slice mismatch".to_string()); }
+            let exps = vec![
+                ExpSym { canonical_key: "Good.swift::<module>#module", rel_path: "Good.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Good.swift::goodFn#function#1ce324a33f7a0baa", rel_path: "Good.swift", container: None, name: "goodFn", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C01b", sb.graph(), &exps, false, &mut failures);
+            check_edges("SW-C01b", sb.graph(), &[], &mut failures);
+        }
+        // SW-C01c: exact_invalid_utf8_rejection
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("GoodUtf8.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 111, 100, 85, 116, 102, 56, 40, 41, 32, 123, 125, 10]);
+            files.insert("InvalidUtf8.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 97, 100, 85, 116, 102, 56, 40, 41, 32, 123, 125, 255, 254, 10]);
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            for (rel, bytes) in &files {
+                let p = ws.join(rel);
+                if let Some(par) = p.parent() { fs::create_dir_all(par).unwrap(); }
+                fs::write(p, bytes).unwrap();
+            }
+            let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() }).unwrap();
+            let exp_adm: Vec<&str> = vec!["GoodUtf8.swift"];
+            let act_adm: Vec<&str> = snap.sources.keys().map(String::as_str).collect();
+            if act_adm != exp_adm { failures.push(format!("SW-C01c: admitted {act_adm:?} != {exp_adm:?}")); }
+            let exp_rej: Vec<&str> = vec!["InvalidUtf8.swift"];
+            let act_rej: Vec<&str> = snap.swift_inventory.rejected_swift_paths.iter().map(String::as_str).collect();
+            if act_rej != exp_rej { failures.push(format!("SW-C01c: rej {act_rej:?} != {exp_rej:?}")); }
+            let sb = SwiftGraphBuilder::build_from_sources_with_inventory(&snap.sources, &snap.swift_inventory);
+            let mb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&snap.sources, &BTreeMap::new(), &snap.swift_inventory).unwrap();
+            if sb.graph() != mb.graph() { failures.push("SW-C01c: swift vs map mismatch".to_string()); }
+            let wb = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            let wb_swift_files: BTreeMap<_, _> = wb.graph().files.iter().filter(|(p, _)| p.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let wb_swift_nodes: BTreeMap<_, _> = wb.graph().nodes.iter().filter(|(_, n)| n.file_path.ends_with(".swift")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let wb_swift_edges: BTreeSet<_> = wb.graph().edges.iter().filter(|ge| ge.src.split("::").next().is_some_and(|p| p.ends_with(".swift")) || ge.dst.split("::").next().is_some_and(|p| p.ends_with(".swift"))).cloned().collect();
+            if wb_swift_files != sb.graph().files || wb_swift_nodes != sb.graph().nodes || wb_swift_edges != sb.graph().edges { failures.push("SW-C01c: dir vs map swift slice mismatch".to_string()); }
+            let exps = vec![
+                ExpSym { canonical_key: "GoodUtf8.swift::<module>#module", rel_path: "GoodUtf8.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "GoodUtf8.swift::goodUtf8#function#1ce324a33f7a0baa", rel_path: "GoodUtf8.swift", container: None, name: "goodUtf8", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C01c", sb.graph(), &exps, false, &mut failures);
+            check_edges("SW-C01c", sb.graph(), &[], &mut failures);
+        }
+        // SW-C01d: exact_descriptor_anchored_symlink_exclusion
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Real.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 101, 97, 108, 70, 110, 40, 41, 32, 123, 125, 10]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let tmp = TempDir::new().unwrap();
+                let ws = tmp.path().join("ws");
+                let ext_dir = tmp.path().join("ext");
+                fs::create_dir_all(&ws).unwrap();
+                fs::create_dir_all(&ext_dir).unwrap();
+                fs::write(ws.join("Real.swift"), files.get("Real.swift").unwrap()).unwrap();
+                fs::write(ext_dir.join("Out.swift"), b"private func out() {}\n").unwrap();
+                symlink(ws.join("Real.swift"), ws.join("Link.swift")).unwrap();
+                symlink(&ext_dir, ws.join("SubDirLink")).unwrap();
+                let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() }).unwrap();
+                assert!(snap.skipped_symlinks.iter().any(|s| s == "Link.swift"));
+                assert!(snap.skipped_symlinks.iter().any(|s| s == "SubDirLink"));
+                assert!(!snap.sources.contains_key("Link.swift"));
+                let err_root = scan_workspace_worktree_with_options(&ws.join("SubDirLink"), &ScanHooks::default(), ScanOptions::default());
+                assert!(matches!(err_root, Err(SnapshotScanError::RootOpenFailed { .. })));
+            }
+        }
+        // SW-C01e: exact_special_file_fifo_exclusion
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Regular.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 101, 103, 117, 108, 97, 114, 70, 110, 40, 41, 32, 123, 125, 10]);
+            #[cfg(unix)]
+            {
+                let tmp = TempDir::new().unwrap();
+                let ws = tmp.path().join("ws");
+                fs::create_dir_all(&ws).unwrap();
+                fs::write(ws.join("Regular.swift"), files.get("Regular.swift").unwrap()).unwrap();
+                let st = Command::new("mkfifo").arg(ws.join("pipe.swift")).status().unwrap();
+                assert!(st.success());
+                let snap = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() }).unwrap();
+                assert!(snap.skipped_special_files.iter().any(|s| s == "pipe.swift"));
+                assert!(!snap.sources.contains_key("pipe.swift"));
+            }
+        }
+        // SW-C01f: exact_unreadable_source_fail_closed
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Secret.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 115, 101, 99, 114, 101, 116, 70, 110, 40, 41, 32, 123, 125, 10]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let tmp = TempDir::new().unwrap();
+                let ws = tmp.path().join("ws");
+                fs::create_dir_all(&ws).unwrap();
+                let p = ws.join("Secret.swift");
+                fs::write(&p, files.get("Secret.swift").unwrap()).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+                if fs::read(&p).is_err() {
+                    let res = scan_workspace_worktree_with_options(&ws, &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() });
+                    assert!(matches!(res, Err(SnapshotScanError::UnreadableEntry { .. })));
+                }
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+            }
+        }
+        // SW-C02a: exact_construct_identities_and_full_sig
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Ids.swift".to_string(), vec![115u8, 116, 114, 117, 99, 116, 32, 80, 116, 32, 123, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 32, 125, 10, 102, 105, 110, 97, 108, 32, 99, 108, 97, 115, 115, 32, 66, 111, 120, 60, 84, 62, 32, 123, 32, 108, 101, 116, 32, 118, 58, 32, 84, 10, 105, 110, 105, 116, 40, 118, 58, 32, 84, 41, 32, 123, 32, 115, 101, 108, 102, 46, 118, 32, 61, 32, 118, 32, 125, 10, 100, 101, 105, 110, 105, 116, 32, 123, 125, 32, 125, 10, 101, 110, 117, 109, 32, 75, 105, 110, 100, 32, 123, 32, 99, 97, 115, 101, 32, 97, 44, 32, 98, 40, 99, 111, 100, 101, 58, 32, 73, 110, 116, 41, 32, 125, 10, 97, 99, 116, 111, 114, 32, 83, 116, 111, 114, 101, 32, 123, 32, 102, 117, 110, 99, 32, 112, 105, 110, 103, 40, 41, 32, 123, 125, 32, 125, 10, 112, 114, 111, 116, 111, 99, 111, 108, 32, 65, 112, 105, 32, 123, 125, 10, 102, 117, 110, 99, 32, 109, 111, 118, 101, 40, 102, 114, 111, 109, 32, 105, 110, 116, 101, 114, 110, 97, 108, 78, 97, 109, 101, 79, 110, 101, 58, 32, 73, 110, 116, 44, 32, 95, 32, 114, 97, 119, 58, 32, 83, 116, 114, 105, 110, 103, 41, 32, 116, 104, 114, 111, 119, 115, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 116, 101, 114, 110, 97, 108, 78, 97, 109, 101, 79, 110, 101, 32, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "Ids.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "Ids.swift::<module>#module", rel_path: "Ids.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Pt#struct", rel_path: "Ids.swift", container: None, name: "Pt", kind: "struct", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Pt.x#property", rel_path: "Ids.swift", container: Some("Pt"), name: "x", kind: "property", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box#class", rel_path: "Ids.swift", container: None, name: "Box", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box.v#property", rel_path: "Ids.swift", container: Some("Box"), name: "v", kind: "property", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box.init#constructor#6efa26f9b84c40d3", rel_path: "Ids.swift", container: Some("Box"), name: "init", kind: "constructor", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Box.deinit#deinitializer", rel_path: "Ids.swift", container: Some("Box"), name: "deinit", kind: "deinitializer", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Kind#enum", rel_path: "Ids.swift", container: None, name: "Kind", kind: "enum", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Kind.a#enum_case#314fa4fede7b2acd", rel_path: "Ids.swift", container: Some("Kind"), name: "a", kind: "enum_case", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Kind.b#enum_case#0ed25bfd563e0b86", rel_path: "Ids.swift", container: Some("Kind"), name: "b", kind: "enum_case", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Store#actor", rel_path: "Ids.swift", container: None, name: "Store", kind: "actor", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Store.ping#method#1ce324a33f7a0baa", rel_path: "Ids.swift", container: Some("Store"), name: "ping", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::Api#protocol", rel_path: "Ids.swift", container: None, name: "Api", kind: "protocol", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Ids.swift::move#function#d3d86ff505dea8c9", rel_path: "Ids.swift", container: None, name: "move", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C02a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C02a", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C02a: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().nodes.keys().any(|k| k.contains("internalNameOne")) { failures.push("SW-C02a: prohibited symbol internalNameOne".to_string()); }
+        }
+        // SW-C02b: exact_duplicate_extension_complete_discriminator_and_noncallable_propagation
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("DupExt.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 80, 116, 32, 123, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 32, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 102, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 103, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "DupExt.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "DupExt.swift::<module>#module", rel_path: "DupExt.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt#struct", rel_path: "DupExt.swift", container: None, name: "Pt", kind: "struct", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::Pt.x#property", rel_path: "DupExt.swift", container: Some("Pt"), name: "x", kind: "property", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_1", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.f#method#97ab45e4164f4107_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "f", kind: "method", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_1.tag#property#38afc79af2deb0af_e1", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_1"), name: "tag", kind: "property", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt#extension#b8b81178c7e88c0c_2", rel_path: "DupExt.swift", container: None, name: "ext_Pt", kind: "extension", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.g#method#97ab45e4164f4107_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "g", kind: "method", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "DupExt.swift::ext_Pt__b8b81178c7e88c0c_2.tag#property#38afc79af2deb0af_e2", rel_path: "DupExt.swift", container: Some("ext_Pt__b8b81178c7e88c0c_2"), name: "tag", kind: "property", is_module: false, is_ordinal: true },
+            ];
+            check_symbols("SW-C02b", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C02b", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C02b: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().nodes.keys().any(|k| k.contains("ext_Pt__b8b81178.")) { failures.push("SW-C02b: prohibited truncated symbol ext_Pt__b8b81178".to_string()); }
+            if sb.graph().nodes.keys().any(|k| k.contains("tag#property#None")) { failures.push("SW-C02b: prohibited symbol tag#property#None".to_string()); }
+        }
+        // SW-C02c: exact_ordinal_enclosing_callable_recursive_propagation
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("NestedOrd.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 41, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 41, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "NestedOrd.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02c: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "NestedOrd.swift::<module>#module", rel_path: "NestedOrd.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "NestedOrd.swift::outer#function#1ce324a33f7a0baa_1", rel_path: "NestedOrd.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner#function#bbe5701de15192f6_p1", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_1"), name: "inner", kind: "function", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1.deep#function#184cc545fe451628_p1", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1"), name: "deep", kind: "function", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer#function#1ce324a33f7a0baa_2", rel_path: "NestedOrd.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner#function#02fa2a929071ab41_p2", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_2"), name: "inner", kind: "function", is_module: false, is_ordinal: true },
+                ExpSym { canonical_key: "NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2.deep#function#a4a19f49d5b33254_p2", rel_path: "NestedOrd.swift", container: Some("outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2"), name: "deep", kind: "function", is_module: false, is_ordinal: true },
+            ];
+            check_symbols("SW-C02c", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C02c", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 2 { failures.push(format!("SW-C02c: expected 2 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "NestedOrd.swift" && ur.enclosing_symbol.as_deref() == Some("NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner#function#bbe5701de15192f6_p1") && ur.line == 4 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "deep" && matches!(&ur.reason, UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } if { let mut s = candidates.clone(); s.sort(); s == ["NestedOrd.swift::outer__1ce324a33f7a0baa_1.inner__bbe5701de15192f6_p1.deep#function#184cc545fe451628_p1"] })) {
+                failures.push(format!("SW-C02c: missing expected unresolved[0] {:?} in {:?}", "deep", sb.graph().unresolved_references));
+            }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "NestedOrd.swift" && ur.enclosing_symbol.as_deref() == Some("NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner#function#02fa2a929071ab41_p2") && ur.line == 10 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "deep" && matches!(&ur.reason, UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } if { let mut s = candidates.clone(); s.sort(); s == ["NestedOrd.swift::outer__1ce324a33f7a0baa_2.inner__02fa2a929071ab41_p2.deep#function#a4a19f49d5b33254_p2"] })) {
+                failures.push(format!("SW-C02c: missing expected unresolved[1] {:?} in {:?}", "deep", sb.graph().unresolved_references));
+            }
+            if sb.graph().nodes.keys().any(|k| k.contains("outer.inner")) { failures.push("SW-C02c: prohibited symbol outer.inner".to_string()); }
+            if sb.graph().nodes.keys().any(|k| k.contains("outer__1ce324a33f7a0baa.inner")) { failures.push("SW-C02c: prohibited symbol outer__1ce324a33f7a0baa.inner".to_string()); }
+        }
+        // SW-C02d: exact_distinct_durable_enclosing_overload_containers
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("NestedDurableOverloads.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 120, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 110, 101, 114, 40, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 117, 116, 101, 114, 40, 120, 58, 32, 83, 116, 114, 105, 110, 103, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 105, 110, 110, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 101, 101, 112, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 100, 101, 101, 112, 40, 41, 10, 32, 32, 32, 32, 125, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 110, 101, 114, 40, 41, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "NestedDurableOverloads.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C02d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::<module>#module", rel_path: "NestedDurableOverloads.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer#function#0ce84c48831de5a2", rel_path: "NestedDurableOverloads.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__0ce84c48831de5a2"), name: "inner", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__0ce84c48831de5a2.inner__97ab45e4164f4107"), name: "deep", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer#function#162fe159cd30e063", rel_path: "NestedDurableOverloads.swift", container: None, name: "outer", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__162fe159cd30e063"), name: "inner", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", rel_path: "NestedDurableOverloads.swift", container: Some("outer__162fe159cd30e063.inner__97ab45e4164f4107"), name: "deep", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C02d", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner#function#97ab45e4164f4107", dst: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "NestedDurableOverloads.swift", site_line: 4 },
+                ExpEdge { src: "NestedDurableOverloads.swift::outer#function#0ce84c48831de5a2", dst: "NestedDurableOverloads.swift::outer__0ce84c48831de5a2.inner#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "NestedDurableOverloads.swift", site_line: 6 },
+                ExpEdge { src: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner#function#97ab45e4164f4107", dst: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner__97ab45e4164f4107.deep#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "NestedDurableOverloads.swift", site_line: 11 },
+                ExpEdge { src: "NestedDurableOverloads.swift::outer#function#162fe159cd30e063", dst: "NestedDurableOverloads.swift::outer__162fe159cd30e063.inner#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "NestedDurableOverloads.swift", site_line: 13 },
+            ];
+            check_edges("SW-C02d", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C02d: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().nodes.contains_key("NestedDurableOverloads.swift::outer.inner#function#97ab45e4164f4107") { failures.push("SW-C02d: prohibited symbol NestedDurableOverloads.swift::outer.inner#function#97ab45e4164f4107".to_string()); }
+            if sb.graph().nodes.contains_key("NestedDurableOverloads.swift::outer.inner#function#97ab45e4164f4107_1") { failures.push("SW-C02d: prohibited symbol NestedDurableOverloads.swift::outer.inner#function#97ab45e4164f4107_1".to_string()); }
+        }
+        // SW-C03a: exact_sw_s1_file_local_positive
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "S1.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "S1.swift::<module>#module", rel_path: "S1.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::run#function#97ab45e4164f4107", rel_path: "S1.swift", container: None, name: "run", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S1.swift::inc#function#0ce84c48831de5a2", rel_path: "S1.swift", container: None, name: "inc", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C03a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
+            ];
+            check_edges("SW-C03a", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C03a: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+        }
+        // SW-C03b: exact_internal_rejected_even_without_closed_world_heuristic
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("A.swift".to_string(), vec![102u8, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
+            files.insert("B.swift".to_string(), vec![108u8, 101, 116, 32, 111, 116, 104, 101, 114, 32, 61, 32, 48, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "A.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "B.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "A.swift::<module>#module", rel_path: "A.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::openInternal#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "openInternal", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::pvt#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "pvt", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "A.swift::caller#function#97ab45e4164f4107", rel_path: "A.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::<module>#module", rel_path: "B.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "B.swift::other#variable", rel_path: "B.swift", container: None, name: "other", kind: "variable", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C03b", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "A.swift::caller#function#97ab45e4164f4107", dst: "A.swift::pvt#function#97ab45e4164f4107", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "A.swift", site_line: 3 },
+            ];
+            check_edges("SW-C03b", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C03b: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "A.swift" && ur.enclosing_symbol.as_deref() == Some("A.swift::caller#function#97ab45e4164f4107") && ur.line == 3 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "openInternal" && matches!(&ur.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })) {
+                failures.push(format!("SW-C03b: missing expected unresolved[0] {:?} in {:?}", "openInternal", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C03c: exact_single_file_internal_fail_closed
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("SingleInternal.swift".to_string(), vec![102u8, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "SingleInternal.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C03c: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "SingleInternal.swift::<module>#module", rel_path: "SingleInternal.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "SingleInternal.swift::openInternal#function#97ab45e4164f4107", rel_path: "SingleInternal.swift", container: None, name: "openInternal", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "SingleInternal.swift::caller#function#97ab45e4164f4107", rel_path: "SingleInternal.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C03c", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C03c", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C03c: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "SingleInternal.swift" && ur.enclosing_symbol.as_deref() == Some("SingleInternal.swift::caller#function#97ab45e4164f4107") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "openInternal" && matches!(&ur.reason, UnresolvedRefReason::UnsupportedBuildConfig { .. })) {
+                failures.push(format!("SW-C03c: missing expected unresolved[0] {:?} in {:?}", "openInternal", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C04a: exact_sw_s3_and_bare_class_func_rejection
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("S3.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 70, 32, 123, 10, 32, 32, 32, 32, 115, 116, 97, 116, 105, 99, 32, 102, 117, 110, 99, 32, 115, 116, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 99, 108, 97, 115, 115, 32, 102, 117, 110, 99, 32, 111, 118, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 102, 105, 110, 97, 108, 32, 99, 108, 97, 115, 115, 32, 102, 117, 110, 99, 32, 102, 99, 40, 41, 32, 123, 125, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 40, 41, 32, 123, 10, 32, 32, 32, 32, 70, 46, 115, 116, 40, 41, 10, 32, 32, 32, 32, 70, 46, 102, 99, 40, 41, 10, 32, 32, 32, 32, 70, 46, 111, 118, 40, 41, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "S3.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C04a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "S3.swift::<module>#module", rel_path: "S3.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F#class", rel_path: "S3.swift", container: None, name: "F", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F.st#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "st", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F.ov#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "ov", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::F.fc#method#1ce324a33f7a0baa", rel_path: "S3.swift", container: Some("F"), name: "fc", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S3.swift::go#function#1ce324a33f7a0baa", rel_path: "S3.swift", container: None, name: "go", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C04a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "S3.swift::go#function#1ce324a33f7a0baa", dst: "S3.swift::F.st#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ModuleQualifiedCall, site_file: "S3.swift", site_line: 7 },
+                ExpEdge { src: "S3.swift::go#function#1ce324a33f7a0baa", dst: "S3.swift::F.fc#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ModuleQualifiedCall, site_file: "S3.swift", site_line: 8 },
+            ];
+            check_edges("SW-C04a", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C04a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "S3.swift" && ur.enclosing_symbol.as_deref() == Some("S3.swift::go#function#1ce324a33f7a0baa") && ur.line == 9 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "F.ov" && matches!(&ur.reason, UnresolvedRefReason::DynamicCallee)) {
+                failures.push(format!("SW-C04a: missing expected unresolved[0] {:?} in {:?}", "F.ov", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C05a: exact_sw_s4_self_method_nonvirtual_and_dyn_rejection
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("S4.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 79, 112, 101, 110, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 100, 121, 110, 77, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 102, 105, 110, 97, 108, 32, 102, 117, 110, 99, 32, 102, 105, 110, 77, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 77, 40, 41, 32, 123, 125, 10, 32, 32, 32, 32, 102, 105, 110, 97, 108, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 102, 105, 110, 77, 40, 41, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 112, 118, 116, 77, 40, 41, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 100, 121, 110, 77, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "S4.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C05a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "S4.swift::<module>#module", rel_path: "S4.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase#class", rel_path: "S4.swift", container: None, name: "OpenBase", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.dynM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "dynM", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.finM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "finM", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.pvtM#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "pvtM", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S4.swift::OpenBase.caller#method#1ce324a33f7a0baa", rel_path: "S4.swift", container: Some("OpenBase"), name: "caller", kind: "method", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C05a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "S4.swift::OpenBase.caller#method#1ce324a33f7a0baa", dst: "S4.swift::OpenBase.finM#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::SelfDirectMethodCall, site_file: "S4.swift", site_line: 6 },
+                ExpEdge { src: "S4.swift::OpenBase.caller#method#1ce324a33f7a0baa", dst: "S4.swift::OpenBase.pvtM#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::SelfDirectMethodCall, site_file: "S4.swift", site_line: 7 },
+            ];
+            check_edges("SW-C05a", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C05a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "S4.swift" && ur.enclosing_symbol.as_deref() == Some("S4.swift::OpenBase.caller#method#1ce324a33f7a0baa") && ur.line == 8 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "self.dynM" && matches!(&ur.reason, UnresolvedRefReason::DynamicReceiver)) {
+                failures.push(format!("SW-C05a: missing expected unresolved[0] {:?} in {:?}", "self.dynM", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C06a: exact_sw_s5a_super_method
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("S5a.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 109, 40, 41, 32, 123, 125, 10, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 83, 117, 98, 58, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 111, 118, 101, 114, 114, 105, 100, 101, 32, 102, 117, 110, 99, 32, 109, 40, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 117, 112, 101, 114, 46, 109, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "S5a.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C06a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "S5a.swift::<module>#module", rel_path: "S5a.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Base#class", rel_path: "S5a.swift", container: None, name: "Base", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Base.m#method#1ce324a33f7a0baa", rel_path: "S5a.swift", container: Some("Base"), name: "m", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Sub#class", rel_path: "S5a.swift", container: None, name: "Sub", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S5a.swift::Sub.m#method#1ce324a33f7a0baa", rel_path: "S5a.swift", container: Some("Sub"), name: "m", kind: "method", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C06a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "S5a.swift::Sub#class", dst: "S5a.swift::Base#class", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ExplicitClassBase, site_file: "S5a.swift", site_line: 4 },
+                ExpEdge { src: "S5a.swift::Sub.m#method#1ce324a33f7a0baa", dst: "S5a.swift::Base.m#method#1ce324a33f7a0baa", relation: RelationKind::Calls, confidence: Confidence::Inferred, provenance: EdgeProvenanceKind::SuperMethodDispatch, site_file: "S5a.swift", site_line: 6 },
+            ];
+            check_edges("SW-C06a", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C06a: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+        }
+        // SW-C07a: exact_sw_s6_explicit_init_and_no_synthesized
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("S6.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 83, 121, 110, 116, 104, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 97, 58, 32, 73, 110, 116, 10, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 69, 120, 112, 108, 105, 99, 105, 116, 83, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 10, 32, 32, 32, 32, 105, 110, 105, 116, 40, 120, 58, 32, 73, 110, 116, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 101, 108, 102, 46, 120, 32, 61, 32, 120, 10, 32, 32, 32, 32, 125, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 40, 41, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 95, 32, 61, 32, 83, 121, 110, 116, 104, 40, 97, 58, 32, 49, 41, 10, 32, 32, 32, 32, 108, 101, 116, 32, 95, 32, 61, 32, 69, 120, 112, 108, 105, 99, 105, 116, 83, 40, 120, 58, 32, 50, 41, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "S6.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C07a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "S6.swift::<module>#module", rel_path: "S6.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::Synth#struct", rel_path: "S6.swift", container: None, name: "Synth", kind: "struct", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::Synth.a#property", rel_path: "S6.swift", container: Some("Synth"), name: "a", kind: "property", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::ExplicitS#struct", rel_path: "S6.swift", container: None, name: "ExplicitS", kind: "struct", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::ExplicitS.x#property", rel_path: "S6.swift", container: Some("ExplicitS"), name: "x", kind: "property", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::ExplicitS.init#constructor#cb38b9247dd7afec", rel_path: "S6.swift", container: Some("ExplicitS"), name: "init", kind: "constructor", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S6.swift::go#function#1ce324a33f7a0baa", rel_path: "S6.swift", container: None, name: "go", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C07a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "S6.swift::go#function#1ce324a33f7a0baa", dst: "S6.swift::ExplicitS.init#constructor#cb38b9247dd7afec", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S6.swift", site_line: 12 },
+            ];
+            check_edges("SW-C07a", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C07a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "S6.swift" && ur.enclosing_symbol.as_deref() == Some("S6.swift::go#function#1ce324a33f7a0baa") && ur.line == 11 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "Synth" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C07a: missing expected unresolved[0] {:?} in {:?}", "Synth", sb.graph().unresolved_references));
+            }
+            if sb.graph().nodes.contains_key("S6.swift::Synth.init#constructor") { failures.push("SW-C07a: prohibited symbol S6.swift::Synth.init#constructor".to_string()); }
+        }
+        // SW-C08a: exact_sw_s8_file_local_inherits
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("S8.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 112, 114, 111, 116, 111, 99, 111, 108, 32, 80, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 112, 114, 111, 116, 111, 99, 111, 108, 32, 81, 58, 32, 80, 32, 123, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 67, 32, 123, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 68, 58, 32, 67, 44, 32, 81, 32, 123, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "S8.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C08a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "S8.swift::<module>#module", rel_path: "S8.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::P#protocol", rel_path: "S8.swift", container: None, name: "P", kind: "protocol", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::Q#protocol", rel_path: "S8.swift", container: None, name: "Q", kind: "protocol", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::C#class", rel_path: "S8.swift", container: None, name: "C", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "S8.swift::D#class", rel_path: "S8.swift", container: None, name: "D", kind: "class", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C08a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "S8.swift::Q#protocol", dst: "S8.swift::P#protocol", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::InterfaceExtends, site_file: "S8.swift", site_line: 2 },
+                ExpEdge { src: "S8.swift::D#class", dst: "S8.swift::C#class", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ExplicitClassBase, site_file: "S8.swift", site_line: 4 },
+                ExpEdge { src: "S8.swift::D#class", dst: "S8.swift::Q#protocol", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ImplementsInterface, site_file: "S8.swift", site_line: 4 },
+            ];
+            check_edges("SW-C08a", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C08a: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+        }
+        // SW-C09a: exact_deferred_families_fail_closed
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("DefA.swift".to_string(), vec![112u8, 117, 98, 108, 105, 99, 32, 102, 117, 110, 99, 32, 99, 114, 111, 115, 115, 70, 110, 40, 41, 32, 123, 125, 10]);
+            files.insert("DefB.swift".to_string(), vec![105u8, 109, 112, 111, 114, 116, 32, 77, 111, 100, 10, 112, 114, 105, 118, 97, 116, 101, 32, 97, 99, 116, 111, 114, 32, 65, 99, 116, 32, 123, 32, 102, 117, 110, 99, 32, 119, 111, 114, 107, 40, 41, 32, 123, 125, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 105, 110, 97, 108, 32, 99, 108, 97, 115, 115, 32, 84, 32, 123, 32, 102, 117, 110, 99, 32, 105, 110, 115, 116, 40, 41, 32, 123, 125, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 116, 58, 32, 84, 44, 32, 97, 58, 32, 65, 99, 116, 41, 32, 97, 115, 121, 110, 99, 32, 123, 10, 32, 32, 32, 32, 99, 114, 111, 115, 115, 70, 110, 40, 41, 10, 32, 32, 32, 32, 116, 46, 105, 110, 115, 116, 40, 41, 10, 32, 32, 32, 32, 97, 119, 97, 105, 116, 32, 97, 46, 119, 111, 114, 107, 40, 41, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "DefA.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C09a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "DefB.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C09a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "DefA.swift::<module>#module", rel_path: "DefA.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DefA.swift::crossFn#function#1ce324a33f7a0baa", rel_path: "DefA.swift", container: None, name: "crossFn", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::<module>#module", rel_path: "DefB.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::Act#actor", rel_path: "DefB.swift", container: None, name: "Act", kind: "actor", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::Act.work#method#1ce324a33f7a0baa", rel_path: "DefB.swift", container: Some("Act"), name: "work", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::T#class", rel_path: "DefB.swift", container: None, name: "T", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::T.inst#method#1ce324a33f7a0baa", rel_path: "DefB.swift", container: Some("T"), name: "inst", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefB.swift::run#function#155c571b20f30080", rel_path: "DefB.swift", container: None, name: "run", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C09a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C09a", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 4 { failures.push(format!("SW-C09a: expected 4 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "DefB.swift" && ur.enclosing_symbol.is_none() && ur.line == 1 && ur.kind == UnresolvedRefKind::Import && ur.raw_target == "Mod" && matches!(&ur.reason, UnresolvedRefReason::ExternalOrMissingModule)) {
+                failures.push(format!("SW-C09a: missing expected unresolved[0] {:?} in {:?}", "Mod", sb.graph().unresolved_references));
+            }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "DefB.swift" && ur.enclosing_symbol.as_deref() == Some("DefB.swift::run#function#155c571b20f30080") && ur.line == 5 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "crossFn" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C09a: missing expected unresolved[1] {:?} in {:?}", "crossFn", sb.graph().unresolved_references));
+            }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "DefB.swift" && ur.enclosing_symbol.as_deref() == Some("DefB.swift::run#function#155c571b20f30080") && ur.line == 6 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "t.inst" && matches!(&ur.reason, UnresolvedRefReason::DynamicReceiver)) {
+                failures.push(format!("SW-C09a: missing expected unresolved[2] {:?} in {:?}", "t.inst", sb.graph().unresolved_references));
+            }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "DefB.swift" && ur.enclosing_symbol.as_deref() == Some("DefB.swift::run#function#155c571b20f30080") && ur.line == 7 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "a.work" && matches!(&ur.reason, UnresolvedRefReason::DynamicReceiver)) {
+                failures.push(format!("SW-C09a: missing expected unresolved[3] {:?} in {:?}", "a.work", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C10a: exact_literal_overload_ambiguity
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Lit.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 73, 110, 116, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 68, 111, 117, 98, 108, 101, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 116, 101, 115, 116, 76, 105, 116, 40, 41, 32, 123, 10, 32, 32, 32, 32, 111, 118, 40, 120, 58, 32, 52, 50, 41, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "Lit.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C10a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "Lit.swift::<module>#module", rel_path: "Lit.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::ov#function#5ed6c33e9ebc20c6", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::ov#function#3ada3d22517ff2cb", rel_path: "Lit.swift", container: None, name: "ov", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Lit.swift::testLit#function#1ce324a33f7a0baa", rel_path: "Lit.swift", container: None, name: "testLit", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C10a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C10a", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C10a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "Lit.swift" && ur.enclosing_symbol.as_deref() == Some("Lit.swift::testLit#function#1ce324a33f7a0baa") && ur.line == 4 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "ov" && matches!(&ur.reason, UnresolvedRefReason::AmbiguousTarget { candidates } if { let mut s = candidates.clone(); s.sort(); s == ["Lit.swift::ov#function#3ada3d22517ff2cb", "Lit.swift::ov#function#5ed6c33e9ebc20c6"] })) {
+                failures.push(format!("SW-C10a: missing expected unresolved[0] {:?} in {:?}", "ov", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C11a: exact_cfg_unclosed_and_split_blocking
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("CfgUnclosed.swift".to_string(), vec![35u8, 105, 102, 32, 77, 73, 83, 83, 73, 78, 71, 95, 69, 78, 68, 73, 70, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 72, 105, 100, 100, 101, 110, 40, 41, 32, 123, 10, 32, 32, 32, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 10, 125, 10]);
+            files.insert("CfgSplit.swift".to_string(), vec![35u8, 105, 102, 32, 70, 76, 65, 71, 10, 115, 116, 114, 117, 99, 116, 32, 83, 112, 108, 105, 116, 32, 123, 10, 35, 101, 108, 115, 101, 10, 99, 108, 97, 115, 115, 32, 83, 112, 108, 105, 116, 32, 123, 10, 35, 101, 110, 100, 105, 102, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 109, 101, 109, 98, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "CfgSplit.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11a: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
+                if rel == "CfgUnclosed.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "CfgUnclosed.swift::<module>#module", rel_path: "CfgUnclosed.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "CfgUnclosed.swift::hiddenUnclosed#function#1ce324a33f7a0baa", rel_path: "CfgUnclosed.swift", container: None, name: "hiddenUnclosed", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "CfgUnclosed.swift::callHidden#function#1ce324a33f7a0baa", rel_path: "CfgUnclosed.swift", container: None, name: "callHidden", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "CfgSplit.swift::<module>#module", rel_path: "CfgSplit.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+            ];
+            check_symbols("SW-C11a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C11a", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C11a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "CfgUnclosed.swift" && ur.enclosing_symbol.as_deref() == Some("CfgUnclosed.swift::callHidden#function#1ce324a33f7a0baa") && ur.line == 4 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "hiddenUnclosed" && matches!(&ur.reason, UnresolvedRefReason::MacroOrCfgUnsupported)) {
+                failures.push(format!("SW-C11a: missing expected unresolved[0] {:?} in {:?}", "hiddenUnclosed", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C11b: exact_sw_g_a06_consecutive_initializer_error_quarantine
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("ConsecutiveInitErr.swift".to_string(), vec![99u8, 108, 97, 115, 115, 32, 66, 97, 115, 101, 32, 123, 32, 105, 110, 105, 116, 40, 99, 111, 100, 101, 58, 32, 73, 110, 116, 41, 32, 123, 125, 32, 99, 111, 110, 118, 101, 110, 105, 101, 110, 99, 101, 32, 105, 110, 105, 116, 40, 41, 32, 123, 32, 115, 101, 108, 102, 46, 105, 110, 105, 116, 40, 99, 111, 100, 101, 58, 32, 48, 41, 32, 125, 32, 100, 101, 105, 110, 105, 116, 32, 123, 125, 32, 125, 10, 115, 116, 114, 117, 99, 116, 32, 67, 104, 101, 99, 107, 101, 100, 32, 123, 32, 105, 110, 105, 116, 63, 40, 114, 97, 119, 58, 32, 83, 116, 114, 105, 110, 103, 41, 32, 123, 32, 105, 102, 32, 114, 97, 119, 46, 105, 115, 69, 109, 112, 116, 121, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 110, 105, 108, 32, 125, 32, 125, 32, 105, 110, 105, 116, 33, 40, 102, 111, 114, 99, 101, 100, 58, 32, 73, 110, 116, 41, 32, 123, 32, 115, 101, 108, 102, 46, 105, 110, 105, 116, 40, 114, 97, 119, 58, 32, 34, 120, 34, 41, 32, 125, 32, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "ConsecutiveInitErr.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11b: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "ConsecutiveInitErr.swift::<module>#module", rel_path: "ConsecutiveInitErr.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "ConsecutiveInitErr.swift::Base#class", rel_path: "ConsecutiveInitErr.swift", container: None, name: "Base", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "ConsecutiveInitErr.swift::Checked#struct", rel_path: "ConsecutiveInitErr.swift", container: None, name: "Checked", kind: "struct", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C11b", sb.graph(), &exps, true, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C11b", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C11b: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().edges.iter().any(|e| e.src.contains("init") || e.dst.contains("init")) { failures.push("SW-C11b: prohibited edge touching init".to_string()); }
+        }
+        // SW-C11c: exact_sw_g_c01_c03_malformed_recovery_no_fabrication
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("MalformedDecl.swift".to_string(), vec![102u8, 117, 110, 99, 32, 98, 114, 111, 107, 101, 110, 40, 97, 58, 32, 41, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 120, 32, 61, 10, 102, 117, 110, 99, 32, 118, 97, 108, 105, 100, 83, 105, 98, 108, 105, 110, 103, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 57, 32, 125, 10]);
+            files.insert("UnterminatedComment.swift".to_string(), vec![47u8, 42, 32, 117, 110, 116, 101, 114, 109, 105, 110, 97, 116, 101, 100, 32, 47, 42, 32, 110, 101, 115, 116, 101, 100, 32, 99, 111, 109, 109, 101, 110, 116, 10, 102, 117, 110, 99, 32, 110, 111, 116, 82, 101, 97, 99, 104, 101, 100, 40, 41, 32, 123, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "MalformedDecl.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11c: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
+                if rel == "UnterminatedComment.swift" && ext.parse_status != SwiftParseStatus::PartialError { failures.push(format!("SW-C11c: {rel} parse_status={:?} != PartialError", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "MalformedDecl.swift::<module>#module", rel_path: "MalformedDecl.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "UnterminatedComment.swift::<module>#module", rel_path: "UnterminatedComment.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+            ];
+            check_symbols("SW-C11c", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C11c", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C11c: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().nodes.keys().any(|k| k.contains("broken")) { failures.push("SW-C11c: prohibited symbol broken".to_string()); }
+            if sb.graph().nodes.keys().any(|k| k.contains("validSibling")) { failures.push("SW-C11c: prohibited symbol validSibling".to_string()); }
+            if sb.graph().nodes.keys().any(|k| k.contains("notReached")) { failures.push("SW-C11c: prohibited symbol notReached".to_string()); }
+        }
+        // SW-C11d: exact_sw_g_a11_a12_a13_comment_string_interpolation_boundaries
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("RawStrings.swift".to_string(), vec![108u8, 101, 116, 32, 114, 32, 61, 32, 35, 34, 102, 117, 110, 99, 32, 102, 97, 107, 101, 82, 97, 119, 40, 41, 32, 123, 125, 32, 47, 47, 32, 110, 111, 116, 32, 97, 32, 99, 111, 109, 109, 101, 110, 116, 34, 35, 10, 108, 101, 116, 32, 109, 32, 61, 32, 34, 34, 34, 10, 102, 117, 110, 99, 32, 102, 97, 107, 101, 77, 117, 108, 116, 105, 40, 41, 32, 123, 125, 10, 34, 34, 34, 10, 108, 101, 116, 32, 114, 109, 32, 61, 32, 35, 34, 34, 34, 99, 108, 97, 115, 115, 32, 70, 97, 107, 101, 82, 97, 119, 77, 117, 108, 116, 105, 32, 123, 125, 34, 34, 34, 35, 10]);
+            files.insert("Interp.swift".to_string(), vec![102u8, 117, 110, 99, 32, 104, 101, 108, 112, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 55, 32, 125, 10, 108, 101, 116, 32, 115, 49, 32, 61, 32, 34, 118, 97, 108, 61, 92, 40, 104, 101, 108, 112, 101, 114, 40, 41, 41, 34, 10, 108, 101, 116, 32, 115, 50, 32, 61, 32, 35, 34, 114, 97, 119, 61, 92, 35, 40, 104, 101, 108, 112, 101, 114, 40, 41, 41, 34, 35, 10, 108, 101, 116, 32, 115, 51, 32, 61, 32, 35, 35, 34, 114, 97, 119, 50, 61, 92, 35, 35, 40, 104, 101, 108, 112, 101, 114, 40, 41, 41, 34, 35, 35, 10]);
+            files.insert("NestedComments.swift".to_string(), vec![47u8, 47, 47, 32, 68, 111, 99, 32, 99, 111, 109, 109, 101, 110, 116, 10, 102, 117, 110, 99, 32, 118, 105, 115, 105, 98, 108, 101, 66, 101, 102, 111, 114, 101, 40, 41, 32, 123, 125, 10, 47, 42, 32, 108, 101, 118, 101, 108, 49, 32, 47, 42, 32, 108, 101, 118, 101, 108, 50, 32, 102, 117, 110, 99, 32, 104, 105, 100, 100, 101, 110, 73, 110, 115, 105, 100, 101, 78, 101, 115, 116, 101, 100, 67, 111, 109, 109, 101, 110, 116, 40, 41, 32, 123, 125, 32, 42, 47, 32, 115, 116, 105, 108, 108, 32, 108, 101, 118, 101, 108, 49, 32, 42, 47, 10, 102, 117, 110, 99, 32, 118, 105, 115, 105, 98, 108, 101, 65, 102, 116, 101, 114, 40, 41, 32, 123, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "RawStrings.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "Interp.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "NestedComments.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C11d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "RawStrings.swift::<module>#module", rel_path: "RawStrings.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "RawStrings.swift::r#variable", rel_path: "RawStrings.swift", container: None, name: "r", kind: "variable", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "RawStrings.swift::m#variable", rel_path: "RawStrings.swift", container: None, name: "m", kind: "variable", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "RawStrings.swift::rm#variable", rel_path: "RawStrings.swift", container: None, name: "rm", kind: "variable", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::<module>#module", rel_path: "Interp.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::helper#function#97ab45e4164f4107", rel_path: "Interp.swift", container: None, name: "helper", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::s1#variable", rel_path: "Interp.swift", container: None, name: "s1", kind: "variable", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::s2#variable", rel_path: "Interp.swift", container: None, name: "s2", kind: "variable", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Interp.swift::s3#variable", rel_path: "Interp.swift", container: None, name: "s3", kind: "variable", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedComments.swift::<module>#module", rel_path: "NestedComments.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "NestedComments.swift::visibleBefore#function#1ce324a33f7a0baa", rel_path: "NestedComments.swift", container: None, name: "visibleBefore", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "NestedComments.swift::visibleAfter#function#1ce324a33f7a0baa", rel_path: "NestedComments.swift", container: None, name: "visibleAfter", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C11d", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C11d", sb.graph(), &exp_edges, &mut failures);
+            if !sb.graph().unresolved_references.is_empty() { failures.push(format!("SW-C11d: expected 0 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if sb.graph().nodes.keys().any(|k| k.contains("fakeRaw")) { failures.push("SW-C11d: prohibited symbol fakeRaw".to_string()); }
+            if sb.graph().nodes.keys().any(|k| k.contains("fakeMulti")) { failures.push("SW-C11d: prohibited symbol fakeMulti".to_string()); }
+            if sb.graph().nodes.keys().any(|k| k.contains("FakeRawMulti")) { failures.push("SW-C11d: prohibited symbol FakeRawMulti".to_string()); }
+            if sb.graph().nodes.keys().any(|k| k.contains("hiddenInsideNestedComment")) { failures.push("SW-C11d: prohibited symbol hiddenInsideNestedComment".to_string()); }
+        }
+        // SW-C12a: exact_mismatched_argument_type_rejection
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("TypeMismatch.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 116, 97, 107, 101, 73, 110, 116, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 116, 97, 107, 101, 73, 110, 116, 40, 120, 58, 32, 34, 110, 111, 112, 101, 34, 41, 32, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "TypeMismatch.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12a: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "TypeMismatch.swift::<module>#module", rel_path: "TypeMismatch.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "TypeMismatch.swift::takeInt#function#0ce84c48831de5a2", rel_path: "TypeMismatch.swift", container: None, name: "takeInt", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "TypeMismatch.swift::caller#function#97ab45e4164f4107", rel_path: "TypeMismatch.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C12a", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C12a", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C12a: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "TypeMismatch.swift" && ur.enclosing_symbol.as_deref() == Some("TypeMismatch.swift::caller#function#97ab45e4164f4107") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "takeInt" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C12a: missing expected unresolved[0] {:?} in {:?}", "takeInt", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C12b: exact_default_argument_omission_rejection
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("DefaultArgOmit.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 119, 105, 116, 104, 68, 101, 102, 40, 97, 58, 32, 73, 110, 116, 44, 32, 98, 58, 32, 73, 110, 116, 32, 61, 32, 49, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 97, 32, 43, 32, 98, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 119, 105, 116, 104, 68, 101, 102, 40, 97, 58, 32, 49, 41, 32, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "DefaultArgOmit.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12b: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "DefaultArgOmit.swift::<module>#module", rel_path: "DefaultArgOmit.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "DefaultArgOmit.swift::withDef#function#1ea57a75dc9cbcfe", rel_path: "DefaultArgOmit.swift", container: None, name: "withDef", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "DefaultArgOmit.swift::caller#function#97ab45e4164f4107", rel_path: "DefaultArgOmit.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C12b", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C12b", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C12b: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "DefaultArgOmit.swift" && ur.enclosing_symbol.as_deref() == Some("DefaultArgOmit.swift::caller#function#97ab45e4164f4107") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "withDef" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C12b: missing expected unresolved[0] {:?} in {:?}", "withDef", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C12c: exact_variadic_applicability_rejection
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Variadic.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 115, 117, 109, 65, 108, 108, 40, 95, 32, 120, 115, 58, 32, 73, 110, 116, 46, 46, 46, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 48, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 115, 117, 109, 65, 108, 108, 40, 49, 41, 32, 43, 32, 115, 117, 109, 65, 108, 108, 40, 49, 44, 32, 50, 41, 32, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "Variadic.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12c: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "Variadic.swift::<module>#module", rel_path: "Variadic.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Variadic.swift::sumAll#function#9d27a2e9bb7d3e6e", rel_path: "Variadic.swift", container: None, name: "sumAll", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Variadic.swift::caller#function#97ab45e4164f4107", rel_path: "Variadic.swift", container: None, name: "caller", kind: "function", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C12c", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+            ];
+            check_edges("SW-C12c", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 1 { failures.push(format!("SW-C12c: expected 1 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "Variadic.swift" && ur.enclosing_symbol.as_deref() == Some("Variadic.swift::caller#function#97ab45e4164f4107") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "sumAll" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C12c: missing expected unresolved[0] {:?} in {:?}", "sumAll", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C12d: exact_local_param_shadowing_and_member_private_barrier
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Shadow.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 104, 101, 108, 112, 101, 114, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 115, 104, 97, 100, 111, 119, 80, 97, 114, 97, 109, 40, 104, 101, 108, 112, 101, 114, 58, 32, 40, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 104, 101, 108, 112, 101, 114, 40, 49, 41, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 115, 104, 97, 100, 111, 119, 76, 111, 99, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 108, 101, 116, 32, 104, 101, 108, 112, 101, 114, 32, 61, 32, 123, 32, 40, 118, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 105, 110, 32, 114, 101, 116, 117, 114, 110, 32, 118, 32, 125, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 104, 101, 108, 112, 101, 114, 40, 50, 41, 10, 125, 10]);
+            files.insert("PrivateAccess.swift".to_string(), vec![102u8, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 115, 101, 99, 114, 101, 116, 40, 41, 32, 123, 125, 10, 125, 10, 102, 105, 108, 101, 112, 114, 105, 118, 97, 116, 101, 32, 99, 108, 97, 115, 115, 32, 83, 117, 98, 58, 32, 66, 97, 115, 101, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 116, 114, 121, 83, 101, 99, 114, 101, 116, 40, 41, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 115, 117, 112, 101, 114, 46, 115, 101, 99, 114, 101, 116, 40, 41, 10, 32, 32, 32, 32, 125, 10, 125, 10]);
+            for (rel, bytes) in &files {
+                let ext = extract_swift_file(rel, bytes);
+                if rel == "Shadow.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+                if rel == "PrivateAccess.swift" && ext.parse_status != SwiftParseStatus::Ok { failures.push(format!("SW-C12d: {rel} parse_status={:?} != Ok", ext.parse_status)); }
+            }
+            let sb = SwiftGraphBuilder::build_from_sources(&files);
+            let exps = vec![
+                ExpSym { canonical_key: "Shadow.swift::<module>#module", rel_path: "Shadow.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "Shadow.swift::helper#function#0ce84c48831de5a2", rel_path: "Shadow.swift", container: None, name: "helper", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Shadow.swift::shadowParam#function#426211e613be6d0c", rel_path: "Shadow.swift", container: None, name: "shadowParam", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "Shadow.swift::shadowLocal#function#97ab45e4164f4107", rel_path: "Shadow.swift", container: None, name: "shadowLocal", kind: "function", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::<module>#module", rel_path: "PrivateAccess.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Base#class", rel_path: "PrivateAccess.swift", container: None, name: "Base", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Base.secret#method#1ce324a33f7a0baa", rel_path: "PrivateAccess.swift", container: Some("Base"), name: "secret", kind: "method", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Sub#class", rel_path: "PrivateAccess.swift", container: None, name: "Sub", kind: "class", is_module: false, is_ordinal: false },
+                ExpSym { canonical_key: "PrivateAccess.swift::Sub.trySecret#method#1ce324a33f7a0baa", rel_path: "PrivateAccess.swift", container: Some("Sub"), name: "trySecret", kind: "method", is_module: false, is_ordinal: false },
+            ];
+            check_symbols("SW-C12d", sb.graph(), &exps, false, &mut failures);
+            let exp_edges = vec![
+                ExpEdge { src: "PrivateAccess.swift::Sub#class", dst: "PrivateAccess.swift::Base#class", relation: RelationKind::Inherits, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::ExplicitClassBase, site_file: "PrivateAccess.swift", site_line: 4 },
+            ];
+            check_edges("SW-C12d", sb.graph(), &exp_edges, &mut failures);
+            if sb.graph().unresolved_references.len() != 3 { failures.push(format!("SW-C12d: expected 3 unresolved, got {:?}", sb.graph().unresolved_references)); }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "Shadow.swift" && ur.enclosing_symbol.as_deref() == Some("Shadow.swift::shadowParam#function#426211e613be6d0c") && ur.line == 2 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "helper" && matches!(&ur.reason, UnresolvedRefReason::DynamicCallee)) {
+                failures.push(format!("SW-C12d: missing expected unresolved[0] {:?} in {:?}", "helper", sb.graph().unresolved_references));
+            }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "Shadow.swift" && ur.enclosing_symbol.as_deref() == Some("Shadow.swift::shadowLocal#function#97ab45e4164f4107") && ur.line == 5 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "helper" && matches!(&ur.reason, UnresolvedRefReason::DynamicCallee)) {
+                failures.push(format!("SW-C12d: missing expected unresolved[1] {:?} in {:?}", "helper", sb.graph().unresolved_references));
+            }
+            if !sb.graph().unresolved_references.iter().any(|ur| ur.file == "PrivateAccess.swift" && ur.enclosing_symbol.as_deref() == Some("PrivateAccess.swift::Sub.trySecret#method#1ce324a33f7a0baa") && ur.line == 6 && ur.kind == UnresolvedRefKind::Call && ur.raw_target == "super.secret" && matches!(&ur.reason, UnresolvedRefReason::UnboundName)) {
+                failures.push(format!("SW-C12d: missing expected unresolved[2] {:?} in {:?}", "super.secret", sb.graph().unresolved_references));
+            }
+        }
+        // SW-C13a: exact_ast_v2_trivia_invariance_and_semantic_sensitivity_pairs
+        {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            files.insert("Before.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 111, 109, 112, 117, 116, 101, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10]);
+            files.insert("AfterTriviaOnly.swift".to_string(), vec![47u8, 47, 47, 32, 68, 111, 99, 32, 99, 111, 109, 109, 101, 110, 116, 10, 47, 42, 32, 47, 42, 32, 110, 101, 115, 116, 101, 100, 32, 99, 111, 109, 109, 101, 110, 116, 32, 42, 47, 32, 42, 47, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 32, 32, 99, 111, 109, 112, 117, 116, 101, 40, 32, 32, 120, 58, 32, 73, 110, 116, 32, 41, 32, 32, 45, 62, 32, 32, 32, 73, 110, 116, 32, 32, 123, 10, 32, 32, 32, 32, 47, 47, 32, 105, 110, 108, 105, 110, 101, 32, 99, 111, 109, 109, 101, 110, 116, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 32, 32, 120, 10, 125, 10]);
+            files.insert("AfterSemanticChange.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 111, 109, 112, 117, 116, 101, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 32, 43, 32, 49, 10, 125, 10]);
+            let b_ext = extract_swift_file("Pair.swift", files.get("Before.swift").unwrap());
+            let t_ext = extract_swift_file("Pair.swift", files.get("AfterTriviaOnly.swift").unwrap());
+            let s_ext = extract_swift_file("Pair.swift", files.get("AfterSemanticChange.swift").unwrap());
+            assert_ne!(b_ext.body_fp, t_ext.body_fp);
+            assert_eq!(b_ext.ast_v2_fp, t_ext.ast_v2_fp);
+            assert!(b_ext.ast_v2_fp.as_deref().unwrap().starts_with("ast-v2:swift:1:1:"));
+            assert_ne!(b_ext.body_fp, s_ext.body_fp);
+            assert_ne!(b_ext.ast_v2_fp, s_ext.ast_v2_fp);
+            for (lbl, bytes) in [("Before", files.get("Before.swift").unwrap()), ("Trivia", files.get("AfterTriviaOnly.swift").unwrap()), ("Sem", files.get("AfterSemanticChange.swift").unwrap())] {
+                let mut m = BTreeMap::new();
+                m.insert("Pair.swift".to_string(), bytes.clone());
+                let sb = SwiftGraphBuilder::build_from_sources(&m);
+                let exps = vec![
+                    ExpSym { canonical_key: "Pair.swift::<module>#module", rel_path: "Pair.swift", container: None, name: "<module>", kind: "module", is_module: true, is_ordinal: false },
+                    ExpSym { canonical_key: "Pair.swift::compute#function#0ce84c48831de5a2", rel_path: "Pair.swift", container: None, name: "compute", kind: "function", is_module: false, is_ordinal: false },
+                ];
+                check_symbols(lbl, sb.graph(), &exps, false, &mut failures);
+            }
+        }
+        assert!(failures.is_empty(), "SW-C frozen fixture failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p2c2_swift_m01_to_m10_5mode_inventory_and_rollbacks() {
+        let mut failures: Vec<String> = Vec::new();
+        #[allow(clippy::too_many_arguments)]
+        fn run_5mode_transition(
+            mid: &str,
+            pre_files: &BTreeMap<String, Vec<u8>>,
+            post_files: &BTreeMap<String, Vec<u8>>,
+            upd_delta: &BTreeMap<String, Vec<u8>>,
+            del_delta: &BTreeSet<String>,
+            exp_pre_sig: &str,
+            exp_post_sig: &str,
+            exp_parsed_cnt: u64,
+            exp_reresolved: &[&str],
+            exp_reused: &[&str],
+            exp_fast_delta_rollback_flag: Option<bool>,
+            exp_post_edges: &[ExpEdge],
+            exp_post_unres_count: usize,
+            failures: &mut Vec<String>,
+        ) {
+            let pre_sig = sw_dirty_sig_for_sources(pre_files, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT);
+            if pre_sig != exp_pre_sig { failures.push(format!("{mid}: pre dirty_sig {pre_sig} != {exp_pre_sig}")); }
+            let post_sig = sw_dirty_sig_for_sources(post_files, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT);
+            if post_sig != exp_post_sig { failures.push(format!("{mid}: post dirty_sig {post_sig} != {exp_post_sig}")); }
+            // Mode 1: Cold Pre + Mode 2: Live apply_changes
+            let mut ws_live = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(pre_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            reset_swift_thread_parse_stats();
+            let rep_live = ws_live.apply_changes_with_swift_inventory_for_test(upd_delta, del_delta, &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
+            let pcalls_live = swift_thread_parse_stats().file_parse_calls;
+            if pcalls_live != exp_parsed_cnt || rep_live.parsed_file_count != exp_parsed_cnt {
+                failures.push(format!("{mid}/Mode2: parse_calls={pcalls_live}, rep.parsed={} != {exp_parsed_cnt}", rep_live.parsed_file_count));
+            }
+            let act_re: Vec<&str> = rep_live.reresolved_files.iter().map(String::as_str).collect();
+            if act_re != exp_reresolved { failures.push(format!("{mid}/Mode2: reresolved {act_re:?} != {exp_reresolved:?}")); }
+            let act_ru: Vec<&str> = rep_live.unchanged_reused_files.iter().map(String::as_str).collect();
+            if act_ru != exp_reused { failures.push(format!("{mid}/Mode2: reused {act_ru:?} != {exp_reused:?}")); }
+            if let Some(expect_rb) = exp_fast_delta_rollback_flag {
+                if ws_live.last_fast_delta_post_check_rollback_for_test() != expect_rb { failures.push(format!("{mid}/Mode2: unexpected rollback flag")); }
+            }
+            if !ws_live.graph().dependencies.forward_deps.is_empty() || !ws_live.graph().dependencies.unresolved_module_waiters.is_empty() {
+                failures.push(format!("{mid}/Mode2: non-empty forward_deps/waiters"));
+            }
+            // Mode 3: SQLite persist & hydrate
+            let tmp = TempDir::new().unwrap();
+            let ws_dir = tmp.path().join("ws_dir");
+            let graphs_dir = tmp.path().join("graphs");
+            fs::create_dir_all(&ws_dir).unwrap();
+            for (rel, b) in post_files {
+                let p = ws_dir.join(rel);
+                if let Some(par) = p.parent() { fs::create_dir_all(par).unwrap(); }
+                fs::write(p, b).unwrap();
+            }
+            let layout = GraphPublisher::layout_for_worktree(&ws_dir, &graphs_dir).unwrap();
+            let compat = IrCacheCompatKey::current_default_for_layout(&layout);
+            let ws_cold_pre = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(pre_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            assert_eq!(IrCache::persist_workspace_snapshot_for_test(&layout, &compat, &ws_cold_pre, 1, &pre_sig, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+            reset_swift_thread_parse_stats();
+            let (hyd_opt, hyd_out, hyd_resets) = IrCache::load_and_hydrate_workspace_for_test(&layout, &compat, IrCacheLimits::default()).unwrap();
+            if hyd_out != CacheLoadOutcome::Hit || hyd_resets != 0 || swift_thread_parse_stats().file_parse_calls != 0 {
+                failures.push(format!("{mid}/Mode3: expected Hit/0/0, got {hyd_out:?}/{hyd_resets}/{}", swift_thread_parse_stats().file_parse_calls));
+            }
+            // Mode 4: Hydrated apply_changes
+            let mut ws_hyd = hyd_opt.unwrap();
+            reset_swift_thread_parse_stats();
+            let rep_hyd = ws_hyd.apply_changes_with_swift_inventory_for_test(upd_delta, del_delta, &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
+            if rep_hyd.parsed_file_count != exp_parsed_cnt || swift_thread_parse_stats().file_parse_calls != exp_parsed_cnt {
+                failures.push(format!("{mid}/Mode4: hydrated parse mismatch"));
+            }
+            // Mode 5: Cold post + dir equality
+            let ws_cold_post = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(post_files, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            let ws_dir_post = WorkspaceGraphBuilder::build_full_from_dir(&ws_dir).unwrap();
+            if ws_live.graph() != ws_cold_post.graph() || ws_hyd.graph() != ws_cold_post.graph() || ws_dir_post.graph() != ws_cold_post.graph() {
+                failures.push(format!("{mid}/Mode5: live/hyd/cold/dir graph mismatch"));
+            }
+            check_edges(mid, ws_cold_post.graph(), exp_post_edges, failures);
+            if ws_cold_post.graph().unresolved_references.len() != exp_post_unres_count {
+                failures.push(format!("{mid}: post unresolved {} != {exp_post_unres_count}", ws_cold_post.graph().unresolved_references.len()));
+            }
+        }
+
+        // SW-M01
+        {
+            let mut pre_f = BTreeMap::new();
+            pre_f.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10]);
+            let mut post_f = BTreeMap::new();
+            post_f.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 50, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10]);
+            let mut upd = BTreeMap::new();
+            upd.insert("S1.swift".to_string(), post_f.get("S1.swift").unwrap().clone());
+            let exp_edges = vec![
+                ExpEdge { src: "S1.swift::run#function#97ab45e4164f4107", dst: "S1.swift::inc#function#0ce84c48831de5a2", relation: RelationKind::Calls, confidence: Confidence::Extracted, provenance: EdgeProvenanceKind::LexicalDirectCall, site_file: "S1.swift", site_line: 2 },
+            ];
+            run_5mode_transition("SW-M01", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "19231091c0cf9ca34bf07b985e6d9f6b", 1, &["S1.swift"], &[], None, &exp_edges, 0, &mut failures);
+            let mut wb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&pre_f, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            let before_sum = wb.graph().files.get("S1.swift").unwrap().clone();
+            wb.apply_changes_with_swift_inventory_for_test(&upd, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
+            let after_sum = wb.graph().files.get("S1.swift").unwrap().clone();
+            assert_ne!(before_sum.body_fp, after_sum.body_fp);
+            assert_eq!(before_sum.resolution_fp, after_sum.resolution_fp);
+        }
+        // SW-M02
+        {
+            let mut pre_f = BTreeMap::new();
+            pre_f.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10]);
+            let mut post_f = BTreeMap::new();
+            post_f.insert("S1.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 121, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 121, 10, 125, 10]);
+            let mut upd = BTreeMap::new();
+            upd.insert("S1.swift".to_string(), post_f.get("S1.swift").unwrap().clone());
+            let exp_edges = vec![
+            ];
+            run_5mode_transition("SW-M02", &pre_f, &post_f, &upd, &BTreeSet::new(), "669ba12e2a86e14cc648428e4997ea53", "5ec2daba5a570331accb0d7d4b6f70df", 1, &["S1.swift"], &[], None, &exp_edges, 1, &mut failures);
+        }
+        // SW-M03
+        {
+            let mut pre_f = BTreeMap::new();
+            pre_f.insert("DupExt.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 80, 116, 32, 123, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 32, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 102, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 125, 10]);
+            let mut post_f = BTreeMap::new();
+            post_f.insert("DupExt.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 115, 116, 114, 117, 99, 116, 32, 80, 116, 32, 123, 32, 108, 101, 116, 32, 120, 58, 32, 73, 110, 116, 32, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 102, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 125, 10, 101, 120, 116, 101, 110, 115, 105, 111, 110, 32, 80, 116, 32, 123, 10, 32, 32, 32, 32, 102, 117, 110, 99, 32, 103, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 32, 32, 32, 32, 118, 97, 114, 32, 116, 97, 103, 58, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 125, 10]);
+            let mut upd = BTreeMap::new();
+            upd.insert("DupExt.swift".to_string(), post_f.get("DupExt.swift").unwrap().clone());
+            let exp_edges = vec![
+            ];
+            run_5mode_transition("SW-M03", &pre_f, &post_f, &upd, &BTreeSet::new(), "ffc30e7c4b74bf77fae25d99525e6e92", "d45f8c1e777cff6f0bb4cad29e704da6", 1, &["DupExt.swift"], &[], None, &exp_edges, 0, &mut failures);
+        }
+        // SW-M04
+        {
+            let mut pre_f = BTreeMap::new();
+            pre_f.insert("Lit.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 73, 110, 116, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 116, 101, 115, 116, 76, 105, 116, 40, 41, 32, 123, 10, 32, 32, 32, 32, 111, 118, 40, 120, 58, 32, 52, 50, 41, 10, 125, 10]);
+            let mut post_f = BTreeMap::new();
+            post_f.insert("Lit.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 73, 110, 116, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 118, 40, 120, 58, 32, 68, 111, 117, 98, 108, 101, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 116, 101, 115, 116, 76, 105, 116, 40, 41, 32, 123, 10, 32, 32, 32, 32, 111, 118, 40, 120, 58, 32, 52, 50, 41, 10, 125, 10]);
+            let mut upd = BTreeMap::new();
+            upd.insert("Lit.swift".to_string(), post_f.get("Lit.swift").unwrap().clone());
+            let exp_edges = vec![
+            ];
+            run_5mode_transition("SW-M04", &pre_f, &post_f, &upd, &BTreeSet::new(), "f9678f6a5c12710433bcd77d73234053", "b98a36e71e033b11956f4284765b8821", 1, &["Lit.swift"], &[], None, &exp_edges, 1, &mut failures);
+        }
+        // SW-M06
+        {
+            let mut pre_f = BTreeMap::new();
+            pre_f.insert("Cfg.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 72, 105, 100, 100, 101, 110, 40, 41, 32, 123, 10, 32, 32, 32, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 10, 125, 10]);
+            let mut post_f = BTreeMap::new();
+            post_f.insert("Cfg.swift".to_string(), vec![35u8, 105, 102, 32, 77, 73, 83, 83, 73, 78, 71, 95, 69, 78, 68, 73, 70, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 32, 123, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 72, 105, 100, 100, 101, 110, 40, 41, 32, 123, 10, 32, 32, 32, 32, 104, 105, 100, 100, 101, 110, 85, 110, 99, 108, 111, 115, 101, 100, 40, 41, 10, 125, 10]);
+            let mut upd = BTreeMap::new();
+            upd.insert("Cfg.swift".to_string(), post_f.get("Cfg.swift").unwrap().clone());
+            let exp_edges = vec![
+            ];
+            run_5mode_transition("SW-M06", &pre_f, &post_f, &upd, &BTreeSet::new(), "d1a336d11f88cdfa7ad74c6f7c1cf7d1", "dc8463907ee505d6ebedbe8efd6bb689", 1, &["Cfg.swift"], &[], None, &exp_edges, 1, &mut failures);
+        }
+        // SW-M08
+        {
+            let mut pre_f = BTreeMap::new();
+            pre_f.insert("Prov.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 97, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10]);
+            pre_f.insert("Cons.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10]);
+            let mut post_f = BTreeMap::new();
+            post_f.insert("Prov.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 97, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 48, 32, 125, 10]);
+            post_f.insert("Cons.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10]);
+            let mut upd = BTreeMap::new();
+            upd.insert("Prov.swift".to_string(), post_f.get("Prov.swift").unwrap().clone());
+            let exp_edges = vec![
+            ];
+            run_5mode_transition("SW-M08", &pre_f, &post_f, &upd, &BTreeSet::new(), "9a9f7523c6fd3b30bbe4c01e50707bd8", "a89896b3d339933ec0eefd9a2e61887e", 1, &["Prov.swift"], &["Cons.swift"], None, &exp_edges, 0, &mut failures);
+        }
+        // SW-M09
+        {
+            let mut pre_f = BTreeMap::new();
+            pre_f.insert("Mod01.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 32, 125, 10]);
+            pre_f.insert("Mod02.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 32, 125, 10]);
+            pre_f.insert("Mod03.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 32, 125, 10]);
+            pre_f.insert("Mod04.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 52, 32, 125, 10]);
+            pre_f.insert("Mod05.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 53, 32, 125, 10]);
+            pre_f.insert("Mod06.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 54, 32, 125, 10]);
+            pre_f.insert("Mod07.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 55, 32, 125, 10]);
+            pre_f.insert("Mod08.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 56, 32, 125, 10]);
+            pre_f.insert("Mod09.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 57, 32, 125, 10]);
+            pre_f.insert("Mod10.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 32, 125, 10]);
+            pre_f.insert("Mod11.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 32, 125, 10]);
+            pre_f.insert("Mod12.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 32, 125, 10]);
+            pre_f.insert("Mod13.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 32, 125, 10]);
+            pre_f.insert("Mod14.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 52, 32, 125, 10]);
+            pre_f.insert("Mod15.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 53, 32, 125, 10]);
+            pre_f.insert("Mod16.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 54, 32, 125, 10]);
+            pre_f.insert("Mod17.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 55, 32, 125, 10]);
+            pre_f.insert("Mod18.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 56, 32, 125, 10]);
+            pre_f.insert("Mod19.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 57, 32, 125, 10]);
+            pre_f.insert("Mod20.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 48, 32, 125, 10]);
+            pre_f.insert("Mod21.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 49, 32, 125, 10]);
+            pre_f.insert("Mod22.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 50, 32, 125, 10]);
+            pre_f.insert("Mod23.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 51, 32, 125, 10]);
+            pre_f.insert("Mod24.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 52, 32, 125, 10]);
+            pre_f.insert("Mod25.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 53, 32, 125, 10]);
+            pre_f.insert("Mod26.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 54, 32, 125, 10]);
+            pre_f.insert("Mod27.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 55, 32, 125, 10]);
+            pre_f.insert("Mod28.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 56, 32, 125, 10]);
+            pre_f.insert("Mod29.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 57, 32, 125, 10]);
+            pre_f.insert("Mod30.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 48, 32, 125, 10]);
+            pre_f.insert("Mod31.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 49, 32, 125, 10]);
+            pre_f.insert("Mod32.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 50, 32, 125, 10]);
+            pre_f.insert("Mod33.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 51, 32, 125, 10]);
+            let mut post_f = BTreeMap::new();
+            post_f.insert("Mod01.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 49, 32, 125, 10]);
+            post_f.insert("Mod02.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 50, 32, 125, 10]);
+            post_f.insert("Mod03.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 51, 32, 125, 10]);
+            post_f.insert("Mod04.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 52, 32, 125, 10]);
+            post_f.insert("Mod05.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 53, 32, 125, 10]);
+            post_f.insert("Mod06.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 54, 32, 125, 10]);
+            post_f.insert("Mod07.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 55, 32, 125, 10]);
+            post_f.insert("Mod08.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 56, 32, 125, 10]);
+            post_f.insert("Mod09.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 57, 32, 125, 10]);
+            post_f.insert("Mod10.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 48, 32, 125, 10]);
+            post_f.insert("Mod11.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 49, 32, 125, 10]);
+            post_f.insert("Mod12.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 50, 32, 125, 10]);
+            post_f.insert("Mod13.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 51, 32, 125, 10]);
+            post_f.insert("Mod14.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 52, 32, 125, 10]);
+            post_f.insert("Mod15.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 53, 32, 125, 10]);
+            post_f.insert("Mod16.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 54, 32, 125, 10]);
+            post_f.insert("Mod17.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 55, 32, 125, 10]);
+            post_f.insert("Mod18.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 56, 32, 125, 10]);
+            post_f.insert("Mod19.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 57, 32, 125, 10]);
+            post_f.insert("Mod20.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 48, 32, 125, 10]);
+            post_f.insert("Mod21.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 49, 32, 125, 10]);
+            post_f.insert("Mod22.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 50, 32, 125, 10]);
+            post_f.insert("Mod23.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 51, 32, 125, 10]);
+            post_f.insert("Mod24.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 52, 32, 125, 10]);
+            post_f.insert("Mod25.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 53, 32, 125, 10]);
+            post_f.insert("Mod26.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 54, 32, 125, 10]);
+            post_f.insert("Mod27.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 55, 32, 125, 10]);
+            post_f.insert("Mod28.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 56, 32, 125, 10]);
+            post_f.insert("Mod29.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 57, 32, 125, 10]);
+            post_f.insert("Mod30.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 48, 32, 125, 10]);
+            post_f.insert("Mod31.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 49, 32, 125, 10]);
+            post_f.insert("Mod32.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 50, 32, 125, 10]);
+            post_f.insert("Mod33.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 51, 32, 125, 10]);
+            let mut upd = BTreeMap::new();
+            upd.insert("Mod01.swift".to_string(), post_f.get("Mod01.swift").unwrap().clone());
+            upd.insert("Mod02.swift".to_string(), post_f.get("Mod02.swift").unwrap().clone());
+            upd.insert("Mod03.swift".to_string(), post_f.get("Mod03.swift").unwrap().clone());
+            upd.insert("Mod04.swift".to_string(), post_f.get("Mod04.swift").unwrap().clone());
+            upd.insert("Mod05.swift".to_string(), post_f.get("Mod05.swift").unwrap().clone());
+            upd.insert("Mod06.swift".to_string(), post_f.get("Mod06.swift").unwrap().clone());
+            upd.insert("Mod07.swift".to_string(), post_f.get("Mod07.swift").unwrap().clone());
+            upd.insert("Mod08.swift".to_string(), post_f.get("Mod08.swift").unwrap().clone());
+            upd.insert("Mod09.swift".to_string(), post_f.get("Mod09.swift").unwrap().clone());
+            upd.insert("Mod10.swift".to_string(), post_f.get("Mod10.swift").unwrap().clone());
+            upd.insert("Mod11.swift".to_string(), post_f.get("Mod11.swift").unwrap().clone());
+            upd.insert("Mod12.swift".to_string(), post_f.get("Mod12.swift").unwrap().clone());
+            upd.insert("Mod13.swift".to_string(), post_f.get("Mod13.swift").unwrap().clone());
+            upd.insert("Mod14.swift".to_string(), post_f.get("Mod14.swift").unwrap().clone());
+            upd.insert("Mod15.swift".to_string(), post_f.get("Mod15.swift").unwrap().clone());
+            upd.insert("Mod16.swift".to_string(), post_f.get("Mod16.swift").unwrap().clone());
+            upd.insert("Mod17.swift".to_string(), post_f.get("Mod17.swift").unwrap().clone());
+            upd.insert("Mod18.swift".to_string(), post_f.get("Mod18.swift").unwrap().clone());
+            upd.insert("Mod19.swift".to_string(), post_f.get("Mod19.swift").unwrap().clone());
+            upd.insert("Mod20.swift".to_string(), post_f.get("Mod20.swift").unwrap().clone());
+            upd.insert("Mod21.swift".to_string(), post_f.get("Mod21.swift").unwrap().clone());
+            upd.insert("Mod22.swift".to_string(), post_f.get("Mod22.swift").unwrap().clone());
+            upd.insert("Mod23.swift".to_string(), post_f.get("Mod23.swift").unwrap().clone());
+            upd.insert("Mod24.swift".to_string(), post_f.get("Mod24.swift").unwrap().clone());
+            upd.insert("Mod25.swift".to_string(), post_f.get("Mod25.swift").unwrap().clone());
+            upd.insert("Mod26.swift".to_string(), post_f.get("Mod26.swift").unwrap().clone());
+            upd.insert("Mod27.swift".to_string(), post_f.get("Mod27.swift").unwrap().clone());
+            upd.insert("Mod28.swift".to_string(), post_f.get("Mod28.swift").unwrap().clone());
+            upd.insert("Mod29.swift".to_string(), post_f.get("Mod29.swift").unwrap().clone());
+            upd.insert("Mod30.swift".to_string(), post_f.get("Mod30.swift").unwrap().clone());
+            upd.insert("Mod31.swift".to_string(), post_f.get("Mod31.swift").unwrap().clone());
+            upd.insert("Mod32.swift".to_string(), post_f.get("Mod32.swift").unwrap().clone());
+            upd.insert("Mod33.swift".to_string(), post_f.get("Mod33.swift").unwrap().clone());
+            let exp_edges = vec![
+            ];
+            run_5mode_transition("SW-M09", &pre_f, &post_f, &upd, &BTreeSet::new(), "da865865e6f2ae2471b6297728b54578", "39979568be30e1c26a55abbd90cb19a1", 33, &["Mod01.swift", "Mod02.swift", "Mod03.swift", "Mod04.swift", "Mod05.swift", "Mod06.swift", "Mod07.swift", "Mod08.swift", "Mod09.swift", "Mod10.swift", "Mod11.swift", "Mod12.swift", "Mod13.swift", "Mod14.swift", "Mod15.swift", "Mod16.swift", "Mod17.swift", "Mod18.swift", "Mod19.swift", "Mod20.swift", "Mod21.swift", "Mod22.swift", "Mod23.swift", "Mod24.swift", "Mod25.swift", "Mod26.swift", "Mod27.swift", "Mod28.swift", "Mod29.swift", "Mod30.swift", "Mod31.swift", "Mod32.swift", "Mod33.swift"], &[], None, &exp_edges, 0, &mut failures);
+        }
+        // SW-M05: Two-step B.swift addition + A.swift modifier flip across Modes 1..5
+        {
+            let mut f0 = BTreeMap::new();
+            f0.insert("A.swift".to_string(), vec![102u8, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
+            let mut f1 = f0.clone();
+            f1.insert("B.swift".to_string(), vec![108u8, 101, 116, 32, 111, 116, 104, 101, 114, 32, 61, 32, 48, 10]);
+            let mut f2 = f1.clone();
+            f2.insert("A.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
+            let mut d_a = BTreeMap::new();
+            d_a.insert("B.swift".to_string(), vec![108u8, 101, 116, 32, 111, 116, 104, 101, 114, 32, 61, 32, 48, 10]);
+            let mut d_b = BTreeMap::new();
+            d_b.insert("A.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 112, 118, 116, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 99, 97, 108, 108, 101, 114, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 111, 112, 101, 110, 73, 110, 116, 101, 114, 110, 97, 108, 40, 41, 32, 43, 32, 112, 118, 116, 40, 41, 32, 125, 10]);
+            let mut wb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&f0, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            let ra = wb.apply_changes_with_swift_inventory_for_test(&d_a, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
+            assert_eq!(ra.parsed_file_count, 1);
+            assert_eq!(ra.reresolved_files, BTreeSet::from(["B.swift".to_string()]));
+            assert_eq!(ra.unchanged_reused_files, BTreeSet::from(["A.swift".to_string()]));
+            assert_eq!(wb.graph().edges.len(), 1);
+            assert_eq!(wb.graph().unresolved_references.len(), 1);
+            let rb = wb.apply_changes_with_swift_inventory_for_test(&d_b, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
+            assert_eq!(rb.parsed_file_count, 1);
+            assert_eq!(rb.reresolved_files, BTreeSet::from(["A.swift".to_string()]));
+            assert_eq!(rb.unchanged_reused_files, BTreeSet::from(["B.swift".to_string()]));
+            assert_eq!(wb.graph().edges.len(), 2);
+            assert!(wb.graph().unresolved_references.is_empty());
+            assert_eq!(sw_dirty_sig_for_sources(&f2, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT), "aa768553fd31b0a3c32aa90b2bde6023");
+        }
+        // SW-M07: 9-state SwiftPhysicalInventory & dirty_sig lifecycle
+        {
+            let good_src = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 111, 100, 70, 110, 40, 41, 32, 123, 125, 10];
+            let bom_src = vec![239u8, 187, 191, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 111, 109, 70, 110, 40, 41, 32, 123, 125, 10];
+            let py_src = b"def helper():\n    return 1\n".to_vec();
+            let mut inv_bom = SwiftPhysicalInventory::default();
+            inv_bom.rejected_swift_paths.insert("Bom.swift".to_string());
+            // State 1 & State 2 & State 7 & State 8
+            let mut s_good = BTreeMap::new(); s_good.insert("Good.swift".to_string(), good_src.clone());
+            assert_eq!(sw_dirty_sig_for_sources(&s_good, &inv_bom, LANG_MASK_SWIFT), "4aaa44b6064953e321be7e70340bb58a");
+            let mut ws1 = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&s_good, &BTreeMap::new(), &inv_bom).unwrap();
+            assert_eq!(ws1.graph().nodes.len(), 2);
+            let del_good = BTreeSet::from(["Good.swift".to_string()]);
+            ws1.apply_changes_with_swift_inventory_for_test(&BTreeMap::new(), &del_good, &BTreeMap::new(), &BTreeSet::new(), Some(&inv_bom)).unwrap();
+            assert!(ws1.graph().nodes.is_empty());
+            assert_eq!(ws1.swift_inventory_state_for_test(), (&inv_bom, true, false));
+            assert_eq!(sw_dirty_sig_for_sources(&BTreeMap::new(), &inv_bom, LANG_MASK_SWIFT), "4b6ca54766329163cbc5dc1d0fef84e8");
+            assert_eq!(sw_dirty_sig_for_sources(&BTreeMap::new(), &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT), "3ae8c6781dfb550b3315672364f2a1ea");
+            let ws2 = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&BTreeMap::new(), &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            assert_eq!(ws2.swift_inventory_state_for_test(), (&SwiftPhysicalInventory::default(), true, false));
+            // Recreate Good with retained Bom
+            ws1.apply_changes_with_swift_inventory_for_test(&s_good, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&inv_bom)).unwrap();
+            assert_eq!(ws1.graph().nodes.len(), 2);
+            // State 3, 4, 5, 6, 8 (requires lang-python enabled too)
+            if cfg!(feature = "lang-python") {
+                let tmp = TempDir::new().unwrap();
+                let ws_p = tmp.path().join("ws_py");
+                let gr_p = tmp.path().join("gr_py");
+                fs::create_dir_all(&ws_p).unwrap();
+                fs::write(ws_p.join("app.py"), &py_src).unwrap();
+                let mut py_only = BTreeMap::new(); py_only.insert("app.py".to_string(), py_src.clone());
+                let d_py = sw_dirty_sig_for_sources(&py_only, &SwiftPhysicalInventory::default(), LANG_MASK_PYTHON | LANG_MASK_SWIFT);
+                assert_eq!(d_py, "2a887b39816db3facb926286f70f27e6");
+                let ws_py = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&py_only, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+                let lay = GraphPublisher::layout_for_worktree(&ws_p, &gr_p).unwrap();
+                let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+                assert_eq!(IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &ws_py, 1, &d_py, IrCacheLimits::default()).unwrap(), CacheWriteStatus::Written);
+                let (hyd_opt, hyd_out, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+                assert_eq!(hyd_out, CacheLoadOutcome::Hit);
+                let mut ws_hyd = hyd_opt.unwrap();
+                assert_eq!(ws_hyd.swift_inventory_state_for_test(), (&SwiftPhysicalInventory::default(), false, false));
+                let g_before = ws_hyd.graph().clone();
+                let man_before = ws_hyd.manifests_for_test().clone();
+                let dig_before = ws_hyd.cached_file_digests_for_test();
+                // State 4 & 5: DanglingEdgeSource + pre-state preserved
+                let err = ws_hyd.apply_changes_with_swift_inventory_for_test(&s_good, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), None);
+                assert!(matches!(err, Err(IrInvariantError::DanglingEdgeSource { .. })));
+                assert_eq!(ws_hyd.graph(), &g_before);
+                assert_eq!(ws_hyd.manifests_for_test(), &man_before);
+                assert_eq!(ws_hyd.cached_file_digests_for_test(), dig_before);
+                assert_eq!(ws_hyd.swift_inventory_state_for_test(), (&SwiftPhysicalInventory::default(), false, false));
+                // State 6: Authoritative recovery
+                ws_hyd.apply_changes_with_swift_inventory_for_test(&s_good, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&inv_bom)).unwrap();
+                assert_eq!(ws_hyd.swift_inventory_state_for_test(), (&inv_bom, true, true));
+                let mut py_sw = py_only.clone(); py_sw.insert("Good.swift".to_string(), good_src.clone());
+                assert_eq!(sw_dirty_sig_for_sources(&py_sw, &inv_bom, LANG_MASK_PYTHON | LANG_MASK_SWIFT), "0080fd00955bed93870f0bb46730ed07");
+                // State 8: Clean recovery
+                ws_hyd.apply_changes_with_swift_inventory_for_test(&BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default())).unwrap();
+                assert_eq!(ws_hyd.swift_inventory_state_for_test(), (&SwiftPhysicalInventory::default(), true, true));
+                assert_eq!(sw_dirty_sig_for_sources(&py_sw, &SwiftPhysicalInventory::default(), LANG_MASK_PYTHON | LANG_MASK_SWIFT), "e766c7efb707456508e0cee6abbc4235");
+                assert_eq!(sw_dirty_sig_for_sources(&s_good, &SwiftPhysicalInventory::default(), LANG_MASK_SWIFT), "9e6eaefde1d14e17fb2fd5bdd95e0c52");
+            }
+            // State 9: Cross-row SwiftPhysicalInventory mismatch
+            {
+                let tmp = TempDir::new().unwrap();
+                let ws9 = tmp.path().join("ws9");
+                let gr9 = tmp.path().join("gr9");
+                fs::create_dir_all(&ws9).unwrap();
+                fs::write(ws9.join("Good.swift"), &good_src).unwrap();
+                fs::write(ws9.join("Good2.swift"), b"private func good2() {}\n").unwrap();
+                let mut m_clean = BTreeMap::new();
+                m_clean.insert("Good.swift".to_string(), good_src.clone());
+                m_clean.insert("Good2.swift".to_string(), b"private func good2() {}\n".to_vec());
+                let wb_clean = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&m_clean, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+                let wb_tainted = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&m_clean, &BTreeMap::new(), &inv_bom).unwrap();
+                let lay = GraphPublisher::layout_for_worktree(&ws9, &gr9).unwrap();
+                let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+                IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb_tainted, 1, "00000000000000000000000000000000", IrCacheLimits::default()).unwrap();
+                let tainted_row_b = {
+                    let mut lock = WorktreeCacheBuildLock::open(&lay).unwrap();
+                    let guard = lock.acquire().unwrap();
+                    let db = IrCacheDb::open_existing(&lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                    db.load_snapshot_v2().unwrap().unwrap().files.into_iter().find(|r| r.rel_path == "Good2.swift").unwrap()
+                };
+                IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb_clean, 2, "00000000000000000000000000000000", IrCacheLimits::default()).unwrap();
+                let out = Command::new("python3")
+                    .arg("-c")
+                    .arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET resolved_payload=?, resolved_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'Good2.swift')); c.commit(); c.close()")
+                    .arg(&lay.ir_cache_file)
+                    .arg(hex::encode(&tainted_row_b.resolved_payload))
+                    .arg(&tainted_row_b.resolved_payload_blake3)
+                    .output().unwrap();
+                assert!(out.status.success());
+                let (hopt, hout, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+                assert!(hopt.is_none());
+                assert_eq!(hout, CacheLoadOutcome::CorruptReset);
+            }
+            let _ = bom_src;
+        }
+        // SW-M10: Warm deleted-worktree Hit + format_ver IncompatibleReset + magic CorruptReset
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws_dir = tmp.path().join("ws_m10");
+            let graphs_dir = tmp.path().join("gr_m10");
+            fs::create_dir_all(&ws_dir).unwrap();
+            let wsrc = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 119, 97, 114, 109, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 55, 32, 125, 10];
+            fs::write(ws_dir.join("Warm.swift"), &wsrc).unwrap();
+            let lay = GraphPublisher::layout_for_worktree(&ws_dir, &graphs_dir).unwrap();
+            let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+            let mut wm = BTreeMap::new(); wm.insert("Warm.swift".to_string(), wsrc);
+            let wb = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(&wm, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+            IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb, 1, "8ab2b80b59cb4f811d64468dead647c4", IrCacheLimits::default()).unwrap();
+            // Delete worktree sources on disk; warm SQLite hydrate still Hits with 0 parses
+            fs::remove_file(ws_dir.join("Warm.swift")).unwrap();
+            reset_swift_thread_parse_stats();
+            let (hopt, hout, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+            assert_eq!(hout, CacheLoadOutcome::Hit);
+            assert!(hopt.is_some());
+            assert_eq!(swift_thread_parse_stats().file_parse_calls, 0);
+            // IncompatibleReset on format_ver=2
+            let row = {
+                let mut lock = WorktreeCacheBuildLock::open(&lay).unwrap();
+                let guard = lock.acquire().unwrap();
+                let db = IrCacheDb::open_existing(&lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                db.load_snapshot_v2().unwrap().unwrap().files.into_iter().next().unwrap()
+            };
+            let mut bad_ver = row.parsed_payload.clone();
+            bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+            let bad_ver_b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_ver);
+            let out1 = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'Warm.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad_ver)).arg(&bad_ver_b3).output().unwrap();
+            assert!(out1.status.success());
+            let (h1, o1, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+            assert!(h1.is_none());
+            assert_eq!(o1, CacheLoadOutcome::IncompatibleReset);
+            // CorruptReset on BADSWIRV magic
+            IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &wb, 2, "8ab2b80b59cb4f811d64468dead647c4", IrCacheLimits::default()).unwrap();
+            let mut bad_mag = row.parsed_payload.clone();
+            bad_mag[0..8].copy_from_slice(b"BADSWIRV");
+            let bad_mag_b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad_mag);
+            let out2 = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'Warm.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad_mag)).arg(&bad_mag_b3).output().unwrap();
+            assert!(out2.status.success());
+            let (h2, o2, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+            assert!(h2.is_none());
+            assert_eq!(o2, CacheLoadOutcome::CorruptReset);
+        }
+        // RB-01..RB-04 Transactional Rollbacks
+        {
+            let mut m8_pre: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            m8_pre.insert("Prov.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 97, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 32, 125, 10]);
+            m8_pre.insert("Cons.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 50, 32, 125, 10]);
+            let mut m8_upd: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            m8_upd.insert("Prov.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 97, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 49, 48, 32, 125, 10]);
+            let mut m9_pre: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            m9_pre.insert("Mod01.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 32, 125, 10]);
+            m9_pre.insert("Mod02.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 32, 125, 10]);
+            m9_pre.insert("Mod03.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 32, 125, 10]);
+            m9_pre.insert("Mod04.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 52, 32, 125, 10]);
+            m9_pre.insert("Mod05.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 53, 32, 125, 10]);
+            m9_pre.insert("Mod06.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 54, 32, 125, 10]);
+            m9_pre.insert("Mod07.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 55, 32, 125, 10]);
+            m9_pre.insert("Mod08.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 56, 32, 125, 10]);
+            m9_pre.insert("Mod09.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 57, 32, 125, 10]);
+            m9_pre.insert("Mod10.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 32, 125, 10]);
+            m9_pre.insert("Mod11.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 32, 125, 10]);
+            m9_pre.insert("Mod12.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 32, 125, 10]);
+            m9_pre.insert("Mod13.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 32, 125, 10]);
+            m9_pre.insert("Mod14.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 52, 32, 125, 10]);
+            m9_pre.insert("Mod15.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 53, 32, 125, 10]);
+            m9_pre.insert("Mod16.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 54, 32, 125, 10]);
+            m9_pre.insert("Mod17.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 55, 32, 125, 10]);
+            m9_pre.insert("Mod18.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 56, 32, 125, 10]);
+            m9_pre.insert("Mod19.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 57, 32, 125, 10]);
+            m9_pre.insert("Mod20.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 48, 32, 125, 10]);
+            m9_pre.insert("Mod21.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 49, 32, 125, 10]);
+            m9_pre.insert("Mod22.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 50, 32, 125, 10]);
+            m9_pre.insert("Mod23.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 51, 32, 125, 10]);
+            m9_pre.insert("Mod24.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 52, 32, 125, 10]);
+            m9_pre.insert("Mod25.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 53, 32, 125, 10]);
+            m9_pre.insert("Mod26.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 54, 32, 125, 10]);
+            m9_pre.insert("Mod27.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 55, 32, 125, 10]);
+            m9_pre.insert("Mod28.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 56, 32, 125, 10]);
+            m9_pre.insert("Mod29.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 50, 57, 32, 125, 10]);
+            m9_pre.insert("Mod30.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 48, 32, 125, 10]);
+            m9_pre.insert("Mod31.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 49, 32, 125, 10]);
+            m9_pre.insert("Mod32.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 50, 32, 125, 10]);
+            m9_pre.insert("Mod33.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 51, 51, 32, 125, 10]);
+            let mut m9_upd: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            m9_upd.insert("Mod01.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 49, 32, 125, 10]);
+            m9_upd.insert("Mod02.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 50, 32, 125, 10]);
+            m9_upd.insert("Mod03.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 51, 32, 125, 10]);
+            m9_upd.insert("Mod04.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 52, 32, 125, 10]);
+            m9_upd.insert("Mod05.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 53, 32, 125, 10]);
+            m9_upd.insert("Mod06.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 54, 32, 125, 10]);
+            m9_upd.insert("Mod07.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 55, 32, 125, 10]);
+            m9_upd.insert("Mod08.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 56, 32, 125, 10]);
+            m9_upd.insert("Mod09.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 48, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 48, 57, 32, 125, 10]);
+            m9_upd.insert("Mod10.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 48, 32, 125, 10]);
+            m9_upd.insert("Mod11.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 49, 32, 125, 10]);
+            m9_upd.insert("Mod12.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 50, 32, 125, 10]);
+            m9_upd.insert("Mod13.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 51, 32, 125, 10]);
+            m9_upd.insert("Mod14.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 52, 32, 125, 10]);
+            m9_upd.insert("Mod15.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 53, 32, 125, 10]);
+            m9_upd.insert("Mod16.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 54, 32, 125, 10]);
+            m9_upd.insert("Mod17.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 55, 32, 125, 10]);
+            m9_upd.insert("Mod18.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 56, 32, 125, 10]);
+            m9_upd.insert("Mod19.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 49, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 49, 57, 32, 125, 10]);
+            m9_upd.insert("Mod20.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 48, 32, 125, 10]);
+            m9_upd.insert("Mod21.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 49, 32, 125, 10]);
+            m9_upd.insert("Mod22.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 50, 32, 125, 10]);
+            m9_upd.insert("Mod23.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 51, 32, 125, 10]);
+            m9_upd.insert("Mod24.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 52, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 52, 32, 125, 10]);
+            m9_upd.insert("Mod25.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 53, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 53, 32, 125, 10]);
+            m9_upd.insert("Mod26.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 54, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 54, 32, 125, 10]);
+            m9_upd.insert("Mod27.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 55, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 55, 32, 125, 10]);
+            m9_upd.insert("Mod28.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 56, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 56, 32, 125, 10]);
+            m9_upd.insert("Mod29.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 50, 57, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 50, 57, 32, 125, 10]);
+            m9_upd.insert("Mod30.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 48, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 48, 32, 125, 10]);
+            m9_upd.insert("Mod31.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 49, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 49, 32, 125, 10]);
+            m9_upd.insert("Mod32.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 50, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 50, 32, 125, 10]);
+            m9_upd.insert("Mod33.swift".to_string(), vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 102, 51, 51, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 51, 51, 32, 125, 10]);
+            for (rb_id, is_hydrated, expect_fd, pre_map, upd_map) in [
+                ("RB-01", false, true, &m8_pre, &m8_upd),
+                ("RB-02", true, true, &m8_pre, &m8_upd),
+                ("RB-03", false, false, &m9_pre, &m9_upd),
+                ("RB-04", true, false, &m9_pre, &m9_upd),
+            ] {
+                let cold_pre = WorkspaceGraphBuilder::build_full_from_map_with_swift_inventory_for_test(pre_map, &BTreeMap::new(), &SwiftPhysicalInventory::default()).unwrap();
+                let mut ws = if is_hydrated {
+                    let tmp = TempDir::new().unwrap();
+                    let ws_dir = tmp.path().join("ws");
+                    let gr_dir = tmp.path().join("gr");
+                    fs::create_dir_all(&ws_dir).unwrap();
+                    let lay = GraphPublisher::layout_for_worktree(&ws_dir, &gr_dir).unwrap();
+                    let compat = IrCacheCompatKey::current_default_for_layout(&lay);
+                    IrCache::persist_workspace_snapshot_for_test(&lay, &compat, &cold_pre, 1, "00000000000000000000000000000000", IrCacheLimits::default()).unwrap();
+                    let (hopt, hout, _) = IrCache::load_and_hydrate_workspace_for_test(&lay, &compat, IrCacheLimits::default()).unwrap();
+                    assert_eq!(hout, CacheLoadOutcome::Hit);
+                    hopt.unwrap()
+                } else {
+                    cold_pre.clone()
+                };
+                let mut saw_staged = false;
+                let res = ws.apply_changes_with_swift_inventory_and_post_check_for_test(
+                    upd_map, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(), Some(&SwiftPhysicalInventory::default()),
+                    |staged| {
+                        saw_staged = staged != cold_pre.graph();
+                        Err(IrInvariantError::DanglingEdgeSource { src: format!("{rb_id}_forced_rollback") })
+                    },
+                );
+                if !matches!(res, Err(IrInvariantError::DanglingEdgeSource { .. })) { failures.push(format!("{rb_id}: expected rollback error")); }
+                if !saw_staged { failures.push(format!("{rb_id}: staged mutation not observed before rollback")); }
+                if ws.last_fast_delta_post_check_rollback_for_test() != expect_fd { failures.push(format!("{rb_id}: rollback flag mismatch")); }
+                if ws.graph() != cold_pre.graph() || ws.manifests_for_test() != cold_pre.manifests_for_test() || ws.cached_file_digests_for_test() != cold_pre.cached_file_digests_for_test() || ws.swift_inventory_state_for_test() != cold_pre.swift_inventory_state_for_test() {
+                    failures.push(format!("{rb_id}: state not preserved across rollback"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "SW-M01..M10/RB failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p2c2_swift_pub_01_to_05_lifecycle_and_tamper() {
+        let sw_scan = ScanOptions { enabled_langs_mask: LANG_MASK_SWIFT, ..ScanOptions::default() };
+        let s1 = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 52, 49, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10];
+        let s1_g2 = vec![112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 105, 110, 99, 40, 120, 58, 32, 57, 57, 41, 10, 125, 10, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 105, 110, 99, 40, 120, 58, 32, 73, 110, 116, 41, 32, 45, 62, 32, 73, 110, 116, 32, 123, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 120, 10, 125, 10];
+        // SW-PUB-01
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws1"); let gr = tmp.path().join("gr1");
+            fs::create_dir_all(&ws).unwrap();
+            fs::write(ws.join("S1.swift"), &s1).unwrap();
+            reset_swift_thread_parse_stats();
+            let r1 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            let PublishOutcome::Published { generation_id: 1, manifest: m1 } = &r1.outcome else { panic!("PUB-01 g1"); };
+            assert_eq!(m1.dirty_sig_hex, "669ba12e2a86e14cc648428e4997ea53");
+            assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+            assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
+            assert_eq!(r1.cache_stats.files_reparsed, 1);
+            let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+            let idx1 = fs::read(lay.worktree_dir.join(&m1.snapshot_file)).unwrap();
+            let owned = OwnedCsrView::from_bytes(&idx1).unwrap();
+            let mmap = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
+            assert_eq!(owned.file_capability("S1.swift").unwrap().call_graph, "swift_ast_v2_same_file");
+            assert_eq!(mmap.file_capability("S1.swift").unwrap().language, "swift");
+            assert_eq!(m1.payload_blake3, hex::encode(blake3::hash(&idx1[PREAMBLE_SIZE..]).as_bytes()));
+            // Step 2: Warm Auto -> ReusedExisting
+            let r2 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan).unwrap();
+            assert!(matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
+            assert_eq!(r2.cache_stats.files_reparsed, 0);
+            // Step 3: Warm ForceRecompute -> Hit + 0 reparses (Gen 2)
+            let r3 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            assert!(matches!(r3.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+            assert_eq!(r3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(r3.cache_stats.files_reparsed, 0);
+            // Step 4: Admitted edit -> Gen 3
+            fs::write(ws.join("S1.swift"), &s1_g2).unwrap();
+            let r4 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan).unwrap();
+            let PublishOutcome::Published { generation_id: 3, manifest: m3 } = &r4.outcome else { panic!("PUB-01 g3"); };
+            assert_eq!(m3.dirty_sig_hex, "90232de39ec1df632c4cad2d0108c258");
+            assert_eq!(r4.cache_stats.files_reparsed, 1);
+        }
+        // SW-PUB-02
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws2"); let gr = tmp.path().join("gr2");
+            fs::create_dir_all(&ws).unwrap();
+            let good_bytes_b: &[u8] = &[112u8, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 103, 111, 111, 100, 70, 110, 40, 41, 32, 123, 125, 10];
+            fs::write(ws.join("Good.swift"), good_bytes_b).unwrap();
+            let g1 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan).unwrap();
+            let PublishOutcome::Published { manifest: mc, .. } = &g1.outcome else { panic!("PUB-02 clean"); };
+            assert_eq!(mc.dirty_sig_hex, "9e6eaefde1d14e17fb2fd5bdd95e0c52");
+            let bom_bytes_b: &[u8] = &[239u8, 187, 191, 112, 114, 105, 118, 97, 116, 101, 32, 102, 117, 110, 99, 32, 98, 111, 109, 70, 110, 40, 41, 32, 123, 125, 10];
+            fs::write(ws.join("Bom.swift"), bom_bytes_b).unwrap();
+            let g2 = GraphPublisher::publish_worktree_with_scan_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan).unwrap();
+            let PublishOutcome::Published { generation_id: 2, manifest: mt } = &g2.outcome else { panic!("PUB-02 tainted"); };
+            assert_eq!(mt.dirty_sig_hex, "4aaa44b6064953e321be7e70340bb58a");
+            assert_ne!(mc.dirty_sig_hex, mt.dirty_sig_hex);
+        }
+        // SW-PUB-03 (Clarification A: ForceRecompute+CachePolicy::Enabled; Clarification B: serialize_framed_snapshot on CORR-04/05a/05b, raw byte flip on CORR-07)
+        {
+            for case_id in ["CORR-01", "CORR-02a", "CORR-02b"] {
+                let tmp = TempDir::new().unwrap();
+                let ws = tmp.path().join("ws"); let gr = tmp.path().join("gr");
+                fs::create_dir_all(&ws).unwrap();
+                fs::write(ws.join("S1.swift"), &s1).unwrap();
+                GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+                let row = {
+                    let mut lock = WorktreeCacheBuildLock::open(&lay).unwrap();
+                    let guard = lock.acquire().unwrap();
+                    let db = IrCacheDb::open_existing(&lay, IrCacheLimits::default(), &guard).unwrap().unwrap();
+                    db.load_snapshot_v2().unwrap().unwrap().files.into_iter().next().unwrap()
+                };
+                let mut bad = row.parsed_payload.clone();
+                match case_id {
+                    "CORR-01" => bad[8..12].copy_from_slice(&2u32.to_le_bytes()),
+                    "CORR-02a" => bad[0..8].copy_from_slice(b"BADSWIRV"),
+                    _ => bad.truncate(12),
+                }
+                let b3 = framed_blob_b3(b"PARSED", &row.rel_path, &row.partition, &row.content_blake3, &row.body_fp, &row.file_resolution_fp, &row.resolution_fp, &row.parse_status, &row.resolution_completeness, &bad);
+                let out = Command::new("python3").arg("-c").arg("import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE cached_files SET parsed_payload=?, parsed_payload_blake3=? WHERE rel_path=?', (bytes.fromhex(sys.argv[2]), sys.argv[3], 'S1.swift')); c.commit(); c.close()").arg(&lay.ir_cache_file).arg(hex::encode(&bad)).arg(&b3).output().unwrap();
+                assert!(out.status.success());
+                let rec = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                let exp_load = if case_id == "CORR-01" { CacheLoadOutcome::IncompatibleReset } else { CacheLoadOutcome::CorruptReset };
+                assert_eq!(rec.cache_stats.load_outcome, exp_load, "{case_id}");
+                assert_eq!(rec.cache_stats.reset_count, 1, "{case_id}");
+                assert_eq!(rec.cache_stats.files_reparsed, 1, "{case_id}");
+                let hit = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                assert_eq!(hit.cache_stats.load_outcome, CacheLoadOutcome::Hit, "{case_id}");
+                assert_eq!(hit.cache_stats.files_reparsed, 0, "{case_id}");
+            }
+            // CORR-03 already tested in State 9 + publish rebuild:
+            // CORR-04, 05a, 05b, 07 (CSR)
+            let mut m1 = BTreeMap::new(); m1.insert("S1.swift".to_string(), s1.clone());
+            let sb = SwiftGraphBuilder::build_from_sources(&m1);
+            let mut snap = compile_graph_ir_to_csr(sb.graph(), CsrHeaderMetadata { generation_id: 1, git_oid_len: 0, git_head_oid: [0u8; 32], dirty_sig: [0u8; 16], built_at_unix: 0 }).unwrap();
+            // CORR-04: InvalidFileKind(19)
+            snap.files[0].kind = 19;
+            let (b04, _) = serialize_framed_snapshot(&snap).unwrap();
+            assert!(matches!(OwnedCsrView::from_bytes(&b04), Err(SnapshotValidationError::InvalidFileKind(19))));
+            snap.files[0].kind = FileKind::Swift as u8;
+            // CORR-05a: language=1 mismatch
+            snap.file_capabilities[0].language = 1;
+            let (b05a, _) = serialize_framed_snapshot(&snap).unwrap();
+            assert!(matches!(OwnedCsrView::from_bytes(&b05a), Err(SnapshotValidationError::FileKindCapabilityMismatch { file_kind: 18, capability_language: 1, .. })));
+            snap.file_capabilities[0].language = 12;
+            // CORR-05b: call_graph=12 mismatch
+            snap.file_capabilities[0].call_graph = 12;
+            let (b05b, _) = serialize_framed_snapshot(&snap).unwrap();
+            assert!(matches!(OwnedCsrView::from_bytes(&b05b), Err(SnapshotValidationError::FileKindCapabilityMismatch { file_kind: 18, capability_language: 12, .. })));
+            snap.file_capabilities[0].call_graph = 13;
+            // CORR-07: raw byte flip -> PayloadBlake3Mismatch
+            let (mut b07, _) = serialize_framed_snapshot(&snap).unwrap();
+            b07[PREAMBLE_SIZE + 8] ^= 0xFF;
+            assert!(matches!(OwnedCsrView::from_bytes(&b07), Err(SnapshotValidationError::PayloadBlake3Mismatch)));
+            // CORR-06a & CORR-06b (Unix symlink security)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let tmp = TempDir::new().unwrap();
+                let ws = tmp.path().join("ws6"); let gr = tmp.path().join("gr6");
+                let ext_f = tmp.path().join("ext_target.jevidx");
+                fs::create_dir_all(&ws).unwrap();
+                fs::write(ws.join("S1.swift"), &s1).unwrap();
+                fs::write(&ext_f, b"fake").unwrap();
+                let pub_res = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                let PublishOutcome::Published { manifest: m6, .. } = &pub_res.outcome else { panic!("CORR-06a"); };
+                let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+                let snap_p = lay.worktree_dir.join(&m6.snapshot_file);
+                fs::remove_file(&snap_p).unwrap();
+                symlink(&ext_f, &snap_p).unwrap();
+                assert!(unsafe { MmapCsrView::open_latest(&lay) }.is_err());
+                fs::remove_file(&snap_p).unwrap();
+                // CORR-06b: symlinked ir_cache.sqlite with ForceRecompute + CachePolicy::Enabled
+                fs::remove_file(&lay.ir_cache_file).unwrap();
+                let ext_db = tmp.path().join("ext.sqlite");
+                fs::write(&ext_db, b"").unwrap();
+                symlink(&ext_db, &lay.ir_cache_file).unwrap();
+                let err6b = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute);
+                assert!(matches!(err6b, Err(PublishError::Storage(StorageError::UnsafePath { .. }))));
+                fs::remove_file(&lay.ir_cache_file).unwrap();
+                let clean = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), sw_scan, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+                assert_eq!(clean.cache_stats.write_status, CacheWriteStatus::Written);
+            }
+        }
+        // SW-PUB-04 (Kotlin + Swift coexistence)
+        #[cfg(feature = "lang-kotlin")]
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws4"); let gr = tmp.path().join("gr4");
+            fs::create_dir_all(ws.join("src/main/kotlin/app")).unwrap();
+            let kt_prov_b: &[u8] = &[112u8, 97, 99, 107, 97, 103, 101, 32, 97, 112, 112, 10, 111, 112, 101, 110, 32, 99, 108, 97, 115, 115, 32, 66, 97, 115, 101, 10, 105, 110, 116, 101, 114, 102, 97, 99, 101, 32, 65, 112, 105, 10, 102, 117, 110, 32, 112, 117, 98, 40, 41, 32, 123, 125, 10];
+            let kt_use_b: &[u8] = &[112u8, 97, 99, 107, 97, 103, 101, 32, 97, 112, 112, 10, 99, 108, 97, 115, 115, 32, 83, 117, 98, 32, 58, 32, 66, 97, 115, 101, 40, 41, 44, 32, 65, 112, 105, 10, 102, 117, 110, 32, 103, 111, 40, 41, 32, 123, 10, 32, 32, 32, 32, 112, 117, 98, 40, 41, 10, 125, 10];
+            fs::write(ws.join("src/main/kotlin/app/Prov.kt"), kt_prov_b).unwrap();
+            fs::write(ws.join("src/main/kotlin/app/Use.kt"), kt_use_b).unwrap();
+            fs::write(ws.join("S1.swift"), &s1).unwrap();
+            let mask = LANG_MASK_KOTLIN | LANG_MASK_SWIFT;
+            let opts = ScanOptions { enabled_langs_mask: mask, ..ScanOptions::default() };
+            let r1 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            let PublishOutcome::Published { manifest: m4, .. } = &r1.outcome else { panic!("PUB-04"); };
+            assert_eq!(m4.dirty_sig_hex, "3fa09c834d30996a9b0da55dc970c5e5");
+            assert_eq!(m4.edge_count, 4);
+            let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+            let view = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
+            assert_eq!(view.file_capability("S1.swift").unwrap().language, "swift");
+            assert_eq!(view.file_capability("src/main/kotlin/app/Prov.kt").unwrap().language, "kotlin");
+            let r2 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(r2.cache_stats.files_reparsed, 0);
+        }
+        // SW-PUB-05 (Mixed Swift + C .h isolation & C-only dirty sig preservation)
+        #[cfg(feature = "lang-c")]
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws_c = tmp.path().join("ws_c"); let ws_mix = tmp.path().join("ws_mix"); let gr_mix = tmp.path().join("gr_mix");
+            fs::create_dir_all(&ws_c).unwrap(); fs::create_dir_all(&ws_mix).unwrap();
+            let pub5_c_api_b: &[u8] = &[105u8, 110, 116, 32, 115, 118, 99, 40, 105, 110, 116, 32, 120, 41, 59, 10];
+            let pub5_c_main_b: &[u8] = &[35u8, 105, 110, 99, 108, 117, 100, 101, 32, 34, 97, 112, 105, 46, 104, 34, 10, 105, 110, 116, 32, 115, 118, 99, 40, 105, 110, 116, 32, 120, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 59, 32, 125, 10, 105, 110, 116, 32, 114, 117, 110, 40, 118, 111, 105, 100, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 115, 118, 99, 40, 49, 41, 59, 32, 125, 10];
+            fs::write(ws_c.join("api.h"), pub5_c_api_b).unwrap();
+            fs::write(ws_c.join("main.c"), pub5_c_main_b).unwrap();
+            fs::write(ws_mix.join("api.h"), pub5_c_api_b).unwrap();
+            fs::write(ws_mix.join("main.c"), pub5_c_main_b).unwrap();
+            fs::write(ws_mix.join("S1.swift"), &s1).unwrap();
+            let c_only_opts = ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() };
+            let sc_c = scan_workspace_worktree_with_options(&ws_c, &ScanHooks::default(), c_only_opts).unwrap();
+            assert_eq!(hex::encode(sc_c.digest.dirty_sig), "4c588d6cd1a9c066fe0333b401368993");
+            let mix_opts = ScanOptions { enabled_langs_mask: LANG_MASK_C | LANG_MASK_SWIFT, ..ScanOptions::default() };
+            let sc_c_2176 = scan_workspace_worktree_with_options(&ws_c, &ScanHooks::default(), mix_opts).unwrap();
+            assert_eq!(hex::encode(sc_c_2176.digest.dirty_sig), "edf7a839bf467804358dfc924f109a3d");
+            let pr = GraphPublisher::publish_worktree_with_scan_options(&ws_mix, &gr_mix, &PublishOptions::default(), &mut PublishHooks::default(), mix_opts).unwrap();
+            let PublishOutcome::Published { manifest: mm, .. } = &pr.outcome else { panic!("PUB-05"); };
+            assert_eq!(mm.dirty_sig_hex, "c933a030e28bc01dec2eb30e7852b611");
+            let lay = GraphPublisher::layout_for_worktree(&ws_mix, &gr_mix).unwrap();
+            let view = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
+            assert_eq!(view.file_capability("api.h").unwrap().language, "c");
+            assert_eq!(view.file_capability("main.c").unwrap().language, "c");
+            assert_eq!(view.file_capability("S1.swift").unwrap().language, "swift");
+            let idx = fs::read(lay.worktree_dir.join(&mm.snapshot_file)).unwrap();
+            let owned = OwnedCsrView::from_bytes(&idx).unwrap();
+            assert_eq!(FileKind::from_rel_path("api.h"), FileKind::CHeader);
+            assert_eq!(FileKind::from_rel_path("main.c"), FileKind::C);
+            assert_eq!(FileKind::from_rel_path("S1.swift"), FileKind::Swift);
+            assert_eq!(owned.edge_count(), 3);
+            let wb_mix = WorkspaceGraphBuilder::build_full_from_dir(&ws_mix).unwrap();
+            assert_eq!(wb_mix.graph().edges.len(), 3);
+            let swift_nodes_for_dot_h = wb_mix.graph().nodes.values().filter(|n| n.file_path.ends_with(".h") && n.ast_v2_fp.as_deref().is_some_and(|fp| fp.starts_with("ast-v2:swift:"))).count();
+            assert_eq!(swift_nodes_for_dot_h, 0);
+            let cross_lang_edges = wb_mix.graph().edges.iter().filter(|ge| {
+                let s_sw = wb_mix.graph().nodes.get(&ge.src).is_some_and(|n| n.file_path.ends_with(".swift"));
+                let d_sw = wb_mix.graph().nodes.get(&ge.dst).is_some_and(|n| n.file_path.ends_with(".swift"));
+                s_sw != d_sw
+            }).count();
+            assert_eq!(cross_lang_edges, 0);
+        }
+    }
+
+    #[cfg(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs"))]
+    #[test]
+    fn p2c2_swift_pub_06_all_11_historical_witnesses() {
+        struct HistWit {
+            lang: &'static str,
+            exp_lang_field: &'static str,
+            exp_call_graph: &'static str,
+            exp_kind: FileKind,
+            primary_rel: &'static str,
+            files: &'static [(&'static str, &'static [u8])],
+            src_key: &'static str,
+            dst_key: &'static str,
+            site_line: u32,
+        }
+        const HIST_PYTHON_FILES: &[(&str, &[u8])] = &[
+            ("app.py", &[102u8, 114, 111, 109, 32, 115, 118, 99, 32, 105, 109, 112, 111, 114, 116, 32, 104, 101, 108, 112, 101, 114, 10, 10, 100, 101, 102, 32, 114, 117, 110, 40, 41, 58, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 10]),
+            ("svc.py", &[100u8, 101, 102, 32, 104, 101, 108, 112, 101, 114, 40, 41, 58, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 49, 10]),
+        ];
+        const HIST_TYPESCRIPT_FILES: &[(&str, &[u8])] = &[
+            ("app.ts", &[105u8, 109, 112, 111, 114, 116, 32, 123, 32, 104, 101, 108, 112, 101, 114, 32, 125, 32, 102, 114, 111, 109, 32, 39, 46, 47, 115, 118, 99, 39, 59, 10, 101, 120, 112, 111, 114, 116, 32, 102, 117, 110, 99, 116, 105, 111, 110, 32, 114, 117, 110, 40, 41, 58, 32, 110, 117, 109, 98, 101, 114, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 59, 32, 125, 10]),
+            ("svc.ts", &[101u8, 120, 112, 111, 114, 116, 32, 102, 117, 110, 99, 116, 105, 111, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 58, 32, 110, 117, 109, 98, 101, 114, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 59, 32, 125, 10]),
+        ];
+        const HIST_JAVASCRIPT_FILES: &[(&str, &[u8])] = &[
+            ("app.js", &[105u8, 109, 112, 111, 114, 116, 32, 123, 32, 104, 101, 108, 112, 101, 114, 32, 125, 32, 102, 114, 111, 109, 32, 39, 46, 47, 115, 118, 99, 46, 106, 115, 39, 59, 10, 101, 120, 112, 111, 114, 116, 32, 102, 117, 110, 99, 116, 105, 111, 110, 32, 114, 117, 110, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 59, 32, 125, 10]),
+            ("svc.js", &[101u8, 120, 112, 111, 114, 116, 32, 102, 117, 110, 99, 116, 105, 111, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 59, 32, 125, 10]),
+        ];
+        const HIST_RUST_FILES: &[(&str, &[u8])] = &[
+            ("src/lib.rs", &[109u8, 111, 100, 32, 115, 118, 99, 59, 10, 117, 115, 101, 32, 115, 118, 99, 58, 58, 104, 101, 108, 112, 101, 114, 59, 10, 112, 117, 98, 32, 102, 110, 32, 114, 117, 110, 40, 41, 32, 45, 62, 32, 105, 51, 50, 32, 123, 32, 104, 101, 108, 112, 101, 114, 40, 41, 32, 125, 10]),
+            ("src/svc.rs", &[112u8, 117, 98, 32, 102, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 32, 45, 62, 32, 105, 51, 50, 32, 123, 32, 49, 32, 125, 10]),
+        ];
+        const HIST_GO_FILES: &[(&str, &[u8])] = &[
+            ("go.mod", &[109u8, 111, 100, 117, 108, 101, 32, 101, 120, 97, 109, 112, 108, 101, 46, 99, 111, 109, 47, 97, 112, 112, 10, 103, 111, 32, 49, 46, 50, 49, 10]),
+            ("main.go", &[112u8, 97, 99, 107, 97, 103, 101, 32, 109, 97, 105, 110, 10, 102, 117, 110, 99, 32, 104, 101, 108, 112, 101, 114, 40, 41, 32, 105, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 32, 125, 10, 102, 117, 110, 99, 32, 114, 117, 110, 40, 41, 32, 105, 110, 116, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 32, 125, 10]),
+        ];
+        const HIST_JAVA_FILES: &[(&str, &[u8])] = &[
+            ("App.java", &[112u8, 97, 99, 107, 97, 103, 101, 32, 97, 112, 112, 59, 10, 112, 117, 98, 108, 105, 99, 32, 99, 108, 97, 115, 115, 32, 65, 112, 112, 32, 123, 10, 32, 32, 32, 32, 115, 116, 97, 116, 105, 99, 32, 105, 110, 116, 32, 104, 101, 108, 112, 101, 114, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 59, 32, 125, 10, 32, 32, 32, 32, 115, 116, 97, 116, 105, 99, 32, 105, 110, 116, 32, 114, 117, 110, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 104, 101, 108, 112, 101, 114, 40, 41, 59, 32, 125, 10, 125, 10]),
+        ];
+        const HIST_CSHARP_FILES: &[(&str, &[u8])] = &[
+            ("App.cs", &[110u8, 97, 109, 101, 115, 112, 97, 99, 101, 32, 65, 112, 112, 32, 123, 10, 32, 32, 32, 32, 112, 117, 98, 108, 105, 99, 32, 99, 108, 97, 115, 115, 32, 83, 118, 99, 32, 123, 10, 32, 32, 32, 32, 32, 32, 32, 32, 112, 117, 98, 108, 105, 99, 32, 115, 116, 97, 116, 105, 99, 32, 105, 110, 116, 32, 72, 101, 108, 112, 101, 114, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 49, 59, 32, 125, 10, 32, 32, 32, 32, 32, 32, 32, 32, 112, 117, 98, 108, 105, 99, 32, 115, 116, 97, 116, 105, 99, 32, 105, 110, 116, 32, 82, 117, 110, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 72, 101, 108, 112, 101, 114, 40, 41, 59, 32, 125, 10, 32, 32, 32, 32, 125, 10, 125, 10]),
+        ];
+        const HIST_BASH_FILES: &[(&str, &[u8])] = &[
+            ("main.sh", &[35u8, 33, 47, 117, 115, 114, 47, 98, 105, 110, 47, 101, 110, 118, 32, 98, 97, 115, 104, 10, 104, 101, 108, 112, 101, 114, 40, 41, 32, 123, 32, 101, 99, 104, 111, 32, 111, 107, 59, 32, 125, 10, 114, 117, 110, 40, 41, 32, 123, 32, 104, 101, 108, 112, 101, 114, 59, 32, 125, 10]),
+        ];
+        const HIST_C_FILES: &[(&str, &[u8])] = &[
+            ("api.h", &[105u8, 110, 116, 32, 115, 118, 99, 40, 105, 110, 116, 32, 120, 41, 59, 10]),
+            ("main.c", &[35u8, 105, 110, 99, 108, 117, 100, 101, 32, 34, 97, 112, 105, 46, 104, 34, 10, 105, 110, 116, 32, 115, 118, 99, 40, 105, 110, 116, 32, 120, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 59, 32, 125, 10, 105, 110, 116, 32, 114, 117, 110, 40, 118, 111, 105, 100, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 115, 118, 99, 40, 49, 41, 59, 32, 125, 10]),
+        ];
+        const HIST_CPP_FILES: &[(&str, &[u8])] = &[
+            ("cpp_api.hpp", &[105u8, 110, 116, 32, 99, 112, 112, 95, 102, 110, 40, 105, 110, 116, 32, 120, 41, 59, 10]),
+            ("cpp_main.cpp", &[35u8, 105, 110, 99, 108, 117, 100, 101, 32, 34, 99, 112, 112, 95, 97, 112, 105, 46, 104, 112, 112, 34, 10, 105, 110, 116, 32, 99, 112, 112, 95, 102, 110, 40, 105, 110, 116, 32, 120, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 59, 32, 125, 10, 105, 110, 116, 32, 99, 112, 112, 95, 114, 117, 110, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 99, 112, 112, 95, 102, 110, 40, 49, 41, 59, 32, 125, 10]),
+        ];
+        const HIST_KT_FILES: &[(&str, &[u8])] = &[
+            ("src/main/kotlin/app/Prov.kt", &[112u8, 97, 99, 107, 97, 103, 101, 32, 97, 112, 112, 10, 111, 112, 101, 110, 32, 99, 108, 97, 115, 115, 32, 66, 97, 115, 101, 10, 105, 110, 116, 101, 114, 102, 97, 99, 101, 32, 65, 112, 105, 10, 102, 117, 110, 32, 112, 117, 98, 40, 41, 32, 123, 125, 10]),
+            ("src/main/kotlin/app/Use.kt", &[112u8, 97, 99, 107, 97, 103, 101, 32, 97, 112, 112, 10, 99, 108, 97, 115, 115, 32, 83, 117, 98, 32, 58, 32, 66, 97, 115, 101, 40, 41, 44, 32, 65, 112, 105, 10, 102, 117, 110, 32, 103, 111, 40, 41, 32, 123, 10, 32, 32, 32, 32, 112, 117, 98, 40, 41, 10, 125, 10]),
+        ];
+        let witnesses = vec![
+            HistWit { lang: "python", exp_lang_field: "python", exp_call_graph: "python_ast_v2_cross_file", exp_kind: FileKind::Python, primary_rel: "app.py", files: HIST_PYTHON_FILES, src_key: "app.py::run#function", dst_key: "svc.py::helper#function", site_line: 4 },
+            HistWit { lang: "typescript", exp_lang_field: "typescript", exp_call_graph: "typescript_ast_v2_cross_file", exp_kind: FileKind::TypeScript, primary_rel: "app.ts", files: HIST_TYPESCRIPT_FILES, src_key: "app.ts::run#function", dst_key: "svc.ts::helper#function", site_line: 2 },
+            HistWit { lang: "javascript", exp_lang_field: "javascript", exp_call_graph: "javascript_ast_v2_cross_file", exp_kind: FileKind::JavaScript, primary_rel: "app.js", files: HIST_JAVASCRIPT_FILES, src_key: "app.js::run#function", dst_key: "svc.js::helper#function", site_line: 2 },
+            HistWit { lang: "rust", exp_lang_field: "rust", exp_call_graph: "rust_ast_v2_cross_file", exp_kind: FileKind::Rust, primary_rel: "src/lib.rs", files: HIST_RUST_FILES, src_key: "src/lib.rs::run#function", dst_key: "src/svc.rs::helper#function", site_line: 3 },
+            HistWit { lang: "go", exp_lang_field: "go", exp_call_graph: "go_ast_v2_cross_file", exp_kind: FileKind::Go, primary_rel: "main.go", files: HIST_GO_FILES, src_key: "main.go::run#function", dst_key: "main.go::helper#function", site_line: 3 },
+            HistWit { lang: "java", exp_lang_field: "java", exp_call_graph: "java_ast_v2_cross_file", exp_kind: FileKind::Java, primary_rel: "App.java", files: HIST_JAVA_FILES, src_key: "App.java::App.run#method#4346a6c95410169c", dst_key: "App.java::App.helper#method#4346a6c95410169c", site_line: 4 },
+            HistWit { lang: "csharp", exp_lang_field: "csharp", exp_call_graph: "csharp_ast_v2_cross_file", exp_kind: FileKind::CSharp, primary_rel: "App.cs", files: HIST_CSHARP_FILES, src_key: "App.cs::App.Svc.Run#method#63eb37c69147b32f", dst_key: "App.cs::App.Svc.Helper#method#63eb37c69147b32f", site_line: 4 },
+            HistWit { lang: "bash", exp_lang_field: "bash", exp_call_graph: "bash_ast_v2_cross_file", exp_kind: FileKind::Bash, primary_rel: "main.sh", files: HIST_BASH_FILES, src_key: "main.sh::run#function", dst_key: "main.sh::helper#function", site_line: 3 },
+            HistWit { lang: "c", exp_lang_field: "c", exp_call_graph: "c_ast_v2_cross_file", exp_kind: FileKind::C, primary_rel: "main.c", files: HIST_C_FILES, src_key: "main.c::run#function", dst_key: "main.c::svc#function", site_line: 3 },
+            HistWit { lang: "cpp", exp_lang_field: "cpp", exp_call_graph: "cpp_ast_v2_cross_file", exp_kind: FileKind::Cpp, primary_rel: "cpp_main.cpp", files: HIST_CPP_FILES, src_key: "cpp_main.cpp::cpp_run#function", dst_key: "cpp_main.cpp::cpp_fn#function", site_line: 3 },
+            HistWit { lang: "kotlin", exp_lang_field: "kotlin", exp_call_graph: "kotlin_ast_v2_cross_file", exp_kind: FileKind::Kotlin, primary_rel: "src/main/kotlin/app/Use.kt", files: HIST_KT_FILES, src_key: "src/main/kotlin/app/Use.kt::go#function#4346a6c95410169c", dst_key: "src/main/kotlin/app/Prov.kt::pub#function#4346a6c95410169c", site_line: 4 },
+        ];
+        for wit in witnesses {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws"); let gr = tmp.path().join("gr");
+            fs::create_dir_all(&ws).unwrap();
+            for (rel, bytes) in wit.files {
+                let p = ws.join(rel);
+                if let Some(par) = p.parent() { fs::create_dir_all(par).unwrap(); }
+                fs::write(p, bytes).unwrap();
+            }
+            let r1 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            let PublishOutcome::Published { generation_id: 1, manifest: m1 } = &r1.outcome else { panic!("PUB-06 {} g1", wit.lang); };
+            assert_eq!(r1.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss, "{}", wit.lang);
+            assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written, "{}", wit.lang);
+            let lay = GraphPublisher::layout_for_worktree(&ws, &gr).unwrap();
+            let idx = fs::read(lay.worktree_dir.join(&m1.snapshot_file)).unwrap();
+            let _owned = OwnedCsrView::from_bytes(&idx).unwrap();
+            let mmap = unsafe { MmapCsrView::open_latest(&lay) }.unwrap();
+            assert_eq!(FileKind::from_rel_path(wit.primary_rel), wit.exp_kind, "{}", wit.lang);
+            let cap = mmap.file_capability(wit.primary_rel).unwrap();
+            assert_eq!(cap.language, wit.exp_lang_field, "{}", wit.lang);
+            assert_eq!(cap.call_graph, wit.exp_call_graph, "{}", wit.lang);
+            let wb = WorkspaceGraphBuilder::build_full_from_dir(&ws).unwrap();
+            assert!(wb.graph().edges.iter().any(|e| e.src == wit.src_key && e.dst == wit.dst_key && e.relation == RelationKind::Calls && e.confidence == Confidence::Extracted && e.provenance.site_line == wit.site_line), "missing edge for {}", wit.lang);
+            let r2 = GraphPublisher::publish_worktree_with_full_options(&ws, &gr, &PublishOptions::default(), &mut PublishHooks::default(), ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute).unwrap();
+            assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit, "{}", wit.lang);
+            assert_eq!(r2.cache_stats.files_reparsed, 0, "{}", wit.lang);
+            let r3 = GraphPublisher::publish_worktree(&ws, &gr, &PublishOptions::default()).unwrap();
+            assert!(matches!(r3.outcome, PublishOutcome::ReusedExisting { .. }), "{}", wit.lang);
+        }
+        // Preserved C dirty signature witnesses under explicit LANG_MASK_C = 128
+        {
+            let tmp1 = TempDir::new().unwrap();
+            let cf1: &[u8] = &[105u8, 110, 116, 32, 115, 118, 99, 40, 105, 110, 116, 32, 120, 41, 59, 10];
+            fs::write(tmp1.path().join("api.h"), cf1).unwrap();
+            let cf1: &[u8] = &[35u8, 105, 110, 99, 108, 117, 100, 101, 32, 34, 97, 112, 105, 46, 104, 34, 10, 105, 110, 116, 32, 115, 118, 99, 40, 105, 110, 116, 32, 120, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 59, 32, 125, 10, 105, 110, 116, 32, 114, 117, 110, 40, 118, 111, 105, 100, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 115, 118, 99, 40, 49, 41, 59, 32, 125, 10];
+            fs::write(tmp1.path().join("main.c"), cf1).unwrap();
+            let cf1: &[u8] = &[105u8, 110, 116, 32, 99, 112, 112, 95, 102, 110, 40, 105, 110, 116, 32, 120, 41, 59, 10];
+            fs::write(tmp1.path().join("cpp_api.hpp"), cf1).unwrap();
+            let cf1: &[u8] = &[35u8, 105, 110, 99, 108, 117, 100, 101, 32, 34, 99, 112, 112, 95, 97, 112, 105, 46, 104, 112, 112, 34, 10, 105, 110, 116, 32, 99, 112, 112, 95, 102, 110, 40, 105, 110, 116, 32, 120, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 120, 59, 32, 125, 10, 105, 110, 116, 32, 99, 112, 112, 95, 114, 117, 110, 40, 41, 32, 123, 32, 114, 101, 116, 117, 114, 110, 32, 99, 112, 112, 95, 102, 110, 40, 49, 41, 59, 32, 125, 10];
+            fs::write(tmp1.path().join("cpp_main.cpp"), cf1).unwrap();
+            let sc1 = scan_workspace_worktree_with_options(tmp1.path(), &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() }).unwrap();
+            assert_eq!(hex::encode(sc1.digest.dirty_sig), "4c588d6cd1a9c066fe0333b401368993");
+            let tmp2 = TempDir::new().unwrap();
+            let cf2: &[u8] = &[100u8, 101, 102, 32, 102, 40, 41, 58, 10, 32, 32, 32, 32, 114, 101, 116, 117, 114, 110, 32, 49, 10];
+            fs::write(tmp2.path().join("app.py"), cf2).unwrap();
+            let cf2: &[u8] = &[35u8, 105, 102, 100, 101, 102, 32, 95, 95, 99, 112, 108, 117, 115, 112, 108, 117, 115, 10, 101, 120, 116, 101, 114, 110, 32, 34, 67, 34, 32, 123, 125, 10, 35, 101, 110, 100, 105, 102, 10];
+            fs::write(tmp2.path().join("poly.h"), cf2).unwrap();
+            let sc2 = scan_workspace_worktree_with_options(tmp2.path(), &ScanHooks::default(), ScanOptions { enabled_langs_mask: LANG_MASK_C, ..ScanOptions::default() }).unwrap();
+            assert_eq!(hex::encode(sc2.digest.dirty_sig), "346d8ad47a6bff910f8963f5406fcf71");
+        }
+    }
+}

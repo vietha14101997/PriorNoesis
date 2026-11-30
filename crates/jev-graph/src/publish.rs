@@ -333,6 +333,14 @@ impl GraphPublisher {
                     } else {
                         crate::scanner::KotlinPhysicalInventory::default()
                     };
+                let enabled_swift_inventory: crate::scanner::SwiftPhysicalInventory =
+                    if cfg!(feature = "lang-swift")
+                        && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_SWIFT) != 0
+                    {
+                        pre_snap.swift_inventory.clone()
+                    } else {
+                        crate::scanner::SwiftPhysicalInventory::default()
+                    };
 
                 let mut cache_stats = PublishCacheStats::default();
                 let mut effective_cached_comm = None;
@@ -386,7 +394,7 @@ impl GraphPublisher {
                             }
                         }
 
-                        match hydrated.apply_changes_with_inventories(
+                        match hydrated.apply_changes_with_all_inventories(
                             &upd_src,
                             &rem_src,
                             &upd_man,
@@ -394,6 +402,7 @@ impl GraphPublisher {
                             Some(&enabled_c_rejected_headers),
                             Some(&enabled_cpp_rejected_headers),
                             Some(&enabled_kotlin_inventory),
+                            Some(&enabled_swift_inventory),
                         ) {
                             Ok(rep) => {
                                 cache_stats.cache_hits = hits;
@@ -404,12 +413,13 @@ impl GraphPublisher {
                                 hydrated
                             }
                             Err(_) => {
-                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_inventories(
+                                let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
                                     &pre_snap.sources,
                                     &pre_snap.manifests,
                                     &enabled_c_rejected_headers,
                                     &enabled_cpp_rejected_headers,
                                     &enabled_kotlin_inventory,
+                                    &enabled_swift_inventory,
                                 )?;
                                 let n = b.graph().files.len() as u64;
                                 cache_stats.load_outcome = CacheLoadOutcome::CorruptReset;
@@ -421,12 +431,13 @@ impl GraphPublisher {
                             }
                         }
                     } else {
-                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_inventories(
+                        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
                             &pre_snap.sources,
                             &pre_snap.manifests,
                             &enabled_c_rejected_headers,
                             &enabled_cpp_rejected_headers,
                             &enabled_kotlin_inventory,
+                            &enabled_swift_inventory,
                         )?;
                         let n = b.graph().files.len() as u64;
                         cache_stats.cache_hits = 0;
@@ -436,12 +447,13 @@ impl GraphPublisher {
                         b
                     }
                 } else {
-                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_inventories(
+                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
                         &pre_snap.sources,
                         &pre_snap.manifests,
                         &enabled_c_rejected_headers,
                         &enabled_cpp_rejected_headers,
                         &enabled_kotlin_inventory,
+                        &enabled_swift_inventory,
                     )?;
                     let n = b.graph().files.len() as u64;
                     cache_stats.load_outcome = CacheLoadOutcome::Bypassed;
@@ -759,6 +771,9 @@ fn filter_enabled_sources(
             || (cfg!(feature = "lang-kotlin")
                 && (enabled_langs_mask & crate::scanner::LANG_MASK_KOTLIN) != 0
                 && crate::scanner::is_kotlin_source_admitted(rel, bytes))
+            || (cfg!(feature = "lang-swift")
+                && (enabled_langs_mask & crate::scanner::LANG_MASK_SWIFT) != 0
+                && crate::scanner::is_swift_source_admitted(rel, bytes))
             || (is_ts_js
                 && ((enabled_langs_mask
                     & (crate::scanner::LANG_MASK_TYPESCRIPT | crate::scanner::LANG_MASK_JAVASCRIPT))

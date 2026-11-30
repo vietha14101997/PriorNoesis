@@ -4980,10 +4980,10 @@ mod kt_enabled {
                 built_at_unix: 0,
             },
         ).unwrap();
-        snap.files[0].kind = 18;
-        let (bad18, _) = serialize_framed_snapshot(&snap).unwrap();
-        if !matches!(OwnedCsrView::from_bytes(&bad18), Err(SnapshotValidationError::InvalidFileKind(18))) {
-            failures.push("KT-PUB-05: expected InvalidFileKind(18)".to_string());
+        snap.files[0].kind = 19;
+        let (bad19, _) = serialize_framed_snapshot(&snap).unwrap();
+        if !matches!(OwnedCsrView::from_bytes(&bad19), Err(SnapshotValidationError::InvalidFileKind(19))) {
+            failures.push("KT-PUB-05: expected InvalidFileKind(19)".to_string());
         }
         snap.files[0].kind = 17;
         snap.file_capabilities[0].language = 6;

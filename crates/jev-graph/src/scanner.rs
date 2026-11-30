@@ -64,6 +64,7 @@ pub const C_SEMANTICS_COMPAT_VER: u32 = 3;
 pub const CPP_SEMANTICS_COMPAT_VER: u32 = 3;
 pub const BASH_SEMANTICS_COMPAT_VER: u32 = 1;
 pub const KOTLIN_SEMANTICS_COMPAT_VER: u32 = 1;
+pub const SWIFT_SEMANTICS_COMPAT_VER: u32 = 1;
 
 pub use crate::cc_preproc::{
     is_c_candidate_path, is_c_header_path, is_c_source_admitted, is_cpp_candidate_path,
@@ -81,6 +82,7 @@ pub const LANG_MASK_C: u32 = 1 << 7;
 pub const LANG_MASK_CPP: u32 = 1 << 8;
 pub const LANG_MASK_BASH: u32 = 1 << 9;
 pub const LANG_MASK_KOTLIN: u32 = 1 << 10;
+pub const LANG_MASK_SWIFT: u32 = 1 << 11;
 
 pub fn enabled_tier1a_langs_mask() -> u32 {
     let mut mask = 0u32;
@@ -157,6 +159,11 @@ pub struct KotlinPhysicalInventory {
     pub colocated_java_paths: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwiftPhysicalInventory {
+    pub rejected_swift_paths: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSourceSnapshot {
     pub digest: WorktreeSnapshotDigest,
@@ -165,6 +172,7 @@ pub struct WorkspaceSourceSnapshot {
     pub c_rejected_header_paths: BTreeSet<String>,
     pub cpp_rejected_header_paths: BTreeSet<String>,
     pub kotlin_inventory: KotlinPhysicalInventory,
+    pub swift_inventory: SwiftPhysicalInventory,
     pub skipped_symlinks: Vec<String>,
     pub skipped_special_files: Vec<String>,
 }
@@ -244,6 +252,7 @@ pub fn scan_workspace_worktree_with_options(
     let mut c_rejected_header_paths = BTreeSet::new();
     let mut cpp_rejected_header_paths = BTreeSet::new();
     let mut kotlin_inventory = KotlinPhysicalInventory::default();
+    let mut swift_inventory = SwiftPhysicalInventory::default();
     let mut skipped_symlinks = Vec::new();
     let mut skipped_special_files = Vec::new();
 
@@ -256,6 +265,7 @@ pub fn scan_workspace_worktree_with_options(
         &mut c_rejected_header_paths,
         &mut cpp_rejected_header_paths,
         &mut kotlin_inventory,
+        &mut swift_inventory,
         &mut skipped_symlinks,
         &mut skipped_special_files,
     )?;
@@ -274,6 +284,7 @@ pub fn scan_workspace_worktree_with_options(
         &cpp_rejected_header_paths,
         &kotlin_inventory.rejected_kt_paths,
         &kotlin_inventory.colocated_java_paths,
+        &swift_inventory.rejected_swift_paths,
     );
     let digest = WorktreeSnapshotDigest {
         git_oid_len,
@@ -289,6 +300,7 @@ pub fn scan_workspace_worktree_with_options(
         c_rejected_header_paths,
         cpp_rejected_header_paths,
         kotlin_inventory,
+        swift_inventory,
         skipped_symlinks,
         skipped_special_files,
     })
@@ -381,6 +393,33 @@ pub fn is_kotlin_source_admitted(rel_path: &str, bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
 
+/// Deterministic Swift candidate path predicate:
+/// - Lowercase `.swift` with non-empty stem (excludes `.SWIFT`, `.swiftinterface`, extensionless).
+/// - Excludes build manifests `Package.swift` and `Package@swift-*.swift` as non-candidates.
+#[inline]
+pub fn is_swift_candidate_path(rel_path: &str) -> bool {
+    let fname = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    if fname == "Package.swift"
+        || (fname.starts_with("Package@swift-") && fname.ends_with(".swift"))
+    {
+        return false;
+    }
+    fname.len() > 6 && fname.ends_with(".swift")
+}
+
+/// Deterministic Swift source admission predicate (SW-C01b / SW-C01c):
+/// - Must pass `is_swift_candidate_path`.
+/// - Rejects UTF-8 BOM at byte 0, embedded NUL bytes, and invalid UTF-8.
+pub fn is_swift_source_admitted(rel_path: &str, bytes: &[u8]) -> bool {
+    if !is_swift_candidate_path(rel_path) {
+        return false;
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.contains(&0u8) {
+        return false;
+    }
+    std::str::from_utf8(bytes).is_ok()
+}
+
 fn is_manifest_file_name(name: &str, enabled_langs_mask: u32) -> bool {
     if matches!(
         name,
@@ -444,6 +483,9 @@ fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
     if (mask & LANG_MASK_KOTLIN) != 0 && is_kotlin_candidate_path(rel_path) {
         return true;
     }
+    if (mask & LANG_MASK_SWIFT) != 0 && is_swift_candidate_path(rel_path) {
+        return true;
+    }
     false
 }
 
@@ -459,6 +501,7 @@ fn compute_dirty_sig_v2(
     cpp_rejected_header_paths: &BTreeSet<String>,
     kt_rejected_paths: &BTreeSet<String>,
     kt_colocated_java_paths: &BTreeSet<String>,
+    swift_rejected_paths: &BTreeSet<String>,
 ) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(b"jev-dirty-sig-v2\0");
@@ -558,6 +601,21 @@ fn compute_dirty_sig_v2(
             for jp in kt_colocated_java_paths {
                 h.update(&(jp.len() as u32).to_le_bytes());
                 h.update(jp.as_bytes());
+            }
+        }
+    }
+    let has_swift_admitted = sources.iter().any(|(p, b)| is_swift_source_admitted(p, b));
+    if (enabled_langs_mask & LANG_MASK_SWIFT) != 0
+        && (has_swift_admitted || !swift_rejected_paths.is_empty())
+    {
+        h.update(b"swift-sem-compat\0");
+        h.update(&SWIFT_SEMANTICS_COMPAT_VER.to_le_bytes());
+        if !swift_rejected_paths.is_empty() {
+            h.update(b"swift-rej-srcs\0");
+            h.update(&(swift_rejected_paths.len() as u64).to_le_bytes());
+            for rej in swift_rejected_paths {
+                h.update(&(rej.len() as u32).to_le_bytes());
+                h.update(rej.as_bytes());
             }
         }
     }
@@ -956,6 +1014,7 @@ fn scan_platform_workspace(
     c_rejected_header_paths: &mut BTreeSet<String>,
     cpp_rejected_header_paths: &mut BTreeSet<String>,
     kotlin_inventory: &mut KotlinPhysicalInventory,
+    swift_inventory: &mut SwiftPhysicalInventory,
     skipped_symlinks: &mut Vec<String>,
     skipped_special_files: &mut Vec<String>,
 ) -> Result<PathBuf, SnapshotScanError> {
@@ -1046,6 +1105,7 @@ fn scan_platform_workspace(
         c_rejected_header_paths: &mut BTreeSet<String>,
         cpp_rejected_header_paths: &mut BTreeSet<String>,
         kotlin_inventory: &mut KotlinPhysicalInventory,
+        swift_inventory: &mut SwiftPhysicalInventory,
         skipped_symlinks: &mut Vec<String>,
         skipped_special_files: &mut Vec<String>,
     ) -> Result<(), SnapshotScanError> {
@@ -1183,6 +1243,13 @@ fn scan_platform_workspace(
                         continue;
                     }
                 }
+                if (child_mask & LANG_MASK_SWIFT) != 0 && matches!(name.as_str(), ".build" | ".swiftpm")
+                {
+                    child_mask &= !LANG_MASK_SWIFT;
+                    if child_mask == 0 {
+                        continue;
+                    }
+                }
                 walk_ws_fd(
                     child_owned.as_raw_fd(),
                     &rel_path,
@@ -1193,6 +1260,7 @@ fn scan_platform_workspace(
                     c_rejected_header_paths,
                     cpp_rejected_header_paths,
                     kotlin_inventory,
+                    swift_inventory,
                     skipped_symlinks,
                     skipped_special_files,
                 )?;
@@ -1318,6 +1386,21 @@ fn scan_platform_workspace(
                         kotlin_inventory.rejected_kt_paths.insert(norm_path);
                         continue;
                     }
+                    if is_swift_candidate_path(&rel_path)
+                        && !is_swift_source_admitted(&rel_path, &bytes)
+                    {
+                        let norm_path = normalize_rel_path_str(&rel_path);
+                        if norm_path != rel_path
+                            || swift_inventory.rejected_swift_paths.contains(&norm_path)
+                        {
+                            return Err(SnapshotScanError::PathNormalizationCollision {
+                                raw: rel_path,
+                                normalized: norm_path,
+                            });
+                        }
+                        swift_inventory.rejected_swift_paths.insert(norm_path);
+                        continue;
+                    }
                 }
                 let norm_path = normalize_rel_path_str(&rel_path);
                 let target_map = if is_manifest {
@@ -1349,6 +1432,7 @@ fn scan_platform_workspace(
         c_rejected_header_paths,
         cpp_rejected_header_paths,
         kotlin_inventory,
+        swift_inventory,
         skipped_symlinks,
         skipped_special_files,
     )?;
@@ -1366,6 +1450,7 @@ fn scan_platform_workspace(
     _c_rejected_header_paths: &mut BTreeSet<String>,
     _cpp_rejected_header_paths: &mut BTreeSet<String>,
     _kotlin_inventory: &mut KotlinPhysicalInventory,
+    _swift_inventory: &mut SwiftPhysicalInventory,
     _skipped_symlinks: &mut Vec<String>,
     _skipped_special_files: &mut Vec<String>,
 ) -> Result<PathBuf, SnapshotScanError> {

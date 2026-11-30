@@ -17,7 +17,8 @@ use crate::{Confidence, FileCapability, RelationKind};
     feature = "lang-c",
     feature = "lang-cpp",
     feature = "lang-bash",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 use jev_storage::{
     CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
@@ -114,7 +115,8 @@ impl IrCacheCompatKey {
             feature = "lang-c",
             feature = "lang-cpp",
             feature = "lang-bash",
-            feature = "lang-kotlin"
+            feature = "lang-kotlin",
+            feature = "lang-swift"
         ))]
         let (norm, py, ts, js, rs) = (
             crate::ast_v2::AST_V2_NORMALIZER_VER,
@@ -134,7 +136,8 @@ impl IrCacheCompatKey {
             feature = "lang-c",
             feature = "lang-cpp",
             feature = "lang-bash",
-            feature = "lang-kotlin"
+            feature = "lang-kotlin",
+            feature = "lang-swift"
         )))]
         let (norm, py, ts, js, rs) = (1u16, 1u32, 1u32, 1u32, 1u32);
 
@@ -1096,7 +1099,8 @@ pub struct IrCache;
     feature = "lang-c",
     feature = "lang-cpp",
     feature = "lang-bash",
-    feature = "lang-kotlin"
+    feature = "lang-kotlin",
+    feature = "lang-swift"
 ))]
 impl IrCache {
     #[allow(clippy::type_complexity)]
