@@ -1,3 +1,5 @@
+#![cfg(feature = "lang-python")]
+
 use jev_graph::python::{
     extract_python_file, verify_python_symbol_ast_v2, BindingKind, NameResolution, ParseStatus,
     PythonAstResolver, PythonParamKind, ResolutionMetadataCompleteness, ScopeKind,

@@ -3108,3 +3108,66 @@ fn dto_to_res(d: SwResolvedDto) -> Result<(FileResolutionOutput, SwiftPhysicalIn
         inv,
     ))
 }
+
+#[cfg(test)]
+mod d2_codec_tests {
+    use super::*;
+
+    #[test]
+    fn p2d_def010_swift_unaligned_valid_slice_and_cap_exceeded() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert(
+            "Sources/App/Prov.swift".to_string(),
+            b"public func helper() -> Int { return 1 }\n".to_vec(),
+        );
+        srcs.insert(
+            "Sources/App/Use.swift".to_string(),
+            b"public func main() -> Int { return helper() }\n".to_vec(),
+        );
+        let sb = SwiftGraphBuilder::build_from_sources(&srcs);
+        let entries = sb.export_cache_entries().unwrap();
+        let entry = &entries[0];
+
+        let mut p_backing =
+            rkyv::util::AlignedVec::<16>::with_capacity(entry.parsed_payload.len() + 1);
+        p_backing.push(0xAA);
+        p_backing.extend_from_slice(&entry.parsed_payload);
+        let p_unaligned = &p_backing[1..];
+        assert_ne!(p_unaligned.as_ptr() as usize % 16, 0);
+        let mut acc = 0usize;
+        let p_dec = decode_sw_parsed_v1(p_unaligned, usize::MAX, usize::MAX, &mut acc).unwrap();
+        assert_eq!(p_dec.rel_path, entry.rel_path);
+
+        let mut r_backing =
+            rkyv::util::AlignedVec::<16>::with_capacity(entry.resolved_payload.len() + 1);
+        r_backing.push(0xBB);
+        r_backing.extend_from_slice(&entry.resolved_payload);
+        let r_unaligned = &r_backing[1..];
+        assert_ne!(r_unaligned.as_ptr() as usize % 16, 0);
+        let mut racc = 0usize;
+        let (r_dec, _) =
+            decode_sw_resolved_v1(r_unaligned, usize::MAX, usize::MAX, &mut racc).unwrap();
+        assert_eq!(r_dec.summary.rel_path, entry.rel_path);
+
+        let mut cap_acc = 0usize;
+        assert!(matches!(
+            decode_sw_parsed_v1(
+                &entry.parsed_payload,
+                entry.parsed_payload.len() - 1,
+                usize::MAX,
+                &mut cap_acc,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+        let mut cap_acc2 = 0usize;
+        assert!(matches!(
+            decode_sw_resolved_v1(
+                &entry.resolved_payload,
+                usize::MAX,
+                entry.resolved_payload.len() - 1,
+                &mut cap_acc2,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+    }
+}

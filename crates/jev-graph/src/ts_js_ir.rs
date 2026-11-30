@@ -1078,6 +1078,96 @@ fn infer_return_type_for_body(body: Node<'_>, src: &[u8]) -> (Option<String>, bo
     (ret_ty, transitive)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_ts_js_file_resolution_fp(
+    extraction: &crate::ts_js::TsJsFileExtraction,
+    exported_names: &BTreeMap<String, String>,
+    inferred_returns: &BTreeMap<String, String>,
+    imports: &[ImportBinding],
+    side_effect_imports: &[(String, u32)],
+    reexports: &[ReExportDecl],
+    heritage: &[HeritageSite],
+    has_unannotated_factory: bool,
+    has_exported_alias: bool,
+) -> String {
+    let mut res_h = Hasher::new();
+    hash_frame(&mut res_h, b"PATH", extraction.rel_path.as_bytes());
+    hash_frame(&mut res_h, b"PSTAT", extraction.parse_status.as_str().as_bytes());
+    hash_frame(
+        &mut res_h,
+        b"PERR",
+        &extraction.parse_error_count.to_le_bytes(),
+    );
+    for sym in &extraction.symbols {
+        hash_frame(&mut res_h, b"SYM_CK", sym.key.to_canonical_string().as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"SYM_CONT",
+            sym.container.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(&mut res_h, b"SYM_NAME", sym.name.as_bytes());
+        hash_frame(&mut res_h, b"SYM_KIND", sym.kind.as_bytes());
+        hash_frame(&mut res_h, b"SYM_EXP", &[sym.is_exported as u8]);
+        hash_frame(
+            &mut res_h,
+            b"SYM_STAB",
+            format!("{:?}", sym.identity_stability).as_bytes(),
+        );
+    }
+    for (ename, eck) in exported_names {
+        hash_frame(&mut res_h, b"EXP_N", ename.as_bytes());
+        hash_frame(&mut res_h, b"EXP_K", eck.as_bytes());
+    }
+    for (fn_name, ret) in inferred_returns {
+        hash_frame(&mut res_h, b"RET_F", fn_name.as_bytes());
+        hash_frame(&mut res_h, b"RET_T", ret.as_bytes());
+    }
+    for imp in imports {
+        hash_frame(&mut res_h, b"IMP_S", imp.specifier.as_bytes());
+        hash_frame(&mut res_h, b"IMP_L", imp.local_name.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"IMP_I",
+            imp.imported_name.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"IMP_F",
+            &[imp.is_type_only as u8, imp.is_require as u8],
+        );
+    }
+    for (spec, _) in side_effect_imports {
+        hash_frame(&mut res_h, b"SE_IMP", spec.as_bytes());
+    }
+    for re in reexports {
+        hash_frame(&mut res_h, b"RE_S", re.specifier.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"RE_F",
+            &[re.is_wildcard as u8, re.is_type_only as u8],
+        );
+        for (orig, exp) in &re.items {
+            hash_frame(&mut res_h, b"RE_IT", orig.as_bytes());
+            hash_frame(&mut res_h, b"RE_EX", exp.as_bytes());
+        }
+    }
+    for her in heritage {
+        hash_frame(&mut res_h, b"HER_S", her.sub_key.as_bytes());
+        hash_frame(&mut res_h, b"HER_T", her.target_name.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"HER_F",
+            &[her.is_implements as u8, her.is_interface_extends as u8],
+        );
+    }
+    hash_frame(
+        &mut res_h,
+        b"FLAGS",
+        &[has_unannotated_factory as u8, has_exported_alias as u8],
+    );
+    hex::encode(&res_h.finalize().as_bytes()[..16])
+}
+
 fn compute_ts_js_body_fp(tree: Option<&Tree>, bytes: &[u8]) -> String {
     let mut h = Hasher::new();
     let Some(t) = tree else {
@@ -1723,83 +1813,17 @@ fn parse_ts_js_file(
     }
 
     let body_fp = compute_ts_js_body_fp(tree.as_ref(), bytes);
-
-    let mut res_h = Hasher::new();
-    hash_frame(&mut res_h, b"PATH", extraction.rel_path.as_bytes());
-    hash_frame(&mut res_h, b"PSTAT", extraction.parse_status.as_str().as_bytes());
-    hash_frame(
-        &mut res_h,
-        b"PERR",
-        &extraction.parse_error_count.to_le_bytes(),
+    let file_resolution_fp = compute_ts_js_file_resolution_fp(
+        &extraction,
+        &exported_names,
+        &inferred_returns,
+        &imports,
+        &side_effect_imports,
+        &reexports,
+        &heritage,
+        has_unannotated_factory,
+        has_exported_alias,
     );
-    for sym in &extraction.symbols {
-        hash_frame(&mut res_h, b"SYM_CK", sym.key.to_canonical_string().as_bytes());
-        hash_frame(
-            &mut res_h,
-            b"SYM_CONT",
-            sym.container.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash_frame(&mut res_h, b"SYM_NAME", sym.name.as_bytes());
-        hash_frame(&mut res_h, b"SYM_KIND", sym.kind.as_bytes());
-        hash_frame(&mut res_h, b"SYM_EXP", &[sym.is_exported as u8]);
-        hash_frame(
-            &mut res_h,
-            b"SYM_STAB",
-            format!("{:?}", sym.identity_stability).as_bytes(),
-        );
-    }
-    for (ename, eck) in &exported_names {
-        hash_frame(&mut res_h, b"EXP_N", ename.as_bytes());
-        hash_frame(&mut res_h, b"EXP_K", eck.as_bytes());
-    }
-    for (fn_name, ret) in &inferred_returns {
-        hash_frame(&mut res_h, b"RET_F", fn_name.as_bytes());
-        hash_frame(&mut res_h, b"RET_T", ret.as_bytes());
-    }
-    for imp in &imports {
-        hash_frame(&mut res_h, b"IMP_S", imp.specifier.as_bytes());
-        hash_frame(&mut res_h, b"IMP_L", imp.local_name.as_bytes());
-        hash_frame(
-            &mut res_h,
-            b"IMP_I",
-            imp.imported_name.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash_frame(
-            &mut res_h,
-            b"IMP_F",
-            &[imp.is_type_only as u8, imp.is_require as u8],
-        );
-    }
-    for (spec, _) in &side_effect_imports {
-        hash_frame(&mut res_h, b"SE_IMP", spec.as_bytes());
-    }
-    for re in &reexports {
-        hash_frame(&mut res_h, b"RE_S", re.specifier.as_bytes());
-        hash_frame(
-            &mut res_h,
-            b"RE_F",
-            &[re.is_wildcard as u8, re.is_type_only as u8],
-        );
-        for (orig, exp) in &re.items {
-            hash_frame(&mut res_h, b"RE_IT", orig.as_bytes());
-            hash_frame(&mut res_h, b"RE_EX", exp.as_bytes());
-        }
-    }
-    for her in &heritage {
-        hash_frame(&mut res_h, b"HER_S", her.sub_key.as_bytes());
-        hash_frame(&mut res_h, b"HER_T", her.target_name.as_bytes());
-        hash_frame(
-            &mut res_h,
-            b"HER_F",
-            &[her.is_implements as u8, her.is_interface_extends as u8],
-        );
-    }
-    hash_frame(
-        &mut res_h,
-        b"FLAGS",
-        &[has_unannotated_factory as u8, has_exported_alias as u8],
-    );
-    let file_resolution_fp = hex::encode(&res_h.finalize().as_bytes()[..16]);
 
     ParsedTsJsFile {
         extraction,
@@ -3853,21 +3877,56 @@ mod cache_codec {
                     norm_manifests.insert(np, b);
                 }
             }
+            let effective_manifest_fp = compute_effective_ts_js_manifest_fp(&norm_manifests);
             let mut files = BTreeMap::new();
             for h in entries {
+                if h.partition != "ts_js" {
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "hydrated ts_js entry '{}' has partition '{}'",
+                        h.rel_path, h.partition
+                    )));
+                }
                 let parsed = decode_parsed(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
                 let resolved =
                     decode_resolved(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
-                if parsed.extraction.rel_path != h.rel_path
+                let dialect = crate::ts_js::TsJsDialect::from_rel_path(&h.rel_path);
+                let expected_file_res_fp = compute_ts_js_file_resolution_fp(
+                    &parsed.extraction,
+                    &parsed.exported_names,
+                    &parsed.inferred_returns,
+                    &parsed.imports,
+                    &parsed.side_effect_imports,
+                    &parsed.reexports,
+                    &parsed.heritage,
+                    parsed.has_unannotated_factory,
+                    parsed.has_exported_alias,
+                );
+                let expected_res_fp =
+                    framed_blake3_128_pair(&expected_file_res_fp, &effective_manifest_fp);
+                if parsed.file_resolution_fp != expected_file_res_fp
+                    || h.file_resolution_fp != expected_file_res_fp
+                    || resolved.summary.resolution_fp != expected_res_fp
+                    || h.resolution_fp != expected_res_fp
+                {
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "stale or mismatched ts_js cache fingerprint for '{}'",
+                        h.rel_path
+                    )));
+                }
+                let Some(dialect) = dialect else {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated ts_js path '{}' has unsupported dialect",
+                        h.rel_path
+                    )));
+                };
+                if h.rel_path != normalize_ts_js_rel_path(&h.rel_path)
+                    || parsed.extraction.language != dialect.language_name()
+                    || parsed.extraction.rel_path != h.rel_path
                     || resolved.summary.rel_path != h.rel_path
                     || parsed.content_blake3 != h.content_blake3
                     || resolved.summary.content_blake3 != h.content_blake3
                     || parsed.body_fp != h.body_fp
                     || resolved.summary.body_fp != h.body_fp
-                    || parsed.file_resolution_fp != h.file_resolution_fp
-                    || resolved.summary.resolution_fp != h.resolution_fp
-                    || completeness_str(resolved.summary.resolution_completeness)
-                        != h.resolution_completeness
                     || parsed.extraction.parse_status.as_str() != h.parse_status
                     || parsed.extraction.parse_error_count != h.parse_error_count
                     || resolved.forward_file_deps != h.expected_file_deps
@@ -3877,6 +3936,63 @@ mod cache_codec {
                         "hydrated ts_js metadata mismatch for '{}'",
                         h.rel_path
                     )));
+                }
+                let expected_wildcard = parsed.reexports.iter().any(|r| r.is_wildcard);
+                let expected_completeness =
+                    if ts_js_is_approx(&parsed, resolved.has_unsupported_config) {
+                        IrResolutionCompleteness::ConservativeApproximate
+                    } else {
+                        IrResolutionCompleteness::Complete
+                    };
+                if h.has_wildcard_import != expected_wildcard
+                    || resolved.summary.has_wildcard_import != expected_wildcard
+                    || resolved.summary.resolution_completeness != expected_completeness
+                    || completeness_str(resolved.summary.resolution_completeness)
+                        != h.resolution_completeness
+                    || resolved.summary.module_name != parsed.extraction.module_name
+                    || resolved.summary.parse_error_count != parsed.extraction.parse_error_count
+                    || resolved.summary.capability.language != parsed.extraction.capability.language
+                    || resolved.summary.capability.analysis_tier
+                        != parsed.extraction.capability.analysis_tier
+                    || resolved.summary.capability.parse_status
+                        != parsed.extraction.capability.parse_status
+                    || resolved.summary.capability.symbol_resolution
+                        != parsed.extraction.capability.symbol_resolution
+                    || resolved.summary.capability.call_graph
+                        != parsed.extraction.capability.call_graph
+                    || resolved.summary.capability.unresolved_references as usize
+                        != resolved.unresolved_references.len()
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated ts_js summary/completeness mismatch for '{}'",
+                        h.rel_path
+                    )));
+                }
+                let expected_prefix = format!("{}::", h.rel_path);
+                for n in &resolved.nodes {
+                    if n.file_path != h.rel_path || !n.canonical_key.starts_with(&expected_prefix) {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated ts_js node ownership mismatch for '{}': '{}'",
+                            h.rel_path, n.canonical_key
+                        )));
+                    }
+                }
+                for e in &resolved.edges {
+                    if e.provenance.site_file != h.rel_path || !e.src.starts_with(&expected_prefix)
+                    {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated ts_js edge ownership mismatch for '{}': '{}' -> '{}'",
+                            h.rel_path, e.src, e.dst
+                        )));
+                    }
+                }
+                for u in &resolved.unresolved_references {
+                    if u.file != h.rel_path {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated ts_js unresolved ownership mismatch for '{}': '{}'",
+                            h.rel_path, u.file
+                        )));
+                    }
                 }
                 files.insert(
                     h.rel_path.clone(),

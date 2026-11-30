@@ -136,17 +136,32 @@ impl BashGraphBuilder {
         let mut reparsed_files = BTreeSet::new();
         let mut reresolved_files = BTreeSet::new();
         let mut removed_files = BTreeSet::new();
+        let mut approx_changed = BTreeSet::new();
         let mut invalidation_map: BTreeMap<String, BTreeSet<InvalidationReason>> = BTreeMap::new();
         let mut provider_changed_or_removed = BTreeSet::new();
         let mut path_events = BTreeSet::new();
         let mut parse_call_count: u64 = 0;
         let mut parser = new_bash_parser();
 
+        let is_file_approx_or_tainted = |ext: &BashFileExtraction, res_opt: Option<&PerFileResolution>| {
+            !ext.provider_complete
+                || ext.parse_error_count > 0
+                || file_taints_caller_source_env(ext)
+                || res_opt
+                    .and_then(|r| r.file_summary.as_ref())
+                    .is_some_and(|s| {
+                        s.resolution_completeness == IrResolutionCompleteness::ConservativeApproximate
+                    })
+        };
+
         for raw_rem in removed_sources {
             let rel = normalize_bash_rel_path(raw_rem);
-            if staged.extractions.remove(&rel).is_some() {
+            if let Some(old_ext) = staged.extractions.remove(&rel) {
+                let old_res = staged.per_file.remove(&rel);
                 staged.raw_sources.remove(&rel);
-                staged.per_file.remove(&rel);
+                if is_file_approx_or_tainted(&old_ext, old_res.as_ref()) {
+                    approx_changed.insert(rel.clone());
+                }
                 removed_files.insert(rel.clone());
                 provider_changed_or_removed.insert(rel.clone());
                 path_events.insert(rel.clone());
@@ -162,9 +177,12 @@ impl BashGraphBuilder {
             let admitted = is_bash_source_admitted(&rel, bytes);
             if !admitted {
                 // Bash -> Non-Bash shebang flip or invalid source: remove stale Bash entries cleanly
-                if staged.extractions.remove(&rel).is_some() {
+                if let Some(old_ext) = staged.extractions.remove(&rel) {
+                    let old_res = staged.per_file.remove(&rel);
                     staged.raw_sources.remove(&rel);
-                    staged.per_file.remove(&rel);
+                    if is_file_approx_or_tainted(&old_ext, old_res.as_ref()) {
+                        approx_changed.insert(rel.clone());
+                    }
                     removed_files.insert(rel.clone());
                     provider_changed_or_removed.insert(rel.clone());
                     path_events.insert(rel.clone());
@@ -186,12 +204,21 @@ impl BashGraphBuilder {
             if unchanged {
                 continue;
             }
+            let old_was_approx = staged
+                .extractions
+                .get(&rel)
+                .is_some_and(|e| is_file_approx_or_tainted(e, staged.per_file.get(&rel)));
             let old_prov_fp = staged.extractions.get(&rel).map(|e| e.provider_fp.clone());
             parse_call_count += 1;
             let new_ext = parse_bash_file_with_parser(parser.as_mut(), &rel, bytes);
+            let new_is_approx = is_file_approx_or_tainted(&new_ext, None);
             let new_prov_fp = new_ext.provider_fp.clone();
             let is_new = old_prov_fp.is_none();
             let prov_changed = old_prov_fp.as_deref() != Some(new_prov_fp.as_str());
+
+            if old_was_approx || new_is_approx {
+                approx_changed.insert(rel.clone());
+            }
 
             staged.raw_sources.insert(rel.clone(), bytes.clone());
             staged.extractions.insert(rel.clone(), new_ext);
@@ -212,7 +239,7 @@ impl BashGraphBuilder {
             }
         }
 
-        // Wake reverse dependents of changed/removed providers and waiters on added/removed/changed paths
+        // Seed reverse dependents of changed/removed providers & waiters on changed paths
         for prov in &provider_changed_or_removed {
             for dep in self.rdeps.direct_dependents(prov) {
                 if staged.extractions.contains_key(&dep) && reresolved_files.insert(dep.clone()) {
@@ -236,31 +263,131 @@ impl BashGraphBuilder {
             }
         }
 
-        let new_cycle_files = staged.compute_source_cycle_files();
-        for cf in old_cycle_files.symmetric_difference(&new_cycle_files) {
-            if staged.extractions.contains_key(cf) && reresolved_files.insert(cf.clone()) {
-                invalidation_map
-                    .entry(cf.clone())
-                    .or_default()
-                    .insert(InvalidationReason::TransitiveReverseDependent);
+        staged.resolve_files(&reresolved_files);
+        staged.rebuild_graph_ir();
+
+        // Fixed-point loop over union(&self.rdeps, &staged.rdeps) after staged.rebuild_graph_ir()
+        loop {
+            let new_cycle_files = staged.compute_source_cycle_files();
+            let mut next_wave = BTreeSet::new();
+
+            for prov in &provider_changed_or_removed {
+                for dep in self
+                    .rdeps
+                    .direct_dependents(prov)
+                    .into_iter()
+                    .chain(staged.rdeps.direct_dependents(prov))
+                {
+                    if staged.extractions.contains_key(&dep) && reresolved_files.insert(dep.clone())
+                    {
+                        invalidation_map
+                            .entry(dep.clone())
+                            .or_default()
+                            .insert(InvalidationReason::TransitiveReverseDependent);
+                        next_wave.insert(dep);
+                    }
+                }
             }
-            for dep in self
-                .rdeps
-                .direct_dependents(cf)
-                .into_iter()
-                .chain(staged.rdeps.direct_dependents(cf))
-            {
-                if staged.extractions.contains_key(&dep) && reresolved_files.insert(dep.clone()) {
+
+            let mut bfs_seeds: VecDeque<String> = old_cycle_files
+                .symmetric_difference(&new_cycle_files)
+                .cloned()
+                .chain(approx_changed.iter().cloned())
+                .collect();
+            let mut visited_bfs = BTreeSet::new();
+            while let Some(cf) = bfs_seeds.pop_front() {
+                if !visited_bfs.insert(cf.clone()) {
+                    continue;
+                }
+                if staged.extractions.contains_key(&cf) && reresolved_files.insert(cf.clone()) {
                     invalidation_map
-                        .entry(dep)
+                        .entry(cf.clone())
                         .or_default()
                         .insert(InvalidationReason::TransitiveReverseDependent);
+                    next_wave.insert(cf.clone());
                 }
+                for dep in self
+                    .rdeps
+                    .direct_dependents(&cf)
+                    .into_iter()
+                    .chain(staged.rdeps.direct_dependents(&cf))
+                {
+                    if staged.extractions.contains_key(&dep) && reresolved_files.insert(dep.clone())
+                    {
+                        invalidation_map
+                            .entry(dep.clone())
+                            .or_default()
+                            .insert(InvalidationReason::TransitiveReverseDependent);
+                        next_wave.insert(dep.clone());
+                    }
+                    bfs_seeds.push_back(dep);
+                }
+            }
+
+            if next_wave.is_empty() {
+                break;
+            }
+            staged.resolve_files(&next_wave);
+            staged.rebuild_graph_ir();
+        }
+
+        // Upgrade any surviving changed/added files whose resolution became approx after resolution
+        let mut checked_approx = BTreeSet::new();
+        loop {
+            let candidates: Vec<String> = reresolved_files
+                .iter()
+                .filter(|f| !checked_approx.contains(*f))
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            let mut added_any = false;
+            for f in candidates {
+                checked_approx.insert(f.clone());
+                if reparsed_files.contains(&f)
+                    && staged
+                        .per_file
+                        .get(&f)
+                        .and_then(|r| r.file_summary.as_ref())
+                        .is_some_and(|s| {
+                            s.resolution_completeness
+                                == IrResolutionCompleteness::ConservativeApproximate
+                        })
+                    && approx_changed.insert(f.clone())
+                {
+                    let mut q = VecDeque::from([f.clone()]);
+                    let mut seen = BTreeSet::new();
+                    while let Some(cur) = q.pop_front() {
+                        if !seen.insert(cur.clone()) {
+                            continue;
+                        }
+                        for dep in self
+                            .rdeps
+                            .direct_dependents(&cur)
+                            .into_iter()
+                            .chain(staged.rdeps.direct_dependents(&cur))
+                        {
+                            if staged.extractions.contains_key(&dep) {
+                                if reresolved_files.insert(dep.clone()) {
+                                    invalidation_map
+                                        .entry(dep.clone())
+                                        .or_default()
+                                        .insert(InvalidationReason::TransitiveReverseDependent);
+                                    added_any = true;
+                                }
+                                q.push_back(dep);
+                            }
+                        }
+                    }
+                }
+            }
+            if added_any {
+                staged.resolve_files(&reresolved_files);
+                staged.rebuild_graph_ir();
             }
         }
 
-        staged.resolve_files(&reresolved_files);
-        staged.rebuild_graph_ir();
         staged.graph.validate_invariants()?;
 
         let surviving_files: BTreeSet<String> = staged.extractions.keys().cloned().collect();
@@ -277,13 +404,14 @@ impl BashGraphBuilder {
             .collect();
         let parsed_file_count = reparsed_files.len() as u64;
         let resolved_file_count = reresolved_files.len() as u64;
+        let conservative_fallback_triggered = !approx_changed.is_empty();
         let report = IncrementalUpdateReport {
             reparsed_files,
             reresolved_files,
             removed_files,
             unchanged_reused_files,
             invalidations,
-            conservative_fallback_triggered: false,
+            conservative_fallback_triggered,
             parsed_file_count,
             parse_reused_file_count,
             resolved_file_count,
@@ -296,7 +424,7 @@ impl BashGraphBuilder {
         verify_p1_ir_01_postcondition(
             &self.rdeps,
             &staged.rdeps,
-            &BTreeSet::new(),
+            &approx_changed,
             &surviving_files,
             &report,
         )?;
@@ -458,6 +586,12 @@ impl BashGraphBuilder {
         let mut per_file = BTreeMap::new();
 
         for entry in entries {
+            if entry.partition != "bash" {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "hydrated Bash entry '{}' has partition '{}'",
+                    entry.rel_path, entry.partition
+                )));
+            }
             let ext = decode_bash_parsed_v1(
                 &entry.parsed_payload,
                 max_blob_bytes,
@@ -470,18 +604,6 @@ impl BashGraphBuilder {
                 max_total_bytes,
                 decoded_acc,
             )?;
-            if !ext.is_admitted || !crate::scanner::is_bash_candidate_path(&entry.rel_path) {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Bash entry '{}' does not satisfy source admission",
-                    entry.rel_path
-                )));
-            }
-            if ext.rel_path != entry.rel_path {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Bash path mismatch '{}' != '{}'",
-                    ext.rel_path, entry.rel_path
-                )));
-            }
             let expected_pc = recompute_bash_provider_complete(&ext);
             let expected_pfp = recompute_bash_provider_fp(&ext);
             let expected_rfp = recompute_bash_resolution_fp(&ext);
@@ -495,6 +617,76 @@ impl BashGraphBuilder {
                     "stale or mismatched Bash cache metadata for '{}'",
                     entry.rel_path
                 )));
+            }
+            if !ext.is_admitted || !crate::scanner::is_bash_candidate_path(&entry.rel_path) {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated Bash entry '{}' does not satisfy source admission",
+                    entry.rel_path
+                )));
+            }
+            if ext.rel_path != entry.rel_path
+                || ext.body_fp != entry.body_fp
+                || ext.body_fp != entry.content_blake3
+                || ext.parse_status.as_str() != entry.parse_status
+                || ext.parse_error_count != entry.parse_error_count
+                || res.deps != entry.expected_file_deps
+                || res.waiters != entry.expected_waiter_keys
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated Bash metadata mismatch for '{}'",
+                    entry.rel_path
+                )));
+            }
+            let Some(ref sum) = res.file_summary else {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated Bash missing FileIrSummary for '{}'",
+                    entry.rel_path
+                )));
+            };
+            if sum.rel_path != entry.rel_path
+                || sum.module_name != ext.module_name
+                || sum.content_blake3 != entry.content_blake3
+                || sum.body_fp != entry.body_fp
+                || sum.resolution_fp != expected_rfp
+                || crate::ir_cache::completeness_str(sum.resolution_completeness)
+                    != entry.resolution_completeness
+                || sum.capability.parse_status != ext.parse_status.as_str()
+                || sum.parse_error_count != ext.parse_error_count
+                || sum.capability.unresolved_references as usize != res.unresolved.len()
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated Bash summary mismatch for '{}'",
+                    entry.rel_path
+                )));
+            }
+            let expected_prefix = format!("{}::", entry.rel_path);
+            for (nk, n) in &res.nodes {
+                if n.file_path != entry.rel_path
+                    || !n.canonical_key.starts_with(&expected_prefix)
+                    || n.canonical_key != *nk
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated Bash node ownership mismatch for '{}': '{}'",
+                        entry.rel_path, n.canonical_key
+                    )));
+                }
+            }
+            for e in &res.edges {
+                if e.provenance.site_file != entry.rel_path || !e.src.starts_with(&expected_prefix)
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated Bash edge ownership mismatch for '{}': '{}' -> '{}'",
+                        entry.rel_path, e.src, e.dst
+                    )));
+                }
+            }
+            for u in &res.unresolved {
+                if u.file != entry.rel_path {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated Bash unresolved ownership mismatch for '{}': '{}'",
+                        entry.rel_path, u.file
+                    )));
+                }
             }
             extractions.insert(entry.rel_path.clone(), ext);
             per_file.insert(entry.rel_path.clone(), res);
@@ -626,7 +818,9 @@ fn resolve_single_bash_file(
                         raw_target: ss.raw_target.clone(),
                         reason: UnresolvedRefReason::ReExportCycle,
                     });
-                    res.deps.insert(resolved_rel_path.clone());
+                    if *resolved_rel_path != *rel_path {
+                        res.deps.insert(resolved_rel_path.clone());
+                    }
                     note_taint_at(ss.start_byte);
                     prior_provider_tainted_source_env = true;
                     continue;
@@ -648,7 +842,9 @@ fn resolve_single_bash_file(
                         ss.line,
                         vec![ss.raw_target.clone()],
                     ));
-                    res.deps.insert(resolved_rel_path.clone());
+                    if *resolved_rel_path != *rel_path {
+                        res.deps.insert(resolved_rel_path.clone());
+                    }
                     if target_ext.provider_complete
                         && !cycle_files.contains(resolved_rel_path)
                     {
@@ -1246,15 +1442,40 @@ fn encode_bash_parsed_v1(ext: &BashFileExtraction) -> Result<Vec<u8>, IrCacheErr
     Ok(out)
 }
 
+fn validate_bash_header_capped<'a>(
+    bytes: &'a [u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<(&'a [u8], usize), IrCacheError> {
+    if bytes.len() > max_blob_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "Bash cache blob {} bytes exceeds max_blob_bytes {}",
+            bytes.len(),
+            max_blob_bytes
+        )));
+    }
+    let body = validate_bash_header(bytes)?;
+    *decoded_acc = decoded_acc.saturating_add(BASH_IR_CACHE_HEADER_LEN);
+    if *decoded_acc > max_total_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "total decoded IR cache bytes {} exceeds limit {}",
+            *decoded_acc, max_total_bytes
+        )));
+    }
+    Ok((body, max_blob_bytes - BASH_IR_CACHE_HEADER_LEN))
+}
+
 fn decode_bash_parsed_v1(
     bytes: &[u8],
     max_blob_bytes: usize,
     max_total_bytes: usize,
     decoded_acc: &mut usize,
 ) -> Result<BashFileExtraction, IrCacheError> {
-    let body = validate_bash_header(bytes)?;
+    let (body, rem_blob) =
+        validate_bash_header_capped(bytes, max_blob_bytes, max_total_bytes, decoded_acc)?;
     let dto: BashFileExtractDto =
-        decode_rkyv(body, max_blob_bytes, max_total_bytes, decoded_acc)?;
+        decode_rkyv(body, rem_blob, max_total_bytes, decoded_acc)?;
     dto.into_extraction()
 }
 
@@ -1358,9 +1579,10 @@ fn decode_bash_resolved_v1(
     max_total_bytes: usize,
     decoded_acc: &mut usize,
 ) -> Result<PerFileResolution, IrCacheError> {
-    let body = validate_bash_header(bytes)?;
+    let (body, rem_blob) =
+        validate_bash_header_capped(bytes, max_blob_bytes, max_total_bytes, decoded_acc)?;
     let dto: BashFileResolvedDto =
-        decode_rkyv(body, max_blob_bytes, max_total_bytes, decoded_acc)?;
+        decode_rkyv(body, rem_blob, max_total_bytes, decoded_acc)?;
     let mut nodes = BTreeMap::new();
     for n in dto.nodes {
         nodes.insert(
@@ -1527,4 +1749,58 @@ pub(crate) fn encode_bash_parsed_dto_for_test(dto: &BashFileExtractDto) -> Vec<u
     out.extend_from_slice(&BASH_IR_CACHE_FORMAT_VER.to_le_bytes());
     out.extend_from_slice(&body);
     out
+}
+
+#[cfg(test)]
+mod d2_codec_tests {
+    use super::*;
+
+    #[test]
+    fn p2d_def015d_bash_header_12byte_cap_accounting() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert(
+            "bin/run.sh".to_string(),
+            b"#!/usr/bin/env bash\nfoo() { echo hi; }\nfoo\n".to_vec(),
+        );
+        let bb = BashGraphBuilder::build_from_sources(&srcs);
+        let entries = bb.export_cache_entries().unwrap();
+        let entry = &entries[0];
+        let parsed_len = entry.parsed_payload.len();
+        let resolved_len = entry.resolved_payload.len();
+        assert!(parsed_len > BASH_IR_CACHE_HEADER_LEN);
+        assert!(resolved_len > BASH_IR_CACHE_HEADER_LEN);
+
+        // Exact limit including 12-byte header succeeds
+        let mut ok_acc = 0usize;
+        assert!(decode_bash_parsed_v1(
+            &entry.parsed_payload,
+            parsed_len,
+            parsed_len,
+            &mut ok_acc,
+        )
+        .is_ok());
+        assert_eq!(ok_acc, parsed_len);
+
+        // 1 byte tighter than full header+body fails with CapExceeded
+        let mut fail_blob_acc = 0usize;
+        assert!(matches!(
+            decode_bash_parsed_v1(
+                &entry.parsed_payload,
+                parsed_len - 1,
+                usize::MAX,
+                &mut fail_blob_acc,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+        let mut fail_total_acc = 0usize;
+        assert!(matches!(
+            decode_bash_resolved_v1(
+                &entry.resolved_payload,
+                usize::MAX,
+                resolved_len - 1,
+                &mut fail_total_acc,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+    }
 }

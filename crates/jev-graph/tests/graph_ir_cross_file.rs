@@ -1,3 +1,5 @@
+#![cfg(feature = "lang-python")]
+
 use jev_graph::{
     Confidence, EdgeProvenanceKind, GraphIr, InvalidationReason, IrEdge, IrInvariantError,
     PythonGraphBuilder, RelationKind, UnresolvedRefKind, UnresolvedRefReason,

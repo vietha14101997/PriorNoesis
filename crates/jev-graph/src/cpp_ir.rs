@@ -6058,3 +6058,61 @@ fn decode_cpp_resolved_v1(
         dto.known_rejected_headers,
     ))
 }
+
+#[cfg(test)]
+mod d2_codec_tests {
+    use super::*;
+
+    #[test]
+    fn p2d_def010_cpp_cap_exceeded_classification() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert(
+            "src/a.cpp".to_string(),
+            b"int foo() { return 1; }\nint main() { return foo(); }\n".to_vec(),
+        );
+        let cb = CppGraphBuilder::build_from_sources(&srcs);
+        let entries = cb.export_cache_entries().unwrap();
+        let entry = &entries[0];
+
+        let mut cap_acc = 0usize;
+        assert!(matches!(
+            decode_cpp_parsed_v1(
+                &entry.parsed_payload,
+                entry.parsed_payload.len() - 1,
+                usize::MAX,
+                &mut cap_acc,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+        let mut cap_acc2 = 0usize;
+        assert!(matches!(
+            decode_cpp_parsed_v1(
+                &entry.parsed_payload,
+                usize::MAX,
+                entry.parsed_payload.len() - 1,
+                &mut cap_acc2,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+        let mut cap_acc3 = 0usize;
+        assert!(matches!(
+            decode_cpp_resolved_v1(
+                &entry.resolved_payload,
+                entry.resolved_payload.len() - 1,
+                usize::MAX,
+                &mut cap_acc3,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+        let mut cap_acc4 = 0usize;
+        assert!(matches!(
+            decode_cpp_resolved_v1(
+                &entry.resolved_payload,
+                usize::MAX,
+                entry.resolved_payload.len() - 1,
+                &mut cap_acc4,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+    }
+}

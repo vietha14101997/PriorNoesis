@@ -1142,6 +1142,92 @@ fn compute_rust_body_fp(tree: Option<&Tree>, bytes: &[u8], buf: &mut Vec<u8>) ->
     }
 }
 
+fn compute_rust_file_resolution_fp(
+    extraction: &crate::rust_lang::RustFileExtraction,
+    mod_decls: &[ModDecl],
+    uses: &[UseDecl],
+    impls: &[ImplDecl],
+    has_macro_or_cfg_unknown: bool,
+    has_impl_or_trait: bool,
+) -> String {
+    let mut res_h = Hasher::new();
+    hash_frame(&mut res_h, b"PATH", extraction.rel_path.as_bytes());
+    hash_frame(&mut res_h, b"PSTAT", extraction.parse_status.as_str().as_bytes());
+    hash_frame(
+        &mut res_h,
+        b"PERR",
+        &extraction.parse_error_count.to_le_bytes(),
+    );
+    for sym in &extraction.symbols {
+        hash_frame(&mut res_h, b"SYM_CK", sym.key.to_canonical_string().as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"SYM_CONT",
+            sym.container.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(&mut res_h, b"SYM_NAME", sym.name.as_bytes());
+        hash_frame(&mut res_h, b"SYM_KIND", sym.kind.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"SYM_CFG",
+            sym.cfg_status.canonical_label().as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"SYM_IMPLT",
+            sym.impl_trait.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"SYM_STAB",
+            format!("{:?}", sym.identity_stability).as_bytes(),
+        );
+    }
+    for md in mod_decls {
+        hash_frame(&mut res_h, b"MOD_N", md.name.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"MOD_P",
+            md.path_attr.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(
+            &mut res_h,
+            b"MOD_NL",
+            &[md.has_non_literal_path as u8],
+        );
+        hash_frame(&mut res_h, b"MOD_C", md.cfg.canonical_label().as_bytes());
+    }
+    for u in uses {
+        hash_frame(&mut res_h, b"USE_PRE", u.prefix.as_bytes());
+        for s in &u.segments {
+            hash_frame(&mut res_h, b"USE_SEG", s.as_bytes());
+        }
+        hash_frame(&mut res_h, b"USE_AL", u.local_alias.as_bytes());
+        hash_frame(
+            &mut res_h,
+            b"USE_EC",
+            u.enclosing_container.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(&mut res_h, b"USE_FL", &[u.is_glob as u8, u.is_pub as u8]);
+        hash_frame(&mut res_h, b"USE_CFG", u.cfg.canonical_label().as_bytes());
+    }
+    for im in impls {
+        hash_frame(
+            &mut res_h,
+            b"IMP_TR",
+            im.trait_name.as_deref().unwrap_or("").as_bytes(),
+        );
+        hash_frame(&mut res_h, b"IMP_TY", im.type_name.as_bytes());
+        hash_frame(&mut res_h, b"IMP_CFG", im.cfg.canonical_label().as_bytes());
+    }
+    hash_frame(
+        &mut res_h,
+        b"FLAGS",
+        &[has_macro_or_cfg_unknown as u8, has_impl_or_trait as u8],
+    );
+    hex::encode(&res_h.finalize().as_bytes()[..16])
+}
+
 fn parse_rust_file(
     rel_path: &str,
     bytes: &[u8],
@@ -1525,78 +1611,14 @@ where
     }
 
     let body_fp = compute_rust_body_fp(tree.as_ref(), bytes, body_hash_buf);
-
-    let mut res_h = Hasher::new();
-    hash_frame(&mut res_h, b"PATH", extraction.rel_path.as_bytes());
-    hash_frame(&mut res_h, b"PSTAT", extraction.parse_status.as_str().as_bytes());
-    hash_frame(
-        &mut res_h,
-        b"PERR",
-        &extraction.parse_error_count.to_le_bytes(),
+    let file_resolution_fp = compute_rust_file_resolution_fp(
+        &extraction,
+        &mod_decls,
+        &uses,
+        &impls,
+        has_macro_or_cfg_unknown,
+        has_impl_or_trait,
     );
-    for sym in &extraction.symbols {
-        hash_frame(&mut res_h, b"SYM_CK", sym.key.to_canonical_string().as_bytes());
-        hash_frame(
-            &mut res_h,
-            b"SYM_CONT",
-            sym.container.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash_frame(&mut res_h, b"SYM_NAME", sym.name.as_bytes());
-        hash_frame(&mut res_h, b"SYM_KIND", sym.kind.as_bytes());
-        hash_frame(
-            &mut res_h,
-            b"SYM_CFG",
-            sym.cfg_status.canonical_label().as_bytes(),
-        );
-        hash_frame(
-            &mut res_h,
-            b"SYM_IMPLT",
-            sym.impl_trait.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash_frame(
-            &mut res_h,
-            b"SYM_STAB",
-            format!("{:?}", sym.identity_stability).as_bytes(),
-        );
-    }
-    for md in &mod_decls {
-        hash_frame(&mut res_h, b"MOD_N", md.name.as_bytes());
-        hash_frame(
-            &mut res_h,
-            b"MOD_P",
-            md.path_attr.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash_frame(
-            &mut res_h,
-            b"MOD_NL",
-            &[md.has_non_literal_path as u8],
-        );
-        hash_frame(&mut res_h, b"MOD_C", md.cfg.canonical_label().as_bytes());
-    }
-    for u in &uses {
-        hash_frame(&mut res_h, b"USE_PRE", u.prefix.as_bytes());
-        for s in &u.segments {
-            hash_frame(&mut res_h, b"USE_SEG", s.as_bytes());
-        }
-        hash_frame(&mut res_h, b"USE_AL", u.local_alias.as_bytes());
-        hash_frame(&mut res_h, b"USE_FL", &[u.is_glob as u8, u.is_pub as u8]);
-        hash_frame(&mut res_h, b"USE_CFG", u.cfg.canonical_label().as_bytes());
-    }
-    for im in &impls {
-        hash_frame(
-            &mut res_h,
-            b"IMP_TR",
-            im.trait_name.as_deref().unwrap_or("").as_bytes(),
-        );
-        hash_frame(&mut res_h, b"IMP_TY", im.type_name.as_bytes());
-        hash_frame(&mut res_h, b"IMP_CFG", im.cfg.canonical_label().as_bytes());
-    }
-    hash_frame(
-        &mut res_h,
-        b"FLAGS",
-        &[has_macro_or_cfg_unknown as u8, has_impl_or_trait as u8],
-    );
-    let file_resolution_fp = hex::encode(&res_h.finalize().as_bytes()[..16]);
 
     ParsedRustFile {
         extraction,
@@ -4393,22 +4415,47 @@ mod cache_codec {
                     norm_manifests.insert(np, b);
                 }
             }
+            let effective_manifest_fp = compute_effective_rust_manifest_fp(&norm_manifests);
             let mut files = BTreeMap::new();
             let mut parsed_by_file = BTreeMap::new();
             for h in entries {
+                if h.partition != "rust" {
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "hydrated rust entry '{}' has partition '{}'",
+                        h.rel_path, h.partition
+                    )));
+                }
                 let parsed = decode_parsed(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
                 let resolved =
                     decode_resolved(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
-                if parsed.extraction.rel_path != h.rel_path
+                let expected_file_res_fp = compute_rust_file_resolution_fp(
+                    &parsed.extraction,
+                    &parsed.mod_decls,
+                    &parsed.uses,
+                    &parsed.impls,
+                    parsed.has_macro_or_cfg_unknown,
+                    parsed.has_impl_or_trait,
+                );
+                let expected_res_fp =
+                    framed_blake3_128_pair(&expected_file_res_fp, &effective_manifest_fp);
+                if parsed.file_resolution_fp != expected_file_res_fp
+                    || h.file_resolution_fp != expected_file_res_fp
+                    || resolved.summary.resolution_fp != expected_res_fp
+                    || h.resolution_fp != expected_res_fp
+                {
+                    return Err(IrCacheError::IncompatiblePartition(format!(
+                        "stale or mismatched rust cache fingerprint for '{}'",
+                        h.rel_path
+                    )));
+                }
+                if h.rel_path != normalize_rust_rel_path(&h.rel_path)
+                    || !h.rel_path.ends_with(".rs")
+                    || parsed.extraction.rel_path != h.rel_path
                     || resolved.summary.rel_path != h.rel_path
                     || parsed.content_blake3 != h.content_blake3
                     || resolved.summary.content_blake3 != h.content_blake3
                     || parsed.body_fp != h.body_fp
                     || resolved.summary.body_fp != h.body_fp
-                    || parsed.file_resolution_fp != h.file_resolution_fp
-                    || resolved.summary.resolution_fp != h.resolution_fp
-                    || completeness_str(resolved.summary.resolution_completeness)
-                        != h.resolution_completeness
                     || parsed.extraction.parse_status.as_str() != h.parse_status
                     || parsed.extraction.parse_error_count != h.parse_error_count
                     || resolved.forward_file_deps != h.expected_file_deps
@@ -4418,6 +4465,62 @@ mod cache_codec {
                         "hydrated rust metadata mismatch for '{}'",
                         h.rel_path
                     )));
+                }
+                let expected_glob = parsed.uses.iter().any(|u| u.is_glob);
+                let expected_completeness = if rust_is_approx(&parsed) {
+                    IrResolutionCompleteness::ConservativeApproximate
+                } else {
+                    IrResolutionCompleteness::Complete
+                };
+                if h.has_wildcard_import != expected_glob
+                    || resolved.summary.has_wildcard_import != expected_glob
+                    || resolved.summary.resolution_completeness != expected_completeness
+                    || completeness_str(resolved.summary.resolution_completeness)
+                        != h.resolution_completeness
+                    || resolved.summary.module_name != parsed.extraction.module_name
+                    || resolved.summary.parse_error_count != parsed.extraction.parse_error_count
+                    || resolved.summary.capability.language != parsed.extraction.capability.language
+                    || resolved.summary.capability.analysis_tier
+                        != parsed.extraction.capability.analysis_tier
+                    || resolved.summary.capability.parse_status
+                        != parsed.extraction.capability.parse_status
+                    || resolved.summary.capability.symbol_resolution
+                        != parsed.extraction.capability.symbol_resolution
+                    || resolved.summary.capability.call_graph
+                        != parsed.extraction.capability.call_graph
+                    || resolved.summary.capability.unresolved_references as usize
+                        != resolved.unresolved_references.len()
+                {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated rust summary/completeness mismatch for '{}'",
+                        h.rel_path
+                    )));
+                }
+                let expected_prefix = format!("{}::", h.rel_path);
+                for n in &resolved.nodes {
+                    if n.file_path != h.rel_path || !n.canonical_key.starts_with(&expected_prefix) {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated rust node ownership mismatch for '{}': '{}'",
+                            h.rel_path, n.canonical_key
+                        )));
+                    }
+                }
+                for e in &resolved.edges {
+                    if e.provenance.site_file != h.rel_path || !e.src.starts_with(&expected_prefix)
+                    {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated rust edge ownership mismatch for '{}': '{}' -> '{}'",
+                            h.rel_path, e.src, e.dst
+                        )));
+                    }
+                }
+                for u in &resolved.unresolved_references {
+                    if u.file != h.rel_path {
+                        return Err(IrCacheError::Integrity(format!(
+                            "hydrated rust unresolved ownership mismatch for '{}': '{}'",
+                            h.rel_path, u.file
+                        )));
+                    }
                 }
                 parsed_by_file.insert(h.rel_path.clone(), parsed.clone());
                 files.insert(

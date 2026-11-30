@@ -744,7 +744,6 @@ fn collect_type_params_for_enclosing(
             return out;
         }
     }
-    let sym_is_same = |s: &JavaSymbol| extra_sym.is_some_and(|e| std::ptr::eq(s, e));
     let stops_enclosing = |s: &JavaSymbol| {
         s.modifiers.is_static
             || matches!(
@@ -759,9 +758,7 @@ fn collect_type_params_for_enclosing(
                 for tp in &s.type_params {
                     out.insert(tp.name.clone());
                 }
-                if sym_is_same(s) && stops_enclosing(s) {
-                    crossed_static_boundary = true;
-                } else if !sym_is_same(s) && stops_enclosing(s) {
+                if stops_enclosing(s) {
                     crossed_static_boundary = true;
                 }
             }

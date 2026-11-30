@@ -1,28 +1,41 @@
+#[cfg(feature = "lang-python")]
 use jev_graph::csr::{
     checked_arena_add, compile_graph_ir_to_csr, encode_preamble, serialize_framed_snapshot,
     validate_framed_snapshot, CsrBuildError, CsrGraphSnapshot, CsrHeaderMetadata,
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_POSTING_SCORE_Q16,
     PREAMBLE_SIZE,
 };
+#[cfg(feature = "lang-python")]
 use jev_graph::publish::{PublishHooks, PublishStageHook};
-use jev_graph::scanner::{
-    scan_python_worktree_with_hooks, ScanHooks, ScanOptions, SnapshotScanError, LANG_MASK_PYTHON,
-};
+#[cfg(any(unix, feature = "lang-python"))]
+use jev_graph::scanner::{scan_python_worktree_with_hooks, ScanHooks, SnapshotScanError};
+#[cfg(feature = "lang-python")]
+use jev_graph::scanner::{ScanOptions, LANG_MASK_PYTHON};
+#[cfg(feature = "lang-python")]
 use jev_graph::{
     quantize_posting_score_q16, truncate_utf8_max_bytes, EdgeProvenanceKind,
     GraphIndexView, GraphOpenError, GraphPublisher, IrEdge,
     IrInvariantError, MmapCsrView, PublishError, PublishOptions, PublishOutcome,
     PythonGraphBuilder, RelationKind, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
+#[cfg(feature = "lang-python")]
 use jev_storage::{gc_old_generations, DurabilityStatus, GcReport, GraphWorktreeLayout};
+#[cfg(feature = "lang-python")]
 use rkyv::rancor;
+#[cfg(feature = "lang-python")]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(unix, feature = "lang-python"))]
 use std::fs;
+#[cfg(feature = "lang-python")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "lang-python")]
 use std::process::Command;
+#[cfg(feature = "lang-python")]
 use std::sync::{Arc, Barrier};
+#[cfg(any(unix, feature = "lang-python"))]
 use tempfile::TempDir;
 
+#[cfg(feature = "lang-python")]
 fn installer_scripts_dir() -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cand = manifest
@@ -38,10 +51,12 @@ fn installer_scripts_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(feature = "lang-python")]
 fn require_external_fixtures() -> bool {
     std::env::var("JEV_REQUIRE_EXTERNAL_FIXTURES").is_ok_and(|v| v == "1")
 }
 
+#[cfg(feature = "lang-python")]
 fn reframe_with_valid_outer_checksums(mut payload_snap: CsrGraphSnapshot) -> Vec<u8> {
     payload_snap.header.header_checksum = [0u8; 8];
     payload_snap.header.payload_blake3 = [0u8; 32];
@@ -56,6 +71,7 @@ fn reframe_with_valid_outer_checksums(mut payload_snap: CsrGraphSnapshot) -> Vec
     out
 }
 
+#[cfg(feature = "lang-python")]
 fn reframe_raw_payload_with_valid_checksums(hdr_template: &jev_graph::IndexHeader, payload: &[u8]) -> Vec<u8> {
     let mut pre_hdr = *hdr_template;
     pre_hdr.payload_blake3 = *blake3::hash(payload).as_bytes();
@@ -66,6 +82,7 @@ fn reframe_raw_payload_with_valid_checksums(hdr_template: &jev_graph::IndexHeade
     out
 }
 
+#[cfg(feature = "lang-python")]
 fn sample_meta(gen_id: u64) -> CsrHeaderMetadata {
     CsrHeaderMetadata {
         generation_id: gen_id,
@@ -76,6 +93,7 @@ fn sample_meta(gen_id: u64) -> CsrHeaderMetadata {
     }
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t01_byte_for_byte_determinism() {
     let sources = BTreeMap::from([
@@ -95,6 +113,7 @@ fn p2a4_t01_byte_for_byte_determinism() {
     assert_eq!(h1, h2);
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search() {
     // 1. Multi-site call multiplicity, clean module node ast_fp == [0; 8], GraphNodeRef.kind
@@ -218,6 +237,7 @@ fn p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search() {
     );
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t04_t05_t06_checked_limits_utf8_truncation_quantization_and_oid() {
     // T04: non-truncatable > u16::MAX -> INDEX_LIMIT_EXCEEDED
@@ -265,6 +285,7 @@ fn p2a4_t04_t05_t06_checked_limits_utf8_truncation_quantization_and_oid() {
     assert_eq!(quantize_posting_score_q16(999.0), MAX_POSTING_SCORE_Q16);
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t07_t08_t10_t11_t12_t23_t29_layer_isolated_corruption_and_non_circular_framing() {
     let sources = BTreeMap::from([
@@ -423,6 +444,7 @@ fn p2a4_t07_t08_t10_t11_t12_t23_t29_layer_isolated_corruption_and_non_circular_f
     ));
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t09_manifest_tampering_and_path_traversal() {
     let tmp = TempDir::new().unwrap();
@@ -451,6 +473,7 @@ fn p2a4_t09_manifest_tampering_and_path_traversal() {
     ));
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t13_expanded_graph_ir_validator() {
     let sources = BTreeMap::from([("a.py".to_string(), b"def foo():\n    return 1\n".to_vec())]);
@@ -508,6 +531,7 @@ fn p2a4_t13_expanded_graph_ir_validator() {
 }
 
 /// Real child subprocess crash entrypoint for P2A4-T14, T15, T16.
+#[cfg(feature = "lang-python")]
 #[test]
 fn crash_child_helper_entrypoint() {
     let Ok(stage_str) = std::env::var("JEV_CRASH_CHILD_STAGE") else {
@@ -539,6 +563,7 @@ fn crash_child_helper_entrypoint() {
     );
 }
 
+#[cfg(feature = "lang-python")]
 fn spawn_crash_child(stage: &str, ws: &Path, graphs: &Path) {
     let exe = std::env::current_exe().unwrap();
     let out = Command::new(exe)
@@ -554,6 +579,7 @@ fn spawn_crash_child(stage: &str, ws: &Path, graphs: &Path) {
     );
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults() {
     let tmp = TempDir::new().unwrap();
@@ -690,12 +716,13 @@ fn p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults()
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "lang-python"))]
 fn file_inode(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path).unwrap().ino()
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable() {
     let tmp = TempDir::new().unwrap();
@@ -727,6 +754,7 @@ fn p2a4_t17_active_mmap_reader_survives_gc_and_lock_inode_stable() {
     assert_eq!(file_inode(&layout.lock_file), lock_ino_1);
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries() {
     let tmp = TempDir::new().unwrap();
@@ -789,6 +817,7 @@ fn p2a4_t18_concurrent_writers_and_reader_gc_race_3_retries() {
     ));
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t19_bounded_pre_post_snapshot_consistency_retries() {
     let tmp = TempDir::new().unwrap();
@@ -864,7 +893,7 @@ fn p2a4_t19_bounded_pre_post_snapshot_consistency_retries() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "lang-python"))]
 #[test]
 fn p2a4_t20_unreadable_file_and_dir_fail_closed() {
     use std::os::unix::fs::PermissionsExt;
@@ -936,6 +965,7 @@ fn p2a4_t21_t27_symlink_fifo_and_deterministic_toctou_mutation() {
     ));
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t22_builder_apply_changes_failure_atomicity() {
     let s1 = BTreeMap::from([("a.py".to_string(), b"def a():\n    return 1\n".to_vec())]);
@@ -952,6 +982,7 @@ fn p2a4_t22_builder_apply_changes_failure_atomicity() {
     assert_eq!(builder.graph(), &before_graph);
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t24_fast_exit_noop_and_corrupt_missing_snapshot_recovery() {
     let tmp = TempDir::new().unwrap();
@@ -987,6 +1018,7 @@ fn p2a4_t24_fast_exit_noop_and_corrupt_missing_snapshot_recovery() {
     assert!(matches!(r4.outcome, PublishOutcome::Published { generation_id: 3, .. }));
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_t26_concurrent_post_lock_gc_vs_newer_writer_interleaving() {
     let tmp = TempDir::new().unwrap();
@@ -1035,6 +1067,7 @@ fn p2a4_t26_concurrent_post_lock_gc_vs_newer_writer_interleaving() {
     assert!(!r_bad.warnings.is_empty());
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn multi_process_lock_child_entrypoint() {
     let Ok(ws_str) = std::env::var("JEV_LOCK_CHILD_WORKTREE") else {
@@ -1055,6 +1088,7 @@ fn multi_process_lock_child_entrypoint() {
     }
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
     // T04: checked_arena_add u32 overflow -> INDEX_LIMIT_EXCEEDED
@@ -1315,6 +1349,7 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
     }
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen() {
     use jev_graph::publish::PublishStageHook;
@@ -1396,6 +1431,7 @@ fn p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen() {
     assert_eq!(r4.gc_report.warnings, vec!["confirmed_gc_warning".to_string()]);
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1546,7 +1582,7 @@ fn p2a4_h3_scanner_rejects_symlink_parent_root_toctou_and_path_collisions() {
     assert!(ok.sources.contains_key("a.py"));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "lang-python"))]
 #[test]
 fn p2a4_h4_owned_view_parity_permissions_and_bounded_reads() {
     use std::io::Cursor;
@@ -1611,6 +1647,7 @@ fn p2a4_h4_owned_view_parity_permissions_and_bounded_reads() {
     assert!(OwnedCsrView::open_latest(&layout).is_ok());
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_h5_module_node_and_posting_target_validation() {
     let mut sources = BTreeMap::new();
@@ -1784,7 +1821,7 @@ fn p2a4_h5_module_node_and_posting_target_validation() {
     assert_eq!(hits[0].node_id, mod_a.id);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "lang-python"))]
 #[test]
 fn p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot() {
     use jev_graph::csr::JEVIDX_FORMAT_VERSION;
@@ -1835,7 +1872,7 @@ fn p2a4_h6_generation_id_overflow_preserves_manifest_and_snapshot() {
     assert_eq!(fs::read(&snap_path).unwrap(), snap_bytes);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "lang-python"))]
 #[test]
 fn p2a4_h4_r1_symlinked_cache_ancestor_rejected() {
     use jev_storage::{ensure_strict_private_dir, StorageError};
@@ -1889,6 +1926,7 @@ fn p2a4_h4_r1_symlinked_cache_ancestor_rejected() {
     ));
 }
 
+#[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_h5_r1_path_kind_capability_consistency_and_empty_postings() {
     let mut py_sources = BTreeMap::new();

@@ -4608,4 +4608,67 @@ mod tests {
             .unresolved_module_waiters
             .contains_key("kt:root_java:mod-a:main"));
     }
+
+    #[test]
+    fn p2d_def010_kotlin_unaligned_valid_slice_and_cap_exceeded() {
+        let mut srcs = BTreeMap::new();
+        srcs.insert(
+            "src/main/kotlin/app/Prov.kt".to_string(),
+            b"package app\nfun pub() {}\n".to_vec(),
+        );
+        srcs.insert(
+            "src/main/kotlin/app/Use.kt".to_string(),
+            b"package app\nfun go() { pub() }\n".to_vec(),
+        );
+        let kb = KotlinGraphBuilder::build_from_sources(&srcs);
+        let entries = kb.export_cache_entries().unwrap();
+        let entry = &entries[0];
+
+        let mut p_backing = rkyv::util::AlignedVec::<16>::with_capacity(entry.parsed_payload.len() + 1);
+        p_backing.push(0xAA);
+        p_backing.extend_from_slice(&entry.parsed_payload);
+        let p_unaligned = &p_backing[1..];
+        assert_ne!(p_unaligned.as_ptr() as usize % 16, 0);
+        let mut acc = 0usize;
+        let p_dec = decode_kt_parsed_v1(p_unaligned, usize::MAX, usize::MAX, &mut acc).unwrap();
+        assert_eq!(p_dec.rel_path, entry.rel_path);
+
+        let mut r_backing = rkyv::util::AlignedVec::<16>::with_capacity(entry.resolved_payload.len() + 1);
+        r_backing.push(0xBB);
+        r_backing.extend_from_slice(&entry.resolved_payload);
+        let r_unaligned = &r_backing[1..];
+        assert_ne!(r_unaligned.as_ptr() as usize % 16, 0);
+        let mut racc = 0usize;
+        let (r_dec, _) = decode_kt_resolved_v1(
+            r_unaligned,
+            usize::MAX,
+            usize::MAX,
+            &mut racc,
+            KotlinParseStatus::Ok,
+        )
+        .unwrap();
+        assert_eq!(r_dec.summary.rel_path, entry.rel_path);
+
+        let mut cap_acc = 0usize;
+        assert!(matches!(
+            decode_kt_parsed_v1(
+                &entry.parsed_payload,
+                entry.parsed_payload.len() - 1,
+                usize::MAX,
+                &mut cap_acc,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+        let mut cap_acc2 = 0usize;
+        assert!(matches!(
+            decode_kt_resolved_v1(
+                &entry.resolved_payload,
+                usize::MAX,
+                entry.resolved_payload.len() - 1,
+                &mut cap_acc2,
+                KotlinParseStatus::Ok,
+            ),
+            Err(IrCacheError::CapExceeded(_))
+        ));
+    }
 }

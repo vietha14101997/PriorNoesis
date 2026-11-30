@@ -2864,7 +2864,7 @@ impl<'a> ExtractCtx<'a> {
     fn record_call_site(
         &mut self,
         call_node: Node<'_>,
-        scopes: &mut Vec<LocalScope>,
+        scopes: &mut [LocalScope],
         enclosing_calls: &[String],
         enclosing_ck: Option<&str>,
         enclosing_sym_idx: Option<usize>,
