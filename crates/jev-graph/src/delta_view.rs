@@ -1040,6 +1040,36 @@ impl<B: GraphIndexView + 'static, D: GraphIndexView + 'static> GraphIndexView fo
             .collect()
     }
 
+    fn file_id(&self, rel_path: &str) -> Option<FileId> {
+        if self.delta_files_set.contains(rel_path) {
+            return self
+                .delta
+                .file_id(rel_path)
+                .map(|fid| FileId(encode_delta_u32(fid.0)));
+        }
+        if self.shadowed_base_files.contains(rel_path) {
+            return None;
+        }
+        self.base
+            .file_id(rel_path)
+            .map(|fid| FileId(encode_base_u32(fid.0)))
+    }
+
+    fn representative_symbol_in_file(&self, rel_path: &str) -> Option<GraphNodeRef> {
+        if self.delta_files_set.contains(rel_path) {
+            return self
+                .delta
+                .representative_symbol_in_file(rel_path)
+                .map(Self::remap_delta_node);
+        }
+        if self.shadowed_base_files.contains(rel_path) {
+            return None;
+        }
+        self.base
+            .representative_symbol_in_file(rel_path)
+            .map(Self::remap_base_node)
+    }
+
     fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {
         match decode_tagged_u32(node.0) {
             Some(DecodedId::Delta(raw)) => {

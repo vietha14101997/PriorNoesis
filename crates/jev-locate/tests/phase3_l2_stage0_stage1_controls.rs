@@ -13,9 +13,10 @@ use jev_graph::{
 #[cfg(feature = "lang-python")]
 use jev_locate::{evaluate_freshness_and_open_with_hook, harvest_from_session, FreshnessStateKind};
 use jev_locate::{
-    evaluate_freshness_and_open, harvest_with_handle, FreshnessPolicy, GraphFreshnessState,
-    HarvestBudgets, HarvestChannel, HarvestError, HarvestProvenanceAuthority, HarvestRequest,
-    HarvestViewHandle, SearchTermMode, UnavailableReason, HARD_MAX_OBSERVED_SOURCE_BYTES,
+    evaluate_freshness_and_open, harvest_with_handle, CandidateSource, FreshnessPolicy,
+    GraphFreshnessState, HarvestBudgets, HarvestChannel, HarvestError, HarvestProvenanceAuthority,
+    HarvestRequest, HarvestViewHandle, ScoreComparability, SearchTermMode, UnavailableReason,
+    HARD_MAX_INTERMEDIATE_RETAINED_BYTES, HARD_MAX_OBSERVED_SOURCE_BYTES,
     HARD_MAX_OBSERVED_WORKTREE_FILES, HARD_MAX_REVALIDATION_RETRIES, HARD_MAX_RESULT_DTO_BYTES,
     HARD_MAX_SCOPE_PREFIX_BYTES, HARD_MAX_TOTAL_INPUT_BYTES, HARD_MAX_WIDE_LIMIT,
 };
@@ -25,7 +26,7 @@ use jev_locate::{
     feature = "tier1b-langs",
     feature = "tier2-langs"
 ))]
-use jev_locate::{CandidateSource, OpenViewMode, ScoreComparability};
+use jev_locate::OpenViewMode;
 #[cfg(not(any(
     feature = "lang-python",
     feature = "tier1a-langs",
@@ -516,6 +517,7 @@ fn l2_pc08_nc16_external_view_harvest_capability_honesty_and_bad_ref_rejection()
     assert_eq!(res.candidates.len(), 1);
     let cand = &res.candidates[0];
     assert_eq!(cand.rel_path, "src/a.py");
+    assert_eq!(cand.source, CandidateSource::UnverifiedExternal);
     assert!(cand.community.is_none());
     assert_eq!(
         cand.unresolved_items,
@@ -2442,4 +2444,809 @@ fn l2_succ_adj04_same_generation_id_payload_replacement_rejected() {
     ));
     assert!(sess.active_view().is_none());
     let _ = GraphWorktreeLayout::new(graphs.path(), "dummy");
+}
+
+#[test]
+fn l2_final_rc01_bounded_file_navigation_harvest_owned_mmap_and_no_full_scan() {
+    use jev_storage::GraphWorktreeLayout;
+
+    let mut base_files = vec![make_summary("pkg/alpha_many.py", "pkg.alpha_many")];
+    base_files.push(make_summary("pkg/beta_small.py", "pkg.beta_small"));
+    base_files.push(make_summary("pkg/deleted.py", "pkg.deleted"));
+
+    let mut base_nodes = vec![make_ir_node(
+        "pkg/alpha_many.py::<module>#module",
+        "pkg/alpha_many.py",
+        "pkg.alpha_many",
+        "<module>",
+        "module",
+        1,
+        2500,
+        NodeIdentityKind::Module,
+    )];
+    for i in 0..2000u32 {
+        let name = format!("sym_{i:04}");
+        let ck = format!("pkg/alpha_many.py::{name}#function");
+        base_nodes.push(make_ir_node(
+            &ck,
+            "pkg/alpha_many.py",
+            "pkg.alpha_many",
+            &name,
+            "function",
+            i + 2,
+            i + 3,
+            NodeIdentityKind::Symbol,
+        ));
+    }
+    base_nodes.push(make_ir_node(
+        "pkg/beta_small.py::<module>#module",
+        "pkg/beta_small.py",
+        "pkg.beta_small",
+        "<module>",
+        "module",
+        1,
+        5,
+        NodeIdentityKind::Module,
+    ));
+    base_nodes.push(make_ir_node(
+        "pkg/beta_small.py::beta_old#function",
+        "pkg/beta_small.py",
+        "pkg.beta_small",
+        "beta_old",
+        "function",
+        2,
+        4,
+        NodeIdentityKind::Symbol,
+    ));
+    base_nodes.push(make_ir_node(
+        "pkg/deleted.py::<module>#module",
+        "pkg/deleted.py",
+        "pkg.deleted",
+        "<module>",
+        "module",
+        1,
+        5,
+        NodeIdentityKind::Module,
+    ));
+    base_nodes.push(make_ir_node(
+        "pkg/deleted.py::dead_fn#function",
+        "pkg/deleted.py",
+        "pkg.deleted",
+        "dead_fn",
+        "function",
+        2,
+        4,
+        NodeIdentityKind::Symbol,
+    ));
+
+    let ir = GraphIr {
+        files: base_files.into_iter().map(|f| (f.rel_path.clone(), f)).collect(),
+        nodes: base_nodes.into_iter().map(|n| (n.canonical_key.clone(), n)).collect(),
+        edges: BTreeSet::new(),
+        unresolved_references: BTreeSet::new(),
+        dependencies: Default::default(),
+        go_file_ownership_meta: BTreeMap::new(),
+    };
+    let snap = compile_graph_ir_to_csr(
+        &ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+    )
+    .expect("compile 2k snap");
+    let (snap_bytes, hdr) = serialize_framed_snapshot(&snap).expect("serialize");
+
+    let owned_base = OwnedCsrView::from_bytes(&snap_bytes).expect("owned_base");
+    let tmp = TempDir::new().expect("tmp mmap");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+    }
+    let layout = GraphWorktreeLayout::new(tmp.path(), "wt-final-rc01").expect("layout");
+    std::fs::create_dir_all(&layout.snapshots_dir).expect("mkdir snaps");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&layout.worktree_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod wt");
+        std::fs::set_permissions(&layout.snapshots_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod snaps");
+    }
+    let snap_path = layout.snapshot_path(1);
+    std::fs::write(&snap_path, &snap_bytes).expect("write snap");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o400)).expect("chmod snap");
+    }
+    let payload_hex: String = hdr.payload_blake3.iter().map(|b| format!("{b:02x}")).collect();
+    let manifest = jev_storage::GraphManifest {
+        schema_version: 1,
+        generation_id: 1,
+        snapshot_file: "snapshots/gen-000001.jev".to_string(),
+        format_version: hdr.format_version,
+        abi_flags: hdr.abi_flags,
+        builder_semantics_ver: jev_graph::CURRENT_BUILDER_SEMANTICS_VER,
+        payload_blake3: payload_hex,
+        git_oid_len: 0,
+        git_head_oid_hex: String::new(),
+        dirty_sig_hex: "00".repeat(16),
+        built_at_unix: 1_700_000_000,
+        file_count: snap.files.len() as u32,
+        node_count: snap.nodes.len() as u32,
+        edge_count: snap.out_edges.len() as u32,
+        ast_coverage_bps: hdr.ast_coverage_bps,
+    };
+    std::fs::write(
+        &layout.manifest_file,
+        manifest.to_bounded_json_bytes().expect("manifest"),
+    )
+    .expect("write manifest");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&layout.manifest_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod manifest");
+    }
+    // SAFETY: 0400 immutable snapshot in isolated test dir.
+    let mmap_base = unsafe { MmapCsrView::open_latest(&layout) }.expect("mmap_base");
+
+    // 1. Spy view wrapping OwnedCsrView verifying harvest_with_handle calls symbols_in_file ZERO times!
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingSpyView<'a> {
+        inner: &'a OwnedCsrView,
+        symbols_in_file_calls: AtomicUsize,
+    }
+    impl<'a> GraphIndexView for CountingSpyView<'a> {
+        fn generation_id(&self) -> &str { self.inner.generation_id() }
+        fn source_revision(&self) -> Option<&str> { self.inner.source_revision() }
+        fn node_count(&self) -> usize { self.inner.node_count() }
+        fn edge_count(&self) -> usize { self.inner.edge_count() }
+        fn lookup_symbol(&self, ck: &str) -> Option<GraphNodeRef> { self.inner.lookup_symbol(ck) }
+        fn symbols_in_file(&self, rel: &str) -> Vec<GraphNodeRef> {
+            self.symbols_in_file_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.symbols_in_file(rel)
+        }
+        fn file_id(&self, rel: &str) -> Option<FileId> { self.inner.file_id(rel) }
+        fn representative_symbol_in_file(&self, rel: &str) -> Option<GraphNodeRef> {
+            self.inner.representative_symbol_in_file(rel)
+        }
+        fn incoming_edges(&self, n: NodeId) -> Vec<GraphEdgeRef> { self.inner.incoming_edges(n) }
+        fn outgoing_edges(&self, n: NodeId) -> Vec<GraphEdgeRef> { self.inner.outgoing_edges(n) }
+        fn search_terms(&self, t: &[String], l: usize) -> Vec<SearchHit> { self.inner.search_terms(t, l) }
+        fn file_capability(&self, r: &str) -> Option<FileCapability> { self.inner.file_capability(r) }
+        fn capabilities(&self) -> GraphViewCapabilities { self.inner.capabilities() }
+        fn file_count(&self) -> usize { self.inner.file_count() }
+        fn file_path(&self, fid: FileId) -> Option<String> { self.inner.file_path(fid) }
+        fn files(&self) -> Vec<String> { self.inner.files() }
+        fn files_with_prefix(&self, p: &str, l: usize) -> Vec<String> { self.inner.files_with_prefix(p, l) }
+        fn node_by_id(&self, n: NodeId) -> Option<GraphNodeRef> { self.inner.node_by_id(n) }
+        fn lookup_symbols_by_name(&self, name: &str, l: usize) -> Vec<GraphNodeRef> {
+            self.inner.lookup_symbols_by_name(name, l)
+        }
+        fn lookup_symbols_by_prefix(&self, p: &str, l: usize) -> Vec<GraphNodeRef> {
+            self.inner.lookup_symbols_by_prefix(p, l)
+        }
+    }
+
+    let spy = CountingSpyView {
+        inner: &owned_base,
+        symbols_in_file_calls: AtomicUsize::new(0),
+    };
+    let spy_handle = HarvestViewHandle::for_unverified_external_view(&spy).expect("spy handle");
+    // Reset counter after external handle content binding; harvest_with_handle must make ZERO calls.
+    spy.symbols_in_file_calls.store(0, Ordering::SeqCst);
+    let spy_res = harvest_with_handle(
+        &spy_handle,
+        &HarvestRequest {
+            file_paths: vec!["pkg/alpha_many.py".into()],
+            path_prefixes: vec!["pkg/beta".into()],
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("spy bounded harvest must succeed without symbols_in_file");
+    assert_eq!(spy.symbols_in_file_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spy_res.candidates.len(), 2);
+    assert_eq!(spy_res.candidates[0].file_id, Some(FileId(0)));
+    assert_eq!(spy_res.candidates[0].matched_symbols.len(), 1);
+    assert_eq!(
+        spy_res.candidates[0].matched_symbols[0].canonical_key,
+        "pkg/alpha_many.py::sym_0000#function"
+    );
+
+    // 2. Composed Owned & Mmap views on 2k-symbol base + delta overlay via ValidatedImmutableSnapshot handle
+    let make_delta = || {
+        compile_owned_from_ir(
+            vec![make_summary("pkg/beta_small.py", "pkg.beta_small")],
+            vec![
+                make_ir_node("pkg/beta_small.py::<module>#module", "pkg/beta_small.py", "pkg.beta_small", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+                make_ir_node("pkg/beta_small.py::beta_fresh#function", "pkg/beta_small.py", "pkg.beta_small", "beta_fresh", "function", 2, 4, NodeIdentityKind::Symbol),
+            ],
+            vec![],
+            0,
+            0,
+        )
+    };
+    let shadowed = BTreeSet::from(["pkg/beta_small.py".to_string(), "pkg/deleted.py".to_string()]);
+    let comp_owned = BasePlusDeltaView::from_owned_base(
+        owned_base,
+        make_delta(),
+        shadowed.clone(),
+        BTreeSet::new(),
+        "77".repeat(16),
+        1,
+        1,
+    )
+    .expect("comp_owned");
+    let comp_mmap = BasePlusDeltaView::from_mmap_base(
+        mmap_base,
+        make_delta(),
+        shadowed,
+        BTreeSet::new(),
+        "77".repeat(16),
+        1,
+        1,
+    )
+    .expect("comp_mmap");
+
+    let owned_res = harvest_with_handle(
+        &HarvestViewHandle::for_composed_view(&comp_owned),
+        &HarvestRequest {
+            file_paths: vec!["pkg/alpha_many.py".into(), "pkg/deleted.py".into()],
+            path_prefixes: vec!["pkg/".into()],
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("comp owned harvest");
+    let mmap_res = harvest_with_handle(
+        &HarvestViewHandle::for_composed_view(&comp_mmap),
+        &HarvestRequest {
+            file_paths: vec!["pkg/alpha_many.py".into(), "pkg/deleted.py".into()],
+            path_prefixes: vec!["pkg/".into()],
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("comp mmap harvest");
+
+    assert_eq!(owned_res.candidates, mmap_res.candidates);
+    assert_eq!(owned_res.candidates.len(), 2);
+    assert_eq!(owned_res.candidates[0].rel_path, "pkg/alpha_many.py");
+    assert_eq!(owned_res.candidates[0].file_id, Some(FileId(2_147_483_648)));
+    assert_eq!(owned_res.candidates[0].source, CandidateSource::BaseSnapshot);
+    assert_eq!(owned_res.candidates[0].matched_symbols.len(), 1);
+    assert_eq!(
+        owned_res.candidates[0].matched_symbols[0].canonical_key,
+        "pkg/alpha_many.py::sym_0000#function"
+    );
+    assert_eq!(owned_res.candidates[1].rel_path, "pkg/beta_small.py");
+    assert_eq!(owned_res.candidates[1].file_id, Some(FileId(1_073_741_824)));
+    assert_eq!(owned_res.candidates[1].source, CandidateSource::DirtyDelta);
+}
+
+#[test]
+fn l2_final_rc02_harvest_collector_intermediate_retained_byte_rejection() {
+    assert_eq!(HARD_MAX_INTERMEDIATE_RETAINED_BYTES, 8 * 1024 * 1024);
+
+    let mut summaries = Vec::new();
+    let mut nodes = Vec::new();
+    for i in 0..10u32 {
+        let p = format!("src/long_retained_budget_module_name_{i:02}.py");
+        let m = format!("src.long_retained_budget_module_name_{i:02}");
+        summaries.push(make_summary(&p, &m));
+        nodes.push(make_ir_node(
+            &format!("{p}::<module>#module"),
+            &p,
+            &m,
+            "<module>",
+            "module",
+            1,
+            5,
+            NodeIdentityKind::Module,
+        ));
+        nodes.push(make_ir_node(
+            &format!("{p}::shared_sym_{i:02}#function"),
+            &p,
+            &m,
+            "shared_sym",
+            "function",
+            2,
+            4,
+            NodeIdentityKind::Symbol,
+        ));
+    }
+    let view = compile_owned_from_ir(summaries, nodes, vec![], 1, 1);
+    let handle = HarvestViewHandle::for_immutable_owned(&view);
+
+    // 1. Validation rejects ceiling above HARD_MAX_INTERMEDIATE_RETAINED_BYTES
+    assert!(matches!(
+        harvest_with_handle(
+            &handle,
+            &HarvestRequest {
+                budgets: HarvestBudgets {
+                    max_intermediate_retained_bytes: HARD_MAX_INTERMEDIATE_RETAINED_BYTES + 1,
+                    ..HarvestBudgets::default()
+                },
+                ..HarvestRequest::default()
+            },
+        ),
+        Err(HarvestError::BudgetExceeded {
+            resource: "max_intermediate_retained_bytes",
+            ..
+        })
+    ));
+
+    // 2. Collector fails incrementally on max_intermediate_retained_bytes EVEN WHEN wide_limit=2 and max_result_dto_estimated_bytes=1MiB
+    let err = harvest_with_handle(
+        &handle,
+        &HarvestRequest {
+            short_names: vec!["shared_sym".into()],
+            budgets: HarvestBudgets {
+                wide_limit: 2,
+                max_intermediate_retained_bytes: 512,
+                max_result_dto_estimated_bytes: 1_048_576,
+                ..HarvestBudgets::default()
+            },
+            ..HarvestRequest::default()
+        },
+    )
+    .expect_err("HarvestCollector must reject excess intermediate retained bytes before final DTO");
+    assert!(matches!(
+        err,
+        HarvestError::BudgetExceeded {
+            resource: "max_intermediate_retained_bytes",
+            limit: 512,
+            ..
+        }
+    ));
+
+    // 3. Raising intermediate budget lets Collector finish and truncate to wide_limit=2 cleanly;
+    //    separately constraining max_result_dto_estimated_bytes catches final DTO bytes.
+    let ok = harvest_with_handle(
+        &handle,
+        &HarvestRequest {
+            short_names: vec!["shared_sym".into()],
+            budgets: HarvestBudgets {
+                wide_limit: 2,
+                max_intermediate_retained_bytes: 65_536,
+                max_result_dto_estimated_bytes: 1_048_576,
+                ..HarvestBudgets::default()
+            },
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("sufficient intermediate budget succeeds");
+    assert_eq!(ok.candidates.len(), 2);
+    assert_eq!(ok.diagnostics.truncated_count, 8);
+
+    let dto_err = harvest_with_handle(
+        &handle,
+        &HarvestRequest {
+            short_names: vec!["shared_sym".into()],
+            budgets: HarvestBudgets {
+                wide_limit: 2,
+                max_intermediate_retained_bytes: 65_536,
+                max_result_dto_estimated_bytes: 400,
+                ..HarvestBudgets::default()
+            },
+            ..HarvestRequest::default()
+        },
+    )
+    .expect_err("tight final DTO budget fails separately");
+    assert!(matches!(
+        dto_err,
+        HarvestError::BudgetExceeded {
+            resource: "max_result_dto_estimated_bytes",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn l2_final_rc03_unverified_external_composed_attribution_honesty() {
+    struct LexicalExternalView {
+        gen_id: String,
+        files: Vec<String>,
+        nodes: Vec<GraphNodeRef>,
+    }
+    impl GraphIndexView for LexicalExternalView {
+        fn generation_id(&self) -> &str { &self.gen_id }
+        fn source_revision(&self) -> Option<&str> { None }
+        fn node_count(&self) -> usize { self.nodes.len() }
+        fn edge_count(&self) -> usize { 0 }
+        fn lookup_symbol(&self, ck: &str) -> Option<GraphNodeRef> {
+            self.nodes.iter().find(|n| n.canonical_key == ck).cloned()
+        }
+        fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef> {
+            let Some(fid) = self.files.iter().position(|f| f == rel_path) else {
+                return Vec::new();
+            };
+            self.nodes.iter().filter(|n| n.file_id.0 as usize == fid).cloned().collect()
+        }
+        fn incoming_edges(&self, _: NodeId) -> Vec<GraphEdgeRef> { Vec::new() }
+        fn outgoing_edges(&self, _: NodeId) -> Vec<GraphEdgeRef> { Vec::new() }
+        fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
+            let mut hits = Vec::new();
+            for n in &self.nodes {
+                if terms.iter().any(|t| n.name.contains(t) || n.canonical_key.contains(t)) {
+                    hits.push(SearchHit {
+                        node_id: n.id,
+                        score: 2.5,
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            hits
+        }
+        fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {
+            if self.files.iter().any(|f| f == rel_path) {
+                Some(cap_py("ok", 0))
+            } else {
+                None
+            }
+        }
+        fn capabilities(&self) -> GraphViewCapabilities {
+            GraphViewCapabilities {
+                node_by_id: CapabilitySupport::Supported,
+                file_enumeration: CapabilitySupport::Supported,
+                short_name_lookup: CapabilitySupport::Supported,
+                prefix_lookup: CapabilitySupport::Supported,
+                ast_fp_prefilter: CapabilitySupport::Unsupported,
+                unresolved_items: CapabilitySupport::Unsupported,
+                communities: CapabilitySupport::Unsupported,
+                source_revision: CapabilitySupport::Unsupported,
+            }
+        }
+        fn file_count(&self) -> usize { self.files.len() }
+        fn file_path(&self, file_id: FileId) -> Option<String> {
+            self.files.get(file_id.0 as usize).cloned()
+        }
+        fn files(&self) -> Vec<String> { self.files.clone() }
+        fn files_with_prefix(&self, p: &str, l: usize) -> Vec<String> {
+            self.files.iter().filter(|f| f.starts_with(p)).take(l).cloned().collect()
+        }
+        fn node_by_id(&self, node: NodeId) -> Option<GraphNodeRef> {
+            self.nodes.get(node.0 as usize).cloned()
+        }
+        fn lookup_symbols_by_name(&self, name: &str, l: usize) -> Vec<GraphNodeRef> {
+            self.nodes.iter().filter(|n| n.name == name).take(l).cloned().collect()
+        }
+        fn lookup_symbols_by_prefix(&self, pfx: &str, l: usize) -> Vec<GraphNodeRef> {
+            self.nodes.iter().filter(|n| n.name.starts_with(pfx)).take(l).cloned().collect()
+        }
+    }
+
+    let ext_base = LexicalExternalView {
+        gen_id: "ext-base-1".into(),
+        files: vec!["pkg/base_only.py".into(), "pkg/will_shadow.py".into()],
+        nodes: vec![
+            GraphNodeRef {
+                id: NodeId(0),
+                file_id: FileId(0),
+                canonical_key: "pkg/base_only.py::shared_hit#function".into(),
+                name: "shared_hit".into(),
+                kind: "function".into(),
+                start_line: 1,
+                end_line: 3,
+            },
+            GraphNodeRef {
+                id: NodeId(1),
+                file_id: FileId(1),
+                canonical_key: "pkg/will_shadow.py::old_fn#function".into(),
+                name: "old_fn".into(),
+                kind: "function".into(),
+                start_line: 1,
+                end_line: 3,
+            },
+        ],
+    };
+    let ext_delta = LexicalExternalView {
+        gen_id: "ext-delta-1".into(),
+        files: vec!["pkg/delta_local.py".into()],
+        nodes: vec![GraphNodeRef {
+            id: NodeId(0),
+            file_id: FileId(0),
+            canonical_key: "pkg/delta_local.py::shared_hit#function".into(),
+            name: "shared_hit".into(),
+            kind: "function".into(),
+            start_line: 1,
+            end_line: 3,
+        }],
+    };
+    let ext_composed = BasePlusDeltaView::from_views(
+        ext_base,
+        ext_delta,
+        BTreeSet::from(["pkg/will_shadow.py".to_string(), "pkg/delta_local.py".to_string()]),
+        BTreeSet::new(),
+        "aa".repeat(16),
+        1,
+        1,
+    )
+    .expect("ext composed");
+    assert!(!ext_composed.is_native_csr_backed());
+
+    let ext_handle = HarvestViewHandle::for_composed_view(&ext_composed);
+    assert_eq!(
+        ext_handle.summary().authority,
+        HarvestProvenanceAuthority::UnverifiedExternalView
+    );
+    assert!(ext_handle.summary().admitted_delta_paths.is_empty());
+
+    let ext_res = harvest_with_handle(
+        &ext_handle,
+        &HarvestRequest {
+            query: "shared_hit".into(),
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("unverified external lexical harvest");
+    assert_eq!(ext_res.candidates.len(), 2);
+    for c in &ext_res.candidates {
+        assert_eq!(c.source, CandidateSource::UnverifiedExternal);
+        assert_ne!(c.source, CandidateSource::BaseSnapshot);
+        assert_eq!(c.best_channel, HarvestChannel::LexicalSearchUnverifiedExternal);
+        let sc = c.lexical_score.as_ref().expect("lexical score");
+        assert_eq!(sc.comparability, ScoreComparability::UnverifiedExternalScore);
+        assert_ne!(sc.comparability, ScoreComparability::BaseSnapshotBm25);
+    }
+
+    // Contrast against verified native BasePlusDeltaView keeping exact BaseSnapshot/DirtyDelta & BM25 attribution
+    let native_base = compile_owned_from_ir(
+        vec![make_summary("pkg/base_only.py", "pkg.base_only")],
+        vec![
+            make_ir_node("pkg/base_only.py::<module>#module", "pkg/base_only.py", "pkg.base_only", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+            make_ir_node("pkg/base_only.py::shared_hit#function", "pkg/base_only.py", "pkg.base_only", "shared_hit", "function", 2, 4, NodeIdentityKind::Symbol),
+        ],
+        vec![],
+        1,
+        1,
+    );
+    let native_delta = compile_owned_from_ir(
+        vec![make_summary("pkg/delta_local.py", "pkg.delta_local")],
+        vec![
+            make_ir_node("pkg/delta_local.py::<module>#module", "pkg/delta_local.py", "pkg.delta_local", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+            make_ir_node("pkg/delta_local.py::shared_hit#function", "pkg/delta_local.py", "pkg.delta_local", "shared_hit", "function", 2, 4, NodeIdentityKind::Symbol),
+        ],
+        vec![],
+        0,
+        0,
+    );
+    let native_comp = BasePlusDeltaView::from_owned_base(
+        native_base,
+        native_delta,
+        BTreeSet::from(["pkg/delta_local.py".to_string()]),
+        BTreeSet::new(),
+        "bb".repeat(16),
+        1,
+        1,
+    )
+    .expect("native comp");
+    let nat_res = harvest_with_handle(
+        &HarvestViewHandle::for_composed_view(&native_comp),
+        &HarvestRequest {
+            query: "shared_hit".into(),
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("native lexical harvest");
+    assert_eq!(nat_res.candidates.len(), 2);
+    let nat_by_path: BTreeMap<_, _> = nat_res.candidates.iter().map(|c| (c.rel_path.as_str(), c)).collect();
+    assert_eq!(nat_by_path["pkg/delta_local.py"].source, CandidateSource::DirtyDelta);
+    assert_eq!(
+        nat_by_path["pkg/delta_local.py"].lexical_score.as_ref().expect("sc").comparability,
+        ScoreComparability::DeltaOverlayBm25Local
+    );
+    assert_eq!(nat_by_path["pkg/base_only.py"].source, CandidateSource::BaseSnapshot);
+    assert_eq!(
+        nat_by_path["pkg/base_only.py"].lexical_score.as_ref().expect("sc").comparability,
+        ScoreComparability::BaseSnapshotBm25
+    );
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l2_final_rc01_session_harvest_owned_and_mmap_many_symbols_file_navigation() {
+    use repo_harness::{commit_all, init_git_repo, publish_live_snapshot, write_repo_files};
+    use std::fmt::Write as _;
+
+    let repo = TempDir::new().expect("repo");
+    let graphs = TempDir::new().expect("graphs");
+    init_git_repo(repo.path());
+
+    let mut many_py = String::new();
+    for i in 0..2000u32 {
+        let _ = writeln!(many_py, "def sym_{i:04}():\n    return {i}");
+    }
+    write_repo_files(
+        repo.path(),
+        &[
+            ("pkg/alpha_many.py", many_py.as_bytes()),
+            ("pkg/beta_small.py", b"def beta_old():\n    return 1\n"),
+        ],
+    );
+    commit_all(repo.path(), "2k base");
+    publish_live_snapshot(repo.path(), graphs.path(), 1);
+
+    // 1. Clean UsableFresh across Owned & Mmap
+    for mode in [OpenViewMode::Owned, OpenViewMode::Mmap] {
+        let sess = evaluate_freshness_and_open(
+            repo.path(),
+            graphs.path(),
+            &FreshnessPolicy {
+                open_mode: mode,
+                ..FreshnessPolicy::default()
+            },
+        );
+        let res = harvest_from_session(
+            &sess,
+            &HarvestRequest {
+                file_paths: vec!["pkg/alpha_many.py".into()],
+                path_prefixes: vec!["pkg/".into()],
+                ..HarvestRequest::default()
+            },
+        )
+        .expect("fresh 2k nav harvest");
+        assert_eq!(res.candidates.len(), 2);
+        assert_eq!(res.candidates[0].rel_path, "pkg/alpha_many.py");
+        assert_eq!(res.candidates[0].file_id, Some(FileId(0)));
+        assert_eq!(res.candidates[0].matched_symbols.len(), 1);
+        assert_eq!(
+            res.candidates[0].matched_symbols[0].canonical_key,
+            "pkg/alpha_many.py::sym_0000#function"
+        );
+    }
+
+    // 2. Dirty overlay modifying pkg/beta_small.py -> Owned & Mmap session harvest
+    write_repo_files(repo.path(), &[("pkg/beta_small.py", b"def beta_dirty():\n    return 2\n")]);
+    for mode in [OpenViewMode::Owned, OpenViewMode::Mmap] {
+        let sess = evaluate_freshness_and_open(
+            repo.path(),
+            graphs.path(),
+            &FreshnessPolicy {
+                open_mode: mode,
+                ..FreshnessPolicy::default()
+            },
+        );
+        let res = harvest_from_session(
+            &sess,
+            &HarvestRequest {
+                file_paths: vec!["pkg/alpha_many.py".into()],
+                path_prefixes: vec!["pkg/beta".into()],
+                ..HarvestRequest::default()
+            },
+        )
+        .expect("overlay 2k nav harvest");
+        assert_eq!(res.candidates.len(), 2);
+        assert_eq!(res.candidates[0].file_id, Some(FileId(2_147_483_648)));
+        assert_eq!(res.candidates[0].matched_symbols.len(), 1);
+        assert_eq!(
+            res.candidates[0].matched_symbols[0].canonical_key,
+            "pkg/alpha_many.py::sym_0000#function"
+        );
+        assert_eq!(res.candidates[1].rel_path, "pkg/beta_small.py");
+        assert_eq!(res.candidates[1].file_id, Some(FileId(1_073_741_824)));
+        assert_eq!(res.candidates[1].source, CandidateSource::DirtyDelta);
+    }
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l2_final_rc02_stage0_pre_clone_budget_rejection_mod_add_rename() {
+    use jev_graph::OverlayBudgets;
+    use jev_locate::StaleReason;
+    use repo_harness::{commit_all, git, init_git_repo, publish_live_snapshot, write_repo_files};
+
+    let init_repo_with = |files: &[(&str, &[u8])]| {
+        let r = TempDir::new().expect("r");
+        let g = TempDir::new().expect("g");
+        init_git_repo(r.path());
+        write_repo_files(r.path(), files);
+        commit_all(r.path(), "init");
+        publish_live_snapshot(r.path(), g.path(), 1);
+        (r, g)
+    };
+
+    // 1. Modified file > max_single_file_bytes rejected BEFORE cloning into DirtyFileChange::Modified
+    {
+        let (r, g) = init_repo_with(&[("a.py", b"def a():\n    return 1\n")]);
+        let big = format!("# {}\ndef big_mod():\n    return 1\n", "x".repeat(600));
+        write_repo_files(r.path(), &[("a.py", big.as_bytes())]);
+        let s = evaluate_freshness_and_open(
+            r.path(),
+            g.path(),
+            &FreshnessPolicy {
+                overlay_budgets: OverlayBudgets {
+                    max_single_file_bytes: 256,
+                    ..OverlayBudgets::default()
+                },
+                ..FreshnessPolicy::default()
+            },
+        );
+        assert!(matches!(
+            s.state,
+            GraphFreshnessState::Stale(StaleReason::DirtyDeltaExceedsOverlayBound { ref detail, .. })
+            if detail == "max_single_file_bytes"
+        ));
+    }
+
+    // 2. Added files aggregate > max_aggregate_delta_source_bytes rejected BEFORE cloning
+    {
+        let (r, g) = init_repo_with(&[("base.py", b"def b():\n    return 0\n")]);
+        let p1 = format!("# {}\ndef add1():\n    return 1\n", "a".repeat(200));
+        let p2 = format!("# {}\ndef add2():\n    return 2\n", "b".repeat(200));
+        write_repo_files(r.path(), &[("add1.py", p1.as_bytes()), ("add2.py", p2.as_bytes())]);
+        let s = evaluate_freshness_and_open(
+            r.path(),
+            g.path(),
+            &FreshnessPolicy {
+                overlay_budgets: OverlayBudgets {
+                    max_single_file_bytes: 512,
+                    max_aggregate_delta_source_bytes: 300,
+                    ..OverlayBudgets::default()
+                },
+                ..FreshnessPolicy::default()
+            },
+        );
+        assert!(matches!(
+            s.state,
+            GraphFreshnessState::Stale(StaleReason::DirtyDeltaExceedsOverlayBound { ref detail, .. })
+            if detail == "max_aggregate_delta_source_bytes"
+        ));
+    }
+
+    // 3. Rename target > max_single_file_bytes rejected BEFORE cloning
+    {
+        let (r, g) = init_repo_with(&[("old_mod.py", b"def old_fn():\n    return 1\n")]);
+        git(r.path(), &["mv", "old_mod.py", "new_mod.py"]);
+        let big_ren = format!("# {}\ndef new_fn():\n    return 2\n", "r".repeat(600));
+        write_repo_files(r.path(), &[("new_mod.py", big_ren.as_bytes())]);
+        let s = evaluate_freshness_and_open(
+            r.path(),
+            g.path(),
+            &FreshnessPolicy {
+                overlay_budgets: OverlayBudgets {
+                    max_single_file_bytes: 256,
+                    ..OverlayBudgets::default()
+                },
+                ..FreshnessPolicy::default()
+            },
+        );
+        assert!(matches!(
+            s.state,
+            GraphFreshnessState::Stale(StaleReason::DirtyDeltaExceedsOverlayBound { ref detail, .. })
+            if detail == "max_single_file_bytes"
+        ));
+    }
+
+    // 4. Rename + extra upsert > max_overlay_files rejected BEFORE cloning
+    {
+        let (r, g) = init_repo_with(&[
+            ("r_old.py", b"def r_old():\n    return 1\n"),
+            ("keep.py", b"def keep():\n    return 2\n"),
+        ]);
+        git(r.path(), &["mv", "r_old.py", "r_new.py"]);
+        write_repo_files(r.path(), &[("keep.py", b"def keep2():\n    return 3\n")]);
+        let s = evaluate_freshness_and_open(
+            r.path(),
+            g.path(),
+            &FreshnessPolicy {
+                overlay_budgets: OverlayBudgets {
+                    max_overlay_files: 1,
+                    ..OverlayBudgets::default()
+                },
+                ..FreshnessPolicy::default()
+            },
+        );
+        assert!(matches!(
+            s.state,
+            GraphFreshnessState::Stale(StaleReason::DirtyDeltaExceedsOverlayBound { ref detail, .. })
+            if detail == "max_overlay_files"
+        ));
+    }
 }

@@ -28,6 +28,8 @@ pub const DEFAULT_MAX_UNIQUE_FILES_CONSIDERED: usize = 512;
 pub const HARD_MAX_UNIQUE_FILES_CONSIDERED: usize = 2_048;
 pub const DEFAULT_MAX_SYMBOLS_PER_CANDIDATE: usize = 16;
 pub const HARD_MAX_SYMBOLS_PER_CANDIDATE: usize = 64;
+pub const DEFAULT_MAX_INTERMEDIATE_RETAINED_BYTES: usize = 2 * 1024 * 1024;
+pub const HARD_MAX_INTERMEDIATE_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 pub const HARD_MAX_WIDE_LIMIT: usize = 256;
 pub const DEFAULT_MAX_RESULT_DTO_BYTES: usize = 1024 * 1024;
 pub const HARD_MAX_RESULT_DTO_BYTES: usize = 4 * 1024 * 1024;
@@ -50,6 +52,7 @@ pub struct HarvestBudgets {
     pub per_channel_raw_limit: usize,
     pub max_unique_files_considered: usize,
     pub max_symbols_per_candidate: usize,
+    pub max_intermediate_retained_bytes: usize,
     pub wide_limit: usize,
     pub max_result_dto_estimated_bytes: usize,
 }
@@ -65,6 +68,7 @@ impl Default for HarvestBudgets {
             per_channel_raw_limit: DEFAULT_PER_CHANNEL_RAW_LIMIT,
             max_unique_files_considered: DEFAULT_MAX_UNIQUE_FILES_CONSIDERED,
             max_symbols_per_candidate: DEFAULT_MAX_SYMBOLS_PER_CANDIDATE,
+            max_intermediate_retained_bytes: DEFAULT_MAX_INTERMEDIATE_RETAINED_BYTES,
             wide_limit: DEFAULT_WIDE_LIMIT,
             max_result_dto_estimated_bytes: DEFAULT_MAX_RESULT_DTO_BYTES,
         }
@@ -72,7 +76,7 @@ impl Default for HarvestBudgets {
 }
 
 impl HarvestBudgets {
-    /// Enforce non-bypassable hard upper ceilings before Stage 1 input normalization (`S03`).
+    /// Enforce non-bypassable hard upper ceilings before Stage 1 input normalization (`S03` / `RC-FINAL-02`).
     pub fn validate(&self) -> Result<(), HarvestError> {
         let checks = [
             ("max_query_bytes", self.max_query_bytes, HARD_MAX_QUERY_BYTES),
@@ -106,6 +110,11 @@ impl HarvestBudgets {
                 "max_symbols_per_candidate",
                 self.max_symbols_per_candidate,
                 HARD_MAX_SYMBOLS_PER_CANDIDATE,
+            ),
+            (
+                "max_intermediate_retained_bytes",
+                self.max_intermediate_retained_bytes,
+                HARD_MAX_INTERMEDIATE_RETAINED_BYTES,
             ),
             ("wide_limit", self.wide_limit, HARD_MAX_WIDE_LIMIT),
             (
@@ -151,6 +160,7 @@ pub enum HarvestChannel {
     PathPrefix = 4,
     LexicalSearchDelta = 5,
     LexicalSearchBase = 6,
+    LexicalSearchUnverifiedExternal = 7,
 }
 
 impl HarvestChannel {
@@ -167,6 +177,7 @@ impl HarvestChannel {
             Self::PathPrefix => "path_prefix",
             Self::LexicalSearchDelta => "lexical_search_delta",
             Self::LexicalSearchBase => "lexical_search_base",
+            Self::LexicalSearchUnverifiedExternal => "lexical_search_unverified_external",
         }
     }
 }
@@ -176,6 +187,7 @@ impl HarvestChannel {
 pub enum CandidateSource {
     BaseSnapshot,
     DirtyDelta,
+    UnverifiedExternal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +195,7 @@ pub enum CandidateSource {
 pub enum ScoreComparability {
     BaseSnapshotBm25,
     DeltaOverlayBm25Local,
+    UnverifiedExternalScore,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -465,6 +478,7 @@ pub fn harvest_with_handle(
 
     let delta_paths = &prov.admitted_delta_paths;
     let shadowed_paths = &prov.shadowed_base_paths;
+    let is_unverified_ext = prov.authority == HarvestProvenanceAuthority::UnverifiedExternalView;
 
     struct HarvestCollector<'a> {
         view: &'a dyn GraphIndexView,
@@ -472,9 +486,11 @@ pub fn harvest_with_handle(
         scope_prefix: &'a Option<String>,
         delta_paths: &'a BTreeSet<String>,
         shadowed_paths: &'a BTreeSet<String>,
+        is_unverified_external: bool,
         by_file: BTreeMap<String, FileAccumulator>,
         channel_counts: BTreeMap<String, usize>,
         total_raw_matches: usize,
+        retained_bytes: usize,
         upstream_channel_saturated: bool,
     }
 
@@ -489,6 +505,23 @@ pub fn harvest_with_handle(
             rel_path.starts_with(scope)
         }
 
+        fn sym_retained_bytes(n: &GraphNodeRef) -> usize {
+            n.canonical_key.len() + n.name.len() + n.kind.len() + 64
+        }
+
+        fn account_retained_bytes(&mut self, add_bytes: usize) -> Result<(), HarvestError> {
+            let next = self.retained_bytes.saturating_add(add_bytes);
+            if next > self.budgets.max_intermediate_retained_bytes {
+                return Err(HarvestError::BudgetExceeded {
+                    resource: "max_intermediate_retained_bytes",
+                    actual: next,
+                    limit: self.budgets.max_intermediate_retained_bytes,
+                });
+            }
+            self.retained_bytes = next;
+            Ok(())
+        }
+
         fn record_hit(
             &mut self,
             rel_path: String,
@@ -496,79 +529,148 @@ pub fn harvest_with_handle(
             channel: HarvestChannel,
             sym: Option<GraphNodeRef>,
             lex_score: Option<f32>,
-        ) {
+        ) -> Result<(), HarvestError> {
             if !self.in_scope(&rel_path) {
-                return;
+                return Ok(());
             }
             // Reject dead/deleted paths from appearing in Stage 1 results
             if self.shadowed_paths.contains(&rel_path) && !self.delta_paths.contains(&rel_path) {
-                return;
+                return Ok(());
             }
             self.total_raw_matches += 1;
-            *self
-                .channel_counts
-                .entry(channel.as_str().to_string())
-                .or_insert(0) += 1;
+            let ch_key = channel.as_str();
+            let ch_new_key = if self.channel_counts.contains_key(ch_key) {
+                0
+            } else {
+                ch_key.len() + 16
+            };
+            if ch_new_key > 0 {
+                self.account_retained_bytes(ch_new_key)?;
+            }
+            *self.channel_counts.entry(ch_key.to_string()).or_insert(0) += 1;
 
-            if !self.by_file.contains_key(&rel_path)
-                && self.by_file.len() >= self.budgets.max_unique_files_considered
-            {
-                self.upstream_channel_saturated = true;
-                return;
+            if let Some(acc) = self.by_file.get_mut(&rel_path) {
+                if acc.file_id.is_none() {
+                    acc.file_id = file_id;
+                }
+                acc.channels.insert(channel);
+
+                if let Some(n) = sym {
+                    if !acc.symbols_by_ck.contains_key(&n.canonical_key)
+                        && acc.symbols_by_ck.len() < self.budgets.max_symbols_per_candidate
+                    {
+                        let sym_bytes = Self::sym_retained_bytes(&n);
+                        let next_bytes = self.retained_bytes.saturating_add(sym_bytes);
+                        if next_bytes > self.budgets.max_intermediate_retained_bytes {
+                            return Err(HarvestError::BudgetExceeded {
+                                resource: "max_intermediate_retained_bytes",
+                                actual: next_bytes,
+                                limit: self.budgets.max_intermediate_retained_bytes,
+                            });
+                        }
+                        self.retained_bytes = next_bytes;
+                        let ast_fp = self.view.node_ast_fp(n.id);
+                        acc.symbols_by_ck.insert(
+                            n.canonical_key.clone(),
+                            MatchedSymbol {
+                                node_id: n.id,
+                                canonical_key: n.canonical_key,
+                                name: n.name,
+                                kind: n.kind,
+                                start_line: n.start_line,
+                                end_line: n.end_line,
+                                ast_fp,
+                            },
+                        );
+                    }
+                }
+
+                if let Some(sc) = lex_score {
+                    let comp = if self.is_unverified_external {
+                        ScoreComparability::UnverifiedExternalScore
+                    } else {
+                        match acc.source {
+                            CandidateSource::DirtyDelta => ScoreComparability::DeltaOverlayBm25Local,
+                            CandidateSource::BaseSnapshot => ScoreComparability::BaseSnapshotBm25,
+                            CandidateSource::UnverifiedExternal => {
+                                ScoreComparability::UnverifiedExternalScore
+                            }
+                        }
+                    };
+                    acc.lexical_score = Some(LexicalScoreRecord {
+                        score: sc,
+                        comparability: comp,
+                    });
+                }
+                return Ok(());
             }
 
-            let source = if self.delta_paths.contains(&rel_path) {
+            if self.by_file.len() >= self.budgets.max_unique_files_considered {
+                self.upstream_channel_saturated = true;
+                return Ok(());
+            }
+
+            let source = if self.is_unverified_external {
+                CandidateSource::UnverifiedExternal
+            } else if self.delta_paths.contains(&rel_path) {
                 CandidateSource::DirtyDelta
             } else {
                 CandidateSource::BaseSnapshot
             };
 
-            let acc = self
-                .by_file
-                .entry(rel_path.clone())
-                .or_insert_with(|| FileAccumulator {
+            let sym_if_admitted = sym.filter(|_| self.budgets.max_symbols_per_candidate > 0);
+            let sym_bytes = sym_if_admitted.as_ref().map_or(0, Self::sym_retained_bytes);
+            let entry_bytes = rel_path.len() + 128 + sym_bytes;
+            self.account_retained_bytes(entry_bytes)?;
+
+            let mut channels = BTreeSet::new();
+            channels.insert(channel);
+            let mut symbols_by_ck = BTreeMap::new();
+            if let Some(n) = sym_if_admitted {
+                let ast_fp = self.view.node_ast_fp(n.id);
+                symbols_by_ck.insert(
+                    n.canonical_key.clone(),
+                    MatchedSymbol {
+                        node_id: n.id,
+                        canonical_key: n.canonical_key,
+                        name: n.name,
+                        kind: n.kind,
+                        start_line: n.start_line,
+                        end_line: n.end_line,
+                        ast_fp,
+                    },
+                );
+            }
+            let lexical_score = lex_score.map(|sc| {
+                let comp = if self.is_unverified_external {
+                    ScoreComparability::UnverifiedExternalScore
+                } else {
+                    match source {
+                        CandidateSource::DirtyDelta => ScoreComparability::DeltaOverlayBm25Local,
+                        CandidateSource::BaseSnapshot => ScoreComparability::BaseSnapshotBm25,
+                        CandidateSource::UnverifiedExternal => {
+                            ScoreComparability::UnverifiedExternalScore
+                        }
+                    }
+                };
+                LexicalScoreRecord {
+                    score: sc,
+                    comparability: comp,
+                }
+            });
+
+            self.by_file.insert(
+                rel_path.clone(),
+                FileAccumulator {
                     rel_path,
                     file_id,
                     source,
-                    channels: BTreeSet::new(),
-                    symbols_by_ck: BTreeMap::new(),
-                    lexical_score: None,
-                });
-            if acc.file_id.is_none() {
-                acc.file_id = file_id;
-            }
-            acc.channels.insert(channel);
-
-            if let Some(n) = sym {
-                if !acc.symbols_by_ck.contains_key(&n.canonical_key)
-                    && acc.symbols_by_ck.len() < self.budgets.max_symbols_per_candidate
-                {
-                    let ast_fp = self.view.node_ast_fp(n.id);
-                    acc.symbols_by_ck.insert(
-                        n.canonical_key.clone(),
-                        MatchedSymbol {
-                            node_id: n.id,
-                            canonical_key: n.canonical_key,
-                            name: n.name,
-                            kind: n.kind,
-                            start_line: n.start_line,
-                            end_line: n.end_line,
-                            ast_fp,
-                        },
-                    );
-                }
-            }
-
-            if let Some(sc) = lex_score {
-                let comp = match source {
-                    CandidateSource::DirtyDelta => ScoreComparability::DeltaOverlayBm25Local,
-                    CandidateSource::BaseSnapshot => ScoreComparability::BaseSnapshotBm25,
-                };
-                acc.lexical_score = Some(LexicalScoreRecord {
-                    score: sc,
-                    comparability: comp,
-                });
-            }
+                    channels,
+                    symbols_by_ck,
+                    lexical_score,
+                },
+            );
+            Ok(())
         }
     }
 
@@ -579,9 +681,11 @@ pub fn harvest_with_handle(
         scope_prefix: &scope_norm,
         delta_paths,
         shadowed_paths,
+        is_unverified_external: is_unverified_ext,
         by_file: BTreeMap::new(),
         channel_counts: BTreeMap::new(),
         total_raw_matches: 0,
+        retained_bytes: 0,
         upstream_channel_saturated: false,
     };
 
@@ -594,17 +698,16 @@ pub fn harvest_with_handle(
                     n.canonical_key, n.file_id.0
                 ))
             })?;
-            collector.record_hit(rp, Some(n.file_id), HarvestChannel::CanonicalKey, Some(n), None);
+            collector.record_hit(rp, Some(n.file_id), HarvestChannel::CanonicalKey, Some(n), None)?;
         }
     }
 
-    // Channel 1: FilePath
+    // Channel 1: FilePath (`RC-FINAL-01`: bounded navigation without symbols_in_file DTO allocation)
     for fp in &file_paths {
-        if view.file_capability(fp).is_some() || !view.symbols_in_file(fp).is_empty() {
-            let syms = view.symbols_in_file(fp);
-            let fid = syms.first().map(|s| s.file_id);
-            let sym = syms.into_iter().find(|s| s.kind != "module");
-            collector.record_hit(fp.clone(), fid, HarvestChannel::FilePath, sym, None);
+        let fid = view.file_id(fp);
+        if fid.is_some() || view.file_capability(fp).is_some() {
+            let sym = view.representative_symbol_in_file(fp);
+            collector.record_hit(fp.clone(), fid, HarvestChannel::FilePath, sym, None)?;
         }
     }
 
@@ -627,7 +730,7 @@ pub fn harvest_with_handle(
                 HarvestChannel::ShortNameExact,
                 Some(n),
                 None,
-            );
+            )?;
         }
     }
 
@@ -650,23 +753,23 @@ pub fn harvest_with_handle(
                 HarvestChannel::ShortNamePrefix,
                 Some(n),
                 None,
-            );
+            )?;
         }
     }
 
-    // Channel 4: PathPrefix
+    // Channel 4: PathPrefix (`RC-FINAL-01`: bounded file_id lookup without symbols_in_file)
     for pfx in &path_prefixes {
         let hits = view.files_with_prefix(pfx, raw_cap);
         if raw_cap > 0 && hits.len() >= raw_cap {
             collector.upstream_channel_saturated = true;
         }
         for rp in hits {
-            let fid = view.symbols_in_file(&rp).first().map(|s| s.file_id);
-            collector.record_hit(rp, fid, HarvestChannel::PathPrefix, None, None);
+            let fid = view.file_id(&rp);
+            collector.record_hit(rp, fid, HarvestChannel::PathPrefix, None, None)?;
         }
     }
 
-    // Channels 5 & 6: LexicalSearch (Delta / Base)
+    // Channels 5, 6 & 7: LexicalSearch (Delta / Base / UnverifiedExternal)
     if !search_terms.is_empty() && raw_cap > 0 {
         let hits = view.search_terms(&search_terms, raw_cap);
         if hits.len() >= raw_cap {
@@ -685,12 +788,14 @@ pub fn harvest_with_handle(
                     n.id.0, n.file_id.0
                 ))
             })?;
-            let ch = if delta_paths.contains(&rp) {
+            let ch = if is_unverified_ext {
+                HarvestChannel::LexicalSearchUnverifiedExternal
+            } else if delta_paths.contains(&rp) {
                 HarvestChannel::LexicalSearchDelta
             } else {
                 HarvestChannel::LexicalSearchBase
             };
-            collector.record_hit(rp, Some(n.file_id), ch, None, Some(h.score));
+            collector.record_hit(rp, Some(n.file_id), ch, None, Some(h.score))?;
         }
     }
 
@@ -706,10 +811,51 @@ pub fn harvest_with_handle(
     let comm_names = view.community_names();
     let view_gen_id = view.generation_id();
     let view_source_rev = view.source_revision().map(str::to_string);
-    let comparability_note =
+    let comparability_note = if is_unverified_ext {
+        "UnverifiedExternalView attribution: external lexical scores carry UnverifiedExternalScore comparability and external candidates carry UnverifiedExternal source because backing dirty/base partitions are unverified."
+            .to_string()
+    } else {
         "Partitioned S1a retrieval: DeltaOverlayBm25Local scores (small delta corpus N) and BaseSnapshotBm25 scores (base corpus N) are incomparable and never compared across channels."
-            .to_string();
-    let mut candidates: Vec<HarvestCandidate> = Vec::new();
+            .to_string()
+    };
+
+    // 4-Level Deterministic Total Order strictly AFTER deduplication and BEFORE wide_limit truncation:
+    // 1. best_channel.tier() ASC
+    // 2. Within Tier 5/6/7 (LexicalSearchDelta / LexicalSearchBase / LexicalSearchUnverifiedExternal) ONLY: score DESC
+    // 3. channels.len() DESC
+    // 4. rel_path ASC (UTF-8 total tiebreak)
+    let mut ranked: Vec<FileAccumulator> = by_file.into_values().collect();
+    ranked.sort_by(|a, b| {
+        let a_best = *a.channels.first().expect("non-empty channel set");
+        let b_best = *b.channels.first().expect("non-empty channel set");
+        let t_cmp = a_best.tier().cmp(&b_best.tier());
+        if t_cmp != Ordering::Equal {
+            return t_cmp;
+        }
+        if matches!(
+            a_best,
+            HarvestChannel::LexicalSearchDelta
+                | HarvestChannel::LexicalSearchBase
+                | HarvestChannel::LexicalSearchUnverifiedExternal
+        ) {
+            let sa = a.lexical_score.as_ref().map(|s| s.score).unwrap_or(0.0);
+            let sb = b.lexical_score.as_ref().map(|s| s.score).unwrap_or(0.0);
+            let s_cmp = sb.total_cmp(&sa);
+            if s_cmp != Ordering::Equal {
+                return s_cmp;
+            }
+        }
+        b.channels
+            .len()
+            .cmp(&a.channels.len())
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let deduplicated_count = ranked.len();
+    ranked.truncate(budgets.wide_limit);
+    let truncated_count = deduplicated_count.saturating_sub(ranked.len());
+
+    let mut candidates: Vec<HarvestCandidate> = Vec::with_capacity(ranked.len());
     let mut est_bytes: usize = view_gen_id.len()
         + view_source_rev.as_ref().map_or(0, String::len)
         + comparability_note.len()
@@ -723,7 +869,7 @@ pub fn harvest_with_handle(
         });
     }
 
-    for acc in by_file.into_values() {
+    for acc in ranked {
         let channels: Vec<HarvestChannel> = acc.channels.into_iter().collect();
         let best_channel = *channels.first().expect("non-empty channel set");
         let matched_symbols: Vec<MatchedSymbol> = acc.symbols_by_ck.into_values().collect();
@@ -787,37 +933,6 @@ pub fn harvest_with_handle(
             community,
         });
     }
-
-    // 4-Level Deterministic Total Order strictly AFTER deduplication and BEFORE wide_limit truncation:
-    // 1. best_channel.tier() ASC
-    // 2. Within Tier 5 (LexicalSearchDelta) or Tier 6 (LexicalSearchBase) ONLY: score DESC
-    // 3. channels.len() DESC
-    // 4. rel_path ASC (UTF-8 total tiebreak)
-    candidates.sort_by(|a, b| {
-        let t_cmp = a.best_channel.tier().cmp(&b.best_channel.tier());
-        if t_cmp != Ordering::Equal {
-            return t_cmp;
-        }
-        if matches!(
-            a.best_channel,
-            HarvestChannel::LexicalSearchDelta | HarvestChannel::LexicalSearchBase
-        ) {
-            let sa = a.lexical_score.as_ref().map(|s| s.score).unwrap_or(0.0);
-            let sb = b.lexical_score.as_ref().map(|s| s.score).unwrap_or(0.0);
-            let s_cmp = sb.total_cmp(&sa);
-            if s_cmp != Ordering::Equal {
-                return s_cmp;
-            }
-        }
-        b.channels
-            .len()
-            .cmp(&a.channels.len())
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-    });
-
-    let deduplicated_count = candidates.len();
-    candidates.truncate(budgets.wide_limit);
-    let truncated_count = deduplicated_count.saturating_sub(candidates.len());
 
     Ok(HarvestResult {
         view_generation_id: view_gen_id.to_string(),

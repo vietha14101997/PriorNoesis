@@ -2013,52 +2013,144 @@ fn evaluate_dirty_overlay_inputs(
         ));
     }
 
-    // 3. Build DirtyChangeSet strictly from captured live_snap.sources (ZERO post-decision disk reads!)
-    let mut changes = Vec::new();
+    // 3. Two-phase dirty overlay admission strictly from captured live_snap.sources (`RC-FINAL-02`, ZERO post-decision disk reads):
+    // Phase 3a validates op counts, per-file sizes, and aggregate bytes on borrowed `&[u8]` slices BEFORE cloning any `Vec<u8>`.
+    enum PlannedDirtyOp<'a> {
+        Renamed { old_rel: &'a str, new_rel: &'a str, new_bytes: &'a [u8] },
+        Modified { rel: &'a str, new_bytes: &'a [u8] },
+        Added { rel: &'a str, new_bytes: &'a [u8] },
+        Deleted { rel: &'a str },
+    }
+
+    struct BorrowedDirtyPlanner<'a> {
+        budgets: &'a OverlayBudgets,
+        op_paths: BTreeSet<&'a str>,
+        upsert_count: usize,
+        agg_bytes: usize,
+    }
+
+    impl<'a> BorrowedDirtyPlanner<'a> {
+        fn record_upsert(&mut self, rel: &'a str, bytes: &'a [u8]) -> Result<(), GraphFreshnessState> {
+            if bytes.len() > self.budgets.max_single_file_bytes {
+                return Err(GraphFreshnessState::Stale(
+                    StaleReason::DirtyDeltaExceedsOverlayBound {
+                        actual: bytes.len(),
+                        limit: self.budgets.max_single_file_bytes,
+                        detail: "max_single_file_bytes".to_string(),
+                    },
+                ));
+            }
+            self.op_paths.insert(rel);
+            if self.op_paths.len() > self.budgets.max_dirty_ops {
+                return Err(GraphFreshnessState::Stale(
+                    StaleReason::DirtyDeltaExceedsOverlayBound {
+                        actual: self.op_paths.len(),
+                        limit: self.budgets.max_dirty_ops,
+                        detail: "max_dirty_ops".to_string(),
+                    },
+                ));
+            }
+            self.upsert_count = self.upsert_count.saturating_add(1);
+            if self.upsert_count > self.budgets.max_overlay_files
+                || self.op_paths.len() > self.budgets.max_overlay_files * 2
+            {
+                return Err(GraphFreshnessState::Stale(
+                    StaleReason::DirtyDeltaExceedsOverlayBound {
+                        actual: self.upsert_count.max(self.op_paths.len()),
+                        limit: self.budgets.max_overlay_files,
+                        detail: "max_overlay_files".to_string(),
+                    },
+                ));
+            }
+            self.agg_bytes = self.agg_bytes.saturating_add(bytes.len());
+            if self.agg_bytes > self.budgets.max_aggregate_delta_source_bytes {
+                return Err(GraphFreshnessState::Stale(
+                    StaleReason::DirtyDeltaExceedsOverlayBound {
+                        actual: self.agg_bytes,
+                        limit: self.budgets.max_aggregate_delta_source_bytes,
+                        detail: "max_aggregate_delta_source_bytes".to_string(),
+                    },
+                ));
+            }
+            Ok(())
+        }
+
+        fn record_delete(&mut self, rel: &'a str) -> Result<(), GraphFreshnessState> {
+            self.op_paths.insert(rel);
+            if self.op_paths.len() > self.budgets.max_dirty_ops {
+                return Err(GraphFreshnessState::Stale(
+                    StaleReason::DirtyDeltaExceedsOverlayBound {
+                        actual: self.op_paths.len(),
+                        limit: self.budgets.max_dirty_ops,
+                        detail: "max_dirty_ops".to_string(),
+                    },
+                ));
+            }
+            if self.op_paths.len() > self.budgets.max_overlay_files * 2 {
+                return Err(GraphFreshnessState::Stale(
+                    StaleReason::DirtyDeltaExceedsOverlayBound {
+                        actual: self.op_paths.len(),
+                        limit: self.budgets.max_overlay_files,
+                        detail: "max_overlay_files".to_string(),
+                    },
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let mut planned: Vec<PlannedDirtyOp<'_>> = Vec::new();
+    let mut planner = BorrowedDirtyPlanner {
+        budgets: &policy.overlay_budgets,
+        op_paths: BTreeSet::new(),
+        upsert_count: 0,
+        agg_bytes: 0,
+    };
     let mut admitted_delta_paths = BTreeSet::new();
     let mut unsupported_or_rejected = BTreeSet::new();
     let mut handled_rename_olds = BTreeSet::new();
 
     for (new_p, old_p) in &rename_pairs {
-        handled_rename_olds.insert(old_p.clone());
+        handled_rename_olds.insert(old_p.as_str());
         match live_snap.sources.get(new_p) {
             Some(bytes) if std::str::from_utf8(bytes).is_ok() => {
+                planner.record_delete(old_p.as_str())?;
+                planner.record_upsert(new_p.as_str(), bytes.as_slice())?;
                 admitted_delta_paths.insert(new_p.clone());
-                changes.push(DirtyFileChange::Renamed {
-                    old_rel_path: old_p.clone(),
-                    new_rel_path: new_p.clone(),
-                    new_bytes: bytes.clone(),
+                planned.push(PlannedDirtyOp::Renamed {
+                    old_rel: old_p.as_str(),
+                    new_rel: new_p.as_str(),
+                    new_bytes: bytes.as_slice(),
                 });
             }
             _ => {
                 unsupported_or_rejected.insert(new_p.clone());
-                changes.push(DirtyFileChange::Deleted {
-                    rel_path: old_p.clone(),
-                });
-                changes.push(DirtyFileChange::Deleted {
-                    rel_path: new_p.clone(),
-                });
+                planner.record_delete(old_p.as_str())?;
+                planner.record_delete(new_p.as_str())?;
+                planned.push(PlannedDirtyOp::Deleted { rel: old_p.as_str() });
+                planned.push(PlannedDirtyOp::Deleted { rel: new_p.as_str() });
             }
         }
     }
 
     for p in &dirty_paths {
-        if handled_rename_olds.contains(p) || rename_pairs.contains_key(p) {
+        if handled_rename_olds.contains(p.as_str()) || rename_pairs.contains_key(p) {
             continue;
         }
         let in_head = head_meta.contains_key(p);
         match live_snap.sources.get(p) {
             Some(bytes) if std::str::from_utf8(bytes).is_ok() => {
+                planner.record_upsert(p.as_str(), bytes.as_slice())?;
                 admitted_delta_paths.insert(p.clone());
                 if in_head {
-                    changes.push(DirtyFileChange::Modified {
-                        rel_path: p.clone(),
-                        new_bytes: bytes.clone(),
+                    planned.push(PlannedDirtyOp::Modified {
+                        rel: p.as_str(),
+                        new_bytes: bytes.as_slice(),
                     });
                 } else {
-                    changes.push(DirtyFileChange::Added {
-                        rel_path: p.clone(),
-                        new_bytes: bytes.clone(),
+                    planned.push(PlannedDirtyOp::Added {
+                        rel: p.as_str(),
+                        new_bytes: bytes.as_slice(),
                     });
                 }
             }
@@ -2068,9 +2160,37 @@ fn evaluate_dirty_overlay_inputs(
                     unsupported_or_rejected.insert(p.clone());
                 }
                 if in_head {
-                    changes.push(DirtyFileChange::Deleted { rel_path: p.clone() });
+                    planner.record_delete(p.as_str())?;
+                    planned.push(PlannedDirtyOp::Deleted { rel: p.as_str() });
                 }
             }
+        }
+    }
+
+    // Phase 3b: Budget checks passed on borrowed slices; now allocate DirtyFileChange buffers.
+    let mut changes = Vec::with_capacity(planned.len());
+    for op in planned {
+        match op {
+            PlannedDirtyOp::Renamed {
+                old_rel,
+                new_rel,
+                new_bytes,
+            } => changes.push(DirtyFileChange::Renamed {
+                old_rel_path: old_rel.to_string(),
+                new_rel_path: new_rel.to_string(),
+                new_bytes: new_bytes.to_vec(),
+            }),
+            PlannedDirtyOp::Modified { rel, new_bytes } => changes.push(DirtyFileChange::Modified {
+                rel_path: rel.to_string(),
+                new_bytes: new_bytes.to_vec(),
+            }),
+            PlannedDirtyOp::Added { rel, new_bytes } => changes.push(DirtyFileChange::Added {
+                rel_path: rel.to_string(),
+                new_bytes: new_bytes.to_vec(),
+            }),
+            PlannedDirtyOp::Deleted { rel } => changes.push(DirtyFileChange::Deleted {
+                rel_path: rel.to_string(),
+            }),
         }
     }
 

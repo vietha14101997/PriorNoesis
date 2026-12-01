@@ -2643,6 +2643,70 @@ pub(crate) fn archived_symbols_in_file(
         .collect()
 }
 
+fn canonical_key_is_module_kind(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((rel_path, rest)) = trimmed.split_once("::") else {
+        return false;
+    };
+    if rel_path.is_empty()
+        || rel_path.chars().any(char::is_control)
+        || rest.contains("::")
+    {
+        return false;
+    }
+    let mut hash_parts = rest.split('#');
+    let Some(sym_part) = hash_parts.next() else {
+        return false;
+    };
+    let Some(kind) = hash_parts.next() else {
+        return false;
+    };
+    let sig_hash_opt = hash_parts.next();
+    if hash_parts.next().is_some()
+        || sym_part.is_empty()
+        || kind.is_empty()
+        || sym_part.chars().any(char::is_whitespace)
+        || kind.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if let Some(sh) = sig_hash_opt {
+        if sh.is_empty() || sh.chars().any(char::is_whitespace) {
+            return false;
+        }
+    }
+    kind == "module"
+}
+
+pub(crate) fn archived_file_id(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> Option<FileId> {
+    archived_find_file_id(archived, rel_path).map(|fid| FileId(fid as u32))
+}
+
+pub(crate) fn archived_representative_symbol_in_file(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> Option<GraphNodeRef> {
+    let fid = archived_find_file_id(archived, rel_path)?;
+    let f = &archived.files[fid];
+    let ns = f.node_range.0.to_native();
+    let ne = f.node_range.1.to_native();
+    for nid in ns..ne {
+        let n = &archived.nodes[nid as usize];
+        let ck = archived_arena_str(
+            archived,
+            n.canonical_key_off.to_native(),
+            n.canonical_key_len.to_native(),
+        );
+        if !canonical_key_is_module_kind(ck) {
+            return Some(archived_node_ref(archived, nid));
+        }
+    }
+    None
+}
+
 pub(crate) fn archived_outgoing_edges(
     archived: &ArchivedCsrGraphSnapshot,
     node: NodeId,
@@ -3190,6 +3254,14 @@ impl GraphIndexView for OwnedCsrView {
 
     fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef> {
         archived_symbols_in_file(self.archived(), rel_path)
+    }
+
+    fn file_id(&self, rel_path: &str) -> Option<FileId> {
+        archived_file_id(self.archived(), rel_path)
+    }
+
+    fn representative_symbol_in_file(&self, rel_path: &str) -> Option<GraphNodeRef> {
+        archived_representative_symbol_in_file(self.archived(), rel_path)
     }
 
     fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {

@@ -1,12 +1,13 @@
 use crate::csr::{
     archived_capabilities, archived_community_names, archived_file_capability,
-    archived_file_community_id, archived_file_count, archived_file_path, archived_files,
-    archived_files_with_prefix, archived_incoming_compact_edges, archived_incoming_edges,
-    archived_lookup_symbol, archived_lookup_symbols_by_name, archived_lookup_symbols_by_prefix,
-    archived_node_ast_fp, archived_node_by_id, archived_node_community_id,
-    archived_outgoing_compact_edges, archived_outgoing_edges, archived_search_terms,
-    archived_source_revision, archived_symbols_in_file, archived_unresolved_items_in_file,
-    decode_preamble, validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
+    archived_file_community_id, archived_file_count, archived_file_id, archived_file_path,
+    archived_files, archived_files_with_prefix, archived_incoming_compact_edges,
+    archived_incoming_edges, archived_lookup_symbol, archived_lookup_symbols_by_name,
+    archived_lookup_symbols_by_prefix, archived_node_ast_fp, archived_node_by_id,
+    archived_node_community_id, archived_outgoing_compact_edges, archived_outgoing_edges,
+    archived_representative_symbol_in_file, archived_search_terms, archived_source_revision,
+    archived_symbols_in_file, archived_unresolved_items_in_file, decode_preamble,
+    validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
 use crate::{
@@ -480,6 +481,14 @@ impl GraphIndexView for MmapCsrView {
 
     fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef> {
         archived_symbols_in_file(self.archived(), rel_path)
+    }
+
+    fn file_id(&self, rel_path: &str) -> Option<FileId> {
+        archived_file_id(self.archived(), rel_path)
+    }
+
+    fn representative_symbol_in_file(&self, rel_path: &str) -> Option<GraphNodeRef> {
+        archived_representative_symbol_in_file(self.archived(), rel_path)
     }
 
     fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {

@@ -2413,3 +2413,257 @@ fn l2_succ_adj03_scanner_pre_accumulation_limits_and_zero_clone_sig() {
     });
     assert_eq!(sig_borrowed, full.digest.dirty_sig);
 }
+
+#[test]
+fn l2_final_rc01_bounded_file_id_and_representative_symbol_navigation() {
+    let mut base_files = BTreeMap::new();
+    base_files.insert(
+        "pkg/alpha_many.py".to_string(),
+        FileIrSummary {
+            rel_path: "pkg/alpha_many.py".to_string(),
+            module_name: "pkg.alpha_many".to_string(),
+            content_blake3: "11".repeat(32),
+            body_fp: "fp_alpha".to_string(),
+            resolution_fp: "res_alpha".to_string(),
+            resolution_completeness: IrResolutionCompleteness::Complete,
+            has_wildcard_import: false,
+            parse_error_count: 0,
+            capability: cap_py("ok", 0),
+        },
+    );
+    base_files.insert(
+        "pkg/beta_small.py".to_string(),
+        FileIrSummary {
+            rel_path: "pkg/beta_small.py".to_string(),
+            module_name: "pkg.beta_small".to_string(),
+            content_blake3: "22".repeat(32),
+            body_fp: "fp_beta".to_string(),
+            resolution_fp: "res_beta".to_string(),
+            resolution_completeness: IrResolutionCompleteness::Complete,
+            has_wildcard_import: false,
+            parse_error_count: 0,
+            capability: cap_py("ok", 0),
+        },
+    );
+    base_files.insert(
+        "pkg/deleted.py".to_string(),
+        FileIrSummary {
+            rel_path: "pkg/deleted.py".to_string(),
+            module_name: "pkg.deleted".to_string(),
+            content_blake3: "33".repeat(32),
+            body_fp: "fp_deleted".to_string(),
+            resolution_fp: "res_deleted".to_string(),
+            resolution_completeness: IrResolutionCompleteness::Complete,
+            has_wildcard_import: false,
+            parse_error_count: 0,
+            capability: cap_py("ok", 0),
+        },
+    );
+
+    let mut base_nodes = BTreeMap::new();
+    let alpha_mod = make_ir_node(
+        "pkg/alpha_many.py::<module>#module",
+        "pkg/alpha_many.py",
+        "pkg.alpha_many",
+        None,
+        "<module>",
+        "module",
+        1,
+        2500,
+        NodeIdentityKind::Module,
+        false,
+        None,
+    );
+    base_nodes.insert(alpha_mod.canonical_key.clone(), alpha_mod);
+    for i in 0..2000u32 {
+        let name = format!("sym_{i:04}");
+        let ck = format!("pkg/alpha_many.py::{name}#function");
+        base_nodes.insert(
+            ck.clone(),
+            make_ir_node(
+                &ck,
+                "pkg/alpha_many.py",
+                "pkg.alpha_many",
+                None,
+                &name,
+                "function",
+                i + 2,
+                i + 3,
+                NodeIdentityKind::Symbol,
+                false,
+                None,
+            ),
+        );
+    }
+    for (p, m, fn_name) in [
+        ("pkg/beta_small.py", "pkg.beta_small", "beta_old"),
+        ("pkg/deleted.py", "pkg.deleted", "deleted_fn"),
+    ] {
+        let mck = format!("{p}::<module>#module");
+        base_nodes.insert(
+            mck.clone(),
+            make_ir_node(
+                &mck,
+                p,
+                m,
+                None,
+                "<module>",
+                "module",
+                1,
+                10,
+                NodeIdentityKind::Module,
+                false,
+                None,
+            ),
+        );
+        let fck = format!("{p}::{fn_name}#function");
+        base_nodes.insert(
+            fck.clone(),
+            make_ir_node(
+                &fck,
+                p,
+                m,
+                None,
+                fn_name,
+                "function",
+                2,
+                5,
+                NodeIdentityKind::Symbol,
+                false,
+                None,
+            ),
+        );
+    }
+
+    let base_ir = GraphIr {
+        files: base_files,
+        nodes: base_nodes,
+        edges: BTreeSet::new(),
+        unresolved_references: BTreeSet::new(),
+        dependencies: Default::default(),
+        go_file_ownership_meta: BTreeMap::new(),
+    };
+    let mat = materialize_base(
+        &base_ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "final-rc01-nav",
+    );
+
+    // Verify raw OwnedCsrView and raw MmapCsrView preserve exact raw FileId & first non-module symbol
+    for raw_v in [&mat.owned as &dyn GraphIndexView, &mat.mmap as &dyn GraphIndexView] {
+        assert_eq!(raw_v.file_id("pkg/alpha_many.py"), Some(FileId(0)));
+        assert_eq!(raw_v.file_id("pkg/missing.py"), None);
+        let rep = raw_v
+            .representative_symbol_in_file("pkg/alpha_many.py")
+            .expect("rep raw");
+        assert_eq!(rep.canonical_key, "pkg/alpha_many.py::sym_0000#function");
+        assert_eq!(rep.file_id, FileId(0));
+    }
+
+    // Build delta overriding pkg/beta_small.py and shadowing pkg/deleted.py
+    let mut delta_files = BTreeMap::new();
+    delta_files.insert(
+        "pkg/beta_small.py".to_string(),
+        FileIrSummary {
+            rel_path: "pkg/beta_small.py".to_string(),
+            module_name: "pkg.beta_small".to_string(),
+            content_blake3: "44".repeat(32),
+            body_fp: "fp_beta_delta".to_string(),
+            resolution_fp: "res_beta_delta".to_string(),
+            resolution_completeness: IrResolutionCompleteness::Complete,
+            has_wildcard_import: false,
+            parse_error_count: 0,
+            capability: cap_py("ok", 0),
+        },
+    );
+    let mut delta_nodes = BTreeMap::new();
+    let d_mod = make_ir_node(
+        "pkg/beta_small.py::<module>#module",
+        "pkg/beta_small.py",
+        "pkg.beta_small",
+        None,
+        "<module>",
+        "module",
+        1,
+        10,
+        NodeIdentityKind::Module,
+        false,
+        None,
+    );
+    let d_fn = make_ir_node(
+        "pkg/beta_small.py::beta_fresh#function",
+        "pkg/beta_small.py",
+        "pkg.beta_small",
+        None,
+        "beta_fresh",
+        "function",
+        2,
+        5,
+        NodeIdentityKind::Symbol,
+        false,
+        None,
+    );
+    delta_nodes.insert(d_mod.canonical_key.clone(), d_mod);
+    delta_nodes.insert(d_fn.canonical_key.clone(), d_fn);
+    let delta_ir = GraphIr {
+        files: delta_files,
+        nodes: delta_nodes,
+        edges: BTreeSet::new(),
+        unresolved_references: BTreeSet::new(),
+        dependencies: Default::default(),
+        go_file_ownership_meta: BTreeMap::new(),
+    };
+
+    let shadowed = BTreeSet::from(["pkg/beta_small.py".to_string(), "pkg/deleted.py".to_string()]);
+    let v_owned = BasePlusDeltaView::from_owned_base(
+        mat.owned,
+        build_synthetic_owned_delta(&delta_ir),
+        shadowed.clone(),
+        BTreeSet::new(),
+        "99".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_owned");
+    let v_mmap = BasePlusDeltaView::from_mmap_base(
+        mat.mmap,
+        build_synthetic_owned_delta(&delta_ir),
+        shadowed,
+        BTreeSet::new(),
+        "99".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_mmap");
+
+    for v in [&v_owned as &dyn GraphIndexView, &v_mmap as &dyn GraphIndexView] {
+        // Unshadowed base file -> tagged BASE_TAG | 0 = 2147483648
+        assert_eq!(v.file_id("pkg/alpha_many.py"), Some(FileId(BASE_TAG)));
+        let alpha_rep = v
+            .representative_symbol_in_file("pkg/alpha_many.py")
+            .expect("alpha rep");
+        assert_eq!(alpha_rep.canonical_key, "pkg/alpha_many.py::sym_0000#function");
+        assert_eq!(alpha_rep.file_id, FileId(BASE_TAG));
+        assert_eq!(alpha_rep.id, NodeId(BASE_TAG | 1));
+
+        // Delta file -> tagged DELTA_TAG | 0 = 1073741824
+        assert_eq!(v.file_id("pkg/beta_small.py"), Some(FileId(DELTA_TAG)));
+        let beta_rep = v
+            .representative_symbol_in_file("pkg/beta_small.py")
+            .expect("beta rep");
+        assert_eq!(beta_rep.canonical_key, "pkg/beta_small.py::beta_fresh#function");
+        assert_eq!(beta_rep.file_id, FileId(DELTA_TAG));
+
+        // Deleted/shadowed file -> None on both file_id and representative_symbol_in_file
+        assert_eq!(v.file_id("pkg/deleted.py"), None);
+        assert_eq!(v.representative_symbol_in_file("pkg/deleted.py"), None);
+    }
+}

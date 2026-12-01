@@ -392,6 +392,16 @@ pub trait GraphIndexView {
     fn edge_count(&self) -> usize;
     fn lookup_symbol(&self, canonical_key: &str) -> Option<GraphNodeRef>;
     fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef>;
+    /// Return the exact view `FileId` for `rel_path` without materializing its symbol list (`RC-FINAL-01`).
+    fn file_id(&self, rel_path: &str) -> Option<FileId> {
+        self.symbols_in_file(rel_path).first().map(|s| s.file_id)
+    }
+    /// Return the first representative non-module symbol for `rel_path` in deterministic file order (`RC-FINAL-01`).
+    fn representative_symbol_in_file(&self, rel_path: &str) -> Option<GraphNodeRef> {
+        self.symbols_in_file(rel_path)
+            .into_iter()
+            .find(|s| s.kind != "module")
+    }
     fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
     fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
     fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit>;
