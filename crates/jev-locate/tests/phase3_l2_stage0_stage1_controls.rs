@@ -7,13 +7,17 @@ use jev_graph::{
     compile_graph_ir_to_csr, serialize_framed_snapshot, BasePlusDeltaView, CapabilitySupport,
     CsrHeaderMetadata, FileCapability, FileId, FileIrSummary, FileUnresolvedItems, GraphEdgeRef,
     GraphIndexView, GraphIr, GraphNodeRef, GraphViewCapabilities, IrEdge, IrIdentityStability,
-    IrNode, IrResolutionCompleteness, NodeAstFp, NodeId, NodeIdentityKind, OwnedCsrView,
-    SearchHit, UnresolvedItemsUnavailableReason,
+    IrNode, IrResolutionCompleteness, MmapCsrView, NodeAstFp, NodeId, NodeIdentityKind,
+    OwnedCsrView, SearchHit, TopologyCompleteness, UnresolvedItemsUnavailableReason,
 };
+#[cfg(feature = "lang-python")]
+use jev_locate::{evaluate_freshness_and_open_with_hook, harvest_from_session, FreshnessStateKind};
 use jev_locate::{
-    evaluate_freshness_and_open, harvest_candidates, FreshnessPolicy, FreshnessStateKind,
-    GraphFreshnessState, HarvestBudgets, HarvestChannel, HarvestError, HarvestProvenanceContext,
-    HarvestRequest, ProvenanceBindingError, SearchTermMode,
+    evaluate_freshness_and_open, harvest_with_handle, FreshnessPolicy, GraphFreshnessState,
+    HarvestBudgets, HarvestChannel, HarvestError, HarvestProvenanceAuthority, HarvestRequest,
+    HarvestViewHandle, SearchTermMode, UnavailableReason, HARD_MAX_OBSERVED_SOURCE_BYTES,
+    HARD_MAX_OBSERVED_WORKTREE_FILES, HARD_MAX_REVALIDATION_RETRIES, HARD_MAX_RESULT_DTO_BYTES,
+    HARD_MAX_SCOPE_PREFIX_BYTES, HARD_MAX_TOTAL_INPUT_BYTES, HARD_MAX_WIDE_LIMIT,
 };
 #[cfg(any(
     feature = "lang-python",
@@ -21,7 +25,7 @@ use jev_locate::{
     feature = "tier1b-langs",
     feature = "tier2-langs"
 ))]
-use jev_locate::{CandidateSource, OpenViewMode, ScoreComparability, UnavailableReason};
+use jev_locate::{CandidateSource, OpenViewMode, ScoreComparability};
 #[cfg(not(any(
     feature = "lang-python",
     feature = "tier1a-langs",
@@ -441,7 +445,7 @@ fn l2_nc08a_no_enabled_adapters_reports_unsupported() {
             GraphFreshnessState::Unsupported(UnsupportedReason::NoEnabledLanguageAdapters)
         );
         assert!(sess.active_view().is_none());
-        assert!(sess.provenance().is_none());
+        assert!(sess.provenance_summary().is_none());
     }
 
     #[cfg(any(
@@ -493,16 +497,22 @@ fn l2_pc08_nc16_external_view_harvest_capability_honesty_and_bad_ref_rejection()
             },
         ],
     };
-    let prov = HarvestProvenanceContext::for_clean_external_view(&ext);
-    let res = harvest_candidates(
-        &ext,
-        &prov,
+    let handle = HarvestViewHandle::for_unverified_external_view(&ext).expect("external handle");
+    let res = harvest_with_handle(
+        &handle,
         &HarvestRequest {
             short_names: vec!["run".into()],
             ..HarvestRequest::default()
         },
     )
     .expect("harvest on minimal external view");
+    assert_eq!(res.provenance.authority, HarvestProvenanceAuthority::UnverifiedExternalView);
+    assert_eq!(res.diagnostics.provenance_authority, HarvestProvenanceAuthority::UnverifiedExternalView);
+    assert_eq!(res.diagnostics.freshness_state_kind, None);
+    assert_eq!(
+        res.provenance.topology_completeness,
+        jev_graph::TopologyCompleteness::UnverifiedExternalView
+    );
     assert_eq!(res.candidates.len(), 1);
     let cand = &res.candidates[0];
     assert_eq!(cand.rel_path, "src/a.py");
@@ -582,10 +592,10 @@ fn l2_pc08_nc16_external_view_harvest_capability_honesty_and_bad_ref_rejection()
     }
 
     let bad = BadFileIdExternalView;
-    let bad_prov = HarvestProvenanceContext::for_clean_external_view(&bad);
-    let err_ck = harvest_candidates(
-        &bad,
-        &bad_prov,
+    let bad_handle =
+        HarvestViewHandle::for_unverified_external_view(&bad).expect("bad external handle");
+    let err_ck = harvest_with_handle(
+        &bad_handle,
         &HarvestRequest {
             canonical_keys: vec!["broken::sym#function".into()],
             ..HarvestRequest::default()
@@ -594,9 +604,8 @@ fn l2_pc08_nc16_external_view_harvest_capability_honesty_and_bad_ref_rejection()
     .expect_err("bad ck file_id must fail");
     assert!(matches!(err_ck, HarvestError::InconsistentViewReference(_)));
 
-    let err_lex = harvest_candidates(
-        &bad,
-        &bad_prov,
+    let err_lex = harvest_with_handle(
+        &bad_handle,
         &HarvestRequest {
             query: "sym".into(),
             ..HarvestRequest::default()
@@ -648,15 +657,11 @@ fn l2_nc04_nc07_nc15_dedup_before_limit_multi_symbol_and_channel_overlap() {
         1,
     )
     .expect("composed view");
-    let prov = HarvestProvenanceContext::for_base_plus_delta(
-        &view,
-        FreshnessStateKind::UsableWithDirtyOverlay,
-    );
+    let handle = HarvestViewHandle::for_composed_view(&view);
 
     // MC-01: deduplicate across CanonicalKey + ShortNameExact + LexicalSearch BEFORE wide_limit=2 truncation
-    let res = harvest_candidates(
-        &view,
-        &prov,
+    let res = harvest_with_handle(
+        &handle,
         &HarvestRequest {
             canonical_keys: vec!["src/auth.py::verify_token#function".into()],
             short_names: vec!["verify_token".into()],
@@ -681,9 +686,8 @@ fn l2_nc04_nc07_nc15_dedup_before_limit_multi_symbol_and_channel_overlap() {
     assert!(res.candidates[0].channels.contains(&HarvestChannel::LexicalSearchBase));
 
     // Multi-symbol within one file via prefix `verify_` (deduplicates to 2 files, keeping both symbols on auth.py)
-    let multi = harvest_candidates(
-        &view,
-        &prov,
+    let multi = harvest_with_handle(
+        &handle,
         &HarvestRequest {
             symbol_prefixes: vec!["verify_".into()],
             ..HarvestRequest::default()
@@ -771,32 +775,33 @@ fn l2_nc14_er03_provenance_seal_payload_reuse_and_mismatch_rejected() {
 
     // PT-02: Same gen-000001 label + different payload_blake3 => distinct effective generation_id
     assert_ne!(view_a.generation_id(), view_b.generation_id());
-    let prov_a = HarvestProvenanceContext::for_base_plus_delta(
-        &view_a,
-        FreshnessStateKind::UsableWithDirtyOverlay,
-    );
-    let prov_b = HarvestProvenanceContext::for_base_plus_delta(
-        &view_b,
-        FreshnessStateKind::UsableWithDirtyOverlay,
-    );
-    assert_ne!(prov_a, prov_b);
-
-    // PT-03 / MC-02: Mismatched session provenance against view_b rejected
-    let mismatch = harvest_candidates(&view_b, &prov_a, &HarvestRequest::default())
-        .expect_err("mismatch must fail");
-    assert!(matches!(mismatch, HarvestError::ProvenanceViewMismatch(_)));
-
-    // PT-01: Tampering serialized HarvestProvenanceContext fails cryptographic seal!
-    let mut json_val: serde_json::Value = serde_json::to_value(&prov_a).expect("serialize prov");
-    json_val["admitted_delta_paths"] = serde_json::json!(["forged.py"]);
-    let forged: HarvestProvenanceContext = serde_json::from_value(json_val).expect("deserialize");
+    let handle_a = HarvestViewHandle::for_composed_view(&view_a);
+    let handle_b = HarvestViewHandle::for_composed_view(&view_b);
+    assert_ne!(handle_a.summary(), handle_b.summary());
     assert_eq!(
-        forged.verify_binding(&view_a),
-        Err(ProvenanceBindingError::IntegrityViolation)
+        handle_a.summary().authority,
+        HarvestProvenanceAuthority::ValidatedImmutableSnapshot
     );
-    let tamper_err = harvest_candidates(&view_a, &forged, &HarvestRequest::default())
-        .expect_err("tampered provenance must fail");
-    assert_eq!(tamper_err, HarvestError::ProvenanceIntegrityViolation);
+    assert_eq!(handle_a.summary().freshness_state_kind, None);
+
+    // PT-03 / S02: Passing +delta: composed view into clean external handle fails fail-closed!
+    let ext_rej = HarvestViewHandle::for_unverified_external_view(&view_a)
+        .err()
+        .expect("+delta: view must be rejected as clean external view");
+    assert!(matches!(
+        ext_rej,
+        HarvestError::ComposedDirtyViewRejectedAsClean { .. }
+    ));
+
+    // Validated composed handle produces Serialize-only provenance matching summary without trusting external context.
+    let res_a = harvest_with_handle(&handle_a, &HarvestRequest::default()).expect("harvest_a");
+    assert_eq!(&res_a.provenance, handle_a.summary());
+    let prov_json = serde_json::to_value(&res_a.provenance).expect("serialize summary");
+    assert_eq!(
+        prov_json["authority"],
+        serde_json::json!("validated_immutable_snapshot")
+    );
+    assert!(prov_json["freshness_state_kind"].is_null());
 }
 
 #[test]
@@ -814,12 +819,11 @@ fn l2_rc06_request_normalization_search_modes_and_budget_exhaustion() {
         1,
         1,
     );
-    let prov = HarvestProvenanceContext::for_clean_owned(&view);
+    let handle = HarvestViewHandle::for_immutable_owned(&view);
 
     // MC-03: OverrideQuery with empty search_terms skips lexical search cleanly
-    let skip_lex = harvest_candidates(
-        &view,
-        &prov,
+    let skip_lex = harvest_with_handle(
+        &handle,
         &HarvestRequest {
             query: "fresh shared".into(),
             search_terms: Vec::new(),
@@ -831,9 +835,8 @@ fn l2_rc06_request_normalization_search_modes_and_budget_exhaustion() {
     assert!(skip_lex.candidates.is_empty());
 
     // MergeWithQuery merges tokenized query + normalized paths (`./src/fresh.py` + scope_prefix)
-    let merged = harvest_candidates(
-        &view,
-        &prov,
+    let merged = harvest_with_handle(
+        &handle,
         &HarvestRequest {
             query: "fresh".into(),
             file_paths: vec!["./src/shared.py".into()],
@@ -848,9 +851,8 @@ fn l2_rc06_request_normalization_search_modes_and_budget_exhaustion() {
 
     // Query bytes budget exceeded
     assert!(matches!(
-        harvest_candidates(
-            &view,
-            &prov,
+        harvest_with_handle(
+            &handle,
             &HarvestRequest {
                 query: "a".repeat(32),
                 budgets: HarvestBudgets {
@@ -868,9 +870,8 @@ fn l2_rc06_request_normalization_search_modes_and_budget_exhaustion() {
 
     // MC-05: Input items per field budget exceeded
     assert!(matches!(
-        harvest_candidates(
-            &view,
-            &prov,
+        harvest_with_handle(
+            &handle,
             &HarvestRequest {
                 short_names: vec!["a".into(), "b".into(), "c".into()],
                 budgets: HarvestBudgets {
@@ -889,9 +890,8 @@ fn l2_rc06_request_normalization_search_modes_and_budget_exhaustion() {
 
     // Query tokens budget exceeded
     assert!(matches!(
-        harvest_candidates(
-            &view,
-            &prov,
+        harvest_with_handle(
+            &handle,
             &HarvestRequest {
                 query: "alpha beta gamma".into(),
                 budgets: HarvestBudgets {
@@ -910,9 +910,8 @@ fn l2_rc06_request_normalization_search_modes_and_budget_exhaustion() {
 
     // Result DTO estimated bytes exceeded
     assert!(matches!(
-        harvest_candidates(
-            &view,
-            &prov,
+        harvest_with_handle(
+            &handle,
             &HarvestRequest {
                 query: "fresh shared".into(),
                 budgets: HarvestBudgets {
@@ -929,9 +928,8 @@ fn l2_rc06_request_normalization_search_modes_and_budget_exhaustion() {
     ));
 
     // Saturation honesty when wide_limit truncates
-    let sat = harvest_candidates(
-        &view,
-        &prov,
+    let sat = harvest_with_handle(
+        &handle,
         &HarvestRequest {
             query: "fresh shared".into(),
             budgets: HarvestBudgets {
@@ -975,10 +973,8 @@ fn l2_pc01_stage0_usable_fresh_git_and_nongit_controls() {
                 git_worktree_clean: Some(true),
             }
         );
-        let (view, prov) = sess.view_and_provenance().expect("usable fresh");
-        let res = harvest_candidates(
-            view,
-            prov,
+        let res = harvest_from_session(
+            &sess,
             &HarvestRequest {
                 short_names: vec!["ok".into()],
                 ..HarvestRequest::default()
@@ -987,6 +983,14 @@ fn l2_pc01_stage0_usable_fresh_git_and_nongit_controls() {
         .expect("harvest fresh git");
         assert_eq!(res.candidates.len(), 1);
         assert_eq!(res.candidates[0].source, CandidateSource::BaseSnapshot);
+        assert_eq!(
+            res.provenance.authority,
+            HarvestProvenanceAuthority::VerifiedStage0Session
+        );
+        assert_eq!(
+            res.diagnostics.freshness_state_kind,
+            Some(FreshnessStateKind::UsableFresh)
+        );
     }
 
     // FS-02: Non-Git dir UsableFresh
@@ -1007,10 +1011,8 @@ fn l2_pc01_stage0_usable_fresh_git_and_nongit_controls() {
             git_worktree_clean: None,
         }
     );
-    let (v_ng, p_ng) = sess_ng.view_and_provenance().expect("usable fresh nongit");
-    let res_ng = harvest_candidates(
-        v_ng,
-        p_ng,
+    let res_ng = harvest_from_session(
+        &sess_ng,
         &HarvestRequest {
             short_names: vec!["ok".into()],
             ..HarvestRequest::default()
@@ -1076,12 +1078,11 @@ fn l2_pc02_stage0_dirty_overlay_recreation_ignored_and_head_proof() {
         other => panic!("expected UsableWithDirtyOverlay, got {other:?}"),
     }
 
-    let (view, prov) = sess.view_and_provenance().expect("overlay view");
+    let view = sess.active_view().expect("overlay view");
     assert_eq!(sess.live_git_head, view.source_revision().map(str::to_string));
 
-    let res = harvest_candidates(
-        view,
-        prov,
+    let res = harvest_from_session(
+        &sess,
         &HarvestRequest {
             query: "fresh_delta_token shared_core obsolete_token gamma_target after_recreate".into(),
             short_names: vec![
@@ -1108,9 +1109,8 @@ fn l2_pc02_stage0_dirty_overlay_recreation_ignored_and_head_proof() {
     assert_eq!(by_path["pkg/shared.py"].source, CandidateSource::BaseSnapshot);
 
     // Check ScoreComparability separation
-    let lex_only = harvest_candidates(
-        view,
-        prov,
+    let lex_only = harvest_from_session(
+        &sess,
         &HarvestRequest {
             query: "fresh shared".into(),
             search_term_mode: SearchTermMode::MergeWithQuery,
@@ -1152,7 +1152,7 @@ fn l2_nc08b_stage0_precedence_18_literal_freshness_scenarios() {
         write_repo_files(r.path(), &[("a.py", b"def unstaged_v3():\n    return 3\n")]);
         let s = evaluate_freshness_and_open(r.path(), g.path(), &policy);
         assert!(matches!(s.state, GraphFreshnessState::UsableWithDirtyOverlay { .. }));
-        let (v, _) = s.view_and_provenance().expect("fs03 view");
+        let v = s.active_view().expect("fs03 view");
         assert!(v.lookup_symbol("a.py::unstaged_v3#function").is_some());
         assert!(v.lookup_symbol("a.py::staged_v2#function").is_none());
     }
@@ -1378,10 +1378,8 @@ fn l2_pc06_stage0_to_stage1_coherent_handoff_and_bench_b_s_semantic_oracle() {
             sess.state,
             GraphFreshnessState::UsableWithDirtyOverlay { .. }
         ));
-        let (view, prov) = sess.view_and_provenance().expect("coherent handoff");
-        let res = harvest_candidates(
-            view,
-            prov,
+        let res = harvest_from_session(
+            &sess,
             &HarvestRequest {
                 query: "dirty_handle_primary mod_00099".into(),
                 short_names: vec!["dirty_handle_primary".into()],
@@ -1443,10 +1441,8 @@ fn l2_pc07_partial_parse_ast_fp_and_option_c1_honesty() {
         other => panic!("expected UsableWithDirtyOverlay, got {other:?}"),
     }
 
-    let (view, prov) = sess.view_and_provenance().expect("overlay");
-    let res = harvest_candidates(
-        view,
-        prov,
+    let res = harvest_from_session(
+        &sess,
         &HarvestRequest {
             short_names: vec![
                 "recovered_before_err".into(),
@@ -1500,15 +1496,13 @@ fn l2_pc09_persistence_isolation_zero_manifest_cache_writes() {
 
     // 1. UsableFresh
     let s1 = evaluate_freshness_and_open(repo.path(), graphs.path(), &FreshnessPolicy::default());
-    let (v1, p1) = s1.view_and_provenance().expect("fresh");
-    let _ = harvest_candidates(v1, p1, &HarvestRequest::default()).expect("harvest");
+    let _ = harvest_from_session(&s1, &HarvestRequest::default()).expect("harvest");
     assert_eq!(dir_tree_digest(graphs.path()), before);
 
     // 2. UsableWithDirtyOverlay
     write_repo_files(repo.path(), &[("a.py", b"def keep_dirty():\n    return 2\n")]);
     let s2 = evaluate_freshness_and_open(repo.path(), graphs.path(), &FreshnessPolicy::default());
-    let (v2, p2) = s2.view_and_provenance().expect("dirty");
-    let _ = harvest_candidates(v2, p2, &HarvestRequest::default()).expect("harvest");
+    let _ = harvest_from_session(&s2, &HarvestRequest::default()).expect("harvest");
     assert_eq!(dir_tree_digest(graphs.path()), before);
 
     // 3. Stale (RevisionChanged)
@@ -1672,10 +1666,8 @@ fn l2_pc10_tier1a_stage0_stage1_runtime_controls() {
         ],
     );
     let sess = evaluate_freshness_and_open(r.path(), g.path(), &FreshnessPolicy::default());
-    let (v, prov) = sess.view_and_provenance().expect("tier1a overlay");
-    let res = harvest_candidates(
-        v,
-        prov,
+    let res = harvest_from_session(
+        &sess,
         &HarvestRequest {
             short_names: vec![
                 "py_base".into(),
@@ -1721,10 +1713,8 @@ fn l2_pc10_all_features_stage0_stage1_controls() {
         ],
     );
     let sess = evaluate_freshness_and_open(r.path(), g.path(), &FreshnessPolicy::default());
-    let (v, prov) = sess.view_and_provenance().expect("all-features overlay");
-    let res = harvest_candidates(
-        v,
-        prov,
+    let res = harvest_from_session(
+        &sess,
         &HarvestRequest {
             short_names: vec![
                 "base_py".into(),
@@ -1741,4 +1731,715 @@ fn l2_pc10_all_features_stage0_stage1_controls() {
     )
     .expect("all-features harvest");
     assert_eq!(res.candidates.len(), 8);
+}
+
+#[test]
+fn l2_succ_adj02_s02_provenance_authority_separation_and_external_rejection() {
+    use jev_storage::GraphWorktreeLayout;
+
+    let base_owned = compile_owned_from_ir(
+        vec![make_summary("src/a.py", "src.a")],
+        vec![
+            make_ir_node("src/a.py::<module>#module", "src/a.py", "src.a", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+            make_ir_node("src/a.py::fn_a#function", "src/a.py", "src.a", "fn_a", "function", 1, 3, NodeIdentityKind::Symbol),
+        ],
+        vec![],
+        1,
+        0x11,
+    );
+
+    // 1. ValidatedImmutableSnapshot from OwnedCsrView
+    let owned_handle = HarvestViewHandle::for_immutable_owned(&base_owned);
+    let owned_res = harvest_with_handle(
+        &owned_handle,
+        &HarvestRequest {
+            short_names: vec!["fn_a".into()],
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("owned harvest");
+    assert_eq!(
+        owned_res.provenance.authority,
+        HarvestProvenanceAuthority::ValidatedImmutableSnapshot
+    );
+    assert_eq!(owned_res.provenance.freshness_state_kind, None);
+    assert_eq!(owned_res.diagnostics.freshness_state_kind, None);
+    assert_eq!(
+        owned_res.provenance.topology_completeness,
+        TopologyCompleteness::CompleteCleanSnapshot
+    );
+
+    // 2. ValidatedImmutableSnapshot from MmapCsrView
+    let tmp = TempDir::new().expect("tmp mmap");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+    }
+    let layout = GraphWorktreeLayout::new(tmp.path(), "wt-s02").expect("layout");
+    std::fs::create_dir_all(&layout.snapshots_dir).expect("mkdir snapshots");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&layout.worktree_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod wt");
+        std::fs::set_permissions(&layout.snapshots_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod snaps");
+    }
+    let ir_mmap = GraphIr {
+        files: [("src/a.py".to_string(), make_summary("src/a.py", "src.a"))].into_iter().collect(),
+        nodes: [
+            (
+                "src/a.py::<module>#module".to_string(),
+                make_ir_node("src/a.py::<module>#module", "src/a.py", "src.a", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+            ),
+            (
+                "src/a.py::fn_a#function".to_string(),
+                make_ir_node("src/a.py::fn_a#function", "src/a.py", "src.a", "fn_a", "function", 1, 3, NodeIdentityKind::Symbol),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        edges: BTreeSet::new(),
+        unresolved_references: BTreeSet::new(),
+        dependencies: Default::default(),
+        go_file_ownership_meta: BTreeMap::new(),
+    };
+    let snap = compile_graph_ir_to_csr(
+        &ir_mmap,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+    )
+    .expect("compile mmap");
+    let (bytes, hdr) = serialize_framed_snapshot(&snap).expect("serialize");
+    let snap_path = layout.snapshot_path(1);
+    std::fs::write(&snap_path, &bytes).expect("write snap");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+    }
+    let manifest = jev_storage::GraphManifest {
+        schema_version: 1,
+        generation_id: 1,
+        snapshot_file: "snapshots/gen-000001.jev".to_string(),
+        format_version: hdr.format_version,
+        abi_flags: hdr.abi_flags,
+        builder_semantics_ver: jev_graph::CURRENT_BUILDER_SEMANTICS_VER,
+        payload_blake3: jev_graph::compute_external_view_content_binding(&base_owned)[..0].to_string() + &{
+            hdr.payload_blake3.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        },
+        git_oid_len: 0,
+        git_head_oid_hex: String::new(),
+        dirty_sig_hex: "00".repeat(16),
+        built_at_unix: 1_700_000_000,
+        file_count: snap.files.len() as u32,
+        node_count: snap.nodes.len() as u32,
+        edge_count: snap.out_edges.len() as u32,
+        ast_coverage_bps: hdr.ast_coverage_bps,
+    };
+    std::fs::write(
+        &layout.manifest_file,
+        manifest.to_bounded_json_bytes().expect("manifest"),
+    )
+    .expect("write manifest");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&layout.manifest_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod manifest");
+    }
+    // SAFETY: 0400 immutable snapshot for unit test.
+    let mmap_view = unsafe { MmapCsrView::open_latest(&layout) }.expect("mmap view");
+    let mmap_handle = HarvestViewHandle::for_immutable_mmap(&mmap_view);
+    assert_eq!(
+        mmap_handle.summary().authority,
+        HarvestProvenanceAuthority::ValidatedImmutableSnapshot
+    );
+    assert_eq!(mmap_handle.summary().freshness_state_kind, None);
+    let mmap_res = harvest_with_handle(
+        &mmap_handle,
+        &HarvestRequest {
+            short_names: vec!["fn_a".into()],
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("mmap harvest");
+    assert_eq!(mmap_res.candidates.len(), 1);
+
+    // 3. External MinimalExternalView composed vs clean vs +delta: rejection
+    let ext_clean = MinimalExternalView {
+        gen_id: "ext-clean-1".into(),
+        files: vec!["src/a.py".into()],
+        nodes: vec![GraphNodeRef {
+            id: NodeId(0),
+            file_id: FileId(0),
+            canonical_key: "src/a.py::fn_a#function".into(),
+            name: "fn_a".into(),
+            kind: "function".into(),
+            start_line: 1,
+            end_line: 3,
+        }],
+    };
+    let ext_delta = MinimalExternalView {
+        gen_id: "ext-delta-1".into(),
+        files: vec!["src/b.py".into()],
+        nodes: vec![GraphNodeRef {
+            id: NodeId(0),
+            file_id: FileId(0),
+            canonical_key: "src/b.py::fn_b#function".into(),
+            name: "fn_b".into(),
+            kind: "function".into(),
+            start_line: 1,
+            end_line: 3,
+        }],
+    };
+    let ext_clean_handle = HarvestViewHandle::for_unverified_external_view(&ext_clean).expect("ext");
+    assert_eq!(
+        ext_clean_handle.summary().authority,
+        HarvestProvenanceAuthority::UnverifiedExternalView
+    );
+    assert_eq!(ext_clean_handle.summary().freshness_state_kind, None);
+
+    let ext_composed = BasePlusDeltaView::from_views(
+        ext_clean,
+        ext_delta,
+        BTreeSet::from(["src/b.py".to_string()]),
+        BTreeSet::new(),
+        "aa".repeat(16),
+        1,
+        1,
+    )
+    .expect("ext composed");
+    assert!(!ext_composed.is_native_csr_backed());
+
+    // Passing +delta: view to for_unverified_external_view fails closed
+    assert!(matches!(
+        HarvestViewHandle::for_unverified_external_view(&ext_composed).err(),
+        Some(HarvestError::ComposedDirtyViewRejectedAsClean { .. })
+    ));
+
+    // Passing external BasePlusDeltaView to for_composed_view preserves UnverifiedExternalView + clears paths
+    let ext_comp_handle = HarvestViewHandle::for_composed_view(&ext_composed);
+    assert_eq!(
+        ext_comp_handle.summary().authority,
+        HarvestProvenanceAuthority::UnverifiedExternalView
+    );
+    assert_eq!(ext_comp_handle.summary().freshness_state_kind, None);
+    assert_eq!(
+        ext_comp_handle.summary().topology_completeness,
+        TopologyCompleteness::UnverifiedExternalView
+    );
+    assert!(ext_comp_handle.summary().admitted_delta_paths.is_empty());
+    assert!(ext_comp_handle.summary().shadowed_base_paths.is_empty());
+
+    // Native BasePlusDeltaView with for_composed_view yields ValidatedImmutableSnapshot + freshness_state_kind=None
+    let delta_owned = compile_owned_from_ir(
+        vec![make_summary("src/b.py", "src.b")],
+        vec![
+            make_ir_node("src/b.py::<module>#module", "src/b.py", "src.b", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+            make_ir_node("src/b.py::fn_b#function", "src/b.py", "src.b", "fn_b", "function", 1, 3, NodeIdentityKind::Symbol),
+        ],
+        vec![],
+        0,
+        0,
+    );
+    let native_comp = BasePlusDeltaView::from_owned_base(
+        base_owned,
+        delta_owned,
+        BTreeSet::from(["src/b.py".to_string()]),
+        BTreeSet::new(),
+        "bb".repeat(16),
+        1,
+        1,
+    )
+    .expect("native comp");
+    let native_comp_handle = HarvestViewHandle::for_composed_view(&native_comp);
+    assert_eq!(
+        native_comp_handle.summary().authority,
+        HarvestProvenanceAuthority::ValidatedImmutableSnapshot
+    );
+    assert_eq!(native_comp_handle.summary().freshness_state_kind, None);
+}
+
+#[test]
+fn l2_succ_adj03_hard_budget_ceilings_and_input_byte_caps() {
+    // 1. FreshnessPolicy hard upper ceilings
+    assert!(matches!(
+        FreshnessPolicy {
+            max_observed_worktree_files: HARD_MAX_OBSERVED_WORKTREE_FILES + 1,
+            ..FreshnessPolicy::default()
+        }
+        .validate(),
+        Err(UnavailableReason::ObservationBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        FreshnessPolicy {
+            max_observed_source_bytes: HARD_MAX_OBSERVED_SOURCE_BYTES + 1,
+            ..FreshnessPolicy::default()
+        }
+        .validate(),
+        Err(UnavailableReason::ObservationBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        FreshnessPolicy {
+            max_revalidation_retries: HARD_MAX_REVALIDATION_RETRIES + 1,
+            ..FreshnessPolicy::default()
+        }
+        .validate(),
+        Err(UnavailableReason::ObservationBudgetExceeded { .. })
+    ));
+
+    // When adapters are enabled, evaluate_freshness_and_open enforces policy.validate() upfront
+    #[cfg(any(
+        feature = "lang-python",
+        feature = "tier1a-langs",
+        feature = "tier1b-langs",
+        feature = "tier2-langs"
+    ))]
+    {
+        let tmp = TempDir::new().expect("tmp");
+        let sess = evaluate_freshness_and_open(
+            tmp.path(),
+            tmp.path(),
+            &FreshnessPolicy {
+                max_observed_worktree_files: HARD_MAX_OBSERVED_WORKTREE_FILES + 1,
+                ..FreshnessPolicy::default()
+            },
+        );
+        assert!(matches!(
+            sess.state,
+            GraphFreshnessState::FreshnessUnavailable(UnavailableReason::ObservationBudgetExceeded { .. })
+        ));
+    }
+
+    // 2. HarvestBudgets hard upper ceilings & request pre-normalization caps
+    let view = compile_owned_from_ir(
+        vec![make_summary("src/a.py", "src.a")],
+        vec![
+            make_ir_node("src/a.py::<module>#module", "src/a.py", "src.a", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+            make_ir_node("src/a.py::fn_a#function", "src/a.py", "src.a", "fn_a", "function", 1, 3, NodeIdentityKind::Symbol),
+        ],
+        vec![],
+        1,
+        1,
+    );
+    let handle = HarvestViewHandle::for_immutable_owned(&view);
+
+    assert!(matches!(
+        harvest_with_handle(
+            &handle,
+            &HarvestRequest {
+                budgets: HarvestBudgets {
+                    wide_limit: HARD_MAX_WIDE_LIMIT + 1,
+                    ..HarvestBudgets::default()
+                },
+                ..HarvestRequest::default()
+            },
+        ),
+        Err(HarvestError::BudgetExceeded {
+            resource: "wide_limit",
+            ..
+        })
+    ));
+    assert!(matches!(
+        harvest_with_handle(
+            &handle,
+            &HarvestRequest {
+                budgets: HarvestBudgets {
+                    max_result_dto_estimated_bytes: HARD_MAX_RESULT_DTO_BYTES + 1,
+                    ..HarvestBudgets::default()
+                },
+                ..HarvestRequest::default()
+            },
+        ),
+        Err(HarvestError::BudgetExceeded {
+            resource: "max_result_dto_estimated_bytes",
+            ..
+        })
+    ));
+
+    // max_scope_prefix_bytes cap
+    assert!(matches!(
+        harvest_with_handle(
+            &handle,
+            &HarvestRequest {
+                scope_prefix: Some("a".repeat(HARD_MAX_SCOPE_PREFIX_BYTES + 1)),
+                ..HarvestRequest::default()
+            },
+        ),
+        Err(HarvestError::BudgetExceeded {
+            resource: "max_scope_prefix_bytes",
+            ..
+        })
+    ));
+
+    // max_total_input_bytes pre-normalization cap
+    assert!(matches!(
+        harvest_with_handle(
+            &handle,
+            &HarvestRequest {
+                short_names: vec!["x".repeat(HARD_MAX_TOTAL_INPUT_BYTES / 2 + 1), "y".repeat(HARD_MAX_TOTAL_INPUT_BYTES / 2 + 1)],
+                ..HarvestRequest::default()
+            },
+        ),
+        Err(HarvestError::BudgetExceeded {
+            resource: "max_total_input_bytes",
+            ..
+        })
+    ));
+
+    // Duplicate items rejected BEFORE BTreeSet deduplication!
+    assert!(matches!(
+        harvest_with_handle(
+            &handle,
+            &HarvestRequest {
+                short_names: vec!["dup".into(), "dup".into(), "dup".into()],
+                budgets: HarvestBudgets {
+                    max_input_items_per_field: 2,
+                    ..HarvestBudgets::default()
+                },
+                ..HarvestRequest::default()
+            },
+        ),
+        Err(HarvestError::BudgetExceeded {
+            resource: "max_input_items_per_field(short_names)",
+            actual: 3,
+            limit: 2,
+        })
+    ));
+}
+
+#[test]
+fn l2_succ_adj03_s03_returned_string_bytes_dto_budget_enforced() {
+    let view = compile_owned_from_ir(
+        vec![make_summary("pkg/very_long_module_path_segment_for_budget_accounting.py", "pkg.long")],
+        vec![
+            make_ir_node(
+                "pkg/very_long_module_path_segment_for_budget_accounting.py::<module>#module",
+                "pkg/very_long_module_path_segment_for_budget_accounting.py",
+                "pkg.long",
+                "<module>",
+                "module",
+                1,
+                5,
+                NodeIdentityKind::Module,
+            ),
+            make_ir_node(
+                "pkg/very_long_module_path_segment_for_budget_accounting.py::alpha_fn#function",
+                "pkg/very_long_module_path_segment_for_budget_accounting.py",
+                "pkg.long",
+                "alpha_fn",
+                "function",
+                1,
+                5,
+                NodeIdentityKind::Symbol,
+            ),
+        ],
+        vec![],
+        1,
+        1,
+    );
+    let handle = HarvestViewHandle::for_immutable_owned(&view);
+
+    // Tight ceiling that exceeds only because fixed result + provenance + candidate strings are counted.
+    let err = harvest_with_handle(
+        &handle,
+        &HarvestRequest {
+            short_names: vec!["alpha_fn".into()],
+            budgets: HarvestBudgets {
+                max_result_dto_estimated_bytes: 280,
+                ..HarvestBudgets::default()
+            },
+            ..HarvestRequest::default()
+        },
+    )
+    .expect_err("tight DTO byte budget must fail");
+    assert!(matches!(
+        err,
+        HarvestError::BudgetExceeded {
+            resource: "max_result_dto_estimated_bytes",
+            ..
+        }
+    ));
+
+    // Succeeds once above measured returned string + struct overhead.
+    let ok = harvest_with_handle(
+        &handle,
+        &HarvestRequest {
+            short_names: vec!["alpha_fn".into()],
+            budgets: HarvestBudgets {
+                max_result_dto_estimated_bytes: 4096,
+                ..HarvestBudgets::default()
+            },
+            ..HarvestRequest::default()
+        },
+    )
+    .expect("generous DTO byte budget passes");
+    assert_eq!(ok.candidates.len(), 1);
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l2_succ_adj02_owned_and_mmap_session_harvest_and_non_usable_rejection() {
+    use repo_harness::{commit_all, init_git_repo, publish_live_snapshot, write_repo_files};
+
+    let repo = TempDir::new().expect("repo");
+    let graphs = TempDir::new().expect("graphs");
+    init_git_repo(repo.path());
+    write_repo_files(repo.path(), &[("a.py", b"def entry_py():\n    return 1\n")]);
+    commit_all(repo.path(), "base");
+    publish_live_snapshot(repo.path(), graphs.path(), 1);
+
+    for mode in [OpenViewMode::Owned, OpenViewMode::Mmap] {
+        let sess_fresh = evaluate_freshness_and_open(
+            repo.path(),
+            graphs.path(),
+            &FreshnessPolicy {
+                open_mode: mode,
+                ..FreshnessPolicy::default()
+            },
+        );
+        let res_fresh = harvest_from_session(
+            &sess_fresh,
+            &HarvestRequest {
+                short_names: vec!["entry_py".into()],
+                ..HarvestRequest::default()
+            },
+        )
+        .expect("fresh session harvest");
+        assert_eq!(
+            res_fresh.provenance.authority,
+            HarvestProvenanceAuthority::VerifiedStage0Session
+        );
+        assert_eq!(
+            res_fresh.diagnostics.freshness_state_kind,
+            Some(FreshnessStateKind::UsableFresh)
+        );
+    }
+
+    write_repo_files(repo.path(), &[("a.py", b"def entry_dirty():\n    return 2\n")]);
+    for mode in [OpenViewMode::Owned, OpenViewMode::Mmap] {
+        let sess_dirty = evaluate_freshness_and_open(
+            repo.path(),
+            graphs.path(),
+            &FreshnessPolicy {
+                open_mode: mode,
+                ..FreshnessPolicy::default()
+            },
+        );
+        let res_dirty = harvest_from_session(
+            &sess_dirty,
+            &HarvestRequest {
+                short_names: vec!["entry_dirty".into()],
+                ..HarvestRequest::default()
+            },
+        )
+        .expect("dirty session harvest");
+        assert_eq!(
+            res_dirty.provenance.authority,
+            HarvestProvenanceAuthority::VerifiedStage0Session
+        );
+        assert_eq!(
+            res_dirty.diagnostics.freshness_state_kind,
+            Some(FreshnessStateKind::UsableWithDirtyOverlay)
+        );
+    }
+
+    // Stale session rejects harvest_from_session cleanly.
+    commit_all(repo.path(), "commit2");
+    let sess_stale = evaluate_freshness_and_open(repo.path(), graphs.path(), &FreshnessPolicy::default());
+    let err = harvest_from_session(&sess_stale, &HarvestRequest::default())
+        .expect_err("stale session must fail");
+    assert_eq!(err, HarvestError::SessionNotUsable(FreshnessStateKind::Stale));
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l2_succ_adj04_usable_fresh_and_overlay_concurrent_mutation_hooks() {
+    use repo_harness::{commit_all, init_git_repo, publish_live_snapshot, write_repo_files};
+
+    // 1. UsableFresh concurrent mutation hook: 0 retries -> ConcurrentWorktreeChange
+    let repo1 = TempDir::new().expect("repo1");
+    let graphs1 = TempDir::new().expect("graphs1");
+    init_git_repo(repo1.path());
+    write_repo_files(repo1.path(), &[("a.py", b"def v1():\n    return 1\n")]);
+    commit_all(repo1.path(), "v1");
+    publish_live_snapshot(repo1.path(), graphs1.path(), 1);
+
+    let mut mutated_once = false;
+    let sess1 = evaluate_freshness_and_open_with_hook(
+        repo1.path(),
+        graphs1.path(),
+        &FreshnessPolicy {
+            max_revalidation_retries: 0,
+            ..FreshnessPolicy::default()
+        },
+        |_attempt| {
+            if !mutated_once {
+                mutated_once = true;
+                write_repo_files(repo1.path(), &[("a.py", b"def v2_race():\n    return 2\n")]);
+            }
+        },
+    );
+    assert!(matches!(
+        sess1.state,
+        GraphFreshnessState::FreshnessUnavailable(UnavailableReason::ConcurrentWorktreeChange(_))
+    ));
+
+    // Same setup with 1 retry recovers cleanly into UsableWithDirtyOverlay on retry
+    let repo1b = TempDir::new().expect("repo1b");
+    let graphs1b = TempDir::new().expect("graphs1b");
+    init_git_repo(repo1b.path());
+    write_repo_files(repo1b.path(), &[("a.py", b"def v1():\n    return 1\n")]);
+    commit_all(repo1b.path(), "v1");
+    publish_live_snapshot(repo1b.path(), graphs1b.path(), 1);
+
+    let mut race_once = false;
+    let sess1b = evaluate_freshness_and_open_with_hook(
+        repo1b.path(),
+        graphs1b.path(),
+        &FreshnessPolicy {
+            max_revalidation_retries: 1,
+            ..FreshnessPolicy::default()
+        },
+        |attempt| {
+            if attempt == 0 && !race_once {
+                race_once = true;
+                write_repo_files(repo1b.path(), &[("a.py", b"def v2_race():\n    return 2\n")]);
+            }
+        },
+    );
+    assert!(matches!(sess1b.state, GraphFreshnessState::UsableWithDirtyOverlay { .. }));
+
+    // 2. UsableWithDirtyOverlay concurrent mutation hook
+    let repo2 = TempDir::new().expect("repo2");
+    let graphs2 = TempDir::new().expect("graphs2");
+    init_git_repo(repo2.path());
+    write_repo_files(repo2.path(), &[("a.py", b"def base_fn():\n    return 1\n")]);
+    commit_all(repo2.path(), "base");
+    publish_live_snapshot(repo2.path(), graphs2.path(), 1);
+    write_repo_files(repo2.path(), &[("a.py", b"def dirty_1():\n    return 2\n")]);
+
+    let sess2 = evaluate_freshness_and_open_with_hook(
+        repo2.path(),
+        graphs2.path(),
+        &FreshnessPolicy {
+            max_revalidation_retries: 0,
+            ..FreshnessPolicy::default()
+        },
+        |_attempt| {
+            write_repo_files(repo2.path(), &[("a.py", b"def dirty_race():\n    return 3\n")]);
+        },
+    );
+    assert!(matches!(
+        sess2.state,
+        GraphFreshnessState::FreshnessUnavailable(UnavailableReason::ConcurrentWorktreeChange(_))
+    ));
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l2_succ_adj04_same_generation_id_payload_replacement_rejected() {
+    use jev_core::git::derive_worktree_id;
+    use jev_graph::scanner::{
+        scan_workspace_worktree_with_options, ScanHooks, ScanOptions, RESOLUTION_PROFILE_ID_V1,
+    };
+    use jev_graph::{WorkspaceGraphBuilder, CURRENT_BUILDER_SEMANTICS_VER};
+    use jev_storage::{GraphManifest, GraphWorktreeLayout};
+    use repo_harness::{
+        commit_all, init_git_repo, publish_live_snapshot, set_mode_0400, set_mode_0600,
+        write_repo_files,
+    };
+
+    let repo = TempDir::new().expect("repo");
+    let graphs = TempDir::new().expect("graphs");
+    init_git_repo(repo.path());
+    write_repo_files(repo.path(), &[("a.py", b"def one():\n    return 1\n")]);
+    commit_all(repo.path(), "one");
+    let layout = publish_live_snapshot(repo.path(), graphs.path(), 1);
+
+    // Prepare a different valid CSR snapshot with the SAME generation_id=1.
+    let mut alt_dir = TempDir::new().expect("alt");
+    init_git_repo(alt_dir.path());
+    write_repo_files(alt_dir.path(), &[("a.py", b"def two_different_payload():\n    return 2\n")]);
+    commit_all(alt_dir.path(), "two");
+    let alt_snap = scan_workspace_worktree_with_options(
+        alt_dir.path(),
+        &ScanHooks::default(),
+        ScanOptions::default(),
+    )
+    .expect("alt scan");
+    let alt_builder = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &alt_snap.sources,
+        &alt_snap.manifests,
+    )
+    .expect("alt ir");
+    let alt_csr = compile_graph_ir_to_csr(
+        &alt_builder.into_graph(),
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: alt_snap.digest.git_oid_len,
+            git_head_oid: alt_snap.digest.git_head_oid,
+            dirty_sig: alt_snap.digest.dirty_sig,
+            built_at_unix: 1_700_000_000,
+        },
+    )
+    .expect("alt csr");
+    let (alt_bytes, alt_hdr) = serialize_framed_snapshot(&alt_csr).expect("alt ser");
+    let alt_payload_hex: String = alt_hdr.payload_blake3.iter().map(|b| format!("{b:02x}")).collect();
+    let alt_manifest = GraphManifest {
+        schema_version: 1,
+        generation_id: 1,
+        snapshot_file: "snapshots/gen-000001.jev".to_string(),
+        format_version: alt_hdr.format_version,
+        abi_flags: alt_hdr.abi_flags,
+        builder_semantics_ver: CURRENT_BUILDER_SEMANTICS_VER,
+        payload_blake3: alt_payload_hex,
+        git_oid_len: alt_hdr.git_oid_len,
+        git_head_oid_hex: String::new(),
+        dirty_sig_hex: "00".repeat(16),
+        built_at_unix: alt_hdr.built_at_unix,
+        file_count: alt_csr.files.len() as u32,
+        node_count: alt_csr.nodes.len() as u32,
+        edge_count: alt_csr.out_edges.len() as u32,
+        ast_coverage_bps: alt_hdr.ast_coverage_bps,
+    };
+    let _ = (&mut alt_dir, RESOLUTION_PROFILE_ID_V1, derive_worktree_id(repo.path()).expect("wt"));
+
+    // Hook replaces BOTH snapshot bytes (same generation_id=1!) AND manifest payload_blake3 before revalidation.
+    let snap_path = layout.snapshot_path(1);
+    let manifest_path = layout.manifest_file.clone();
+    let sess = evaluate_freshness_and_open_with_hook(
+        repo.path(),
+        graphs.path(),
+        &FreshnessPolicy {
+            open_mode: OpenViewMode::Mmap,
+            max_revalidation_retries: 0,
+            ..FreshnessPolicy::default()
+        },
+        |_attempt| {
+            set_mode_0600(&snap_path);
+            std::fs::remove_file(&snap_path).expect("unlink old gen-000001");
+            std::fs::write(&snap_path, &alt_bytes).expect("write replacement gen-000001");
+            set_mode_0400(&snap_path);
+            set_mode_0600(&manifest_path);
+            std::fs::write(
+                &manifest_path,
+                alt_manifest.to_bounded_json_bytes().expect("alt manifest json"),
+            )
+            .expect("overwrite manifest");
+        },
+    );
+    assert!(matches!(
+        sess.state,
+        GraphFreshnessState::FreshnessUnavailable(UnavailableReason::ConcurrentWorktreeChange(_))
+    ));
+    assert!(sess.active_view().is_none());
+    let _ = GraphWorktreeLayout::new(graphs.path(), "dummy");
 }

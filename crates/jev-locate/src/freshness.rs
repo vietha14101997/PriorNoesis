@@ -19,15 +19,16 @@ use jev_graph::compile_dirty_overlay;
     feature = "tier2-langs"
 ))]
 use jev_graph::scanner::{
-    classify_workspace_entry_bytes, compute_dirty_sig_v2_from_inputs, is_manifest_file_name_for_mask,
-    is_path_excluded_by_scanner_dirs, scan_workspace_worktree_digest_only,
-    scan_workspace_worktree_with_options, ScanHooks, ScanOptions, ScannerEntryClassification,
-    WorktreeSigV2Inputs, RESOLUTION_PROFILE_ID_V1,
+    classify_workspace_entry_bytes, compute_dirty_sig_v2_with_borrowed_inputs,
+    is_manifest_file_name_for_mask, is_path_excluded_by_scanner_dirs,
+    scan_workspace_worktree_digest_only_with_limits, scan_workspace_worktree_with_limits,
+    ScanHooks, ScanLimits, ScanOptions, ScannerEntryClassification, SnapshotScanError,
+    WorktreeSigV2BorrowedInputs, RESOLUTION_PROFILE_ID_V1,
 };
 use jev_graph::scanner::enabled_implemented_langs_mask;
 use jev_graph::{
-    compute_external_base_content_binding, compute_provenance_seal_hex, BasePlusDeltaView,
-    DeltaViewProvenance, GraphIndexView, MmapCsrView, OwnedCsrView, TopologyCompleteness,
+    compute_external_view_content_binding, BasePlusDeltaView, DeltaViewProvenance,
+    GraphIndexView, MmapCsrView, OwnedCsrView, TopologyCompleteness,
 };
 #[cfg(any(
     feature = "lang-python",
@@ -73,6 +74,13 @@ use std::collections::BTreeSet;
     feature = "tier2-langs"
 ))]
 use std::fs;
+#[cfg(any(
+    feature = "lang-python",
+    feature = "tier1a-langs",
+    feature = "tier1b-langs",
+    feature = "tier2-langs"
+))]
+use std::io::Read;
 use std::path::Path;
 #[cfg(any(
     feature = "lang-python",
@@ -80,12 +88,14 @@ use std::path::Path;
     feature = "tier1b-langs",
     feature = "tier2-langs"
 ))]
-use std::process::Command;
-use thiserror::Error;
+use std::process::{Command, Stdio};
 
 pub const DEFAULT_MAX_OBSERVED_WORKTREE_FILES: usize = 50_000;
+pub const HARD_MAX_OBSERVED_WORKTREE_FILES: usize = 100_000;
 pub const DEFAULT_MAX_OBSERVED_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+pub const HARD_MAX_OBSERVED_SOURCE_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_REVALIDATION_RETRIES: usize = 2;
+pub const HARD_MAX_REVALIDATION_RETRIES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +124,52 @@ impl Default for FreshnessPolicy {
             max_observed_source_bytes: DEFAULT_MAX_OBSERVED_SOURCE_BYTES,
             max_revalidation_retries: DEFAULT_MAX_REVALIDATION_RETRIES,
         }
+    }
+}
+
+impl FreshnessPolicy {
+    /// Enforce non-bypassable hard upper ceilings before Stage 0 worktree capture (`S03`).
+    pub fn validate(&self) -> Result<(), UnavailableReason> {
+        if self.max_observed_worktree_files > HARD_MAX_OBSERVED_WORKTREE_FILES {
+            return Err(UnavailableReason::ObservationBudgetExceeded {
+                resource: "max_observed_worktree_files".to_string(),
+                actual: self.max_observed_worktree_files,
+                limit: HARD_MAX_OBSERVED_WORKTREE_FILES,
+            });
+        }
+        if self.max_observed_source_bytes > HARD_MAX_OBSERVED_SOURCE_BYTES {
+            return Err(UnavailableReason::ObservationBudgetExceeded {
+                resource: "max_observed_source_bytes".to_string(),
+                actual: self.max_observed_source_bytes,
+                limit: HARD_MAX_OBSERVED_SOURCE_BYTES,
+            });
+        }
+        if self.max_revalidation_retries > HARD_MAX_REVALIDATION_RETRIES {
+            return Err(UnavailableReason::ObservationBudgetExceeded {
+                resource: "max_revalidation_retries".to_string(),
+                actual: self.max_revalidation_retries,
+                limit: HARD_MAX_REVALIDATION_RETRIES,
+            });
+        }
+        if let Err(e) = self.overlay_budgets.validate() {
+            match e {
+                jev_graph::DeltaViewError::BudgetExceeded {
+                    resource,
+                    actual,
+                    limit,
+                } => {
+                    return Err(UnavailableReason::ObservationBudgetExceeded {
+                        resource: resource.to_string(),
+                        actual,
+                        limit,
+                    });
+                }
+                other => {
+                    return Err(UnavailableReason::OverlayBuildFailed(other.to_string()));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -249,227 +305,173 @@ impl GraphFreshnessState {
     }
 }
 
-/// View-bound cryptographic provenance context produced by Stage 0 or verified view constructors (ER-L2-03).
-/// Fields are strictly private so callers cannot fabricate dirty attribution or cross-view claims.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarvestProvenanceContext {
-    effective_view_generation_id: String,
-    base_snapshot_generation_id: String,
-    base_payload_binding_hex: String,
-    dirty_change_set_digest_hex: String,
-    admitted_delta_paths: BTreeSet<String>,
-    shadowed_base_paths: BTreeSet<String>,
-    unsupported_or_rejected_dirty_paths: BTreeSet<String>,
-    topology_completeness: TopologyCompleteness,
-    freshness_state_kind: FreshnessStateKind,
-    provenance_seal_hex: String,
+/// Explicit three-tier provenance authority classification (`S02`):
+/// only `VerifiedStage0Session` establishes live worktree freshness (`UsableFresh` or `UsableWithDirtyOverlay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarvestProvenanceAuthority {
+    VerifiedStage0Session,
+    ValidatedImmutableSnapshot,
+    UnverifiedExternalView,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum ProvenanceBindingError {
-    #[error("provenance cryptographic seal verification failed (tampered context)")]
-    IntegrityViolation,
-    #[error("provenance view generation '{prov_gen}' != active view generation '{view_gen}'")]
-    GenerationMismatch { prov_gen: String, view_gen: String },
-    #[error("provenance path sets are inconsistent: {0}")]
-    InconsistentPathSets(String),
+/// Read-only `Serialize`-only provenance summary (`S02`): never derives `Deserialize` and cannot re-enter Stage 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarvestProvenanceSummary {
+    pub authority: HarvestProvenanceAuthority,
+    pub freshness_state_kind: Option<FreshnessStateKind>,
+    pub effective_view_generation_id: String,
+    pub base_snapshot_generation_id: String,
+    pub base_payload_binding_hex: String,
+    pub delta_payload_binding_hex: Option<String>,
+    pub dirty_change_set_digest_hex: String,
+    pub admitted_delta_paths: BTreeSet<String>,
+    pub shadowed_base_paths: BTreeSet<String>,
+    pub unsupported_or_rejected_dirty_paths: BTreeSet<String>,
+    pub topology_completeness: TopologyCompleteness,
 }
 
-impl HarvestProvenanceContext {
-    fn freshness_tag(kind: FreshnessStateKind) -> &'static str {
-        match kind {
-            FreshnessStateKind::UsableFresh => "usable_fresh",
-            FreshnessStateKind::UsableWithDirtyOverlay => "usable_with_dirty_overlay",
-            FreshnessStateKind::Stale => "stale",
-            FreshnessStateKind::Missing => "missing",
-            FreshnessStateKind::Incompatible => "incompatible",
-            FreshnessStateKind::Unsupported => "unsupported",
-            FreshnessStateKind::FreshnessUnavailable => "freshness_unavailable",
-        }
+/// Structurally bound view + non-forgable provenance handle consumed by Stage 1 (`S02` / `ADJ-L2-02`).
+/// Strictly private fields, no `Deserialize`, no `Clone`, no `Copy`.
+pub struct HarvestViewHandle<'a> {
+    view: &'a dyn GraphIndexView,
+    summary: HarvestProvenanceSummary,
+}
+
+impl<'a> HarvestViewHandle<'a> {
+    pub fn summary(&self) -> &HarvestProvenanceSummary {
+        &self.summary
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_sealed(
-        effective_view_generation_id: String,
-        base_snapshot_generation_id: String,
-        base_payload_binding_hex: String,
-        dirty_change_set_digest_hex: String,
-        admitted_delta_paths: BTreeSet<String>,
-        shadowed_base_paths: BTreeSet<String>,
-        unsupported_or_rejected_dirty_paths: BTreeSet<String>,
-        topology_completeness: TopologyCompleteness,
-        freshness_state_kind: FreshnessStateKind,
-    ) -> Self {
-        let seal = compute_provenance_seal_hex(
-            &effective_view_generation_id,
-            &base_snapshot_generation_id,
-            &base_payload_binding_hex,
-            &dirty_change_set_digest_hex,
-            &admitted_delta_paths,
-            &shadowed_base_paths,
-            &unsupported_or_rejected_dirty_paths,
-            Self::freshness_tag(freshness_state_kind),
-        );
+    pub(crate) fn view(&self) -> &dyn GraphIndexView {
+        self.view
+    }
+
+    /// Validated immutable `OwnedCsrView`: binds actual 32-byte `payload_blake3`, never claims live freshness.
+    pub fn for_immutable_owned(view: &'a OwnedCsrView) -> Self {
+        let gen_id = view.generation_id().to_string();
+        let payload_hex = hex_encode_slice(&view.header().payload_blake3);
         Self {
-            effective_view_generation_id,
-            base_snapshot_generation_id,
-            base_payload_binding_hex,
-            dirty_change_set_digest_hex,
-            admitted_delta_paths,
-            shadowed_base_paths,
-            unsupported_or_rejected_dirty_paths,
-            topology_completeness,
-            freshness_state_kind,
-            provenance_seal_hex: seal,
+            view,
+            summary: HarvestProvenanceSummary {
+                authority: HarvestProvenanceAuthority::ValidatedImmutableSnapshot,
+                freshness_state_kind: None,
+                effective_view_generation_id: gen_id.clone(),
+                base_snapshot_generation_id: gen_id,
+                base_payload_binding_hex: payload_hex,
+                delta_payload_binding_hex: None,
+                dirty_change_set_digest_hex: String::new(),
+                admitted_delta_paths: BTreeSet::new(),
+                shadowed_base_paths: BTreeSet::new(),
+                unsupported_or_rejected_dirty_paths: BTreeSet::new(),
+                topology_completeness: TopologyCompleteness::CompleteCleanSnapshot,
+            },
         }
     }
 
-    pub fn for_base_plus_delta<B: GraphIndexView, D: GraphIndexView>(
-        view: &BasePlusDeltaView<B, D>,
-        freshness_state_kind: FreshnessStateKind,
+    /// Validated immutable `MmapCsrView`: binds actual 32-byte `payload_blake3`, never claims live freshness.
+    pub fn for_immutable_mmap(view: &'a MmapCsrView) -> Self {
+        let gen_id = view.generation_id().to_string();
+        let payload_hex = hex_encode_slice(&view.header().payload_blake3);
+        Self {
+            view,
+            summary: HarvestProvenanceSummary {
+                authority: HarvestProvenanceAuthority::ValidatedImmutableSnapshot,
+                freshness_state_kind: None,
+                effective_view_generation_id: gen_id.clone(),
+                base_snapshot_generation_id: gen_id,
+                base_payload_binding_hex: payload_hex,
+                delta_payload_binding_hex: None,
+                dirty_change_set_digest_hex: String::new(),
+                admitted_delta_paths: BTreeSet::new(),
+                shadowed_base_paths: BTreeSet::new(),
+                unsupported_or_rejected_dirty_paths: BTreeSet::new(),
+                topology_completeness: TopologyCompleteness::CompleteCleanSnapshot,
+            },
+        }
+    }
+
+    /// Directly borrows `&BasePlusDeltaView<B, D>` so view & dual-payload provenance cannot be decoupled.
+    /// Native CSR views yield `ValidatedImmutableSnapshot`; external views yield `UnverifiedExternalView`
+    /// with `freshness_state_kind = None` and no fabricated dirty attribution (`S02`).
+    pub fn for_composed_view<B: GraphIndexView + 'static, D: GraphIndexView + 'static>(
+        view: &'a BasePlusDeltaView<B, D>,
     ) -> Self {
         let DeltaViewProvenance {
             effective_generation_id,
             base_generation_id,
             base_payload_binding_hex,
+            delta_payload_binding_hex,
             dirty_change_set_digest_hex,
             admitted_delta_paths,
             shadowed_base_paths,
             unsupported_or_rejected_dirty_paths,
             topology_completeness,
         } = view.provenance();
-        Self::build_sealed(
-            effective_generation_id,
-            base_generation_id,
-            base_payload_binding_hex,
-            dirty_change_set_digest_hex,
-            admitted_delta_paths,
-            shadowed_base_paths,
-            unsupported_or_rejected_dirty_paths,
-            topology_completeness,
-            freshness_state_kind,
-        )
-    }
-
-    pub fn for_clean_mmap(view: &MmapCsrView) -> Self {
-        let gen_id = view.generation_id().to_string();
-        let payload_hex = hex_encode_slice(&view.header().payload_blake3);
-        Self::build_sealed(
-            gen_id.clone(),
-            gen_id,
-            payload_hex,
-            String::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            TopologyCompleteness::CompleteCleanSnapshot,
-            FreshnessStateKind::UsableFresh,
-        )
-    }
-
-    pub fn for_clean_owned(view: &OwnedCsrView) -> Self {
-        let gen_id = view.generation_id().to_string();
-        let payload_hex = hex_encode_slice(&view.header().payload_blake3);
-        Self::build_sealed(
-            gen_id.clone(),
-            gen_id,
-            payload_hex,
-            String::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            TopologyCompleteness::CompleteCleanSnapshot,
-            FreshnessStateKind::UsableFresh,
-        )
-    }
-
-    /// Controlled constructor for clean external `GraphIndexView` instances (never permits forged dirty paths).
-    pub fn for_clean_external_view(view: &dyn GraphIndexView) -> Self {
-        let gen_id = view.generation_id().to_string();
-        let payload_hex = compute_external_base_content_binding(view);
-        Self::build_sealed(
-            gen_id.clone(),
-            gen_id,
-            payload_hex,
-            String::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            TopologyCompleteness::CompleteCleanSnapshot,
-            FreshnessStateKind::UsableFresh,
-        )
-    }
-
-    pub fn verify_binding(&self, view: &dyn GraphIndexView) -> Result<(), ProvenanceBindingError> {
-        let expected_seal = compute_provenance_seal_hex(
-            &self.effective_view_generation_id,
-            &self.base_snapshot_generation_id,
-            &self.base_payload_binding_hex,
-            &self.dirty_change_set_digest_hex,
-            &self.admitted_delta_paths,
-            &self.shadowed_base_paths,
-            &self.unsupported_or_rejected_dirty_paths,
-            Self::freshness_tag(self.freshness_state_kind),
-        );
-        if self.provenance_seal_hex != expected_seal {
-            return Err(ProvenanceBindingError::IntegrityViolation);
+        let (authority, admitted, shadowed, unsup, topo) = if view.is_native_csr_backed() {
+            (
+                HarvestProvenanceAuthority::ValidatedImmutableSnapshot,
+                admitted_delta_paths,
+                shadowed_base_paths,
+                unsupported_or_rejected_dirty_paths,
+                topology_completeness,
+            )
+        } else {
+            (
+                HarvestProvenanceAuthority::UnverifiedExternalView,
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                TopologyCompleteness::UnverifiedExternalView,
+            )
+        };
+        Self {
+            view,
+            summary: HarvestProvenanceSummary {
+                authority,
+                freshness_state_kind: None,
+                effective_view_generation_id: effective_generation_id,
+                base_snapshot_generation_id: base_generation_id,
+                base_payload_binding_hex,
+                delta_payload_binding_hex: Some(delta_payload_binding_hex),
+                dirty_change_set_digest_hex,
+                admitted_delta_paths: admitted,
+                shadowed_base_paths: shadowed,
+                unsupported_or_rejected_dirty_paths: unsup,
+                topology_completeness: topo,
+            },
         }
-        if self.effective_view_generation_id != view.generation_id() {
-            return Err(ProvenanceBindingError::GenerationMismatch {
-                prov_gen: self.effective_view_generation_id.clone(),
-                view_gen: view.generation_id().to_string(),
+    }
+
+    /// Restricted entry point for unverified external `GraphIndexView` doubles (`S02`):
+    /// runtime-rejects `+delta:` composed names as clean and sets `UnverifiedExternalView` + `freshness_state_kind: None`.
+    /// Note: rejecting `+delta:` never attests real worktree freshness.
+    pub fn for_unverified_external_view(
+        view: &'a dyn GraphIndexView,
+    ) -> Result<Self, crate::harvest::HarvestError> {
+        let gen_id = view.generation_id();
+        if gen_id.contains("+delta:") {
+            return Err(crate::harvest::HarvestError::ComposedDirtyViewRejectedAsClean {
+                generation_id: gen_id.to_string(),
             });
         }
-        if !self
-            .admitted_delta_paths
-            .is_disjoint(&self.unsupported_or_rejected_dirty_paths)
-        {
-            return Err(ProvenanceBindingError::InconsistentPathSets(
-                "admitted_delta_paths overlaps unsupported_or_rejected_dirty_paths".to_string(),
-            ));
-        }
-        if !self.admitted_delta_paths.is_subset(&self.shadowed_base_paths) {
-            return Err(ProvenanceBindingError::InconsistentPathSets(
-                "admitted_delta_paths must be subset of shadowed_base_paths".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn effective_view_generation_id(&self) -> &str {
-        &self.effective_view_generation_id
-    }
-
-    pub fn base_snapshot_generation_id(&self) -> &str {
-        &self.base_snapshot_generation_id
-    }
-
-    pub fn base_payload_binding_hex(&self) -> &str {
-        &self.base_payload_binding_hex
-    }
-
-    pub fn dirty_change_set_digest_hex(&self) -> &str {
-        &self.dirty_change_set_digest_hex
-    }
-
-    pub fn admitted_delta_paths(&self) -> &BTreeSet<String> {
-        &self.admitted_delta_paths
-    }
-
-    pub fn shadowed_base_paths(&self) -> &BTreeSet<String> {
-        &self.shadowed_base_paths
-    }
-
-    pub fn unsupported_or_rejected_dirty_paths(&self) -> &BTreeSet<String> {
-        &self.unsupported_or_rejected_dirty_paths
-    }
-
-    pub fn topology_completeness(&self) -> &TopologyCompleteness {
-        &self.topology_completeness
-    }
-
-    pub fn freshness_state_kind(&self) -> FreshnessStateKind {
-        self.freshness_state_kind
+        let payload_hex = compute_external_view_content_binding(view);
+        Ok(Self {
+            view,
+            summary: HarvestProvenanceSummary {
+                authority: HarvestProvenanceAuthority::UnverifiedExternalView,
+                freshness_state_kind: None,
+                effective_view_generation_id: gen_id.to_string(),
+                base_snapshot_generation_id: gen_id.to_string(),
+                base_payload_binding_hex: payload_hex,
+                delta_payload_binding_hex: None,
+                dirty_change_set_digest_hex: String::new(),
+                admitted_delta_paths: BTreeSet::new(),
+                shadowed_base_paths: BTreeSet::new(),
+                unsupported_or_rejected_dirty_paths: BTreeSet::new(),
+                topology_completeness: TopologyCompleteness::UnverifiedExternalView,
+            },
+        })
     }
 }
 
@@ -508,7 +510,7 @@ pub struct Stage0Session {
     pub base_identity: Option<SnapshotIdentity>,
     pub live_git_head: Option<String>,
     active_view: Option<Stage0ActiveView>,
-    provenance: Option<HarvestProvenanceContext>,
+    provenance_summary: Option<HarvestProvenanceSummary>,
 }
 
 impl Stage0Session {
@@ -516,14 +518,28 @@ impl Stage0Session {
         self.active_view.as_ref().map(Stage0ActiveView::as_view)
     }
 
-    pub fn provenance(&self) -> Option<&HarvestProvenanceContext> {
-        self.provenance.as_ref()
+    pub fn provenance_summary(&self) -> Option<&HarvestProvenanceSummary> {
+        self.provenance_summary.as_ref()
     }
 
-    pub fn view_and_provenance(&self) -> Option<(&dyn GraphIndexView, &HarvestProvenanceContext)> {
-        match (&self.active_view, &self.provenance) {
-            (Some(v), Some(p)) => Some((v.as_view(), p)),
-            _ => None,
+    /// Production session-bound Stage 1 handle: pairs the verified view & Stage 0 provenance atomically.
+    pub fn harvest_handle(&self) -> Result<HarvestViewHandle<'_>, crate::harvest::HarvestError> {
+        match (&self.active_view, &self.provenance_summary) {
+            (Some(v), Some(summary))
+                if matches!(
+                    self.state,
+                    GraphFreshnessState::UsableFresh { .. }
+                        | GraphFreshnessState::UsableWithDirtyOverlay { .. }
+                ) =>
+            {
+                Ok(HarvestViewHandle {
+                    view: v.as_view(),
+                    summary: summary.clone(),
+                })
+            }
+            _ => Err(crate::harvest::HarvestError::SessionNotUsable(
+                self.state.kind(),
+            )),
         }
     }
 }
@@ -540,7 +556,7 @@ fn non_usable_session(
         base_identity,
         live_git_head,
         active_view: None,
-        provenance: None,
+        provenance_summary: None,
     }
 }
 
@@ -549,6 +565,17 @@ pub fn evaluate_freshness_and_open(
     root: &Path,
     graphs_root: &Path,
     policy: &FreshnessPolicy,
+) -> Stage0Session {
+    evaluate_freshness_and_open_with_hook(root, graphs_root, policy, |_| {})
+}
+
+/// Deterministic Stage 0 test hook enabling concurrent mutation injection immediately before post-capture revalidation (`ADJ-L2-04`).
+#[doc(hidden)]
+pub fn evaluate_freshness_and_open_with_hook<F: FnMut(usize)>(
+    root: &Path,
+    graphs_root: &Path,
+    policy: &FreshnessPolicy,
+    on_before_revalidate: F,
 ) -> Stage0Session {
     // 1. Precedence 1: Unsupported (runtime language mask == 0 or non-Unix O_NOFOLLOW)
     let langs_mask = enabled_implemented_langs_mask();
@@ -568,8 +595,16 @@ pub fn evaluate_freshness_and_open(
             None,
         );
     }
+    if let Err(budget_reason) = policy.validate() {
+        return non_usable_session(
+            GraphFreshnessState::FreshnessUnavailable(budget_reason),
+            String::new(),
+            None,
+            None,
+        );
+    }
 
-    evaluate_unix_with_adapters(root, graphs_root, policy, langs_mask)
+    evaluate_unix_with_adapters(root, graphs_root, policy, langs_mask, on_before_revalidate)
 }
 
 #[cfg(not(any(
@@ -578,11 +613,12 @@ pub fn evaluate_freshness_and_open(
     feature = "tier1b-langs",
     feature = "tier2-langs"
 )))]
-fn evaluate_unix_with_adapters(
+fn evaluate_unix_with_adapters<F: FnMut(usize)>(
     _root: &Path,
     _graphs_root: &Path,
     _policy: &FreshnessPolicy,
     _langs_mask: u32,
+    _on_before_revalidate: F,
 ) -> Stage0Session {
     non_usable_session(
         GraphFreshnessState::Unsupported(UnsupportedReason::NoEnabledLanguageAdapters),
@@ -598,11 +634,68 @@ fn evaluate_unix_with_adapters(
     feature = "tier1b-langs",
     feature = "tier2-langs"
 ))]
-fn evaluate_unix_with_adapters(
+#[allow(clippy::too_many_arguments)]
+fn revalidate_observation<F: FnMut(usize)>(
+    root: &Path,
+    wt_handle: &WorktreeDirHandle,
+    scan_opts: ScanOptions,
+    scan_limits: &ScanLimits,
+    live_digest: &jev_graph::scanner::WorktreeSnapshotDigest,
+    live_git_oid_len: u8,
+    live_git_head_oid: &[u8; 32],
+    manifest: &GraphManifest,
+    opened_payload_blake3_hex: &str,
+    attempt: usize,
+    on_before_revalidate: &mut F,
+) -> Result<bool, UnavailableReason> {
+    on_before_revalidate(attempt);
+    let post_digest = match scan_workspace_worktree_digest_only_with_limits(
+        root,
+        &ScanHooks::default(),
+        scan_opts,
+        scan_limits,
+    ) {
+        Ok(d) => d,
+        Err(SnapshotScanError::BudgetExceeded {
+            resource,
+            actual,
+            limit,
+        }) => {
+            return Err(UnavailableReason::ObservationBudgetExceeded {
+                resource: resource.to_string(),
+                actual,
+                limit,
+            });
+        }
+        Err(e) => return Err(UnavailableReason::WorktreeScanFailed(e.to_string())),
+    };
+    let post_head_ok = read_git_head_oid_bytes(root)
+        .map(|g| g.to_header_fields() == (live_git_oid_len, *live_git_head_oid))
+        .unwrap_or(false);
+    let post_manifest_ok = wt_handle
+        .read_manifest()
+        .ok()
+        .flatten()
+        .is_some_and(|m| {
+            m.generation_id == manifest.generation_id
+                && m.payload_blake3 == opened_payload_blake3_hex
+                && m.dirty_sig_hex == manifest.dirty_sig_hex
+        });
+    Ok(post_digest == *live_digest && post_head_ok && post_manifest_ok)
+}
+
+#[cfg(any(
+    feature = "lang-python",
+    feature = "tier1a-langs",
+    feature = "tier1b-langs",
+    feature = "tier2-langs"
+))]
+fn evaluate_unix_with_adapters<F: FnMut(usize)>(
     root: &Path,
     graphs_root: &Path,
     policy: &FreshnessPolicy,
     langs_mask: u32,
+    mut on_before_revalidate: F,
 ) -> Stage0Session {
     let worktree_id = match derive_worktree_id(root) {
         Ok(id) => id,
@@ -618,34 +711,77 @@ fn evaluate_unix_with_adapters(
         }
     };
 
-    let git_oid = match read_git_head_oid_bytes(root) {
-        Ok(ok) => ok,
-        Err(e) => {
-            return non_usable_session(
-                GraphFreshnessState::FreshnessUnavailable(UnavailableReason::GitHeadLookupFailed(
-                    e.to_string(),
-                )),
-                worktree_id,
-                None,
-                None,
-            );
-        }
-    };
-    let (live_git_oid_len, live_git_head_oid) = git_oid.to_header_fields();
-    let live_head_hex = if live_git_oid_len == 0 {
-        None
-    } else {
-        Some(hex_encode_slice(&live_git_head_oid[..live_git_oid_len as usize]))
-    };
-
     let scan_opts = ScanOptions {
         enabled_langs_mask: langs_mask,
         resolution_profile_id: RESOLUTION_PROFILE_ID_V1,
     };
+    let scan_limits = ScanLimits {
+        max_source_files: policy.max_observed_worktree_files,
+        max_total_source_bytes: policy.max_observed_source_bytes,
+        max_total_manifest_bytes: policy.overlay_budgets.max_total_manifest_bytes,
+    };
 
     for attempt in 0..=policy.max_revalidation_retries {
-        let live_snap = match scan_workspace_worktree_with_options(root, &ScanHooks::default(), scan_opts) {
+        let git_oid = match read_git_head_oid_bytes(root) {
+            Ok(ok) => ok,
+            Err(e) => {
+                return non_usable_session(
+                    GraphFreshnessState::FreshnessUnavailable(UnavailableReason::GitHeadLookupFailed(
+                        e.to_string(),
+                    )),
+                    worktree_id,
+                    None,
+                    None,
+                );
+            }
+        };
+        let (live_git_oid_len, live_git_head_oid) = git_oid.to_header_fields();
+        let live_head_hex = if live_git_oid_len == 0 {
+            None
+        } else {
+            Some(hex_encode_slice(&live_git_head_oid[..live_git_oid_len as usize]))
+        };
+
+        let live_snap = match scan_workspace_worktree_with_limits(
+            root,
+            &ScanHooks::default(),
+            scan_opts,
+            &scan_limits,
+        ) {
             Ok(s) => s,
+            Err(SnapshotScanError::BudgetExceeded {
+                resource,
+                actual,
+                limit,
+            }) => {
+                return non_usable_session(
+                    GraphFreshnessState::FreshnessUnavailable(
+                        UnavailableReason::ObservationBudgetExceeded {
+                            resource: resource.to_string(),
+                            actual,
+                            limit,
+                        },
+                    ),
+                    worktree_id,
+                    None,
+                    live_head_hex,
+                );
+            }
+            Err(SnapshotScanError::ConcurrentMutation { path }) => {
+                if attempt == policy.max_revalidation_retries {
+                    return non_usable_session(
+                        GraphFreshnessState::FreshnessUnavailable(
+                            UnavailableReason::ConcurrentWorktreeChange(format!(
+                                "worktree entry '{path}' mutated during capture"
+                            )),
+                        ),
+                        worktree_id,
+                        None,
+                        live_head_hex,
+                    );
+                }
+                continue;
+            }
             Err(e) => {
                 return non_usable_session(
                     GraphFreshnessState::FreshnessUnavailable(UnavailableReason::WorktreeScanFailed(
@@ -658,30 +794,22 @@ fn evaluate_unix_with_adapters(
             }
         };
 
-        if live_snap.sources.len() > policy.max_observed_worktree_files {
-            return non_usable_session(
-                GraphFreshnessState::FreshnessUnavailable(UnavailableReason::ObservationBudgetExceeded {
-                    resource: "max_observed_worktree_files".to_string(),
-                    actual: live_snap.sources.len(),
-                    limit: policy.max_observed_worktree_files,
-                }),
-                worktree_id,
-                None,
-                live_head_hex,
-            );
-        }
-        let total_src_bytes: usize = live_snap.sources.values().map(Vec::len).sum();
-        if total_src_bytes > policy.max_observed_source_bytes {
-            return non_usable_session(
-                GraphFreshnessState::FreshnessUnavailable(UnavailableReason::ObservationBudgetExceeded {
-                    resource: "max_observed_source_bytes".to_string(),
-                    actual: total_src_bytes,
-                    limit: policy.max_observed_source_bytes,
-                }),
-                worktree_id,
-                None,
-                live_head_hex,
-            );
+        if live_snap.digest.git_oid_len != live_git_oid_len
+            || live_snap.digest.git_head_oid != live_git_head_oid
+        {
+            if attempt == policy.max_revalidation_retries {
+                return non_usable_session(
+                    GraphFreshnessState::FreshnessUnavailable(
+                        UnavailableReason::ConcurrentWorktreeChange(
+                            "git HEAD mutated during initial capture".to_string(),
+                        ),
+                    ),
+                    worktree_id,
+                    None,
+                    live_head_hex,
+                );
+            }
+            continue;
         }
 
         let (layout, wt_handle) = match open_worktree_handle(graphs_root, &worktree_id) {
@@ -689,11 +817,33 @@ fn evaluate_unix_with_adapters(
             Err(sess) => return *sess,
         };
 
-        let (manifest, opened_base) =
-            match open_manifest_and_snapshot_coherently(&layout, &wt_handle, policy.open_mode, &worktree_id, &live_head_hex, langs_mask) {
-                Ok(pair) => pair,
-                Err(sess) => return *sess,
-            };
+        let (manifest, opened_base) = match open_manifest_and_snapshot_coherently(
+            &layout,
+            &wt_handle,
+            policy.open_mode,
+            &worktree_id,
+            &live_head_hex,
+            langs_mask,
+        ) {
+            Ok(pair) => pair,
+            Err(OpenCoherenceError::ConcurrentMismatch) => {
+                if attempt == policy.max_revalidation_retries {
+                    return non_usable_session(
+                        GraphFreshnessState::FreshnessUnavailable(
+                            UnavailableReason::ConcurrentWorktreeChange(
+                                "manifest vs opened snapshot payload/generation mismatch".to_string(),
+                            ),
+                        ),
+                        worktree_id,
+                        None,
+                        live_head_hex,
+                    );
+                }
+                continue;
+            }
+            Err(OpenCoherenceError::Session(sess)) => return *sess,
+        };
+        let opened_payload_blake3_hex = opened_base.payload_blake3_hex();
 
         let base_ident = SnapshotIdentity {
             worktree_id: worktree_id.clone(),
@@ -701,7 +851,7 @@ fn evaluate_unix_with_adapters(
             git_oid_len: manifest.git_oid_len,
             git_head_oid_hex: manifest.git_head_oid_hex.clone(),
             dirty_sig_hex: manifest.dirty_sig_hex.clone(),
-            payload_blake3_hex: manifest.payload_blake3.clone(),
+            payload_blake3_hex: opened_payload_blake3_hex.clone(),
             enabled_langs_mask: langs_mask,
             resolution_profile_id: RESOLUTION_PROFILE_ID_V1,
             format_version: manifest.format_version,
@@ -712,7 +862,7 @@ fn evaluate_unix_with_adapters(
         let live_dirty_sig_hex = hex_encode_slice(&live_snap.digest.dirty_sig);
         let live_head_cmp = live_head_hex.as_deref().unwrap_or("");
 
-        // Precedence 5: UsableFresh (exact live-state equality!)
+        // Precedence 5: UsableFresh (exact live-state equality + unified post-capture revalidation!)
         if live_snap.digest.git_oid_len == manifest.git_oid_len
             && live_head_cmp == manifest.git_head_oid_hex
             && live_dirty_sig_hex == manifest.dirty_sig_hex
@@ -732,7 +882,7 @@ fn evaluate_unix_with_adapters(
                     };
                     if !entries.is_empty() {
                         if let Err(hazard_state) =
-                            check_dirty_boundary_hazards(root, &entries, &live_snap, langs_mask)
+                            check_dirty_boundary_hazards(root, &entries, &live_snap, langs_mask, &policy.overlay_budgets)
                         {
                             return non_usable_session(
                                 hazard_state,
@@ -746,26 +896,96 @@ fn evaluate_unix_with_adapters(
                 }
                 _ => None,
             };
-            let (active, prov) = match opened_base {
+
+            match revalidate_observation(
+                root,
+                &wt_handle,
+                scan_opts,
+                &scan_limits,
+                &live_snap.digest,
+                live_git_oid_len,
+                &live_git_head_oid,
+                &manifest,
+                &opened_payload_blake3_hex,
+                attempt,
+                &mut on_before_revalidate,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if attempt == policy.max_revalidation_retries {
+                        return non_usable_session(
+                            GraphFreshnessState::FreshnessUnavailable(
+                                UnavailableReason::ConcurrentWorktreeChange(
+                                    "worktree or published snapshot/payload mutated during UsableFresh evaluation"
+                                        .to_string(),
+                                ),
+                            ),
+                            worktree_id,
+                            Some(base_ident),
+                            live_head_hex,
+                        );
+                    }
+                    continue;
+                }
+                Err(reason) => {
+                    return non_usable_session(
+                        GraphFreshnessState::FreshnessUnavailable(reason),
+                        worktree_id,
+                        Some(base_ident),
+                        live_head_hex,
+                    );
+                }
+            }
+
+            let state = GraphFreshnessState::UsableFresh {
+                exact_live_state_match: true,
+                git_worktree_clean: git_clean,
+            };
+            let (active, summary) = match opened_base {
                 OpenedBase::Mmap(m) => {
-                    let p = HarvestProvenanceContext::for_clean_mmap(&m);
-                    (Stage0ActiveView::BaseMmap(m), p)
+                    let gen_id = m.generation_id().to_string();
+                    let payload_hex = hex_encode_slice(&m.header().payload_blake3);
+                    let s = HarvestProvenanceSummary {
+                        authority: HarvestProvenanceAuthority::VerifiedStage0Session,
+                        freshness_state_kind: Some(state.kind()),
+                        effective_view_generation_id: gen_id.clone(),
+                        base_snapshot_generation_id: gen_id,
+                        base_payload_binding_hex: payload_hex,
+                        delta_payload_binding_hex: None,
+                        dirty_change_set_digest_hex: String::new(),
+                        admitted_delta_paths: BTreeSet::new(),
+                        shadowed_base_paths: BTreeSet::new(),
+                        unsupported_or_rejected_dirty_paths: BTreeSet::new(),
+                        topology_completeness: TopologyCompleteness::CompleteCleanSnapshot,
+                    };
+                    (Stage0ActiveView::BaseMmap(m), s)
                 }
                 OpenedBase::Owned(o) => {
-                    let p = HarvestProvenanceContext::for_clean_owned(&o);
-                    (Stage0ActiveView::BaseOwned(o), p)
+                    let gen_id = o.generation_id().to_string();
+                    let payload_hex = hex_encode_slice(&o.header().payload_blake3);
+                    let s = HarvestProvenanceSummary {
+                        authority: HarvestProvenanceAuthority::VerifiedStage0Session,
+                        freshness_state_kind: Some(state.kind()),
+                        effective_view_generation_id: gen_id.clone(),
+                        base_snapshot_generation_id: gen_id,
+                        base_payload_binding_hex: payload_hex,
+                        delta_payload_binding_hex: None,
+                        dirty_change_set_digest_hex: String::new(),
+                        admitted_delta_paths: BTreeSet::new(),
+                        shadowed_base_paths: BTreeSet::new(),
+                        unsupported_or_rejected_dirty_paths: BTreeSet::new(),
+                        topology_completeness: TopologyCompleteness::CompleteCleanSnapshot,
+                    };
+                    (Stage0ActiveView::BaseOwned(o), s)
                 }
             };
             return Stage0Session {
-                state: GraphFreshnessState::UsableFresh {
-                    exact_live_state_match: true,
-                    git_worktree_clean: git_clean,
-                },
+                state,
                 worktree_id,
                 base_identity: Some(base_ident),
                 live_git_head: live_head_hex,
                 active_view: Some(active),
-                provenance: Some(prov),
+                provenance_summary: Some(summary),
             };
         }
 
@@ -856,41 +1076,44 @@ fn evaluate_unix_with_adapters(
                     }
                 };
 
-                // Bounded post-check revalidation (RC-L2-01)
-                let post_digest = match scan_workspace_worktree_digest_only(root, &ScanHooks::default(), scan_opts) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        return non_usable_session(
-                            GraphFreshnessState::FreshnessUnavailable(UnavailableReason::WorktreeScanFailed(e.to_string())),
-                            worktree_id,
-                            Some(base_ident),
-                            live_head_hex,
-                        );
-                    }
-                };
-                let post_head_ok = read_git_head_oid_bytes(root)
-                    .map(|g| g.to_header_fields() == (live_git_oid_len, live_git_head_oid))
-                    .unwrap_or(false);
-                let post_gen_ok = wt_handle
-                    .read_manifest()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.generation_id == manifest.generation_id);
-
-                if post_digest != live_snap.digest || !post_head_ok || !post_gen_ok {
-                    if attempt == policy.max_revalidation_retries {
-                        return non_usable_session(
-                            GraphFreshnessState::FreshnessUnavailable(
-                                UnavailableReason::ConcurrentWorktreeChange(
-                                    "worktree or published generation mutated during freshness evaluation".to_string(),
+                // Bounded post-check revalidation binding generation + payload_blake3 + dirty_sig (ADJ-L2-04)
+                match revalidate_observation(
+                    root,
+                    &wt_handle,
+                    scan_opts,
+                    &scan_limits,
+                    &live_snap.digest,
+                    live_git_oid_len,
+                    &live_git_head_oid,
+                    &manifest,
+                    &opened_payload_blake3_hex,
+                    attempt,
+                    &mut on_before_revalidate,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if attempt == policy.max_revalidation_retries {
+                            return non_usable_session(
+                                GraphFreshnessState::FreshnessUnavailable(
+                                    UnavailableReason::ConcurrentWorktreeChange(
+                                        "worktree or published generation/payload mutated during freshness evaluation".to_string(),
+                                    ),
                                 ),
-                            ),
+                                worktree_id,
+                                Some(base_ident),
+                                live_head_hex,
+                            );
+                        }
+                        continue;
+                    }
+                    Err(reason) => {
+                        return non_usable_session(
+                            GraphFreshnessState::FreshnessUnavailable(reason),
                             worktree_id,
                             Some(base_ident),
                             live_head_hex,
                         );
                     }
-                    continue;
                 }
 
                 let shadowed = dirty_changes.shadowed_paths().clone();
@@ -901,7 +1124,8 @@ fn evaluate_unix_with_adapters(
                     unsupported_or_rejected_dirty_paths: unsupported_or_rejected_dirty_paths.clone(),
                     dirty_change_set_digest_hex: digest_hex.clone(),
                 };
-                let (active, prov) = match opened_base {
+                let state_kind = state.kind();
+                let (active, summary) = match opened_base {
                     OpenedBase::Mmap(m) => {
                         let composed = match BasePlusDeltaView::from_mmap_base(
                             m,
@@ -922,8 +1146,21 @@ fn evaluate_unix_with_adapters(
                                 );
                             }
                         };
-                        let p = HarvestProvenanceContext::for_base_plus_delta(&composed, state.kind());
-                        (Stage0ActiveView::OverlayMmap(composed), p)
+                        let dp = composed.provenance();
+                        let s = HarvestProvenanceSummary {
+                            authority: HarvestProvenanceAuthority::VerifiedStage0Session,
+                            freshness_state_kind: Some(state_kind),
+                            effective_view_generation_id: dp.effective_generation_id,
+                            base_snapshot_generation_id: dp.base_generation_id,
+                            base_payload_binding_hex: dp.base_payload_binding_hex,
+                            delta_payload_binding_hex: Some(dp.delta_payload_binding_hex),
+                            dirty_change_set_digest_hex: dp.dirty_change_set_digest_hex,
+                            admitted_delta_paths,
+                            shadowed_base_paths: dp.shadowed_base_paths,
+                            unsupported_or_rejected_dirty_paths: dp.unsupported_or_rejected_dirty_paths,
+                            topology_completeness: dp.topology_completeness,
+                        };
+                        (Stage0ActiveView::OverlayMmap(composed), s)
                     }
                     OpenedBase::Owned(o) => {
                         let composed = match BasePlusDeltaView::from_owned_base(
@@ -945,8 +1182,21 @@ fn evaluate_unix_with_adapters(
                                 );
                             }
                         };
-                        let p = HarvestProvenanceContext::for_base_plus_delta(&composed, state.kind());
-                        (Stage0ActiveView::OverlayOwned(composed), p)
+                        let dp = composed.provenance();
+                        let s = HarvestProvenanceSummary {
+                            authority: HarvestProvenanceAuthority::VerifiedStage0Session,
+                            freshness_state_kind: Some(state_kind),
+                            effective_view_generation_id: dp.effective_generation_id,
+                            base_snapshot_generation_id: dp.base_generation_id,
+                            base_payload_binding_hex: dp.base_payload_binding_hex,
+                            delta_payload_binding_hex: Some(dp.delta_payload_binding_hex),
+                            dirty_change_set_digest_hex: dp.dirty_change_set_digest_hex,
+                            admitted_delta_paths,
+                            shadowed_base_paths: dp.shadowed_base_paths,
+                            unsupported_or_rejected_dirty_paths: dp.unsupported_or_rejected_dirty_paths,
+                            topology_completeness: dp.topology_completeness,
+                        };
+                        (Stage0ActiveView::OverlayOwned(composed), s)
                     }
                 };
                 return Stage0Session {
@@ -955,7 +1205,7 @@ fn evaluate_unix_with_adapters(
                     base_identity: Some(base_ident),
                     live_git_head: live_head_hex,
                     active_view: Some(active),
-                    provenance: Some(prov),
+                    provenance_summary: Some(summary),
                 };
             }
         }
@@ -973,6 +1223,39 @@ fn evaluate_unix_with_adapters(
 enum OpenedBase {
     Mmap(MmapCsrView),
     Owned(OwnedCsrView),
+}
+
+#[cfg(any(
+    feature = "lang-python",
+    feature = "tier1a-langs",
+    feature = "tier1b-langs",
+    feature = "tier2-langs"
+))]
+impl OpenedBase {
+    fn payload_blake3_hex(&self) -> String {
+        match self {
+            Self::Mmap(m) => hex_encode_slice(&m.header().payload_blake3),
+            Self::Owned(o) => hex_encode_slice(&o.header().payload_blake3),
+        }
+    }
+
+    fn header_generation_id(&self) -> u64 {
+        match self {
+            Self::Mmap(m) => m.header().generation_id,
+            Self::Owned(o) => o.header().generation_id,
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python",
+    feature = "tier1a-langs",
+    feature = "tier1b-langs",
+    feature = "tier2-langs"
+))]
+enum OpenCoherenceError {
+    ConcurrentMismatch,
+    Session(Box<Stage0Session>),
 }
 
 #[cfg(any(
@@ -1038,24 +1321,24 @@ fn open_manifest_and_snapshot_coherently(
     worktree_id: &str,
     live_head_hex: &Option<String>,
     langs_mask: u32,
-) -> Result<(GraphManifest, OpenedBase), Box<Stage0Session>> {
+) -> Result<(GraphManifest, OpenedBase), OpenCoherenceError> {
     let manifest = match wt_handle.read_manifest() {
         Ok(Some(m)) => m,
         Ok(None) => {
-            return Err(Box::new(non_usable_session(
+            return Err(OpenCoherenceError::Session(Box::new(non_usable_session(
                 GraphFreshnessState::Missing(MissingReason::ManifestAbsent),
                 worktree_id.to_string(),
                 None,
                 live_head_hex.clone(),
-            )));
+            ))));
         }
         Err(e) => {
-            return Err(Box::new(non_usable_session(
+            return Err(OpenCoherenceError::Session(Box::new(non_usable_session(
                 GraphFreshnessState::Incompatible(IncompatibleReason::MalformedManifest(e.to_string())),
                 worktree_id.to_string(),
                 None,
                 live_head_hex.clone(),
-            )));
+            ))));
         }
     };
 
@@ -1074,7 +1357,7 @@ fn open_manifest_and_snapshot_coherently(
     };
 
     if manifest.schema_version != 1 {
-        return Err(Box::new(non_usable_session(
+        return Err(OpenCoherenceError::Session(Box::new(non_usable_session(
             GraphFreshnessState::Incompatible(IncompatibleReason::ManifestSchemaMismatch {
                 found: manifest.schema_version,
                 expected: 1,
@@ -1082,10 +1365,10 @@ fn open_manifest_and_snapshot_coherently(
             worktree_id.to_string(),
             Some(base_ident),
             live_head_hex.clone(),
-        )));
+        ))));
     }
     if manifest.format_version != JEVIDX_FORMAT_VERSION || manifest.abi_flags != CURRENT_ABI_FLAGS {
-        return Err(Box::new(non_usable_session(
+        return Err(OpenCoherenceError::Session(Box::new(non_usable_session(
             GraphFreshnessState::Incompatible(IncompatibleReason::FormatOrAbiMismatch {
                 format_version: manifest.format_version,
                 abi_flags: manifest.abi_flags,
@@ -1093,10 +1376,10 @@ fn open_manifest_and_snapshot_coherently(
             worktree_id.to_string(),
             Some(base_ident),
             live_head_hex.clone(),
-        )));
+        ))));
     }
     if manifest.builder_semantics_ver != CURRENT_BUILDER_SEMANTICS_VER {
-        return Err(Box::new(non_usable_session(
+        return Err(OpenCoherenceError::Session(Box::new(non_usable_session(
             GraphFreshnessState::Incompatible(IncompatibleReason::BuilderSemanticsMismatch {
                 found: manifest.builder_semantics_ver,
                 expected: CURRENT_BUILDER_SEMANTICS_VER,
@@ -1104,7 +1387,7 @@ fn open_manifest_and_snapshot_coherently(
             worktree_id.to_string(),
             Some(base_ident),
             live_head_hex.clone(),
-        )));
+        ))));
     }
 
     let snap_res = match mode {
@@ -1112,37 +1395,44 @@ fn open_manifest_and_snapshot_coherently(
         OpenViewMode::Mmap => unsafe { MmapCsrView::open_latest(layout) }.map(OpenedBase::Mmap),
     };
     match snap_res {
-        Ok(view) => Ok((manifest, view)),
-        Err(GraphOpenError::NotPublished) => Err(Box::new(non_usable_session(
+        Ok(view) => {
+            if view.header_generation_id() != manifest.generation_id
+                || view.payload_blake3_hex() != manifest.payload_blake3
+            {
+                return Err(OpenCoherenceError::ConcurrentMismatch);
+            }
+            Ok((manifest, view))
+        }
+        Err(GraphOpenError::NotPublished) => Err(OpenCoherenceError::Session(Box::new(non_usable_session(
             GraphFreshnessState::Missing(MissingReason::ManifestAbsent),
             worktree_id.to_string(),
             None,
             live_head_hex.clone(),
-        ))),
-        Err(GraphOpenError::GcRaceExhausted { last_path }) => Err(Box::new(non_usable_session(
+        )))),
+        Err(GraphOpenError::GcRaceExhausted { last_path }) => Err(OpenCoherenceError::Session(Box::new(non_usable_session(
             GraphFreshnessState::FreshnessUnavailable(UnavailableReason::SnapshotGcRaceExhausted(last_path)),
             worktree_id.to_string(),
             Some(base_ident),
             live_head_hex.clone(),
-        ))),
+        )))),
         Err(GraphOpenError::Storage(jev_storage::StorageError::Io(e)))
             if e.kind() == std::io::ErrorKind::NotFound =>
         {
-            Err(Box::new(non_usable_session(
+            Err(OpenCoherenceError::Session(Box::new(non_usable_session(
                 GraphFreshnessState::Missing(MissingReason::SnapshotFileAbsent {
                     snapshot_file: manifest.snapshot_file,
                 }),
                 worktree_id.to_string(),
                 Some(base_ident),
                 live_head_hex.clone(),
-            )))
+            ))))
         }
-        Err(e) => Err(Box::new(non_usable_session(
+        Err(e) => Err(OpenCoherenceError::Session(Box::new(non_usable_session(
             GraphFreshnessState::Incompatible(IncompatibleReason::SnapshotValidationFailed(e.to_string())),
             worktree_id.to_string(),
             Some(base_ident),
             live_head_hex.clone(),
-        ))),
+        )))),
     }
 }
 
@@ -1376,18 +1666,71 @@ fn read_head_tree_and_index_modes(
     feature = "tier1b-langs",
     feature = "tier2-langs"
 ))]
-fn read_git_blob_by_oid(root: &Path, oid: &str) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
+fn read_git_blob_by_oid_bounded(
+    root: &Path,
+    oid: &str,
+    max_single_bytes: usize,
+    max_remaining_agg_bytes: usize,
+) -> Result<Vec<u8>, GraphFreshnessState> {
+    let mut child = Command::new("git")
         .args(["-C", &root.to_string_lossy(), "cat-file", "blob", oid])
-        .output()
-        .map_err(|e| format!("git cat-file failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git cat-file blob {oid} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            GraphFreshnessState::FreshnessUnavailable(UnavailableReason::GitStatusFailed(format!(
+                "git cat-file spawn failed: {e}"
+            )))
+        })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        GraphFreshnessState::FreshnessUnavailable(UnavailableReason::GitStatusFailed(
+            "git cat-file missing stdout pipe".to_string(),
+        ))
+    })?;
+    let cap = max_single_bytes.min(max_remaining_agg_bytes);
+    let mut buf = Vec::new();
+    let read_res = (&mut stdout)
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf);
+    if buf.len() > cap {
+        let _ = child.kill();
+        let _ = child.wait();
+        let (resource, limit) = if max_single_bytes <= max_remaining_agg_bytes {
+            ("max_single_file_bytes", max_single_bytes)
+        } else {
+            ("max_aggregate_delta_source_bytes", max_remaining_agg_bytes)
+        };
+        return Err(GraphFreshnessState::Stale(
+            StaleReason::DirtyDeltaExceedsOverlayBound {
+                actual: buf.len(),
+                limit,
+                detail: resource.to_string(),
+            },
         ));
     }
-    Ok(out.stdout)
+    let status = child.wait().map_err(|e| {
+        GraphFreshnessState::FreshnessUnavailable(UnavailableReason::GitStatusFailed(format!(
+            "git cat-file wait failed: {e}"
+        )))
+    })?;
+    if let Err(e) = read_res {
+        return Err(GraphFreshnessState::FreshnessUnavailable(
+            UnavailableReason::GitStatusFailed(format!("git cat-file read failed: {e}")),
+        ));
+    }
+    if !status.success() {
+        let mut err_buf = Vec::new();
+        if let Some(mut se) = child.stderr {
+            let _ = (&mut se).take(4096).read_to_end(&mut err_buf);
+        }
+        return Err(GraphFreshnessState::FreshnessUnavailable(
+            UnavailableReason::GitStatusFailed(format!(
+                "git cat-file blob {oid} failed: {}",
+                String::from_utf8_lossy(&err_buf)
+            )),
+        ));
+    }
+    Ok(buf)
 }
 
 #[cfg(any(
@@ -1426,6 +1769,7 @@ fn check_dirty_boundary_hazards(
     status_entries: &[PorcelainEntry],
     live_snap: &jev_graph::scanner::WorkspaceSourceSnapshot,
     langs_mask: u32,
+    overlay_budgets: &OverlayBudgets,
 ) -> Result<BoundaryCheckResult, GraphFreshnessState> {
     let mut dirty_paths = BTreeSet::new();
     let mut rename_pairs: BTreeMap<String, String> = BTreeMap::new(); // new -> old
@@ -1483,6 +1827,16 @@ fn check_dirty_boundary_hazards(
                 },
             ));
         }
+    }
+
+    if dirty_paths.len() > overlay_budgets.max_dirty_ops {
+        return Err(GraphFreshnessState::Stale(
+            StaleReason::DirtyDeltaExceedsOverlayBound {
+                actual: dirty_paths.len(),
+                limit: overlay_budgets.max_dirty_ops,
+                detail: "max_dirty_ops".to_string(),
+            },
+        ));
     }
 
     let (head_meta, idx_modes) = read_head_tree_and_index_modes(root, &dirty_paths)
@@ -1564,16 +1918,17 @@ fn evaluate_dirty_overlay_inputs(
     live_git_head_oid: &[u8; 32],
     policy: &FreshnessPolicy,
 ) -> Result<DirtyPlan, GraphFreshnessState> {
-    // 1. Check conflicts, type changes, symlinks, submodules, and manifest edits FIRST.
+    // 1. Check conflicts, type changes, symlinks, submodules, manifest edits, and max_dirty_ops FIRST.
     let BoundaryCheckResult {
         dirty_paths,
         rename_pairs,
         head_meta,
-    } = check_dirty_boundary_hazards(root, status_entries, live_snap, langs_mask)?;
+    } = check_dirty_boundary_hazards(root, status_entries, live_snap, langs_mask, &policy.overlay_budgets)?;
 
-    // 2. Reconstruct W_head from live_snap + HEAD blobs over dirty_paths
-    let mut head_sources = live_snap.sources.clone();
-    let head_manifests = live_snap.manifests.clone();
+    // 2. Bounded zero-clone W_head reconstruction over borrowed &[u8] references (S03).
+    // Only dirty_paths HEAD blobs are allocated (<= max_dirty_ops, bounded by max_single_file_bytes & max_aggregate_delta_source_bytes).
+    let mut head_blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut agg_head_bytes: usize = 0;
     let mut c_rej = live_snap.c_rejected_header_paths.clone();
     let mut cpp_rej = live_snap.cpp_rejected_header_paths.clone();
     let mut kt_rej = live_snap.kotlin_inventory.rejected_kt_paths.clone();
@@ -1581,7 +1936,6 @@ fn evaluate_dirty_overlay_inputs(
     let mut sw_rej = live_snap.swift_inventory.rejected_swift_paths.clone();
 
     for p in &dirty_paths {
-        head_sources.remove(p);
         c_rej.remove(p);
         cpp_rej.remove(p);
         kt_rej.remove(p);
@@ -1592,15 +1946,23 @@ fn evaluate_dirty_overlay_inputs(
             if hm.kind != "blob" {
                 continue;
             }
-            let blob = read_git_blob_by_oid(root, &hm.oid).map_err(|e| {
-                GraphFreshnessState::FreshnessUnavailable(UnavailableReason::GitStatusFailed(e))
-            })?;
+            let rem_agg = policy
+                .overlay_budgets
+                .max_aggregate_delta_source_bytes
+                .saturating_sub(agg_head_bytes);
+            let blob = read_git_blob_by_oid_bounded(
+                root,
+                &hm.oid,
+                policy.overlay_budgets.max_single_file_bytes,
+                rem_agg,
+            )?;
+            agg_head_bytes = agg_head_bytes.saturating_add(blob.len());
             if (langs_mask & jev_graph::scanner::LANG_MASK_KOTLIN) != 0 && p.ends_with(".java") {
                 kt_java.insert(p.clone());
             }
             match classify_workspace_entry_bytes(p, &blob, langs_mask) {
                 ScannerEntryClassification::AdmittedSource => {
-                    head_sources.insert(p.clone(), blob);
+                    head_blobs.insert(p.clone(), blob);
                 }
                 ScannerEntryClassification::RejectedCHeader => {
                     c_rej.insert(p.clone());
@@ -1619,19 +1981,31 @@ fn evaluate_dirty_overlay_inputs(
         }
     }
 
-    let w_head_sig = compute_dirty_sig_v2_from_inputs(&WorktreeSigV2Inputs {
+    let mut head_sources_borrowed: BTreeMap<&str, &[u8]> = live_snap
+        .sources
+        .iter()
+        .filter(|(k, _)| !dirty_paths.contains(k.as_str()))
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    for (p, blob) in &head_blobs {
+        head_sources_borrowed.insert(p.as_str(), blob.as_slice());
+    }
+
+    let w_head_sig = compute_dirty_sig_v2_with_borrowed_inputs(&WorktreeSigV2BorrowedInputs {
         enabled_langs_mask: langs_mask,
         resolution_profile_id: RESOLUTION_PROFILE_ID_V1,
         git_oid_len: live_git_oid_len,
         git_head_oid: live_git_head_oid,
-        manifests: &head_manifests,
-        sources: &head_sources,
+        manifests: &live_snap.manifests,
+        sources: &head_sources_borrowed,
         c_rejected_header_paths: &c_rej,
         cpp_rejected_header_paths: &cpp_rej,
         kt_rejected_paths: &kt_rej,
         kt_colocated_java_paths: &kt_java,
         swift_rejected_paths: &sw_rej,
     });
+    drop(head_sources_borrowed);
+    drop(head_blobs);
     let w_head_sig_hex = hex_encode_slice(&w_head_sig);
     if w_head_sig_hex != manifest_dirty_sig_hex {
         return Err(GraphFreshnessState::Stale(

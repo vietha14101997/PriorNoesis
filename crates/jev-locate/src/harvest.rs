@@ -1,5 +1,6 @@
 use crate::freshness::{
-    FreshnessStateKind, HarvestProvenanceContext, ProvenanceBindingError,
+    FreshnessStateKind, HarvestProvenanceAuthority, HarvestProvenanceSummary, HarvestViewHandle,
+    Stage0Session,
 };
 use crate::DEFAULT_WIDE_LIMIT;
 use jev_graph::{
@@ -12,12 +13,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 pub const DEFAULT_MAX_QUERY_BYTES: usize = 4_096;
+pub const HARD_MAX_QUERY_BYTES: usize = 16_384;
 pub const DEFAULT_MAX_INPUT_ITEMS_PER_FIELD: usize = 128;
+pub const HARD_MAX_INPUT_ITEMS_PER_FIELD: usize = 512;
+pub const DEFAULT_MAX_TOTAL_INPUT_BYTES: usize = 65_536;
+pub const HARD_MAX_TOTAL_INPUT_BYTES: usize = 65_536;
+pub const DEFAULT_MAX_SCOPE_PREFIX_BYTES: usize = 4_096;
+pub const HARD_MAX_SCOPE_PREFIX_BYTES: usize = 4_096;
 pub const DEFAULT_MAX_QUERY_TOKENS: usize = 64;
+pub const HARD_MAX_QUERY_TOKENS: usize = 128;
 pub const DEFAULT_PER_CHANNEL_RAW_LIMIT: usize = 256;
+pub const HARD_MAX_PER_CHANNEL_RAW_LIMIT: usize = 1_024;
 pub const DEFAULT_MAX_UNIQUE_FILES_CONSIDERED: usize = 512;
+pub const HARD_MAX_UNIQUE_FILES_CONSIDERED: usize = 2_048;
 pub const DEFAULT_MAX_SYMBOLS_PER_CANDIDATE: usize = 16;
+pub const HARD_MAX_SYMBOLS_PER_CANDIDATE: usize = 64;
+pub const HARD_MAX_WIDE_LIMIT: usize = 256;
 pub const DEFAULT_MAX_RESULT_DTO_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_RESULT_DTO_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +44,8 @@ pub enum SearchTermMode {
 pub struct HarvestBudgets {
     pub max_query_bytes: usize,
     pub max_input_items_per_field: usize,
+    pub max_total_input_bytes: usize,
+    pub max_scope_prefix_bytes: usize,
     pub max_query_tokens: usize,
     pub per_channel_raw_limit: usize,
     pub max_unique_files_considered: usize,
@@ -44,6 +59,8 @@ impl Default for HarvestBudgets {
         Self {
             max_query_bytes: DEFAULT_MAX_QUERY_BYTES,
             max_input_items_per_field: DEFAULT_MAX_INPUT_ITEMS_PER_FIELD,
+            max_total_input_bytes: DEFAULT_MAX_TOTAL_INPUT_BYTES,
+            max_scope_prefix_bytes: DEFAULT_MAX_SCOPE_PREFIX_BYTES,
             max_query_tokens: DEFAULT_MAX_QUERY_TOKENS,
             per_channel_raw_limit: DEFAULT_PER_CHANNEL_RAW_LIMIT,
             max_unique_files_considered: DEFAULT_MAX_UNIQUE_FILES_CONSIDERED,
@@ -51,6 +68,62 @@ impl Default for HarvestBudgets {
             wide_limit: DEFAULT_WIDE_LIMIT,
             max_result_dto_estimated_bytes: DEFAULT_MAX_RESULT_DTO_BYTES,
         }
+    }
+}
+
+impl HarvestBudgets {
+    /// Enforce non-bypassable hard upper ceilings before Stage 1 input normalization (`S03`).
+    pub fn validate(&self) -> Result<(), HarvestError> {
+        let checks = [
+            ("max_query_bytes", self.max_query_bytes, HARD_MAX_QUERY_BYTES),
+            (
+                "max_input_items_per_field",
+                self.max_input_items_per_field,
+                HARD_MAX_INPUT_ITEMS_PER_FIELD,
+            ),
+            (
+                "max_total_input_bytes",
+                self.max_total_input_bytes,
+                HARD_MAX_TOTAL_INPUT_BYTES,
+            ),
+            (
+                "max_scope_prefix_bytes",
+                self.max_scope_prefix_bytes,
+                HARD_MAX_SCOPE_PREFIX_BYTES,
+            ),
+            ("max_query_tokens", self.max_query_tokens, HARD_MAX_QUERY_TOKENS),
+            (
+                "per_channel_raw_limit",
+                self.per_channel_raw_limit,
+                HARD_MAX_PER_CHANNEL_RAW_LIMIT,
+            ),
+            (
+                "max_unique_files_considered",
+                self.max_unique_files_considered,
+                HARD_MAX_UNIQUE_FILES_CONSIDERED,
+            ),
+            (
+                "max_symbols_per_candidate",
+                self.max_symbols_per_candidate,
+                HARD_MAX_SYMBOLS_PER_CANDIDATE,
+            ),
+            ("wide_limit", self.wide_limit, HARD_MAX_WIDE_LIMIT),
+            (
+                "max_result_dto_estimated_bytes",
+                self.max_result_dto_estimated_bytes,
+                HARD_MAX_RESULT_DTO_BYTES,
+            ),
+        ];
+        for (resource, actual, limit) in checks {
+            if actual > limit {
+                return Err(HarvestError::BudgetExceeded {
+                    resource,
+                    actual,
+                    limit,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -150,7 +223,7 @@ pub struct HarvestCandidate {
     pub community: Option<CommunityMetadata>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HarvestDiagnostics {
     pub total_raw_matches: usize,
     pub deduplicated_count: usize,
@@ -160,24 +233,26 @@ pub struct HarvestDiagnostics {
     pub channel_counts: BTreeMap<String, usize>,
     pub capabilities: GraphViewCapabilities,
     pub topology_completeness: TopologyCompleteness,
-    pub freshness_state_kind: FreshnessStateKind,
+    pub provenance_authority: HarvestProvenanceAuthority,
+    pub freshness_state_kind: Option<FreshnessStateKind>,
     pub search_score_comparability_note: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HarvestResult {
     pub view_generation_id: String,
     pub source_revision: Option<String>,
+    pub provenance: HarvestProvenanceSummary,
     pub candidates: Vec<HarvestCandidate>,
     pub diagnostics: HarvestDiagnostics,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HarvestError {
-    #[error("provenance cryptographic integrity verification failed")]
-    ProvenanceIntegrityViolation,
-    #[error("provenance and view generation mismatch: {0}")]
-    ProvenanceViewMismatch(String),
+    #[error("stage 0 session state '{0:?}' is not usable for harvesting")]
+    SessionNotUsable(FreshnessStateKind),
+    #[error("composed dirty view '{generation_id}' rejected by clean external constructor")]
+    ComposedDirtyViewRejectedAsClean { generation_id: String },
     #[error("inconsistent graph view reference: {0}")]
     InconsistentViewReference(String),
     #[error("harvest budget '{resource}' exceeded: actual {actual} > limit {limit}")]
@@ -196,7 +271,63 @@ fn normalize_path_token(s: &str) -> String {
         .to_string()
 }
 
+fn precheck_input_fields(req: &HarvestRequest, budgets: &HarvestBudgets) -> Result<(), HarvestError> {
+    if req.query.len() > budgets.max_query_bytes {
+        return Err(HarvestError::BudgetExceeded {
+            resource: "max_query_bytes",
+            actual: req.query.len(),
+            limit: budgets.max_query_bytes,
+        });
+    }
+    if let Some(ref scope) = req.scope_prefix {
+        if scope.len() > budgets.max_scope_prefix_bytes {
+            return Err(HarvestError::BudgetExceeded {
+                resource: "max_scope_prefix_bytes",
+                actual: scope.len(),
+                limit: budgets.max_scope_prefix_bytes,
+            });
+        }
+    }
+
+    let fields: [(&'static str, &[String]); 6] = [
+        ("max_input_items_per_field(canonical_keys)", &req.canonical_keys),
+        ("max_input_items_per_field(file_paths)", &req.file_paths),
+        ("max_input_items_per_field(path_prefixes)", &req.path_prefixes),
+        ("max_input_items_per_field(short_names)", &req.short_names),
+        ("max_input_items_per_field(symbol_prefixes)", &req.symbol_prefixes),
+        ("max_input_items_per_field(search_terms)", &req.search_terms),
+    ];
+    let mut total_bytes: usize = 0;
+    for (resource, items) in fields {
+        if items.len() > budgets.max_input_items_per_field {
+            return Err(HarvestError::BudgetExceeded {
+                resource,
+                actual: items.len(),
+                limit: budgets.max_input_items_per_field,
+            });
+        }
+        for s in items {
+            total_bytes = total_bytes.saturating_add(s.len());
+            if total_bytes > budgets.max_total_input_bytes {
+                return Err(HarvestError::BudgetExceeded {
+                    resource: "max_total_input_bytes",
+                    actual: total_bytes,
+                    limit: budgets.max_total_input_bytes,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn normalize_ident_list(raw: &[String], max_items: usize, resource: &'static str) -> Result<Vec<String>, HarvestError> {
+    if raw.len() > max_items {
+        return Err(HarvestError::BudgetExceeded {
+            resource,
+            actual: raw.len(),
+            limit: max_items,
+        });
+    }
     let mut set = BTreeSet::new();
     for s in raw {
         let t = s.trim();
@@ -204,17 +335,17 @@ fn normalize_ident_list(raw: &[String], max_items: usize, resource: &'static str
             set.insert(t.to_string());
         }
     }
-    if set.len() > max_items {
-        return Err(HarvestError::BudgetExceeded {
-            resource,
-            actual: set.len(),
-            limit: max_items,
-        });
-    }
     Ok(set.into_iter().collect())
 }
 
 fn normalize_path_list(raw: &[String], max_items: usize, resource: &'static str) -> Result<Vec<String>, HarvestError> {
+    if raw.len() > max_items {
+        return Err(HarvestError::BudgetExceeded {
+            resource,
+            actual: raw.len(),
+            limit: max_items,
+        });
+    }
     let mut set = BTreeSet::new();
     for s in raw {
         let norm = normalize_path_token(s);
@@ -222,14 +353,21 @@ fn normalize_path_list(raw: &[String], max_items: usize, resource: &'static str)
             set.insert(norm);
         }
     }
-    if set.len() > max_items {
-        return Err(HarvestError::BudgetExceeded {
-            resource,
-            actual: set.len(),
-            limit: max_items,
-        });
-    }
     Ok(set.into_iter().collect())
+}
+
+fn provenance_summary_string_bytes(p: &HarvestProvenanceSummary) -> usize {
+    p.effective_view_generation_id.len()
+        + p.base_snapshot_generation_id.len()
+        + p.base_payload_binding_hex.len()
+        + p.delta_payload_binding_hex.as_ref().map_or(0, String::len)
+        + p.dirty_change_set_digest_hex.len()
+        + p.admitted_delta_paths.iter().map(String::len).sum::<usize>()
+        + p.shadowed_base_paths.iter().map(String::len).sum::<usize>()
+        + p.unsupported_or_rejected_dirty_paths
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
 }
 
 struct FileAccumulator {
@@ -241,29 +379,27 @@ struct FileAccumulator {
     lexical_score: Option<LexicalScoreRecord>,
 }
 
-/// Deterministic Stage-1 candidate harvester operating strictly behind `&dyn GraphIndexView` (RC-L2-06).
-/// Contains zero CSR internal imports and zero bit-tag knowledge.
-pub fn harvest_candidates(
-    view: &dyn GraphIndexView,
-    provenance: &HarvestProvenanceContext,
+/// Primary production Stage-1 candidate harvester consuming an atomic verified `Stage0Session` (`S02`).
+pub fn harvest_from_session(
+    session: &Stage0Session,
     req: &HarvestRequest,
 ) -> Result<HarvestResult, HarvestError> {
-    match provenance.verify_binding(view) {
-        Ok(()) => {}
-        Err(ProvenanceBindingError::IntegrityViolation) => {
-            return Err(HarvestError::ProvenanceIntegrityViolation);
-        }
-        Err(e) => return Err(HarvestError::ProvenanceViewMismatch(e.to_string())),
-    }
+    let handle = session.harvest_handle()?;
+    harvest_with_handle(&handle, req)
+}
+
+/// Deterministic Stage-1 candidate harvester operating strictly behind a non-forgable `HarvestViewHandle`
+/// and `&dyn GraphIndexView` (`S02` / zero CSR imports / zero bit-tag knowledge).
+pub fn harvest_with_handle(
+    handle: &HarvestViewHandle<'_>,
+    req: &HarvestRequest,
+) -> Result<HarvestResult, HarvestError> {
+    let view = handle.view();
+    let prov = handle.summary();
 
     let budgets = &req.budgets;
-    if req.query.len() > budgets.max_query_bytes {
-        return Err(HarvestError::BudgetExceeded {
-            resource: "max_query_bytes",
-            actual: req.query.len(),
-            limit: budgets.max_query_bytes,
-        });
-    }
+    budgets.validate()?;
+    precheck_input_fields(req, budgets)?;
 
     let canonical_keys = normalize_ident_list(
         &req.canonical_keys,
@@ -327,8 +463,8 @@ pub fn harvest_candidates(
         .map(normalize_path_token)
         .filter(|s| !s.is_empty());
 
-    let delta_paths = provenance.admitted_delta_paths();
-    let shadowed_paths = provenance.shadowed_base_paths();
+    let delta_paths = &prov.admitted_delta_paths;
+    let shadowed_paths = &prov.shadowed_base_paths;
 
     struct HarvestCollector<'a> {
         view: &'a dyn GraphIndexView,
@@ -568,8 +704,24 @@ pub fn harvest_candidates(
 
     let view_caps = view.capabilities();
     let comm_names = view.community_names();
+    let view_gen_id = view.generation_id();
+    let view_source_rev = view.source_revision().map(str::to_string);
+    let comparability_note =
+        "Partitioned S1a retrieval: DeltaOverlayBm25Local scores (small delta corpus N) and BaseSnapshotBm25 scores (base corpus N) are incomparable and never compared across channels."
+            .to_string();
     let mut candidates: Vec<HarvestCandidate> = Vec::new();
-    let mut est_bytes: usize = 0;
+    let mut est_bytes: usize = view_gen_id.len()
+        + view_source_rev.as_ref().map_or(0, String::len)
+        + comparability_note.len()
+        + provenance_summary_string_bytes(prov)
+        + channel_counts.keys().map(String::len).sum::<usize>();
+    if est_bytes > budgets.max_result_dto_estimated_bytes {
+        return Err(HarvestError::BudgetExceeded {
+            resource: "max_result_dto_estimated_bytes",
+            actual: est_bytes,
+            limit: budgets.max_result_dto_estimated_bytes,
+        });
+    }
 
     for acc in by_file.into_values() {
         let channels: Vec<HarvestChannel> = acc.channels.into_iter().collect();
@@ -591,12 +743,26 @@ pub fn harvest_candidates(
             None
         };
 
+        let fc_bytes = file_capability.as_ref().map_or(0, |fc| {
+            fc.language.len()
+                + fc.parse_status.len()
+                + fc.symbol_resolution.len()
+                + fc.call_graph.len()
+        });
+        let comm_bytes = community
+            .as_ref()
+            .and_then(|c| c.name.as_ref())
+            .map_or(0, String::len);
+        let sym_bytes: usize = matched_symbols
+            .iter()
+            .map(|s| s.canonical_key.len() + s.name.len() + s.kind.len() + 64)
+            .sum();
         est_bytes = est_bytes.saturating_add(
             acc.rel_path.len()
-                + matched_symbols
-                    .iter()
-                    .map(|s| s.canonical_key.len() + s.name.len() + 64)
-                    .sum::<usize>()
+                + view_gen_id.len()
+                + sym_bytes
+                + fc_bytes
+                + comm_bytes
                 + 128,
         );
         if est_bytes > budgets.max_result_dto_estimated_bytes {
@@ -610,7 +776,7 @@ pub fn harvest_candidates(
         candidates.push(HarvestCandidate {
             rel_path: acc.rel_path,
             file_id: acc.file_id,
-            view_generation_id: view.generation_id().to_string(),
+            view_generation_id: view_gen_id.to_string(),
             source: acc.source,
             best_channel,
             channels,
@@ -654,8 +820,9 @@ pub fn harvest_candidates(
     let truncated_count = deduplicated_count.saturating_sub(candidates.len());
 
     Ok(HarvestResult {
-        view_generation_id: view.generation_id().to_string(),
-        source_revision: view.source_revision().map(str::to_string),
+        view_generation_id: view_gen_id.to_string(),
+        source_revision: view_source_rev,
+        provenance: prov.clone(),
         candidates,
         diagnostics: HarvestDiagnostics {
             total_raw_matches,
@@ -666,11 +833,10 @@ pub fn harvest_candidates(
                 && truncated_count == 0,
             channel_counts,
             capabilities: view_caps,
-            topology_completeness: provenance.topology_completeness().clone(),
-            freshness_state_kind: provenance.freshness_state_kind(),
-            search_score_comparability_note:
-                "Partitioned S1a retrieval: DeltaOverlayBm25Local scores (small delta corpus N) and BaseSnapshotBm25 scores (base corpus N) are incomparable and never compared across channels."
-                    .to_string(),
+            topology_completeness: prov.topology_completeness.clone(),
+            provenance_authority: prov.authority,
+            freshness_state_kind: prov.freshness_state_kind,
+            search_score_comparability_note: comparability_note,
         },
     })
 }

@@ -122,13 +122,17 @@ pub use csr::{
 ))]
 pub use delta_view::compile_dirty_overlay;
 pub use delta_view::{
-    compute_effective_generation_id, compute_external_base_content_binding,
-    compute_provenance_seal_hex, BasePlusDeltaView, DeltaViewError, DeltaViewProvenance,
+    compute_effective_generation_id_v2, compute_external_base_content_binding,
+    compute_external_view_content_binding, BasePlusDeltaView, DeltaViewError, DeltaViewProvenance,
     DirtyChangeSet, DirtyFileChange, OverlayBudgets, TopologyCompleteness, BASE_TAG,
     DEFAULT_MAX_AGGREGATE_DELTA_SOURCE_BYTES, DEFAULT_MAX_DELTA_EDGES, DEFAULT_MAX_DELTA_NODES,
     DEFAULT_MAX_DELTA_POSTINGS, DEFAULT_MAX_DELTA_STRING_ARENA_BYTES, DEFAULT_MAX_DIRTY_OPS,
     DEFAULT_MAX_MANIFEST_BYTES_SINGLE, DEFAULT_MAX_OVERLAY_FILES, DEFAULT_MAX_SINGLE_FILE_BYTES,
-    DEFAULT_MAX_TOTAL_MANIFEST_BYTES, DELTA_TAG, ID_PAYLOAD_MASK,
+    DEFAULT_MAX_TOTAL_MANIFEST_BYTES, DELTA_TAG, HARD_MAX_AGGREGATE_DELTA_SOURCE_BYTES,
+    HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY, HARD_MAX_DELTA_EDGES, HARD_MAX_DELTA_NODES,
+    HARD_MAX_DELTA_POSTINGS, HARD_MAX_DELTA_STRING_ARENA_BYTES, HARD_MAX_DIRTY_OPS,
+    HARD_MAX_OVERLAY_FILES, HARD_MAX_SINGLE_FILE_BYTES, HARD_MAX_SINGLE_MANIFEST_BYTES,
+    HARD_MAX_TOTAL_MANIFEST_BYTES, ID_PAYLOAD_MASK,
 };
 pub use jev_symbol::NodeId;
 pub use ir_cache::{
@@ -192,6 +196,11 @@ pub use rust_ir::RustGraphBuilder;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 pub use ts_js_ir::TsJsGraphBuilder;
 pub use unified::UnifiedSymbolResolver;
+pub use scanner::{
+    compute_dirty_sig_v2_from_inputs, compute_dirty_sig_v2_with_borrowed_inputs,
+    scan_workspace_worktree_digest_only_with_limits, scan_workspace_worktree_with_limits,
+    ScanLimits, SnapshotScanError, WorktreeSigV2BorrowedInputs, WorktreeSigV2Inputs,
+};
 #[cfg(any(
     feature = "lang-python",
     feature = "lang-typescript",

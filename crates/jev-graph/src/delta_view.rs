@@ -1,6 +1,7 @@
 use crate::csr::{
     archived_lookup_symbols_by_name_excluding, archived_lookup_symbols_by_prefix_excluding,
-    archived_search_terms_excluding, CsrBuildError, OwnedCsrView, SnapshotValidationError,
+    archived_search_terms_excluding, ArchivedCsrGraphSnapshot, CsrBuildError, OwnedCsrView,
+    SnapshotValidationError,
 };
 use crate::{
     CapabilitySupport, Confidence, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef,
@@ -9,6 +10,7 @@ use crate::{
 };
 use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use thiserror::Error;
@@ -17,17 +19,28 @@ pub const BASE_TAG: u32 = 1 << 31;
 pub const DELTA_TAG: u32 = 1 << 30;
 pub const ID_PAYLOAD_MASK: u32 = (1 << 30) - 1;
 pub const MAX_PARTITION_ID_SPACE: usize = 1 << 30;
+pub const HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY: usize = 200_000;
 
 pub const DEFAULT_MAX_OVERLAY_FILES: usize = 64;
+pub const HARD_MAX_OVERLAY_FILES: usize = 256;
 pub const DEFAULT_MAX_DIRTY_OPS: usize = 128;
+pub const HARD_MAX_DIRTY_OPS: usize = 512;
 pub const DEFAULT_MAX_SINGLE_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const HARD_MAX_SINGLE_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_AGGREGATE_DELTA_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub const HARD_MAX_AGGREGATE_DELTA_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_MANIFEST_BYTES_SINGLE: usize = 1024 * 1024;
+pub const HARD_MAX_SINGLE_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+pub const HARD_MAX_TOTAL_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_DELTA_NODES: usize = 65_536;
+pub const HARD_MAX_DELTA_NODES: usize = 131_072;
 pub const DEFAULT_MAX_DELTA_EDGES: usize = 262_144;
+pub const HARD_MAX_DELTA_EDGES: usize = 524_288;
 pub const DEFAULT_MAX_DELTA_STRING_ARENA_BYTES: u32 = 16 * 1024 * 1024;
+pub const HARD_MAX_DELTA_STRING_ARENA_BYTES: u32 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_DELTA_POSTINGS: u64 = 524_288;
+pub const HARD_MAX_DELTA_POSTINGS: u64 = 1_048_576;
 
 /// Enforceable finite resource budgets for dirty delta capture, compilation, and merging (ER-L2-04).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,9 +51,13 @@ pub struct OverlayBudgets {
     pub max_aggregate_delta_source_bytes: usize,
     pub max_single_manifest_bytes: usize,
     pub max_total_manifest_bytes: usize,
+    /// Post-IR result admission limit gated upstream by source budgets (OD-L2-SUCC-03).
     pub max_delta_nodes: usize,
+    /// Post-IR result admission limit gated upstream by source budgets (OD-L2-SUCC-03).
     pub max_delta_edges: usize,
+    /// Post-CSR result admission limit gated upstream by source budgets (OD-L2-SUCC-03).
     pub max_delta_string_arena_bytes: u32,
+    /// Post-CSR result admission limit gated upstream by source budgets (OD-L2-SUCC-03).
     pub max_delta_postings: u64,
 }
 
@@ -58,6 +75,56 @@ impl Default for OverlayBudgets {
             max_delta_string_arena_bytes: DEFAULT_MAX_DELTA_STRING_ARENA_BYTES,
             max_delta_postings: DEFAULT_MAX_DELTA_POSTINGS,
         }
+    }
+}
+
+impl OverlayBudgets {
+    /// Enforce non-bypassable hard upper ceilings before overlay capture, IR build, or CSR lowering (S03).
+    pub fn validate(&self) -> Result<(), DeltaViewError> {
+        let checks = [
+            ("max_overlay_files", self.max_overlay_files, HARD_MAX_OVERLAY_FILES),
+            ("max_dirty_ops", self.max_dirty_ops, HARD_MAX_DIRTY_OPS),
+            ("max_single_file_bytes", self.max_single_file_bytes, HARD_MAX_SINGLE_FILE_BYTES),
+            (
+                "max_aggregate_delta_source_bytes",
+                self.max_aggregate_delta_source_bytes,
+                HARD_MAX_AGGREGATE_DELTA_SOURCE_BYTES,
+            ),
+            (
+                "max_single_manifest_bytes",
+                self.max_single_manifest_bytes,
+                HARD_MAX_SINGLE_MANIFEST_BYTES,
+            ),
+            (
+                "max_total_manifest_bytes",
+                self.max_total_manifest_bytes,
+                HARD_MAX_TOTAL_MANIFEST_BYTES,
+            ),
+            ("max_delta_nodes", self.max_delta_nodes, HARD_MAX_DELTA_NODES),
+            ("max_delta_edges", self.max_delta_edges, HARD_MAX_DELTA_EDGES),
+            (
+                "max_delta_string_arena_bytes",
+                self.max_delta_string_arena_bytes as usize,
+                HARD_MAX_DELTA_STRING_ARENA_BYTES as usize,
+            ),
+        ];
+        for (resource, actual, limit) in checks {
+            if actual > limit {
+                return Err(DeltaViewError::BudgetExceeded {
+                    resource,
+                    actual,
+                    limit,
+                });
+            }
+        }
+        if self.max_delta_postings > HARD_MAX_DELTA_POSTINGS {
+            return Err(DeltaViewError::BudgetExceeded {
+                resource: "max_delta_postings",
+                actual: usize::try_from(self.max_delta_postings).unwrap_or(usize::MAX),
+                limit: HARD_MAX_DELTA_POSTINGS as usize,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -101,6 +168,7 @@ impl DirtyChangeSet {
         changes: Vec<DirtyFileChange>,
         budgets: &OverlayBudgets,
     ) -> Result<Self, DeltaViewError> {
+        budgets.validate()?;
         if changes.len() > budgets.max_dirty_ops {
             return Err(DeltaViewError::BudgetExceeded {
                 resource: "max_dirty_ops",
@@ -278,6 +346,7 @@ pub enum TopologyCompleteness {
         omitted_cross_boundary_edges_possible: bool,
         shadowed_base_edges_dropped: usize,
     },
+    UnverifiedExternalView,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -368,6 +437,7 @@ pub struct DeltaViewProvenance {
     pub effective_generation_id: String,
     pub base_generation_id: String,
     pub base_payload_binding_hex: String,
+    pub delta_payload_binding_hex: String,
     pub dirty_change_set_digest_hex: String,
     pub admitted_delta_paths: BTreeSet<String>,
     pub shadowed_base_paths: BTreeSet<String>,
@@ -408,6 +478,7 @@ pub struct BasePlusDeltaView<B, D = OwnedCsrView> {
     delta: D,
     generation_id: String,
     base_payload_binding_hex: String,
+    delta_payload_binding_hex: String,
     dirty_change_set_digest_hex: String,
     shadowed_base_files: BTreeSet<String>,
     shadowed_existing_base_fids: Vec<bool>,
@@ -424,12 +495,13 @@ pub struct BasePlusDeltaView<B, D = OwnedCsrView> {
     delta_file_count: usize,
     delta_node_count: usize,
     is_dirty_overlay: bool,
+    is_native_csr_backed: bool,
     capabilities: GraphViewCapabilities,
 }
 
 impl BasePlusDeltaView<OwnedCsrView, OwnedCsrView> {
     /// Construct from a validated CSR `OwnedCsrView` base and ephemeral `OwnedCsrView` delta,
-    /// binding the real base 32-byte `payload_blake3`.
+    /// binding both 32-byte `payload_blake3` identities (`jev-l2-delta-gen-v2\0`).
     pub fn from_owned_base(
         base: OwnedCsrView,
         delta: OwnedCsrView,
@@ -440,92 +512,26 @@ impl BasePlusDeltaView<OwnedCsrView, OwnedCsrView> {
         resolution_profile_id: u32,
     ) -> Result<Self, DeltaViewError> {
         let base_payload_hex = hex::encode(base.header().payload_blake3);
+        let delta_payload_hex = hex::encode(delta.header().payload_blake3);
         Self::build_internal(
             base,
             delta,
             base_payload_hex,
+            delta_payload_hex,
             shadowed_base_files,
             unsupported_or_rejected_dirty_paths,
             dirty_change_set_digest_hex,
             enabled_langs_mask,
             resolution_profile_id,
             false,
-        )
-    }
-
-    pub fn search_terms_csr_fast(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
-        if terms.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let d_raw = self.delta.search_terms(terms, limit);
-        let mut out: Vec<SearchHit> = d_raw
-            .into_iter()
-            .map(|h| SearchHit {
-                node_id: NodeId(encode_delta_u32(h.node_id.0)),
-                score: h.score,
-            })
-            .collect();
-        if out.len() < limit {
-            let rem = limit - out.len();
-            let b_raw = archived_search_terms_excluding(
-                self.base.archived(),
-                terms,
-                rem,
-                &self.shadowed_existing_base_fids,
-            );
-            out.extend(b_raw.into_iter().map(|h| SearchHit {
-                node_id: NodeId(encode_base_u32(h.node_id.0)),
-                score: h.score,
-            }));
-        }
-        out.truncate(limit);
-        out
-    }
-
-    pub fn lookup_symbols_by_name_csr_fast(&self, name: &str, limit: usize) -> Vec<GraphNodeRef> {
-        if name.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let b_hits = archived_lookup_symbols_by_name_excluding(
-            self.base.archived(),
-            name,
-            limit,
-            &self.shadowed_existing_base_fids,
-        );
-        let d_hits = self.delta.lookup_symbols_by_name(name, limit);
-        merge_sorted_name_hits(
-            b_hits.into_iter().map(Self::remap_base_node),
-            d_hits.into_iter().map(Self::remap_delta_node),
-            limit,
-        )
-    }
-
-    pub fn lookup_symbols_by_prefix_csr_fast(
-        &self,
-        prefix: &str,
-        limit: usize,
-    ) -> Vec<GraphNodeRef> {
-        if prefix.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let b_hits = archived_lookup_symbols_by_prefix_excluding(
-            self.base.archived(),
-            prefix,
-            limit,
-            &self.shadowed_existing_base_fids,
-        );
-        let d_hits = self.delta.lookup_symbols_by_prefix(prefix, limit);
-        merge_sorted_prefix_hits(
-            b_hits.into_iter().map(Self::remap_base_node),
-            d_hits.into_iter().map(Self::remap_delta_node),
-            limit,
+            true,
         )
     }
 }
 
 impl BasePlusDeltaView<MmapCsrView, OwnedCsrView> {
     /// Construct from a validated `MmapCsrView` base and ephemeral `OwnedCsrView` delta,
-    /// binding the real base 32-byte `payload_blake3`.
+    /// binding both 32-byte `payload_blake3` identities (`jev-l2-delta-gen-v2\0`).
     pub fn from_mmap_base(
         base: MmapCsrView,
         delta: OwnedCsrView,
@@ -536,23 +542,26 @@ impl BasePlusDeltaView<MmapCsrView, OwnedCsrView> {
         resolution_profile_id: u32,
     ) -> Result<Self, DeltaViewError> {
         let base_payload_hex = hex::encode(base.header().payload_blake3);
+        let delta_payload_hex = hex::encode(delta.header().payload_blake3);
         Self::build_internal(
             base,
             delta,
             base_payload_hex,
+            delta_payload_hex,
             shadowed_base_files,
             unsupported_or_rejected_dirty_paths,
             dirty_change_set_digest_hex,
             enabled_langs_mask,
             resolution_profile_id,
             false,
+            true,
         )
     }
 }
 
 impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
     /// Generic constructor for external `GraphIndexView` implementors with exhaustive partition,
-    /// dense ID, canonical-key uniqueness, and non-nesting validation (RC-L2-02).
+    /// dense ID, canonical-key uniqueness, non-nesting validation, and observable content binding.
     pub fn from_views(
         base: B,
         delta: D,
@@ -562,17 +571,20 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
         enabled_langs_mask: u32,
         resolution_profile_id: u32,
     ) -> Result<Self, DeltaViewError> {
-        let base_payload_hex = compute_external_base_content_binding(&base);
+        let base_payload_hex = compute_external_view_content_binding(&base);
+        let delta_payload_hex = compute_external_view_content_binding(&delta);
         Self::build_internal(
             base,
             delta,
             base_payload_hex,
+            delta_payload_hex,
             shadowed_base_files,
             unsupported_or_rejected_dirty_paths,
             dirty_change_set_digest_hex,
             enabled_langs_mask,
             resolution_profile_id,
             true,
+            false,
         )
     }
 
@@ -581,12 +593,14 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
         base: B,
         delta: D,
         base_payload_binding_hex: String,
+        delta_payload_binding_hex: String,
         shadowed_base_files: BTreeSet<String>,
         unsupported_or_rejected_dirty_paths: BTreeSet<String>,
         dirty_change_set_digest_hex: String,
         enabled_langs_mask: u32,
         resolution_profile_id: u32,
         validate_base_exhaustively: bool,
+        is_native_csr_backed: bool,
     ) -> Result<Self, DeltaViewError> {
         if base.generation_id().contains("+delta:") {
             return Err(DeltaViewError::NestedComposedViewUnsupported {
@@ -610,6 +624,14 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
         let base_node_count = base.node_count();
         let delta_file_count = delta.file_count();
         let delta_node_count = delta.node_count();
+
+        if base_file_count > HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY {
+            return Err(DeltaViewError::BudgetExceeded {
+                resource: "max_base_corpus_files_for_overlay",
+                actual: base_file_count,
+                limit: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+            });
+        }
 
         for (label, actual) in [
             ("base_files", base_file_count),
@@ -731,10 +753,11 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
             source_revision: base_cap.source_revision,
         };
 
-        let generation_id = compute_effective_generation_id(
+        let generation_id = compute_effective_generation_id_v2(
             base.generation_id(),
             base.source_revision(),
             &base_payload_binding_hex,
+            &delta_payload_binding_hex,
             &shadowed_base_files,
             &dirty_change_set_digest_hex,
             enabled_langs_mask,
@@ -746,6 +769,7 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
             delta,
             generation_id,
             base_payload_binding_hex,
+            delta_payload_binding_hex,
             dirty_change_set_digest_hex,
             shadowed_base_files,
             shadowed_existing_base_fids,
@@ -762,12 +786,23 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
             delta_file_count,
             delta_node_count,
             is_dirty_overlay,
+            is_native_csr_backed,
             capabilities,
         })
     }
 
+    pub fn is_native_csr_backed(&self) -> bool {
+        self.is_native_csr_backed
+    }
+
+    pub fn delta_files_set(&self) -> &BTreeSet<String> {
+        &self.delta_files_set
+    }
+
     pub fn provenance(&self) -> DeltaViewProvenance {
-        let topology_completeness = if !self.is_dirty_overlay {
+        let topology_completeness = if !self.is_native_csr_backed {
+            TopologyCompleteness::UnverifiedExternalView
+        } else if !self.is_dirty_overlay {
             TopologyCompleteness::CompleteCleanSnapshot
         } else {
             TopologyCompleteness::PartialDirtyOverlay {
@@ -780,6 +815,7 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
             effective_generation_id: self.generation_id.clone(),
             base_generation_id: self.base.generation_id().to_string(),
             base_payload_binding_hex: self.base_payload_binding_hex.clone(),
+            delta_payload_binding_hex: self.delta_payload_binding_hex.clone(),
             dirty_change_set_digest_hex: self.dirty_change_set_digest_hex.clone(),
             admitted_delta_paths: self.delta_files_set.clone(),
             shadowed_base_paths: self.shadowed_base_files.clone(),
@@ -935,7 +971,24 @@ fn merge_sorted_prefix_hits(
     merged
 }
 
-impl<B: GraphIndexView, D: GraphIndexView> GraphIndexView for BasePlusDeltaView<B, D> {
+impl<B: GraphIndexView + 'static, D: GraphIndexView + 'static> BasePlusDeltaView<B, D> {
+    fn base_archived_csr(&self) -> Option<&ArchivedCsrGraphSnapshot> {
+        let any_base: &dyn Any = &self.base;
+        if let Some(owned) = any_base.downcast_ref::<OwnedCsrView>() {
+            return Some(owned.archived());
+        }
+        if let Some(mmap) = any_base.downcast_ref::<MmapCsrView>() {
+            return Some(mmap.archived());
+        }
+        None
+    }
+
+    pub fn uses_native_csr_base_dispatch(&self) -> bool {
+        self.base_archived_csr().is_some()
+    }
+}
+
+impl<B: GraphIndexView + 'static, D: GraphIndexView + 'static> GraphIndexView for BasePlusDeltaView<B, D> {
     fn generation_id(&self) -> &str {
         &self.generation_id
     }
@@ -1094,30 +1147,44 @@ impl<B: GraphIndexView, D: GraphIndexView> GraphIndexView for BasePlusDeltaView<
 
         if out.len() < eff_limit {
             let rem = eff_limit - out.len();
-            let base_fetch = rem
-                .saturating_add(self.shadowed_existing_base_file_count)
-                .min(self.base_file_count);
-            let b_raw = self.base.search_terms(terms, base_fetch);
-            let mut b_sorted: Vec<(SearchHit, String)> = b_raw
-                .into_iter()
-                .filter_map(|h| {
-                    let (_, n) = self.decode_base_node_if_unshadowed(h.node_id.0)?;
-                    let rp = self.base.file_path(n.file_id)?;
-                    Some((
-                        SearchHit {
-                            node_id: NodeId(encode_base_u32(h.node_id.0)),
-                            score: h.score,
-                        },
-                        rp,
-                    ))
-                })
-                .collect();
-            b_sorted.sort_by(|a, b| {
-                b.0.score
-                    .total_cmp(&a.0.score)
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            out.extend(b_sorted.into_iter().take(rem).map(|(h, _)| h));
+            if let Some(arch) = self.base_archived_csr() {
+                // Production CSR dispatch (Owned & Mmap): avoids base over-fetch and bounds output by `rem`.
+                let b_raw = archived_search_terms_excluding(
+                    arch,
+                    terms,
+                    rem,
+                    &self.shadowed_existing_base_fids,
+                );
+                out.extend(b_raw.into_iter().map(|h| SearchHit {
+                    node_id: NodeId(encode_base_u32(h.node_id.0)),
+                    score: h.score,
+                }));
+            } else {
+                let base_fetch = rem
+                    .saturating_add(self.shadowed_existing_base_file_count)
+                    .min(self.base_file_count);
+                let b_raw = self.base.search_terms(terms, base_fetch);
+                let mut b_sorted: Vec<(SearchHit, String)> = b_raw
+                    .into_iter()
+                    .filter_map(|h| {
+                        let (_, n) = self.decode_base_node_if_unshadowed(h.node_id.0)?;
+                        let rp = self.base.file_path(n.file_id)?;
+                        Some((
+                            SearchHit {
+                                node_id: NodeId(encode_base_u32(h.node_id.0)),
+                                score: h.score,
+                            },
+                            rp,
+                        ))
+                    })
+                    .collect();
+                b_sorted.sort_by(|a, b| {
+                    b.0.score
+                        .total_cmp(&a.0.score)
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                out.extend(b_sorted.into_iter().take(rem).map(|(h, _)| h));
+            }
         }
         out
     }
@@ -1219,7 +1286,19 @@ impl<B: GraphIndexView, D: GraphIndexView> GraphIndexView for BasePlusDeltaView<
         if eff_limit == 0 {
             return Vec::new();
         }
-        let b_hits = self.base_lookup_name_bounded(name, eff_limit);
+        let b_hits = if let Some(arch) = self.base_archived_csr() {
+            archived_lookup_symbols_by_name_excluding(
+                arch,
+                name,
+                eff_limit,
+                &self.shadowed_existing_base_fids,
+            )
+            .into_iter()
+            .map(Self::remap_base_node)
+            .collect()
+        } else {
+            self.base_lookup_name_bounded(name, eff_limit)
+        };
         let d_hits = self
             .delta
             .lookup_symbols_by_name(name, eff_limit)
@@ -1236,7 +1315,19 @@ impl<B: GraphIndexView, D: GraphIndexView> GraphIndexView for BasePlusDeltaView<
         if eff_limit == 0 {
             return Vec::new();
         }
-        let b_hits = self.base_lookup_prefix_bounded(prefix, eff_limit);
+        let b_hits = if let Some(arch) = self.base_archived_csr() {
+            archived_lookup_symbols_by_prefix_excluding(
+                arch,
+                prefix,
+                eff_limit,
+                &self.shadowed_existing_base_fids,
+            )
+            .into_iter()
+            .map(Self::remap_base_node)
+            .collect()
+        } else {
+            self.base_lookup_prefix_bounded(prefix, eff_limit)
+        };
         let d_hits = self
             .delta
             .lookup_symbols_by_prefix(prefix, eff_limit)
@@ -1380,7 +1471,11 @@ fn validate_partition_nodes<V: GraphIndexView>(
     Ok(seen_keys)
 }
 
-pub fn compute_external_base_content_binding(v: &dyn GraphIndexView) -> String {
+/// Observable-field content binding for external `GraphIndexView` instances (`S02`).
+/// Covers: `generation_id()`, `source_revision()`, sorted `files()`, per-file `symbols_in_file()`
+/// `(canonical_key, start_line, end_line)`, and per-node `outgoing_edges()` `(relation, confidence, dst)`.
+/// Does not attest unobservable backing data outside the `GraphIndexView` trait.
+pub fn compute_external_view_content_binding(v: &dyn GraphIndexView) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"jev-l2-ext-base-binding-v1\0");
     let gen_id = v.generation_id();
@@ -1412,6 +1507,10 @@ pub fn compute_external_base_content_binding(v: &dyn GraphIndexView) -> String {
     hex::encode(h.finalize().as_bytes())
 }
 
+pub fn compute_external_base_content_binding(v: &dyn GraphIndexView) -> String {
+    compute_external_view_content_binding(v)
+}
+
 fn rel_u8(r: RelationKind) -> u8 {
     match r {
         RelationKind::Calls => 0,
@@ -1430,21 +1529,24 @@ fn conf_u8(c: Confidence) -> u8 {
     }
 }
 
-pub fn compute_effective_generation_id(
+#[allow(clippy::too_many_arguments)]
+pub fn compute_effective_generation_id_v2(
     base_generation_id: &str,
     source_revision: Option<&str>,
     base_payload_binding_hex: &str,
+    delta_payload_binding_hex: &str,
     shadowed_base_files: &BTreeSet<String>,
     dirty_change_set_digest_hex: &str,
     enabled_langs_mask: u32,
     resolution_profile_id: u32,
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"jev-l2-delta-gen-v1\0");
+    h.update(b"jev-l2-delta-gen-v2\0");
     for s in [
         base_generation_id,
         source_revision.unwrap_or(""),
         base_payload_binding_hex,
+        delta_payload_binding_hex,
     ] {
         h.update(&(s.len() as u32).to_le_bytes());
         h.update(s.as_bytes());
@@ -1462,48 +1564,13 @@ pub fn compute_effective_generation_id(
     format!("{base_generation_id}+delta:{hex16}")
 }
 
-/// Domain-separated cryptographic seal helper for `HarvestProvenanceContext` (ER-L2-03).
-#[allow(clippy::too_many_arguments)]
-pub fn compute_provenance_seal_hex(
-    effective_generation_id: &str,
-    base_generation_id: &str,
-    base_payload_binding_hex: &str,
-    dirty_change_set_digest_hex: &str,
-    admitted_delta_paths: &BTreeSet<String>,
-    shadowed_base_paths: &BTreeSet<String>,
-    unsupported_or_rejected_dirty_paths: &BTreeSet<String>,
-    freshness_tag: &str,
-) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(b"jev-l2-prov-seal-v1\0");
-    for s in [
-        effective_generation_id,
-        base_generation_id,
-        base_payload_binding_hex,
-        dirty_change_set_digest_hex,
-        freshness_tag,
-    ] {
-        h.update(&(s.len() as u32).to_le_bytes());
-        h.update(s.as_bytes());
-    }
-    for set in [
-        admitted_delta_paths,
-        shadowed_base_paths,
-        unsupported_or_rejected_dirty_paths,
-    ] {
-        h.update(&(set.len() as u64).to_le_bytes());
-        for p in set {
-            h.update(&(p.len() as u32).to_le_bytes());
-            h.update(p.as_bytes());
-        }
-    }
-    hex::encode(&h.finalize().as_bytes()[..16])
-}
-
 /// Compile an ephemeral in-memory `OwnedCsrView` strictly from caller-captured dirty sources & manifests.
 /// Never touches `manifest.json`, `snapshots/`, or `ir_cache.sqlite` (OD-L2-STALE-BEHAVIOR / ER-L2-04).
 #[cfg(any(
     feature = "lang-python",
+    feature = "tier1a-langs",
+    feature = "tier1b-langs",
+    feature = "tier2-langs",
     feature = "lang-typescript",
     feature = "lang-javascript",
     feature = "lang-rust",
@@ -1521,6 +1588,7 @@ pub fn compile_dirty_overlay(
     manifests: &BTreeMap<String, Vec<u8>>,
     budgets: &OverlayBudgets,
 ) -> Result<OwnedCsrView, DeltaViewError> {
+    budgets.validate()?;
     let mut total_manifest_bytes = 0usize;
     for bytes in manifests.values() {
         if bytes.len() > budgets.max_single_manifest_bytes {

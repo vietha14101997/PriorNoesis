@@ -37,6 +37,19 @@ pub enum SnapshotScanError {
     UnsupportedPlatformNoFollow(String),
     #[error("non-canonical or duplicate relative path '{raw}' (normalized '{normalized}')")]
     PathNormalizationCollision { raw: String, normalized: String },
+    #[error("worktree observation budget '{resource}' exceeded: actual {actual} > limit {limit}")]
+    BudgetExceeded {
+        resource: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    pub max_source_files: usize,
+    pub max_total_source_bytes: usize,
+    pub max_total_manifest_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +260,24 @@ pub fn scan_workspace_worktree_with_options(
     hooks: &ScanHooks<'_>,
     opts: ScanOptions,
 ) -> Result<WorkspaceSourceSnapshot, SnapshotScanError> {
+    scan_workspace_worktree_inner(root, hooks, opts, None)
+}
+
+pub fn scan_workspace_worktree_with_limits(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+    limits: &ScanLimits,
+) -> Result<WorkspaceSourceSnapshot, SnapshotScanError> {
+    scan_workspace_worktree_inner(root, hooks, opts, Some(limits))
+}
+
+fn scan_workspace_worktree_inner(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+    limits: Option<&ScanLimits>,
+) -> Result<WorkspaceSourceSnapshot, SnapshotScanError> {
     let mut sources = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     let mut c_rejected_header_paths = BTreeSet::new();
@@ -260,6 +291,7 @@ pub fn scan_workspace_worktree_with_options(
         root,
         hooks,
         opts.enabled_langs_mask,
+        limits,
         &mut sources,
         &mut manifests,
         &mut c_rejected_header_paths,
@@ -312,6 +344,16 @@ pub fn scan_workspace_worktree_digest_only(
     opts: ScanOptions,
 ) -> Result<WorktreeSnapshotDigest, SnapshotScanError> {
     let snap = scan_workspace_worktree_with_options(root, hooks, opts)?;
+    Ok(snap.digest)
+}
+
+pub fn scan_workspace_worktree_digest_only_with_limits(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+    limits: &ScanLimits,
+) -> Result<WorktreeSnapshotDigest, SnapshotScanError> {
+    let snap = scan_workspace_worktree_with_limits(root, hooks, opts, limits)?;
     Ok(snap.digest)
 }
 
@@ -492,13 +534,13 @@ fn is_enabled_source_rel_path(rel_path: &str, mask: u32) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_dirty_sig_v2(
+fn compute_dirty_sig_v2<KM: Ord + AsRef<str>, VM: AsRef<[u8]>, KS: Ord + AsRef<str>, VS: AsRef<[u8]>>(
     enabled_langs_mask: u32,
     resolution_profile_id: u32,
     git_oid_len: u8,
     git_head_oid: &[u8; 32],
-    manifests: &BTreeMap<String, Vec<u8>>,
-    sources: &BTreeMap<String, Vec<u8>>,
+    manifests: &BTreeMap<KM, VM>,
+    sources: &BTreeMap<KS, VS>,
     c_rejected_header_paths: &BTreeSet<String>,
     cpp_rejected_header_paths: &BTreeSet<String>,
     kt_rejected_paths: &BTreeSet<String>,
@@ -513,34 +555,39 @@ fn compute_dirty_sig_v2(
     h.update(git_head_oid);
     h.update(&(manifests.len() as u64).to_le_bytes());
     for (rel, bytes) in manifests {
-        h.update(&(rel.len() as u32).to_le_bytes());
-        h.update(rel.as_bytes());
-        h.update(&(bytes.len() as u64).to_le_bytes());
-        h.update(blake3::hash(bytes).as_bytes());
+        let rel_s = rel.as_ref();
+        let b = bytes.as_ref();
+        h.update(&(rel_s.len() as u32).to_le_bytes());
+        h.update(rel_s.as_bytes());
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(blake3::hash(b).as_bytes());
     }
     h.update(&(sources.len() as u64).to_le_bytes());
     for (rel, bytes) in sources {
-        h.update(&(rel.len() as u32).to_le_bytes());
-        h.update(rel.as_bytes());
-        h.update(&(bytes.len() as u64).to_le_bytes());
-        h.update(blake3::hash(bytes).as_bytes());
+        let rel_s = rel.as_ref();
+        let b = bytes.as_ref();
+        h.update(&(rel_s.len() as u32).to_le_bytes());
+        h.update(rel_s.as_bytes());
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(blake3::hash(b).as_bytes());
     }
-    let has_go_inputs = sources.keys().any(|p| p.ends_with(".go"))
+    let has_go_inputs = sources.keys().any(|p| p.as_ref().ends_with(".go"))
         || manifests.keys().any(|p| {
+            let p = p.as_ref();
             p == "go.mod" || p.ends_with("/go.mod") || p == "go.work" || p.ends_with("/go.work")
         });
     if (enabled_langs_mask & LANG_MASK_GO) != 0 && has_go_inputs {
         h.update(b"go-sem-compat\0");
         h.update(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
-    let has_java_inputs = sources.keys().any(|p| p.ends_with(".java"));
+    let has_java_inputs = sources.keys().any(|p| p.as_ref().ends_with(".java"));
     if (enabled_langs_mask & LANG_MASK_JAVA) != 0 && has_java_inputs {
         h.update(b"java-sem-compat\0");
         h.update(&JAVA_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
-    let has_csharp_inputs = sources.keys().any(|p| p.ends_with(".cs"))
+    let has_csharp_inputs = sources.keys().any(|p| p.as_ref().ends_with(".cs"))
         || manifests.keys().any(|p| {
-            let fname = std::path::Path::new(p)
+            let fname = std::path::Path::new(p.as_ref())
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
@@ -552,7 +599,9 @@ fn compute_dirty_sig_v2(
         h.update(b"csharp-sem-compat\0");
         h.update(&CSHARP_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
-    let has_c_inputs = sources.iter().any(|(p, b)| is_c_source_admitted(p, b));
+    let has_c_inputs = sources
+        .iter()
+        .any(|(p, b)| is_c_source_admitted(p.as_ref(), b.as_ref()));
     if (enabled_langs_mask & LANG_MASK_C) != 0 && has_c_inputs {
         h.update(b"c-sem-compat\0");
         h.update(&C_SEMANTICS_COMPAT_VER.to_le_bytes());
@@ -565,7 +614,9 @@ fn compute_dirty_sig_v2(
             }
         }
     }
-    let has_cpp_inputs = sources.iter().any(|(p, b)| is_cpp_source_admitted(p, b));
+    let has_cpp_inputs = sources
+        .iter()
+        .any(|(p, b)| is_cpp_source_admitted(p.as_ref(), b.as_ref()));
     if (enabled_langs_mask & LANG_MASK_CPP) != 0 && has_cpp_inputs {
         h.update(b"cpp-sem-compat\0");
         h.update(&CPP_SEMANTICS_COMPAT_VER.to_le_bytes());
@@ -578,12 +629,16 @@ fn compute_dirty_sig_v2(
             }
         }
     }
-    let has_bash_inputs = sources.iter().any(|(p, b)| is_bash_source_admitted(p, b));
+    let has_bash_inputs = sources
+        .iter()
+        .any(|(p, b)| is_bash_source_admitted(p.as_ref(), b.as_ref()));
     if (enabled_langs_mask & LANG_MASK_BASH) != 0 && has_bash_inputs {
         h.update(b"bash-sem-compat\0");
         h.update(&BASH_SEMANTICS_COMPAT_VER.to_le_bytes());
     }
-    let has_kotlin_inputs = sources.iter().any(|(p, b)| is_kotlin_source_admitted(p, b))
+    let has_kotlin_inputs = sources
+        .iter()
+        .any(|(p, b)| is_kotlin_source_admitted(p.as_ref(), b.as_ref()))
         || !kt_rejected_paths.is_empty()
         || !kt_colocated_java_paths.is_empty();
     if (enabled_langs_mask & LANG_MASK_KOTLIN) != 0 && has_kotlin_inputs {
@@ -606,7 +661,9 @@ fn compute_dirty_sig_v2(
             }
         }
     }
-    let has_swift_admitted = sources.iter().any(|(p, b)| is_swift_source_admitted(p, b));
+    let has_swift_admitted = sources
+        .iter()
+        .any(|(p, b)| is_swift_source_admitted(p.as_ref(), b.as_ref()));
     if (enabled_langs_mask & LANG_MASK_SWIFT) != 0
         && (has_swift_admitted || !swift_rejected_paths.is_empty())
     {
@@ -1011,6 +1068,7 @@ fn scan_platform_workspace(
     root: &Path,
     hooks: &ScanHooks<'_>,
     enabled_langs_mask: u32,
+    limits: Option<&ScanLimits>,
     sources: &mut BTreeMap<String, Vec<u8>>,
     manifests: &mut BTreeMap<String, Vec<u8>>,
     c_rejected_header_paths: &mut BTreeSet<String>,
@@ -1102,6 +1160,9 @@ fn scan_platform_workspace(
         rel_prefix: &str,
         hooks: &ScanHooks<'_>,
         enabled_langs_mask: u32,
+        limits: Option<&ScanLimits>,
+        total_source_bytes: &mut usize,
+        total_manifest_bytes: &mut usize,
         sources: &mut BTreeMap<String, Vec<u8>>,
         manifests: &mut BTreeMap<String, Vec<u8>>,
         c_rejected_header_paths: &mut BTreeSet<String>,
@@ -1257,6 +1318,9 @@ fn scan_platform_workspace(
                     &rel_path,
                     hooks,
                     child_mask,
+                    limits,
+                    total_source_bytes,
+                    total_manifest_bytes,
                     sources,
                     manifests,
                     c_rejected_header_paths,
@@ -1283,6 +1347,42 @@ fn scan_platform_workspace(
                 let is_source = is_enabled_source_rel_path(&rel_path, enabled_langs_mask);
                 if !is_manifest && !is_source {
                     continue;
+                }
+                if let Some(lim) = limits {
+                    let st_size_usize = usize::try_from(st.st_size.max(0)).unwrap_or(usize::MAX);
+                    if is_manifest {
+                        let projected = total_manifest_bytes.saturating_add(st_size_usize);
+                        if projected > lim.max_total_manifest_bytes {
+                            return Err(SnapshotScanError::BudgetExceeded {
+                                resource: "max_total_manifest_bytes",
+                                actual: projected,
+                                limit: lim.max_total_manifest_bytes,
+                            });
+                        }
+                    } else {
+                        let is_unconditionally_admitted = !(is_c_candidate_path(&rel_path)
+                            || is_cpp_candidate_path(&rel_path)
+                            || is_bash_candidate_path(&rel_path)
+                            || is_kotlin_candidate_path(&rel_path)
+                            || is_swift_candidate_path(&rel_path));
+                        if is_unconditionally_admitted {
+                            if sources.len() >= lim.max_source_files {
+                                return Err(SnapshotScanError::BudgetExceeded {
+                                    resource: "max_observed_worktree_files",
+                                    actual: sources.len() + 1,
+                                    limit: lim.max_source_files,
+                                });
+                            }
+                            let projected = total_source_bytes.saturating_add(st_size_usize);
+                            if projected > lim.max_total_source_bytes {
+                                return Err(SnapshotScanError::BudgetExceeded {
+                                    resource: "max_observed_source_bytes",
+                                    actual: projected,
+                                    limit: lim.max_total_source_bytes,
+                                });
+                            }
+                        }
+                    }
                 }
                 if let Some(cb) = hooks.on_before_open {
                     cb(&rel_path);
@@ -1315,7 +1415,13 @@ fn scan_platform_workspace(
                 }
                 let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MANIFEST_BYTES as usize));
                 if is_manifest {
-                    file.take(MAX_MANIFEST_BYTES + 1)
+                    let read_cap = if let Some(lim) = limits {
+                        let rem = lim.max_total_manifest_bytes.saturating_sub(*total_manifest_bytes);
+                        (MAX_MANIFEST_BYTES + 1).min((rem as u64).saturating_add(1))
+                    } else {
+                        MAX_MANIFEST_BYTES + 1
+                    };
+                    file.take(read_cap)
                         .read_to_end(&mut bytes)
                         .map_err(|source| SnapshotScanError::UnreadableEntry {
                             path: rel_path.clone(),
@@ -1330,14 +1436,43 @@ fn scan_platform_workspace(
                             ),
                         });
                     }
-                } else {
-                    let mut f_mut = file;
-                    f_mut.read_to_end(&mut bytes).map_err(|source| {
-                        SnapshotScanError::UnreadableEntry {
-                            path: rel_path.clone(),
-                            source,
+                    if let Some(lim) = limits {
+                        let next_m = total_manifest_bytes.saturating_add(bytes.len());
+                        if next_m > lim.max_total_manifest_bytes {
+                            return Err(SnapshotScanError::BudgetExceeded {
+                                resource: "max_total_manifest_bytes",
+                                actual: next_m,
+                                limit: lim.max_total_manifest_bytes,
+                            });
                         }
-                    })?;
+                        *total_manifest_bytes = next_m;
+                    }
+                } else {
+                    if let Some(lim) = limits {
+                        let rem = lim.max_total_source_bytes.saturating_sub(*total_source_bytes);
+                        file.take((rem as u64).saturating_add(1))
+                            .read_to_end(&mut bytes)
+                            .map_err(|source| SnapshotScanError::UnreadableEntry {
+                                path: rel_path.clone(),
+                                source,
+                            })?;
+                        let next_s = total_source_bytes.saturating_add(bytes.len());
+                        if next_s > lim.max_total_source_bytes {
+                            return Err(SnapshotScanError::BudgetExceeded {
+                                resource: "max_observed_source_bytes",
+                                actual: next_s,
+                                limit: lim.max_total_source_bytes,
+                            });
+                        }
+                    } else {
+                        let mut f_mut = file;
+                        f_mut.read_to_end(&mut bytes).map_err(|source| {
+                            SnapshotScanError::UnreadableEntry {
+                                path: rel_path.clone(),
+                                source,
+                            }
+                        })?;
+                    }
                     if is_c_candidate_path(&rel_path) && !is_c_source_admitted(&rel_path, &bytes) {
                         if is_c_header_path(&rel_path) {
                             let norm_path = normalize_rel_path_str(&rel_path);
@@ -1408,6 +1543,24 @@ fn scan_platform_workspace(
                 let target_map = if is_manifest {
                     &mut *manifests
                 } else {
+                    if let Some(lim) = limits {
+                        if sources.len() >= lim.max_source_files {
+                            return Err(SnapshotScanError::BudgetExceeded {
+                                resource: "max_observed_worktree_files",
+                                actual: sources.len() + 1,
+                                limit: lim.max_source_files,
+                            });
+                        }
+                        let next_s = total_source_bytes.saturating_add(bytes.len());
+                        if next_s > lim.max_total_source_bytes {
+                            return Err(SnapshotScanError::BudgetExceeded {
+                                resource: "max_observed_source_bytes",
+                                actual: next_s,
+                                limit: lim.max_total_source_bytes,
+                            });
+                        }
+                        *total_source_bytes = next_s;
+                    }
                     &mut *sources
                 };
                 if norm_path != rel_path || target_map.contains_key(&norm_path) {
@@ -1424,11 +1577,16 @@ fn scan_platform_workspace(
         Ok(())
     }
 
+    let mut total_source_bytes = 0usize;
+    let mut total_manifest_bytes = 0usize;
     walk_ws_fd(
         root_owned.as_raw_fd(),
         "",
         hooks,
         enabled_langs_mask,
+        limits,
+        &mut total_source_bytes,
+        &mut total_manifest_bytes,
         sources,
         manifests,
         c_rejected_header_paths,
@@ -1447,6 +1605,7 @@ fn scan_platform_workspace(
     _root: &Path,
     _hooks: &ScanHooks<'_>,
     _enabled_langs_mask: u32,
+    _limits: Option<&ScanLimits>,
     _sources: &mut BTreeMap<String, Vec<u8>>,
     _manifests: &mut BTreeMap<String, Vec<u8>>,
     _c_rejected_header_paths: &mut BTreeSet<String>,
@@ -1570,8 +1729,40 @@ pub struct WorktreeSigV2Inputs<'a> {
     pub swift_rejected_paths: &'a BTreeSet<String>,
 }
 
+/// Zero-clone borrowed inputs for Stage 0 HEAD verification (`S03`).
+pub struct WorktreeSigV2BorrowedInputs<'a> {
+    pub enabled_langs_mask: u32,
+    pub resolution_profile_id: u32,
+    pub git_oid_len: u8,
+    pub git_head_oid: &'a [u8; 32],
+    pub manifests: &'a BTreeMap<String, Vec<u8>>,
+    pub sources: &'a BTreeMap<&'a str, &'a [u8]>,
+    pub c_rejected_header_paths: &'a BTreeSet<String>,
+    pub cpp_rejected_header_paths: &'a BTreeSet<String>,
+    pub kt_rejected_paths: &'a BTreeSet<String>,
+    pub kt_colocated_java_paths: &'a BTreeSet<String>,
+    pub swift_rejected_paths: &'a BTreeSet<String>,
+}
+
 /// Compute the exact 16-byte `dirty_sig_v2` digest using identical serialization to `scan_workspace_worktree_with_options`.
 pub fn compute_dirty_sig_v2_from_inputs(inputs: &WorktreeSigV2Inputs<'_>) -> [u8; 16] {
+    compute_dirty_sig_v2(
+        inputs.enabled_langs_mask,
+        inputs.resolution_profile_id,
+        inputs.git_oid_len,
+        inputs.git_head_oid,
+        inputs.manifests,
+        inputs.sources,
+        inputs.c_rejected_header_paths,
+        inputs.cpp_rejected_header_paths,
+        inputs.kt_rejected_paths,
+        inputs.kt_colocated_java_paths,
+        inputs.swift_rejected_paths,
+    )
+}
+
+/// Compute the exact 16-byte `dirty_sig_v2` digest over borrowed `&str -> &[u8]` maps without deep cloning `sources`.
+pub fn compute_dirty_sig_v2_with_borrowed_inputs(inputs: &WorktreeSigV2BorrowedInputs<'_>) -> [u8; 16] {
     compute_dirty_sig_v2(
         inputs.enabled_langs_mask,
         inputs.resolution_profile_id,

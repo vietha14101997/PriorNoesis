@@ -2745,6 +2745,8 @@ pub(crate) fn archived_search_terms_excluding(
         return Vec::new();
     }
     let unique_terms: BTreeSet<&str> = terms.iter().map(String::as_str).collect();
+    // Intermediate `file_scores` scales up to min(matching_unshadowed_files, archived.files.len());
+    // `BasePlusDeltaView` enforces `HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY` at admission (S03).
     let mut file_scores: BTreeMap<u32, f64> = BTreeMap::new();
     for qt in unique_terms {
         let Ok(t_idx) = archived.terms.binary_search_by(|pair| {
@@ -2766,7 +2768,33 @@ pub(crate) fn archived_search_terms_excluding(
         }
     }
 
-    let mut hits: Vec<(NodeId, f64)> = Vec::new();
+    #[derive(Clone, Copy)]
+    struct TopHit {
+        node_id: NodeId,
+        score: f64,
+    }
+    impl PartialEq for TopHit {
+        fn eq(&self, other: &Self) -> bool {
+            self.node_id == other.node_id && self.score.to_bits() == other.score.to_bits()
+        }
+    }
+    impl Eq for TopHit {}
+    impl Ord for TopHit {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            other
+                .score
+                .total_cmp(&self.score)
+                .then_with(|| self.node_id.0.cmp(&other.node_id.0))
+        }
+    }
+    impl PartialOrd for TopHit {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let eff_limit = limit.min(file_scores.len().max(1));
+    let mut heap: BinaryHeap<TopHit> = BinaryHeap::new();
     for (fid, score) in file_scores {
         let f = &archived.files[fid as usize];
         let ns = f.node_range.0.to_native();
@@ -2775,16 +2803,26 @@ pub(crate) fn archived_search_terms_excluding(
             continue;
         }
         if let Some(target_nid) = (ns..ne).find(|&nid| archived.nodes[nid as usize].is_file_node) {
-            hits.push((NodeId(target_nid), score));
+            let cand = TopHit {
+                node_id: NodeId(target_nid),
+                score,
+            };
+            if heap.len() < eff_limit {
+                heap.push(cand);
+            } else if let Some(&worst) = heap.peek() {
+                if cand < worst {
+                    heap.pop();
+                    heap.push(cand);
+                }
+            }
         }
     }
 
-    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
-    hits.truncate(limit);
-    hits.into_iter()
-        .map(|(node_id, s)| SearchHit {
-            node_id,
-            score: s as f32,
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|h| SearchHit {
+            node_id: h.node_id,
+            score: h.score as f32,
         })
         .collect()
 }

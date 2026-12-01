@@ -258,7 +258,7 @@ impl MmapCsrView {
         &self.header
     }
 
-    fn archived(&self) -> &ArchivedCsrGraphSnapshot {
+    pub(crate) fn archived(&self) -> &ArchivedCsrGraphSnapshot {
         // SAFETY: `&self.mmap[PREAMBLE_SIZE..]` was validated via `rkyv::access` + BLAKE3 +
         // 6-stage structural/semantic validation at construction time, and `PREAMBLE_SIZE` (128)
         // is a multiple of `align_of::<ArchivedCsrGraphSnapshot>()`.

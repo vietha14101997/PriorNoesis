@@ -3,19 +3,58 @@
 //! Exercises `OwnedCsrView`, `MmapCsrView`, and external `GraphIndexView` test doubles
 //! across all frozen feature configurations (`--no-default-features` through `--all-features`).
 
-use jev_graph::scanner::RESOLUTION_PROFILE_ID_V1;
-use jev_graph::{
-    compile_graph_ir_to_csr_with_communities, compute_effective_generation_id,
-    compute_external_base_content_binding, compute_provenance_seal_hex,
-    serialize_framed_snapshot, BasePlusDeltaView, CapabilitySupport, CommunityAssignment,
-    Confidence, CsrHeaderMetadata, DeltaViewError, DirtyChangeSet, DirtyFileChange,
-    EdgeProvenanceKind, FileCapability, FileId, FileIrSummary, FileUnresolvedItems,
-    GraphEdgeRef, GraphIndexView, GraphIr, GraphNodeRef, GraphViewCapabilities, IrEdge,
-    IrIdentityStability, IrNode, IrResolutionCompleteness, MmapCsrView, NodeAstFp,
-    NodeId, NodeIdentityKind, OverlayBudgets, OwnedCsrView, RelationKind, SearchHit,
-    TopologyCompleteness, UnresolvedItemsUnavailableReason, BASE_TAG,
-    CURRENT_BUILDER_SEMANTICS_VER, DEFAULT_MAX_OVERLAY_FILES, DELTA_TAG, ID_PAYLOAD_MASK,
+use jev_graph::scanner::{
+    ScanHooks, ScanOptions, LANG_MASK_PYTHON, RESOLUTION_PROFILE_ID_V1,
 };
+use jev_graph::{
+    compile_graph_ir_to_csr_with_communities, compute_dirty_sig_v2_with_borrowed_inputs,
+    compute_external_view_content_binding, scan_workspace_worktree_digest_only_with_limits,
+    scan_workspace_worktree_with_limits, serialize_framed_snapshot, BasePlusDeltaView,
+    CapabilitySupport, CommunityAssignment, Confidence, CsrHeaderMetadata, DeltaViewError,
+    DirtyChangeSet, DirtyFileChange, EdgeProvenanceKind, FileCapability, FileId, FileIrSummary,
+    FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphIr, GraphNodeRef,
+    GraphViewCapabilities, IrEdge, IrIdentityStability, IrNode, IrResolutionCompleteness,
+    MmapCsrView, NodeAstFp, NodeId, NodeIdentityKind, OverlayBudgets, OwnedCsrView, RelationKind,
+    ScanLimits, SearchHit, SnapshotScanError, TopologyCompleteness,
+    UnresolvedItemsUnavailableReason, WorktreeSigV2BorrowedInputs, BASE_TAG,
+    CURRENT_BUILDER_SEMANTICS_VER, DEFAULT_MAX_OVERLAY_FILES, DELTA_TAG,
+    HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY, ID_PAYLOAD_MASK,
+};
+
+#[allow(clippy::too_many_arguments)]
+fn test_oracle_gen_id_v2(
+    base_generation_id: &str,
+    source_revision: Option<&str>,
+    base_payload_binding_hex: &str,
+    delta_payload_binding_hex: &str,
+    shadowed_base_files: &BTreeSet<String>,
+    dirty_change_set_digest_hex: &str,
+    enabled_langs_mask: u32,
+    resolution_profile_id: u32,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"jev-l2-delta-gen-v2\0");
+    for s in [
+        base_generation_id,
+        source_revision.unwrap_or(""),
+        base_payload_binding_hex,
+        delta_payload_binding_hex,
+    ] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&(shadowed_base_files.len() as u64).to_le_bytes());
+    for p in shadowed_base_files {
+        h.update(&(p.len() as u32).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    h.update(&(dirty_change_set_digest_hex.len() as u32).to_le_bytes());
+    h.update(dirty_change_set_digest_hex.as_bytes());
+    h.update(&enabled_langs_mask.to_le_bytes());
+    h.update(&resolution_profile_id.to_le_bytes());
+    let hex16 = hex::encode(&h.finalize().as_bytes()[..16]);
+    format!("{base_generation_id}+delta:{hex16}")
+}
 use jev_storage::{GraphManifest, GraphWorktreeLayout};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -516,6 +555,8 @@ fn l2_pc03_dirty_add_modify_rename_overlay_controls() {
     let delta_ir = fx_l2_py_dirty_synthetic_ir();
     let owned_delta = build_synthetic_owned_delta(&delta_ir);
     let owned_delta2 = build_synthetic_owned_delta(&delta_ir);
+    let base_hdr_hex = hex::encode(mat.owned.header().payload_blake3);
+    let delta_hdr_hex = hex::encode(owned_delta.header().payload_blake3);
 
     let view_owned = BasePlusDeltaView::from_owned_base(
         mat.owned,
@@ -541,16 +582,25 @@ fn l2_pc03_dirty_add_modify_rename_overlay_controls() {
     assert_overlay_parity(&view_owned, &view_mmap);
 
     for v in [&view_owned as &dyn GraphIndexView, &view_mmap as &dyn GraphIndexView] {
-        let expected_gen = compute_effective_generation_id(
+        let expected_gen = test_oracle_gen_id_v2(
             "gen-000001",
             v.source_revision(),
-            &view_owned.provenance().base_payload_binding_hex,
+            &base_hdr_hex,
+            &delta_hdr_hex,
             dirty_cs.shadowed_paths(),
             dirty_cs.change_set_digest_hex(),
             1,
             RESOLUTION_PROFILE_ID_V1,
         );
         assert_eq!(v.generation_id(), expected_gen);
+        assert_eq!(
+            dirty_cs.change_set_digest_hex(),
+            "812c6c365da08d25d77423e40aa800bd"
+        );
+        assert_eq!(view_owned.provenance().base_payload_binding_hex, base_hdr_hex);
+        assert_eq!(view_owned.provenance().delta_payload_binding_hex, delta_hdr_hex);
+        assert!(view_owned.is_native_csr_backed());
+        assert!(view_owned.uses_native_csr_base_dispatch());
         assert_ne!(
             v.generation_id(),
             "gen-000001+delta:e1213b4d6ba8a1911939c301a512ded3"
@@ -1138,15 +1188,16 @@ fn l2_nc09_nc10_nc11_nc12_many_symbols_in_shadowed_file_and_single_normative_ord
         assert_eq!(got_pfx4, exp_all);
     }
 
-    // Exercise owned CSR fast-paths directly too
-    let fast3: Vec<String> = owned_v
-        .lookup_symbols_by_name_csr_fast("dup_sym", 3)
+    // Production trait dispatch uses native CSR excluding fast path cleanly without helper aliases.
+    let dyn_v: &dyn GraphIndexView = &owned_v;
+    let fast3: Vec<String> = dyn_v
+        .lookup_symbols_by_name("dup_sym", 3)
         .into_iter()
         .map(|n| n.canonical_key)
         .collect();
     assert_eq!(fast3, exp3);
-    let fast_pfx4: Vec<String> = owned_v
-        .lookup_symbols_by_prefix_csr_fast("dup", 4)
+    let fast_pfx4: Vec<String> = dyn_v
+        .lookup_symbols_by_prefix("dup", 4)
         .into_iter()
         .map(|n| n.canonical_key)
         .collect();
@@ -1262,56 +1313,90 @@ fn l2_rc02_payload_bound_generation_id_and_source_revision_provenance() {
     .into_iter()
     .map(str::to_string)
     .collect();
-    let ext_gen = compute_effective_generation_id(
+    let base_hex = "11".repeat(32);
+    let delta_hex_a = "22".repeat(32);
+    let delta_hex_b = "33".repeat(32);
+    let dirty_digest = "812c6c365da08d25d77423e40aa800bd";
+
+    let ext_gen = test_oracle_gen_id_v2(
         "ext-gen-1",
         None,
-        &"aa".repeat(32),
+        &base_hex,
+        &delta_hex_a,
         &shadowed_fx,
-        "5999346d312c9779da59710c6622b563",
+        dirty_digest,
         1,
         RESOLUTION_PROFILE_ID_V1,
     );
-    assert_eq!(ext_gen, "ext-gen-1+delta:72e87920b88d3beca0c4f86645fcae77");
+    assert_eq!(ext_gen, "ext-gen-1+delta:9602299f03da52eadb9cba75c50d08b2");
 
-    // Sensitivity to source_revision, payload_binding, shadowed set, and mask
+    let ext_gen_b = test_oracle_gen_id_v2(
+        "ext-gen-1",
+        None,
+        &base_hex,
+        &delta_hex_b,
+        &shadowed_fx,
+        dirty_digest,
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    );
+    assert_eq!(ext_gen_b, "ext-gen-1+delta:a2f242bbb403ec429d764688c3d45aaf");
+
+    // Sensitivity to source_revision, base_payload, delta_payload, shadowed set, and mask
     assert_ne!(
-        compute_effective_generation_id(
+        test_oracle_gen_id_v2(
             "ext-gen-1",
             Some("deadbeef"),
-            &"aa".repeat(32),
+            &base_hex,
+            &delta_hex_a,
             &shadowed_fx,
-            "5999346d312c9779da59710c6622b563",
+            dirty_digest,
             1,
             RESOLUTION_PROFILE_ID_V1,
         ),
         ext_gen
     );
     assert_ne!(
-        compute_effective_generation_id(
+        test_oracle_gen_id_v2(
             "ext-gen-1",
             None,
             &"bb".repeat(32),
+            &delta_hex_a,
             &shadowed_fx,
-            "5999346d312c9779da59710c6622b563",
+            dirty_digest,
             1,
             RESOLUTION_PROFILE_ID_V1,
         ),
         ext_gen
     );
     assert_ne!(
-        compute_effective_generation_id(
+        test_oracle_gen_id_v2(
             "ext-gen-1",
             None,
-            &"aa".repeat(32),
+            &base_hex,
+            &delta_hex_b,
+            &shadowed_fx,
+            dirty_digest,
+            1,
+            RESOLUTION_PROFILE_ID_V1,
+        ),
+        ext_gen
+    );
+    assert_ne!(
+        test_oracle_gen_id_v2(
+            "ext-gen-1",
+            None,
+            &base_hex,
+            &delta_hex_a,
             &BTreeSet::new(),
-            "5999346d312c9779da59710c6622b563",
+            dirty_digest,
             1,
             RESOLUTION_PROFILE_ID_V1,
         ),
         ext_gen
     );
 
-    // Same base IR with different source revision yields different generation ID + seal
+    // Same base IR with different source revision yields different generation ID
     let base_ir = fx_l2_py_base_ir();
     let mut oid_11 = [0u8; 32];
     oid_11[..20].fill(0x11);
@@ -1344,50 +1429,63 @@ fn l2_rc02_payload_bound_generation_id_and_source_revision_provenance() {
         "rc02-b",
     );
     let delta_ir = fx_l2_py_dirty_synthetic_ir();
+    let delta_a = build_synthetic_owned_delta(&delta_ir);
+    let delta_b = build_synthetic_owned_delta(&delta_ir);
+    let base_a_hex = hex::encode(mat_a.owned.header().payload_blake3);
+    let delta_a_hex = hex::encode(delta_a.header().payload_blake3);
+    let base_b_hex = hex::encode(mat_b.owned.header().payload_blake3);
+    let delta_b_hex = hex::encode(delta_b.header().payload_blake3);
+
     let v_a = BasePlusDeltaView::from_owned_base(
         mat_a.owned,
-        build_synthetic_owned_delta(&delta_ir),
+        delta_a,
         shadowed_fx.clone(),
         BTreeSet::new(),
-        "5999346d312c9779da59710c6622b563".to_string(),
+        dirty_digest.to_string(),
         1,
         RESOLUTION_PROFILE_ID_V1,
     )
     .expect("v_a");
     let v_b = BasePlusDeltaView::from_owned_base(
         mat_b.owned,
-        build_synthetic_owned_delta(&delta_ir),
-        shadowed_fx,
+        delta_b,
+        shadowed_fx.clone(),
         BTreeSet::new(),
-        "5999346d312c9779da59710c6622b563".to_string(),
+        dirty_digest.to_string(),
         1,
         RESOLUTION_PROFILE_ID_V1,
     )
     .expect("v_b");
     assert_ne!(v_a.source_revision(), v_b.source_revision());
     assert_ne!(v_a.generation_id(), v_b.generation_id());
-
-    let seal_1 = compute_provenance_seal_hex(
+    assert_eq!(v_a.provenance().base_payload_binding_hex, base_a_hex);
+    assert_eq!(v_a.provenance().delta_payload_binding_hex, delta_a_hex);
+    assert_eq!(
         v_a.generation_id(),
-        "gen-000001",
-        &v_a.provenance().base_payload_binding_hex,
-        "5999346d312c9779da59710c6622b563",
-        &v_a.provenance().admitted_delta_paths,
-        &v_a.provenance().shadowed_base_paths,
-        &BTreeSet::new(),
-        "UsableWithDirtyOverlay",
+        test_oracle_gen_id_v2(
+            "gen-000001",
+            v_a.source_revision(),
+            &base_a_hex,
+            &delta_a_hex,
+            &shadowed_fx,
+            dirty_digest,
+            1,
+            RESOLUTION_PROFILE_ID_V1,
+        )
     );
-    let seal_2 = compute_provenance_seal_hex(
-        v_a.generation_id(),
-        "gen-000001",
-        &v_a.provenance().base_payload_binding_hex,
-        "5999346d312c9779da59710c6622b563",
-        &v_a.provenance().admitted_delta_paths,
-        &v_a.provenance().shadowed_base_paths,
-        &BTreeSet::from(["evil.py".to_string()]),
-        "UsableWithDirtyOverlay",
+    assert_eq!(
+        v_b.generation_id(),
+        test_oracle_gen_id_v2(
+            "gen-000001",
+            v_b.source_revision(),
+            &base_b_hex,
+            &delta_b_hex,
+            &shadowed_fx,
+            dirty_digest,
+            1,
+            RESOLUTION_PROFILE_ID_V1,
+        )
     );
-    assert_ne!(seal_1, seal_2);
 }
 
 #[test]
@@ -1455,12 +1553,8 @@ fn l2_rc05_exact_bm25_idf_posting_f32_bits_and_s1a_dual_limit_controls() {
         assert!(v.search_terms(&[], 10).is_empty());
     }
 
-    let fast = owned_v.search_terms_csr_fast(&["fresh".to_string(), "shared".to_string()], 10);
-    assert_eq!(fast.len(), 2);
-    assert_eq!(fast[0].node_id, NodeId(1073741827));
-    assert_eq!(fast[0].score.to_bits(), 0x3f82e981);
-    assert_eq!(fast[1].node_id, NodeId(2147483656));
-    assert_eq!(fast[1].score.to_bits(), 0x3fee420b);
+    assert!(owned_v.uses_native_csr_base_dispatch());
+    assert!(mmap_v.uses_native_csr_base_dispatch());
 }
 
 #[test]
@@ -1620,8 +1714,17 @@ fn l2_pc08_external_minimal_graph_index_view_composition_parity() {
         }
     );
 
-    let base_binding = compute_external_base_content_binding(&ext_base);
+    let base_binding = compute_external_view_content_binding(&ext_base);
     assert_eq!(base_binding.len(), 64);
+    assert_eq!(
+        base_binding,
+        "4c428262a58db24c405f459457ce41607e88a8196270ccd7c515aa7ab5c8d3ab"
+    );
+    let delta_binding = compute_external_view_content_binding(&ext_delta);
+    assert_eq!(
+        delta_binding,
+        "a67c29d14c7c2523a4a2d183e62898f8a43f14a7cc573a9aa4c9781d1138ae51"
+    );
 
     let dirty_cs = DirtyChangeSet::from_changes(fx_l2_py_dirty_changes(), &OverlayBudgets::default())
         .expect("dirty");
@@ -1635,6 +1738,14 @@ fn l2_pc08_external_minimal_graph_index_view_composition_parity() {
         RESOLUTION_PROFILE_ID_V1,
     )
     .expect("composed external");
+    assert_eq!(
+        composed.generation_id(),
+        "ext-gen-1+delta:8d5c496458a93f69be0a47ce7906fb52"
+    );
+    assert!(!composed.is_native_csr_backed());
+    assert!(!composed.uses_native_csr_base_dispatch());
+    assert_eq!(composed.provenance().base_payload_binding_hex, base_binding);
+    assert_eq!(composed.provenance().delta_payload_binding_hex, delta_binding);
 
     let comp_caps = composed.capabilities();
     assert_eq!(comp_caps.ast_fp_prefilter, CapabilitySupport::Unsupported);
@@ -1702,6 +1813,8 @@ fn l2_adapter_python_dirty_overlay_owned_and_mmap_controls() {
     let dirty_cs = DirtyChangeSet::from_changes(fx_l2_py_dirty_changes(), &budgets).expect("dirty");
     let delta_owned = compile_dirty_overlay(&dirty_cs, &BTreeMap::new(), &budgets).expect("delta1");
     let delta_mmap = compile_dirty_overlay(&dirty_cs, &BTreeMap::new(), &budgets).expect("delta2");
+    let base_hdr_hex = hex::encode(mat.owned.header().payload_blake3);
+    let delta_hdr_hex = hex::encode(delta_owned.header().payload_blake3);
 
     let view_owned = BasePlusDeltaView::from_owned_base(
         mat.owned,
@@ -1725,22 +1838,17 @@ fn l2_adapter_python_dirty_overlay_owned_and_mmap_controls() {
     .expect("mmap");
 
     assert_overlay_parity(&view_owned, &view_mmap);
-    assert_eq!(
-        view_owned.generation_id(),
-        "gen-000001+delta:0516039aaf4758d07717b271281f53de"
+    let expected_gen = test_oracle_gen_id_v2(
+        "gen-000001",
+        None,
+        &base_hdr_hex,
+        &delta_hdr_hex,
+        dirty_cs.shadowed_paths(),
+        dirty_cs.change_set_digest_hex(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
     );
-    assert_eq!(
-        view_owned.generation_id(),
-        compute_effective_generation_id(
-            "gen-000001",
-            None,
-            &view_owned.provenance().base_payload_binding_hex,
-            dirty_cs.shadowed_paths(),
-            dirty_cs.change_set_digest_hex(),
-            1,
-            RESOLUTION_PROFILE_ID_V1,
-        )
-    );
+    assert_eq!(view_owned.generation_id(), expected_gen);
     assert_ne!(
         view_owned.generation_id(),
         "gen-000001+delta:e1213b4d6ba8a1911939c301a512ded3"
@@ -1958,4 +2066,350 @@ fn l2_adapter_all_langs_dirty_overlay_excluding_frozen_go() {
     assert!(!view.lookup_symbols_by_name("swiftFn", 5).is_empty());
     assert!(view.lookup_symbols_by_name("ruby_fn", 5).is_empty());
     assert!(view.symbols_in_file("scripts/unsupported.rb").is_empty());
+}
+
+#[test]
+fn l2_succ_adj02_dual_payload_binding_and_delta_non_aliasing() {
+    let base_ir = fx_l2_py_base_ir();
+    let mat_a = materialize_base(
+        &base_ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "succ-adj02-a",
+    );
+    let mat_b = materialize_base(
+        &base_ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "succ-adj02-b",
+    );
+
+    let mut delta_ir_a = fx_l2_py_dirty_synthetic_ir();
+    delta_ir_a.nodes.insert(
+        "pkg/beta.py::variant_alpha_one#function".to_string(),
+        make_ir_node(
+            "pkg/beta.py::variant_alpha_one#function",
+            "pkg/beta.py",
+            "pkg.beta",
+            None,
+            "variant_alpha_one",
+            "function",
+            10,
+            11,
+            NodeIdentityKind::Symbol,
+            false,
+            None,
+        ),
+    );
+
+    let mut delta_ir_b = fx_l2_py_dirty_synthetic_ir();
+    delta_ir_b.nodes.insert(
+        "pkg/beta.py::variant_alpha_two#function".to_string(),
+        make_ir_node(
+            "pkg/beta.py::variant_alpha_two#function",
+            "pkg/beta.py",
+            "pkg.beta",
+            None,
+            "variant_alpha_two",
+            "function",
+            10,
+            11,
+            NodeIdentityKind::Symbol,
+            false,
+            None,
+        ),
+    );
+
+    let owned_delta_a = build_synthetic_owned_delta(&delta_ir_a);
+    let owned_delta_b = build_synthetic_owned_delta(&delta_ir_b);
+    let owned_delta_b_mmap = build_synthetic_owned_delta(&delta_ir_b);
+
+    let base_hex = hex::encode(mat_a.owned.header().payload_blake3);
+    let delta_a_hex = hex::encode(owned_delta_a.header().payload_blake3);
+    let delta_b_hex = hex::encode(owned_delta_b.header().payload_blake3);
+    assert_ne!(delta_a_hex, delta_b_hex);
+
+    let dirty_cs = DirtyChangeSet::from_changes(fx_l2_py_dirty_changes(), &OverlayBudgets::default())
+        .expect("dirty");
+    let shadowed = dirty_cs.shadowed_paths().clone();
+    let dirty_digest = dirty_cs.change_set_digest_hex().to_string();
+
+    let view_a = BasePlusDeltaView::from_owned_base(
+        mat_a.owned,
+        owned_delta_a,
+        shadowed.clone(),
+        BTreeSet::new(),
+        dirty_digest.clone(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("view_a");
+    let view_b = BasePlusDeltaView::from_owned_base(
+        mat_b.owned,
+        owned_delta_b,
+        shadowed.clone(),
+        BTreeSet::new(),
+        dirty_digest.clone(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("view_b");
+    let view_b_mmap = BasePlusDeltaView::from_mmap_base(
+        mat_b.mmap,
+        owned_delta_b_mmap,
+        shadowed.clone(),
+        BTreeSet::new(),
+        dirty_digest.clone(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("view_b_mmap");
+
+    // Distinct delta payloads cannot alias effective generation IDs even with identical base/shadowed/dirty_digest.
+    assert_eq!(view_a.provenance().base_payload_binding_hex, base_hex);
+    assert_eq!(view_b.provenance().base_payload_binding_hex, base_hex);
+    assert_eq!(view_a.provenance().delta_payload_binding_hex, delta_a_hex);
+    assert_eq!(view_b.provenance().delta_payload_binding_hex, delta_b_hex);
+    assert_ne!(view_a.generation_id(), view_b.generation_id());
+    assert_eq!(view_b.generation_id(), view_b_mmap.generation_id());
+    assert_eq!(
+        view_a.generation_id(),
+        test_oracle_gen_id_v2(
+            "gen-000001",
+            None,
+            &base_hex,
+            &delta_a_hex,
+            &shadowed,
+            &dirty_digest,
+            1,
+            RESOLUTION_PROFILE_ID_V1,
+        )
+    );
+    assert_eq!(
+        view_b.generation_id(),
+        test_oracle_gen_id_v2(
+            "gen-000001",
+            None,
+            &base_hex,
+            &delta_b_hex,
+            &shadowed,
+            &dirty_digest,
+            1,
+            RESOLUTION_PROFILE_ID_V1,
+        )
+    );
+    assert!(matches!(
+        view_a.provenance().topology_completeness,
+        TopologyCompleteness::PartialDirtyOverlay { .. }
+    ));
+
+    // HARD_MAX_* budget validation is non-bypassable.
+    assert_eq!(HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY, 200_000);
+    let bad_budgets = OverlayBudgets {
+        max_overlay_files: jev_graph::HARD_MAX_OVERLAY_FILES + 1,
+        ..OverlayBudgets::default()
+    };
+    assert!(matches!(
+        bad_budgets.validate(),
+        Err(DeltaViewError::BudgetExceeded { .. })
+    ));
+}
+
+#[test]
+fn l2_succ_adj03_production_trait_dispatch_owned_and_mmap_shadow_free() {
+    let base_ir = fx_l2_py_base_ir();
+    let mat = materialize_base(
+        &base_ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "succ-adj03-dispatch",
+    );
+    let dirty_cs = DirtyChangeSet::from_changes(fx_l2_py_dirty_changes(), &OverlayBudgets::default())
+        .expect("dirty");
+    let delta_ir = fx_l2_py_dirty_synthetic_ir();
+
+    let owned_v = BasePlusDeltaView::from_owned_base(
+        mat.owned,
+        build_synthetic_owned_delta(&delta_ir),
+        dirty_cs.shadowed_paths().clone(),
+        BTreeSet::new(),
+        dirty_cs.change_set_digest_hex().to_string(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("owned");
+    let mmap_v = BasePlusDeltaView::from_mmap_base(
+        mat.mmap,
+        build_synthetic_owned_delta(&delta_ir),
+        dirty_cs.shadowed_paths().clone(),
+        BTreeSet::new(),
+        dirty_cs.change_set_digest_hex().to_string(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("mmap");
+
+    assert!(owned_v.is_native_csr_backed());
+    assert!(mmap_v.is_native_csr_backed());
+    assert!(owned_v.uses_native_csr_base_dispatch());
+    assert!(mmap_v.uses_native_csr_base_dispatch());
+
+    let owned_dyn: &dyn GraphIndexView = &owned_v;
+    let mmap_dyn: &dyn GraphIndexView = &mmap_v;
+
+    // Exercise production trait dispatch only; compare Owned vs Mmap and ensure shadowed files never appear.
+    assert_eq!(
+        owned_dyn.search_terms(&["alpha".to_string()], 5),
+        mmap_dyn.search_terms(&["alpha".to_string()], 5)
+    );
+    let fs_owned = owned_dyn.search_terms(&["fresh".to_string(), "shared".to_string()], 10);
+    let fs_mmap = mmap_dyn.search_terms(&["fresh".to_string(), "shared".to_string()], 10);
+    assert_eq!(fs_owned, fs_mmap);
+    assert_eq!(fs_owned.len(), 2);
+
+    // Bounded top-K heap with tight limit=1 picks delta hit without losing determinism across backends.
+    let top1_owned = owned_dyn.search_terms(&["fresh".to_string(), "shared".to_string()], 1);
+    let top1_mmap = mmap_dyn.search_terms(&["fresh".to_string(), "shared".to_string()], 1);
+    assert_eq!(top1_owned, top1_mmap);
+    assert_eq!(top1_owned.len(), 1);
+    assert_eq!(top1_owned[0].node_id, NodeId(1073741827));
+
+    // Name/prefix dispatch skips shadowed base symbols and matches across Owned & Mmap.
+    assert!(owned_dyn.lookup_symbols_by_name("gamma_target", 5).is_empty());
+    assert!(mmap_dyn.lookup_symbols_by_name("gamma_target", 5).is_empty());
+    assert_eq!(
+        owned_dyn.lookup_symbols_by_prefix("alpha", 10),
+        mmap_dyn.lookup_symbols_by_prefix("alpha", 10)
+    );
+}
+
+#[test]
+fn l2_succ_adj03_scanner_pre_accumulation_limits_and_zero_clone_sig() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pkg = dir.path().join("pkg");
+    std::fs::create_dir_all(&pkg).expect("mkdir");
+    std::fs::write(pkg.join("a.py"), b"def alpha_fn():\n    return 1\n").expect("a.py");
+    std::fs::write(pkg.join("b.py"), b"def beta_fn():\n    return 2\n").expect("b.py");
+    std::fs::write(pkg.join("c.py"), b"def gamma_fn():\n    return 3\n").expect("c.py");
+
+    let opts = ScanOptions {
+        enabled_langs_mask: LANG_MASK_PYTHON,
+        resolution_profile_id: RESOLUTION_PROFILE_ID_V1,
+    };
+    let hooks = ScanHooks::default();
+
+    let file_err = scan_workspace_worktree_with_limits(
+        dir.path(),
+        &hooks,
+        opts,
+        &ScanLimits {
+            max_source_files: 2,
+            max_total_source_bytes: 1_000_000,
+            max_total_manifest_bytes: 1_000_000,
+        },
+    )
+    .expect_err("file limit must fail pre-accumulation");
+    assert!(matches!(
+        file_err,
+        SnapshotScanError::BudgetExceeded {
+            resource: "max_observed_worktree_files",
+            actual: 3,
+            limit: 2,
+        }
+    ));
+
+    let byte_err = scan_workspace_worktree_with_limits(
+        dir.path(),
+        &hooks,
+        opts,
+        &ScanLimits {
+            max_source_files: 1_000,
+            max_total_source_bytes: 40,
+            max_total_manifest_bytes: 1_000_000,
+        },
+    )
+    .expect_err("byte limit must fail pre-accumulation");
+    assert!(matches!(
+        byte_err,
+        SnapshotScanError::BudgetExceeded {
+            resource: "max_observed_source_bytes",
+            limit: 40,
+            ..
+        }
+    ));
+
+    let digest_file_err = scan_workspace_worktree_digest_only_with_limits(
+        dir.path(),
+        &hooks,
+        opts,
+        &ScanLimits {
+            max_source_files: 2,
+            max_total_source_bytes: 1_000_000,
+            max_total_manifest_bytes: 1_000_000,
+        },
+    )
+    .expect_err("digest scan file limit must fail");
+    assert!(matches!(
+        digest_file_err,
+        SnapshotScanError::BudgetExceeded {
+            resource: "max_observed_worktree_files",
+            actual: 3,
+            limit: 2,
+        }
+    ));
+
+    let full = scan_workspace_worktree_with_limits(
+        dir.path(),
+        &hooks,
+        opts,
+        &ScanLimits {
+            max_source_files: 10,
+            max_total_source_bytes: 4096,
+            max_total_manifest_bytes: 4096,
+        },
+    )
+    .expect("generous scan passes");
+    assert_eq!(full.sources.len(), 3);
+
+    // Borrowed-slice dirty_sig_v2 helper matches owned digest bit-for-bit without cloning buffers.
+    let borrowed_sources: BTreeMap<&str, &[u8]> = full
+        .sources
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let sig_borrowed = compute_dirty_sig_v2_with_borrowed_inputs(&WorktreeSigV2BorrowedInputs {
+        enabled_langs_mask: LANG_MASK_PYTHON,
+        resolution_profile_id: RESOLUTION_PROFILE_ID_V1,
+        git_oid_len: full.digest.git_oid_len,
+        git_head_oid: &full.digest.git_head_oid,
+        manifests: &full.manifests,
+        sources: &borrowed_sources,
+        c_rejected_header_paths: &full.c_rejected_header_paths,
+        cpp_rejected_header_paths: &full.cpp_rejected_header_paths,
+        kt_rejected_paths: &full.kotlin_inventory.rejected_kt_paths,
+        kt_colocated_java_paths: &full.kotlin_inventory.colocated_java_paths,
+        swift_rejected_paths: &full.swift_inventory.rejected_swift_paths,
+    });
+    assert_eq!(sig_borrowed, full.digest.dirty_sig);
 }
