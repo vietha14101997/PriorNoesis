@@ -1,12 +1,13 @@
 use crate::ir::{GraphIr, IrInvariantError, NodeIdentityKind};
 use crate::{
-    Confidence, FileCapability, FileId, GraphEdgeRef, GraphIndexView, GraphNodeRef, RelationKind,
-    SearchHit,
+    CapabilitySupport, Confidence, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef,
+    GraphIndexView, GraphNodeRef, GraphViewCapabilities, NodeAstFp, RelationKind, SearchHit,
+    UnresolvedItemsUnavailableReason,
 };
 use jev_symbol::{Fingerprint, NodeId, SymbolKey};
 use rkyv::rancor;
 use rkyv::util::AlignedVec;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use thiserror::Error;
 
 pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
@@ -2810,6 +2811,188 @@ pub(crate) fn archived_file_community_id(
     Some(archived.files[fid].community_id.to_native())
 }
 
+pub(crate) fn archived_capabilities(archived: &ArchivedCsrGraphSnapshot) -> GraphViewCapabilities {
+    let communities = if archived.community_names.is_empty() {
+        CapabilitySupport::Unsupported
+    } else {
+        CapabilitySupport::Supported
+    };
+    let source_revision = if archived.header.git_oid_len == 0 {
+        CapabilitySupport::Unsupported
+    } else {
+        CapabilitySupport::Supported
+    };
+    GraphViewCapabilities {
+        node_by_id: CapabilitySupport::Supported,
+        file_enumeration: CapabilitySupport::Supported,
+        short_name_lookup: CapabilitySupport::Supported,
+        prefix_lookup: CapabilitySupport::Supported,
+        ast_fp_prefilter: CapabilitySupport::Supported,
+        unresolved_items: CapabilitySupport::Unsupported,
+        communities,
+        source_revision,
+    }
+}
+
+pub(crate) fn archived_file_count(archived: &ArchivedCsrGraphSnapshot) -> usize {
+    archived.files.len()
+}
+
+pub(crate) fn archived_file_path(
+    archived: &ArchivedCsrGraphSnapshot,
+    file_id: FileId,
+) -> Option<String> {
+    let f = archived.files.get(file_id.0 as usize)?;
+    Some(archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native()).to_string())
+}
+
+pub(crate) fn archived_files(archived: &ArchivedCsrGraphSnapshot) -> Vec<String> {
+    archived
+        .files
+        .iter()
+        .map(|f| archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native()).to_string())
+        .collect()
+}
+
+pub(crate) fn archived_files_with_prefix(
+    archived: &ArchivedCsrGraphSnapshot,
+    prefix: &str,
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 || archived.files.is_empty() {
+        return Vec::new();
+    }
+    let start = if prefix.is_empty() {
+        0
+    } else {
+        archived.files.partition_point(|f| {
+            let p = archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+            p < prefix
+        })
+    };
+    // Bounded incremental collection: never pre-allocate from untrusted `limit` (E04).
+    let mut out = Vec::new();
+    for f in &archived.files[start..] {
+        let p = archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+        if !prefix.is_empty() && !p.starts_with(prefix) {
+            break;
+        }
+        out.push(p.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn archived_node_by_id(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+) -> Option<GraphNodeRef> {
+    let idx = node.0 as usize;
+    if idx >= archived.nodes.len() {
+        return None;
+    }
+    Some(archived_node_ref(archived, node.0))
+}
+
+pub(crate) fn archived_lookup_symbols_by_name(
+    archived: &ArchivedCsrGraphSnapshot,
+    name: &str,
+    limit: usize,
+) -> Vec<GraphNodeRef> {
+    if name.is_empty() || limit == 0 || archived.nodes.is_empty() {
+        return Vec::new();
+    }
+    // Bounded incremental collection: never pre-allocate from untrusted `limit` (E04).
+    let mut out = Vec::new();
+    for (idx, n) in archived.nodes.iter().enumerate() {
+        if n.is_file_node {
+            continue;
+        }
+        let lbl = archived_arena_str(archived, n.label_off.to_native(), n.label_len.to_native());
+        if lbl == name {
+            out.push(archived_node_ref(archived, idx as u32));
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn archived_lookup_symbols_by_prefix(
+    archived: &ArchivedCsrGraphSnapshot,
+    prefix: &str,
+    limit: usize,
+) -> Vec<GraphNodeRef> {
+    if prefix.is_empty() || limit == 0 || archived.nodes.is_empty() {
+        return Vec::new();
+    }
+    // Bounded max-heap of borrowed `(&str, u32)` sized <= min(matching_nodes, limit) (E04).
+    let mut heap: BinaryHeap<(&str, u32)> = BinaryHeap::new();
+    for (idx, n) in archived.nodes.iter().enumerate() {
+        if n.is_file_node {
+            continue;
+        }
+        let lbl = archived_arena_str(archived, n.label_off.to_native(), n.label_len.to_native());
+        if !lbl.starts_with(prefix) {
+            continue;
+        }
+        let cand = (lbl, idx as u32);
+        if heap.len() < limit {
+            heap.push(cand);
+        } else if let Some(&worst) = heap.peek() {
+            if cand < worst {
+                heap.pop();
+                heap.push(cand);
+            }
+        }
+    }
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|(_, nid)| archived_node_ref(archived, nid))
+        .collect()
+}
+
+pub(crate) fn archived_node_ast_fp(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+) -> NodeAstFp {
+    let Some(n) = archived.nodes.get(node.0 as usize) else {
+        return NodeAstFp::NodeNotFound;
+    };
+    if n.is_file_node {
+        return NodeAstFp::NotApplicableModuleNode;
+    }
+    if n.ast_fp == [0u8; 8] {
+        NodeAstFp::AbsentOrSuppressed
+    } else {
+        NodeAstFp::Prefix64PreFilterOnly { prefix: n.ast_fp }
+    }
+}
+
+pub(crate) fn archived_unresolved_items_in_file(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> FileUnresolvedItems {
+    let Some(fid) = archived_find_file_id(archived, rel_path) else {
+        return FileUnresolvedItems::Unavailable {
+            known_count: None,
+            reason: UnresolvedItemsUnavailableReason::FileNotIndexed,
+        };
+    };
+    let count = archived.file_capabilities[fid]
+        .unresolved_references
+        .to_native();
+    FileUnresolvedItems::Unavailable {
+        known_count: Some(count),
+        reason: UnresolvedItemsUnavailableReason::NotPersistedInSnapshotFormat {
+            format_version: archived.header.format_version.to_native(),
+        },
+    }
+}
+
 /// Safe, non-`mmap`, aligned byte-buffer view for unit/corruption testing and offline inspection.
 pub struct OwnedCsrView {
     buf: AlignedVec<16>,
@@ -2817,6 +3000,11 @@ pub struct OwnedCsrView {
     generation_id: String,
     source_revision: Option<String>,
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<OwnedCsrView>();
+};
 
 impl OwnedCsrView {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotValidationError> {
@@ -2927,6 +3115,38 @@ impl GraphIndexView for OwnedCsrView {
         archived_file_capability(self.archived(), rel_path)
     }
 
+    fn capabilities(&self) -> GraphViewCapabilities {
+        archived_capabilities(self.archived())
+    }
+
+    fn file_count(&self) -> usize {
+        archived_file_count(self.archived())
+    }
+
+    fn file_path(&self, file_id: FileId) -> Option<String> {
+        archived_file_path(self.archived(), file_id)
+    }
+
+    fn files(&self) -> Vec<String> {
+        archived_files(self.archived())
+    }
+
+    fn files_with_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
+        archived_files_with_prefix(self.archived(), prefix, limit)
+    }
+
+    fn node_by_id(&self, node: NodeId) -> Option<GraphNodeRef> {
+        archived_node_by_id(self.archived(), node)
+    }
+
+    fn lookup_symbols_by_name(&self, name: &str, limit: usize) -> Vec<GraphNodeRef> {
+        archived_lookup_symbols_by_name(self.archived(), name, limit)
+    }
+
+    fn lookup_symbols_by_prefix(&self, prefix: &str, limit: usize) -> Vec<GraphNodeRef> {
+        archived_lookup_symbols_by_prefix(self.archived(), prefix, limit)
+    }
+
     fn community_names(&self) -> Vec<String> {
         archived_community_names(self.archived())
     }
@@ -2937,6 +3157,14 @@ impl GraphIndexView for OwnedCsrView {
 
     fn file_community_id(&self, rel_path: &str) -> Option<u32> {
         archived_file_community_id(self.archived(), rel_path)
+    }
+
+    fn node_ast_fp(&self, node: NodeId) -> NodeAstFp {
+        archived_node_ast_fp(self.archived(), node)
+    }
+
+    fn unresolved_items_in_file(&self, rel_path: &str) -> FileUnresolvedItems {
+        archived_unresolved_items_in_file(self.archived(), rel_path)
     }
 }
 

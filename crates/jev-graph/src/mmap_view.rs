@@ -1,12 +1,18 @@
 use crate::csr::{
-    archived_community_names, archived_file_capability, archived_file_community_id,
-    archived_incoming_compact_edges, archived_incoming_edges, archived_lookup_symbol,
-    archived_node_community_id, archived_outgoing_compact_edges, archived_outgoing_edges,
-    archived_search_terms, archived_source_revision, archived_symbols_in_file, decode_preamble,
-    validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
+    archived_capabilities, archived_community_names, archived_file_capability,
+    archived_file_community_id, archived_file_count, archived_file_path, archived_files,
+    archived_files_with_prefix, archived_incoming_compact_edges, archived_incoming_edges,
+    archived_lookup_symbol, archived_lookup_symbols_by_name, archived_lookup_symbols_by_prefix,
+    archived_node_ast_fp, archived_node_by_id, archived_node_community_id,
+    archived_outgoing_compact_edges, archived_outgoing_edges, archived_search_terms,
+    archived_source_revision, archived_symbols_in_file, archived_unresolved_items_in_file,
+    decode_preamble, validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
-use crate::{FileCapability, GraphEdgeRef, GraphIndexView, GraphNodeRef, SearchHit};
+use crate::{
+    FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef,
+    GraphViewCapabilities, NodeAstFp, SearchHit,
+};
 #[cfg(any(
     test,
     feature = "lang-python",
@@ -492,6 +498,38 @@ impl GraphIndexView for MmapCsrView {
         archived_file_capability(self.archived(), rel_path)
     }
 
+    fn capabilities(&self) -> GraphViewCapabilities {
+        archived_capabilities(self.archived())
+    }
+
+    fn file_count(&self) -> usize {
+        archived_file_count(self.archived())
+    }
+
+    fn file_path(&self, file_id: FileId) -> Option<String> {
+        archived_file_path(self.archived(), file_id)
+    }
+
+    fn files(&self) -> Vec<String> {
+        archived_files(self.archived())
+    }
+
+    fn files_with_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
+        archived_files_with_prefix(self.archived(), prefix, limit)
+    }
+
+    fn node_by_id(&self, node: NodeId) -> Option<GraphNodeRef> {
+        archived_node_by_id(self.archived(), node)
+    }
+
+    fn lookup_symbols_by_name(&self, name: &str, limit: usize) -> Vec<GraphNodeRef> {
+        archived_lookup_symbols_by_name(self.archived(), name, limit)
+    }
+
+    fn lookup_symbols_by_prefix(&self, prefix: &str, limit: usize) -> Vec<GraphNodeRef> {
+        archived_lookup_symbols_by_prefix(self.archived(), prefix, limit)
+    }
+
     fn community_names(&self) -> Vec<String> {
         archived_community_names(self.archived())
     }
@@ -502,6 +540,14 @@ impl GraphIndexView for MmapCsrView {
 
     fn file_community_id(&self, rel_path: &str) -> Option<u32> {
         archived_file_community_id(self.archived(), rel_path)
+    }
+
+    fn node_ast_fp(&self, node: NodeId) -> NodeAstFp {
+        archived_node_ast_fp(self.archived(), node)
+    }
+
+    fn unresolved_items_in_file(&self, rel_path: &str) -> FileUnresolvedItems {
+        archived_unresolved_items_in_file(self.archived(), rel_path)
     }
 }
 

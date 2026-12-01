@@ -275,6 +275,81 @@ pub struct SearchHit {
     pub score: f32,
 }
 
+/// Capability support indicator distinguishing supported features from unsupported/unavailable ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySupport {
+    Supported,
+    Unsupported,
+}
+
+/// Implementation and snapshot capability summary for a [`GraphIndexView`] (Option C1).
+///
+/// Separates view/format structural capabilities (`node_by_id`, `file_enumeration`,
+/// `short_name_lookup`, `prefix_lookup`, `ast_fp_prefilter`, `unresolved_items`) from
+/// snapshot-populated data availability (`communities`, `source_revision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GraphViewCapabilities {
+    pub node_by_id: CapabilitySupport,
+    pub file_enumeration: CapabilitySupport,
+    pub short_name_lookup: CapabilitySupport,
+    pub prefix_lookup: CapabilitySupport,
+    pub ast_fp_prefilter: CapabilitySupport,
+    pub unresolved_items: CapabilitySupport,
+    /// `Supported` when the underlying snapshot populated community assignments;
+    /// `Unsupported` when no community assignment was embedded (`community_names()` empty;
+    /// legacy `node_community_id`/`file_community_id` still return `Some(0)` for valid IDs/paths).
+    pub communities: CapabilitySupport,
+    /// `Supported` when a git revision OID was embedded in the snapshot header; `Unsupported` otherwise.
+    pub source_revision: CapabilitySupport,
+}
+
+/// Honest provenance wrapper around CSR `NodeRecord.ast_fp` (ADR-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum NodeAstFp {
+    /// 64-bit prefix of `ast-v2` BLAKE3-128 for CSR fast pre-filter only (ADR-003).
+    /// `lang`, `normalizer_ver`, `grammar_epoch`, and low 64 bits are not persisted in JEVIDX v2.
+    Prefix64PreFilterOnly { prefix: [u8; 8] },
+    /// Synthetic `<module>` node (`is_file_node == true`); invariant enforces `[0; 8]`.
+    NotApplicableModuleNode,
+    /// Zeroed `[0; 8]` on a symbol node (`has_parse_error`, absent/invalid `ast_v2_fp`, or all-zero prefix).
+    /// JEVIDX v2 does not record per-node suppression cause separately from `[0; 8]`.
+    AbsentOrSuppressed,
+    /// Requested `NodeId` is out of bounds for this snapshot.
+    NodeNotFound,
+    /// View implementation does not expose CSR `ast_fp` metadata.
+    UnsupportedByView,
+}
+
+/// Explicit reason why structured per-file unresolved items are unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum UnresolvedItemsUnavailableReason {
+    /// Snapshot format does not persist structured `UnresolvedReference` records (e.g. JEVIDX v2).
+    NotPersistedInSnapshotFormat { format_version: u32 },
+    /// Requested path is not present in the indexed snapshot file table.
+    FileNotIndexed,
+    /// View implementation does not support structured unresolved item retrieval.
+    UnsupportedByView,
+}
+
+/// Capability-honest result of querying structured unresolved references for a file.
+///
+/// Under JEVIDX v2 (Option C1), indexed files always return `Unavailable` with
+/// `known_count: Some(cap.unresolved_references)` and `NotPersistedInSnapshotFormat { format_version: 2 }`
+/// — never `Available { items: [] }`, even when `known_count == Some(0)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FileUnresolvedItems {
+    Available { items: Vec<UnresolvedReference> },
+    Unavailable {
+        known_count: Option<u32>,
+        #[serde(flatten)]
+        reason: UnresolvedItemsUnavailableReason,
+    },
+}
+
 /// Abstraction over graph snapshot views (`MmapCsrView` in v2.0; extensible to `BasePlusDeltaView`).
 pub trait GraphIndexView {
     fn generation_id(&self) -> &str;
@@ -287,6 +362,14 @@ pub trait GraphIndexView {
     fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
     fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit>;
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability>;
+    fn capabilities(&self) -> GraphViewCapabilities;
+    fn file_count(&self) -> usize;
+    fn file_path(&self, file_id: FileId) -> Option<String>;
+    fn files(&self) -> Vec<String>;
+    fn files_with_prefix(&self, prefix: &str, limit: usize) -> Vec<String>;
+    fn node_by_id(&self, node: NodeId) -> Option<GraphNodeRef>;
+    fn lookup_symbols_by_name(&self, name: &str, limit: usize) -> Vec<GraphNodeRef>;
+    fn lookup_symbols_by_prefix(&self, prefix: &str, limit: usize) -> Vec<GraphNodeRef>;
     fn community_names(&self) -> Vec<String> {
         Vec::new()
     }
@@ -296,7 +379,20 @@ pub trait GraphIndexView {
     fn file_community_id(&self, _rel_path: &str) -> Option<u32> {
         None
     }
+    fn node_ast_fp(&self, _node: NodeId) -> NodeAstFp {
+        NodeAstFp::UnsupportedByView
+    }
+    fn unresolved_items_in_file(&self, _rel_path: &str) -> FileUnresolvedItems {
+        FileUnresolvedItems::Unavailable {
+            known_count: None,
+            reason: UnresolvedItemsUnavailableReason::UnsupportedByView,
+        }
+    }
 }
+
+const _: () = {
+    fn _assert_graph_index_view_object_safe(_: &dyn GraphIndexView) {}
+};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CsrValidationError {
