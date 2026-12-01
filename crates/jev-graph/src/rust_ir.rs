@@ -4793,7 +4793,7 @@ mod tests {
     #[test]
     fn ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles() {
         assert_eq!(IR_CODEC_VERSION, 2);
-        assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 6);
+        assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 7);
         assert_eq!(JEVIDX_FORMAT_VERSION, 2);
 
         let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);

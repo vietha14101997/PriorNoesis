@@ -3739,7 +3739,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 6);
+                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 7);
             }
             other => panic!("expected Published upgrade from v2->v3, got {other:?}"),
         }
@@ -4190,7 +4190,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(manifest.builder_semantics_ver, 6);
+                assert_eq!(manifest.builder_semantics_ver, 7);
             }
             other => panic!("expected Published upgrade from stale v3->v5, got {other:?}"),
         }
@@ -4366,7 +4366,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(manifest.builder_semantics_ver, 6);
+                assert_eq!(manifest.builder_semantics_ver, 7);
                 assert_eq!(manifest.format_version, JEVIDX_FORMAT_VERSION);
                 assert_eq!(manifest.abi_flags, CURRENT_ABI_FLAGS);
             }
@@ -4379,7 +4379,7 @@ mod checkpoint_d_w3_tests {
         assert!(layout.snapshot_path(1).exists(), "gen-1 preserved per keep_recent=2");
         assert_eq!(
             query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
-            6
+            7
         );
         assert_eq!(
             query_sqlite_i64(&layout.ir_cache_file, "SELECT last_generation_id FROM cache_meta WHERE id = 1"),
@@ -4483,7 +4483,7 @@ while True:
             assert!(matches!(
                 res.outcome,
                 PublishOutcome::Published { generation_id: 2, ref manifest }
-                    if manifest.builder_semantics_ver == 6
+                    if manifest.builder_semantics_ver == 7
             ));
             assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::UnsafeResetBypass);
             assert_eq!(res.cache_stats.reset_count, 0);
@@ -4530,7 +4530,7 @@ while True:
             assert_eq!((meta_post.dev(), meta_post.ino()), dev_ino_before);
             assert_eq!(
                 query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
-                6
+                7
             );
         }
 
@@ -4566,7 +4566,7 @@ while True:
             assert!(matches!(
                 res.outcome,
                 PublishOutcome::Published { generation_id: 2, ref manifest }
-                    if manifest.builder_semantics_ver == 6
+                    if manifest.builder_semantics_ver == 7
             ));
             assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::UnsafeResetBypass);
             assert_eq!(res.cache_stats.reset_count, 0);
@@ -4603,7 +4603,7 @@ while True:
             assert_eq!(res_rec.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
             assert_eq!(
                 query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
-                6
+                7
             );
 
             // Post-release non-reuse publish #2: compatible Hit

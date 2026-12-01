@@ -13,7 +13,7 @@ pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
 pub const JEVIDX_FORMAT_VERSION: u32 = 2;
 pub const PREAMBLE_SIZE: usize = 128;
 pub const MAX_POSTING_SCORE_Q16: u16 = 65_520;
-pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 6;
+pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 7;
 pub const MAX_SNAPSHOT_BYTES: u64 = (u32::MAX as u64) + 128 * 1024 * 1024;
 pub const PHASE_2A4_ABI_SCHEMA_VER_1: u32 = 1 << 8;
 
