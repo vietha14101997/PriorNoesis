@@ -218,7 +218,7 @@ pub use scanner::{
 pub use workspace_ir::WorkspaceGraphBuilder;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 /// Ephemeral integer file address inside one CSR graph generation.
@@ -384,6 +384,602 @@ pub enum FileUnresolvedItems {
     },
 }
 
+pub const HARD_MAX_PARTITION_TOTAL_LIMIT: usize = 1_024;
+pub const HARD_MAX_PARTITION_RAW_FETCH: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LexicalPartition {
+    Delta,
+    Base,
+    UnverifiedExternal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionedSearchQuota {
+    pub total_limit: usize,
+    pub min_delta_quota: usize,
+    pub min_base_quota: usize,
+    pub per_partition_raw_limit: usize,
+    pub max_corpus_files_scanned: usize,
+}
+
+impl Default for PartitionedSearchQuota {
+    fn default() -> Self {
+        Self {
+            total_limit: 40,
+            min_delta_quota: 10,
+            min_base_quota: 10,
+            per_partition_raw_limit: 256,
+            max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+        }
+    }
+}
+
+impl PartitionedSearchQuota {
+    /// Validate quota bounds and floors with checked arithmetic before any index work.
+    pub fn validate(&self) -> Result<(), PartitionedSearchError> {
+        if self.total_limit > HARD_MAX_PARTITION_TOTAL_LIMIT {
+            return Err(PartitionedSearchError::BudgetExceeded {
+                resource: "total_limit",
+                actual: self.total_limit,
+                limit: HARD_MAX_PARTITION_TOTAL_LIMIT,
+            });
+        }
+        if self.per_partition_raw_limit > HARD_MAX_PARTITION_RAW_FETCH {
+            return Err(PartitionedSearchError::BudgetExceeded {
+                resource: "per_partition_raw_limit",
+                actual: self.per_partition_raw_limit,
+                limit: HARD_MAX_PARTITION_RAW_FETCH,
+            });
+        }
+        if self.max_corpus_files_scanned > HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY {
+            return Err(PartitionedSearchError::BudgetExceeded {
+                resource: "max_corpus_files_scanned",
+                actual: self.max_corpus_files_scanned,
+                limit: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+            });
+        }
+        let floor_sum = self
+            .min_delta_quota
+            .checked_add(self.min_base_quota)
+            .ok_or(PartitionedSearchError::QuotaOverflow)?;
+        if floor_sum > self.total_limit {
+            return Err(PartitionedSearchError::FloorsExceedTotalLimit {
+                min_delta: self.min_delta_quota,
+                min_base: self.min_base_quota,
+                total_limit: self.total_limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartitionHit {
+    pub node_id: NodeId,
+    pub file_id: Option<FileId>,
+    pub rel_path: String,
+    pub score: f32,
+    pub partition: LexicalPartition,
+    pub partition_local_rank: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionCoverage {
+    pub partition: LexicalPartition,
+    pub executed: bool,
+    pub floor_requested: usize,
+    pub floor_satisfied: usize,
+    pub allocated_slots: usize,
+    pub raw_eligible_returned: usize,
+    pub exact_eligible_total: Option<usize>,
+    pub fetch_limit: usize,
+    pub proven_truncated_at_fetch: bool,
+    pub hit_cap_possibly_saturated: bool,
+    pub raw_fetch_limit_zero: bool,
+    pub floor_limited_by_raw_fetch: bool,
+    pub scope_filter_applied_post_fetch: bool,
+}
+
+impl PartitionCoverage {
+    pub(crate) fn unexecuted(partition: LexicalPartition, floor_requested: usize) -> Self {
+        Self {
+            partition,
+            executed: false,
+            floor_requested,
+            floor_satisfied: 0,
+            allocated_slots: 0,
+            raw_eligible_returned: 0,
+            exact_eligible_total: Some(0),
+            fetch_limit: 0,
+            proven_truncated_at_fetch: false,
+            hit_cap_possibly_saturated: false,
+            raw_fetch_limit_zero: false,
+            floor_limited_by_raw_fetch: false,
+            scope_filter_applied_post_fetch: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartitionedSearchResult {
+    pub hits: Vec<PartitionHit>,
+    pub delta_coverage: PartitionCoverage,
+    pub base_coverage: PartitionCoverage,
+    pub external_coverage: Option<PartitionCoverage>,
+    pub unverified_external: bool,
+    pub upstream_truncated: bool,
+    pub upstream_saturated_or_truncated: bool,
+    pub scope_filter_applied_post_fetch: bool,
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PartitionedSearchError {
+    #[error("partitioned search budget '{resource}' exceeded: actual {actual} > limit {limit}")]
+    BudgetExceeded {
+        resource: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+    #[error("partitioned search quota floor addition overflowed usize")]
+    QuotaOverflow,
+    #[error("partitioned search floors min_delta ({min_delta}) + min_base ({min_base}) exceed total_limit ({total_limit})")]
+    FloorsExceedTotalLimit {
+        min_delta: usize,
+        min_base: usize,
+        total_limit: usize,
+    },
+    #[error("corpus file count {file_count} in partition {partition:?} exceeds max_corpus_files_scanned ({limit})")]
+    CorpusBoundExceeded {
+        partition: LexicalPartition,
+        file_count: usize,
+        limit: usize,
+    },
+    #[error("invalid lexical score (bits=0x{bits:08x}) on '{rel_path}' in partition {partition:?}")]
+    InvalidLexicalScore {
+        partition: LexicalPartition,
+        rel_path: String,
+        bits: u32,
+    },
+}
+
+pub const DEFAULT_MAX_DOCSTRING_QUERY_TERMS: usize = 64;
+pub const HARD_MAX_DOCSTRING_QUERY_TERMS: usize = 128;
+pub const DEFAULT_MAX_DOCSTRING_QUERY_BYTES: usize = 4_096;
+pub const HARD_MAX_DOCSTRING_QUERY_BYTES: usize = 16_384;
+pub const HARD_MAX_DOCSTRING_SCOPE_PREFIX_BYTES: usize = 4_096;
+pub const DEFAULT_MAX_DOCSTRING_NODES_INSPECTED: usize = 65_536;
+pub const HARD_MAX_DOCSTRING_NODES_INSPECTED: usize = 262_144;
+pub const DEFAULT_MAX_DOCSTRING_BYTES_INSPECTED: usize = 8_388_608;
+pub const HARD_MAX_DOCSTRING_BYTES_INSPECTED: usize = 33_554_432;
+pub const DEFAULT_MAX_DOCSTRING_BYTES_PER_NODE: usize = 8_192;
+pub const HARD_MAX_DOCSTRING_BYTES_PER_NODE: usize = u16::MAX as usize;
+pub const DEFAULT_MAX_DOCSTRING_TOKENS_PER_NODE: usize = 1_024;
+pub const HARD_MAX_DOCSTRING_TOKENS_PER_NODE: usize = 4_096;
+pub const DEFAULT_MAX_DOCSTRING_RAW_MATCHES: usize = 256;
+pub const HARD_MAX_DOCSTRING_RAW_MATCHES: usize = 1_024;
+pub const DEFAULT_MAX_DOCSTRING_FILE_CANDIDATES: usize = 64;
+pub const HARD_MAX_DOCSTRING_FILE_CANDIDATES: usize = 256;
+pub const DEFAULT_MAX_DOCSTRING_INTERMEDIATE_BYTES: usize = 524_288;
+pub const HARD_MAX_DOCSTRING_INTERMEDIATE_BYTES: usize = 2_097_152;
+pub const DEFAULT_MAX_DOCSTRING_SYMBOLS_PER_FILE: usize = 4;
+pub const HARD_MAX_DOCSTRING_SYMBOLS_PER_FILE: usize = 16;
+pub const DEFAULT_MAX_DOCSTRING_RETURNED_BYTES: usize = 262_144;
+pub const HARD_MAX_DOCSTRING_RETURNED_BYTES: usize = 1_048_576;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocstringPartition {
+    Delta,
+    Base,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocstringScanStatus {
+    NotRequested,
+    DisabledByPolicy,
+    CompleteScan,
+    PossiblySaturated,
+    BudgetLimited,
+    UnsupportedCapability,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocstringLimitHit {
+    MaxNodesInspected,
+    MaxDocstringBytesInspected,
+    MaxBytesPerNodeDocstring,
+    MaxTokensPerNodeDocstring,
+    MaxRawMatches,
+    MaxFileCandidates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocstringSearchLimits {
+    pub max_query_terms: usize,
+    pub max_total_query_term_bytes: usize,
+    pub max_nodes_inspected: usize,
+    pub max_docstring_bytes_inspected: usize,
+    pub max_bytes_per_node_docstring: usize,
+    pub max_tokens_per_node_docstring: usize,
+    pub max_raw_matches: usize,
+    pub max_file_candidates: usize,
+    pub max_intermediate_retained_bytes: usize,
+    pub max_matched_symbols_per_file: usize,
+    pub max_returned_evidence_bytes: usize,
+}
+
+impl Default for DocstringSearchLimits {
+    fn default() -> Self {
+        Self {
+            max_query_terms: DEFAULT_MAX_DOCSTRING_QUERY_TERMS,
+            max_total_query_term_bytes: DEFAULT_MAX_DOCSTRING_QUERY_BYTES,
+            max_nodes_inspected: DEFAULT_MAX_DOCSTRING_NODES_INSPECTED,
+            max_docstring_bytes_inspected: DEFAULT_MAX_DOCSTRING_BYTES_INSPECTED,
+            max_bytes_per_node_docstring: DEFAULT_MAX_DOCSTRING_BYTES_PER_NODE,
+            max_tokens_per_node_docstring: DEFAULT_MAX_DOCSTRING_TOKENS_PER_NODE,
+            max_raw_matches: DEFAULT_MAX_DOCSTRING_RAW_MATCHES,
+            max_file_candidates: DEFAULT_MAX_DOCSTRING_FILE_CANDIDATES,
+            max_intermediate_retained_bytes: DEFAULT_MAX_DOCSTRING_INTERMEDIATE_BYTES,
+            max_matched_symbols_per_file: DEFAULT_MAX_DOCSTRING_SYMBOLS_PER_FILE,
+            max_returned_evidence_bytes: DEFAULT_MAX_DOCSTRING_RETURNED_BYTES,
+        }
+    }
+}
+
+impl DocstringSearchLimits {
+    /// Enforce non-bypassable hard upper ceilings for stored-docstring scanning.
+    pub fn validate(&self) -> Result<(), DocstringSearchError> {
+        let checks = [
+            ("max_query_terms", self.max_query_terms, HARD_MAX_DOCSTRING_QUERY_TERMS),
+            (
+                "max_total_query_term_bytes",
+                self.max_total_query_term_bytes,
+                HARD_MAX_DOCSTRING_QUERY_BYTES,
+            ),
+            (
+                "max_nodes_inspected",
+                self.max_nodes_inspected,
+                HARD_MAX_DOCSTRING_NODES_INSPECTED,
+            ),
+            (
+                "max_docstring_bytes_inspected",
+                self.max_docstring_bytes_inspected,
+                HARD_MAX_DOCSTRING_BYTES_INSPECTED,
+            ),
+            (
+                "max_bytes_per_node_docstring",
+                self.max_bytes_per_node_docstring,
+                HARD_MAX_DOCSTRING_BYTES_PER_NODE,
+            ),
+            (
+                "max_tokens_per_node_docstring",
+                self.max_tokens_per_node_docstring,
+                HARD_MAX_DOCSTRING_TOKENS_PER_NODE,
+            ),
+            ("max_raw_matches", self.max_raw_matches, HARD_MAX_DOCSTRING_RAW_MATCHES),
+            (
+                "max_file_candidates",
+                self.max_file_candidates,
+                HARD_MAX_DOCSTRING_FILE_CANDIDATES,
+            ),
+            (
+                "max_intermediate_retained_bytes",
+                self.max_intermediate_retained_bytes,
+                HARD_MAX_DOCSTRING_INTERMEDIATE_BYTES,
+            ),
+            (
+                "max_matched_symbols_per_file",
+                self.max_matched_symbols_per_file,
+                HARD_MAX_DOCSTRING_SYMBOLS_PER_FILE,
+            ),
+            (
+                "max_returned_evidence_bytes",
+                self.max_returned_evidence_bytes,
+                HARD_MAX_DOCSTRING_RETURNED_BYTES,
+            ),
+        ];
+        for (resource, actual, limit) in checks {
+            if actual > limit {
+                return Err(DocstringSearchError::BudgetExceeded {
+                    resource,
+                    actual,
+                    limit,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce query-term count, byte sum, and scope prefix limits strictly BEFORE allocating sets.
+    pub fn validate_query_inputs(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+    ) -> Result<(), DocstringSearchError> {
+        if terms.len() > self.max_query_terms {
+            return Err(DocstringSearchError::BudgetExceeded {
+                resource: "max_query_terms",
+                actual: terms.len(),
+                limit: self.max_query_terms,
+            });
+        }
+        let mut total_bytes: usize = 0;
+        for t in terms {
+            total_bytes = total_bytes.saturating_add(t.len());
+            if total_bytes > self.max_total_query_term_bytes {
+                return Err(DocstringSearchError::BudgetExceeded {
+                    resource: "max_total_query_term_bytes",
+                    actual: total_bytes,
+                    limit: self.max_total_query_term_bytes,
+                });
+            }
+        }
+        if let Some(sp) = scope_prefix {
+            if sp.len() > HARD_MAX_DOCSTRING_SCOPE_PREFIX_BYTES {
+                return Err(DocstringSearchError::BudgetExceeded {
+                    resource: "scope_prefix_bytes",
+                    actual: sp.len(),
+                    limit: HARD_MAX_DOCSTRING_SCOPE_PREFIX_BYTES,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn normalize_docstring_query_terms(
+    terms: &[String],
+    scope_prefix: Option<&str>,
+    limits: &DocstringSearchLimits,
+) -> Result<BTreeSet<String>, DocstringSearchError> {
+    limits.validate()?;
+    limits.validate_query_inputs(terms, scope_prefix)?;
+    let mut set = BTreeSet::new();
+    for t in terms {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_ascii_lowercase());
+            if set.len() > limits.max_query_terms {
+                return Err(DocstringSearchError::BudgetExceeded {
+                    resource: "max_query_terms",
+                    actual: set.len(),
+                    limit: limits.max_query_terms,
+                });
+            }
+        }
+    }
+    Ok(set)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocstringMatchedSymbol {
+    pub node_id: NodeId,
+    pub canonical_key: String,
+    pub name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocstringSearchHit {
+    pub file_id: FileId,
+    pub rel_path: String,
+    pub partition: DocstringPartition,
+    pub matched_term_count: usize,
+    pub matched_node_count: usize,
+    pub matched_terms: Vec<String>,
+    pub matched_symbols: Vec<DocstringMatchedSymbol>,
+}
+
+/// Logical UTF-8 payload byte charge for one `DocstringSearchHit`.
+pub fn docstring_hit_estimated_bytes(hit: &DocstringSearchHit) -> usize {
+    let term_bytes: usize = hit.matched_terms.iter().map(|t| 16 + t.len()).sum();
+    let sym_bytes: usize = hit
+        .matched_symbols
+        .iter()
+        .map(|s| 48 + s.canonical_key.len() + s.name.len() + s.kind.len())
+        .sum();
+    96 + hit.rel_path.len() + term_bytes + sym_bytes
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocstringSearchResult {
+    pub capability_support: CapabilitySupport,
+    pub status: DocstringScanStatus,
+    pub hits: Vec<DocstringSearchHit>,
+    pub limit_hit: Option<DocstringLimitHit>,
+    pub nodes_inspected: usize,
+    pub non_empty_docstrings_inspected: usize,
+    pub docstring_bytes_inspected: usize,
+    pub per_node_truncations: usize,
+    pub raw_matches_observed: usize,
+    pub matching_files_observed: usize,
+    pub truncated_file_candidates: usize,
+    pub estimated_returned_bytes: usize,
+}
+
+impl DocstringSearchResult {
+    pub fn unsupported() -> Self {
+        Self {
+            capability_support: CapabilitySupport::Unsupported,
+            status: DocstringScanStatus::UnsupportedCapability,
+            hits: Vec::new(),
+            limit_hit: None,
+            nodes_inspected: 0,
+            non_empty_docstrings_inspected: 0,
+            docstring_bytes_inspected: 0,
+            per_node_truncations: 0,
+            raw_matches_observed: 0,
+            matching_files_observed: 0,
+            truncated_file_candidates: 0,
+            estimated_returned_bytes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum DocstringSearchError {
+    #[error("docstring search budget '{resource}' exceeded: actual {actual} > limit {limit}")]
+    BudgetExceeded {
+        resource: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+}
+
+pub(crate) type ScopedSearchHitItem = (SearchHit, Option<FileId>, String);
+
+pub(crate) struct TwoWayPartitionAllocInput<'a> {
+    pub(crate) d_cand: Vec<ScopedSearchHitItem>,
+    pub(crate) b_cand: Vec<ScopedSearchHitItem>,
+    pub(crate) d_eligible_total: Option<usize>,
+    pub(crate) b_eligible_total: Option<usize>,
+    pub(crate) d_executed: bool,
+    pub(crate) b_executed: bool,
+    pub(crate) scope_post_fetch: bool,
+    pub(crate) quota: &'a PartitionedSearchQuota,
+    pub(crate) eff_fetch: usize,
+    pub(crate) terms_empty: bool,
+}
+
+/// Shared 2-way quota allocation & Delta-first borrowing algorithm (`ER-L3-02`).
+pub(crate) fn allocate_two_way_partition_hits(
+    input: TwoWayPartitionAllocInput<'_>,
+) -> Result<PartitionedSearchResult, PartitionedSearchError> {
+    let TwoWayPartitionAllocInput {
+        d_cand,
+        b_cand,
+        d_eligible_total,
+        b_eligible_total,
+        d_executed,
+        b_executed,
+        scope_post_fetch,
+        quota,
+        eff_fetch,
+        terms_empty,
+    } = input;
+    for (h, _, rp) in &d_cand {
+        if !h.score.is_finite() || h.score < 0.0 {
+            return Err(PartitionedSearchError::InvalidLexicalScore {
+                partition: LexicalPartition::Delta,
+                rel_path: rp.clone(),
+                bits: h.score.to_bits(),
+            });
+        }
+    }
+    for (h, _, rp) in &b_cand {
+        if !h.score.is_finite() || h.score < 0.0 {
+            return Err(PartitionedSearchError::InvalidLexicalScore {
+                partition: LexicalPartition::Base,
+                rel_path: rp.clone(),
+                bits: h.score.to_bits(),
+            });
+        }
+    }
+
+    let n_d = d_cand.len();
+    let n_b = b_cand.len();
+    let floor_d_cap = quota.min_delta_quota.min(eff_fetch);
+    let floor_b_cap = quota.min_base_quota.min(eff_fetch);
+    let d_floor = n_d.min(floor_d_cap);
+    let b_floor = n_b.min(floor_b_cap);
+    let rem = quota.total_limit.saturating_sub(d_floor + b_floor);
+    let d_extra = (n_d.saturating_sub(d_floor)).min(rem);
+    let rem_after_d = rem.saturating_sub(d_extra);
+    let b_extra = (n_b.saturating_sub(b_floor)).min(rem_after_d);
+    let d_take = d_floor + d_extra;
+    let b_take = b_floor + b_extra;
+
+    let mut hits = Vec::with_capacity(d_take + b_take);
+    for (idx, (h, fid, rp)) in d_cand.into_iter().take(d_take).enumerate() {
+        hits.push(PartitionHit {
+            node_id: h.node_id,
+            file_id: fid,
+            rel_path: rp,
+            score: h.score,
+            partition: LexicalPartition::Delta,
+            partition_local_rank: idx + 1,
+        });
+    }
+    for (idx, (h, fid, rp)) in b_cand.into_iter().take(b_take).enumerate() {
+        hits.push(PartitionHit {
+            node_id: h.node_id,
+            file_id: fid,
+            rel_path: rp,
+            score: h.score,
+            partition: LexicalPartition::Base,
+            partition_local_rank: idx + 1,
+        });
+    }
+
+    let d_proven_trunc = d_eligible_total.is_some_and(|tot| tot > n_d) || n_d > d_take;
+    let b_proven_trunc = b_eligible_total.is_some_and(|tot| tot > n_b) || n_b > b_take;
+    let d_hit_cap = d_executed && eff_fetch > 0 && n_d >= eff_fetch;
+    let b_hit_cap = b_executed && eff_fetch > 0 && n_b >= eff_fetch;
+    let d_floor_limited = !terms_empty && d_executed && quota.min_delta_quota > eff_fetch;
+    let b_floor_limited = !terms_empty && b_executed && quota.min_base_quota > eff_fetch;
+
+    let delta_coverage = if d_executed {
+        PartitionCoverage {
+            partition: LexicalPartition::Delta,
+            executed: true,
+            floor_requested: quota.min_delta_quota,
+            floor_satisfied: d_floor,
+            allocated_slots: d_take,
+            raw_eligible_returned: n_d,
+            exact_eligible_total: d_eligible_total,
+            fetch_limit: eff_fetch,
+            proven_truncated_at_fetch: d_proven_trunc,
+            hit_cap_possibly_saturated: d_hit_cap,
+            raw_fetch_limit_zero: false,
+            floor_limited_by_raw_fetch: d_floor_limited,
+            scope_filter_applied_post_fetch: scope_post_fetch,
+        }
+    } else {
+        PartitionCoverage::unexecuted(LexicalPartition::Delta, quota.min_delta_quota)
+    };
+
+    let base_coverage = if b_executed {
+        PartitionCoverage {
+            partition: LexicalPartition::Base,
+            executed: true,
+            floor_requested: quota.min_base_quota,
+            floor_satisfied: b_floor,
+            allocated_slots: b_take,
+            raw_eligible_returned: n_b,
+            exact_eligible_total: b_eligible_total,
+            fetch_limit: eff_fetch,
+            proven_truncated_at_fetch: b_proven_trunc,
+            hit_cap_possibly_saturated: b_hit_cap,
+            raw_fetch_limit_zero: false,
+            floor_limited_by_raw_fetch: b_floor_limited,
+            scope_filter_applied_post_fetch: scope_post_fetch,
+        }
+    } else {
+        PartitionCoverage::unexecuted(LexicalPartition::Base, quota.min_base_quota)
+    };
+
+    let upstream_truncated = d_proven_trunc || b_proven_trunc;
+    let upstream_saturated_or_truncated =
+        upstream_truncated || d_hit_cap || b_hit_cap;
+
+    Ok(PartitionedSearchResult {
+        hits,
+        delta_coverage,
+        base_coverage,
+        external_coverage: None,
+        unverified_external: false,
+        upstream_truncated,
+        upstream_saturated_or_truncated,
+        scope_filter_applied_post_fetch: scope_post_fetch,
+    })
+}
+
 /// Abstraction over graph snapshot views (`MmapCsrView` in v2.0; extensible to `BasePlusDeltaView`).
 pub trait GraphIndexView {
     fn generation_id(&self) -> &str;
@@ -405,6 +1001,163 @@ pub trait GraphIndexView {
     fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
     fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef>;
     fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit>;
+    fn search_terms_partitioned(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        quota: &PartitionedSearchQuota,
+    ) -> Result<PartitionedSearchResult, PartitionedSearchError> {
+        quota.validate()?;
+        let scope = scope_prefix.filter(|s| !s.is_empty());
+        if terms.is_empty() {
+            return Ok(PartitionedSearchResult {
+                hits: Vec::new(),
+                delta_coverage: PartitionCoverage::unexecuted(
+                    LexicalPartition::Delta,
+                    quota.min_delta_quota,
+                ),
+                base_coverage: PartitionCoverage::unexecuted(
+                    LexicalPartition::Base,
+                    quota.min_base_quota,
+                ),
+                external_coverage: Some(PartitionCoverage::unexecuted(
+                    LexicalPartition::UnverifiedExternal,
+                    0,
+                )),
+                unverified_external: true,
+                upstream_truncated: false,
+                upstream_saturated_or_truncated: false,
+                scope_filter_applied_post_fetch: false,
+            });
+        }
+
+        let eff_fetch = quota.per_partition_raw_limit.min(quota.total_limit);
+        if eff_fetch == 0 {
+            let raw_zero = quota.per_partition_raw_limit == 0 && quota.total_limit > 0;
+            let floor_lim = quota.min_delta_quota > 0 || quota.min_base_quota > 0;
+            return Ok(PartitionedSearchResult {
+                hits: Vec::new(),
+                delta_coverage: PartitionCoverage::unexecuted(
+                    LexicalPartition::Delta,
+                    quota.min_delta_quota,
+                ),
+                base_coverage: PartitionCoverage::unexecuted(
+                    LexicalPartition::Base,
+                    quota.min_base_quota,
+                ),
+                external_coverage: Some(PartitionCoverage {
+                    partition: LexicalPartition::UnverifiedExternal,
+                    executed: false,
+                    floor_requested: 0,
+                    floor_satisfied: 0,
+                    allocated_slots: 0,
+                    raw_eligible_returned: 0,
+                    exact_eligible_total: None,
+                    fetch_limit: 0,
+                    proven_truncated_at_fetch: false,
+                    hit_cap_possibly_saturated: true,
+                    raw_fetch_limit_zero: raw_zero,
+                    floor_limited_by_raw_fetch: floor_lim,
+                    scope_filter_applied_post_fetch: false,
+                }),
+                unverified_external: true,
+                upstream_truncated: quota.total_limit == 0,
+                upstream_saturated_or_truncated: true,
+                scope_filter_applied_post_fetch: false,
+            });
+        }
+
+        let raw = self.search_terms(terms, eff_fetch);
+        let raw_len = raw.len();
+        let mut candidates: Vec<(SearchHit, Option<FileId>, String)> = Vec::new();
+        for h in raw {
+            let node = self.node_by_id(h.node_id);
+            let rp = node
+                .as_ref()
+                .and_then(|n| self.file_path(n.file_id))
+                .unwrap_or_else(|| format!("<unknown_node_{}>", h.node_id.0));
+            if !h.score.is_finite() || h.score < 0.0 {
+                return Err(PartitionedSearchError::InvalidLexicalScore {
+                    partition: LexicalPartition::UnverifiedExternal,
+                    rel_path: rp,
+                    bits: h.score.to_bits(),
+                });
+            }
+            if let Some(pfx) = scope {
+                if !rp.starts_with(pfx) {
+                    continue;
+                }
+            }
+            candidates.push((h, node.map(|n| n.file_id), rp));
+        }
+
+        candidates.sort_by(|a, b| {
+            b.0.score
+                .total_cmp(&a.0.score)
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let eligible_in_scope = candidates.len();
+        let take_n = eligible_in_scope.min(quota.total_limit);
+        let hits: Vec<PartitionHit> = candidates
+            .into_iter()
+            .take(take_n)
+            .enumerate()
+            .map(|(idx, (h, fid, rp))| PartitionHit {
+                node_id: h.node_id,
+                file_id: fid,
+                rel_path: rp,
+                score: h.score,
+                partition: LexicalPartition::UnverifiedExternal,
+                partition_local_rank: idx + 1,
+            })
+            .collect();
+        let hit_cap = raw_len >= eff_fetch;
+        let proven_trunc = eligible_in_scope > hits.len();
+
+        Ok(PartitionedSearchResult {
+            hits,
+            delta_coverage: PartitionCoverage::unexecuted(
+                LexicalPartition::Delta,
+                quota.min_delta_quota,
+            ),
+            base_coverage: PartitionCoverage::unexecuted(
+                LexicalPartition::Base,
+                quota.min_base_quota,
+            ),
+            external_coverage: Some(PartitionCoverage {
+                partition: LexicalPartition::UnverifiedExternal,
+                executed: true,
+                floor_requested: 0,
+                floor_satisfied: 0,
+                allocated_slots: take_n,
+                raw_eligible_returned: eligible_in_scope,
+                exact_eligible_total: None,
+                fetch_limit: eff_fetch,
+                proven_truncated_at_fetch: proven_trunc,
+                hit_cap_possibly_saturated: hit_cap,
+                raw_fetch_limit_zero: false,
+                floor_limited_by_raw_fetch: false,
+                scope_filter_applied_post_fetch: true,
+            }),
+            unverified_external: true,
+            upstream_truncated: proven_trunc,
+            upstream_saturated_or_truncated: hit_cap || proven_trunc,
+            scope_filter_applied_post_fetch: true,
+        })
+    }
+    fn stored_docstring_capability(&self) -> CapabilitySupport {
+        CapabilitySupport::Unsupported
+    }
+    fn search_stored_docstrings(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        limits: &DocstringSearchLimits,
+    ) -> Result<DocstringSearchResult, DocstringSearchError> {
+        let _ = normalize_docstring_query_terms(terms, scope_prefix, limits)?;
+        Ok(DocstringSearchResult::unsupported())
+    }
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability>;
     fn capabilities(&self) -> GraphViewCapabilities;
     fn file_count(&self) -> usize;

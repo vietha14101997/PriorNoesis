@@ -8,17 +8,22 @@ use jev_graph::scanner::{
 };
 use jev_graph::{
     compile_graph_ir_to_csr_with_communities, compute_dirty_sig_v2_with_borrowed_inputs,
-    compute_external_view_content_binding, scan_workspace_worktree_digest_only_with_limits,
-    scan_workspace_worktree_with_limits, serialize_framed_snapshot, BasePlusDeltaView,
-    CapabilitySupport, CommunityAssignment, Confidence, CsrHeaderMetadata, DeltaViewError,
-    DirtyChangeSet, DirtyFileChange, EdgeProvenanceKind, FileCapability, FileId, FileIrSummary,
+    compute_external_view_content_binding, docstring_hit_estimated_bytes,
+    scan_workspace_worktree_digest_only_with_limits, scan_workspace_worktree_with_limits,
+    serialize_framed_snapshot, BasePlusDeltaView, CapabilitySupport, CommunityAssignment,
+    Confidence, CsrHeaderMetadata, DeltaViewError, DirtyChangeSet, DirtyFileChange,
+    DocstringLimitHit, DocstringPartition, DocstringScanStatus, DocstringSearchError,
+    DocstringSearchLimits, EdgeProvenanceKind, FileCapability, FileId, FileIrSummary,
     FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphIr, GraphNodeRef,
     GraphViewCapabilities, IrEdge, IrIdentityStability, IrNode, IrResolutionCompleteness,
-    MmapCsrView, NodeAstFp, NodeId, NodeIdentityKind, OverlayBudgets, OwnedCsrView, RelationKind,
-    ScanLimits, SearchHit, SnapshotScanError, TopologyCompleteness,
-    UnresolvedItemsUnavailableReason, WorktreeSigV2BorrowedInputs, BASE_TAG,
-    CURRENT_BUILDER_SEMANTICS_VER, DEFAULT_MAX_OVERLAY_FILES, DELTA_TAG,
-    HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY, ID_PAYLOAD_MASK,
+    LexicalPartition, MmapCsrView, NodeAstFp, NodeId, NodeIdentityKind, OverlayBudgets,
+    OwnedCsrView, PartitionedSearchError, PartitionedSearchQuota, RelationKind, ScanLimits,
+    SearchHit, SnapshotScanError, TopologyCompleteness, UnresolvedItemsUnavailableReason,
+    WorktreeSigV2BorrowedInputs, BASE_TAG, CURRENT_BUILDER_SEMANTICS_VER,
+    DEFAULT_MAX_OVERLAY_FILES, DELTA_TAG, HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+    HARD_MAX_DOCSTRING_NODES_INSPECTED, HARD_MAX_DOCSTRING_QUERY_BYTES,
+    HARD_MAX_DOCSTRING_QUERY_TERMS, HARD_MAX_PARTITION_RAW_FETCH, HARD_MAX_PARTITION_TOTAL_LIMIT,
+    ID_PAYLOAD_MASK,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -2666,4 +2671,1194 @@ fn l2_final_rc01_bounded_file_id_and_representative_symbol_navigation() {
         assert_eq!(v.file_id("pkg/deleted.py"), None);
         assert_eq!(v.representative_symbol_in_file("pkg/deleted.py"), None);
     }
+}
+
+fn make_doc_ir_with_files(spec: &[(&str, &str, Option<&str>)]) -> GraphIr {
+    let mut files = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
+    for (rel_path, fn_name, doc) in spec {
+        let mod_name = rel_path.trim_end_matches(".py").replace('/', ".");
+        files.insert(
+            (*rel_path).to_string(),
+            make_summary(rel_path, &mod_name, 0, cap_py("ok", 0)),
+        );
+        let mod_ck = format!("{rel_path}::<module>#module");
+        nodes.insert(
+            mod_ck.clone(),
+            make_ir_node(
+                &mod_ck,
+                rel_path,
+                &mod_name,
+                None,
+                "<module>",
+                "module",
+                1,
+                10,
+                NodeIdentityKind::Module,
+                false,
+                None,
+            ),
+        );
+        let fn_ck = format!("{rel_path}::{fn_name}#function");
+        let mut fn_node = make_ir_node(
+            &fn_ck,
+            rel_path,
+            &mod_name,
+            None,
+            fn_name,
+            "function",
+            2,
+            8,
+            NodeIdentityKind::Symbol,
+            false,
+            None,
+        );
+        fn_node.docstring = doc.map(str::to_string);
+        nodes.insert(fn_ck, fn_node);
+    }
+    GraphIr {
+        files,
+        nodes,
+        edges: BTreeSet::new(),
+        unresolved_references: BTreeSet::new(),
+        dependencies: Default::default(),
+        go_file_ownership_meta: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn l3_rc01_partitioned_quota_overflow_zero_and_preselection_csr_controls() {
+    // 1. L3-FIX-03 invalid quota arithmetic & zero limits
+    assert_eq!(
+        PartitionedSearchQuota {
+            total_limit: 5,
+            min_delta_quota: 3,
+            min_base_quota: 3,
+            per_partition_raw_limit: 16,
+            max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+        }
+        .validate(),
+        Err(PartitionedSearchError::FloorsExceedTotalLimit {
+            min_delta: 3,
+            min_base: 3,
+            total_limit: 5,
+        })
+    );
+    assert_eq!(
+        PartitionedSearchQuota {
+            total_limit: 1024,
+            min_delta_quota: usize::MAX,
+            min_base_quota: 1,
+            per_partition_raw_limit: 16,
+            max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+        }
+        .validate(),
+        Err(PartitionedSearchError::QuotaOverflow)
+    );
+    assert_eq!(
+        PartitionedSearchQuota {
+            total_limit: 0,
+            min_delta_quota: 0,
+            min_base_quota: 1,
+            per_partition_raw_limit: 16,
+            max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+        }
+        .validate(),
+        Err(PartitionedSearchError::FloorsExceedTotalLimit {
+            min_delta: 0,
+            min_base: 1,
+            total_limit: 0,
+        })
+    );
+    assert_eq!(
+        PartitionedSearchQuota {
+            total_limit: HARD_MAX_PARTITION_TOTAL_LIMIT + 1,
+            min_delta_quota: 0,
+            min_base_quota: 0,
+            per_partition_raw_limit: 16,
+            max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+        }
+        .validate(),
+        Err(PartitionedSearchError::BudgetExceeded {
+            resource: "total_limit",
+            actual: HARD_MAX_PARTITION_TOTAL_LIMIT + 1,
+            limit: HARD_MAX_PARTITION_TOTAL_LIMIT,
+        })
+    );
+    assert_eq!(
+        PartitionedSearchQuota {
+            total_limit: 10,
+            min_delta_quota: 0,
+            min_base_quota: 0,
+            per_partition_raw_limit: HARD_MAX_PARTITION_RAW_FETCH + 1,
+            max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+        }
+        .validate(),
+        Err(PartitionedSearchError::BudgetExceeded {
+            resource: "per_partition_raw_limit",
+            actual: HARD_MAX_PARTITION_RAW_FETCH + 1,
+            limit: HARD_MAX_PARTITION_RAW_FETCH,
+        })
+    );
+
+    // 2. Scope pre-selection + 2-way borrowing on clean OwnedCsrView, MmapCsrView, & BasePlusDeltaView
+    let mut base_spec = Vec::new();
+    for i in 0..12u32 {
+        base_spec.push((
+            Box::leak(format!("vendor/noise_{i:02}.py").into_boxed_str()) as &str,
+            "ledger_entry_noise",
+            None,
+        ));
+    }
+    base_spec.push(("app/core/ledger.py", "ledger", None));
+    let base_ir = make_doc_ir_with_files(&base_spec);
+    let mat = materialize_base(
+        &base_ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "l3-rc01-scope",
+    );
+
+    let zero_q = PartitionedSearchQuota {
+        total_limit: 0,
+        min_delta_quota: 0,
+        min_base_quota: 0,
+        per_partition_raw_limit: 16,
+        max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+    };
+    let zres = mat
+        .owned
+        .search_terms_partitioned(&["ledger".to_string()], None, &zero_q)
+        .expect("zero total_limit is legal");
+    assert!(zres.hits.is_empty());
+    assert!(zres.upstream_truncated);
+
+    let scope_q = PartitionedSearchQuota {
+        total_limit: 2,
+        min_delta_quota: 0,
+        min_base_quota: 2,
+        per_partition_raw_limit: 2,
+        max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+    };
+    for v in [&mat.owned as &dyn GraphIndexView, &mat.mmap as &dyn GraphIndexView] {
+        let r = v
+            .search_terms_partitioned(&["ledger".to_string()], Some("app/core/"), &scope_q)
+            .expect("scoped clean partitioned search");
+        assert!(!r.scope_filter_applied_post_fetch);
+        assert_eq!(r.base_coverage.exact_eligible_total, Some(1));
+        assert_eq!(r.hits.len(), 1);
+        assert_eq!(r.hits[0].rel_path, "app/core/ledger.py");
+        assert_eq!(r.hits[0].partition, LexicalPartition::Base);
+        assert_eq!(r.hits[0].partition_local_rank, 1);
+    }
+
+    // 3. Delta + Base 2-way borrowing with shadowed file exclusion
+    let delta_ir = make_doc_ir_with_files(&[("app/core/dirty_ledger.py", "ledger_dirty", None)]);
+    let shadowed = BTreeSet::from([
+        "vendor/noise_00.py".to_string(),
+        "app/core/dirty_ledger.py".to_string(),
+    ]);
+    let v_owned = BasePlusDeltaView::from_owned_base(
+        mat.owned,
+        build_synthetic_owned_delta(&delta_ir),
+        shadowed.clone(),
+        BTreeSet::new(),
+        "aa".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_owned");
+    let v_mmap = BasePlusDeltaView::from_mmap_base(
+        mat.mmap,
+        build_synthetic_owned_delta(&delta_ir),
+        shadowed,
+        BTreeSet::new(),
+        "aa".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_mmap");
+    let borrow_q = PartitionedSearchQuota {
+        total_limit: 4,
+        min_delta_quota: 3,
+        min_base_quota: 1,
+        per_partition_raw_limit: 8,
+        max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+    };
+    let ro = v_owned
+        .search_terms_partitioned(&["ledger".to_string()], Some("app/core/"), &borrow_q)
+        .expect("owned overlay partitioned");
+    let rm = v_mmap
+        .search_terms_partitioned(&["ledger".to_string()], Some("app/core/"), &borrow_q)
+        .expect("mmap overlay partitioned");
+    assert_eq!(ro.hits.len(), 2);
+    assert_eq!(ro.delta_coverage.allocated_slots, 1);
+    assert_eq!(ro.base_coverage.allocated_slots, 1);
+    assert_eq!(ro.hits[0].rel_path, "app/core/dirty_ledger.py");
+    assert_eq!(ro.hits[0].partition, LexicalPartition::Delta);
+    assert_eq!(ro.hits[1].rel_path, "app/core/ledger.py");
+    assert_eq!(ro.hits[1].partition, LexicalPartition::Base);
+    assert_eq!(rm.hits.len(), ro.hits.len());
+    assert_eq!(rm.hits[0].rel_path, ro.hits[0].rel_path);
+    assert_eq!(rm.hits[1].rel_path, ro.hits[1].rel_path);
+}
+
+#[test]
+fn l3_er02_raw_limit_zero_fetch_corpus_bound_and_invalid_score_controls() {
+    let base_ir = make_doc_ir_with_files(&[
+        ("src/b1.py", "token_b1", None),
+        ("src/b2.py", "token_b2", None),
+        ("src/b3.py", "token_b3", None),
+        ("src/b4.py", "token_b4", None),
+        ("src/b5.py", "token_b5", None),
+        ("src/b6.py", "token_b6", None),
+    ]);
+    let delta_ir = make_doc_ir_with_files(&[
+        ("src/d1.py", "token_d1", None),
+        ("src/d2.py", "token_d2", None),
+        ("src/d3.py", "token_d3", None),
+        ("src/d4.py", "token_d4", None),
+        ("src/d5.py", "token_d5", None),
+        ("src/d6.py", "token_d6", None),
+    ]);
+    let mat = materialize_base(
+        &base_ir,
+        CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "er02-ctrl",
+    );
+    let delta_shadowed: BTreeSet<String> = ["src/d1.py", "src/d2.py", "src/d3.py", "src/d4.py", "src/d5.py", "src/d6.py"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let view = BasePlusDeltaView::from_owned_base(
+        mat.owned,
+        build_synthetic_owned_delta(&delta_ir),
+        delta_shadowed,
+        BTreeSet::new(),
+        "bb".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("overlay");
+
+    // 1. raw_limit < total_limit is actual ceiling (eff_fetch = 3, NOT inflated to 10)
+    let raw_lt_total = PartitionedSearchQuota {
+        total_limit: 10,
+        min_delta_quota: 2,
+        min_base_quota: 2,
+        per_partition_raw_limit: 3,
+        max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+    };
+    let r1 = view
+        .search_terms_partitioned(&["token".to_string()], None, &raw_lt_total)
+        .expect("raw_lt_total");
+    assert_eq!(r1.delta_coverage.fetch_limit, 3);
+    assert_eq!(r1.base_coverage.fetch_limit, 3);
+    assert_eq!(r1.delta_coverage.allocated_slots, 3);
+    assert_eq!(r1.base_coverage.allocated_slots, 3);
+    assert_eq!(r1.hits.len(), 6);
+    assert!(r1.delta_coverage.proven_truncated_at_fetch);
+    assert!(r1.base_coverage.proven_truncated_at_fetch);
+
+    // 2. per_partition_raw_limit == 0 with non-zero total_limit
+    let raw_zero = PartitionedSearchQuota {
+        total_limit: 6,
+        min_delta_quota: 2,
+        min_base_quota: 2,
+        per_partition_raw_limit: 0,
+        max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+    };
+    let r2 = view
+        .search_terms_partitioned(&["token".to_string()], None, &raw_zero)
+        .expect("raw_zero");
+    assert!(r2.hits.is_empty());
+    assert_eq!(r2.delta_coverage.fetch_limit, 0);
+    assert_eq!(r2.delta_coverage.exact_eligible_total, None);
+    assert!(r2.delta_coverage.raw_fetch_limit_zero);
+    assert!(r2.delta_coverage.hit_cap_possibly_saturated);
+    assert!(r2.delta_coverage.floor_limited_by_raw_fetch);
+
+    // 3. max_corpus_files_scanned exceeded on clean and overlay views
+    let tight_corpus = PartitionedSearchQuota {
+        total_limit: 4,
+        min_delta_quota: 0,
+        min_base_quota: 2,
+        per_partition_raw_limit: 4,
+        max_corpus_files_scanned: 3,
+    };
+    let err_c = view
+        .search_terms_partitioned(&["token".to_string()], None, &tight_corpus)
+        .unwrap_err();
+    assert!(matches!(
+        err_c,
+        PartitionedSearchError::CorpusBoundExceeded { limit: 3, .. }
+    ));
+
+    let clean_mat = materialize_base(
+        &base_ir,
+        CsrHeaderMetadata {
+            generation_id: 2,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "er02-clean-bound",
+    );
+    assert_eq!(
+        clean_mat
+            .owned
+            .search_terms_partitioned(&["token".to_string()], None, &tight_corpus)
+            .unwrap_err(),
+        PartitionedSearchError::CorpusBoundExceeded {
+            partition: LexicalPartition::Base,
+            file_count: 6,
+            limit: 3,
+        }
+    );
+
+    // 4. Invalid non-finite / negative scores rejected fail-closed in partitioned search
+    struct BadScoreView {
+        bad_score: f32,
+        node: GraphNodeRef,
+    }
+    impl GraphIndexView for BadScoreView {
+        fn generation_id(&self) -> &str { "bad-score" }
+        fn source_revision(&self) -> Option<&str> { None }
+        fn node_count(&self) -> usize { 1 }
+        fn edge_count(&self) -> usize { 0 }
+        fn lookup_symbol(&self, _: &str) -> Option<GraphNodeRef> { None }
+        fn symbols_in_file(&self, _: &str) -> Vec<GraphNodeRef> { vec![self.node.clone()] }
+        fn incoming_edges(&self, _: NodeId) -> Vec<GraphEdgeRef> { Vec::new() }
+        fn outgoing_edges(&self, _: NodeId) -> Vec<GraphEdgeRef> { Vec::new() }
+        fn search_terms(&self, _: &[String], _: usize) -> Vec<SearchHit> {
+            vec![SearchHit { node_id: self.node.id, score: self.bad_score }]
+        }
+        fn file_capability(&self, _: &str) -> Option<FileCapability> { Some(cap_py("ok", 0)) }
+        fn capabilities(&self) -> GraphViewCapabilities {
+            GraphViewCapabilities {
+                node_by_id: CapabilitySupport::Supported,
+                file_enumeration: CapabilitySupport::Supported,
+                short_name_lookup: CapabilitySupport::Supported,
+                prefix_lookup: CapabilitySupport::Supported,
+                ast_fp_prefilter: CapabilitySupport::Unsupported,
+                unresolved_items: CapabilitySupport::Unsupported,
+                communities: CapabilitySupport::Unsupported,
+                source_revision: CapabilitySupport::Unsupported,
+            }
+        }
+        fn file_count(&self) -> usize { 1 }
+        fn file_path(&self, fid: FileId) -> Option<String> {
+            (fid == FileId(0)).then(|| "src/bad.py".to_string())
+        }
+        fn files(&self) -> Vec<String> { vec!["src/bad.py".to_string()] }
+        fn files_with_prefix(&self, _: &str, _: usize) -> Vec<String> { vec!["src/bad.py".to_string()] }
+        fn node_by_id(&self, nid: NodeId) -> Option<GraphNodeRef> {
+            (nid == self.node.id).then(|| self.node.clone())
+        }
+        fn lookup_symbols_by_name(&self, _: &str, _: usize) -> Vec<GraphNodeRef> { Vec::new() }
+        fn lookup_symbols_by_prefix(&self, _: &str, _: usize) -> Vec<GraphNodeRef> { Vec::new() }
+    }
+
+    for bad in [f32::NAN, f32::INFINITY, -0.01f32] {
+        let v = BadScoreView {
+            bad_score: bad,
+            node: GraphNodeRef {
+                id: NodeId(0),
+                file_id: FileId(0),
+                canonical_key: "src/bad.py::<module>#module".to_string(),
+                name: "<module>".to_string(),
+                kind: "module".to_string(),
+                start_line: 1,
+                end_line: 1,
+            },
+        };
+        let err = v
+            .search_terms_partitioned(&["token".to_string()], None, &PartitionedSearchQuota::default())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PartitionedSearchError::InvalidLexicalScore {
+                partition: LexicalPartition::UnverifiedExternal,
+                rel_path: "src/bad.py".to_string(),
+                bits: bad.to_bits(),
+            }
+        );
+    }
+}
+
+#[test]
+fn l3_ds_csr_docstring_scan_bounds_shadow_scope_owned_mmap_and_unsupported() {
+    let ext = MinimalExternalView {
+        gen_id: "ext-unsup".to_string(),
+        rev: None,
+        files: vec!["src/a.py".to_string()],
+        nodes: vec![],
+        out_edges: BTreeMap::new(),
+        in_edges: BTreeMap::new(),
+    };
+    assert_eq!(ext.stored_docstring_capability(), CapabilitySupport::Unsupported);
+    let unsup_res = ext
+        .search_stored_docstrings(&["mirendol".to_string()], None, &DocstringSearchLimits::default())
+        .expect("unsupported default trait");
+    assert_eq!(unsup_res.capability_support, CapabilitySupport::Unsupported);
+    assert_eq!(unsup_res.status, DocstringScanStatus::UnsupportedCapability);
+
+    // Pre-allocation query-term & byte checks on BOTH native CSR and unsupported default trait
+    let ir_gamma = make_doc_ir_with_files(&[(
+        "src/gamma.py",
+        "rotate_keys",
+        Some("Applies the mirendol schedule to the ring."),
+    )]);
+    let mat_g = materialize_base(
+        &ir_gamma,
+        CsrHeaderMetadata {
+            generation_id: 10,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "ds-csr-gamma",
+    );
+    assert_eq!(mat_g.owned.stored_docstring_capability(), CapabilitySupport::Supported);
+    assert_eq!(mat_g.mmap.stored_docstring_capability(), CapabilitySupport::Supported);
+
+    // Pre-allocation max_query_terms = 2 rejected before set alloc on BOTH native CSR & unsupported
+    let q_terms_lim = DocstringSearchLimits {
+        max_query_terms: 2,
+        ..DocstringSearchLimits::default()
+    };
+    let terms3 = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+    assert_eq!(
+        mat_g.owned.search_stored_docstrings(&terms3, None, &q_terms_lim),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_query_terms",
+            actual: 3,
+            limit: 2,
+        })
+    );
+    assert_eq!(
+        ext.search_stored_docstrings(&terms3, None, &q_terms_lim),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_query_terms",
+            actual: 3,
+            limit: 2,
+        })
+    );
+
+    // Pre-allocation max_total_query_term_bytes = 10 rejected on BOTH
+    let q_bytes_lim = DocstringSearchLimits {
+        max_total_query_term_bytes: 10,
+        ..DocstringSearchLimits::default()
+    };
+    let terms2 = vec!["mirendol".to_string(), "veldrin".to_string()];
+    assert_eq!(
+        mat_g.owned.search_stored_docstrings(&terms2, None, &q_bytes_lim),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_total_query_term_bytes",
+            actual: 15,
+            limit: 10,
+        })
+    );
+    assert_eq!(
+        ext.search_stored_docstrings(&terms2, None, &q_bytes_lim),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_total_query_term_bytes",
+            actual: 15,
+            limit: 10,
+        })
+    );
+
+    // Exact hard ceiling check (> HARD_MAX_DOCSTRING_NODES_INSPECTED / QUERY_TERMS / QUERY_BYTES)
+    assert_eq!(
+        mat_g.owned.search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_nodes_inspected: HARD_MAX_DOCSTRING_NODES_INSPECTED + 1,
+                ..DocstringSearchLimits::default()
+            }
+        ),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_nodes_inspected",
+            actual: HARD_MAX_DOCSTRING_NODES_INSPECTED + 1,
+            limit: HARD_MAX_DOCSTRING_NODES_INSPECTED,
+        })
+    );
+    assert_eq!(
+        DocstringSearchLimits {
+            max_query_terms: HARD_MAX_DOCSTRING_QUERY_TERMS + 1,
+            ..DocstringSearchLimits::default()
+        }
+        .validate(),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_query_terms",
+            actual: HARD_MAX_DOCSTRING_QUERY_TERMS + 1,
+            limit: HARD_MAX_DOCSTRING_QUERY_TERMS,
+        })
+    );
+    assert_eq!(
+        DocstringSearchLimits {
+            max_total_query_term_bytes: HARD_MAX_DOCSTRING_QUERY_BYTES + 1,
+            ..DocstringSearchLimits::default()
+        }
+        .validate(),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_total_query_term_bytes",
+            actual: HARD_MAX_DOCSTRING_QUERY_BYTES + 1,
+            limit: HARD_MAX_DOCSTRING_QUERY_BYTES,
+        })
+    );
+
+    // DS07 exact 233-byte hit charge checks (intermediate 120, returned 150)
+    let ok_g = mat_g
+        .owned
+        .search_stored_docstrings(&["mirendol".to_string()], None, &DocstringSearchLimits::default())
+        .expect("ok gamma");
+    assert_eq!(ok_g.hits.len(), 1);
+    assert_eq!(docstring_hit_estimated_bytes(&ok_g.hits[0]), 233);
+    assert_eq!(ok_g.estimated_returned_bytes, 233);
+    assert_eq!(
+        mat_g.owned.search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_intermediate_retained_bytes: 120,
+                ..DocstringSearchLimits::default()
+            }
+        ),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_intermediate_retained_bytes",
+            actual: 233,
+            limit: 120,
+        })
+    );
+    assert_eq!(
+        mat_g.owned.search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_returned_evidence_bytes: 150,
+                ..DocstringSearchLimits::default()
+            }
+        ),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_returned_evidence_bytes",
+            actual: 233,
+            limit: 150,
+        })
+    );
+
+    // DS07 max_nodes_inspected=2 stops cleanly with incomplete-empty
+    let ir_nodes_stop = make_doc_ir_with_files(&[
+        ("src/a_first.py", "f1", None),
+        ("src/z_match.py", "rotate_keys", Some("Uses mirendol later.")),
+    ]);
+    let mat_ns = materialize_base(
+        &ir_nodes_stop,
+        CsrHeaderMetadata {
+            generation_id: 11,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "ds-nodes-stop",
+    );
+    let r_ns = mat_ns
+        .owned
+        .search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_nodes_inspected: 2,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("nodes limit");
+    assert_eq!(r_ns.hits.len(), 0);
+    assert_eq!(r_ns.nodes_inspected, 2);
+    assert_eq!(r_ns.status, DocstringScanStatus::BudgetLimited);
+    assert_eq!(r_ns.limit_hit, Some(DocstringLimitHit::MaxNodesInspected));
+
+    // DS07 max_docstring_bytes_inspected = 20
+    let ir_bytes_stop = make_doc_ir_with_files(&[
+        ("src/a_first.py", "f1", Some("Twenty bytes exact!!")),
+        ("src/z_match.py", "rotate_keys", Some("Contains mirendol payload")),
+    ]);
+    let mat_bs = materialize_base(
+        &ir_bytes_stop,
+        CsrHeaderMetadata {
+            generation_id: 12,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "ds-bytes-stop",
+    );
+    let r_bs = mat_bs
+        .mmap
+        .search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_docstring_bytes_inspected: 20,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("bytes limit");
+    assert_eq!(r_bs.hits.len(), 0);
+    assert_eq!(r_bs.docstring_bytes_inspected, 20);
+    assert_eq!(r_bs.status, DocstringScanStatus::BudgetLimited);
+    assert_eq!(r_bs.limit_hit, Some(DocstringLimitHit::MaxDocstringBytesInspected));
+
+    // DS07 max_bytes_per_node_docstring = 16 & max_tokens_per_node_docstring = 2
+    let ir_per_node = make_doc_ir_with_files(&[(
+        "src/longdoc.py",
+        "f",
+        Some("alpha beta gamma mirendol"),
+    )]);
+    let mat_pn = materialize_base(
+        &ir_per_node,
+        CsrHeaderMetadata {
+            generation_id: 13,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "ds-per-node",
+    );
+    let r_pnb = mat_pn
+        .owned
+        .search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_bytes_per_node_docstring: 16,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("per node bytes");
+    assert_eq!(r_pnb.hits.len(), 0);
+    assert_eq!(r_pnb.per_node_truncations, 1);
+    assert_eq!(r_pnb.docstring_bytes_inspected, 16);
+    assert_eq!(r_pnb.status, DocstringScanStatus::BudgetLimited);
+    assert_eq!(r_pnb.limit_hit, Some(DocstringLimitHit::MaxBytesPerNodeDocstring));
+
+    let ir_many_toks = make_doc_ir_with_files(&[(
+        "src/manytoks.py",
+        "f",
+        Some("alpha beta mirendol"),
+    )]);
+    let mat_mt = materialize_base(
+        &ir_many_toks,
+        CsrHeaderMetadata {
+            generation_id: 14,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "ds-many-toks",
+    );
+    let r_pnt = mat_mt
+        .owned
+        .search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_tokens_per_node_docstring: 2,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("per node tokens");
+    assert_eq!(r_pnt.hits.len(), 0);
+    assert_eq!(r_pnt.per_node_truncations, 1);
+    assert_eq!(r_pnt.status, DocstringScanStatus::BudgetLimited);
+    assert_eq!(r_pnt.limit_hit, Some(DocstringLimitHit::MaxTokensPerNodeDocstring));
+
+    // DS07 max_raw_matches=1, max_file_candidates=1, max_file_candidates=0, plus DS04/DS05/DS08
+    let ir_multi = make_doc_ir_with_files(&[
+        ("other/noise_01.py", "f1", Some("Uses mirendol out of scope.")),
+        ("other/noise_02.py", "f2", Some("Uses mirendol out of scope.")),
+        ("src/target/m1.py", "f1", Some("Uses mirendol.")),
+        ("src/target/m2.py", "f2", Some("Uses mirendol.")),
+        ("src/target/m3.py", "f3", Some("Uses mirendol.")),
+    ]);
+    let mat_m = materialize_base(
+        &ir_multi,
+        CsrHeaderMetadata {
+            generation_id: 15,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "ds-multi",
+    );
+    let r_raw = mat_m
+        .owned
+        .search_stored_docstrings(
+            &["mirendol".to_string()],
+            Some("src/target/"),
+            &DocstringSearchLimits {
+                max_raw_matches: 1,
+                max_file_candidates: 10,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("raw limit");
+    assert_eq!(r_raw.hits.len(), 1);
+    assert_eq!(r_raw.raw_matches_observed, 1);
+    assert_eq!(r_raw.status, DocstringScanStatus::BudgetLimited);
+    assert_eq!(r_raw.limit_hit, Some(DocstringLimitHit::MaxRawMatches));
+
+    let r_fc = mat_m
+        .owned
+        .search_stored_docstrings(
+            &["mirendol".to_string()],
+            Some("src/target/"),
+            &DocstringSearchLimits {
+                max_raw_matches: 10,
+                max_file_candidates: 1,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("file cand limit");
+    assert_eq!(r_fc.hits.len(), 1);
+    assert_eq!(r_fc.raw_matches_observed, 3);
+    assert_eq!(r_fc.matching_files_observed, 3);
+    assert_eq!(r_fc.truncated_file_candidates, 2);
+    assert_eq!(r_fc.status, DocstringScanStatus::BudgetLimited);
+    assert_eq!(r_fc.limit_hit, Some(DocstringLimitHit::MaxFileCandidates));
+
+    let r_zero_fc = mat_m
+        .owned
+        .search_stored_docstrings(
+            &["mirendol".to_string()],
+            None,
+            &DocstringSearchLimits {
+                max_file_candidates: 0,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("zero fc");
+    assert_eq!(r_zero_fc.hits.len(), 0);
+    assert_eq!(r_zero_fc.nodes_inspected, 0);
+    assert_eq!(r_zero_fc.status, DocstringScanStatus::BudgetLimited);
+    assert_eq!(r_zero_fc.limit_hit, Some(DocstringLimitHit::MaxFileCandidates));
+
+    // DS04 + DS05 + DS08 parity across Owned & Mmap with deleted/shadowed base files
+    let delta_shadow_ir = make_doc_ir_with_files(&[
+        ("src/target/m4_dirty.py", "fd", Some("Uses mirendol dirty.")),
+    ]);
+    let shadowed = BTreeSet::from([
+        "src/target/m2.py".to_string(),
+        "src/target/m3.py".to_string(),
+        "src/target/m4_dirty.py".to_string(),
+    ]);
+    let ov_owned = BasePlusDeltaView::from_owned_base(
+        mat_m.owned,
+        build_synthetic_owned_delta(&delta_shadow_ir),
+        shadowed.clone(),
+        BTreeSet::new(),
+        "cc".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("ov_owned");
+    let ov_mmap = BasePlusDeltaView::from_mmap_base(
+        mat_m.mmap,
+        build_synthetic_owned_delta(&delta_shadow_ir),
+        shadowed,
+        BTreeSet::new(),
+        "cc".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("ov_mmap");
+    let ds05_lim = DocstringSearchLimits {
+        max_raw_matches: 2,
+        max_file_candidates: 2,
+        ..DocstringSearchLimits::default()
+    };
+    let ro_ds = ov_owned
+        .search_stored_docstrings(&["mirendol".to_string()], Some("src/target/"), &ds05_lim)
+        .expect("ov_owned ds");
+    let rm_ds = ov_mmap
+        .search_stored_docstrings(&["mirendol".to_string()], Some("src/target/"), &ds05_lim)
+        .expect("ov_mmap ds");
+    assert_eq!(ro_ds.hits.len(), 2);
+    assert_eq!(ro_ds.nodes_inspected, 4);
+    assert_eq!(ro_ds.status, DocstringScanStatus::PossiblySaturated);
+    assert_eq!(ro_ds.hits[0].partition, DocstringPartition::Base);
+    assert_eq!(ro_ds.hits[0].rel_path, "src/target/m1.py");
+    assert_eq!(ro_ds.hits[1].partition, DocstringPartition::Delta);
+    assert_eq!(ro_ds.hits[1].rel_path, "src/target/m4_dirty.py");
+    assert_eq!(ro_ds.hits.len(), rm_ds.hits.len());
+    assert_eq!(ro_ds.status, rm_ds.status);
+    assert_eq!(ro_ds.nodes_inspected, rm_ds.nodes_inspected);
+    assert_eq!(ro_ds.hits[0].rel_path, rm_ds.hits[0].rel_path);
+    assert_eq!(ro_ds.hits[1].rel_path, rm_ds.hits[1].rel_path);
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l3_rc01_partitioned_search_owned_mmap_deleted_and_scope_adapter_controls() {
+    use jev_graph::{compile_dirty_overlay, WorkspaceGraphBuilder};
+
+    // L3-FIX-01 + L3-FIX-04 + L3-FIX-05 via real Python adapters (Owned + Mmap)
+    let mut base_map = BTreeMap::new();
+    for (p, s) in [
+        ("src/alpha.py", "def dispatch_token():\n    return 1\n"),
+        ("src/beta.py", "def route_token():\n    return 2\n"),
+        ("src/gamma.py", "def parse_token():\n    return 3\n"),
+        ("src/delta_b.py", "def verify_token():\n    return 4\n"),
+        ("src/epsilon.py", "def emit_token():\n    return 5\n"),
+        ("src/zeta.py", "def clean_token():\n    return 6\n"),
+        ("vendor/noise_01.py", "def token_noise():\n    return token_noise()\n"),
+        ("svc/deleted_auth.py", "def token_deleted():\n    return 9\n"),
+    ] {
+        base_map.insert(p.to_string(), s.as_bytes().to_vec());
+    }
+    let builder =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&base_map, &BTreeMap::new())
+            .expect("build base");
+    let mat = materialize_base(
+        &builder.into_graph(),
+        CsrHeaderMetadata {
+            generation_id: 21,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "l3-py-part",
+    );
+    let budgets = OverlayBudgets::default();
+    let dirty_cs = DirtyChangeSet::from_changes(
+        vec![
+            DirtyFileChange::Modified {
+                rel_path: "src/alpha.py".to_string(),
+                new_bytes: b"def dispatch_token():\n    return token_helper() + dispatch_token_fast()\ndef token_helper():\n    return 10\ndef dispatch_token_fast():\n    return 11\n".to_vec(),
+            },
+            DirtyFileChange::Deleted {
+                rel_path: "svc/deleted_auth.py".to_string(),
+            },
+        ],
+        &budgets,
+    )
+    .expect("dirty cs");
+    let d_own = compile_dirty_overlay(&dirty_cs, &BTreeMap::new(), &budgets).expect("d_own");
+    let d_mmap = compile_dirty_overlay(&dirty_cs, &BTreeMap::new(), &budgets).expect("d_mmap");
+    let v_owned = BasePlusDeltaView::from_owned_base(
+        mat.owned,
+        d_own,
+        dirty_cs.shadowed_paths().clone(),
+        BTreeSet::new(),
+        dirty_cs.change_set_digest_hex().to_string(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_owned");
+    let v_mmap = BasePlusDeltaView::from_mmap_base(
+        mat.mmap,
+        d_mmap,
+        dirty_cs.shadowed_paths().clone(),
+        BTreeSet::new(),
+        dirty_cs.change_set_digest_hex().to_string(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_mmap");
+
+    let q_scope = PartitionedSearchQuota {
+        total_limit: 6,
+        min_delta_quota: 4,
+        min_base_quota: 2,
+        per_partition_raw_limit: 16,
+        max_corpus_files_scanned: HARD_MAX_BASE_CORPUS_FILES_FOR_OVERLAY,
+    };
+    let ro = v_owned
+        .search_terms_partitioned(&["token".to_string()], Some("src/"), &q_scope)
+        .expect("ro");
+    let rm = v_mmap
+        .search_terms_partitioned(&["token".to_string()], Some("src/"), &q_scope)
+        .expect("rm");
+    assert_eq!(ro.delta_coverage.allocated_slots, 1);
+    assert_eq!(ro.base_coverage.allocated_slots, 5);
+    assert_eq!(ro.hits.len(), 6);
+    assert_eq!(ro.hits[0].rel_path, "src/alpha.py");
+    assert_eq!(ro.hits[0].partition, LexicalPartition::Delta);
+    assert_eq!(ro.hits[0].partition_local_rank, 1);
+    let base_paths: Vec<&str> = ro.hits[1..].iter().map(|h| h.rel_path.as_str()).collect();
+    assert_eq!(
+        base_paths,
+        vec![
+            "src/beta.py",
+            "src/delta_b.py",
+            "src/epsilon.py",
+            "src/gamma.py",
+            "src/zeta.py"
+        ]
+    );
+    assert!(!ro.hits.iter().any(|h| h.rel_path == "svc/deleted_auth.py"));
+    assert!(!ro.hits.iter().any(|h| h.rel_path.starts_with("vendor/")));
+    assert_eq!(ro.hits.len(), rm.hits.len());
+    for (a, b) in ro.hits.iter().zip(rm.hits.iter()) {
+        assert_eq!(a.rel_path, b.rel_path);
+        assert_eq!(a.partition, b.partition);
+        assert_eq!(a.partition_local_rank, b.partition_local_rank);
+        assert_eq!(a.score.to_bits(), b.score.to_bits());
+    }
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l3_ds_adapter_python_docstring_vs_body_comment_and_dirty_overlay() {
+    use jev_graph::{compile_dirty_overlay, WorkspaceGraphBuilder};
+
+    let mut base_map = BTreeMap::new();
+    base_map.insert(
+        "src/gamma.py".to_string(),
+        b"def rotate_keys(ring):\n    \"\"\"Applies the mirendol schedule to the ring.\"\"\"\n    return ring\n".to_vec(),
+    );
+    base_map.insert(
+        "src/body_only.py".to_string(),
+        b"def apply_schedule():\n    token = \"mirendol\"\n    return token\n".to_vec(),
+    );
+    base_map.insert(
+        "src/comment_only.py".to_string(),
+        b"# mirendol schedule rationale comment outside docstring\ndef helper():\n    return 1\n".to_vec(),
+    );
+    let builder =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&base_map, &BTreeMap::new())
+            .expect("build py ds base");
+    let mat = materialize_base(
+        &builder.into_graph(),
+        CsrHeaderMetadata {
+            generation_id: 22,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "l3-py-ds",
+    );
+
+    // Clean DS01 + DS02
+    for v in [&mat.owned as &dyn GraphIndexView, &mat.mmap as &dyn GraphIndexView] {
+        let r = v
+            .search_stored_docstrings(&["mirendol".to_string()], None, &DocstringSearchLimits::default())
+            .expect("clean ds");
+        assert_eq!(r.status, DocstringScanStatus::CompleteScan);
+        assert_eq!(r.hits.len(), 1);
+        assert_eq!(r.hits[0].rel_path, "src/gamma.py");
+        assert_eq!(r.hits[0].matched_symbols[0].name, "rotate_keys");
+        assert!(!r.hits.iter().any(|h| h.rel_path == "src/body_only.py"));
+        assert!(!r.hits.iter().any(|h| h.rel_path == "src/comment_only.py"));
+    }
+
+    // Dirty DS03 overlay modifies src/gamma.py docstring mirendol -> veldrin
+    let budgets = OverlayBudgets::default();
+    let dirty_cs = DirtyChangeSet::from_changes(
+        vec![DirtyFileChange::Modified {
+            rel_path: "src/gamma.py".to_string(),
+            new_bytes: b"def rotate_keys(ring):\n    \"\"\"Applies the veldrin schedule to the ring.\"\"\"\n    return ring\n".to_vec(),
+        }],
+        &budgets,
+    )
+    .expect("dirty cs");
+    let d_own = compile_dirty_overlay(&dirty_cs, &BTreeMap::new(), &budgets).expect("d_own");
+    let d_mmap = compile_dirty_overlay(&dirty_cs, &BTreeMap::new(), &budgets).expect("d_mmap");
+    let v_owned = BasePlusDeltaView::from_owned_base(
+        mat.owned,
+        d_own,
+        dirty_cs.shadowed_paths().clone(),
+        BTreeSet::new(),
+        dirty_cs.change_set_digest_hex().to_string(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_owned");
+    let v_mmap = BasePlusDeltaView::from_mmap_base(
+        mat.mmap,
+        d_mmap,
+        dirty_cs.shadowed_paths().clone(),
+        BTreeSet::new(),
+        dirty_cs.change_set_digest_hex().to_string(),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_mmap");
+
+    for v in [&v_owned as &dyn GraphIndexView, &v_mmap as &dyn GraphIndexView] {
+        let old_r = v
+            .search_stored_docstrings(&["mirendol".to_string()], None, &DocstringSearchLimits::default())
+            .expect("old term suppressed");
+        assert_eq!(old_r.hits.len(), 0);
+        let new_r = v
+            .search_stored_docstrings(&["veldrin".to_string()], None, &DocstringSearchLimits::default())
+            .expect("new term discovered");
+        assert_eq!(new_r.hits.len(), 1);
+        assert_eq!(new_r.hits[0].rel_path, "src/gamma.py");
+        assert_eq!(new_r.hits[0].partition, DocstringPartition::Delta);
+    }
+}
+
+#[cfg(feature = "tier1a-langs")]
+#[test]
+fn l3_ds_adapter_tier1a_rust_ts_docstring_controls() {
+    use jev_graph::{compile_dirty_overlay, WorkspaceGraphBuilder};
+
+    let mut base_map = BTreeMap::new();
+    base_map.insert(
+        "src/lib.rs".to_string(),
+        b"/// Applies the mirendol quorum protocol.\npub fn apply_quorum() -> bool { true }\n".to_vec(),
+    );
+    base_map.insert(
+        "src/index.ts".to_string(),
+        b"/** Executes mirendol pipeline validation. */\nexport function validatePipeline(): boolean { return true; }\n".to_vec(),
+    );
+    let builder =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&base_map, &BTreeMap::new())
+            .expect("build tier1a base");
+    let mat = materialize_base(
+        &builder.into_graph(),
+        CsrHeaderMetadata {
+            generation_id: 23,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "l3-t1a-ds",
+    );
+    let r_base = mat
+        .owned
+        .search_stored_docstrings(&["mirendol".to_string()], None, &DocstringSearchLimits::default())
+        .expect("tier1a clean ds");
+    assert_eq!(r_base.hits.len(), 2);
+    assert_eq!(r_base.hits[0].rel_path, "src/index.ts");
+    assert_eq!(r_base.hits[1].rel_path, "src/lib.rs");
+
+    let budgets = OverlayBudgets::default();
+    let dirty_cs = DirtyChangeSet::from_changes(
+        vec![DirtyFileChange::Modified {
+            rel_path: "src/lib.rs".to_string(),
+            new_bytes: b"/// Updated veldrin quorum protocol.\npub fn apply_quorum() -> bool { true }\n".to_vec(),
+        }],
+        &budgets,
+    )
+    .expect("dirty cs");
+    let d_own = compile_dirty_overlay(&dirty_cs, &BTreeMap::new(), &budgets).expect("d_own");
+    let v_ov = BasePlusDeltaView::from_mmap_base(
+        mat.mmap,
+        d_own,
+        dirty_cs.shadowed_paths().clone(),
+        BTreeSet::new(),
+        dirty_cs.change_set_digest_hex().to_string(),
+        2,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("v_ov");
+    let r_ov_old = v_ov
+        .search_stored_docstrings(&["mirendol".to_string()], None, &DocstringSearchLimits::default())
+        .expect("ov old");
+    assert_eq!(r_ov_old.hits.len(), 1);
+    assert_eq!(r_ov_old.hits[0].rel_path, "src/index.ts");
+    assert_eq!(r_ov_old.hits[0].partition, DocstringPartition::Base);
+    let r_ov_new = v_ov
+        .search_stored_docstrings(&["veldrin".to_string()], None, &DocstringSearchLimits::default())
+        .expect("ov new");
+    assert_eq!(r_ov_new.hits.len(), 1);
+    assert_eq!(r_ov_new.hits[0].rel_path, "src/lib.rs");
+    assert_eq!(r_ov_new.hits[0].partition, DocstringPartition::Delta);
+}
+
+#[cfg(all(
+    feature = "lang-python",
+    feature = "tier1a-langs",
+    feature = "tier1b-langs",
+    feature = "tier2-langs"
+))]
+#[test]
+fn l3_ds_adapter_all_features_unsupported_adapter_docstring_honesty() {
+    use jev_graph::WorkspaceGraphBuilder;
+
+    let mut base_map = BTreeMap::new();
+    base_map.insert(
+        "src/ring.c".to_string(),
+        b"/**\n * Applies the mirendol schedule in C.\n */\nvoid rotate_keys_c(void) {}\n".to_vec(),
+    );
+    base_map.insert(
+        "scripts/ring.sh".to_string(),
+        b"# Applies mirendol in bash\nrotate_keys_sh() { return 0; }\n".to_vec(),
+    );
+    base_map.insert(
+        "src/Ring.java".to_string(),
+        b"public class Ring {\n    /** Executes mirendol java path. */\n    public void run() {}\n}\n".to_vec(),
+    );
+    let builder =
+        WorkspaceGraphBuilder::build_full_from_map_with_manifests(&base_map, &BTreeMap::new())
+            .expect("build all-features");
+    let mat = materialize_base(
+        &builder.into_graph(),
+        CsrHeaderMetadata {
+            generation_id: 24,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 1_700_000_000,
+        },
+        None,
+        "",
+        "l3-all-ds",
+    );
+    let r = mat
+        .owned
+        .search_stored_docstrings(&["mirendol".to_string()], None, &DocstringSearchLimits::default())
+        .expect("all-features ds");
+    assert!(!r.hits.iter().any(|h| h.rel_path == "src/ring.c"));
+    assert!(!r.hits.iter().any(|h| h.rel_path == "scripts/ring.sh"));
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].rel_path, "src/Ring.java");
 }

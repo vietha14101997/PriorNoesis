@@ -1,12 +1,17 @@
 use crate::csr::{
     archived_lookup_symbols_by_name_excluding, archived_lookup_symbols_by_prefix_excluding,
-    archived_search_terms_excluding, ArchivedCsrGraphSnapshot, CsrBuildError, OwnedCsrView,
+    archived_search_terms_excluding, archived_search_terms_excluding_scoped,
+    ArchivedCsrGraphSnapshot, CsrBuildError, DocstringScanState, OwnedCsrView,
     SnapshotValidationError,
 };
 use crate::{
-    CapabilitySupport, Confidence, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef,
-    GraphIndexView, GraphNodeRef, GraphViewCapabilities, MmapCsrView, NodeAstFp, RelationKind,
-    SearchHit, UnresolvedItemsUnavailableReason,
+    allocate_two_way_partition_hits, normalize_docstring_query_terms, CapabilitySupport, Confidence,
+    DocstringLimitHit, DocstringPartition, DocstringScanStatus, DocstringSearchError,
+    DocstringSearchLimits, DocstringSearchResult, FileCapability, FileId, FileUnresolvedItems,
+    GraphEdgeRef, GraphIndexView, GraphNodeRef, GraphViewCapabilities, LexicalPartition,
+    MmapCsrView, NodeAstFp, PartitionCoverage, PartitionedSearchError, PartitionedSearchQuota,
+    PartitionedSearchResult, RelationKind, SearchHit, TwoWayPartitionAllocInput,
+    UnresolvedItemsUnavailableReason,
 };
 use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};
@@ -983,6 +988,17 @@ impl<B: GraphIndexView + 'static, D: GraphIndexView + 'static> BasePlusDeltaView
         None
     }
 
+    fn delta_archived_csr(&self) -> Option<&ArchivedCsrGraphSnapshot> {
+        let any_delta: &dyn Any = &self.delta;
+        if let Some(owned) = any_delta.downcast_ref::<OwnedCsrView>() {
+            return Some(owned.archived());
+        }
+        if let Some(mmap) = any_delta.downcast_ref::<MmapCsrView>() {
+            return Some(mmap.archived());
+        }
+        None
+    }
+
     pub fn uses_native_csr_base_dispatch(&self) -> bool {
         self.base_archived_csr().is_some()
     }
@@ -1217,6 +1233,306 @@ impl<B: GraphIndexView + 'static, D: GraphIndexView + 'static> GraphIndexView fo
             }
         }
         out
+    }
+
+    fn search_terms_partitioned(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        quota: &PartitionedSearchQuota,
+    ) -> Result<PartitionedSearchResult, PartitionedSearchError> {
+        quota.validate()?;
+        let scope = scope_prefix.filter(|s| !s.is_empty());
+        if terms.is_empty() {
+            return Ok(PartitionedSearchResult {
+                hits: Vec::new(),
+                delta_coverage: PartitionCoverage::unexecuted(
+                    LexicalPartition::Delta,
+                    quota.min_delta_quota,
+                ),
+                base_coverage: PartitionCoverage::unexecuted(
+                    LexicalPartition::Base,
+                    quota.min_base_quota,
+                ),
+                external_coverage: None,
+                unverified_external: false,
+                upstream_truncated: false,
+                upstream_saturated_or_truncated: false,
+                scope_filter_applied_post_fetch: false,
+            });
+        }
+        if self.delta_file_count > quota.max_corpus_files_scanned {
+            return Err(PartitionedSearchError::CorpusBoundExceeded {
+                partition: LexicalPartition::Delta,
+                file_count: self.delta_file_count,
+                limit: quota.max_corpus_files_scanned,
+            });
+        }
+        if self.base_file_count > quota.max_corpus_files_scanned {
+            return Err(PartitionedSearchError::CorpusBoundExceeded {
+                partition: LexicalPartition::Base,
+                file_count: self.base_file_count,
+                limit: quota.max_corpus_files_scanned,
+            });
+        }
+
+        let eff_fetch = quota.per_partition_raw_limit.min(quota.total_limit);
+        if eff_fetch == 0 {
+            let raw_zero = quota.per_partition_raw_limit == 0 && quota.total_limit > 0;
+            return Ok(PartitionedSearchResult {
+                hits: Vec::new(),
+                delta_coverage: PartitionCoverage {
+                    partition: LexicalPartition::Delta,
+                    executed: false,
+                    floor_requested: quota.min_delta_quota,
+                    floor_satisfied: 0,
+                    allocated_slots: 0,
+                    raw_eligible_returned: 0,
+                    exact_eligible_total: None,
+                    fetch_limit: 0,
+                    proven_truncated_at_fetch: false,
+                    hit_cap_possibly_saturated: true,
+                    raw_fetch_limit_zero: raw_zero,
+                    floor_limited_by_raw_fetch: quota.min_delta_quota > 0,
+                    scope_filter_applied_post_fetch: false,
+                },
+                base_coverage: PartitionCoverage {
+                    partition: LexicalPartition::Base,
+                    executed: false,
+                    floor_requested: quota.min_base_quota,
+                    floor_satisfied: 0,
+                    allocated_slots: 0,
+                    raw_eligible_returned: 0,
+                    exact_eligible_total: None,
+                    fetch_limit: 0,
+                    proven_truncated_at_fetch: false,
+                    hit_cap_possibly_saturated: true,
+                    raw_fetch_limit_zero: raw_zero,
+                    floor_limited_by_raw_fetch: quota.min_base_quota > 0,
+                    scope_filter_applied_post_fetch: false,
+                },
+                external_coverage: None,
+                unverified_external: false,
+                upstream_truncated: quota.total_limit == 0,
+                upstream_saturated_or_truncated: true,
+                scope_filter_applied_post_fetch: false,
+            });
+        }
+
+        let mut scope_post_fetch = false;
+        let (d_cand, d_eligible_total) = if let Some(arch) = self.delta_archived_csr() {
+            let (raw, elig) = archived_search_terms_excluding_scoped(
+                arch,
+                terms,
+                eff_fetch,
+                &[],
+                scope,
+                LexicalPartition::Delta,
+            )?;
+            let mapped = raw
+                .into_iter()
+                .map(|(h, fid, rp)| {
+                    (
+                        SearchHit {
+                            node_id: NodeId(encode_delta_u32(h.node_id.0)),
+                            score: h.score,
+                        },
+                        Some(FileId(encode_delta_u32(fid.0))),
+                        rp,
+                    )
+                })
+                .collect();
+            (mapped, Some(elig))
+        } else {
+            scope_post_fetch = true;
+            let raw = self.delta.search_terms(terms, eff_fetch);
+            let mut filtered: Vec<(SearchHit, Option<FileId>, String)> = Vec::new();
+            for h in raw {
+                let n = self.delta.node_by_id(h.node_id);
+                let rp = n
+                    .as_ref()
+                    .and_then(|nr| self.delta.file_path(nr.file_id))
+                    .unwrap_or_else(|| format!("<unknown_delta_node_{}>", h.node_id.0));
+                if !h.score.is_finite() || h.score < 0.0 {
+                    return Err(PartitionedSearchError::InvalidLexicalScore {
+                        partition: LexicalPartition::Delta,
+                        rel_path: rp,
+                        bits: h.score.to_bits(),
+                    });
+                }
+                if let Some(pfx) = scope {
+                    if !rp.starts_with(pfx) {
+                        continue;
+                    }
+                }
+                filtered.push((
+                    SearchHit {
+                        node_id: NodeId(encode_delta_u32(h.node_id.0)),
+                        score: h.score,
+                    },
+                    n.map(|nr| FileId(encode_delta_u32(nr.file_id.0))),
+                    rp,
+                ));
+            }
+            filtered.sort_by(|a, b| {
+                b.0.score
+                    .total_cmp(&a.0.score)
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            filtered.truncate(eff_fetch);
+            (filtered, None)
+        };
+
+        let (b_cand, b_eligible_total) = if let Some(arch) = self.base_archived_csr() {
+            let (raw, elig) = archived_search_terms_excluding_scoped(
+                arch,
+                terms,
+                eff_fetch,
+                &self.shadowed_existing_base_fids,
+                scope,
+                LexicalPartition::Base,
+            )?;
+            let mapped = raw
+                .into_iter()
+                .map(|(h, fid, rp)| {
+                    (
+                        SearchHit {
+                            node_id: NodeId(encode_base_u32(h.node_id.0)),
+                            score: h.score,
+                        },
+                        Some(FileId(encode_base_u32(fid.0))),
+                        rp,
+                    )
+                })
+                .collect();
+            (mapped, Some(elig))
+        } else {
+            scope_post_fetch = true;
+            let base_fetch = eff_fetch
+                .saturating_add(self.shadowed_existing_base_file_count)
+                .min(self.base_file_count);
+            let raw = self.base.search_terms(terms, base_fetch);
+            let mut filtered: Vec<(SearchHit, Option<FileId>, String)> = Vec::new();
+            for h in raw {
+                let Some((_, n)) = self.decode_base_node_if_unshadowed(h.node_id.0) else {
+                    continue;
+                };
+                let rp = self
+                    .base
+                    .file_path(n.file_id)
+                    .unwrap_or_else(|| format!("<unknown_base_node_{}>", h.node_id.0));
+                if !h.score.is_finite() || h.score < 0.0 {
+                    return Err(PartitionedSearchError::InvalidLexicalScore {
+                        partition: LexicalPartition::Base,
+                        rel_path: rp,
+                        bits: h.score.to_bits(),
+                    });
+                }
+                if let Some(pfx) = scope {
+                    if !rp.starts_with(pfx) {
+                        continue;
+                    }
+                }
+                filtered.push((
+                    SearchHit {
+                        node_id: NodeId(encode_base_u32(h.node_id.0)),
+                        score: h.score,
+                    },
+                    Some(FileId(encode_base_u32(n.file_id.0))),
+                    rp,
+                ));
+            }
+            filtered.sort_by(|a, b| {
+                b.0.score
+                    .total_cmp(&a.0.score)
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            filtered.truncate(eff_fetch);
+            (filtered, None)
+        };
+
+        allocate_two_way_partition_hits(TwoWayPartitionAllocInput {
+            d_cand,
+            b_cand,
+            d_eligible_total,
+            b_eligible_total,
+            d_executed: true,
+            b_executed: true,
+            scope_post_fetch,
+            quota,
+            eff_fetch,
+            terms_empty: false,
+        })
+    }
+
+    fn stored_docstring_capability(&self) -> CapabilitySupport {
+        if self.base_archived_csr().is_some() && self.delta_archived_csr().is_some() {
+            CapabilitySupport::Supported
+        } else {
+            CapabilitySupport::Unsupported
+        }
+    }
+
+    fn search_stored_docstrings(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        limits: &DocstringSearchLimits,
+    ) -> Result<DocstringSearchResult, DocstringSearchError> {
+        let query_terms = normalize_docstring_query_terms(terms, scope_prefix, limits)?;
+        let (Some(delta_arch), Some(base_arch)) =
+            (self.delta_archived_csr(), self.base_archived_csr())
+        else {
+            return Ok(DocstringSearchResult::unsupported());
+        };
+        if query_terms.is_empty() {
+            return Ok(DocstringSearchResult {
+                capability_support: CapabilitySupport::Supported,
+                status: DocstringScanStatus::CompleteScan,
+                hits: Vec::new(),
+                limit_hit: None,
+                nodes_inspected: 0,
+                non_empty_docstrings_inspected: 0,
+                docstring_bytes_inspected: 0,
+                per_node_truncations: 0,
+                raw_matches_observed: 0,
+                matching_files_observed: 0,
+                truncated_file_candidates: 0,
+                estimated_returned_bytes: 0,
+            });
+        }
+        if limits.max_file_candidates == 0 {
+            return Ok(DocstringSearchResult {
+                capability_support: CapabilitySupport::Supported,
+                status: DocstringScanStatus::BudgetLimited,
+                hits: Vec::new(),
+                limit_hit: Some(DocstringLimitHit::MaxFileCandidates),
+                nodes_inspected: 0,
+                non_empty_docstrings_inspected: 0,
+                docstring_bytes_inspected: 0,
+                per_node_truncations: 0,
+                raw_matches_observed: 0,
+                matching_files_observed: 0,
+                truncated_file_candidates: 0,
+                estimated_returned_bytes: 0,
+            });
+        }
+        let mut state = DocstringScanState::new(*limits, query_terms);
+        state.scan_partition(
+            delta_arch,
+            &[],
+            scope_prefix,
+            DocstringPartition::Delta,
+            encode_delta_u32,
+        )?;
+        state.scan_partition(
+            base_arch,
+            &self.shadowed_existing_base_fids,
+            scope_prefix,
+            DocstringPartition::Base,
+            encode_base_u32,
+        )?;
+        state.finalize()
     }
 
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {

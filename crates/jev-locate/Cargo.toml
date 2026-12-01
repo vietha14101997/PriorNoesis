@@ -17,8 +17,8 @@ jev-graph = { path = "../jev-graph", version = "2.0.0-alpha.0", default-features
 jev-judgment.workspace = true
 jev-storage.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

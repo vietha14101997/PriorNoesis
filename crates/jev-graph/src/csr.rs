@@ -1,8 +1,13 @@
 use crate::ir::{GraphIr, IrInvariantError, NodeIdentityKind};
 use crate::{
-    CapabilitySupport, Confidence, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef,
-    GraphIndexView, GraphNodeRef, GraphViewCapabilities, NodeAstFp, RelationKind, SearchHit,
-    UnresolvedItemsUnavailableReason,
+    allocate_two_way_partition_hits, docstring_hit_estimated_bytes,
+    normalize_docstring_query_terms, CapabilitySupport, Confidence, DocstringLimitHit,
+    DocstringMatchedSymbol, DocstringPartition, DocstringScanStatus, DocstringSearchError,
+    DocstringSearchHit, DocstringSearchLimits, DocstringSearchResult, FileCapability, FileId,
+    FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef, GraphViewCapabilities,
+    LexicalPartition, NodeAstFp, PartitionCoverage, PartitionedSearchError,
+    PartitionedSearchQuota, PartitionedSearchResult, RelationKind, ScopedSearchHitItem,
+    SearchHit, TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
 };
 use jev_symbol::{Fingerprint, NodeId, SymbolKey};
 use rkyv::rancor;
@@ -1021,6 +1026,90 @@ pub fn tokenize_index_terms(s: &str) -> Vec<String> {
         Ok(())
     });
     out
+}
+
+/// Zero-allocation bounded L0 streaming tokenizer for stored-docstring matching (`OD-L3-LEX-RESOLVE`).
+/// Returns `(tokens_inspected, truncated_by_token_limit)`.
+pub(crate) fn tokenize_field_streaming(
+    s: &str,
+    max_tokens: usize,
+    mut on_token: impl FnMut(&str),
+) -> (usize, bool) {
+    let mut chars_in_run: Vec<(usize, char)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut emitted = 0usize;
+    let mut truncated = false;
+
+    let mut try_emit = |slice: &str| -> bool {
+        if !(MIN_INDEX_TERM_BYTES..=MAX_INDEX_TERM_BYTES).contains(&slice.len()) {
+            return true;
+        }
+        if emitted >= max_tokens {
+            truncated = true;
+            return false;
+        }
+        let mut buf = [0u8; MAX_INDEX_TERM_BYTES];
+        for (idx, &b) in slice.as_bytes().iter().enumerate() {
+            buf[idx] = b.to_ascii_lowercase();
+        }
+        let folded = std::str::from_utf8(&buf[..slice.len()])
+            .expect("ASCII lowercasing preserves UTF-8 validity and byte length");
+        emitted += 1;
+        on_token(folded);
+        true
+    };
+
+    let flush_run = |run: &str,
+                     chars: &[(usize, char)],
+                     emit_cb: &mut dyn FnMut(&str) -> bool|
+     -> bool {
+        if chars.is_empty() {
+            return true;
+        }
+        let mut part_start_rel = 0usize;
+        let mut part_count = 0usize;
+        let base_off = chars[0].0;
+        for i in 1..chars.len() {
+            let cur = chars[i].1;
+            let prev = chars[i - 1].1;
+            let next_is_lower = chars.get(i + 1).is_some_and(|(_, c)| c.is_ascii_lowercase());
+            let should_break = cur.is_ascii_uppercase()
+                && (prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_is_lower));
+            if should_break {
+                let break_rel = chars[i].0 - base_off;
+                let part = &run[part_start_rel..break_rel];
+                if !emit_cb(part) {
+                    return false;
+                }
+                part_start_rel = break_rel;
+                part_count += 1;
+            }
+        }
+        let last_part = &run[part_start_rel..];
+        if !emit_cb(last_part) {
+            return false;
+        }
+        part_count += 1;
+        !(part_count > 1 && !emit_cb(run))
+    };
+
+    for (idx, ch) in s.char_indices() {
+        if ch.is_alphanumeric() {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+            chars_in_run.push((idx, ch));
+        } else if let Some(start) = run_start.take() {
+            if !flush_run(&s[start..idx], &chars_in_run, &mut try_emit) {
+                return (emitted, truncated);
+            }
+            chars_in_run.clear();
+        }
+    }
+    if let Some(start) = run_start {
+        let _ = flush_run(&s[start..], &chars_in_run, &mut try_emit);
+    }
+    (emitted, truncated)
 }
 
 fn file_has_valid_module_node(
@@ -2891,6 +2980,600 @@ pub(crate) fn archived_search_terms_excluding(
         .collect()
 }
 
+pub(crate) type ArchivedScopedSearchResult = (Vec<(SearchHit, FileId, String)>, usize);
+
+/// Partitioned scoped lexical search (`ER-L3-02`) filtering shadowed/out-of-scope files pre-selection
+/// and failing closed on non-finite or negative posting/file scores.
+pub(crate) fn archived_search_terms_excluding_scoped(
+    archived: &ArchivedCsrGraphSnapshot,
+    terms: &[String],
+    limit: usize,
+    excluded_fids: &[bool],
+    scope_prefix: Option<&str>,
+    partition: LexicalPartition,
+) -> Result<ArchivedScopedSearchResult, PartitionedSearchError> {
+    let scope = scope_prefix.filter(|s| !s.is_empty());
+    if terms.is_empty() || limit == 0 || archived.terms.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let unique_terms: BTreeSet<&str> = terms.iter().map(String::as_str).collect();
+    let mut file_scores: BTreeMap<u32, f64> = BTreeMap::new();
+    for qt in unique_terms {
+        let Ok(t_idx) = archived.terms.binary_search_by(|pair| {
+            let t = archived_arena_str(archived, pair.0.to_native(), pair.1.to_native());
+            t.cmp(qt)
+        }) else {
+            continue;
+        };
+        let idf = archived.term_idf_q16[t_idx].to_native() as f64 / 65536.0;
+        let ps = archived.posting_offsets[t_idx].to_native() as usize;
+        let pe = archived.posting_offsets[t_idx + 1].to_native() as usize;
+        for pidx in ps..pe {
+            let fid = archived.posting_file_ids[pidx].to_native();
+            if excluded_fids.get(fid as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let f = &archived.files[fid as usize];
+            let rp = archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+            if let Some(pfx) = scope {
+                if !rp.starts_with(pfx) {
+                    continue;
+                }
+            }
+            let tf_score = archived.posting_scores_q16[pidx].to_native() as f64 / 4095.0;
+            let contrib = idf * tf_score;
+            if !contrib.is_finite() || contrib < 0.0 {
+                return Err(PartitionedSearchError::InvalidLexicalScore {
+                    partition,
+                    rel_path: rp.to_string(),
+                    bits: (contrib as f32).to_bits(),
+                });
+            }
+            *file_scores.entry(fid).or_insert(0.0) += contrib;
+        }
+    }
+
+    struct TopScopedHit<'a> {
+        node_id: NodeId,
+        file_id: FileId,
+        rel_path: &'a str,
+        score_f32: f32,
+    }
+    impl<'a> PartialEq for TopScopedHit<'a> {
+        fn eq(&self, other: &Self) -> bool {
+            self.node_id == other.node_id
+                && self.file_id == other.file_id
+                && self.score_f32.to_bits() == other.score_f32.to_bits()
+                && self.rel_path == other.rel_path
+        }
+    }
+    impl<'a> Eq for TopScopedHit<'a> {}
+    impl<'a> Ord for TopScopedHit<'a> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            other
+                .score_f32
+                .total_cmp(&self.score_f32)
+                .then_with(|| self.rel_path.cmp(other.rel_path))
+                .then_with(|| self.node_id.0.cmp(&other.node_id.0))
+        }
+    }
+    impl<'a> PartialOrd for TopScopedHit<'a> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let eff_limit = limit.min(file_scores.len().max(1));
+    let mut heap: BinaryHeap<TopScopedHit<'_>> = BinaryHeap::new();
+    let mut eligible_total = 0usize;
+    for (fid, score) in file_scores {
+        let f = &archived.files[fid as usize];
+        let rp = archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+        let score_f32 = score as f32;
+        if !score.is_finite() || score < 0.0 || !score_f32.is_finite() || score_f32 < 0.0 {
+            return Err(PartitionedSearchError::InvalidLexicalScore {
+                partition,
+                rel_path: rp.to_string(),
+                bits: score_f32.to_bits(),
+            });
+        }
+        let ns = f.node_range.0.to_native();
+        let ne = f.node_range.1.to_native();
+        if ns == ne {
+            continue;
+        }
+        if let Some(target_nid) = (ns..ne).find(|&nid| archived.nodes[nid as usize].is_file_node) {
+            eligible_total += 1;
+            let cand = TopScopedHit {
+                node_id: NodeId(target_nid),
+                file_id: FileId(fid),
+                rel_path: rp,
+                score_f32,
+            };
+            if heap.len() < eff_limit {
+                heap.push(cand);
+            } else if let Some(worst) = heap.peek() {
+                if &cand < worst {
+                    heap.pop();
+                    heap.push(cand);
+                }
+            }
+        }
+    }
+
+    let hits = heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|h| {
+            (
+                SearchHit {
+                    node_id: h.node_id,
+                    score: h.score_f32,
+                },
+                h.file_id,
+                h.rel_path.to_string(),
+            )
+        })
+        .collect();
+    Ok((hits, eligible_total))
+}
+
+pub(crate) fn archived_search_terms_partitioned_single_base(
+    archived: &ArchivedCsrGraphSnapshot,
+    terms: &[String],
+    scope_prefix: Option<&str>,
+    quota: &PartitionedSearchQuota,
+) -> Result<PartitionedSearchResult, PartitionedSearchError> {
+    quota.validate()?;
+    if terms.is_empty() {
+        return Ok(PartitionedSearchResult {
+            hits: Vec::new(),
+            delta_coverage: PartitionCoverage::unexecuted(
+                LexicalPartition::Delta,
+                quota.min_delta_quota,
+            ),
+            base_coverage: PartitionCoverage::unexecuted(
+                LexicalPartition::Base,
+                quota.min_base_quota,
+            ),
+            external_coverage: None,
+            unverified_external: false,
+            upstream_truncated: false,
+            upstream_saturated_or_truncated: false,
+            scope_filter_applied_post_fetch: false,
+        });
+    }
+    if archived.files.len() > quota.max_corpus_files_scanned {
+        return Err(PartitionedSearchError::CorpusBoundExceeded {
+            partition: LexicalPartition::Base,
+            file_count: archived.files.len(),
+            limit: quota.max_corpus_files_scanned,
+        });
+    }
+    let eff_fetch = quota.per_partition_raw_limit.min(quota.total_limit);
+    if eff_fetch == 0 {
+        let raw_zero = quota.per_partition_raw_limit == 0 && quota.total_limit > 0;
+        let floor_lim = quota.min_base_quota > 0;
+        return Ok(PartitionedSearchResult {
+            hits: Vec::new(),
+            delta_coverage: PartitionCoverage::unexecuted(
+                LexicalPartition::Delta,
+                quota.min_delta_quota,
+            ),
+            base_coverage: PartitionCoverage {
+                partition: LexicalPartition::Base,
+                executed: false,
+                floor_requested: quota.min_base_quota,
+                floor_satisfied: 0,
+                allocated_slots: 0,
+                raw_eligible_returned: 0,
+                exact_eligible_total: None,
+                fetch_limit: 0,
+                proven_truncated_at_fetch: false,
+                hit_cap_possibly_saturated: true,
+                raw_fetch_limit_zero: raw_zero,
+                floor_limited_by_raw_fetch: floor_lim,
+                scope_filter_applied_post_fetch: false,
+            },
+            external_coverage: None,
+            unverified_external: false,
+            upstream_truncated: quota.total_limit == 0,
+            upstream_saturated_or_truncated: true,
+            scope_filter_applied_post_fetch: false,
+        });
+    }
+
+    let (b_raw, b_eligible_total) = archived_search_terms_excluding_scoped(
+        archived,
+        terms,
+        eff_fetch,
+        &[],
+        scope_prefix,
+        LexicalPartition::Base,
+    )?;
+    let b_cand: Vec<ScopedSearchHitItem> = b_raw
+        .into_iter()
+        .map(|(h, fid, rp)| (h, Some(fid), rp))
+        .collect();
+    allocate_two_way_partition_hits(TwoWayPartitionAllocInput {
+        d_cand: Vec::new(),
+        b_cand,
+        d_eligible_total: Some(0),
+        b_eligible_total: Some(b_eligible_total),
+        d_executed: false,
+        b_executed: true,
+        scope_post_fetch: false,
+        quota,
+        eff_fetch,
+        terms_empty: false,
+    })
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct BoundedDocstringHit {
+    hit: DocstringSearchHit,
+    bytes: usize,
+}
+
+impl Ord for BoundedDocstringHit {
+    /// Max-heap ordering puts the WORST candidate at `.peek()` for eviction:
+    /// lowest `matched_term_count`, then lowest `matched_node_count`, then greatest `rel_path`.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .hit
+            .matched_term_count
+            .cmp(&self.hit.matched_term_count)
+            .then_with(|| other.hit.matched_node_count.cmp(&self.hit.matched_node_count))
+            .then_with(|| self.hit.rel_path.cmp(&other.hit.rel_path))
+    }
+}
+
+impl PartialOrd for BoundedDocstringHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub(crate) struct DocstringScanState {
+    limits: DocstringSearchLimits,
+    query_terms: BTreeSet<String>,
+    nodes_inspected: usize,
+    non_empty_docstrings_inspected: usize,
+    docstring_bytes_inspected: usize,
+    per_node_truncations: usize,
+    raw_matches_observed: usize,
+    matching_files_observed: usize,
+    retained_bytes: usize,
+    heap: BinaryHeap<BoundedDocstringHit>,
+    stopped_by_scan_limit: Option<DocstringLimitHit>,
+    saw_per_node_limit: Option<DocstringLimitHit>,
+}
+
+impl DocstringScanState {
+    pub(crate) fn new(limits: DocstringSearchLimits, query_terms: BTreeSet<String>) -> Self {
+        Self {
+            limits,
+            query_terms,
+            nodes_inspected: 0,
+            non_empty_docstrings_inspected: 0,
+            docstring_bytes_inspected: 0,
+            per_node_truncations: 0,
+            raw_matches_observed: 0,
+            matching_files_observed: 0,
+            retained_bytes: 0,
+            heap: BinaryHeap::new(),
+            stopped_by_scan_limit: None,
+            saw_per_node_limit: None,
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped_by_scan_limit.is_some()
+    }
+
+    fn admit_file_hit(&mut self, hit: DocstringSearchHit) -> Result<(), DocstringSearchError> {
+        self.matching_files_observed += 1;
+        let bytes = docstring_hit_estimated_bytes(&hit);
+        let item = BoundedDocstringHit { hit, bytes };
+        let cap = self.limits.max_file_candidates;
+        if cap == 0 {
+            return Ok(());
+        }
+        if self.heap.len() < cap {
+            let next = self.retained_bytes.saturating_add(item.bytes);
+            if next > self.limits.max_intermediate_retained_bytes {
+                return Err(DocstringSearchError::BudgetExceeded {
+                    resource: "max_intermediate_retained_bytes",
+                    actual: next,
+                    limit: self.limits.max_intermediate_retained_bytes,
+                });
+            }
+            self.retained_bytes = next;
+            self.heap.push(item);
+        } else if let Some(worst) = self.heap.peek() {
+            // Item is strictly better than `worst` when it sorts LESS in worst-first heap order
+            // (higher matched_term_count / matched_node_count / lexicographically smaller rel_path).
+            if item < *worst {
+                let next = self
+                    .retained_bytes
+                    .saturating_sub(worst.bytes)
+                    .saturating_add(item.bytes);
+                if next > self.limits.max_intermediate_retained_bytes {
+                    return Err(DocstringSearchError::BudgetExceeded {
+                        resource: "max_intermediate_retained_bytes",
+                        actual: next,
+                        limit: self.limits.max_intermediate_retained_bytes,
+                    });
+                }
+                let popped = self.heap.pop().expect("non-empty heap");
+                self.retained_bytes = self
+                    .retained_bytes
+                    .saturating_sub(popped.bytes)
+                    .saturating_add(item.bytes);
+                self.heap.push(item);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scan_partition<FE>(
+        &mut self,
+        archived: &ArchivedCsrGraphSnapshot,
+        excluded_fids: &[bool],
+        scope_prefix: Option<&str>,
+        partition: DocstringPartition,
+        encode_id: FE,
+    ) -> Result<(), DocstringSearchError>
+    where
+        FE: Fn(u32) -> u32,
+    {
+        if self.stopped() || self.query_terms.is_empty() || self.limits.max_file_candidates == 0 {
+            return Ok(());
+        }
+        let scope = scope_prefix.filter(|s| !s.is_empty());
+        let start_fid = if let Some(pfx) = scope {
+            archived.files.partition_point(|f| {
+                let p = archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+                p < pfx
+            })
+        } else {
+            0
+        };
+
+        for (fid, f) in archived.files.iter().enumerate().skip(start_fid) {
+            let rel_path =
+                archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+            if let Some(pfx) = scope {
+                if !rel_path.starts_with(pfx) {
+                    break;
+                }
+            }
+            if excluded_fids.get(fid).copied().unwrap_or(false) {
+                continue;
+            }
+
+            let ns = f.node_range.0.to_native();
+            let ne = f.node_range.1.to_native();
+            let mut file_matched_terms: BTreeSet<String> = BTreeSet::new();
+            let mut file_matched_nodes = 0usize;
+            let mut file_matched_symbols: Vec<DocstringMatchedSymbol> = Vec::new();
+
+            for nid in ns..ne {
+                if self.nodes_inspected >= self.limits.max_nodes_inspected {
+                    self.stopped_by_scan_limit = Some(DocstringLimitHit::MaxNodesInspected);
+                    break;
+                }
+                self.nodes_inspected += 1;
+
+                let n = &archived.nodes[nid as usize];
+                let raw_len = n.rationale_len.to_native();
+                if raw_len == 0 {
+                    continue;
+                }
+                let raw_doc = archived_arena_str(archived, n.rationale_off.to_native(), raw_len);
+                if raw_doc.is_empty() {
+                    continue;
+                }
+                let doc_slice =
+                    truncate_utf8_max_bytes(raw_doc, self.limits.max_bytes_per_node_docstring);
+                let slice_len = doc_slice.len();
+                let next_total_bytes = self.docstring_bytes_inspected.saturating_add(slice_len);
+                if (self.limits.max_docstring_bytes_inspected == 0 && slice_len > 0)
+                    || next_total_bytes > self.limits.max_docstring_bytes_inspected
+                {
+                    self.stopped_by_scan_limit =
+                        Some(DocstringLimitHit::MaxDocstringBytesInspected);
+                    break;
+                }
+
+                let per_node_byte_trunc = raw_doc.len() > self.limits.max_bytes_per_node_docstring;
+                self.non_empty_docstrings_inspected += 1;
+                self.docstring_bytes_inspected = next_total_bytes;
+
+                let mut node_terms: BTreeSet<String> = BTreeSet::new();
+                let (_, per_node_tok_trunc) = tokenize_field_streaming(
+                    doc_slice,
+                    self.limits.max_tokens_per_node_docstring,
+                    |tok| {
+                        if let Some(qt) = self.query_terms.get(tok) {
+                            node_terms.insert(qt.clone());
+                        }
+                    },
+                );
+
+                if per_node_byte_trunc {
+                    self.per_node_truncations += 1;
+                    self.saw_per_node_limit
+                        .get_or_insert(DocstringLimitHit::MaxBytesPerNodeDocstring);
+                } else if per_node_tok_trunc {
+                    self.per_node_truncations += 1;
+                    self.saw_per_node_limit
+                        .get_or_insert(DocstringLimitHit::MaxTokensPerNodeDocstring);
+                }
+
+                if !node_terms.is_empty() {
+                    if self.raw_matches_observed >= self.limits.max_raw_matches {
+                        self.stopped_by_scan_limit = Some(DocstringLimitHit::MaxRawMatches);
+                        break;
+                    }
+                    self.raw_matches_observed += 1;
+                    file_matched_nodes += 1;
+                    for t in node_terms {
+                        file_matched_terms.insert(t);
+                    }
+                    if file_matched_symbols.len() < self.limits.max_matched_symbols_per_file {
+                        let ck = archived_arena_str(
+                            archived,
+                            n.canonical_key_off.to_native(),
+                            n.canonical_key_len.to_native(),
+                        );
+                        let name = archived_arena_str(
+                            archived,
+                            n.label_off.to_native(),
+                            n.label_len.to_native(),
+                        );
+                        let kind = SymbolKey::from_canonical_string(ck)
+                            .map(|s| s.kind)
+                            .unwrap_or_else(|| "unknown".to_string());
+                        file_matched_symbols.push(DocstringMatchedSymbol {
+                            node_id: NodeId(encode_id(nid)),
+                            canonical_key: ck.to_string(),
+                            name: name.to_string(),
+                            kind,
+                            start_line: n.start_line.to_native(),
+                            end_line: n.end_line.to_native(),
+                        });
+                    }
+                }
+            }
+
+            if file_matched_nodes > 0 {
+                file_matched_symbols.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
+                let hit = DocstringSearchHit {
+                    file_id: FileId(encode_id(fid as u32)),
+                    rel_path: rel_path.to_string(),
+                    partition,
+                    matched_term_count: file_matched_terms.len(),
+                    matched_node_count: file_matched_nodes,
+                    matched_terms: file_matched_terms.into_iter().collect(),
+                    matched_symbols: file_matched_symbols,
+                };
+                self.admit_file_hit(hit)?;
+            }
+
+            if self.stopped() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finalize(self) -> Result<DocstringSearchResult, DocstringSearchError> {
+        let mut hits: Vec<DocstringSearchHit> = self.heap.into_iter().map(|b| b.hit).collect();
+        hits.sort_by(|a, b| {
+            b.matched_term_count
+                .cmp(&a.matched_term_count)
+                .then_with(|| b.matched_node_count.cmp(&a.matched_node_count))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+
+        let estimated_returned_bytes: usize =
+            hits.iter().map(docstring_hit_estimated_bytes).sum();
+        if estimated_returned_bytes > self.limits.max_returned_evidence_bytes {
+            return Err(DocstringSearchError::BudgetExceeded {
+                resource: "max_returned_evidence_bytes",
+                actual: estimated_returned_bytes,
+                limit: self.limits.max_returned_evidence_bytes,
+            });
+        }
+
+        let truncated_file_candidates = self.matching_files_observed.saturating_sub(hits.len());
+        let (status, limit_hit) = if let Some(lim) = self.stopped_by_scan_limit {
+            (DocstringScanStatus::BudgetLimited, Some(lim))
+        } else if truncated_file_candidates > 0 {
+            (
+                DocstringScanStatus::BudgetLimited,
+                Some(DocstringLimitHit::MaxFileCandidates),
+            )
+        } else if let Some(lim) = self.saw_per_node_limit {
+            (DocstringScanStatus::BudgetLimited, Some(lim))
+        } else if (self.limits.max_raw_matches > 0
+            && self.raw_matches_observed == self.limits.max_raw_matches)
+            || (self.limits.max_file_candidates > 0
+                && self.matching_files_observed == self.limits.max_file_candidates)
+        {
+            (DocstringScanStatus::PossiblySaturated, None)
+        } else {
+            (DocstringScanStatus::CompleteScan, None)
+        };
+
+        Ok(DocstringSearchResult {
+            capability_support: CapabilitySupport::Supported,
+            status,
+            hits,
+            limit_hit,
+            nodes_inspected: self.nodes_inspected,
+            non_empty_docstrings_inspected: self.non_empty_docstrings_inspected,
+            docstring_bytes_inspected: self.docstring_bytes_inspected,
+            per_node_truncations: self.per_node_truncations,
+            raw_matches_observed: self.raw_matches_observed,
+            matching_files_observed: self.matching_files_observed,
+            truncated_file_candidates,
+            estimated_returned_bytes,
+        })
+    }
+}
+
+pub(crate) fn archived_search_stored_docstrings_single_base(
+    archived: &ArchivedCsrGraphSnapshot,
+    terms: &[String],
+    scope_prefix: Option<&str>,
+    limits: &DocstringSearchLimits,
+) -> Result<DocstringSearchResult, DocstringSearchError> {
+    let query_terms = normalize_docstring_query_terms(terms, scope_prefix, limits)?;
+    if query_terms.is_empty() {
+        return Ok(DocstringSearchResult {
+            capability_support: CapabilitySupport::Supported,
+            status: DocstringScanStatus::CompleteScan,
+            hits: Vec::new(),
+            limit_hit: None,
+            nodes_inspected: 0,
+            non_empty_docstrings_inspected: 0,
+            docstring_bytes_inspected: 0,
+            per_node_truncations: 0,
+            raw_matches_observed: 0,
+            matching_files_observed: 0,
+            truncated_file_candidates: 0,
+            estimated_returned_bytes: 0,
+        });
+    }
+    if limits.max_file_candidates == 0 {
+        return Ok(DocstringSearchResult {
+            capability_support: CapabilitySupport::Supported,
+            status: DocstringScanStatus::BudgetLimited,
+            hits: Vec::new(),
+            limit_hit: Some(DocstringLimitHit::MaxFileCandidates),
+            nodes_inspected: 0,
+            non_empty_docstrings_inspected: 0,
+            docstring_bytes_inspected: 0,
+            per_node_truncations: 0,
+            raw_matches_observed: 0,
+            matching_files_observed: 0,
+            truncated_file_candidates: 0,
+            estimated_returned_bytes: 0,
+        });
+    }
+    let mut state = DocstringScanState::new(*limits, query_terms);
+    state.scan_partition(
+        archived,
+        &[],
+        scope_prefix,
+        DocstringPartition::Base,
+        |raw| raw,
+    )?;
+    state.finalize()
+}
+
 pub(crate) fn archived_file_capability(
     archived: &ArchivedCsrGraphSnapshot,
     rel_path: &str,
@@ -3274,6 +3957,28 @@ impl GraphIndexView for OwnedCsrView {
 
     fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
         archived_search_terms(self.archived(), terms, limit)
+    }
+
+    fn search_terms_partitioned(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        quota: &PartitionedSearchQuota,
+    ) -> Result<PartitionedSearchResult, PartitionedSearchError> {
+        archived_search_terms_partitioned_single_base(self.archived(), terms, scope_prefix, quota)
+    }
+
+    fn stored_docstring_capability(&self) -> CapabilitySupport {
+        CapabilitySupport::Supported
+    }
+
+    fn search_stored_docstrings(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        limits: &DocstringSearchLimits,
+    ) -> Result<DocstringSearchResult, DocstringSearchError> {
+        archived_search_stored_docstrings_single_base(self.archived(), terms, scope_prefix, limits)
     }
 
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {

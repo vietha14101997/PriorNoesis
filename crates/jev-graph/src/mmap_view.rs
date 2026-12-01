@@ -5,14 +5,17 @@ use crate::csr::{
     archived_incoming_edges, archived_lookup_symbol, archived_lookup_symbols_by_name,
     archived_lookup_symbols_by_prefix, archived_node_ast_fp, archived_node_by_id,
     archived_node_community_id, archived_outgoing_compact_edges, archived_outgoing_edges,
-    archived_representative_symbol_in_file, archived_search_terms, archived_source_revision,
+    archived_representative_symbol_in_file, archived_search_stored_docstrings_single_base,
+    archived_search_terms, archived_search_terms_partitioned_single_base, archived_source_revision,
     archived_symbols_in_file, archived_unresolved_items_in_file, decode_preamble,
     validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
 use crate::{
+    CapabilitySupport, DocstringSearchError, DocstringSearchLimits, DocstringSearchResult,
     FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef,
-    GraphViewCapabilities, NodeAstFp, SearchHit,
+    GraphViewCapabilities, NodeAstFp, PartitionedSearchError, PartitionedSearchQuota,
+    PartitionedSearchResult, SearchHit,
 };
 #[cfg(any(
     test,
@@ -501,6 +504,28 @@ impl GraphIndexView for MmapCsrView {
 
     fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
         archived_search_terms(self.archived(), terms, limit)
+    }
+
+    fn search_terms_partitioned(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        quota: &PartitionedSearchQuota,
+    ) -> Result<PartitionedSearchResult, PartitionedSearchError> {
+        archived_search_terms_partitioned_single_base(self.archived(), terms, scope_prefix, quota)
+    }
+
+    fn stored_docstring_capability(&self) -> CapabilitySupport {
+        CapabilitySupport::Supported
+    }
+
+    fn search_stored_docstrings(
+        &self,
+        terms: &[String],
+        scope_prefix: Option<&str>,
+        limits: &DocstringSearchLimits,
+    ) -> Result<DocstringSearchResult, DocstringSearchError> {
+        archived_search_stored_docstrings_single_base(self.archived(), terms, scope_prefix, limits)
     }
 
     fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {
