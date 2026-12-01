@@ -664,7 +664,7 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
 
         if next_n >= cur_n {
             cur_part = vec![0; cur_n];
-            for (cid, members) in ref_sorted.iter().enumerate() {
+            for (cid, members) in p1_sorted.iter().enumerate() {
                 for &u in members {
                     cur_part[u] = cid;
                 }
