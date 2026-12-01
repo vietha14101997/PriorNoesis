@@ -68,7 +68,7 @@ fn plant_csr(ws: &Path, layout: &GraphWorktreeLayout, ca: &CommunityAssignment, 
 
 #[test]
 fn d3_compat_01_v6_csr_fast_exit_rejected_v7_recomputed_and_reused() {
-    assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 7);
+    assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 8);
     assert_eq!(IR_CODEC_VERSION, 2);
     let (s, m) = fixture();
     let cfg = LeidenConfig::default();
@@ -105,7 +105,7 @@ fn d3_compat_01_v6_csr_fast_exit_rejected_v7_recomputed_and_reused() {
     match &r1.outcome {
         PublishOutcome::Published { generation_id, manifest } => {
             assert_eq!(*generation_id, 2);
-            assert_eq!(manifest.builder_semantics_ver, 7);
+            assert_eq!(manifest.builder_semantics_ver, 8);
         }
         other => panic!("pre-D3 v6 CSR must not be reused: {other:?}"),
     }
@@ -116,7 +116,7 @@ fn d3_compat_01_v6_csr_fast_exit_rejected_v7_recomputed_and_reused() {
     match &r2.outcome {
         PublishOutcome::ReusedExisting { generation_id, manifest } => {
             assert_eq!(*generation_id, 2);
-            assert_eq!(manifest.builder_semantics_ver, 7);
+            assert_eq!(manifest.builder_semantics_ver, 8);
         }
         other => panic!("unchanged-source v7 publication must be reused: {other:?}"),
     }
@@ -222,7 +222,7 @@ fn d3_compat_02_v6_ir_and_community_cache_cannot_survive() {
     match &r.outcome {
         PublishOutcome::Published { generation_id, manifest } => {
             assert_eq!(*generation_id, 2);
-            assert_eq!(manifest.builder_semantics_ver, 7);
+            assert_eq!(manifest.builder_semantics_ver, 8);
         }
         other => panic!("v6 manifest must not fast-exit: {other:?}"),
     }
@@ -233,7 +233,7 @@ fn d3_compat_02_v6_ir_and_community_cache_cannot_survive() {
     let v7 = detect_communities(cold.graph(), &cfg).unwrap();
     assert_ne!(v7.node_communities_vec, stale.node_communities_vec);
     assert_csr_matches(&layout, &v7);
-    assert_eq!(query_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"), 7);
+    assert_eq!(query_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"), 8);
     assert!(layout.snapshot_path(1).exists(), "prior generation preserved (keep_recent=2)");
 
     let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &opts).unwrap();

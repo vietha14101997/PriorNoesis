@@ -177,8 +177,15 @@ fn p2a4_t02_t28_complete_csr_projection_fidelity_corpora_and_search() {
         2
     );
 
-    // Empty search_terms in Phase 2A.4 returns Vec::new()
-    assert!(view.search_terms(&["helper".to_string()], 5).is_empty());
+    // Phase 3-L0: search_terms returns exact BM25/IDF hit for "helper" on callee.py
+    let helper_hits = view.search_terms(&["helper".to_string()], 5);
+    assert_eq!(helper_hits.len(), 1);
+    assert_eq!(
+        helper_hits[0].node_id,
+        view.lookup_symbol("callee.py::<module>#module").unwrap().id
+    );
+    let expected_helper_score = ((45_426.0_f64 / 65_536.0_f64) * (3_604.0_f64 / 4_095.0_f64)) as f32;
+    assert_eq!(helper_hits[0].score.to_bits(), expected_helper_score.to_bits());
 
     // 2. Real external corpus (jev-suite-installer/scripts) if present or required
     // Phase 2B.4 Option A adjudication: preserve the historical Python-only CSR vs

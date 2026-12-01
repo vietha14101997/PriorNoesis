@@ -13,8 +13,16 @@ pub const JEVIDX_MAGIC: [u8; 8] = *b"JEVIDX02";
 pub const JEVIDX_FORMAT_VERSION: u32 = 2;
 pub const PREAMBLE_SIZE: usize = 128;
 pub const MAX_POSTING_SCORE_Q16: u16 = 65_520;
-pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 7;
+pub const CURRENT_BUILDER_SEMANTICS_VER: u32 = 8;
 pub const MAX_SNAPSHOT_BYTES: u64 = (u32::MAX as u64) + 128 * 1024 * 1024;
+pub const MAX_TERM_IDF_Q16: u32 = 1_427_062;
+pub const MIN_INDEX_TERM_BYTES: usize = 2;
+pub const MAX_INDEX_TERM_BYTES: usize = 64;
+/// Logical allocation budget for inverted-index construction (NOT a hard RSS ceiling).
+/// Owner-adjustable.
+pub const MAX_INDEX_BUILD_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_INDEX_TOKENS_TOTAL: u64 = 1u64 << 40;
+pub const MAX_DOC_TOKENS: u32 = u32::MAX;
 pub const PHASE_2A4_ABI_SCHEMA_VER_1: u32 = 1 << 8;
 
 const ABI_LITTLE_ENDIAN: u32 = 0;
@@ -445,6 +453,8 @@ pub enum CsrBuildError {
     MissingNodeKey(String),
     #[error("invalid community assignment: {0}")]
     InvalidCommunityAssignment(String),
+    #[error("certified IDF rounding undecided for n={n}, df={df}")]
+    IdfRoundingUndecided { n: u32, df: u32 },
     #[error("rkyv serialization failed: {0}")]
     SerializationFailed(String),
 }
@@ -627,11 +637,796 @@ pub fn compile_graph_ir_to_csr(
     compile_graph_ir_to_csr_with_communities(ir, meta, None)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexBuildLimits {
+    pub max_doc_tokens: u32,
+    pub max_total_tokens: u64,
+    pub max_vocab: u64,
+    pub max_postings: u64,
+    pub max_index_build_bytes: u64,
+}
+
+impl Default for IndexBuildLimits {
+    fn default() -> Self {
+        Self {
+            max_doc_tokens: MAX_DOC_TOKENS,
+            max_total_tokens: MAX_INDEX_TOKENS_TOTAL,
+            max_vocab: (u32::MAX as u64) - 1,
+            max_postings: u32::MAX as u64,
+            max_index_build_bytes: MAX_INDEX_BUILD_BYTES,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INDEX_BUILD_LIMITS: std::cell::Cell<Option<IndexBuildLimits>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn current_index_build_limits() -> IndexBuildLimits {
+    #[cfg(test)]
+    {
+        TEST_INDEX_BUILD_LIMITS.with(|cell| cell.get()).unwrap_or_default()
+    }
+    #[cfg(not(test))]
+    {
+        IndexBuildLimits::default()
+    }
+}
+
+const ATANH_K_192: u64 = 66;
+const ATANH_K_512: u64 = 166;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fixed<const N: usize> {
+    limbs: [u64; N],
+}
+
+impl<const N: usize> Fixed<N> {
+    const ZERO: Self = Self { limbs: [0u64; N] };
+
+    fn from_u64(v: u64) -> Self {
+        let mut out = Self::ZERO;
+        out.limbs[N - 1] = v;
+        out
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let mut out = Self::ZERO;
+        let mut carry: u128 = 0;
+        for i in 0..N {
+            let sum = (self.limbs[i] as u128) + (other.limbs[i] as u128) + carry;
+            out.limbs[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        assert!(carry == 0, "Fixed::add overflow");
+        out
+    }
+
+    fn add_ulp(&self) -> Self {
+        let mut out = *self;
+        let mut carry: u128 = 1;
+        for limb in &mut out.limbs {
+            let sum = (*limb as u128) + carry;
+            *limb = sum as u64;
+            carry = sum >> 64;
+            if carry == 0 {
+                break;
+            }
+        }
+        assert!(carry == 0, "Fixed::add_ulp overflow");
+        out
+    }
+
+    fn mul_u64(&self, k: u64) -> Self {
+        let mut out = Self::ZERO;
+        let mut carry: u128 = 0;
+        let k128 = k as u128;
+        for i in 0..N {
+            let prod = (self.limbs[i] as u128) * k128 + carry;
+            out.limbs[i] = prod as u64;
+            carry = prod >> 64;
+        }
+        assert!(carry == 0, "Fixed::mul_u64 overflow");
+        out
+    }
+
+    fn div_u64_rem(&self, d: u64) -> (Self, u128) {
+        assert!(d > 0, "Fixed::div_u64_rem division by zero");
+        let mut out = Self::ZERO;
+        let mut rem: u128 = 0;
+        let d128 = d as u128;
+        for i in (0..N).rev() {
+            let cur = (rem << 64) | (self.limbs[i] as u128);
+            let q = cur / d128;
+            rem = cur % d128;
+            out.limbs[i] = u64::try_from(q).expect("Fixed::div_u64_rem top limb overflow");
+        }
+        (out, rem)
+    }
+
+    fn div_u64_floor(&self, d: u64) -> Self {
+        self.div_u64_rem(d).0
+    }
+
+    fn div_u64_ceil(&self, d: u64) -> Self {
+        let (q, rem) = self.div_u64_rem(d);
+        if rem != 0 {
+            q.add_ulp()
+        } else {
+            q
+        }
+    }
+}
+
+fn atanh2_enclosure<const N: usize>(a: u64, b: u64, k_terms: u64) -> (Fixed<N>, Fixed<N>) {
+    assert!(a < b && b > 0);
+    if a == 0 {
+        return (Fixed::ZERO, Fixed::ZERO);
+    }
+    let two_a = a.checked_mul(2).expect("atanh2_enclosure 2*a overflow");
+    let mut t_lo = Fixed::<N>::from_u64(two_a).div_u64_floor(b);
+    let mut t_hi = Fixed::<N>::from_u64(two_a).div_u64_ceil(b);
+    let mut sum_lo = Fixed::<N>::ZERO;
+    let mut sum_hi = Fixed::<N>::ZERO;
+
+    for k in 0..k_terms {
+        let denom = 2 * k + 1;
+        sum_lo = sum_lo.add(&t_lo.div_u64_floor(denom));
+        sum_hi = sum_hi.add(&t_hi.div_u64_ceil(denom));
+        t_lo = t_lo
+            .mul_u64(a)
+            .div_u64_floor(b)
+            .mul_u64(a)
+            .div_u64_floor(b);
+        t_hi = t_hi
+            .mul_u64(a)
+            .div_u64_ceil(b)
+            .mul_u64(a)
+            .div_u64_ceil(b);
+    }
+
+    // Explicit series remainder upper bound: R_K <= t_K / ((2K + 1) * (1 - u^2))
+    // where u = a / b, so 1 / (1 - u^2) = (b / (b - a)) * (b / (b + a)).
+    let r1 = t_hi.mul_u64(b).div_u64_ceil(b - a);
+    let r2 = r1.mul_u64(b).div_u64_ceil(b + a);
+    let rem_hi = r2.div_u64_ceil(2 * k_terms + 1);
+    sum_hi = sum_hi.add(&rem_hi);
+    (sum_lo, sum_hi)
+}
+
+fn ln_rational_enclosure<const N: usize>(
+    num: u64,
+    den: u64,
+    k_terms: u64,
+    ln2: &(Fixed<N>, Fixed<N>),
+) -> (Fixed<N>, Fixed<N>) {
+    assert!(den > 0 && num > den);
+    let mut m = 0u64;
+    let mut scaled_den = den;
+    while scaled_den <= num / 2 {
+        scaled_den <<= 1;
+        m += 1;
+    }
+    let a = num - scaled_den;
+    let b = num + scaled_den;
+    let (alo, ahi) = atanh2_enclosure::<N>(a, b, k_terms);
+    (alo.add(&ln2.0.mul_u64(m)), ahi.add(&ln2.1.mul_u64(m)))
+}
+
+fn round_half_up_q16<const N: usize>(x: &Fixed<N>) -> u64 {
+    // Scaled by 2^64 in the top two limbs; any residual fraction in limbs[..N-2] is in [0, 1)
+    // and cannot change floor((M + eps) / 2^48) when M is an integer.
+    let scaled = ((x.limbs[N - 1] as u128) << 64) | (x.limbs[N - 2] as u128);
+    ((scaled + (1u128 << 47)) >> 48) as u64
+}
+
+fn decide_idf_from_enclosures<const N1: usize, const N2: usize>(
+    n: u32,
+    df: u32,
+    p192: (Fixed<N1>, Fixed<N1>),
+    p512: impl FnOnce() -> (Fixed<N2>, Fixed<N2>),
+) -> Result<(u32, u16), CsrBuildError> {
+    let a = round_half_up_q16(&p192.0);
+    let b = round_half_up_q16(&p192.1);
+    if a == b {
+        let q = u32::try_from(a)
+            .map_err(|_| limit_err("term_idf_q16", a, u64::from(MAX_TERM_IDF_Q16)))?;
+        if q > MAX_TERM_IDF_Q16 {
+            return Err(limit_err(
+                "term_idf_q16",
+                u64::from(q),
+                u64::from(MAX_TERM_IDF_Q16),
+            ));
+        }
+        return Ok((q, 192));
+    }
+
+    let e512 = p512();
+    let a2 = round_half_up_q16(&e512.0);
+    let b2 = round_half_up_q16(&e512.1);
+    if a2 == b2 {
+        let q = u32::try_from(a2)
+            .map_err(|_| limit_err("term_idf_q16", a2, u64::from(MAX_TERM_IDF_Q16)))?;
+        if q > MAX_TERM_IDF_Q16 {
+            return Err(limit_err(
+                "term_idf_q16",
+                u64::from(q),
+                u64::from(MAX_TERM_IDF_Q16),
+            ));
+        }
+        return Ok((q, 512));
+    }
+
+    Err(CsrBuildError::IdfRoundingUndecided { n, df })
+}
+
+fn compute_idf_q16_with_ln2(
+    n: u32,
+    df: u32,
+    ln2_192: &(Fixed<4>, Fixed<4>),
+) -> Result<(u32, u16), CsrBuildError> {
+    if df == 0 || df > n {
+        return Err(limit_err("idf_df", u64::from(df), u64::from(n)));
+    }
+    let num = 2u64 * u64::from(n) + 2;
+    let den = 2u64 * u64::from(df) + 1;
+    let p192 = ln_rational_enclosure::<4>(num, den, ATANH_K_192, ln2_192);
+    decide_idf_from_enclosures(n, df, p192, || {
+        let ln2_512 = atanh2_enclosure::<9>(1, 3, ATANH_K_512);
+        ln_rational_enclosure::<9>(num, den, ATANH_K_512, &ln2_512)
+    })
+}
+
+fn compute_posting_score_q16_u128(
+    n: u128,
+    t_total: u128,
+    dl: u128,
+    tf: u128,
+) -> Result<u16, CsrBuildError> {
+    let t_tf = t_total
+        .checked_mul(tf)
+        .ok_or_else(|| limit_err("posting_score_t_tf", u64::MAX, u64::MAX))?;
+    let dl_n = dl
+        .checked_mul(n)
+        .ok_or_else(|| limit_err("posting_score_dl_n", u64::MAX, u64::MAX))?;
+    let term1 = t_tf
+        .checked_mul(10)
+        .ok_or_else(|| limit_err("posting_score_den", u64::MAX, u64::MAX))?;
+    let term2 = t_total
+        .checked_mul(3)
+        .ok_or_else(|| limit_err("posting_score_den", u64::MAX, u64::MAX))?;
+    let term3 = dl_n
+        .checked_mul(9)
+        .ok_or_else(|| limit_err("posting_score_den", u64::MAX, u64::MAX))?;
+    let den = term1
+        .checked_add(term2)
+        .and_then(|v| v.checked_add(term3))
+        .ok_or_else(|| limit_err("posting_score_den", u64::MAX, u64::MAX))?;
+    if den == 0 {
+        return Err(limit_err("posting_score_den", 0, 1));
+    }
+    let num_scaled = t_tf
+        .checked_mul(180_180)
+        .and_then(|v| v.checked_add(den))
+        .ok_or_else(|| limit_err("posting_score_num", u64::MAX, u64::MAX))?;
+    let two_den = den
+        .checked_mul(2)
+        .ok_or_else(|| limit_err("posting_score_two_den", u64::MAX, u64::MAX))?;
+    let q = num_scaled / two_den;
+    if q > u128::from(MAX_POSTING_SCORE_Q16) {
+        return Err(limit_err(
+            "posting_score_q16",
+            u64::try_from(q).unwrap_or(u64::MAX),
+            u64::from(MAX_POSTING_SCORE_Q16),
+        ));
+    }
+    Ok(q as u16)
+}
+
+fn compute_posting_score_q16(
+    n: u32,
+    t_total: u64,
+    dl: u32,
+    tf: u32,
+) -> Result<u16, CsrBuildError> {
+    compute_posting_score_q16_u128(
+        u128::from(n),
+        u128::from(t_total),
+        u128::from(dl),
+        u128::from(tf),
+    )
+}
+
+fn emit_folded_if_in_bounds(
+    slice: &str,
+    emit: &mut impl FnMut(&str) -> Result<(), CsrBuildError>,
+) -> Result<(), CsrBuildError> {
+    if !(MIN_INDEX_TERM_BYTES..=MAX_INDEX_TERM_BYTES).contains(&slice.len()) {
+        return Ok(());
+    }
+    let mut buf = [0u8; MAX_INDEX_TERM_BYTES];
+    for (idx, &b) in slice.as_bytes().iter().enumerate() {
+        buf[idx] = b.to_ascii_lowercase();
+    }
+    let folded = std::str::from_utf8(&buf[..slice.len()])
+        .expect("ASCII lowercasing preserves UTF-8 validity and byte length");
+    emit(folded)
+}
+
+fn tokenize_field(
+    s: &str,
+    mut emit: impl FnMut(&str) -> Result<(), CsrBuildError>,
+) -> Result<(), CsrBuildError> {
+    let mut chars_in_run: Vec<(usize, char)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+
+    let flush_run = |run: &str,
+                     chars: &[(usize, char)],
+                     emit: &mut dyn FnMut(&str) -> Result<(), CsrBuildError>|
+     -> Result<(), CsrBuildError> {
+        if chars.is_empty() {
+            return Ok(());
+        }
+        let mut part_start_rel = 0usize;
+        let mut part_count = 0usize;
+        let base_off = chars[0].0;
+        for i in 1..chars.len() {
+            let cur = chars[i].1;
+            let prev = chars[i - 1].1;
+            let next_is_lower = chars.get(i + 1).is_some_and(|(_, c)| c.is_ascii_lowercase());
+            let should_break = cur.is_ascii_uppercase()
+                && (prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_is_lower));
+            if should_break {
+                let break_rel = chars[i].0 - base_off;
+                let part = &run[part_start_rel..break_rel];
+                emit_folded_if_in_bounds(part, &mut |t| emit(t))?;
+                part_start_rel = break_rel;
+                part_count += 1;
+            }
+        }
+        let last_part = &run[part_start_rel..];
+        emit_folded_if_in_bounds(last_part, &mut |t| emit(t))?;
+        part_count += 1;
+        if part_count > 1 {
+            emit_folded_if_in_bounds(run, &mut |t| emit(t))?;
+        }
+        Ok(())
+    };
+
+    for (idx, ch) in s.char_indices() {
+        if ch.is_alphanumeric() {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+            chars_in_run.push((idx, ch));
+        } else if let Some(start) = run_start.take() {
+            flush_run(&s[start..idx], &chars_in_run, &mut emit)?;
+            chars_in_run.clear();
+        }
+    }
+    if let Some(start) = run_start {
+        flush_run(&s[start..], &chars_in_run, &mut emit)?;
+    }
+    Ok(())
+}
+
+fn file_has_valid_module_node(
+    rel_path: &str,
+    file_nodes: Option<&Vec<&crate::ir::IrNode>>,
+) -> bool {
+    let Some(nodes) = file_nodes else {
+        return false;
+    };
+    let expected_module_ck = format!("{rel_path}::<module>#module");
+    let mut mod_count = 0usize;
+    for node in nodes {
+        if node.identity_kind == NodeIdentityKind::Module {
+            if node.kind != "module"
+                || node.name != "<module>"
+                || node.canonical_key != expected_module_ck
+            {
+                return false;
+            }
+            mod_count += 1;
+        }
+    }
+    mod_count == 1
+}
+
+/// Conservative logical allocation budget estimate for inverted-index build.
+/// Note (RC1/RC3): this is a logical allocation budget (not a hard RSS ceiling);
+/// `BTreeMap` allocation failures are infallible and not claimed recoverable, and
+/// `Vec::try_reserve` / `try_reserve_exact` cover only the vectors they are applied to.
+#[allow(clippy::too_many_arguments)]
+fn estimate_index_build_bytes(
+    file_count: u64,
+    doc_unique_terms: u64,
+    doc_term_bytes: u64,
+    vocab_count: u64,
+    vocab_bytes: u64,
+    posting_count: u64,
+    posting_cap_total: u64,
+    arena_growth_bytes: u64,
+) -> Option<u64> {
+    let dl_bytes = file_count.checked_mul(std::mem::size_of::<u32>() as u64)?;
+    let doc_map_bytes = doc_unique_terms
+        .checked_mul(64)?
+        .checked_add(doc_term_bytes)?;
+    let global_terms_bytes = vocab_count.checked_mul(64)?.checked_add(vocab_bytes)?;
+    let posting_vec_bytes = posting_cap_total
+        .max(posting_count)
+        .checked_mul(std::mem::size_of::<(u32, u32)>() as u64)?;
+    let per_term_output_size = (std::mem::size_of::<(u32, u16)>()
+        + std::mem::size_of::<u32>()
+        + std::mem::size_of::<u32>()) as u64;
+    let output_term_bytes = vocab_count
+        .checked_mul(per_term_output_size)?
+        .checked_add(std::mem::size_of::<u32>() as u64)?;
+    let per_posting_output_size =
+        (std::mem::size_of::<u32>() + std::mem::size_of::<u16>()) as u64;
+    let output_posting_bytes = posting_count.checked_mul(per_posting_output_size)?;
+    dl_bytes
+        .checked_add(doc_map_bytes)?
+        .checked_add(global_terms_bytes)?
+        .checked_add(posting_vec_bytes)?
+        .checked_add(output_term_bytes)?
+        .checked_add(output_posting_bytes)?
+        .checked_add(arena_growth_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_index_budget(
+    limits: IndexBuildLimits,
+    file_count: u64,
+    doc_unique_terms: u64,
+    doc_term_bytes: u64,
+    vocab_count: u64,
+    vocab_bytes: u64,
+    posting_count: u64,
+    posting_cap_total: u64,
+    arena_growth_bytes: u64,
+) -> Result<(), CsrBuildError> {
+    let est = estimate_index_build_bytes(
+        file_count,
+        doc_unique_terms,
+        doc_term_bytes,
+        vocab_count,
+        vocab_bytes,
+        posting_count,
+        posting_cap_total,
+        arena_growth_bytes,
+    )
+    .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
+    if est > limits.max_index_build_bytes {
+        return Err(limit_err(
+            "index_build_bytes",
+            est,
+            limits.max_index_build_bytes,
+        ));
+    }
+    Ok(())
+}
+
+type BuiltInvertedIndex = (
+    Vec<(u32, u16)>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u16>,
+);
+
+fn build_inverted_index(
+    ir: &GraphIr,
+    nodes_by_file: &BTreeMap<&str, Vec<&crate::ir::IrNode>>,
+    string_arena: &mut Vec<u8>,
+    limits: IndexBuildLimits,
+) -> Result<BuiltInvertedIndex, CsrBuildError> {
+    if ir.files.is_empty() {
+        return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
+    }
+
+    let file_count = ir.files.len() as u64;
+    check_index_budget(limits, file_count, 0, 0, 0, 0, 0, 0, 0)?;
+
+    let mut dl_by_fid: Vec<u32> = Vec::new();
+    dl_by_fid
+        .try_reserve_exact(ir.files.len())
+        .map_err(|_| limit_err("index_build_bytes", file_count * 4, limits.max_index_build_bytes))?;
+    dl_by_fid.resize(ir.files.len(), 0);
+
+    let mut global_terms: BTreeMap<Box<str>, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut doc_count: u32 = 0;
+    let mut t_total: u64 = 0;
+    let mut vocab_count: u64 = 0;
+    let mut vocab_bytes: u64 = 0;
+    let mut posting_count: u64 = 0;
+    let mut posting_cap_total: u64 = 0;
+
+    for (file_idx, (rel_path, _)) in ir.files.iter().enumerate() {
+        let fid = checked_u32(file_idx, "files")?;
+        let file_nodes = nodes_by_file.get(rel_path.as_str());
+        if !file_has_valid_module_node(rel_path, file_nodes) {
+            continue;
+        }
+        doc_count = doc_count
+            .checked_add(1)
+            .ok_or_else(|| limit_err("documents", u64::from(doc_count) + 1, u64::from(u32::MAX)))?;
+
+        let mut doc_tf: BTreeMap<Box<str>, u32> = BTreeMap::new();
+        let mut doc_dl: u32 = 0;
+        let mut doc_unique_terms: u64 = 0;
+        let mut doc_term_bytes: u64 = 0;
+
+        {
+            let mut record_token = |tok: &str| -> Result<(), CsrBuildError> {
+                if doc_dl >= limits.max_doc_tokens {
+                    return Err(limit_err(
+                        "doc_tokens",
+                        u64::from(doc_dl) + 1,
+                        u64::from(limits.max_doc_tokens),
+                    ));
+                }
+                if t_total >= limits.max_total_tokens {
+                    return Err(limit_err(
+                        "total_tokens",
+                        t_total + 1,
+                        limits.max_total_tokens,
+                    ));
+                }
+                if let Some(cnt) = doc_tf.get_mut(tok) {
+                    *cnt = cnt.checked_add(1).ok_or_else(|| {
+                        limit_err("doc_tokens", u64::from(*cnt) + 1, u64::from(u32::MAX))
+                    })?;
+                } else {
+                    let next_du = doc_unique_terms + 1;
+                    let next_db = doc_term_bytes
+                        .checked_add(tok.len() as u64)
+                        .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
+                    check_index_budget(
+                        limits,
+                        file_count,
+                        next_du,
+                        next_db,
+                        vocab_count,
+                        vocab_bytes,
+                        posting_count,
+                        posting_cap_total,
+                        vocab_bytes,
+                    )?;
+                    doc_tf.insert(Box::<str>::from(tok), 1);
+                    doc_unique_terms = next_du;
+                    doc_term_bytes = next_db;
+                }
+                doc_dl += 1;
+                t_total += 1;
+                Ok(())
+            };
+
+            tokenize_field(rel_path, &mut record_token)?;
+            if let Some(nodes) = file_nodes {
+                for ir_node in nodes {
+                    if ir_node.identity_kind == NodeIdentityKind::Module {
+                        continue;
+                    }
+                    tokenize_field(&ir_node.name, &mut record_token)?;
+                    if let Some(ref container) = ir_node.container {
+                        tokenize_field(container, &mut record_token)?;
+                    }
+                }
+            }
+        }
+
+        dl_by_fid[file_idx] = doc_dl;
+
+        for (term, tf) in doc_tf {
+            if posting_count >= limits.max_postings {
+                return Err(limit_err("postings", posting_count + 1, limits.max_postings));
+            }
+            if let Some(postings) = global_terms.get_mut(term.as_ref()) {
+                let old_cap = postings.capacity() as u64;
+                let len = postings.len() as u64;
+                let prospective_cap_total = if len == old_cap {
+                    let grow_to = old_cap.max(4).max(old_cap.saturating_mul(2));
+                    posting_cap_total
+                        .saturating_sub(old_cap)
+                        .saturating_add(grow_to)
+                } else {
+                    posting_cap_total
+                };
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    vocab_count,
+                    vocab_bytes,
+                    posting_count + 1,
+                    prospective_cap_total,
+                    vocab_bytes,
+                )?;
+                if len == old_cap {
+                    postings
+                        .try_reserve(1)
+                        .map_err(|_| limit_err("index_build_bytes", prospective_cap_total, limits.max_index_build_bytes))?;
+                }
+                postings.push((fid, tf));
+                let new_cap = postings.capacity() as u64;
+                posting_cap_total = posting_cap_total
+                    .saturating_sub(old_cap)
+                    .saturating_add(new_cap);
+                posting_count += 1;
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    vocab_count,
+                    vocab_bytes,
+                    posting_count,
+                    posting_cap_total,
+                    vocab_bytes,
+                )?;
+            } else {
+                if vocab_count >= limits.max_vocab {
+                    return Err(limit_err("vocab", vocab_count + 1, limits.max_vocab));
+                }
+                let next_v = vocab_count + 1;
+                let next_vb = vocab_bytes
+                    .checked_add(term.len() as u64)
+                    .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
+                let next_p = posting_count + 1;
+                let prospective_cap_total = posting_cap_total
+                    .checked_add(4)
+                    .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    next_v,
+                    next_vb,
+                    next_p,
+                    prospective_cap_total,
+                    next_vb,
+                )?;
+                let mut postings: Vec<(u32, u32)> = Vec::new();
+                postings
+                    .try_reserve(1)
+                    .map_err(|_| limit_err("index_build_bytes", prospective_cap_total, limits.max_index_build_bytes))?;
+                postings.push((fid, tf));
+                let new_cap = postings.capacity() as u64;
+                global_terms.insert(term, postings);
+                vocab_count = next_v;
+                vocab_bytes = next_vb;
+                posting_count = next_p;
+                posting_cap_total = posting_cap_total.saturating_add(new_cap);
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    vocab_count,
+                    vocab_bytes,
+                    posting_count,
+                    posting_cap_total,
+                    vocab_bytes,
+                )?;
+            }
+        }
+    }
+
+    if t_total == 0 || global_terms.is_empty() {
+        return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
+    }
+
+    // Check output allocation + string_arena growth before reserving output vectors.
+    check_index_budget(
+        limits,
+        file_count,
+        0,
+        0,
+        vocab_count,
+        vocab_bytes,
+        posting_count,
+        posting_cap_total,
+        vocab_bytes,
+    )?;
+
+    let arena_end = (string_arena.len() as u64)
+        .checked_add(vocab_bytes)
+        .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
+    if arena_end > u64::from(u32::MAX) {
+        return Err(limit_err("string_arena", arena_end, u64::from(u32::MAX)));
+    }
+
+    let v_usize = usize::try_from(vocab_count)
+        .map_err(|_| limit_err("vocab", vocab_count, u64::from(u32::MAX)))?;
+    let p_usize = usize::try_from(posting_count)
+        .map_err(|_| limit_err("postings", posting_count, u64::from(u32::MAX)))?;
+    let offsets_usize = v_usize
+        .checked_add(1)
+        .ok_or_else(|| limit_err("posting_offsets", vocab_count + 1, u64::from(u32::MAX)))?;
+    let vb_usize = usize::try_from(vocab_bytes)
+        .map_err(|_| limit_err("string_arena", vocab_bytes, u64::from(u32::MAX)))?;
+
+    let mut terms: Vec<(u32, u16)> = Vec::new();
+    let mut term_idf_q16: Vec<u32> = Vec::new();
+    let mut posting_offsets: Vec<u32> = Vec::new();
+    let mut posting_file_ids: Vec<u32> = Vec::new();
+    let mut posting_scores_q16: Vec<u16> = Vec::new();
+
+    terms
+        .try_reserve_exact(v_usize)
+        .map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
+    term_idf_q16
+        .try_reserve_exact(v_usize)
+        .map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
+    posting_offsets
+        .try_reserve_exact(offsets_usize)
+        .map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
+    posting_file_ids
+        .try_reserve_exact(p_usize)
+        .map_err(|_| limit_err("index_build_bytes", posting_count, limits.max_index_build_bytes))?;
+    posting_scores_q16
+        .try_reserve_exact(p_usize)
+        .map_err(|_| limit_err("index_build_bytes", posting_count, limits.max_index_build_bytes))?;
+    string_arena
+        .try_reserve_exact(vb_usize)
+        .map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
+
+    let ln2_192 = atanh2_enclosure::<4>(1, 3, ATANH_K_192);
+    let mut cur_offset: u32 = 0;
+    posting_offsets.push(0);
+
+    for (term, postings) in global_terms {
+        let df = checked_u32(postings.len(), "postings")?;
+        let (term_off, term_len) = append_string_checked(string_arena, &term, "term")?;
+        let (idf_q16, _) = compute_idf_q16_with_ln2(doc_count, df, &ln2_192)?;
+        terms.push((term_off, term_len));
+        term_idf_q16.push(idf_q16);
+
+        for (fid, tf) in postings {
+            let dl = dl_by_fid[fid as usize];
+            let q = compute_posting_score_q16(doc_count, t_total, dl, tf)?;
+            posting_file_ids.push(fid);
+            posting_scores_q16.push(q);
+            cur_offset = cur_offset
+                .checked_add(1)
+                .ok_or_else(|| limit_err("postings", u64::from(cur_offset) + 1, u64::from(u32::MAX)))?;
+        }
+        posting_offsets.push(cur_offset);
+    }
+
+    Ok((
+        terms,
+        term_idf_q16,
+        posting_offsets,
+        posting_file_ids,
+        posting_scores_q16,
+    ))
+}
+
 /// Compile a validated `GraphIr` into a deterministic `CsrGraphSnapshot` with optional Leiden communities.
 pub fn compile_graph_ir_to_csr_with_communities(
     ir: &GraphIr,
     meta: CsrHeaderMetadata,
     communities: Option<&crate::leiden::CommunityAssignment>,
+) -> Result<CsrGraphSnapshot, CsrBuildError> {
+    compile_graph_ir_to_csr_with_communities_and_limits(
+        ir,
+        meta,
+        communities,
+        current_index_build_limits(),
+    )
+}
+
+pub(crate) fn compile_graph_ir_to_csr_with_communities_and_limits(
+    ir: &GraphIr,
+    meta: CsrHeaderMetadata,
+    communities: Option<&crate::leiden::CommunityAssignment>,
+    index_limits: IndexBuildLimits,
 ) -> Result<CsrGraphSnapshot, CsrBuildError> {
     ir.validate_invariants()?;
     if !matches!(meta.git_oid_len, 0 | 20 | 32)
@@ -1003,6 +1798,9 @@ pub fn compile_graph_ir_to_csr_with_communities(
         in_offsets.push(cur_in);
     }
 
+    let (terms, term_idf_q16, posting_offsets, posting_file_ids, posting_scores_q16) =
+        build_inverted_index(ir, &nodes_by_file, &mut string_arena, index_limits)?;
+
     let ast_coverage_bps = if files.is_empty() {
         0
     } else {
@@ -1033,11 +1831,11 @@ pub fn compile_graph_ir_to_csr_with_communities(
         out_edges,
         in_offsets,
         in_edges,
-        terms: Vec::new(),
-        term_idf_q16: Vec::new(),
-        posting_offsets: vec![0],
-        posting_file_ids: Vec::new(),
-        posting_scores_q16: Vec::new(),
+        terms,
+        term_idf_q16,
+        posting_offsets,
+        posting_file_ids,
+        posting_scores_q16,
         community_names,
     })
 }
@@ -1163,6 +1961,10 @@ pub fn serialize_framed_snapshot(
 
     let payload_bytes = rkyv::to_bytes::<rancor::Error>(&payload_snap)
         .map_err(|e| CsrBuildError::SerializationFailed(e.to_string()))?;
+    let total_bytes = (PREAMBLE_SIZE as u64).saturating_add(payload_bytes.len() as u64);
+    if total_bytes > MAX_SNAPSHOT_BYTES {
+        return Err(limit_err("snapshot_bytes", total_bytes, MAX_SNAPSHOT_BYTES));
+    }
     let payload_blake3 = *blake3::hash(&payload_bytes).as_bytes();
 
     let mut pre_hdr = payload_snap.header;
@@ -1674,6 +2476,12 @@ pub fn validate_framed_snapshot<'a>(
                 "empty term".to_string(),
             ));
         }
+        if !(MIN_INDEX_TERM_BYTES..=MAX_INDEX_TERM_BYTES).contains(&term.len()) {
+            return Err(SnapshotValidationError::InvalidPostings(format!(
+                "term '{term}' byte length {} outside [{MIN_INDEX_TERM_BYTES}, {MAX_INDEX_TERM_BYTES}]",
+                term.len()
+            )));
+        }
         if let Some(pt) = prev_term {
             if term <= pt {
                 return Err(SnapshotValidationError::InvalidPostings(format!(
@@ -1683,8 +2491,20 @@ pub fn validate_framed_snapshot<'a>(
         }
         prev_term = Some(term);
 
+        let idf_q16 = archived.term_idf_q16[t_idx].to_native();
+        if idf_q16 > MAX_TERM_IDF_Q16 {
+            return Err(SnapshotValidationError::InvalidPostings(format!(
+                "term_idf_q16[{t_idx}]={idf_q16} > {MAX_TERM_IDF_Q16}"
+            )));
+        }
+
         let ps = archived.posting_offsets[t_idx].to_native() as usize;
         let pe = archived.posting_offsets[t_idx + 1].to_native() as usize;
+        if ps == pe {
+            return Err(SnapshotValidationError::InvalidPostings(format!(
+                "term '{term}' at index {t_idx} has zero postings"
+            )));
+        }
         let mut prev_fid: Option<u32> = None;
         for pidx in ps..pe {
             let fid = archived.posting_file_ids[pidx].to_native();
@@ -2352,5 +3172,450 @@ mod tests {
             assert_eq!(cap.call_graph, expected_code);
             assert_eq!(cap.to_file_capability().unwrap().call_graph, cg);
         }
+    }
+
+    #[cfg(feature = "lang-python")]
+    struct ScopedTestIndexBuildLimits {
+        prev: Option<IndexBuildLimits>,
+    }
+
+    #[cfg(feature = "lang-python")]
+    impl ScopedTestIndexBuildLimits {
+        fn new(limits: IndexBuildLimits) -> Self {
+            let prev = TEST_INDEX_BUILD_LIMITS.with(|cell| {
+                let old = cell.get();
+                cell.set(Some(limits));
+                old
+            });
+            Self { prev }
+        }
+    }
+
+    #[cfg(feature = "lang-python")]
+    impl Drop for ScopedTestIndexBuildLimits {
+        fn drop(&mut self) {
+            TEST_INDEX_BUILD_LIMITS.with(|cell| cell.set(self.prev));
+        }
+    }
+
+    type SyntheticDocSpec<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
+
+    fn make_synthetic_doc_ir(docs: &[SyntheticDocSpec<'_>]) -> GraphIr {
+        let mut ir = GraphIr::default();
+        let cap = FileCapability {
+            language: "python".to_string(),
+            analysis_tier: 1,
+            parse_status: "ok".to_string(),
+            symbol_resolution: "ast_v2_local".to_string(),
+            call_graph: "python_ast_v2_cross_file".to_string(),
+            unresolved_references: 0,
+        };
+        for &(rel_path, syms) in docs {
+            let mod_name = rel_path.trim_end_matches(".py").replace('/', ".");
+            ir.files.insert(
+                rel_path.to_string(),
+                FileIrSummary {
+                    rel_path: rel_path.to_string(),
+                    module_name: mod_name.clone(),
+                    content_blake3: "0".repeat(64),
+                    body_fp: "b".to_string(),
+                    resolution_fp: "r".to_string(),
+                    resolution_completeness: IrResolutionCompleteness::Complete,
+                    has_wildcard_import: false,
+                    parse_error_count: 0,
+                    capability: cap.clone(),
+                },
+            );
+            let mod_ck = format!("{rel_path}::<module>#module");
+            ir.nodes.insert(
+                mod_ck.clone(),
+                IrNode {
+                    canonical_key: mod_ck,
+                    file_path: rel_path.to_string(),
+                    module_name: mod_name.clone(),
+                    container: None,
+                    name: "<module>".to_string(),
+                    qualified_name: mod_name.clone(),
+                    kind: "module".to_string(),
+                    start_line: 1,
+                    end_line: 1,
+                    identity_kind: NodeIdentityKind::Module,
+                    identity_stability: IrIdentityStability::DurableCanonical,
+                    has_parse_error: false,
+                    ast_v2_fp: None,
+                    resolution_fp: "r".to_string(),
+                    docstring: None,
+                },
+            );
+            for (idx, &(name, container)) in syms.iter().enumerate() {
+                let ck = format!("{rel_path}::{name}#function#{idx}");
+                ir.nodes.insert(
+                    ck.clone(),
+                    IrNode {
+                        canonical_key: ck,
+                        file_path: rel_path.to_string(),
+                        module_name: mod_name.clone(),
+                        container: container.map(str::to_string),
+                        name: name.to_string(),
+                        qualified_name: name.to_string(),
+                        kind: "function".to_string(),
+                        start_line: (idx as u32) + 2,
+                        end_line: (idx as u32) + 2,
+                        identity_kind: NodeIdentityKind::Symbol,
+                        identity_stability: IrIdentityStability::DurableCanonical,
+                        has_parse_error: false,
+                        ast_v2_fp: None,
+                        resolution_fp: "r".to_string(),
+                        docstring: None,
+                    },
+                );
+            }
+        }
+        ir
+    }
+
+    fn sample_unit_meta(generation_id: u64) -> CsrHeaderMetadata {
+        CsrHeaderMetadata {
+            generation_id,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0x11; 16],
+            built_at_unix: 1_764_096_000,
+        }
+    }
+
+    #[test]
+    fn l0_ln_certified_controls() {
+        let ln2 = atanh2_enclosure::<4>(1, 3, ATANH_K_192);
+        let controls: &[(u32, u32, u32)] = &[
+            (65_535, 65_535, 1),
+            (65_536, 65_536, 0),
+            (100_000, 100_000, 0),
+            (u32::MAX, u32::MAX, 0),
+            (u32::MAX, 1, 1_427_062),
+            (3, 1, 64_280),
+            (3, 2, 30_802),
+            (3, 3, 8_751),
+            (1, 1, 18_854),
+        ];
+        for &(n, df, expected_q16) in controls {
+            let (q16, prec) = compute_idf_q16_with_ln2(n, df, &ln2)
+                .expect("certified IDF must decide");
+            assert_eq!(q16, expected_q16, "mismatch for n={n}, df={df}");
+            assert_eq!(prec, 192, "expected P=192 decision for n={n}, df={df}");
+        }
+    }
+
+    #[test]
+    fn l0_ln_zero_idf_legal() {
+        let ln2 = atanh2_enclosure::<4>(1, 3, ATANH_K_192);
+        for n in [65_536u32, u32::MAX] {
+            let (q16, prec) = compute_idf_q16_with_ln2(n, n, &ln2).unwrap();
+            assert_eq!(q16, 0);
+            assert_eq!(prec, 192);
+        }
+
+        let ir = make_synthetic_doc_ir(&[("a.py", &[("common_sym", None)])]);
+        let mut snap = compile_graph_ir_to_csr(&ir, sample_unit_meta(1)).unwrap();
+        let term_off = snap.string_arena.len() as u32;
+        snap.string_arena.extend_from_slice(b"zz_zero_idf");
+        snap.terms = vec![(term_off, 11)];
+        snap.term_idf_q16 = vec![0];
+        snap.posting_offsets = vec![0, 1];
+        snap.posting_file_ids = vec![0];
+        snap.posting_scores_q16 = vec![4095];
+
+        let (bytes, _) = serialize_framed_snapshot(&snap).unwrap();
+        let (_, archived) = validate_framed_snapshot(&bytes, None).expect("idf_q16 == 0 must be valid");
+        assert_eq!(archived.terms.len(), 1);
+        assert_eq!(archived.term_idf_q16[0].to_native(), 0);
+        let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+        let hits = view.search_terms(&["zz_zero_idf".to_string()], 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].score, 0.0);
+    }
+
+    #[test]
+    fn l0_idf_rounding_undecided_fail_closed() {
+        // Construct enclosures spanning exactly 0.5 at Q16.16 (0.5 / 2^16 = 2^-17 = 1 << 47 in limbs[N-2]).
+        let lo_192 = Fixed::<4> {
+            limbs: [0, 0, (1u64 << 47) - 1, 0],
+        };
+        let hi_192 = Fixed::<4> {
+            limbs: [0, 0, 1u64 << 47, 0],
+        };
+        let lo_512 = Fixed::<9> {
+            limbs: [0, 0, 0, 0, 0, 0, 0, (1u64 << 47) - 1, 0],
+        };
+        let hi_512 = Fixed::<9> {
+            limbs: [0, 0, 0, 0, 0, 0, 0, 1u64 << 47, 0],
+        };
+        let err = decide_idf_from_enclosures(123, 45, (lo_192, hi_192), || (lo_512, hi_512))
+            .unwrap_err();
+        assert_eq!(err, CsrBuildError::IdfRoundingUndecided { n: 123, df: 45 });
+
+        // Verify P=192 undecided escalates to P=512 and decides when P=512 resolves the tie.
+        let resolved_512 = Fixed::<9> {
+            limbs: [0, 0, 0, 0, 0, 0, 0, 1u64 << 47, 0],
+        };
+        let (val, prec) =
+            decide_idf_from_enclosures(123, 45, (lo_192, hi_192), || (resolved_512, resolved_512))
+                .unwrap();
+        assert_eq!(val, 1);
+        assert_eq!(prec, 512);
+    }
+
+    #[test]
+    fn l0_index_limits_fail_closed() {
+        let meta = sample_unit_meta(1);
+
+        // RC4a: single oversized document rejected on max_doc_tokens and transient per-doc byte budget.
+        let single_doc = make_synthetic_doc_ir(&[(
+            "big_single.py",
+            &[
+                ("alpha_one", None),
+                ("beta_two", None),
+                ("gamma_three", None),
+                ("delta_four", None),
+                ("epsilon_five", None),
+            ],
+        )]);
+        let err_doc_tokens = compile_graph_ir_to_csr_with_communities_and_limits(
+            &single_doc,
+            meta,
+            None,
+            IndexBuildLimits {
+                max_doc_tokens: 4,
+                ..IndexBuildLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_doc_tokens,
+            CsrBuildError::IndexLimitExceeded {
+                field: "doc_tokens",
+                ..
+            }
+        ));
+
+        let err_doc_bytes = compile_graph_ir_to_csr_with_communities_and_limits(
+            &single_doc,
+            meta,
+            None,
+            IndexBuildLimits {
+                max_index_build_bytes: 200,
+                ..IndexBuildLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_doc_bytes,
+            CsrBuildError::IndexLimitExceeded {
+                field: "index_build_bytes",
+                ..
+            }
+        ));
+
+        // RC4b: cumulative multi-document growth across 6 small documents where each single
+        // document fits comfortably on its own, but the cumulative corpus exceeds limits.
+        let multi_docs = make_synthetic_doc_ir(&[
+            ("d1.py", &[("shared", None), ("uniq_a1", None), ("uniq_a2", None)]),
+            ("d2.py", &[("shared", None), ("uniq_b1", None), ("uniq_b2", None)]),
+            ("d3.py", &[("shared", None), ("uniq_c1", None), ("uniq_c2", None)]),
+            ("d4.py", &[("shared", None), ("uniq_d1", None), ("uniq_d2", None)]),
+            ("d5.py", &[("shared", None), ("uniq_e1", None), ("uniq_e2", None)]),
+            ("d6.py", &[("shared", None), ("uniq_f1", None), ("uniq_f2", None)]),
+        ]);
+        let single_small = make_synthetic_doc_ir(&[(
+            "d1.py",
+            &[("shared", None), ("uniq_a1", None), ("uniq_a2", None)],
+        )]);
+        let cumulative_byte_budget = 1_500u64;
+        assert!(compile_graph_ir_to_csr_with_communities_and_limits(
+            &single_small,
+            meta,
+            None,
+            IndexBuildLimits {
+                max_index_build_bytes: cumulative_byte_budget,
+                ..IndexBuildLimits::default()
+            },
+        )
+        .is_ok());
+
+        for (field, lim) in [
+            (
+                "total_tokens",
+                IndexBuildLimits {
+                    max_total_tokens: 20,
+                    ..IndexBuildLimits::default()
+                },
+            ),
+            (
+                "vocab",
+                IndexBuildLimits {
+                    max_vocab: 8,
+                    ..IndexBuildLimits::default()
+                },
+            ),
+            (
+                "postings",
+                IndexBuildLimits {
+                    max_postings: 12,
+                    ..IndexBuildLimits::default()
+                },
+            ),
+            (
+                "index_build_bytes",
+                IndexBuildLimits {
+                    max_index_build_bytes: cumulative_byte_budget,
+                    ..IndexBuildLimits::default()
+                },
+            ),
+        ] {
+            let err = compile_graph_ir_to_csr_with_communities_and_limits(
+                &multi_docs,
+                meta,
+                None,
+                lim,
+            )
+            .unwrap_err();
+            match err {
+                CsrBuildError::IndexLimitExceeded { field: got, .. } => assert_eq!(got, field),
+                other => panic!("expected IndexLimitExceeded({field}), got {other:?}"),
+            }
+        }
+
+        // RC5: On controlled resource-limit rejection, publication fails closed and preserves
+        // prior published generation (manifest.json + snapshots/gen-000001.jev) unchanged.
+        #[cfg(feature = "lang-python")]
+        {
+            use crate::publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome};
+            use std::fs;
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            use tempfile::TempDir;
+
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            let graphs = tmp.path().join("graphs");
+            fs::create_dir_all(&ws).unwrap();
+            fs::write(ws.join("alpha.py"), "def hello():\n    return 1\n").unwrap();
+
+            let r1 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default())
+                .unwrap();
+            assert!(matches!(
+                r1.outcome,
+                PublishOutcome::Published {
+                    generation_id: 1,
+                    ..
+                }
+            ));
+
+            let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+            let manifest_before = fs::read(&layout.manifest_file).unwrap();
+            let snap1_path = layout.snapshot_path(1);
+            let snap1_bytes_before = fs::read(&snap1_path).unwrap();
+            #[cfg(unix)]
+            let snap1_id_before = {
+                let m = fs::metadata(&snap1_path).unwrap();
+                (m.dev(), m.ino())
+            };
+
+            // Modify workspace so fast-exit is bypassed, then trigger RC4a and RC4b rejections.
+            fs::write(
+                ws.join("alpha.py"),
+                "def hello():\n    return 1\n\ndef extra_one():\n    return 2\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.join("beta.py"),
+                "def extra_two():\n    return 3\n\ndef extra_three():\n    return 4\n",
+            )
+            .unwrap();
+
+            {
+                let _guard = ScopedTestIndexBuildLimits::new(IndexBuildLimits {
+                    max_doc_tokens: 2,
+                    ..IndexBuildLimits::default()
+                });
+                let err = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default())
+                    .unwrap_err();
+                assert!(matches!(
+                    err,
+                    PublishError::CsrBuild(CsrBuildError::IndexLimitExceeded {
+                        field: "doc_tokens",
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(fs::read(&layout.manifest_file).unwrap(), manifest_before);
+            assert_eq!(fs::read(&snap1_path).unwrap(), snap1_bytes_before);
+            #[cfg(unix)]
+            {
+                let m = fs::metadata(&snap1_path).unwrap();
+                assert_eq!((m.dev(), m.ino()), snap1_id_before);
+            }
+            assert!(!layout.snapshot_path(2).exists());
+            assert!(!layout.snapshot_tmp_path(2).exists());
+
+            {
+                let _guard = ScopedTestIndexBuildLimits::new(IndexBuildLimits {
+                    max_index_build_bytes: 512,
+                    ..IndexBuildLimits::default()
+                });
+                let err = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default())
+                    .unwrap_err();
+                assert!(matches!(
+                    err,
+                    PublishError::CsrBuild(CsrBuildError::IndexLimitExceeded {
+                        field: "index_build_bytes",
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(fs::read(&layout.manifest_file).unwrap(), manifest_before);
+            assert_eq!(fs::read(&snap1_path).unwrap(), snap1_bytes_before);
+            assert!(!layout.snapshot_path(2).exists());
+            let view = OwnedCsrView::open_latest(&layout).unwrap();
+            assert_eq!(view.generation_id(), "gen-000001");
+        }
+    }
+
+    #[test]
+    fn l0_posting_score_boundaries() {
+        // tf=1 with huge dl can quantize to q=0 and must be accepted by builder & validator.
+        let q_zero = compute_posting_score_q16(
+            u32::MAX,
+            u64::from(u32::MAX),
+            u32::MAX,
+            1,
+        )
+        .unwrap();
+        assert_eq!(q_zero, 0);
+
+        let ir = make_synthetic_doc_ir(&[("a.py", &[("boundary_term", None)])]);
+        let mut snap = compile_graph_ir_to_csr(&ir, sample_unit_meta(1)).unwrap();
+        snap.posting_scores_q16.fill(0);
+        let (bytes, _) = serialize_framed_snapshot(&snap).unwrap();
+        assert!(validate_framed_snapshot(&bytes, None).is_ok());
+
+        // Upper bound: s < 2.2 -> q <= 9009 <= MAX_POSTING_SCORE_Q16.
+        let q_max = compute_posting_score_q16(1, 1_000_000_000, 1, 1_000_000_000).unwrap();
+        assert_eq!(q_max, 9_009);
+        assert!(q_max <= MAX_POSTING_SCORE_Q16);
+
+        // Exact FX-A spot checks.
+        assert_eq!(compute_posting_score_q16(3, 22, 13, 3).unwrap(), 5_521);
+        assert_eq!(compute_posting_score_q16(3, 22, 5, 2).unwrap(), 6_184);
+
+        // Checked u128 overflow and zero-denominator fail-closed guards.
+        assert!(matches!(
+            compute_posting_score_q16_u128(1, u128::MAX, 1, 2),
+            Err(CsrBuildError::IndexLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            compute_posting_score_q16_u128(0, 0, 0, 0),
+            Err(CsrBuildError::IndexLimitExceeded { .. })
+        ));
     }
 }

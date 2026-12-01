@@ -375,7 +375,7 @@ fn d2_compat_02_03_old_v5_csr_blocked_and_current_v6_reused_without_deletion() {
         PublishOutcome::Published { generation_id, manifest } => {
             assert_eq!(generation_id, 2);
             assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-            assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 7);
+            assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 8);
         }
         other => panic!("v5 CSR must not be reused; got {other:?}"),
     }
@@ -385,7 +385,7 @@ fn d2_compat_02_03_old_v5_csr_blocked_and_current_v6_reused_without_deletion() {
     match res2.outcome {
         PublishOutcome::ReusedExisting { generation_id, manifest } => {
             assert_eq!(generation_id, 2);
-            assert_eq!(manifest.builder_semantics_ver, 7);
+            assert_eq!(manifest.builder_semantics_ver, 8);
         }
         other => panic!("valid v6 CSR must be reused; got {other:?}"),
     }
@@ -723,7 +723,7 @@ fn d2_compat_06_scanner_mask_gating_and_dirty_sig_invariance() {
 #[test]
 fn d2_compat_07_preserved_versions_epochs_and_ast_v2_stability() {
     // 4 Authorized Compatibility Bumps
-    assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 7);
+    assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 8);
     assert_eq!(IR_CODEC_VERSION, 2);
     assert_eq!(JAVA_IR_CACHE_FORMAT_VER, 2);
     assert_eq!(SW_IR_CACHE_FORMAT_VER, 2);
