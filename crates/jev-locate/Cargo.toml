@@ -4,10 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["lang-python"]
+lang-python = ["jev-graph/lang-python"]
+tier1a-langs = ["jev-graph/tier1a-langs"]
+tier1b-langs = ["jev-graph/tier1b-langs"]
+tier2-langs = ["jev-graph/tier2-langs"]
+
 [dependencies]
 jev-core.workspace = true
-jev-graph.workspace = true
+jev-graph = { path = "../jev-graph", version = "2.0.0-alpha.0", default-features = false }
 jev-judgment.workspace = true
 jev-storage.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

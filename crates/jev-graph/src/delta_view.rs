@@ -1,0 +1,1588 @@
+use crate::csr::{
+    archived_lookup_symbols_by_name_excluding, archived_lookup_symbols_by_prefix_excluding,
+    archived_search_terms_excluding, CsrBuildError, OwnedCsrView, SnapshotValidationError,
+};
+use crate::{
+    CapabilitySupport, Confidence, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef,
+    GraphIndexView, GraphNodeRef, GraphViewCapabilities, MmapCsrView, NodeAstFp, RelationKind,
+    SearchHit, UnresolvedItemsUnavailableReason,
+};
+use jev_symbol::NodeId;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use thiserror::Error;
+
+pub const BASE_TAG: u32 = 1 << 31;
+pub const DELTA_TAG: u32 = 1 << 30;
+pub const ID_PAYLOAD_MASK: u32 = (1 << 30) - 1;
+pub const MAX_PARTITION_ID_SPACE: usize = 1 << 30;
+
+pub const DEFAULT_MAX_OVERLAY_FILES: usize = 64;
+pub const DEFAULT_MAX_DIRTY_OPS: usize = 128;
+pub const DEFAULT_MAX_SINGLE_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_MAX_AGGREGATE_DELTA_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_MANIFEST_BYTES_SINGLE: usize = 1024 * 1024;
+pub const DEFAULT_MAX_TOTAL_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_DELTA_NODES: usize = 65_536;
+pub const DEFAULT_MAX_DELTA_EDGES: usize = 262_144;
+pub const DEFAULT_MAX_DELTA_STRING_ARENA_BYTES: u32 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_DELTA_POSTINGS: u64 = 524_288;
+
+/// Enforceable finite resource budgets for dirty delta capture, compilation, and merging (ER-L2-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayBudgets {
+    pub max_overlay_files: usize,
+    pub max_dirty_ops: usize,
+    pub max_single_file_bytes: usize,
+    pub max_aggregate_delta_source_bytes: usize,
+    pub max_single_manifest_bytes: usize,
+    pub max_total_manifest_bytes: usize,
+    pub max_delta_nodes: usize,
+    pub max_delta_edges: usize,
+    pub max_delta_string_arena_bytes: u32,
+    pub max_delta_postings: u64,
+}
+
+impl Default for OverlayBudgets {
+    fn default() -> Self {
+        Self {
+            max_overlay_files: DEFAULT_MAX_OVERLAY_FILES,
+            max_dirty_ops: DEFAULT_MAX_DIRTY_OPS,
+            max_single_file_bytes: DEFAULT_MAX_SINGLE_FILE_BYTES,
+            max_aggregate_delta_source_bytes: DEFAULT_MAX_AGGREGATE_DELTA_SOURCE_BYTES,
+            max_single_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES_SINGLE,
+            max_total_manifest_bytes: DEFAULT_MAX_TOTAL_MANIFEST_BYTES,
+            max_delta_nodes: DEFAULT_MAX_DELTA_NODES,
+            max_delta_edges: DEFAULT_MAX_DELTA_EDGES,
+            max_delta_string_arena_bytes: DEFAULT_MAX_DELTA_STRING_ARENA_BYTES,
+            max_delta_postings: DEFAULT_MAX_DELTA_POSTINGS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirtyFileChange {
+    Modified {
+        rel_path: String,
+        new_bytes: Vec<u8>,
+    },
+    Added {
+        rel_path: String,
+        new_bytes: Vec<u8>,
+    },
+    Deleted {
+        rel_path: String,
+    },
+    Renamed {
+        old_rel_path: String,
+        new_rel_path: String,
+        new_bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormalizedOp {
+    Upsert(Vec<u8>),
+    Tombstone,
+}
+
+/// Canonicalized, input-order-independent dirty change set with explicit tombstones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyChangeSet {
+    ops: BTreeMap<String, NormalizedOp>,
+    shadowed_paths: BTreeSet<String>,
+    digest_hex: String,
+    aggregate_source_bytes: usize,
+}
+
+impl DirtyChangeSet {
+    pub fn from_changes(
+        changes: Vec<DirtyFileChange>,
+        budgets: &OverlayBudgets,
+    ) -> Result<Self, DeltaViewError> {
+        if changes.len() > budgets.max_dirty_ops {
+            return Err(DeltaViewError::BudgetExceeded {
+                resource: "max_dirty_ops",
+                actual: changes.len(),
+                limit: budgets.max_dirty_ops,
+            });
+        }
+
+        let mut ops: BTreeMap<String, NormalizedOp> = BTreeMap::new();
+        let mut insert_op = |path: String, op: NormalizedOp| -> Result<(), DeltaViewError> {
+            let norm = validate_normalized_rel_path(&path)?;
+            if ops.contains_key(&norm) {
+                return Err(DeltaViewError::ConflictingDirtyOps { rel_path: norm });
+            }
+            ops.insert(norm, op);
+            Ok(())
+        };
+
+        for ch in changes {
+            match ch {
+                DirtyFileChange::Modified {
+                    rel_path,
+                    new_bytes,
+                }
+                | DirtyFileChange::Added {
+                    rel_path,
+                    new_bytes,
+                } => {
+                    if new_bytes.len() > budgets.max_single_file_bytes {
+                        return Err(DeltaViewError::BudgetExceeded {
+                            resource: "max_single_file_bytes",
+                            actual: new_bytes.len(),
+                            limit: budgets.max_single_file_bytes,
+                        });
+                    }
+                    insert_op(rel_path, NormalizedOp::Upsert(new_bytes))?;
+                }
+                DirtyFileChange::Deleted { rel_path } => {
+                    insert_op(rel_path, NormalizedOp::Tombstone)?;
+                }
+                DirtyFileChange::Renamed {
+                    old_rel_path,
+                    new_rel_path,
+                    new_bytes,
+                } => {
+                    let old_norm = validate_normalized_rel_path(&old_rel_path)?;
+                    let new_norm = validate_normalized_rel_path(&new_rel_path)?;
+                    if old_norm == new_norm {
+                        return Err(DeltaViewError::ConflictingDirtyOps { rel_path: new_norm });
+                    }
+                    if new_bytes.len() > budgets.max_single_file_bytes {
+                        return Err(DeltaViewError::BudgetExceeded {
+                            resource: "max_single_file_bytes",
+                            actual: new_bytes.len(),
+                            limit: budgets.max_single_file_bytes,
+                        });
+                    }
+                    insert_op(old_norm, NormalizedOp::Tombstone)?;
+                    insert_op(new_norm, NormalizedOp::Upsert(new_bytes))?;
+                }
+            }
+        }
+
+        if ops.len() > budgets.max_dirty_ops {
+            return Err(DeltaViewError::BudgetExceeded {
+                resource: "max_dirty_ops",
+                actual: ops.len(),
+                limit: budgets.max_dirty_ops,
+            });
+        }
+        let upsert_count = ops
+            .values()
+            .filter(|op| matches!(op, NormalizedOp::Upsert(_)))
+            .count();
+        if upsert_count > budgets.max_overlay_files || ops.len() > budgets.max_overlay_files * 2 {
+            return Err(DeltaViewError::BudgetExceeded {
+                resource: "max_overlay_files",
+                actual: upsert_count.max(ops.len()),
+                limit: budgets.max_overlay_files,
+            });
+        }
+
+        let mut agg_bytes: usize = 0;
+        let mut h = blake3::Hasher::new();
+        h.update(b"jev-l2-dirty-changeset-v1\0");
+        h.update(&(ops.len() as u64).to_le_bytes());
+        let mut shadowed_paths = BTreeSet::new();
+        for (rel, op) in &ops {
+            shadowed_paths.insert(rel.clone());
+            h.update(&(rel.len() as u32).to_le_bytes());
+            h.update(rel.as_bytes());
+            match op {
+                NormalizedOp::Tombstone => {
+                    h.update(&[0u8]);
+                }
+                NormalizedOp::Upsert(bytes) => {
+                    agg_bytes = agg_bytes.saturating_add(bytes.len());
+                    if agg_bytes > budgets.max_aggregate_delta_source_bytes {
+                        return Err(DeltaViewError::BudgetExceeded {
+                            resource: "max_aggregate_delta_source_bytes",
+                            actual: agg_bytes,
+                            limit: budgets.max_aggregate_delta_source_bytes,
+                        });
+                    }
+                    h.update(&[1u8]);
+                    h.update(&(bytes.len() as u64).to_le_bytes());
+                    h.update(blake3::hash(bytes).as_bytes());
+                }
+            }
+        }
+        let digest_hex = hex::encode(&h.finalize().as_bytes()[..16]);
+
+        Ok(Self {
+            ops,
+            shadowed_paths,
+            digest_hex,
+            aggregate_source_bytes: agg_bytes,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub fn op_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn upsert_count(&self) -> usize {
+        self.ops
+            .values()
+            .filter(|op| matches!(op, NormalizedOp::Upsert(_)))
+            .count()
+    }
+
+    pub fn aggregate_source_bytes(&self) -> usize {
+        self.aggregate_source_bytes
+    }
+
+    pub fn shadowed_paths(&self) -> &BTreeSet<String> {
+        &self.shadowed_paths
+    }
+
+    pub fn change_set_digest_hex(&self) -> &str {
+        &self.digest_hex
+    }
+
+    pub fn upserted_sources(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for (rel, op) in &self.ops {
+            if let NormalizedOp::Upsert(bytes) = op {
+                out.insert(rel.clone(), bytes.clone());
+            }
+        }
+        out
+    }
+
+    pub fn tombstone_paths(&self) -> BTreeSet<String> {
+        self.ops
+            .iter()
+            .filter_map(|(k, op)| match op {
+                NormalizedOp::Tombstone => Some(k.clone()),
+                NormalizedOp::Upsert(_) => None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TopologyCompleteness {
+    CompleteCleanSnapshot,
+    PartialDirtyOverlay {
+        dirty_file_count: usize,
+        omitted_cross_boundary_edges_possible: bool,
+        shadowed_base_edges_dropped: usize,
+    },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DeltaViewError {
+    #[error("nested composed BasePlusDeltaView ('+delta:') is not supported: {generation_id}")]
+    NestedComposedViewUnsupported { generation_id: String },
+    #[error("{label} ID space exceeded limit {limit}: actual {actual}")]
+    IdSpaceExceeded {
+        label: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+    #[error("invalid external FileId {file_id} (file_count={file_count})")]
+    InvalidExternalFileId { file_id: u32, file_count: usize },
+    #[error("invalid external NodeId {node_id} (node_count={node_count})")]
+    InvalidExternalNodeId { node_id: u32, node_count: usize },
+    #[error("dense FileId invariant violated at index {index}: expected '{expected}', got {actual:?}")]
+    DenseFileIdInvariantViolated {
+        index: usize,
+        expected: String,
+        actual: Option<String>,
+    },
+    #[error("view files() must be strictly sorted and unique ({reason})")]
+    UnsortedOrDuplicateFiles { reason: String },
+    #[error("duplicate canonical key '{canonical_key}' in partition")]
+    DuplicateCanonicalKey { canonical_key: String },
+    #[error("node canonical key '{canonical_key}' must be prefixed by '{expected_prefix}'")]
+    InvalidCanonicalKey {
+        canonical_key: String,
+        expected_prefix: String,
+    },
+    #[error("delta canonical key '{canonical_key}' collides with unshadowed base node")]
+    CanonicalKeyCollision { canonical_key: String },
+    #[error("delta file '{rel_path}' is not included in shadowed_base_files")]
+    UnshadowedDeltaFile { rel_path: String },
+    #[error("invalid normalized relative path '{rel_path}'")]
+    InvalidPath { rel_path: String },
+    #[error("conflicting dirty operations for path '{rel_path}'")]
+    ConflictingDirtyOps { rel_path: String },
+    #[error("delta resource budget '{resource}' exceeded: actual {actual} > limit {limit}")]
+    BudgetExceeded {
+        resource: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+    #[error("CSR build error: {0}")]
+    CsrBuild(String),
+    #[error("CSR validation error: {0}")]
+    SnapshotValidation(String),
+}
+
+impl From<CsrBuildError> for DeltaViewError {
+    fn from(e: CsrBuildError) -> Self {
+        Self::CsrBuild(e.to_string())
+    }
+}
+
+impl From<SnapshotValidationError> for DeltaViewError {
+    fn from(e: SnapshotValidationError) -> Self {
+        Self::SnapshotValidation(e.to_string())
+    }
+}
+
+pub fn validate_normalized_rel_path(path: &str) -> Result<String, DeltaViewError> {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+    {
+        return Err(DeltaViewError::InvalidPath {
+            rel_path: path.to_string(),
+        });
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(DeltaViewError::InvalidPath {
+                rel_path: path.to_string(),
+            });
+        }
+    }
+    Ok(path.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaViewProvenance {
+    pub effective_generation_id: String,
+    pub base_generation_id: String,
+    pub base_payload_binding_hex: String,
+    pub dirty_change_set_digest_hex: String,
+    pub admitted_delta_paths: BTreeSet<String>,
+    pub shadowed_base_paths: BTreeSet<String>,
+    pub unsupported_or_rejected_dirty_paths: BTreeSet<String>,
+    pub topology_completeness: TopologyCompleteness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodedId {
+    Base(u32),
+    Delta(u32),
+}
+
+#[inline]
+fn decode_tagged_u32(raw: u32) -> Option<DecodedId> {
+    let has_base = (raw & BASE_TAG) != 0;
+    let has_delta = (raw & DELTA_TAG) != 0;
+    match (has_base, has_delta) {
+        (true, false) => Some(DecodedId::Base(raw & ID_PAYLOAD_MASK)),
+        (false, true) => Some(DecodedId::Delta(raw & ID_PAYLOAD_MASK)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn encode_base_u32(raw: u32) -> u32 {
+    BASE_TAG | (raw & ID_PAYLOAD_MASK)
+}
+
+#[inline]
+fn encode_delta_u32(raw: u32) -> u32 {
+    DELTA_TAG | (raw & ID_PAYLOAD_MASK)
+}
+
+/// View over immutable base (`B: GraphIndexView`) + ephemeral dirty delta (`D: GraphIndexView`).
+pub struct BasePlusDeltaView<B, D = OwnedCsrView> {
+    base: B,
+    delta: D,
+    generation_id: String,
+    base_payload_binding_hex: String,
+    dirty_change_set_digest_hex: String,
+    shadowed_base_files: BTreeSet<String>,
+    shadowed_existing_base_fids: Vec<bool>,
+    shadowed_existing_base_file_count: usize,
+    unsupported_or_rejected_dirty_paths: BTreeSet<String>,
+    delta_files_set: BTreeSet<String>,
+    effective_files: Vec<String>,
+    unshadowed_base_files: Vec<String>,
+    effective_node_count: usize,
+    effective_edge_count: usize,
+    shadowed_base_edges_dropped: usize,
+    base_file_count: usize,
+    base_node_count: usize,
+    delta_file_count: usize,
+    delta_node_count: usize,
+    is_dirty_overlay: bool,
+    capabilities: GraphViewCapabilities,
+}
+
+impl BasePlusDeltaView<OwnedCsrView, OwnedCsrView> {
+    /// Construct from a validated CSR `OwnedCsrView` base and ephemeral `OwnedCsrView` delta,
+    /// binding the real base 32-byte `payload_blake3`.
+    pub fn from_owned_base(
+        base: OwnedCsrView,
+        delta: OwnedCsrView,
+        shadowed_base_files: BTreeSet<String>,
+        unsupported_or_rejected_dirty_paths: BTreeSet<String>,
+        dirty_change_set_digest_hex: String,
+        enabled_langs_mask: u32,
+        resolution_profile_id: u32,
+    ) -> Result<Self, DeltaViewError> {
+        let base_payload_hex = hex::encode(base.header().payload_blake3);
+        Self::build_internal(
+            base,
+            delta,
+            base_payload_hex,
+            shadowed_base_files,
+            unsupported_or_rejected_dirty_paths,
+            dirty_change_set_digest_hex,
+            enabled_langs_mask,
+            resolution_profile_id,
+            false,
+        )
+    }
+
+    pub fn search_terms_csr_fast(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
+        if terms.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let d_raw = self.delta.search_terms(terms, limit);
+        let mut out: Vec<SearchHit> = d_raw
+            .into_iter()
+            .map(|h| SearchHit {
+                node_id: NodeId(encode_delta_u32(h.node_id.0)),
+                score: h.score,
+            })
+            .collect();
+        if out.len() < limit {
+            let rem = limit - out.len();
+            let b_raw = archived_search_terms_excluding(
+                self.base.archived(),
+                terms,
+                rem,
+                &self.shadowed_existing_base_fids,
+            );
+            out.extend(b_raw.into_iter().map(|h| SearchHit {
+                node_id: NodeId(encode_base_u32(h.node_id.0)),
+                score: h.score,
+            }));
+        }
+        out.truncate(limit);
+        out
+    }
+
+    pub fn lookup_symbols_by_name_csr_fast(&self, name: &str, limit: usize) -> Vec<GraphNodeRef> {
+        if name.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let b_hits = archived_lookup_symbols_by_name_excluding(
+            self.base.archived(),
+            name,
+            limit,
+            &self.shadowed_existing_base_fids,
+        );
+        let d_hits = self.delta.lookup_symbols_by_name(name, limit);
+        merge_sorted_name_hits(
+            b_hits.into_iter().map(Self::remap_base_node),
+            d_hits.into_iter().map(Self::remap_delta_node),
+            limit,
+        )
+    }
+
+    pub fn lookup_symbols_by_prefix_csr_fast(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<GraphNodeRef> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let b_hits = archived_lookup_symbols_by_prefix_excluding(
+            self.base.archived(),
+            prefix,
+            limit,
+            &self.shadowed_existing_base_fids,
+        );
+        let d_hits = self.delta.lookup_symbols_by_prefix(prefix, limit);
+        merge_sorted_prefix_hits(
+            b_hits.into_iter().map(Self::remap_base_node),
+            d_hits.into_iter().map(Self::remap_delta_node),
+            limit,
+        )
+    }
+}
+
+impl BasePlusDeltaView<MmapCsrView, OwnedCsrView> {
+    /// Construct from a validated `MmapCsrView` base and ephemeral `OwnedCsrView` delta,
+    /// binding the real base 32-byte `payload_blake3`.
+    pub fn from_mmap_base(
+        base: MmapCsrView,
+        delta: OwnedCsrView,
+        shadowed_base_files: BTreeSet<String>,
+        unsupported_or_rejected_dirty_paths: BTreeSet<String>,
+        dirty_change_set_digest_hex: String,
+        enabled_langs_mask: u32,
+        resolution_profile_id: u32,
+    ) -> Result<Self, DeltaViewError> {
+        let base_payload_hex = hex::encode(base.header().payload_blake3);
+        Self::build_internal(
+            base,
+            delta,
+            base_payload_hex,
+            shadowed_base_files,
+            unsupported_or_rejected_dirty_paths,
+            dirty_change_set_digest_hex,
+            enabled_langs_mask,
+            resolution_profile_id,
+            false,
+        )
+    }
+}
+
+impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
+    /// Generic constructor for external `GraphIndexView` implementors with exhaustive partition,
+    /// dense ID, canonical-key uniqueness, and non-nesting validation (RC-L2-02).
+    pub fn from_views(
+        base: B,
+        delta: D,
+        shadowed_base_files: BTreeSet<String>,
+        unsupported_or_rejected_dirty_paths: BTreeSet<String>,
+        dirty_change_set_digest_hex: String,
+        enabled_langs_mask: u32,
+        resolution_profile_id: u32,
+    ) -> Result<Self, DeltaViewError> {
+        let base_payload_hex = compute_external_base_content_binding(&base);
+        Self::build_internal(
+            base,
+            delta,
+            base_payload_hex,
+            shadowed_base_files,
+            unsupported_or_rejected_dirty_paths,
+            dirty_change_set_digest_hex,
+            enabled_langs_mask,
+            resolution_profile_id,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_internal(
+        base: B,
+        delta: D,
+        base_payload_binding_hex: String,
+        shadowed_base_files: BTreeSet<String>,
+        unsupported_or_rejected_dirty_paths: BTreeSet<String>,
+        dirty_change_set_digest_hex: String,
+        enabled_langs_mask: u32,
+        resolution_profile_id: u32,
+        validate_base_exhaustively: bool,
+    ) -> Result<Self, DeltaViewError> {
+        if base.generation_id().contains("+delta:") {
+            return Err(DeltaViewError::NestedComposedViewUnsupported {
+                generation_id: base.generation_id().to_string(),
+            });
+        }
+        if delta.generation_id().contains("+delta:") {
+            return Err(DeltaViewError::NestedComposedViewUnsupported {
+                generation_id: delta.generation_id().to_string(),
+            });
+        }
+
+        for p in &shadowed_base_files {
+            validate_normalized_rel_path(p)?;
+        }
+        for p in &unsupported_or_rejected_dirty_paths {
+            validate_normalized_rel_path(p)?;
+        }
+
+        let base_file_count = base.file_count();
+        let base_node_count = base.node_count();
+        let delta_file_count = delta.file_count();
+        let delta_node_count = delta.node_count();
+
+        for (label, actual) in [
+            ("base_files", base_file_count),
+            ("base_nodes", base_node_count),
+            ("delta_files", delta_file_count),
+            ("delta_nodes", delta_node_count),
+        ] {
+            if actual >= MAX_PARTITION_ID_SPACE {
+                return Err(DeltaViewError::IdSpaceExceeded {
+                    label,
+                    actual,
+                    limit: MAX_PARTITION_ID_SPACE,
+                });
+            }
+        }
+
+        let base_files = validate_partition_files(&base)?;
+        let delta_files = validate_partition_files(&delta)?;
+        for df in &delta_files {
+            if !shadowed_base_files.contains(df) {
+                return Err(DeltaViewError::UnshadowedDeltaFile {
+                    rel_path: df.clone(),
+                });
+            }
+        }
+
+        if validate_base_exhaustively {
+            let _ = validate_partition_nodes(&base, &base_files)?;
+        }
+        let delta_keys = validate_partition_nodes(&delta, &delta_files)?;
+
+        for dk in &delta_keys {
+            if let Some(bn) = base.lookup_symbol(dk) {
+                if let Some(bf) = base.file_path(bn.file_id) {
+                    if !shadowed_base_files.contains(&bf) {
+                        return Err(DeltaViewError::CanonicalKeyCollision {
+                            canonical_key: dk.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut shadowed_existing_base_fids = vec![false; base_file_count];
+        let mut unshadowed_base_files = Vec::new();
+        let mut shadowed_existing_base_file_count = 0usize;
+        for (fid, bf) in base_files.iter().enumerate() {
+            if shadowed_base_files.contains(bf) {
+                shadowed_existing_base_fids[fid] = true;
+                shadowed_existing_base_file_count += 1;
+            } else {
+                unshadowed_base_files.push(bf.clone());
+            }
+        }
+
+        let mut shadowed_raw_nodes: BTreeSet<u32> = BTreeSet::new();
+        for (fid, is_sh) in shadowed_existing_base_fids.iter().enumerate() {
+            if *is_sh {
+                for bn in base.symbols_in_file(&base_files[fid]) {
+                    shadowed_raw_nodes.insert(bn.id.0);
+                }
+            }
+        }
+
+        let mut dropped_out: usize = 0;
+        let mut dropped_in_only: usize = 0;
+        for &raw_nid in &shadowed_raw_nodes {
+            let nid = NodeId(raw_nid);
+            dropped_out += base.outgoing_edges(nid).len();
+            for e in base.incoming_edges(nid) {
+                if !shadowed_raw_nodes.contains(&e.src.0) {
+                    dropped_in_only += 1;
+                }
+            }
+        }
+        let shadowed_base_edges_dropped = dropped_out + dropped_in_only;
+        let effective_edge_count = base
+            .edge_count()
+            .saturating_sub(shadowed_base_edges_dropped)
+            .saturating_add(delta.edge_count());
+
+        let effective_node_count = base_node_count
+            .saturating_sub(shadowed_raw_nodes.len())
+            .saturating_add(delta_node_count);
+
+        let mut effective_files_set = BTreeSet::new();
+        for p in &unshadowed_base_files {
+            effective_files_set.insert(p.clone());
+        }
+        let mut delta_files_set = BTreeSet::new();
+        for p in delta_files {
+            delta_files_set.insert(p.clone());
+            effective_files_set.insert(p);
+        }
+        let effective_files: Vec<String> = effective_files_set.into_iter().collect();
+
+        let is_dirty_overlay = !shadowed_base_files.is_empty() || delta_file_count > 0;
+
+        let base_cap = base.capabilities();
+        let delta_cap = delta.capabilities();
+        let both_cap = |a: CapabilitySupport, b: CapabilitySupport| match (a, b) {
+            (CapabilitySupport::Supported, CapabilitySupport::Supported) => {
+                CapabilitySupport::Supported
+            }
+            _ => CapabilitySupport::Unsupported,
+        };
+        let capabilities = GraphViewCapabilities {
+            node_by_id: both_cap(base_cap.node_by_id, delta_cap.node_by_id),
+            file_enumeration: both_cap(base_cap.file_enumeration, delta_cap.file_enumeration),
+            short_name_lookup: both_cap(base_cap.short_name_lookup, delta_cap.short_name_lookup),
+            prefix_lookup: both_cap(base_cap.prefix_lookup, delta_cap.prefix_lookup),
+            ast_fp_prefilter: both_cap(base_cap.ast_fp_prefilter, delta_cap.ast_fp_prefilter),
+            unresolved_items: both_cap(base_cap.unresolved_items, delta_cap.unresolved_items),
+            communities: if is_dirty_overlay {
+                CapabilitySupport::Unsupported
+            } else {
+                base_cap.communities
+            },
+            source_revision: base_cap.source_revision,
+        };
+
+        let generation_id = compute_effective_generation_id(
+            base.generation_id(),
+            base.source_revision(),
+            &base_payload_binding_hex,
+            &shadowed_base_files,
+            &dirty_change_set_digest_hex,
+            enabled_langs_mask,
+            resolution_profile_id,
+        );
+
+        Ok(Self {
+            base,
+            delta,
+            generation_id,
+            base_payload_binding_hex,
+            dirty_change_set_digest_hex,
+            shadowed_base_files,
+            shadowed_existing_base_fids,
+            shadowed_existing_base_file_count,
+            unsupported_or_rejected_dirty_paths,
+            delta_files_set,
+            effective_files,
+            unshadowed_base_files,
+            effective_node_count,
+            effective_edge_count,
+            shadowed_base_edges_dropped,
+            base_file_count,
+            base_node_count,
+            delta_file_count,
+            delta_node_count,
+            is_dirty_overlay,
+            capabilities,
+        })
+    }
+
+    pub fn provenance(&self) -> DeltaViewProvenance {
+        let topology_completeness = if !self.is_dirty_overlay {
+            TopologyCompleteness::CompleteCleanSnapshot
+        } else {
+            TopologyCompleteness::PartialDirtyOverlay {
+                dirty_file_count: self.shadowed_base_files.len(),
+                omitted_cross_boundary_edges_possible: true,
+                shadowed_base_edges_dropped: self.shadowed_base_edges_dropped,
+            }
+        };
+        DeltaViewProvenance {
+            effective_generation_id: self.generation_id.clone(),
+            base_generation_id: self.base.generation_id().to_string(),
+            base_payload_binding_hex: self.base_payload_binding_hex.clone(),
+            dirty_change_set_digest_hex: self.dirty_change_set_digest_hex.clone(),
+            admitted_delta_paths: self.delta_files_set.clone(),
+            shadowed_base_paths: self.shadowed_base_files.clone(),
+            unsupported_or_rejected_dirty_paths: self.unsupported_or_rejected_dirty_paths.clone(),
+            topology_completeness,
+        }
+    }
+
+    pub fn base_view(&self) -> &B {
+        &self.base
+    }
+
+    pub fn delta_view(&self) -> &D {
+        &self.delta
+    }
+
+    fn decode_base_node_if_unshadowed(&self, raw_nid: u32) -> Option<(NodeId, GraphNodeRef)> {
+        if (raw_nid as usize) >= self.base_node_count {
+            return None;
+        }
+        let n = self.base.node_by_id(NodeId(raw_nid))?;
+        let fid = n.file_id.0 as usize;
+        if self
+            .shadowed_existing_base_fids
+            .get(fid)
+            .copied()
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        Some((NodeId(raw_nid), n))
+    }
+
+    fn remap_base_node(mut n: GraphNodeRef) -> GraphNodeRef {
+        n.id = NodeId(encode_base_u32(n.id.0));
+        n.file_id = FileId(encode_base_u32(n.file_id.0));
+        n
+    }
+
+    fn remap_delta_node(mut n: GraphNodeRef) -> GraphNodeRef {
+        n.id = NodeId(encode_delta_u32(n.id.0));
+        n.file_id = FileId(encode_delta_u32(n.file_id.0));
+        n
+    }
+
+    fn base_lookup_name_bounded(&self, name: &str, limit: usize) -> Vec<GraphNodeRef> {
+        let mut out = Vec::new();
+        for rp in &self.unshadowed_base_files {
+            for bn in self.base.symbols_in_file(rp) {
+                if bn.name == "<module>" || bn.kind == "module" {
+                    continue;
+                }
+                if bn.name == name {
+                    out.push(Self::remap_base_node(bn));
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn base_lookup_prefix_bounded(&self, prefix: &str, limit: usize) -> Vec<GraphNodeRef> {
+        #[derive(Clone, Eq, PartialEq)]
+        struct PrefixEntry {
+            name: String,
+            rel_path: String,
+            ck: String,
+            node: GraphNodeRef,
+        }
+        impl Ord for PrefixEntry {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.name
+                    .cmp(&other.name)
+                    .then_with(|| self.rel_path.cmp(&other.rel_path))
+                    .then_with(|| self.ck.cmp(&other.ck))
+            }
+        }
+        impl PartialOrd for PrefixEntry {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap: BinaryHeap<PrefixEntry> = BinaryHeap::new();
+        for rp in &self.unshadowed_base_files {
+            for bn in self.base.symbols_in_file(rp) {
+                if bn.name == "<module>" || bn.kind == "module" {
+                    continue;
+                }
+                if !bn.name.starts_with(prefix) {
+                    continue;
+                }
+                let entry = PrefixEntry {
+                    name: bn.name.clone(),
+                    rel_path: rp.clone(),
+                    ck: bn.canonical_key.clone(),
+                    node: Self::remap_base_node(bn),
+                };
+                if heap.len() < limit {
+                    heap.push(entry);
+                } else if let Some(worst) = heap.peek() {
+                    if &entry < worst {
+                        heap.pop();
+                        heap.push(entry);
+                    }
+                }
+            }
+        }
+        heap.into_sorted_vec().into_iter().map(|e| e.node).collect()
+    }
+}
+
+fn ck_file_part(ck: &str) -> &str {
+    ck.split_once("::").map(|(f, _)| f).unwrap_or(ck)
+}
+
+fn merge_sorted_name_hits(
+    base_it: impl Iterator<Item = GraphNodeRef>,
+    delta_it: impl Iterator<Item = GraphNodeRef>,
+    limit: usize,
+) -> Vec<GraphNodeRef> {
+    let mut merged: Vec<GraphNodeRef> = Vec::new();
+    for item in base_it.chain(delta_it) {
+        merged.push(item);
+    }
+    merged.sort_by(|a, b| {
+        ck_file_part(&a.canonical_key)
+            .cmp(ck_file_part(&b.canonical_key))
+            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+    });
+    merged.truncate(limit);
+    merged
+}
+
+fn merge_sorted_prefix_hits(
+    base_it: impl Iterator<Item = GraphNodeRef>,
+    delta_it: impl Iterator<Item = GraphNodeRef>,
+    limit: usize,
+) -> Vec<GraphNodeRef> {
+    let mut merged: Vec<GraphNodeRef> = Vec::new();
+    for item in base_it.chain(delta_it) {
+        merged.push(item);
+    }
+    merged.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| ck_file_part(&a.canonical_key).cmp(ck_file_part(&b.canonical_key)))
+            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+    });
+    merged.truncate(limit);
+    merged
+}
+
+impl<B: GraphIndexView, D: GraphIndexView> GraphIndexView for BasePlusDeltaView<B, D> {
+    fn generation_id(&self) -> &str {
+        &self.generation_id
+    }
+
+    fn source_revision(&self) -> Option<&str> {
+        self.base.source_revision()
+    }
+
+    fn node_count(&self) -> usize {
+        self.effective_node_count
+    }
+
+    fn edge_count(&self) -> usize {
+        self.effective_edge_count
+    }
+
+    fn lookup_symbol(&self, canonical_key: &str) -> Option<GraphNodeRef> {
+        let file_part = ck_file_part(canonical_key);
+        if self.delta_files_set.contains(file_part) {
+            return self
+                .delta
+                .lookup_symbol(canonical_key)
+                .map(Self::remap_delta_node);
+        }
+        if self.shadowed_base_files.contains(file_part) {
+            return None;
+        }
+        self.base
+            .lookup_symbol(canonical_key)
+            .map(Self::remap_base_node)
+    }
+
+    fn symbols_in_file(&self, rel_path: &str) -> Vec<GraphNodeRef> {
+        if self.delta_files_set.contains(rel_path) {
+            return self
+                .delta
+                .symbols_in_file(rel_path)
+                .into_iter()
+                .map(Self::remap_delta_node)
+                .collect();
+        }
+        if self.shadowed_base_files.contains(rel_path) {
+            return Vec::new();
+        }
+        self.base
+            .symbols_in_file(rel_path)
+            .into_iter()
+            .map(Self::remap_base_node)
+            .collect()
+    }
+
+    fn incoming_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {
+        match decode_tagged_u32(node.0) {
+            Some(DecodedId::Delta(raw)) => {
+                if (raw as usize) >= self.delta_node_count {
+                    return Vec::new();
+                }
+                self.delta
+                    .incoming_edges(NodeId(raw))
+                    .into_iter()
+                    .map(|mut e| {
+                        e.src = NodeId(encode_delta_u32(e.src.0));
+                        e.dst = NodeId(encode_delta_u32(e.dst.0));
+                        e
+                    })
+                    .collect()
+            }
+            Some(DecodedId::Base(raw)) => {
+                let Some((raw_dst, _)) = self.decode_base_node_if_unshadowed(raw) else {
+                    return Vec::new();
+                };
+                self.base
+                    .incoming_edges(raw_dst)
+                    .into_iter()
+                    .filter_map(|mut e| {
+                        let _ = self.decode_base_node_if_unshadowed(e.src.0)?;
+                        e.src = NodeId(encode_base_u32(e.src.0));
+                        e.dst = NodeId(encode_base_u32(e.dst.0));
+                        Some(e)
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn outgoing_edges(&self, node: NodeId) -> Vec<GraphEdgeRef> {
+        match decode_tagged_u32(node.0) {
+            Some(DecodedId::Delta(raw)) => {
+                if (raw as usize) >= self.delta_node_count {
+                    return Vec::new();
+                }
+                self.delta
+                    .outgoing_edges(NodeId(raw))
+                    .into_iter()
+                    .map(|mut e| {
+                        e.src = NodeId(encode_delta_u32(e.src.0));
+                        e.dst = NodeId(encode_delta_u32(e.dst.0));
+                        e
+                    })
+                    .collect()
+            }
+            Some(DecodedId::Base(raw)) => {
+                let Some((raw_src, _)) = self.decode_base_node_if_unshadowed(raw) else {
+                    return Vec::new();
+                };
+                self.base
+                    .outgoing_edges(raw_src)
+                    .into_iter()
+                    .filter_map(|mut e| {
+                        let _ = self.decode_base_node_if_unshadowed(e.dst.0)?;
+                        e.src = NodeId(encode_base_u32(e.src.0));
+                        e.dst = NodeId(encode_base_u32(e.dst.0));
+                        Some(e)
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn search_terms(&self, terms: &[String], limit: usize) -> Vec<SearchHit> {
+        if terms.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let eff_limit = limit.min(self.effective_files.len());
+        if eff_limit == 0 {
+            return Vec::new();
+        }
+        let d_raw = self.delta.search_terms(terms, eff_limit);
+        let mut d_sorted: Vec<(SearchHit, String)> = d_raw
+            .into_iter()
+            .filter_map(|h| {
+                let n = self.delta.node_by_id(h.node_id)?;
+                let rp = self.delta.file_path(n.file_id)?;
+                Some((
+                    SearchHit {
+                        node_id: NodeId(encode_delta_u32(h.node_id.0)),
+                        score: h.score,
+                    },
+                    rp,
+                ))
+            })
+            .collect();
+        d_sorted.sort_by(|a, b| {
+            b.0.score
+                .total_cmp(&a.0.score)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let mut out: Vec<SearchHit> = d_sorted
+            .into_iter()
+            .take(eff_limit)
+            .map(|(h, _)| h)
+            .collect();
+
+        if out.len() < eff_limit {
+            let rem = eff_limit - out.len();
+            let base_fetch = rem
+                .saturating_add(self.shadowed_existing_base_file_count)
+                .min(self.base_file_count);
+            let b_raw = self.base.search_terms(terms, base_fetch);
+            let mut b_sorted: Vec<(SearchHit, String)> = b_raw
+                .into_iter()
+                .filter_map(|h| {
+                    let (_, n) = self.decode_base_node_if_unshadowed(h.node_id.0)?;
+                    let rp = self.base.file_path(n.file_id)?;
+                    Some((
+                        SearchHit {
+                            node_id: NodeId(encode_base_u32(h.node_id.0)),
+                            score: h.score,
+                        },
+                        rp,
+                    ))
+                })
+                .collect();
+            b_sorted.sort_by(|a, b| {
+                b.0.score
+                    .total_cmp(&a.0.score)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            out.extend(b_sorted.into_iter().take(rem).map(|(h, _)| h));
+        }
+        out
+    }
+
+    fn file_capability(&self, rel_path: &str) -> Option<FileCapability> {
+        if self.delta_files_set.contains(rel_path) {
+            return self.delta.file_capability(rel_path);
+        }
+        if self.shadowed_base_files.contains(rel_path) {
+            return None;
+        }
+        self.base.file_capability(rel_path)
+    }
+
+    fn capabilities(&self) -> GraphViewCapabilities {
+        self.capabilities
+    }
+
+    fn file_count(&self) -> usize {
+        self.effective_files.len()
+    }
+
+    fn file_path(&self, file_id: FileId) -> Option<String> {
+        match decode_tagged_u32(file_id.0) {
+            Some(DecodedId::Delta(raw)) => {
+                if (raw as usize) >= self.delta_file_count {
+                    return None;
+                }
+                self.delta.file_path(FileId(raw))
+            }
+            Some(DecodedId::Base(raw)) => {
+                if (raw as usize) >= self.base_file_count {
+                    return None;
+                }
+                if self
+                    .shadowed_existing_base_fids
+                    .get(raw as usize)
+                    .copied()
+                    .unwrap_or(true)
+                {
+                    return None;
+                }
+                self.base.file_path(FileId(raw))
+            }
+            None => None,
+        }
+    }
+
+    fn files(&self) -> Vec<String> {
+        self.effective_files.clone()
+    }
+
+    fn files_with_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
+        if limit == 0 || self.effective_files.is_empty() {
+            return Vec::new();
+        }
+        let start = if prefix.is_empty() {
+            0
+        } else {
+            self.effective_files
+                .partition_point(|p| p.as_str() < prefix)
+        };
+        let mut out = Vec::new();
+        for p in &self.effective_files[start..] {
+            if !prefix.is_empty() && !p.starts_with(prefix) {
+                break;
+            }
+            out.push(p.clone());
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    fn node_by_id(&self, node: NodeId) -> Option<GraphNodeRef> {
+        match decode_tagged_u32(node.0) {
+            Some(DecodedId::Delta(raw)) => {
+                if (raw as usize) >= self.delta_node_count {
+                    return None;
+                }
+                self.delta
+                    .node_by_id(NodeId(raw))
+                    .map(Self::remap_delta_node)
+            }
+            Some(DecodedId::Base(raw)) => {
+                let (_, n) = self.decode_base_node_if_unshadowed(raw)?;
+                Some(Self::remap_base_node(n))
+            }
+            None => None,
+        }
+    }
+
+    fn lookup_symbols_by_name(&self, name: &str, limit: usize) -> Vec<GraphNodeRef> {
+        if name.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let eff_limit = limit.min(self.effective_node_count);
+        if eff_limit == 0 {
+            return Vec::new();
+        }
+        let b_hits = self.base_lookup_name_bounded(name, eff_limit);
+        let d_hits = self
+            .delta
+            .lookup_symbols_by_name(name, eff_limit)
+            .into_iter()
+            .map(Self::remap_delta_node);
+        merge_sorted_name_hits(b_hits.into_iter(), d_hits, eff_limit)
+    }
+
+    fn lookup_symbols_by_prefix(&self, prefix: &str, limit: usize) -> Vec<GraphNodeRef> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let eff_limit = limit.min(self.effective_node_count);
+        if eff_limit == 0 {
+            return Vec::new();
+        }
+        let b_hits = self.base_lookup_prefix_bounded(prefix, eff_limit);
+        let d_hits = self
+            .delta
+            .lookup_symbols_by_prefix(prefix, eff_limit)
+            .into_iter()
+            .map(Self::remap_delta_node);
+        merge_sorted_prefix_hits(b_hits.into_iter(), d_hits, eff_limit)
+    }
+
+    fn community_names(&self) -> Vec<String> {
+        if self.is_dirty_overlay {
+            Vec::new()
+        } else {
+            self.base.community_names()
+        }
+    }
+
+    fn node_community_id(&self, node: NodeId) -> Option<u32> {
+        if self.is_dirty_overlay {
+            return None;
+        }
+        match decode_tagged_u32(node.0) {
+            Some(DecodedId::Base(raw)) => {
+                let (nid, _) = self.decode_base_node_if_unshadowed(raw)?;
+                self.base.node_community_id(nid)
+            }
+            _ => None,
+        }
+    }
+
+    fn file_community_id(&self, rel_path: &str) -> Option<u32> {
+        if self.is_dirty_overlay || self.shadowed_base_files.contains(rel_path) {
+            return None;
+        }
+        self.base.file_community_id(rel_path)
+    }
+
+    fn node_ast_fp(&self, node: NodeId) -> NodeAstFp {
+        match decode_tagged_u32(node.0) {
+            Some(DecodedId::Delta(raw)) => {
+                if (raw as usize) >= self.delta_node_count {
+                    return NodeAstFp::NodeNotFound;
+                }
+                self.delta.node_ast_fp(NodeId(raw))
+            }
+            Some(DecodedId::Base(raw)) => {
+                let Some((nid, _)) = self.decode_base_node_if_unshadowed(raw) else {
+                    return NodeAstFp::NodeNotFound;
+                };
+                self.base.node_ast_fp(nid)
+            }
+            None => NodeAstFp::NodeNotFound,
+        }
+    }
+
+    fn unresolved_items_in_file(&self, rel_path: &str) -> FileUnresolvedItems {
+        if self.delta_files_set.contains(rel_path) {
+            return self.delta.unresolved_items_in_file(rel_path);
+        }
+        if self.shadowed_base_files.contains(rel_path) {
+            return FileUnresolvedItems::Unavailable {
+                known_count: None,
+                reason: UnresolvedItemsUnavailableReason::FileNotIndexed,
+            };
+        }
+        self.base.unresolved_items_in_file(rel_path)
+    }
+}
+
+fn validate_partition_files<V: GraphIndexView>(v: &V) -> Result<Vec<String>, DeltaViewError> {
+    let fc = v.file_count();
+    let files = v.files();
+    if files.len() != fc {
+        return Err(DeltaViewError::UnsortedOrDuplicateFiles {
+            reason: format!("files().len() {} != file_count() {}", files.len(), fc),
+        });
+    }
+    for (idx, p) in files.iter().enumerate() {
+        validate_normalized_rel_path(p)?;
+        if idx > 0 && files[idx - 1] >= *p {
+            return Err(DeltaViewError::UnsortedOrDuplicateFiles {
+                reason: format!("'{}' >= '{}'", files[idx - 1], p),
+            });
+        }
+        let actual = v.file_path(FileId(idx as u32));
+        if actual.as_deref() != Some(p.as_str()) {
+            return Err(DeltaViewError::DenseFileIdInvariantViolated {
+                index: idx,
+                expected: p.clone(),
+                actual,
+            });
+        }
+    }
+    if v.file_path(FileId(fc as u32)).is_some() {
+        return Err(DeltaViewError::InvalidExternalFileId {
+            file_id: fc as u32,
+            file_count: fc,
+        });
+    }
+    Ok(files)
+}
+
+fn validate_partition_nodes<V: GraphIndexView>(
+    v: &V,
+    files: &[String],
+) -> Result<BTreeSet<String>, DeltaViewError> {
+    let nc = v.node_count();
+    let fc = files.len();
+    let mut seen_keys = BTreeSet::new();
+    for nid in 0..nc {
+        let Some(node) = v.node_by_id(NodeId(nid as u32)) else {
+            return Err(DeltaViewError::InvalidExternalNodeId {
+                node_id: nid as u32,
+                node_count: nc,
+            });
+        };
+        if (node.id.0 >> 30) != 0 || node.id.0 as usize != nid {
+            return Err(DeltaViewError::InvalidExternalNodeId {
+                node_id: node.id.0,
+                node_count: nc,
+            });
+        }
+        if (node.file_id.0 >> 30) != 0 || (node.file_id.0 as usize) >= fc {
+            return Err(DeltaViewError::InvalidExternalFileId {
+                file_id: node.file_id.0,
+                file_count: fc,
+            });
+        }
+        let expected_prefix = format!("{}::", files[node.file_id.0 as usize]);
+        if !node.canonical_key.starts_with(&expected_prefix) {
+            return Err(DeltaViewError::InvalidCanonicalKey {
+                canonical_key: node.canonical_key,
+                expected_prefix,
+            });
+        }
+        if !seen_keys.insert(node.canonical_key.clone()) {
+            return Err(DeltaViewError::DuplicateCanonicalKey {
+                canonical_key: node.canonical_key,
+            });
+        }
+    }
+    Ok(seen_keys)
+}
+
+pub fn compute_external_base_content_binding(v: &dyn GraphIndexView) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"jev-l2-ext-base-binding-v1\0");
+    let gen_id = v.generation_id();
+    h.update(&(gen_id.len() as u32).to_le_bytes());
+    h.update(gen_id.as_bytes());
+    let rev = v.source_revision().unwrap_or("");
+    h.update(&(rev.len() as u32).to_le_bytes());
+    h.update(rev.as_bytes());
+    let files = v.files();
+    h.update(&(files.len() as u64).to_le_bytes());
+    for f in &files {
+        h.update(&(f.len() as u32).to_le_bytes());
+        h.update(f.as_bytes());
+        let syms = v.symbols_in_file(f);
+        h.update(&(syms.len() as u64).to_le_bytes());
+        for s in syms {
+            h.update(&(s.canonical_key.len() as u32).to_le_bytes());
+            h.update(s.canonical_key.as_bytes());
+            h.update(&(s.start_line as u64).to_le_bytes());
+            h.update(&(s.end_line as u64).to_le_bytes());
+            let edges = v.outgoing_edges(s.id);
+            h.update(&(edges.len() as u64).to_le_bytes());
+            for e in edges {
+                h.update(&[rel_u8(e.relation), conf_u8(e.confidence)]);
+                h.update(&e.dst.0.to_le_bytes());
+            }
+        }
+    }
+    hex::encode(h.finalize().as_bytes())
+}
+
+fn rel_u8(r: RelationKind) -> u8 {
+    match r {
+        RelationKind::Calls => 0,
+        RelationKind::ImportsFrom => 1,
+        RelationKind::Inherits => 2,
+        RelationKind::References => 3,
+        RelationKind::IndirectCall => 4,
+        RelationKind::RationaleFor => 5,
+    }
+}
+
+fn conf_u8(c: Confidence) -> u8 {
+    match c {
+        Confidence::Extracted => 0,
+        Confidence::Inferred => 1,
+    }
+}
+
+pub fn compute_effective_generation_id(
+    base_generation_id: &str,
+    source_revision: Option<&str>,
+    base_payload_binding_hex: &str,
+    shadowed_base_files: &BTreeSet<String>,
+    dirty_change_set_digest_hex: &str,
+    enabled_langs_mask: u32,
+    resolution_profile_id: u32,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"jev-l2-delta-gen-v1\0");
+    for s in [
+        base_generation_id,
+        source_revision.unwrap_or(""),
+        base_payload_binding_hex,
+    ] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&(shadowed_base_files.len() as u64).to_le_bytes());
+    for p in shadowed_base_files {
+        h.update(&(p.len() as u32).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    h.update(&(dirty_change_set_digest_hex.len() as u32).to_le_bytes());
+    h.update(dirty_change_set_digest_hex.as_bytes());
+    h.update(&enabled_langs_mask.to_le_bytes());
+    h.update(&resolution_profile_id.to_le_bytes());
+    let hex16 = hex::encode(&h.finalize().as_bytes()[..16]);
+    format!("{base_generation_id}+delta:{hex16}")
+}
+
+/// Domain-separated cryptographic seal helper for `HarvestProvenanceContext` (ER-L2-03).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_provenance_seal_hex(
+    effective_generation_id: &str,
+    base_generation_id: &str,
+    base_payload_binding_hex: &str,
+    dirty_change_set_digest_hex: &str,
+    admitted_delta_paths: &BTreeSet<String>,
+    shadowed_base_paths: &BTreeSet<String>,
+    unsupported_or_rejected_dirty_paths: &BTreeSet<String>,
+    freshness_tag: &str,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"jev-l2-prov-seal-v1\0");
+    for s in [
+        effective_generation_id,
+        base_generation_id,
+        base_payload_binding_hex,
+        dirty_change_set_digest_hex,
+        freshness_tag,
+    ] {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    for set in [
+        admitted_delta_paths,
+        shadowed_base_paths,
+        unsupported_or_rejected_dirty_paths,
+    ] {
+        h.update(&(set.len() as u64).to_le_bytes());
+        for p in set {
+            h.update(&(p.len() as u32).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+    }
+    hex::encode(&h.finalize().as_bytes()[..16])
+}
+
+/// Compile an ephemeral in-memory `OwnedCsrView` strictly from caller-captured dirty sources & manifests.
+/// Never touches `manifest.json`, `snapshots/`, or `ir_cache.sqlite` (OD-L2-STALE-BEHAVIOR / ER-L2-04).
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-bash",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+pub fn compile_dirty_overlay(
+    changes: &DirtyChangeSet,
+    manifests: &BTreeMap<String, Vec<u8>>,
+    budgets: &OverlayBudgets,
+) -> Result<OwnedCsrView, DeltaViewError> {
+    let mut total_manifest_bytes = 0usize;
+    for bytes in manifests.values() {
+        if bytes.len() > budgets.max_single_manifest_bytes {
+            return Err(DeltaViewError::BudgetExceeded {
+                resource: "max_single_manifest_bytes",
+                actual: bytes.len(),
+                limit: budgets.max_single_manifest_bytes,
+            });
+        }
+        total_manifest_bytes = total_manifest_bytes.saturating_add(bytes.len());
+        if total_manifest_bytes > budgets.max_total_manifest_bytes {
+            return Err(DeltaViewError::BudgetExceeded {
+                resource: "max_total_manifest_bytes",
+                actual: total_manifest_bytes,
+                limit: budgets.max_total_manifest_bytes,
+            });
+        }
+    }
+
+    let sources = changes.upserted_sources();
+    let builder = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, manifests)
+        .map_err(|e| DeltaViewError::CsrBuild(e.to_string()))?;
+    let ir = builder.into_graph();
+    if ir.nodes.len() > budgets.max_delta_nodes {
+        return Err(DeltaViewError::BudgetExceeded {
+            resource: "max_delta_nodes",
+            actual: ir.nodes.len(),
+            limit: budgets.max_delta_nodes,
+        });
+    }
+    if ir.edges.len() > budgets.max_delta_edges {
+        return Err(DeltaViewError::BudgetExceeded {
+            resource: "max_delta_edges",
+            actual: ir.edges.len(),
+            limit: budgets.max_delta_edges,
+        });
+    }
+
+    let snap = crate::compile_graph_ir_to_csr(
+        &ir,
+        crate::csr::CsrHeaderMetadata {
+            generation_id: 0,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 0,
+        },
+    )?;
+    if snap.string_arena.len() > budgets.max_delta_string_arena_bytes as usize {
+        return Err(DeltaViewError::BudgetExceeded {
+            resource: "max_delta_string_arena_bytes",
+            actual: snap.string_arena.len(),
+            limit: budgets.max_delta_string_arena_bytes as usize,
+        });
+    }
+    if (snap.posting_file_ids.len() as u64) > budgets.max_delta_postings {
+        return Err(DeltaViewError::BudgetExceeded {
+            resource: "max_delta_postings",
+            actual: snap.posting_file_ids.len(),
+            limit: budgets.max_delta_postings as usize,
+        });
+    }
+    let (bytes, _) = crate::serialize_framed_snapshot(&snap)?;
+    Ok(OwnedCsrView::from_bytes(&bytes)?)
+}

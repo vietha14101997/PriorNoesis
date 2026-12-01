@@ -1,0 +1,676 @@
+use crate::freshness::{
+    FreshnessStateKind, HarvestProvenanceContext, ProvenanceBindingError,
+};
+use crate::DEFAULT_WIDE_LIMIT;
+use jev_graph::{
+    tokenize_index_terms, FileCapability, FileId, FileUnresolvedItems, GraphIndexView,
+    GraphNodeRef, GraphViewCapabilities, NodeAstFp, NodeId, TopologyCompleteness,
+};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+pub const DEFAULT_MAX_QUERY_BYTES: usize = 4_096;
+pub const DEFAULT_MAX_INPUT_ITEMS_PER_FIELD: usize = 128;
+pub const DEFAULT_MAX_QUERY_TOKENS: usize = 64;
+pub const DEFAULT_PER_CHANNEL_RAW_LIMIT: usize = 256;
+pub const DEFAULT_MAX_UNIQUE_FILES_CONSIDERED: usize = 512;
+pub const DEFAULT_MAX_SYMBOLS_PER_CANDIDATE: usize = 16;
+pub const DEFAULT_MAX_RESULT_DTO_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchTermMode {
+    #[default]
+    MergeWithQuery,
+    OverrideQuery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestBudgets {
+    pub max_query_bytes: usize,
+    pub max_input_items_per_field: usize,
+    pub max_query_tokens: usize,
+    pub per_channel_raw_limit: usize,
+    pub max_unique_files_considered: usize,
+    pub max_symbols_per_candidate: usize,
+    pub wide_limit: usize,
+    pub max_result_dto_estimated_bytes: usize,
+}
+
+impl Default for HarvestBudgets {
+    fn default() -> Self {
+        Self {
+            max_query_bytes: DEFAULT_MAX_QUERY_BYTES,
+            max_input_items_per_field: DEFAULT_MAX_INPUT_ITEMS_PER_FIELD,
+            max_query_tokens: DEFAULT_MAX_QUERY_TOKENS,
+            per_channel_raw_limit: DEFAULT_PER_CHANNEL_RAW_LIMIT,
+            max_unique_files_considered: DEFAULT_MAX_UNIQUE_FILES_CONSIDERED,
+            max_symbols_per_candidate: DEFAULT_MAX_SYMBOLS_PER_CANDIDATE,
+            wide_limit: DEFAULT_WIDE_LIMIT,
+            max_result_dto_estimated_bytes: DEFAULT_MAX_RESULT_DTO_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HarvestRequest {
+    pub query: String,
+    pub canonical_keys: Vec<String>,
+    pub file_paths: Vec<String>,
+    pub path_prefixes: Vec<String>,
+    pub short_names: Vec<String>,
+    pub symbol_prefixes: Vec<String>,
+    pub search_terms: Vec<String>,
+    pub search_term_mode: SearchTermMode,
+    pub scope_prefix: Option<String>,
+    pub budgets: HarvestBudgets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarvestChannel {
+    CanonicalKey = 0,
+    FilePath = 1,
+    ShortNameExact = 2,
+    ShortNamePrefix = 3,
+    PathPrefix = 4,
+    LexicalSearchDelta = 5,
+    LexicalSearchBase = 6,
+}
+
+impl HarvestChannel {
+    pub const fn tier(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CanonicalKey => "canonical_key",
+            Self::FilePath => "file_path",
+            Self::ShortNameExact => "short_name_exact",
+            Self::ShortNamePrefix => "short_name_prefix",
+            Self::PathPrefix => "path_prefix",
+            Self::LexicalSearchDelta => "lexical_search_delta",
+            Self::LexicalSearchBase => "lexical_search_base",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSource {
+    BaseSnapshot,
+    DirtyDelta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreComparability {
+    BaseSnapshotBm25,
+    DeltaOverlayBm25Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LexicalScoreRecord {
+    pub score: f32,
+    pub comparability: ScoreComparability,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedSymbol {
+    pub node_id: NodeId,
+    pub canonical_key: String,
+    pub name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub ast_fp: NodeAstFp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityMetadata {
+    pub id: u32,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarvestCandidate {
+    pub rel_path: String,
+    pub file_id: Option<FileId>,
+    pub view_generation_id: String,
+    pub source: CandidateSource,
+    pub best_channel: HarvestChannel,
+    pub channels: Vec<HarvestChannel>,
+    pub matched_symbols: Vec<MatchedSymbol>,
+    pub lexical_score: Option<LexicalScoreRecord>,
+    pub file_capability: Option<FileCapability>,
+    pub unresolved_items: FileUnresolvedItems,
+    pub community: Option<CommunityMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestDiagnostics {
+    pub total_raw_matches: usize,
+    pub deduplicated_count: usize,
+    pub truncated_count: usize,
+    pub upstream_channel_saturated: bool,
+    pub exhaustive_global_top_k_guaranteed: bool,
+    pub channel_counts: BTreeMap<String, usize>,
+    pub capabilities: GraphViewCapabilities,
+    pub topology_completeness: TopologyCompleteness,
+    pub freshness_state_kind: FreshnessStateKind,
+    pub search_score_comparability_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarvestResult {
+    pub view_generation_id: String,
+    pub source_revision: Option<String>,
+    pub candidates: Vec<HarvestCandidate>,
+    pub diagnostics: HarvestDiagnostics,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum HarvestError {
+    #[error("provenance cryptographic integrity verification failed")]
+    ProvenanceIntegrityViolation,
+    #[error("provenance and view generation mismatch: {0}")]
+    ProvenanceViewMismatch(String),
+    #[error("inconsistent graph view reference: {0}")]
+    InconsistentViewReference(String),
+    #[error("harvest budget '{resource}' exceeded: actual {actual} > limit {limit}")]
+    BudgetExceeded {
+        resource: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+}
+
+fn normalize_path_token(s: &str) -> String {
+    s.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn normalize_ident_list(raw: &[String], max_items: usize, resource: &'static str) -> Result<Vec<String>, HarvestError> {
+    let mut set = BTreeSet::new();
+    for s in raw {
+        let t = s.trim();
+        if !t.is_empty() {
+            set.insert(t.to_string());
+        }
+    }
+    if set.len() > max_items {
+        return Err(HarvestError::BudgetExceeded {
+            resource,
+            actual: set.len(),
+            limit: max_items,
+        });
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn normalize_path_list(raw: &[String], max_items: usize, resource: &'static str) -> Result<Vec<String>, HarvestError> {
+    let mut set = BTreeSet::new();
+    for s in raw {
+        let norm = normalize_path_token(s);
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    }
+    if set.len() > max_items {
+        return Err(HarvestError::BudgetExceeded {
+            resource,
+            actual: set.len(),
+            limit: max_items,
+        });
+    }
+    Ok(set.into_iter().collect())
+}
+
+struct FileAccumulator {
+    rel_path: String,
+    file_id: Option<FileId>,
+    source: CandidateSource,
+    channels: BTreeSet<HarvestChannel>,
+    symbols_by_ck: BTreeMap<String, MatchedSymbol>,
+    lexical_score: Option<LexicalScoreRecord>,
+}
+
+/// Deterministic Stage-1 candidate harvester operating strictly behind `&dyn GraphIndexView` (RC-L2-06).
+/// Contains zero CSR internal imports and zero bit-tag knowledge.
+pub fn harvest_candidates(
+    view: &dyn GraphIndexView,
+    provenance: &HarvestProvenanceContext,
+    req: &HarvestRequest,
+) -> Result<HarvestResult, HarvestError> {
+    match provenance.verify_binding(view) {
+        Ok(()) => {}
+        Err(ProvenanceBindingError::IntegrityViolation) => {
+            return Err(HarvestError::ProvenanceIntegrityViolation);
+        }
+        Err(e) => return Err(HarvestError::ProvenanceViewMismatch(e.to_string())),
+    }
+
+    let budgets = &req.budgets;
+    if req.query.len() > budgets.max_query_bytes {
+        return Err(HarvestError::BudgetExceeded {
+            resource: "max_query_bytes",
+            actual: req.query.len(),
+            limit: budgets.max_query_bytes,
+        });
+    }
+
+    let canonical_keys = normalize_ident_list(
+        &req.canonical_keys,
+        budgets.max_input_items_per_field,
+        "max_input_items_per_field(canonical_keys)",
+    )?;
+    let file_paths = normalize_path_list(
+        &req.file_paths,
+        budgets.max_input_items_per_field,
+        "max_input_items_per_field(file_paths)",
+    )?;
+    let path_prefixes = normalize_path_list(
+        &req.path_prefixes,
+        budgets.max_input_items_per_field,
+        "max_input_items_per_field(path_prefixes)",
+    )?;
+    let short_names = normalize_ident_list(
+        &req.short_names,
+        budgets.max_input_items_per_field,
+        "max_input_items_per_field(short_names)",
+    )?;
+    let symbol_prefixes = normalize_ident_list(
+        &req.symbol_prefixes,
+        budgets.max_input_items_per_field,
+        "max_input_items_per_field(symbol_prefixes)",
+    )?;
+
+    let mut term_set = BTreeSet::new();
+    match req.search_term_mode {
+        SearchTermMode::MergeWithQuery => {
+            for t in tokenize_index_terms(&req.query) {
+                term_set.insert(t);
+            }
+            for s in &req.search_terms {
+                for t in tokenize_index_terms(s) {
+                    term_set.insert(t);
+                }
+            }
+        }
+        SearchTermMode::OverrideQuery => {
+            for s in &req.search_terms {
+                let low = s.trim().to_ascii_lowercase();
+                if !low.is_empty() {
+                    term_set.insert(low);
+                }
+            }
+        }
+    }
+    if term_set.len() > budgets.max_query_tokens {
+        return Err(HarvestError::BudgetExceeded {
+            resource: "max_query_tokens",
+            actual: term_set.len(),
+            limit: budgets.max_query_tokens,
+        });
+    }
+    let search_terms: Vec<String> = term_set.into_iter().collect();
+
+    let scope_norm = req
+        .scope_prefix
+        .as_deref()
+        .map(normalize_path_token)
+        .filter(|s| !s.is_empty());
+
+    let delta_paths = provenance.admitted_delta_paths();
+    let shadowed_paths = provenance.shadowed_base_paths();
+
+    struct HarvestCollector<'a> {
+        view: &'a dyn GraphIndexView,
+        budgets: &'a HarvestBudgets,
+        scope_prefix: &'a Option<String>,
+        delta_paths: &'a BTreeSet<String>,
+        shadowed_paths: &'a BTreeSet<String>,
+        by_file: BTreeMap<String, FileAccumulator>,
+        channel_counts: BTreeMap<String, usize>,
+        total_raw_matches: usize,
+        upstream_channel_saturated: bool,
+    }
+
+    impl<'a> HarvestCollector<'a> {
+        fn in_scope(&self, rel_path: &str) -> bool {
+            let Some(ref scope) = self.scope_prefix else {
+                return true;
+            };
+            if scope.is_empty() {
+                return true;
+            }
+            rel_path.starts_with(scope)
+        }
+
+        fn record_hit(
+            &mut self,
+            rel_path: String,
+            file_id: Option<FileId>,
+            channel: HarvestChannel,
+            sym: Option<GraphNodeRef>,
+            lex_score: Option<f32>,
+        ) {
+            if !self.in_scope(&rel_path) {
+                return;
+            }
+            // Reject dead/deleted paths from appearing in Stage 1 results
+            if self.shadowed_paths.contains(&rel_path) && !self.delta_paths.contains(&rel_path) {
+                return;
+            }
+            self.total_raw_matches += 1;
+            *self
+                .channel_counts
+                .entry(channel.as_str().to_string())
+                .or_insert(0) += 1;
+
+            if !self.by_file.contains_key(&rel_path)
+                && self.by_file.len() >= self.budgets.max_unique_files_considered
+            {
+                self.upstream_channel_saturated = true;
+                return;
+            }
+
+            let source = if self.delta_paths.contains(&rel_path) {
+                CandidateSource::DirtyDelta
+            } else {
+                CandidateSource::BaseSnapshot
+            };
+
+            let acc = self
+                .by_file
+                .entry(rel_path.clone())
+                .or_insert_with(|| FileAccumulator {
+                    rel_path,
+                    file_id,
+                    source,
+                    channels: BTreeSet::new(),
+                    symbols_by_ck: BTreeMap::new(),
+                    lexical_score: None,
+                });
+            if acc.file_id.is_none() {
+                acc.file_id = file_id;
+            }
+            acc.channels.insert(channel);
+
+            if let Some(n) = sym {
+                if !acc.symbols_by_ck.contains_key(&n.canonical_key)
+                    && acc.symbols_by_ck.len() < self.budgets.max_symbols_per_candidate
+                {
+                    let ast_fp = self.view.node_ast_fp(n.id);
+                    acc.symbols_by_ck.insert(
+                        n.canonical_key.clone(),
+                        MatchedSymbol {
+                            node_id: n.id,
+                            canonical_key: n.canonical_key,
+                            name: n.name,
+                            kind: n.kind,
+                            start_line: n.start_line,
+                            end_line: n.end_line,
+                            ast_fp,
+                        },
+                    );
+                }
+            }
+
+            if let Some(sc) = lex_score {
+                let comp = match source {
+                    CandidateSource::DirtyDelta => ScoreComparability::DeltaOverlayBm25Local,
+                    CandidateSource::BaseSnapshot => ScoreComparability::BaseSnapshotBm25,
+                };
+                acc.lexical_score = Some(LexicalScoreRecord {
+                    score: sc,
+                    comparability: comp,
+                });
+            }
+        }
+    }
+
+    let raw_cap = budgets.per_channel_raw_limit;
+    let mut collector = HarvestCollector {
+        view,
+        budgets,
+        scope_prefix: &scope_norm,
+        delta_paths,
+        shadowed_paths,
+        by_file: BTreeMap::new(),
+        channel_counts: BTreeMap::new(),
+        total_raw_matches: 0,
+        upstream_channel_saturated: false,
+    };
+
+    // Channel 0: CanonicalKey
+    for ck in &canonical_keys {
+        if let Some(n) = view.lookup_symbol(ck) {
+            let rp = view.file_path(n.file_id).ok_or_else(|| {
+                HarvestError::InconsistentViewReference(format!(
+                    "node {} returned orphaned file_id {}",
+                    n.canonical_key, n.file_id.0
+                ))
+            })?;
+            collector.record_hit(rp, Some(n.file_id), HarvestChannel::CanonicalKey, Some(n), None);
+        }
+    }
+
+    // Channel 1: FilePath
+    for fp in &file_paths {
+        if view.file_capability(fp).is_some() || !view.symbols_in_file(fp).is_empty() {
+            let syms = view.symbols_in_file(fp);
+            let fid = syms.first().map(|s| s.file_id);
+            let sym = syms.into_iter().find(|s| s.kind != "module");
+            collector.record_hit(fp.clone(), fid, HarvestChannel::FilePath, sym, None);
+        }
+    }
+
+    // Channel 2: ShortNameExact
+    for name in &short_names {
+        let hits = view.lookup_symbols_by_name(name, raw_cap);
+        if raw_cap > 0 && hits.len() >= raw_cap {
+            collector.upstream_channel_saturated = true;
+        }
+        for n in hits {
+            let rp = view.file_path(n.file_id).ok_or_else(|| {
+                HarvestError::InconsistentViewReference(format!(
+                    "short_name hit {} has missing file_id {}",
+                    n.canonical_key, n.file_id.0
+                ))
+            })?;
+            collector.record_hit(
+                rp,
+                Some(n.file_id),
+                HarvestChannel::ShortNameExact,
+                Some(n),
+                None,
+            );
+        }
+    }
+
+    // Channel 3: ShortNamePrefix
+    for pfx in &symbol_prefixes {
+        let hits = view.lookup_symbols_by_prefix(pfx, raw_cap);
+        if raw_cap > 0 && hits.len() >= raw_cap {
+            collector.upstream_channel_saturated = true;
+        }
+        for n in hits {
+            let rp = view.file_path(n.file_id).ok_or_else(|| {
+                HarvestError::InconsistentViewReference(format!(
+                    "prefix hit {} has missing file_id {}",
+                    n.canonical_key, n.file_id.0
+                ))
+            })?;
+            collector.record_hit(
+                rp,
+                Some(n.file_id),
+                HarvestChannel::ShortNamePrefix,
+                Some(n),
+                None,
+            );
+        }
+    }
+
+    // Channel 4: PathPrefix
+    for pfx in &path_prefixes {
+        let hits = view.files_with_prefix(pfx, raw_cap);
+        if raw_cap > 0 && hits.len() >= raw_cap {
+            collector.upstream_channel_saturated = true;
+        }
+        for rp in hits {
+            let fid = view.symbols_in_file(&rp).first().map(|s| s.file_id);
+            collector.record_hit(rp, fid, HarvestChannel::PathPrefix, None, None);
+        }
+    }
+
+    // Channels 5 & 6: LexicalSearch (Delta / Base)
+    if !search_terms.is_empty() && raw_cap > 0 {
+        let hits = view.search_terms(&search_terms, raw_cap);
+        if hits.len() >= raw_cap {
+            collector.upstream_channel_saturated = true;
+        }
+        for h in hits {
+            let Some(n) = view.node_by_id(h.node_id) else {
+                return Err(HarvestError::InconsistentViewReference(format!(
+                    "search_terms returned unknown NodeId({})",
+                    h.node_id.0
+                )));
+            };
+            let rp = view.file_path(n.file_id).ok_or_else(|| {
+                HarvestError::InconsistentViewReference(format!(
+                    "search_terms node {} has missing file_id {}",
+                    n.id.0, n.file_id.0
+                ))
+            })?;
+            let ch = if delta_paths.contains(&rp) {
+                HarvestChannel::LexicalSearchDelta
+            } else {
+                HarvestChannel::LexicalSearchBase
+            };
+            collector.record_hit(rp, Some(n.file_id), ch, None, Some(h.score));
+        }
+    }
+
+    let HarvestCollector {
+        by_file,
+        channel_counts,
+        total_raw_matches,
+        upstream_channel_saturated,
+        ..
+    } = collector;
+
+    let view_caps = view.capabilities();
+    let comm_names = view.community_names();
+    let mut candidates: Vec<HarvestCandidate> = Vec::new();
+    let mut est_bytes: usize = 0;
+
+    for acc in by_file.into_values() {
+        let channels: Vec<HarvestChannel> = acc.channels.into_iter().collect();
+        let best_channel = *channels.first().expect("non-empty channel set");
+        let matched_symbols: Vec<MatchedSymbol> = acc.symbols_by_ck.into_values().collect();
+        let file_capability = view.file_capability(&acc.rel_path);
+        let unresolved_items = view.unresolved_items_in_file(&acc.rel_path);
+        let community = if matches!(
+            view_caps.communities,
+            jev_graph::CapabilitySupport::Supported
+        ) {
+            view.file_community_id(&acc.rel_path)
+                .filter(|&cid| cid > 0)
+                .map(|cid| CommunityMetadata {
+                    id: cid,
+                    name: comm_names.get((cid - 1) as usize).cloned(),
+                })
+        } else {
+            None
+        };
+
+        est_bytes = est_bytes.saturating_add(
+            acc.rel_path.len()
+                + matched_symbols
+                    .iter()
+                    .map(|s| s.canonical_key.len() + s.name.len() + 64)
+                    .sum::<usize>()
+                + 128,
+        );
+        if est_bytes > budgets.max_result_dto_estimated_bytes {
+            return Err(HarvestError::BudgetExceeded {
+                resource: "max_result_dto_estimated_bytes",
+                actual: est_bytes,
+                limit: budgets.max_result_dto_estimated_bytes,
+            });
+        }
+
+        candidates.push(HarvestCandidate {
+            rel_path: acc.rel_path,
+            file_id: acc.file_id,
+            view_generation_id: view.generation_id().to_string(),
+            source: acc.source,
+            best_channel,
+            channels,
+            matched_symbols,
+            lexical_score: acc.lexical_score,
+            file_capability,
+            unresolved_items,
+            community,
+        });
+    }
+
+    // 4-Level Deterministic Total Order strictly AFTER deduplication and BEFORE wide_limit truncation:
+    // 1. best_channel.tier() ASC
+    // 2. Within Tier 5 (LexicalSearchDelta) or Tier 6 (LexicalSearchBase) ONLY: score DESC
+    // 3. channels.len() DESC
+    // 4. rel_path ASC (UTF-8 total tiebreak)
+    candidates.sort_by(|a, b| {
+        let t_cmp = a.best_channel.tier().cmp(&b.best_channel.tier());
+        if t_cmp != Ordering::Equal {
+            return t_cmp;
+        }
+        if matches!(
+            a.best_channel,
+            HarvestChannel::LexicalSearchDelta | HarvestChannel::LexicalSearchBase
+        ) {
+            let sa = a.lexical_score.as_ref().map(|s| s.score).unwrap_or(0.0);
+            let sb = b.lexical_score.as_ref().map(|s| s.score).unwrap_or(0.0);
+            let s_cmp = sb.total_cmp(&sa);
+            if s_cmp != Ordering::Equal {
+                return s_cmp;
+            }
+        }
+        b.channels
+            .len()
+            .cmp(&a.channels.len())
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let deduplicated_count = candidates.len();
+    candidates.truncate(budgets.wide_limit);
+    let truncated_count = deduplicated_count.saturating_sub(candidates.len());
+
+    Ok(HarvestResult {
+        view_generation_id: view.generation_id().to_string(),
+        source_revision: view.source_revision().map(str::to_string),
+        candidates,
+        diagnostics: HarvestDiagnostics {
+            total_raw_matches,
+            deduplicated_count,
+            truncated_count,
+            upstream_channel_saturated,
+            exhaustive_global_top_k_guaranteed: !upstream_channel_saturated
+                && truncated_count == 0,
+            channel_counts,
+            capabilities: view_caps,
+            topology_completeness: provenance.topology_completeness().clone(),
+            freshness_state_kind: provenance.freshness_state_kind(),
+            search_score_comparability_note:
+                "Partitioned S1a retrieval: DeltaOverlayBm25Local scores (small delta corpus N) and BaseSnapshotBm25 scores (base corpus N) are incomparable and never compared across channels."
+                    .to_string(),
+        },
+    })
+}

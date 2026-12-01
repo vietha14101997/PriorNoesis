@@ -1473,3 +1473,116 @@ fn scan_platform(
         "fail-closed O_NOFOLLOW worktree scanning requires Unix".to_string(),
     ))
 }
+
+/// Additive read-only manifest filename predicate exposing existing scanner rules for Stage 0.
+pub fn is_manifest_file_name_for_mask(name: &str, enabled_langs_mask: u32) -> bool {
+    is_manifest_file_name(name, enabled_langs_mask)
+}
+
+/// Additive read-only source candidate predicate exposing existing scanner rules for Stage 0.
+pub fn is_enabled_source_rel_path_for_mask(rel_path: &str, enabled_langs_mask: u32) -> bool {
+    is_enabled_source_rel_path(rel_path, enabled_langs_mask)
+}
+
+/// Additive classification of a single path + raw bytes under exact scanner admission predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScannerEntryClassification {
+    IgnoredDirComponent,
+    Manifest,
+    AdmittedSource,
+    RejectedCHeader,
+    RejectedCppHeader,
+    RejectedKotlinSource,
+    RejectedSwiftSource,
+    RejectedBashSource,
+    Unadmitted,
+}
+
+/// Returns `true` when `rel_path` passes `IGNORED_DIRS` and language-specific build-dir exclusions.
+pub fn is_path_excluded_by_scanner_dirs(rel_path: &str) -> bool {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    for (idx, part) in parts.iter().enumerate() {
+        let is_dir = idx + 1 < parts.len();
+        if is_dir && IGNORED_DIRS.contains(part) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apply the exact scanner admission predicates to a normalized `rel_path` and its byte contents.
+pub fn classify_workspace_entry_bytes(
+    rel_path: &str,
+    bytes: &[u8],
+    enabled_langs_mask: u32,
+) -> ScannerEntryClassification {
+    if is_path_excluded_by_scanner_dirs(rel_path) {
+        return ScannerEntryClassification::IgnoredDirComponent;
+    }
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if is_manifest_file_name(name, enabled_langs_mask) {
+        if (bytes.len() as u64) <= MAX_MANIFEST_BYTES {
+            return ScannerEntryClassification::Manifest;
+        }
+        return ScannerEntryClassification::Unadmitted;
+    }
+    if !is_enabled_source_rel_path(rel_path, enabled_langs_mask) {
+        return ScannerEntryClassification::Unadmitted;
+    }
+    if is_c_candidate_path(rel_path) && !is_c_source_admitted(rel_path, bytes) {
+        return if is_c_header_path(rel_path) {
+            ScannerEntryClassification::RejectedCHeader
+        } else {
+            ScannerEntryClassification::Unadmitted
+        };
+    }
+    if is_cpp_candidate_path(rel_path) && !is_cpp_source_admitted(rel_path, bytes) {
+        return if is_cpp_header_path(rel_path) {
+            ScannerEntryClassification::RejectedCppHeader
+        } else {
+            ScannerEntryClassification::Unadmitted
+        };
+    }
+    if is_bash_candidate_path(rel_path) && !is_bash_source_admitted(rel_path, bytes) {
+        return ScannerEntryClassification::RejectedBashSource;
+    }
+    if is_kotlin_candidate_path(rel_path) && !is_kotlin_source_admitted(rel_path, bytes) {
+        return ScannerEntryClassification::RejectedKotlinSource;
+    }
+    if is_swift_candidate_path(rel_path) && !is_swift_source_admitted(rel_path, bytes) {
+        return ScannerEntryClassification::RejectedSwiftSource;
+    }
+    ScannerEntryClassification::AdmittedSource
+}
+
+/// Borrowed inputs for computing an exact `compute_dirty_sig_v2` digest in Stage 0 HEAD verification.
+pub struct WorktreeSigV2Inputs<'a> {
+    pub enabled_langs_mask: u32,
+    pub resolution_profile_id: u32,
+    pub git_oid_len: u8,
+    pub git_head_oid: &'a [u8; 32],
+    pub manifests: &'a BTreeMap<String, Vec<u8>>,
+    pub sources: &'a BTreeMap<String, Vec<u8>>,
+    pub c_rejected_header_paths: &'a BTreeSet<String>,
+    pub cpp_rejected_header_paths: &'a BTreeSet<String>,
+    pub kt_rejected_paths: &'a BTreeSet<String>,
+    pub kt_colocated_java_paths: &'a BTreeSet<String>,
+    pub swift_rejected_paths: &'a BTreeSet<String>,
+}
+
+/// Compute the exact 16-byte `dirty_sig_v2` digest using identical serialization to `scan_workspace_worktree_with_options`.
+pub fn compute_dirty_sig_v2_from_inputs(inputs: &WorktreeSigV2Inputs<'_>) -> [u8; 16] {
+    compute_dirty_sig_v2(
+        inputs.enabled_langs_mask,
+        inputs.resolution_profile_id,
+        inputs.git_oid_len,
+        inputs.git_head_oid,
+        inputs.manifests,
+        inputs.sources,
+        inputs.c_rejected_header_paths,
+        inputs.cpp_rejected_header_paths,
+        inputs.kt_rejected_paths,
+        inputs.kt_colocated_java_paths,
+        inputs.swift_rejected_paths,
+    )
+}

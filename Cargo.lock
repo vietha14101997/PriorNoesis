@@ -1180,6 +1180,8 @@ dependencies = [
  "jev-judgment",
  "jev-storage",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

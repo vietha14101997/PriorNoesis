@@ -27,6 +27,7 @@ pub mod cpp_ir;
 #[cfg(feature = "lang-cpp")]
 pub mod cpp_lang;
 pub mod csr;
+pub mod delta_view;
 #[cfg(feature = "lang-csharp")]
 pub mod csharp_ir;
 #[cfg(feature = "lang-csharp")]
@@ -99,12 +100,37 @@ pub mod workspace_ir;
 
 pub use csr::{
     compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities, quantize_posting_score_q16,
-    serialize_framed_snapshot, truncate_utf8_max_bytes, validate_framed_snapshot, CompactEdge,
-    CompactFileCapability, CsrBuildError, CsrGraphSnapshot, CsrHeaderMetadata, FileKind,
-    FileRecord, IndexHeader, ManifestExpectation, NodeRecord, OwnedCsrView,
-    SnapshotValidationError, CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER,
+    serialize_framed_snapshot, tokenize_index_terms, truncate_utf8_max_bytes,
+    validate_framed_snapshot, CompactEdge, CompactFileCapability, CsrBuildError, CsrGraphSnapshot,
+    CsrHeaderMetadata, FileKind, FileRecord, IndexHeader, ManifestExpectation, NodeRecord,
+    OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS, CURRENT_BUILDER_SEMANTICS_VER,
     JEVIDX_FORMAT_VERSION, JEVIDX_MAGIC, MAX_POSTING_SCORE_Q16, PREAMBLE_SIZE,
 };
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-bash",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+pub use delta_view::compile_dirty_overlay;
+pub use delta_view::{
+    compute_effective_generation_id, compute_external_base_content_binding,
+    compute_provenance_seal_hex, BasePlusDeltaView, DeltaViewError, DeltaViewProvenance,
+    DirtyChangeSet, DirtyFileChange, OverlayBudgets, TopologyCompleteness, BASE_TAG,
+    DEFAULT_MAX_AGGREGATE_DELTA_SOURCE_BYTES, DEFAULT_MAX_DELTA_EDGES, DEFAULT_MAX_DELTA_NODES,
+    DEFAULT_MAX_DELTA_POSTINGS, DEFAULT_MAX_DELTA_STRING_ARENA_BYTES, DEFAULT_MAX_DIRTY_OPS,
+    DEFAULT_MAX_MANIFEST_BYTES_SINGLE, DEFAULT_MAX_OVERLAY_FILES, DEFAULT_MAX_SINGLE_FILE_BYTES,
+    DEFAULT_MAX_TOTAL_MANIFEST_BYTES, DELTA_TAG, ID_PAYLOAD_MASK,
+};
+pub use jev_symbol::NodeId;
 pub use ir_cache::{
     CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey, IrCacheError,
     PublishCacheStats, IR_CODEC_VERSION,
@@ -182,7 +208,6 @@ pub use unified::UnifiedSymbolResolver;
 ))]
 pub use workspace_ir::WorkspaceGraphBuilder;
 
-use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;

@@ -1013,6 +1013,16 @@ fn tokenize_field(
     Ok(())
 }
 
+/// Deterministic L0 token extractor shared between CSR indexing and L2 Stage-1 queries.
+pub fn tokenize_index_terms(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = tokenize_field(s, |tok| {
+        out.push(tok.to_string());
+        Ok(())
+    });
+    out
+}
+
 fn file_has_valid_module_node(
     rel_path: &str,
     file_nodes: Option<&Vec<&crate::ir::IrNode>>,
@@ -2722,6 +2732,15 @@ pub(crate) fn archived_search_terms(
     terms: &[String],
     limit: usize,
 ) -> Vec<SearchHit> {
+    archived_search_terms_excluding(archived, terms, limit, &[])
+}
+
+pub(crate) fn archived_search_terms_excluding(
+    archived: &ArchivedCsrGraphSnapshot,
+    terms: &[String],
+    limit: usize,
+    excluded_fids: &[bool],
+) -> Vec<SearchHit> {
     if terms.is_empty() || limit == 0 || archived.terms.is_empty() {
         return Vec::new();
     }
@@ -2739,6 +2758,9 @@ pub(crate) fn archived_search_terms(
         let pe = archived.posting_offsets[t_idx + 1].to_native() as usize;
         for pidx in ps..pe {
             let fid = archived.posting_file_ids[pidx].to_native();
+            if excluded_fids.get(fid as usize).copied().unwrap_or(false) {
+                continue;
+            }
             let tf_score = archived.posting_scores_q16[pidx].to_native() as f64 / 4095.0;
             *file_scores.entry(fid).or_insert(0.0) += idf * tf_score;
         }
@@ -2901,13 +2923,30 @@ pub(crate) fn archived_lookup_symbols_by_name(
     name: &str,
     limit: usize,
 ) -> Vec<GraphNodeRef> {
+    archived_lookup_symbols_by_name_excluding(archived, name, limit, &[])
+}
+
+pub(crate) fn archived_lookup_symbols_by_name_excluding(
+    archived: &ArchivedCsrGraphSnapshot,
+    name: &str,
+    limit: usize,
+    excluded_fids: &[bool],
+) -> Vec<GraphNodeRef> {
     if name.is_empty() || limit == 0 || archived.nodes.is_empty() {
         return Vec::new();
     }
-    // Bounded incremental collection: never pre-allocate from untrusted `limit` (E04).
+    // Bounded incremental collection: never pre-allocate from untrusted `limit` (E04)
+    // and never materialize shadowed records (ER-L2-04).
     let mut out = Vec::new();
     for (idx, n) in archived.nodes.iter().enumerate() {
         if n.is_file_node {
+            continue;
+        }
+        if excluded_fids
+            .get(n.file_id.to_native() as usize)
+            .copied()
+            .unwrap_or(false)
+        {
             continue;
         }
         let lbl = archived_arena_str(archived, n.label_off.to_native(), n.label_len.to_native());
@@ -2926,13 +2965,29 @@ pub(crate) fn archived_lookup_symbols_by_prefix(
     prefix: &str,
     limit: usize,
 ) -> Vec<GraphNodeRef> {
+    archived_lookup_symbols_by_prefix_excluding(archived, prefix, limit, &[])
+}
+
+pub(crate) fn archived_lookup_symbols_by_prefix_excluding(
+    archived: &ArchivedCsrGraphSnapshot,
+    prefix: &str,
+    limit: usize,
+    excluded_fids: &[bool],
+) -> Vec<GraphNodeRef> {
     if prefix.is_empty() || limit == 0 || archived.nodes.is_empty() {
         return Vec::new();
     }
-    // Bounded max-heap of borrowed `(&str, u32)` sized <= min(matching_nodes, limit) (E04).
+    // Bounded max-heap of borrowed `(&str, u32)` sized <= min(unshadowed_matches, limit) (ER-L2-04).
     let mut heap: BinaryHeap<(&str, u32)> = BinaryHeap::new();
     for (idx, n) in archived.nodes.iter().enumerate() {
         if n.is_file_node {
+            continue;
+        }
+        if excluded_fids
+            .get(n.file_id.to_native() as usize)
+            .copied()
+            .unwrap_or(false)
+        {
             continue;
         }
         let lbl = archived_arena_str(archived, n.label_off.to_native(), n.label_len.to_native());
@@ -3046,7 +3101,7 @@ impl OwnedCsrView {
         &self.header
     }
 
-    fn archived(&self) -> &ArchivedCsrGraphSnapshot {
+    pub(crate) fn archived(&self) -> &ArchivedCsrGraphSnapshot {
         // SAFETY: `self.buf` is 16-byte aligned (`AlignedVec<16>`), `PREAMBLE_SIZE` (128)
         // is a multiple of 16, and `&self.buf[PREAMBLE_SIZE..]` was validated via
         // `validate_framed_snapshot` (`rkyv::access` + BLAKE3 + 6 stages) in `from_bytes`.
