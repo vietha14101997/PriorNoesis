@@ -362,7 +362,11 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
         assert!(expected_identities.len() >= 2);
 
         let mode_owned = mode.to_string();
-        let expected_calls = if mode == "unknown_qid" { 2 } else { 1 };
+        let expected_calls = if cfg!(feature = "online") && mode == "unknown_qid" {
+            2
+        } else {
+            1
+        };
         let captured_req: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let captured_bg = Arc::clone(&captured_req);
         let (base_url, hits, handle) = spawn_loopback_decisions_server(expected_calls, move |req| {
@@ -406,6 +410,8 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
             body
         });
 
+        let mut handle = Some(handle);
+
         let out = env.run(&[
             "--provider",
             "openrouter",
@@ -420,11 +426,11 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
             "alpha_handler_token beta_handler_token gamma_handler_token",
             "--json",
         ]);
-        if mode != "unknown_qid" {
-            handle.join().unwrap();
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(out.status.success(), "mode={mode} stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        if mode != "unknown_qid" {
+            handle.take().unwrap().join().unwrap();
+        }
         let stdout_s = String::from_utf8_lossy(&out.stdout);
         assert!(!stdout_s.contains("UNEXPECTED_RAW_PROVIDER_BLOB_DO_NOT_ECHO"));
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -530,9 +536,13 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                     "alpha_handler_token beta_handler_token gamma_handler_token",
                     "--json",
                 ]);
-                handle.join().unwrap();
-                assert_eq!(hits.load(Ordering::SeqCst), 2);
                 assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    2,
+                    "historical v1 cache entry must not suppress second HTTP request"
+                );
+                handle.take().unwrap().join().unwrap();
                 let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
                 assert_eq!(v2["shortlist"]["judgment"]["status"]["status"], "rejected_unknown_ids");
                 assert_eq!(v2["shortlist"]["judgment"]["fallback_used"], true);
@@ -560,7 +570,7 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
             }
             #[cfg(not(feature = "online"))]
             {
-                handle.join().unwrap();
+                handle.take().unwrap().join().unwrap();
             }
         }
     }
@@ -630,9 +640,9 @@ fn l6_a2_49_loopback_valid_applied_reranks_and_records_metrics() {
         "alpha_handler_token beta_handler_token gamma_handler_token",
         "--json",
     ]);
-    handle.join().unwrap();
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    handle.join().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let j = &v["shortlist"]["judgment"];
     assert_eq!(j["status"]["status"], "applied");
@@ -897,9 +907,9 @@ fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_contro
         "alpha_handler_token beta_handler_token gamma_handler_token",
         "--json",
     ]);
-    on_join.join().unwrap();
     assert!(on_out.status.success());
     assert_eq!(on_hits.load(Ordering::SeqCst), 1);
+    on_join.join().unwrap();
     let on_v: Value = serde_json::from_slice(&on_out.stdout).unwrap();
     assert_eq!(on_v["shortlist"]["judgment"]["status"]["status"], "applied");
     assert_eq!(on_v["shortlist"]["judgment"]["fallback_used"], false);
