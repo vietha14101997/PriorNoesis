@@ -1,7 +1,7 @@
 use crate::recall::{format_anchor_display, verify_shard_against_disk_with_resolver};
 use crate::store::{load_store_shards, with_namespace_write_tx};
 use crate::write_gate::classify_evidence;
-use crate::{decay_weight, MemoryError, MemoryShard, ShardStatus, TrustTier};
+use crate::{MemoryError, MemoryShard, ShardStatus, TrustTier};
 use jev_core::git::resolve_store_context;
 use jev_core::now_unix_secs;
 use jev_storage::{LockWaitBudget, StorageManager};
@@ -230,9 +230,8 @@ pub fn prune_shards_with_resolver(
         }
         let (vst, _) =
             verify_shard_against_disk_with_resolver(s, &ctx.effective_code_root, resolver);
-        let age_days = ((now - s.updated_at).max(0.0)) / 86_400.0;
         if vst == AnchorState::TargetRemoved
-            || decay_weight(s.trust, age_days, s.corroboration_count) < 0.12
+            || crate::effective_consumer_decay_weight(s, now) < 0.12
         {
             to_archive.push(s.id.clone());
         }

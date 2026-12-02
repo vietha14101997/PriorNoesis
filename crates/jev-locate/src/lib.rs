@@ -18,8 +18,8 @@ pub use freshness::{
     build_captured_file_blake3_map, evaluate_freshness_and_open,
     evaluate_freshness_and_open_with_hook, FreshnessPolicy, FreshnessStateKind,
     GraphFreshnessState, HarvestProvenanceAuthority, HarvestProvenanceSummary, HarvestViewHandle,
-    IncompatibleReason, MissingReason, OpenViewMode, SnapshotIdentity, Stage0ActiveView,
-    Stage0Session, StaleReason, UnavailableReason, UnsupportedReason,
+    IncompatibleReason, MissingReason, OpenViewMode, SnapshotIdentity, SourceApplicabilitySnapshot,
+    Stage0ActiveView, Stage0Session, StaleReason, UnavailableReason, UnsupportedReason,
     DEFAULT_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES,
     HARD_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES, HARD_MAX_OBSERVED_SOURCE_BYTES,
     HARD_MAX_OBSERVED_WORKTREE_FILES, HARD_MAX_REVALIDATION_RETRIES,
@@ -42,9 +42,9 @@ pub use harvest::{
 pub use judge::{
     build_metadata_only_decision_request, judge_unverified_synthetic, judge_verified, JudgeError,
     JudgedResultDto, JudgmentConfig, JudgmentDiagnostics, JudgmentPolicy, JudgmentStatus,
-    PreparedDecisionRequest, UnverifiedSyntheticJudged, VerifiedJudged,
-    DEFAULT_MAX_CANDIDATE_META_BYTES, DEFAULT_MAX_JUDGE_CANDIDATES,
-    DEFAULT_MAX_JUDGE_QUERY_BYTES, DEFAULT_MAX_JUDGE_REQUEST_BYTES,
+    PreparedDecisionRequest, ProductionLocateJevAdapter, UnverifiedSyntheticJudged, VerifiedJudged,
+    VerifiedLocateSessionAuthority, DEFAULT_MAX_CANDIDATE_META_BYTES,
+    DEFAULT_MAX_JUDGE_CANDIDATES, DEFAULT_MAX_JUDGE_QUERY_BYTES, DEFAULT_MAX_JUDGE_REQUEST_BYTES,
     DEFAULT_MAX_JUDGE_STATE_BYTES, DEFAULT_MAX_JUDGE_SYMBOLS_PER_CAND,
     HARD_MAX_CANDIDATE_META_BYTES, HARD_MAX_JUDGE_CANDIDATES, HARD_MAX_JUDGE_MODEL_BYTES,
     HARD_MAX_JUDGE_QUERY_BYTES, HARD_MAX_JUDGE_REQUEST_BYTES, HARD_MAX_JUDGE_STATE_BYTES,
@@ -92,10 +92,12 @@ pub use impact::{
     MIN_PEER_METADATA_LOOKUPS, MIN_TOTAL_IMPACT_RELATIONS,
 };
 pub use l4::{
-    analyze_l4_unverified_external, analyze_l4_verified, check_pre_clone_shortlist_budget,
-    compute_l4_result_logical_bytes, L4Error, L4Policy, L4Request, L4ResourceAccounting, L4Result,
-    DEFAULT_TOTAL_L4_DTO_BYTES, HARD_MAX_TOTAL_L4_DTO_BYTES, L4_DOCUMENTED_LIMITATIONS,
-    L4_ENVELOPE_FIXED_BYTES, MIN_TOTAL_L4_DTO_BYTES,
+    analyze_l4_unverified_external, analyze_l4_verified, check_locate_result_applicability,
+    check_pre_clone_shortlist_budget, compute_l4_result_logical_bytes, compute_locate_result_id,
+    L4Error, L4Policy, L4Request, L4ResourceAccounting, L4Result, LocateResultIdentityInputs,
+    LocateResultOptionsBinding, StoredApplicabilityBinding, DEFAULT_TOTAL_L4_DTO_BYTES,
+    HARD_MAX_TOTAL_L4_DTO_BYTES, L4_DOCUMENTED_LIMITATIONS, L4_ENVELOPE_FIXED_BYTES,
+    LOCATE_RESULT_SCHEMA_VERSION, LOCATE_RESULT_TTL_SECS, MIN_TOTAL_L4_DTO_BYTES,
 };
 pub use memory_bridge::{
     memory_context_logical_bytes, memory_diagnostics_logical_bytes,

@@ -30,7 +30,92 @@ const MAX_BUSY_RETRIES: usize = 8;
 const MAX_IN_TX_REVALIDATION_CANDIDATES: usize = 256;
 const MAX_IN_TX_REVALIDATION_ANCHORS: usize = 1024;
 const MAX_IN_TX_REVALIDATION_LINKS: usize = 1024;
+pub const MAX_EVIDENCE_OBSERVATIONS: usize = 16;
 static NEXT_SHARD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Phase 3-L5 (`WP-MEM-01`/`03` + legacy protection): only shards backed by verified L5
+/// provenance/verification hold elevated authority. Unauthenticated legacy `OWNER_CONFIRMED` /
+/// `REFERENCE_CONFIRMED` rows and caller-asserted/weak-commit rows evaluate as unverified `Tentative`.
+pub fn has_verified_l5_authority(shard: &MemoryShard) -> bool {
+    let meta = shard.evidence_meta.as_object();
+    if meta
+        .and_then(|m| m.get("caller_asserted_owner_flag"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    if meta
+        .and_then(|m| m.get("technical_verification"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
+    if meta
+        .and_then(|m| m.get("evidence_classification"))
+        .and_then(Value::as_str)
+        == Some("weak_commit_file_association")
+    {
+        return false;
+    }
+    match shard.trust {
+        TrustTier::Tentative => false,
+        TrustTier::OwnerConfirmed => {
+            meta.and_then(|m| m.get("verified_owner_provenance"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        }
+        TrustTier::ReferenceConfirmed => {
+            meta.and_then(|m| m.get("technical_verification"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        }
+        TrustTier::EvidenceVerified => !shard.evidence_raw.trim().is_empty(),
+    }
+}
+
+fn compute_observation_key(
+    evidence_raw: &str,
+    source_commit: Option<&str>,
+    provenance_class: &str,
+) -> String {
+    jev_core::framed_blake3_hex(&[
+        (b"DOMAIN", b"jev_mem_obs_v1"),
+        (b"EVIDENCE", evidence_raw.trim().as_bytes()),
+        (b"COMMIT", source_commit.unwrap_or("").as_bytes()),
+        (b"CLASS", provenance_class.as_bytes()),
+    ])
+}
+
+fn append_audit_observation_bounded(meta: &mut Value, obs_key: &str) -> bool {
+    if !meta.is_object() {
+        *meta = Value::Object(Default::default());
+    }
+    let obj = meta.as_object_mut().expect("object guaranteed");
+    let mut obs_list: Vec<Value> = obj
+        .get("evidence_observations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if obs_list.iter().any(|v| v.as_str() == Some(obs_key)) {
+        return false;
+    }
+    if obs_list.len() < MAX_EVIDENCE_OBSERVATIONS {
+        obs_list.push(Value::String(obs_key.to_string()));
+        obj.insert("evidence_observations".to_string(), Value::Array(obs_list));
+        true
+    } else if obj
+        .get("evidence_observations_truncated")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        obj.insert("evidence_observations_truncated".to_string(), Value::Bool(true));
+        true
+    } else {
+        false
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CasUpsertTelemetry {
@@ -939,7 +1024,7 @@ pub fn upsert_memory_shard_with_telemetry(
     telemetry_out: Option<&mut CasUpsertTelemetry>,
 ) -> Result<UpsertOutcome, MemoryError> {
     let mut telemetry = CasUpsertTelemetry::default();
-    let res = upsert_memory_shard_inner(storage, req, backend, resolver, &mut telemetry);
+    let res = upsert_memory_shard_inner(storage, req, backend, resolver, &mut telemetry, false);
     if res.is_ok() {
         telemetry.jev_calls = res.as_ref().map(|o| o.jev_calls).unwrap_or(telemetry.jev_calls);
     }
@@ -949,12 +1034,31 @@ pub fn upsert_memory_shard_with_telemetry(
     res
 }
 
+pub(crate) fn upsert_memory_shard_from_distill(
+    storage: &StorageManager,
+    req: &UpsertRequest,
+    backend: Option<&dyn DecisionBackend>,
+    resolver: &dyn AnchorResolver,
+    distill_verified: bool,
+) -> Result<UpsertOutcome, MemoryError> {
+    let mut telemetry = CasUpsertTelemetry::default();
+    upsert_memory_shard_inner(
+        storage,
+        req,
+        backend,
+        resolver,
+        &mut telemetry,
+        distill_verified,
+    )
+}
+
 fn upsert_memory_shard_inner(
     storage: &StorageManager,
     req: &UpsertRequest,
     backend: Option<&dyn DecisionBackend>,
     resolver: &dyn AnchorResolver,
     telemetry: &mut CasUpsertTelemetry,
+    allow_distill_prevetted_durability: bool,
 ) -> Result<UpsertOutcome, MemoryError> {
     let clean_stmt: String = req.statement.split_whitespace().collect::<Vec<_>>().join(" ");
     let stmt_len = clean_stmt.chars().count();
@@ -963,7 +1067,8 @@ fn upsert_memory_shard_inner(
             "Statement must be 12..{MAX_STATEMENT_CHARS} characters (got {stmt_len})."
         )));
     }
-    if !req.owner_confirmed && is_ephemeral_statement(&clean_stmt) {
+    // WP-MEM-01: Ephemeral statements are ALWAYS rejected regardless of `owner_confirmed`.
+    if is_ephemeral_statement(&clean_stmt) {
         return Err(MemoryError::InvalidInput(
             "Statement rejected by unified write gate: ephemeral task/action item.".to_string(),
         ));
@@ -1007,22 +1112,51 @@ fn upsert_memory_shard_inner(
     let mut explicit_supersedes_vec: Vec<String> = req.explicit_supersedes.clone();
     explicit_supersedes_vec.sort();
     explicit_supersedes_vec.dedup();
-    let (mut trust, ev_meta) = classify_evidence(
+    let (mut trust, mut ev_meta) = classify_evidence(
         &eff_root,
         req.evidence.as_deref(),
         &target_files,
         req.owner_confirmed,
     );
+    // WP-MEM-01: Caller `trust_override` may ONLY preserve/downgrade to Tentative, never escalate.
     if let Some(ov) = req.trust_override {
-        trust = ov;
+        if ov == TrustTier::Tentative {
+            trust = TrustTier::Tentative;
+        } else if let Some(obj) = ev_meta.as_object_mut() {
+            obj.insert("trust_override_denied".to_string(), Value::Bool(true));
+        }
     }
 
     let snap = git_snapshot(&eff_root, false);
     let source_commit = (!snap.head_full_sha.is_empty()).then_some(snap.head_full_sha);
     let recorded_branch = (!snap.branch.is_empty()).then_some(snap.branch);
 
+    let incoming_ev_raw = req
+        .evidence
+        .as_deref()
+        .unwrap_or("unspecified")
+        .trim()
+        .to_string();
+    let incoming_prov_class = ev_meta
+        .get("evidence_classification")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| trust.as_str())
+        .to_string();
+    let incoming_commit_for_obs = ev_meta
+        .get("commit_oid")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| source_commit.clone());
+    let incoming_obs_key = compute_observation_key(
+        &incoming_ev_raw,
+        incoming_commit_for_obs.as_deref(),
+        &incoming_prov_class,
+    );
+    append_audit_observation_bounded(&mut ev_meta, &incoming_obs_key);
+
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
-    let check_durability = !req.owner_confirmed && !req.skip_durability_gate;
+    // WP-MEM-01: Neither `owner_confirmed` nor public `skip_durability_gate` can skip JEV durability.
+    let check_durability = !(allow_distill_prevetted_durability && req.skip_durability_gate);
     let mut prev_scope_inputs: Option<Vec<ShardDecisionInput>> = None;
     let mut prev_eval: Option<SemanticEvaluation> = None;
     let mut ancestry_cache: HashMap<String, bool> = HashMap::new();
@@ -1249,7 +1383,7 @@ fn upsert_memory_shard_inner(
                 }
             };
 
-            // Handle corroboration if exact/semantic duplicate without supersession or conflict
+            // WP-MEM-02 / L5-FINAL-06: Strict duplicate idempotence + bounded audit-observation append.
             if let Some(ref dup_id) = active_eval.dup_id {
                 if active_sup_set.is_empty() && !active_eval.conflict_ids.contains(dup_id) {
                     if let Some(mut existing) = active_mutation_shards
@@ -1269,44 +1403,29 @@ fn upsert_memory_shard_inner(
                             cas_conflict = true;
                             break;
                         }
-                        existing.corroboration_count += 1;
-                        existing.updated_at = now;
-                        existing.version += 1;
-                        // H01: NEVER upgrade trust merely from duplicate content; only if incoming evidence strictly outranks
-                        if trust.authority_rank() > existing.trust.authority_rank() {
-                            existing.trust = trust;
-                            existing.evidence_raw = req
-                                .evidence
-                                .as_deref()
-                                .unwrap_or("unspecified")
-                                .trim()
-                                .to_string();
-                            existing.evidence_meta = active_ev_meta_final.clone();
+                        // Mutate `evidence_meta_json` ONLY when a novel observation arrives
+                        // (frozen at MAX_EVIDENCE_OBSERVATIONS = 16 without eviction); preserve
+                        // corroboration_count, updated_at, version, trust, and evidence_raw unchanged.
+                        let meta_mutated =
+                            append_audit_observation_bounded(&mut existing.evidence_meta, &incoming_obs_key);
+                        if meta_mutated {
+                            let ev_meta_s = serde_json::to_string(&existing.evidence_meta)?;
+                            tx.execute(
+                                "UPDATE memory_shards SET evidence_meta_json = ?2 WHERE id = ?1",
+                                params![&existing.id, ev_meta_s],
+                            )?;
+                            bump_revision(&tx, &store_ctx.store_key, now)?;
+                            tx.commit()?;
+                            telemetry.committed_rev = Some(current_rev + 1);
+                        } else {
+                            drop(tx);
+                            telemetry.committed_rev = Some(current_rev);
                         }
-                        let ev_meta_s = serde_json::to_string(&existing.evidence_meta)?;
-                        tx.execute(
-                            "UPDATE memory_shards
-                             SET corroboration_count = ?2, updated_at = ?3, version = ?4,
-                                 trust = ?5, evidence_raw = ?6, evidence_meta_json = ?7
-                             WHERE id = ?1",
-                            params![
-                                &existing.id,
-                                existing.corroboration_count,
-                                existing.updated_at,
-                                existing.version,
-                                existing.trust.as_str(),
-                                &existing.evidence_raw,
-                                ev_meta_s,
-                            ],
-                        )?;
-                        bump_revision(&tx, &store_ctx.store_key, now)?;
-                        tx.commit()?;
-                        telemetry.committed_rev = Some(current_rev + 1);
                         telemetry.snapshot_age_at_commit =
                             Some(current_rev - telemetry.initial_expected_rev);
                         committed_outcome = Some(UpsertOutcome {
                             ok: true,
-                            action: "corroborated".to_string(),
+                            action: "duplicate_idempotent".to_string(),
                             shard: existing,
                             superseded_ids: Vec::new(),
                             supersedes_candidates: Vec::new(),
@@ -1341,6 +1460,11 @@ fn upsert_memory_shard_inner(
             let mut sup_candidates = Vec::new();
             let mut conflicts_with = active_eval.conflict_ids.clone();
             let mut deferred_conflict_links: Vec<(String, String)> = Vec::new();
+            let incoming_has_verified_owner = trust == TrustTier::OwnerConfirmed
+                && active_ev_meta_final
+                    .get("verified_owner_provenance")
+                    .and_then(Value::as_bool)
+                    == Some(true);
 
             for s in &active_mutation_shards {
                 if s.status != ShardStatus::Active {
@@ -1353,8 +1477,14 @@ fn upsert_memory_shard_inner(
                 if !active_sup_set.contains(&s.id) {
                     continue;
                 }
-                // R2-20: Lower-authority shard cannot supersede higher-authority shard
-                if trust.authority_rank() < s.trust.authority_rank() {
+                // R2-20 & L5 Legacy Protection: Do not allow unverified legacy OWNER_CONFIRMED /
+                // REFERENCE_CONFIRMED rows to assert priority over incoming writes.
+                let s_eff_rank = if has_verified_l5_authority(s) {
+                    s.trust.authority_rank()
+                } else {
+                    TrustTier::Tentative.authority_rank()
+                };
+                if trust.authority_rank() < s_eff_rank {
                     if !conflicts_with.contains(&s.id) {
                         conflicts_with.push(s.id.clone());
                     }
@@ -1362,15 +1492,15 @@ fn upsert_memory_shard_inner(
                     deferred_conflict_links.push((new_id.clone(), s.id.clone()));
                     continue;
                 }
-                // R03: Conflict without owner authority keeps BOTH active
-                if conflicts_with.contains(&s.id) && trust != TrustTier::OwnerConfirmed {
+                // R03 & WP-MEM-01: Conflict without verified owner authority keeps BOTH active
+                if conflicts_with.contains(&s.id) && !incoming_has_verified_owner {
                     deferred_conflict_links.push((s.id.clone(), new_id.clone()));
                     deferred_conflict_links.push((new_id.clone(), s.id.clone()));
                     continue;
                 }
                 // H07: Only globally supersede when BOTH are repository-wide
                 if eff_scope == ShardScope::Repository && s.scope == ShardScope::Repository {
-                    if conflicts_with.contains(&s.id) && trust == TrustTier::OwnerConfirmed {
+                    if conflicts_with.contains(&s.id) && incoming_has_verified_owner {
                         conflicts_with.retain(|cid| cid != &s.id);
                         deferred_conflict_links.retain(|(a, b)| !((a == &s.id && b == &new_id) || (a == &new_id && b == &s.id)));
                     }

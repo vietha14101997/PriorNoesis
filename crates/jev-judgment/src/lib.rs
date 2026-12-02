@@ -109,9 +109,38 @@ impl DecisionResponse {
     }
 }
 
+/// Telemetry and accounting metrics captured per logical `DecisionBackend::decide` call (`L5-RC05`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionExecutionMetrics {
+    pub logical_backend_calls: u64,
+    pub cache_hit: bool,
+    pub http_attempts_executed: u32,
+    pub retries_executed: u32,
+    pub per_attempt_timeout_ms: u64,
+    pub aggregate_deadline_ms: u64,
+    pub deadline_exceeded: bool,
+    pub cumulative_outbound_bytes: u64,
+    pub cumulative_response_bytes: u64,
+    pub cumulative_input_tokens: u64,
+    pub cumulative_output_tokens: u64,
+    pub cumulative_cost_nano_usd: i64,
+    pub held_unknown_nano_usd: i64,
+    pub has_unknown_billing_holdback: bool,
+}
+
 /// Shared trait decoupling `jev-memory`, `jev-anchor`, `jev-locate` from `jev-client` (ADR-006).
 pub trait DecisionBackend: Send + Sync {
     fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError>;
+
+    /// Whether this backend can perform real network/HTTP dispatch.
+    fn is_network_capable(&self) -> bool {
+        false
+    }
+
+    /// Optional per-call execution/billing metrics from the most recent `decide` invocation.
+    fn last_execution_metrics(&self) -> Option<DecisionExecutionMetrics> {
+        None
+    }
 }
 
 /// Zero-network offline backend that always fails closed with `PolicyBlocked`.

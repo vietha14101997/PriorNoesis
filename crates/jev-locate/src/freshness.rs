@@ -4,7 +4,8 @@
     feature = "tier1b-langs",
     feature = "tier2-langs"
 ))]
-use jev_core::git::{derive_worktree_id, read_git_head_oid_bytes, GitHeadOidResult};
+use jev_core::git::derive_worktree_id;
+use jev_core::git::{find_nearest_git_root, git_snapshot, read_git_head_oid_bytes, GitHeadOidResult};
 #[cfg(any(
     feature = "lang-python",
     feature = "tier1a-langs",
@@ -181,6 +182,19 @@ impl FreshnessPolicy {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceApplicabilitySnapshot {
+    pub worktree_root: String,
+    pub worktree_id: String,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub dirty_files_digest: String,
+    pub captured_files_digest: String,
+    pub view_generation_id: String,
+    pub payload_blake3: String,
+    pub lang_mask: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -614,6 +628,138 @@ impl Stage0Session {
         self.captured_dirty_overlay_sources
             .get(rel_path)
             .map(Vec::as_slice)
+    }
+
+    /// Deterministic source applicability snapshot bound into L5 Locate result IDs & `expand` checks.
+    pub fn source_applicability_snapshot(&self) -> SourceApplicabilitySnapshot {
+        let root_str = self
+            .worktree_root
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let branch = self.worktree_root.as_deref().and_then(|r| {
+            find_nearest_git_root(r).map(|_| git_snapshot(r, false).branch)
+        });
+        let head_commit = self.live_git_head.clone().or_else(|| {
+            self.base_identity
+                .as_ref()
+                .map(|b| b.git_head_oid_hex.clone())
+        });
+        let dirty_base = self
+            .provenance_summary
+            .as_ref()
+            .map(|p| p.dirty_change_set_digest_hex.as_str())
+            .or_else(|| self.base_identity.as_ref().map(|b| b.dirty_sig_hex.as_str()))
+            .unwrap_or("");
+        let mut dirty_parts: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (b"DOMAIN".to_vec(), b"jev_locate_dirty_v1".to_vec()),
+            (b"BASE_DIRTY".to_vec(), dirty_base.as_bytes().to_vec()),
+        ];
+        for (p, bytes) in &self.captured_dirty_overlay_sources {
+            dirty_parts.push((p.as_bytes().to_vec(), compute_source_content_blake3(bytes).to_vec()));
+        }
+        let dirty_refs: Vec<(&[u8], &[u8])> = dirty_parts
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let dirty_files_digest = jev_core::framed_blake3_hex(&dirty_refs);
+
+        let mut cap_parts: Vec<(Vec<u8>, Vec<u8>)> =
+            vec![(b"DOMAIN".to_vec(), b"jev_locate_captured_v1".to_vec())];
+        for (p, (digest, len)) in &self.captured_file_blake3 {
+            let mut val = Vec::with_capacity(40);
+            val.extend_from_slice(digest);
+            val.extend_from_slice(&(*len as u64).to_le_bytes());
+            cap_parts.push((p.as_bytes().to_vec(), val));
+        }
+        let cap_refs: Vec<(&[u8], &[u8])> = cap_parts
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let captured_files_digest = jev_core::framed_blake3_hex(&cap_refs);
+
+        let view_generation_id = self
+            .provenance_summary
+            .as_ref()
+            .map(|p| p.effective_view_generation_id.clone())
+            .unwrap_or_default();
+        let payload_blake3 = self
+            .base_identity
+            .as_ref()
+            .map(|b| b.payload_blake3_hex.clone())
+            .or_else(|| {
+                self.provenance_summary
+                    .as_ref()
+                    .map(|p| p.base_payload_binding_hex.clone())
+            })
+            .unwrap_or_default();
+
+        SourceApplicabilitySnapshot {
+            worktree_root: root_str,
+            worktree_id: self.worktree_id.clone(),
+            branch,
+            head_commit,
+            dirty_files_digest,
+            captured_files_digest,
+            view_generation_id,
+            payload_blake3,
+            lang_mask: enabled_implemented_langs_mask() as u64,
+        }
+    }
+
+    /// Revalidate live filesystem & git identity against Stage 0 session capture before outbound dispatch/retry.
+    pub fn revalidate_live_identity(&self) -> Result<(), String> {
+        if !matches!(
+            self.state,
+            GraphFreshnessState::UsableFresh { .. } | GraphFreshnessState::UsableWithDirtyOverlay { .. }
+        ) {
+            return Err(format!("Stage0Session is not usable: {:?}", self.state.kind()));
+        }
+        let Some(ref root) = self.worktree_root else {
+            return Err("Stage0Session has no bound worktree_root".to_string());
+        };
+        let canon = std::fs::canonicalize(root)
+            .map_err(|e| format!("Stage0Session worktree_root canonicalization failed: {e}"))?;
+        if !canon.is_dir() {
+            return Err("Stage0Session worktree_root is not a directory".to_string());
+        }
+        if let Some(ref expected_head) = self.live_git_head {
+            let live_oid = read_git_head_oid_bytes(&canon)
+                .map_err(|e| format!("Failed re-reading live git HEAD: {e:?}"))?;
+            let live_hex = match live_oid {
+                GitHeadOidResult::Sha1(b) => hex_encode_slice(&b),
+                GitHeadOidResult::Sha256(b) => hex_encode_slice(&b),
+                other => return Err(format!("Live git HEAD drifted to non-commit state: {other:?}")),
+            };
+            if &live_hex != expected_head {
+                return Err(format!(
+                    "Live git HEAD drifted ({live_hex} != {expected_head})"
+                ));
+            }
+        }
+        for (rel_path, (expected_hash, expected_len)) in &self.captured_file_blake3 {
+            let fp = canon.join(rel_path);
+            let meta = std::fs::symlink_metadata(&fp)
+                .map_err(|e| format!("Captured source '{rel_path}' missing or unreadable: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!("Captured source '{rel_path}' replaced with non-regular file"));
+            }
+            if meta.len() as usize != *expected_len {
+                return Err(format!(
+                    "Captured source '{rel_path}' length drifted ({} != {})",
+                    meta.len(),
+                    expected_len
+                ));
+            }
+            let bytes = std::fs::read(&fp)
+                .map_err(|e| format!("Captured source '{rel_path}' read error: {e}"))?;
+            let digest = compute_source_content_blake3(&bytes);
+            if &digest != expected_hash {
+                return Err(format!("Captured source '{rel_path}' content drifted after Stage0 capture"));
+            }
+        }
+        Ok(())
     }
 
     /// Production session-bound Stage 1 handle: pairs the verified view & Stage 0 provenance atomically.

@@ -1,4 +1,4 @@
-use crate::store::{upsert_memory_shard_with_resolver, UpsertRequest};
+use crate::store::{upsert_memory_shard_from_distill, UpsertRequest};
 use crate::write_gate::{is_ephemeral_statement, normalize_anchor_file};
 use crate::{MemoryError, ShardKind, TrustTier, MAX_STATEMENT_CHARS};
 use jev_core::git::discover_child_git_repos;
@@ -296,7 +296,13 @@ pub fn distill_capsule_with_resolver(
             trust_override,
             skip_durability_gate: true,
         };
-        match upsert_memory_shard_with_resolver(storage, &ureq, eval_backend, resolver) {
+        match upsert_memory_shard_from_distill(
+            storage,
+            &ureq,
+            eval_backend,
+            resolver,
+            distill_verified,
+        ) {
             Ok(res) => {
                 if res.action == "created" {
                     saved += 1;

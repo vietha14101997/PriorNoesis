@@ -1,4 +1,4 @@
-use crate::freshness::{Stage0ActiveView, Stage0Session};
+use crate::freshness::{SourceApplicabilitySnapshot, Stage0ActiveView, Stage0Session};
 use crate::impact::{
     compute_impact_1hop, enforce_impact_cap, historical_report_logical_bytes,
     impact_diagnostics_logical_bytes, impact_relation_logical_bytes, impact_result_logical_bytes,
@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const L4_ENVELOPE_FIXED_BYTES: usize = 128;
+pub const LOCATE_RESULT_SCHEMA_VERSION: u32 = 2;
+pub const LOCATE_RESULT_TTL_SECS: f64 = 86_400.0;
 pub const MIN_TOTAL_L4_DTO_BYTES: usize = 1_024;
 pub const DEFAULT_TOTAL_L4_DTO_BYTES: usize = 262_144;
 pub const HARD_MAX_TOTAL_L4_DTO_BYTES: usize = 1_048_576;
@@ -61,6 +63,14 @@ impl Default for L4Policy {
 }
 
 impl L4Policy {
+    pub fn l5_production_wal() -> Self {
+        Self {
+            impact: ImpactPolicy::default(),
+            memory: MemoryPolicy::l5_production_wal(),
+            max_total_l4_dto_bytes: DEFAULT_TOTAL_L4_DTO_BYTES,
+            now_unix_secs: None,
+        }
+    }
     pub fn validate(&self) -> Result<(), L4Error> {
         if self.max_total_l4_dto_bytes < MIN_TOTAL_L4_DTO_BYTES
             || self.max_total_l4_dto_bytes > HARD_MAX_TOTAL_L4_DTO_BYTES
@@ -457,4 +467,139 @@ fn enforce_combined_l4_budget(
     }
 
     Ok((true, i_bytes, m_bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocateResultOptionsBinding {
+    pub goal: String,
+    pub terms: Vec<String>,
+    pub scope: Option<String>,
+    pub top: usize,
+    pub wide_limit: usize,
+    pub deep_limit: usize,
+    pub threshold: f64,
+    pub detail: String,
+    pub no_jev: bool,
+    pub include_memory: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocateResultIdentityInputs {
+    pub options: LocateResultOptionsBinding,
+    pub applicability: SourceApplicabilitySnapshot,
+    pub schema_version: u32,
+    pub created_at: f64,
+    pub expires_at: f64,
+    pub actual_persisted_payload_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredApplicabilityBinding {
+    pub schema_version: u32,
+    pub worktree_root: String,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub dirty_files_digest: String,
+    pub captured_files_digest: String,
+    pub view_generation_id: String,
+    pub payload_blake3: String,
+    pub lang_mask: u64,
+}
+
+/// Compute full 256-bit `loc_<64hex>` Locate result identity binding options, applicability, schema, TTL & payload (`L5-RC06`).
+pub fn compute_locate_result_id(inputs: &LocateResultIdentityInputs) -> String {
+    let terms_joined = inputs.options.terms.join(",");
+    let scope_str = inputs.options.scope.as_deref().unwrap_or("");
+    let branch_str = inputs.applicability.branch.as_deref().unwrap_or("");
+    let head_str = inputs.applicability.head_commit.as_deref().unwrap_or("");
+
+    let top_b = (inputs.options.top as u64).to_le_bytes();
+    let wide_b = (inputs.options.wide_limit as u64).to_le_bytes();
+    let deep_b = (inputs.options.deep_limit as u64).to_le_bytes();
+    let thresh_b = inputs.options.threshold.to_bits().to_le_bytes();
+    let no_jev_b = [inputs.options.no_jev as u8];
+    let inc_mem_b = [inputs.options.include_memory as u8];
+    let schema_b = inputs.schema_version.to_le_bytes();
+    let mask_b = inputs.applicability.lang_mask.to_le_bytes();
+    let created_b = inputs.created_at.to_bits().to_le_bytes();
+    let expires_b = inputs.expires_at.to_bits().to_le_bytes();
+
+    let hex = jev_core::framed_blake3_hex(&[
+        (b"DOMAIN", b"jev_locate_result_v2"),
+        (b"SCHEMA_VER", &schema_b),
+        (b"GOAL", inputs.options.goal.as_bytes()),
+        (b"TERMS", terms_joined.as_bytes()),
+        (b"SCOPE", scope_str.as_bytes()),
+        (b"TOP", &top_b),
+        (b"WIDE_LIMIT", &wide_b),
+        (b"DEEP_LIMIT", &deep_b),
+        (b"THRESHOLD", &thresh_b),
+        (b"DETAIL", inputs.options.detail.as_bytes()),
+        (b"NO_JEV", &no_jev_b),
+        (b"INCLUDE_MEM", &inc_mem_b),
+        (b"WORKTREE_ROOT", inputs.applicability.worktree_root.as_bytes()),
+        (b"WORKTREE_ID", inputs.applicability.worktree_id.as_bytes()),
+        (b"BRANCH", branch_str.as_bytes()),
+        (b"HEAD_COMMIT", head_str.as_bytes()),
+        (b"DIRTY_DIGEST", inputs.applicability.dirty_files_digest.as_bytes()),
+        (b"CAPTURED_DIGEST", inputs.applicability.captured_files_digest.as_bytes()),
+        (b"VIEW_GEN_ID", inputs.applicability.view_generation_id.as_bytes()),
+        (b"GRAPH_PAYLOAD_B3", inputs.applicability.payload_blake3.as_bytes()),
+        (b"LANG_MASK", &mask_b),
+        (b"CREATED_AT", &created_b),
+        (b"EXPIRES_AT", &expires_b),
+        (b"ARTIFACT_PAYLOAD_B3", inputs.actual_persisted_payload_blake3.as_bytes()),
+    ]);
+    format!("loc_{hex}")
+}
+
+/// Check stored Locate result applicability against TTL and live `SourceApplicabilitySnapshot`.
+/// Returns exact drifted field names when stale/expired.
+pub fn check_locate_result_applicability(
+    stored: &StoredApplicabilityBinding,
+    live: &SourceApplicabilitySnapshot,
+    stored_created_at: f64,
+    stored_expires_at: f64,
+    now_secs: f64,
+) -> Result<(), Vec<String>> {
+    let mut drifted = Vec::new();
+    if stored.schema_version != LOCATE_RESULT_SCHEMA_VERSION {
+        drifted.push("schema_version".to_string());
+    }
+    if !stored_created_at.is_finite()
+        || !stored_expires_at.is_finite()
+        || now_secs >= stored_expires_at
+        || (stored_expires_at - stored_created_at - LOCATE_RESULT_TTL_SECS).abs() > 1e-3
+    {
+        drifted.push("ttl_expired".to_string());
+    }
+    if stored.worktree_root != live.worktree_root {
+        drifted.push("worktree_root".to_string());
+    }
+    if stored.branch != live.branch {
+        drifted.push("branch".to_string());
+    }
+    if stored.head_commit != live.head_commit {
+        drifted.push("head_commit".to_string());
+    }
+    if stored.dirty_files_digest != live.dirty_files_digest {
+        drifted.push("dirty_files_digest".to_string());
+    }
+    if stored.captured_files_digest != live.captured_files_digest {
+        drifted.push("captured_files_digest".to_string());
+    }
+    if stored.view_generation_id != live.view_generation_id {
+        drifted.push("view_generation_id".to_string());
+    }
+    if stored.payload_blake3 != live.payload_blake3 {
+        drifted.push("payload_blake3".to_string());
+    }
+    if stored.lang_mask != live.lang_mask {
+        drifted.push("lang_mask".to_string());
+    }
+    if drifted.is_empty() {
+        Ok(())
+    } else {
+        Err(drifted)
+    }
 }

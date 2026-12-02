@@ -4,14 +4,17 @@ use crate::rank::{
     check_session_matches_verified, RankedCandidate, RankedResultDto, UnverifiedSyntheticRanked,
     VerifiedRanked,
 };
+use jev_core::policy::{evaluate_outbound_policy, evaluate_outbound_policy_with_policy_file};
 use jev_graph::truncate_utf8_max_bytes;
 use jev_judgment::{
     find_refusals, lint_questions, read_score_validated, validate_and_sanitize_response,
-    DecisionBackend, DecisionRequest, ValidationMode,
+    DecisionBackend, DecisionExecutionMetrics, DecisionRequest, DecisionResponse, JudgmentError,
+    ValidationMode,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const DEFAULT_MAX_JUDGE_CANDIDATES: usize = 12;
@@ -162,6 +165,8 @@ pub struct JudgedResultDto {
     pub ranked: RankedResultDto,
     pub judgment: JudgmentDiagnostics,
     pub judge_scores_by_rel_path: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_metrics: Option<DecisionExecutionMetrics>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -174,6 +179,122 @@ pub enum JudgeError {
     },
     #[error("stale or mismatched session during judgment: {reason}")]
     StaleOrMismatchedSession { reason: String },
+    #[error("network-capable DecisionBackend forbidden inside judge_unverified_synthetic")]
+    UnverifiedSyntheticNetworkBackendForbidden,
+}
+
+/// Crate-sealed repository/session authority derived exclusively from a verified `Stage0Session`.
+///
+/// External callers cannot construct this type directly (`pub(crate)` constructor only).
+#[derive(Debug, Clone)]
+pub struct VerifiedLocateSessionAuthority {
+    canonical_worktree_root: PathBuf,
+    view_generation_id: String,
+    _private: (),
+}
+
+impl VerifiedLocateSessionAuthority {
+    pub(crate) fn from_verified_session(
+        session: &Stage0Session,
+        view_generation_id: &str,
+    ) -> Result<Self, JudgeError> {
+        session
+            .harvest_handle()
+            .map_err(|e| JudgeError::StaleOrMismatchedSession {
+                reason: format!("Stage0Session unusable for verified Locate authority: {e}"),
+            })?;
+        let Some(root) = session.worktree_root() else {
+            return Err(JudgeError::StaleOrMismatchedSession {
+                reason: "Stage0Session has no bound worktree_root".to_string(),
+            });
+        };
+        let canon = std::fs::canonicalize(root).map_err(|e| JudgeError::StaleOrMismatchedSession {
+            reason: format!("cannot canonicalize verified Stage0Session worktree_root: {e}"),
+        })?;
+        Ok(Self {
+            canonical_worktree_root: canon,
+            view_generation_id: view_generation_id.to_string(),
+            _private: (),
+        })
+    }
+
+    pub fn canonical_worktree_root(&self) -> &Path {
+        &self.canonical_worktree_root
+    }
+
+    pub fn view_generation_id(&self) -> &str {
+        &self.view_generation_id
+    }
+}
+
+/// Production adapter wiring a verified `Stage0Session` + policy gate onto a `DecisionBackend`.
+pub struct ProductionLocateJevAdapter<'a> {
+    session: &'a Stage0Session,
+    authority: VerifiedLocateSessionAuthority,
+    inner: &'a dyn DecisionBackend,
+    policy_file: Option<PathBuf>,
+    offline: bool,
+}
+
+impl<'a> ProductionLocateJevAdapter<'a> {
+    pub fn new(
+        session: &'a Stage0Session,
+        inner: &'a dyn DecisionBackend,
+        policy_file: Option<PathBuf>,
+        offline: bool,
+    ) -> Result<Self, JudgeError> {
+        let view_gen = session
+            .provenance_summary()
+            .map(|p| p.effective_view_generation_id.as_str())
+            .unwrap_or("");
+        let authority = VerifiedLocateSessionAuthority::from_verified_session(session, view_gen)?;
+        Ok(Self {
+            session,
+            authority,
+            inner,
+            policy_file,
+            offline,
+        })
+    }
+
+    pub fn authority(&self) -> &VerifiedLocateSessionAuthority {
+        &self.authority
+    }
+}
+
+impl<'a> DecisionBackend for ProductionLocateJevAdapter<'a> {
+    fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+        self.session.revalidate_live_identity().map_err(|reason| {
+            JudgmentError::PolicyBlocked(format!("Stage0Session drift detected: {reason}"))
+        })?;
+        let repo_slice = std::slice::from_ref(&self.authority.canonical_worktree_root);
+        let classes = ["locate_candidate_metadata_only".to_string()];
+        let pol_res = if let Some(ref pf) = self.policy_file {
+            evaluate_outbound_policy_with_policy_file(
+                pf,
+                Some(repo_slice),
+                Some(&classes),
+                true,
+                self.offline,
+            )
+        } else {
+            evaluate_outbound_policy(Some(repo_slice), Some(&classes), true, self.offline)
+        };
+        pol_res.map_err(|e| JudgmentError::PolicyBlocked(e.to_string()))?;
+
+        let mut bound = req.clone();
+        bound.repo_paths = vec![self.authority.canonical_worktree_root.clone()];
+        bound.data_classes = classes.to_vec();
+        self.inner.decide(&bound)
+    }
+
+    fn is_network_capable(&self) -> bool {
+        self.inner.is_network_capable()
+    }
+
+    fn last_execution_metrics(&self) -> Option<DecisionExecutionMetrics> {
+        self.inner.last_execution_metrics()
+    }
 }
 
 pub struct VerifiedJudged<'s> {
@@ -192,6 +313,10 @@ impl<'s> VerifiedJudged<'s> {
 
     pub fn completeness(&self) -> &RetrievalCompleteness {
         &self.completeness
+    }
+
+    pub fn execution_metrics(&self) -> Option<&DecisionExecutionMetrics> {
+        self.dto.execution_metrics.as_ref()
     }
 
     pub(crate) fn into_parts(
@@ -504,9 +629,15 @@ pub fn build_metadata_only_decision_request(
 
 fn execute_judgment_engine(
     mut ranked: RankedResultDto,
+    authority: Option<&VerifiedLocateSessionAuthority>,
+    session: Option<&Stage0Session>,
     backend: Option<&dyn DecisionBackend>,
     policy: &JudgmentPolicy,
 ) -> Result<JudgedResultDto, JudgeError> {
+    if authority.is_none() && backend.is_some_and(|b| b.is_network_capable()) {
+        return Err(JudgeError::UnverifiedSyntheticNetworkBackendForbidden);
+    }
+
     let make_skip = |ranked: RankedResultDto, status: JudgmentStatus| JudgedResultDto {
         ranked,
         judgment: JudgmentDiagnostics {
@@ -523,6 +654,7 @@ fn execute_judgment_engine(
             lint_ok: true,
         },
         judge_scores_by_rel_path: BTreeMap::new(),
+        execution_metrics: None,
     };
 
     let cfg = match policy {
@@ -539,8 +671,12 @@ fn execute_judgment_engine(
         return Ok(make_skip(ranked, JudgmentStatus::SkippedTrivialExactIdentity));
     }
 
-    let (req, qid_map, admitted_positions, excluded_oversized, query_truncated, cand_trimmed) =
+    let (mut req, qid_map, admitted_positions, excluded_oversized, query_truncated, cand_trimmed) =
         build_metadata_only_decision_request(&ranked, cfg)?;
+    if let Some(auth) = authority {
+        req.repo_paths = vec![auth.canonical_worktree_root().to_path_buf()];
+        req.data_classes = vec!["locate_candidate_metadata_only".to_string()];
+    }
     let lint_ok = if qid_map.is_empty() {
         true
     } else {
@@ -578,7 +714,8 @@ fn execute_judgment_engine(
     let make_fallback = |ranked: RankedResultDto,
                          status: JudgmentStatus,
                          unknown_qids: Vec<String>,
-                         refused_qids: Vec<String>| JudgedResultDto {
+                         refused_qids: Vec<String>,
+                         metrics: Option<DecisionExecutionMetrics>| JudgedResultDto {
         ranked,
         judgment: JudgmentDiagnostics {
             status,
@@ -594,7 +731,25 @@ fn execute_judgment_engine(
             lint_ok,
         },
         judge_scores_by_rel_path: BTreeMap::new(),
+        execution_metrics: metrics,
     };
+
+    // Revalidate live session identity before dispatching any network-capable backend
+    if let Some(sess) = session {
+        if backend_ref.is_network_capable() {
+            if let Err(_reason) = sess.revalidate_live_identity() {
+                return Ok(make_fallback(
+                    ranked,
+                    JudgmentStatus::FallbackBackendError {
+                        code: "SESSION_DRIFTED".to_string(),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ));
+            }
+        }
+    }
 
     let resp = match backend_ref.decide(&req) {
         Ok(r) => r,
@@ -606,9 +761,11 @@ fn execute_judgment_engine(
                 },
                 Vec::new(),
                 Vec::new(),
+                backend_ref.last_execution_metrics(),
             ));
         }
     };
+    let exec_metrics = backend_ref.last_execution_metrics();
 
     let mut nodes_seen = 0usize;
     let mut bytes_seen = 0usize;
@@ -619,6 +776,7 @@ fn execute_judgment_engine(
             JudgmentStatus::RejectedInvalidPayload,
             Vec::new(),
             Vec::new(),
+            exec_metrics,
         ));
     }
 
@@ -628,6 +786,7 @@ fn execute_judgment_engine(
             JudgmentStatus::RejectedInvalidPayload,
             Vec::new(),
             Vec::new(),
+            exec_metrics,
         ));
     };
     let Some(raw_answers) = resp_obj.get("answers").and_then(Value::as_object) else {
@@ -636,6 +795,7 @@ fn execute_judgment_engine(
             JudgmentStatus::RejectedInvalidPayload,
             Vec::new(),
             Vec::new(),
+            exec_metrics,
         ));
     };
 
@@ -654,6 +814,7 @@ fn execute_judgment_engine(
             },
             unknown_qids,
             Vec::new(),
+            exec_metrics,
         ));
     }
     if raw_answers.len() != req.questions.len() {
@@ -662,6 +823,7 @@ fn execute_judgment_engine(
             JudgmentStatus::RejectedInvalidPayload,
             Vec::new(),
             Vec::new(),
+            exec_metrics,
         ));
     }
 
@@ -672,6 +834,7 @@ fn execute_judgment_engine(
             JudgmentStatus::RejectedInvalidPayload,
             Vec::new(),
             Vec::new(),
+            exec_metrics,
         ));
     };
     if !san.violations.is_empty() {
@@ -680,6 +843,7 @@ fn execute_judgment_engine(
             JudgmentStatus::RejectedInvalidPayload,
             Vec::new(),
             Vec::new(),
+            exec_metrics,
         ));
     }
 
@@ -692,6 +856,7 @@ fn execute_judgment_engine(
             },
             Vec::new(),
             refused,
+            exec_metrics,
         ));
     }
 
@@ -706,6 +871,7 @@ fn execute_judgment_engine(
                 JudgmentStatus::RejectedInvalidPayload,
                 Vec::new(),
                 Vec::new(),
+                exec_metrics,
             ));
         };
         if !ans.score.is_finite() || !(0.0..=4.0).contains(&ans.score) {
@@ -714,6 +880,7 @@ fn execute_judgment_engine(
                 JudgmentStatus::RejectedInvalidPayload,
                 Vec::new(),
                 Vec::new(),
+                exec_metrics,
             ));
         }
         scores_by_pos.push((pos, ans.score));
@@ -758,6 +925,7 @@ fn execute_judgment_engine(
             lint_ok,
         },
         judge_scores_by_rel_path: scores_by_path,
+        execution_metrics: exec_metrics,
     })
 }
 
@@ -792,7 +960,15 @@ pub fn judge_verified<'s>(
     ) {
         return Err(JudgeError::StaleOrMismatchedSession { reason });
     }
-    let dto = execute_judgment_engine(ranked_dto, backend, policy)?;
+    let authority =
+        VerifiedLocateSessionAuthority::from_verified_session(session, &ranked_dto.view_generation_id)?;
+    let dto = execute_judgment_engine(
+        ranked_dto,
+        Some(&authority),
+        Some(session),
+        backend,
+        policy,
+    )?;
     Ok(VerifiedJudged {
         session_ptr,
         view_data_ptr,
@@ -809,7 +985,7 @@ pub fn judge_unverified_synthetic(
     backend: Option<&dyn DecisionBackend>,
     policy: &JudgmentPolicy,
 ) -> Result<UnverifiedSyntheticJudged, JudgeError> {
-    let dto = execute_judgment_engine(ranked.dto, backend, policy)?;
+    let dto = execute_judgment_engine(ranked.dto, None, None, backend, policy)?;
     Ok(UnverifiedSyntheticJudged {
         dto,
         completeness: ranked.completeness,

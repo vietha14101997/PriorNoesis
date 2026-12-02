@@ -6,24 +6,32 @@ pub mod transport;
 
 pub use budget::{BudgetLimits, BudgetManager, ReservationToken};
 pub use transport::{
-    HttpMethod, HttpRequest, HttpResponse, HttpTransport, MockTransport, RealSleeper,
-    RecordingSleeper, ReqwestTransport, Sleeper,
+    BoundedTransportError, Clock, ClockAdvancingSleeper, HttpMethod, HttpRequest, HttpResponse,
+    HttpTransport, MockClock, MockTransport, RealClock, RealSleeper, RecordingSleeper,
+    ReqwestTransport, Sleeper, DEFAULT_MAX_RESPONSE_BODY_BYTES,
 };
 
-use jev_core::policy::evaluate_outbound_policy;
-use jev_core::secrets::{load_key_and_provider, sanitize_text, scrub_payload_secrets, SecretApiKey};
+use jev_core::policy::{evaluate_outbound_policy, evaluate_outbound_policy_with_policy_file, PolicyEvaluation};
+use jev_core::secrets::{
+    load_key_and_provider, sanitize_error_bounded, sanitize_text, scrub_payload_secrets, SecretApiKey,
+};
 use jev_core::{estimate_tokens, now_unix_secs};
 use jev_judgment::{
-    validate_and_sanitize_response, DecisionBackend, DecisionRequest, DecisionResponse,
-    JudgmentError, ValidationMode,
+    validate_and_sanitize_response, DecisionBackend, DecisionExecutionMetrics, DecisionRequest,
+    DecisionResponse, JudgmentError, ValidationMode,
 };
 use jev_storage::{LockWaitBudget, StorageManager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub const DEFAULT_LOCATE_PER_ATTEMPT_TIMEOUT_MS: u64 = 8_000;
+pub const DEFAULT_LOCATE_AGGREGATE_DEADLINE_MS: u64 = 15_000;
+pub const HARD_MAX_AGGREGATE_DEADLINE_MS: u64 = 60_000;
+pub const DEFAULT_LOCATE_ESTIMATED_REQUEST_NANO_USD: i64 = 25_000_000;
 
 const MAX_RETRY_AFTER_SEC: f64 = 15.0;
 const UNAVAILABLE_429_MARKERS: &[&str] = &[
@@ -156,14 +164,29 @@ impl Default for ClientConfig {
     }
 }
 
-pub struct JevClient {
+struct LoadedKeyState {
     api_key: SecretApiKey,
-    pub key_file: PathBuf,
-    pub provider: ProviderConfig,
+    key_file: PathBuf,
+    provider: ProviderConfig,
+}
+
+type PreAttemptHook = Arc<dyn Fn(usize) -> Result<(), JudgmentError> + Send + Sync>;
+
+pub struct JevClient {
+    key_state: Mutex<Option<LoadedKeyState>>,
+    provider_hint: Option<ProviderConfig>,
     pub config: ClientConfig,
     pub storage: StorageManager,
     transport: Arc<dyn HttpTransport>,
     sleeper: Arc<dyn Sleeper>,
+    clock: Arc<dyn Clock>,
+    aggregate_deadline_ms: u64,
+    max_response_bytes: usize,
+    policy_file_override: Option<PathBuf>,
+    require_repo_identity: bool,
+    strict_locate_budget_db: bool,
+    pre_attempt_hook: Option<PreAttemptHook>,
+    last_metrics: Mutex<DecisionExecutionMetrics>,
 }
 
 impl JevClient {
@@ -183,14 +206,161 @@ impl JevClient {
                 .map_err(|e| JudgmentError::KeyMissing(e.to_string()))?;
         let provider = ProviderConfig::for_provider(&prov_name, config.base_url.as_deref());
         Ok(Self {
-            api_key,
-            key_file,
-            provider,
+            provider_hint: Some(provider.clone()),
+            key_state: Mutex::new(Some(LoadedKeyState {
+                api_key,
+                key_file,
+                provider,
+            })),
             config,
             storage,
             transport,
             sleeper,
+            clock: Arc::new(RealClock),
+            aggregate_deadline_ms: DEFAULT_LOCATE_AGGREGATE_DEADLINE_MS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            policy_file_override: None,
+            require_repo_identity: false,
+            strict_locate_budget_db: false,
+            pre_attempt_hook: None,
+            last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
         })
+    }
+
+    /// Construct a client without reading `api_key` eagerly (`policy_before_key`).
+    pub fn new_lazy(config: ClientConfig, storage: StorageManager) -> Result<Self, JudgmentError> {
+        let transport = Arc::new(ReqwestTransport::new()?);
+        Ok(Self::with_transport_lazy(
+            config,
+            storage,
+            transport,
+            Arc::new(RealSleeper),
+        ))
+    }
+
+    /// Construct a client with explicit transport/sleeper and deferred key loading.
+    pub fn with_transport_lazy(
+        config: ClientConfig,
+        storage: StorageManager,
+        transport: Arc<dyn HttpTransport>,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> Self {
+        let provider_hint = config
+            .provider
+            .as_deref()
+            .map(|p| ProviderConfig::for_provider(p, config.base_url.as_deref()));
+        Self {
+            key_state: Mutex::new(None),
+            provider_hint,
+            config,
+            storage,
+            transport,
+            sleeper,
+            clock: Arc::new(RealClock),
+            aggregate_deadline_ms: DEFAULT_LOCATE_AGGREGATE_DEADLINE_MS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            policy_file_override: None,
+            require_repo_identity: false,
+            strict_locate_budget_db: false,
+            pre_attempt_hook: None,
+            last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
+        }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_aggregate_deadline_ms(mut self, ms: u64) -> Result<Self, JudgmentError> {
+        if ms == 0 || ms > HARD_MAX_AGGREGATE_DEADLINE_MS {
+            return Err(JudgmentError::BadRequest(format!(
+                "aggregate_deadline_ms ({ms}) must be in 1..={HARD_MAX_AGGREGATE_DEADLINE_MS}"
+            )));
+        }
+        self.aggregate_deadline_ms = ms;
+        Ok(self)
+    }
+
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes.max(1);
+        self
+    }
+
+    pub fn with_policy_file(mut self, policy_file: PathBuf) -> Self {
+        self.policy_file_override = Some(policy_file);
+        self
+    }
+
+    pub fn with_require_repo_identity(mut self, require: bool) -> Self {
+        self.require_repo_identity = require;
+        self
+    }
+
+    pub fn with_strict_locate_budget_db(mut self, strict: bool) -> Self {
+        self.strict_locate_budget_db = strict;
+        self
+    }
+
+    pub fn with_pre_attempt_hook(mut self, hook: PreAttemptHook) -> Self {
+        self.pre_attempt_hook = Some(hook);
+        self
+    }
+
+    pub fn last_metrics(&self) -> DecisionExecutionMetrics {
+        self.last_metrics.lock().expect("lock").clone()
+    }
+
+    fn record_metrics(&self, metrics: &DecisionExecutionMetrics) {
+        *self.last_metrics.lock().expect("lock") = metrics.clone();
+    }
+
+    fn ensure_key_loaded(&self) -> Result<(SecretApiKey, PathBuf, ProviderConfig), JudgmentError> {
+        let mut guard = self.key_state.lock().expect("lock");
+        if let Some(ref st) = *guard {
+            return Ok((st.api_key.clone(), st.key_file.clone(), st.provider.clone()));
+        }
+        let (api_key, prov_name, key_file) = load_key_and_provider(
+            self.config.key_file.as_deref(),
+            self.config.provider.as_deref(),
+        )
+        .map_err(|e| JudgmentError::KeyMissing(e.to_string()))?;
+        let provider = ProviderConfig::for_provider(&prov_name, self.config.base_url.as_deref());
+        let out = (api_key.clone(), key_file.clone(), provider.clone());
+        *guard = Some(LoadedKeyState {
+            api_key,
+            key_file,
+            provider,
+        });
+        Ok(out)
+    }
+
+    fn known_provider_without_key(&self) -> Option<ProviderConfig> {
+        if let Some(ref st) = *self.key_state.lock().expect("lock") {
+            return Some(st.provider.clone());
+        }
+        self.provider_hint.clone()
+    }
+
+    fn evaluate_policy_for_request(
+        &self,
+        req: &DecisionRequest,
+        enforce_repo_id: bool,
+    ) -> Result<PolicyEvaluation, JudgmentError> {
+        let repo_opt = (!req.repo_paths.is_empty()).then_some(req.repo_paths.as_slice());
+        let dc_opt = (!req.data_classes.is_empty()).then_some(req.data_classes.as_slice());
+        let res = if let Some(ref pf) = self.policy_file_override {
+            evaluate_outbound_policy_with_policy_file(
+                pf,
+                repo_opt,
+                dc_opt,
+                enforce_repo_id,
+                self.config.offline,
+            )
+        } else {
+            evaluate_outbound_policy(repo_opt, dc_opt, enforce_repo_id, self.config.offline)
+        };
+        res.map_err(|e| JudgmentError::PolicyBlocked(e.to_string()))
     }
 
     fn request_json(
@@ -200,7 +370,8 @@ impl JevClient {
         body: Option<Vec<u8>>,
         extra_headers: BTreeMap<String, String>,
     ) -> Result<(Value, usize), JudgmentError> {
-        let secret = self.api_key.expose();
+        let (api_key, key_file, provider) = self.ensure_key_loaded()?;
+        let secret = api_key.expose();
         let mut attempt = 0usize;
         let mut http_calls = 0usize;
 
@@ -213,7 +384,10 @@ impl JevClient {
                 extra_headers: extra_headers.clone(),
                 timeout: self.config.timeout,
             };
-            match self.transport.execute(&req, &self.api_key) {
+            match self
+                .transport
+                .execute_with_limits(&req, &api_key, self.max_response_bytes)
+            {
                 Ok(resp) => {
                     if (200..300).contains(&resp.status) {
                         let txt = String::from_utf8_lossy(&resp.body);
@@ -230,6 +404,12 @@ impl JevClient {
                         }
                         return Ok((json!({ "data": parsed }), http_calls));
                     }
+                    if (300..400).contains(&resp.status) {
+                        return Err(JudgmentError::TransientError(format!(
+                            "HTTP redirect (HTTP {}) disabled",
+                            resp.status
+                        )));
+                    }
 
                     let msg = extract_error_message(&resp.body, secret)
                         .unwrap_or_else(|| format!("HTTP {}", resp.status));
@@ -240,9 +420,9 @@ impl JevClient {
                         if let Ok(cdb) = self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
                             breaker::trip_circuit_breaker(
                                 &cdb,
-                                &self.key_file,
-                                &self.provider.name,
-                                &self.provider.base_url,
+                                &key_file,
+                                &provider.name,
+                                &provider.base_url,
                                 Some(status),
                                 &full,
                             );
@@ -252,16 +432,15 @@ impl JevClient {
 
                     if status == 429 {
                         if is_exhausted_429(&msg) {
-                            let full =
-                                format!("API key quota/credit exhausted (HTTP 429): {msg}");
+                            let full = format!("API key quota/credit exhausted (HTTP 429): {msg}");
                             if let Ok(cdb) =
                                 self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL)
                             {
                                 breaker::trip_circuit_breaker(
                                     &cdb,
-                                    &self.key_file,
-                                    &self.provider.name,
-                                    &self.provider.base_url,
+                                    &key_file,
+                                    &provider.name,
+                                    &provider.base_url,
                                     Some(status),
                                     &full,
                                 );
@@ -308,8 +487,16 @@ impl JevClient {
                         "Unexpected HTTP {status}: {msg}"
                     )));
                 }
-                Err(JudgmentError::TransientError(reason)) => {
-                    let clean = sanitize_text(&reason, secret);
+                Err(BoundedTransportError::OversizedBody {
+                    observed_bytes,
+                    limit,
+                }) => {
+                    return Err(JudgmentError::TransientError(format!(
+                        "HTTP response exceeded body byte ceiling ({observed_bytes} > {limit})"
+                    )));
+                }
+                Err(BoundedTransportError::Other(JudgmentError::TransientError(reason))) => {
+                    let clean = sanitize_error_bounded(&reason, secret, 400);
                     if attempt < self.config.max_retries {
                         let delay = (1u64 << attempt) as f64;
                         self.sleeper.sleep(Duration::from_secs_f64(delay));
@@ -318,7 +505,7 @@ impl JevClient {
                     }
                     return Err(JudgmentError::TransientError(clean));
                 }
-                Err(other) => return Err(other),
+                Err(BoundedTransportError::Other(other)) => return Err(other),
             }
         }
     }
@@ -329,14 +516,13 @@ impl JevClient {
                 "Verify blocked: --offline mode is active.".to_string(),
             ));
         }
-        let (resp, _) = self.request_json(
-            HttpMethod::Get,
-            &self.provider.verify_url(),
-            None,
-            BTreeMap::new(),
-        )?;
+        let (_, key_file, provider) = self.ensure_key_loaded()?;
+        let verify_url = provider.verify_url();
+
+        let (resp, _) =
+            self.request_json(HttpMethod::Get, &verify_url, None, BTreeMap::new())?;
         let mut details = serde_json::Map::new();
-        if self.provider.name == "openrouter" {
+        if provider.name == "openrouter" {
             let data = resp.get("data").filter(|v| v.is_object()).unwrap_or(&resp);
             if let Some(obj) = data.as_object() {
                 for field in [
@@ -356,9 +542,9 @@ impl JevClient {
                     if let Ok(cdb) = self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
                         breaker::trip_circuit_breaker(
                             &cdb,
-                            &self.key_file,
-                            &self.provider.name,
-                            &self.provider.base_url,
+                            &key_file,
+                            &provider.name,
+                            &provider.base_url,
                             Some(403),
                             msg,
                         );
@@ -373,9 +559,9 @@ impl JevClient {
                         if let Ok(cdb) = self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
                             breaker::trip_circuit_breaker(
                                 &cdb,
-                                &self.key_file,
-                                &self.provider.name,
-                                &self.provider.base_url,
+                                &key_file,
+                                &provider.name,
+                                &provider.base_url,
                                 Some(402),
                                 &msg,
                             );
@@ -393,44 +579,107 @@ impl JevClient {
         }
 
         if let Ok(cdb) = self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
-            breaker::clear_circuit_breaker(
-                &cdb,
-                &self.key_file,
-                &self.provider.name,
-                &self.provider.base_url,
-            );
+            breaker::clear_circuit_breaker(&cdb, &key_file, &provider.name, &provider.base_url);
         }
 
         Ok(json!({
             "ok": true,
-            "provider": self.provider.name,
-            "default_model": self.provider.default_model,
-            "endpoint": self.provider.decide_url(),
+            "provider": provider.name,
+            "default_model": provider.default_model,
+            "endpoint": provider.decide_url(),
             "details": Value::Object(details),
         }))
     }
-}
 
-impl DecisionBackend for JevClient {
-    fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+    pub fn decide_with_verified_repo(
+        &self,
+        canonical_repo_root: &Path,
+        req: &DecisionRequest,
+    ) -> Result<DecisionResponse, JudgmentError> {
+        if !canonical_repo_root.is_absolute() {
+            return Err(JudgmentError::PolicyBlocked(
+                "Outbound blocked: canonical repository path must be absolute.".to_string(),
+            ));
+        }
+        let canon = std::fs::canonicalize(canonical_repo_root).map_err(|e| {
+            JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: verified repository root unavailable ({e})."
+            ))
+        })?;
+        if req.data_classes.is_empty() {
+            return Err(JudgmentError::PolicyBlocked(
+                "Outbound blocked: explicit data_classes required for verified repository call."
+                    .to_string(),
+            ));
+        }
+        let mut bound = req.clone();
+        bound.repo_paths = vec![canon];
+        self.decide_internal(&bound, true)
+    }
+
+    fn decide_internal(
+        &self,
+        req: &DecisionRequest,
+        enforce_repo_id: bool,
+    ) -> Result<DecisionResponse, JudgmentError> {
+        let mut metrics = DecisionExecutionMetrics {
+            logical_backend_calls: 1,
+            per_attempt_timeout_ms: self.config.timeout.as_millis() as u64,
+            aggregate_deadline_ms: self.aggregate_deadline_ms,
+            ..Default::default()
+        };
+        self.record_metrics(&metrics);
+
         if req.questions.is_empty() {
             return Err(JudgmentError::BadRequest(
                 "Payload must include non-empty 'questions'.".to_string(),
             ));
         }
 
-        // 1. Policy-Before-Cache (ADR-006): NEVER read cache or touch HTTP if policy blocks!
-        let repo_opt = (!req.repo_paths.is_empty()).then_some(req.repo_paths.as_slice());
-        let dc_opt = (!req.data_classes.is_empty()).then_some(req.data_classes.as_slice());
-        let policy_eval = evaluate_outbound_policy(repo_opt, dc_opt, false, self.config.offline)
-            .map_err(|e| JudgmentError::PolicyBlocked(e.to_string()))?;
+        // 1. Policy-Before-Cache & Policy-Before-Key (`L5-RC04`)
+        let policy_eval = self.evaluate_policy_for_request(req, enforce_repo_id)?;
 
-        // 2. Build scrubbed canonical payload
-        let model = req
-            .model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| self.provider.default_model.clone());
+        // 2. Build scrubbed canonical payload (local paths & classes are NEVER serialized!)
+        let known_provider = self.known_provider_without_key();
+        let requested_model = req.model.clone().filter(|m| !m.trim().is_empty());
+
+        let cache_db = self
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+            .ok();
+
+        if let (Some(prov), true) = (&known_provider, self.config.use_cache) {
+            let model_for_cache = requested_model
+                .clone()
+                .unwrap_or_else(|| prov.default_model.clone());
+            let mut payload = json!({
+                "state": req.state,
+                "questions": req.questions,
+                "model": model_for_cache,
+            });
+            if let Some(ref assets) = req.assets {
+                payload["assets"] = assets.clone();
+            }
+            scrub_payload_secrets(&mut payload);
+            let cache_key = cache::compute_cache_key(
+                &prov.name,
+                &prov.decide_url(),
+                &model_for_cache,
+                &payload,
+                &policy_eval.policy_scope_hash,
+            );
+            if let Some(ref cdb) = cache_db {
+                if let Some(cached) = cache::get_cached_response(cdb, &cache_key) {
+                    metrics.cache_hit = true;
+                    self.record_metrics(&metrics);
+                    return Ok(DecisionResponse::from_value(cached));
+                }
+            }
+        }
+
+        // 3. Cache miss -> load key lazily (strictly AFTER policy passes!)
+        let (api_key, key_file, provider) = self.ensure_key_loaded()?;
+        let model = requested_model.unwrap_or_else(|| provider.default_model.clone());
         let mut payload = json!({
             "state": req.state,
             "questions": req.questions,
@@ -440,24 +689,21 @@ impl DecisionBackend for JevClient {
             payload["assets"] = assets.clone();
         }
         scrub_payload_secrets(&mut payload);
+        scrub_exact_secret_value(&mut payload, api_key.expose());
 
         let cache_key = cache::compute_cache_key(
-            &self.provider.name,
-            &self.provider.decide_url(),
+            &provider.name,
+            &provider.decide_url(),
             &model,
             &payload,
             &policy_eval.policy_scope_hash,
         );
 
-        let cache_db = self
-            .storage
-            .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
-            .ok();
-
-        // 3. Check validated response cache
-        if self.config.use_cache {
+        if self.config.use_cache && known_provider.is_none() {
             if let Some(ref cdb) = cache_db {
                 if let Some(cached) = cache::get_cached_response(cdb, &cache_key) {
+                    metrics.cache_hit = true;
+                    self.record_metrics(&metrics);
                     return Ok(DecisionResponse::from_value(cached));
                 }
             }
@@ -465,12 +711,7 @@ impl DecisionBackend for JevClient {
 
         // 4. Circuit breaker check
         if let Some(ref cdb) = cache_db {
-            breaker::check_circuit_breaker(
-                cdb,
-                &self.key_file,
-                &self.provider.name,
-                &self.provider.base_url,
-            )?;
+            breaker::check_circuit_breaker(cdb, &key_file, &provider.name, &provider.base_url)?;
         }
 
         // 5. TypeSafe danger-zone headers
@@ -484,7 +725,7 @@ impl DecisionBackend for JevClient {
                     .as_str(),
                 "1" | "true" | "yes"
             );
-        if self.provider.name == "typesafe" {
+        if provider.name == "typesafe" {
             if payload_has_images(&payload) {
                 extra_headers.insert("TypeSafe-Danger-Zone-Images".to_string(), "true".to_string());
             }
@@ -499,29 +740,40 @@ impl DecisionBackend for JevClient {
         let body_bytes = serde_json::to_vec(&payload)
             .map_err(|e| JudgmentError::BadRequest(format!("Failed serializing payload: {e}")))?;
 
-        // 6. Fail-closed StateDb open when budget limits are active (P0-04)
+        // 6. Fail-closed StateDb open when budget limits are active
         let est_tokens = estimate_tokens(&String::from_utf8_lossy(&body_bytes)) as i64;
         let mut state_db = if self.config.budget_limits.is_some() {
-            Some(
+            let db_res = if self.strict_locate_budget_db {
+                self.storage
+                    .open_state_db_for_budget_ledger(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            } else {
                 self.storage
                     .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
-                    .map_err(|e| {
-                        JudgmentError::PolicyBlocked(format!(
-                            "Budget enforcement failed closed (state DB unavailable): {e}"
-                        ))
-                    })?,
-            )
+            };
+            Some(db_res.map_err(|e| {
+                JudgmentError::PolicyBlocked(format!(
+                    "Budget enforcement failed closed (state DB unavailable): {e}"
+                ))
+            })?)
         } else {
             None
         };
 
-        let resp_val = match self.execute_decide_attempts(
-            &self.provider.decide_url(),
+        let resp_res = self.execute_decide_attempts(
+            req,
+            enforce_repo_id,
+            &api_key,
+            &key_file,
+            &provider,
             &body_bytes,
             &extra_headers,
             est_tokens,
             state_db.as_mut(),
-        ) {
+            &mut metrics,
+        );
+        self.record_metrics(&metrics);
+
+        let resp_val = match resp_res {
             Ok(v) => v,
             Err(e) => {
                 if self.config.record_telemetry && self.config.caller != "batch_worker" {
@@ -550,7 +802,7 @@ impl DecisionBackend for JevClient {
                 cache::store_cached_response(
                     cdb,
                     &cache_key,
-                    &self.provider.name,
+                    &provider.name,
                     &model,
                     &policy_eval.policy_scope_hash,
                     &sanitized.value,
@@ -590,19 +842,63 @@ impl DecisionBackend for JevClient {
     }
 }
 
+impl DecisionBackend for JevClient {
+    fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+        self.decide_internal(req, self.require_repo_identity)
+    }
+
+    fn is_network_capable(&self) -> bool {
+        true
+    }
+
+    fn last_execution_metrics(&self) -> Option<DecisionExecutionMetrics> {
+        Some(self.last_metrics())
+    }
+}
+
 impl JevClient {
+    #[allow(clippy::too_many_arguments)]
     fn execute_decide_attempts(
         &self,
-        url: &str,
+        req: &DecisionRequest,
+        enforce_repo_id: bool,
+        api_key: &SecretApiKey,
+        key_file: &Path,
+        provider: &ProviderConfig,
         body_bytes: &[u8],
         extra_headers: &BTreeMap<String, String>,
         est_tokens: i64,
         mut state_db: Option<&mut jev_storage::StateDb>,
+        metrics: &mut DecisionExecutionMetrics,
     ) -> Result<Value, JudgmentError> {
-        let secret = self.api_key.expose();
+        let secret = api_key.expose();
         let est_nano = NanoUsd(self.config.estimated_request_nano_usd.max(1));
+        let start_ms = self.clock.now_ms();
+        let deadline_ms = start_ms.saturating_add(self.aggregate_deadline_ms);
+        let url = provider.decide_url();
 
         for attempt in 0..=self.config.max_retries {
+            // Closed deadline boundary before dispatch: zero attempts start at/after deadline
+            let now_ms = self.clock.now_ms();
+            if now_ms >= deadline_ms {
+                metrics.deadline_exceeded = true;
+                return Err(JudgmentError::TransientError(
+                    "Aggregate deadline exceeded before attempt dispatch".to_string(),
+                ));
+            }
+
+            // Revalidate policy and session hook before EVERY attempt/retry (`L5-RC04`)
+            self.evaluate_policy_for_request(req, enforce_repo_id)?;
+            if let Some(ref hook) = self.pre_attempt_hook {
+                hook(attempt)?;
+            }
+
+            let remaining_ms = deadline_ms.saturating_sub(now_ms);
+            let attempt_timeout = self
+                .config
+                .timeout
+                .min(Duration::from_millis(remaining_ms.max(1)));
+
             let reservation = match (&self.config.budget_limits, state_db.as_deref_mut()) {
                 (Some(limits), Some(sdb)) => {
                     let tok = BudgetManager::reserve(
@@ -620,16 +916,59 @@ impl JevClient {
                 _ => None,
             };
 
+            metrics.http_attempts_executed += 1;
+            if attempt > 0 {
+                metrics.retries_executed += 1;
+            }
+            metrics.cumulative_outbound_bytes = metrics
+                .cumulative_outbound_bytes
+                .saturating_add(body_bytes.len() as u64);
+
             let http_req = HttpRequest {
                 method: HttpMethod::Post,
-                url: url.to_string(),
+                url: url.clone(),
                 body: Some(body_bytes.to_vec()),
                 extra_headers: extra_headers.clone(),
-                timeout: self.config.timeout,
+                timeout: attempt_timeout,
             };
 
-            match self.transport.execute(&http_req, &self.api_key) {
+            match self
+                .transport
+                .execute_with_limits(&http_req, api_key, self.max_response_bytes)
+            {
                 Ok(resp) => {
+                    metrics.cumulative_response_bytes = metrics
+                        .cumulative_response_bytes
+                        .saturating_add(resp.body.len() as u64);
+
+                    // Closed deadline boundary on reception BEFORE adoption or settlement (`L5-FINAL-03`)
+                    if self.clock.now_ms() >= deadline_ms {
+                        if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
+                            let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                            metrics.held_unknown_nano_usd =
+                                metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                            metrics.has_unknown_billing_holdback = true;
+                        }
+                        metrics.deadline_exceeded = true;
+                        return Err(JudgmentError::TransientError(
+                            "Response arrived at or after aggregate deadline; rejected before adoption"
+                                .to_string(),
+                        ));
+                    }
+
+                    if (300..400).contains(&resp.status) {
+                        if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
+                            let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                            metrics.held_unknown_nano_usd =
+                                metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                            metrics.has_unknown_billing_holdback = true;
+                        }
+                        return Err(JudgmentError::TransientError(format!(
+                            "HTTP redirect (HTTP {}) disabled",
+                            resp.status
+                        )));
+                    }
+
                     if (200..300).contains(&resp.status) {
                         let txt = String::from_utf8_lossy(&resp.body);
                         let parsed_res: Result<Value, JudgmentError> = if txt.trim().is_empty() {
@@ -645,27 +984,38 @@ impl JevClient {
                         };
                         match parsed_res {
                             Ok(parsed) => {
+                                let (act_in_tok, act_out_tok, act_nano) =
+                                    extract_usage_cost(&parsed, est_tokens, est_nano);
+                                metrics.cumulative_input_tokens = metrics
+                                    .cumulative_input_tokens
+                                    .saturating_add(act_in_tok.max(0) as u64);
+                                metrics.cumulative_output_tokens = metrics
+                                    .cumulative_output_tokens
+                                    .saturating_add(act_out_tok.max(0) as u64);
+                                metrics.cumulative_cost_nano_usd = metrics
+                                    .cumulative_cost_nano_usd
+                                    .saturating_add(act_nano.0);
                                 if let (Some(ref tok), Some(sdb)) =
                                     (&reservation, state_db.as_deref_mut())
                                 {
-                                    let (act_tok, act_nano) =
-                                        extract_usage_cost(&parsed, est_tokens, est_nano);
                                     BudgetManager::settle(
                                         sdb,
                                         &tok.reservation_id,
                                         1,
-                                        act_tok,
+                                        act_in_tok,
                                         act_nano,
                                     )?;
                                 }
                                 return Ok(parsed);
                             }
                             Err(e) => {
-                                // Server returned 2xx with unreadable body -> cost uncertain -> UNKNOWN
                                 if let (Some(ref tok), Some(sdb)) =
                                     (&reservation, state_db.as_deref())
                                 {
                                     let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                                    metrics.held_unknown_nano_usd =
+                                        metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                                    metrics.has_unknown_billing_holdback = true;
                                 }
                                 return Err(e);
                             }
@@ -677,10 +1027,18 @@ impl JevClient {
                     let status = resp.status;
 
                     if matches!(status, 401..=403) {
+                        let (act_tok, act_out_tok, act_nano) =
+                            extract_explicit_usage_cost(&resp.body).unwrap_or((0, 0, NanoUsd(0)));
+                        metrics.cumulative_input_tokens = metrics
+                            .cumulative_input_tokens
+                            .saturating_add(act_tok.max(0) as u64);
+                        metrics.cumulative_output_tokens = metrics
+                            .cumulative_output_tokens
+                            .saturating_add(act_out_tok.max(0) as u64);
+                        metrics.cumulative_cost_nano_usd =
+                            metrics.cumulative_cost_nano_usd.saturating_add(act_nano.0);
                         if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
                         {
-                            let (act_tok, act_nano) =
-                                extract_explicit_usage_cost(&resp.body).unwrap_or((0, NanoUsd(0)));
                             let _ = BudgetManager::settle(
                                 sdb,
                                 &tok.reservation_id,
@@ -693,9 +1051,9 @@ impl JevClient {
                         if let Ok(cdb) = self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
                             breaker::trip_circuit_breaker(
                                 &cdb,
-                                &self.key_file,
-                                &self.provider.name,
-                                &self.provider.base_url,
+                                key_file,
+                                &provider.name,
+                                &provider.base_url,
                                 Some(status),
                                 &full,
                             );
@@ -704,40 +1062,18 @@ impl JevClient {
                     }
 
                     if status == 429 {
-                        if is_exhausted_429(&msg) {
-                            if let (Some(ref tok), Some(sdb)) =
-                                (&reservation, state_db.as_deref_mut())
-                            {
-                                let (act_tok, act_nano) = extract_explicit_usage_cost(&resp.body)
-                                    .unwrap_or((0, NanoUsd(0)));
-                                let _ = BudgetManager::settle(
-                                    sdb,
-                                    &tok.reservation_id,
-                                    1,
-                                    act_tok,
-                                    act_nano,
-                                );
-                            }
-                            let full =
-                                format!("API key quota/credit exhausted (HTTP 429): {msg}");
-                            if let Ok(cdb) =
-                                self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL)
-                            {
-                                breaker::trip_circuit_breaker(
-                                    &cdb,
-                                    &self.key_file,
-                                    &self.provider.name,
-                                    &self.provider.base_url,
-                                    Some(status),
-                                    &full,
-                                );
-                            }
-                            return Err(JudgmentError::KeyUnavailable(full));
-                        }
+                        let (act_tok, act_out_tok, act_nano) =
+                            extract_explicit_usage_cost(&resp.body).unwrap_or((0, 0, NanoUsd(0)));
+                        metrics.cumulative_input_tokens = metrics
+                            .cumulative_input_tokens
+                            .saturating_add(act_tok.max(0) as u64);
+                        metrics.cumulative_output_tokens = metrics
+                            .cumulative_output_tokens
+                            .saturating_add(act_out_tok.max(0) as u64);
+                        metrics.cumulative_cost_nano_usd =
+                            metrics.cumulative_cost_nano_usd.saturating_add(act_nano.0);
                         if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
                         {
-                            let (act_tok, act_nano) =
-                                extract_explicit_usage_cost(&resp.body).unwrap_or((0, NanoUsd(0)));
                             let _ = BudgetManager::settle(
                                 sdb,
                                 &tok.reservation_id,
@@ -746,16 +1082,41 @@ impl JevClient {
                                 act_nano,
                             );
                         }
+                        if is_exhausted_429(&msg) {
+                            let full =
+                                format!("API key quota/credit exhausted (HTTP 429): {msg}");
+                            if let Ok(cdb) =
+                                self.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+                            {
+                                breaker::trip_circuit_breaker(
+                                    &cdb,
+                                    key_file,
+                                    &provider.name,
+                                    &provider.base_url,
+                                    Some(status),
+                                    &full,
+                                );
+                            }
+                            return Err(JudgmentError::KeyUnavailable(full));
+                        }
                         if attempt < self.config.max_retries {
-                            let mut delay = (1u64 << attempt) as f64;
+                            let mut delay_secs = (1u64 << attempt) as f64;
                             if let Some(ra) = resp.headers.get("retry-after") {
                                 if let Ok(parsed_ra) = ra.trim().parse::<f64>() {
                                     if parsed_ra > 0.0 && parsed_ra.is_finite() {
-                                        delay = parsed_ra.min(MAX_RETRY_AFTER_SEC);
+                                        delay_secs = parsed_ra.min(MAX_RETRY_AFTER_SEC);
                                     }
                                 }
                             }
-                            self.sleeper.sleep(Duration::from_secs_f64(delay));
+                            if !self.sleep_clamped_to_deadline(
+                                Duration::from_secs_f64(delay_secs),
+                                deadline_ms,
+                            ) {
+                                metrics.deadline_exceeded = true;
+                                return Err(JudgmentError::TransientError(
+                                    "Aggregate deadline reached before retry".to_string(),
+                                ));
+                            }
                             continue;
                         }
                         return Err(JudgmentError::RateLimited(format!(
@@ -764,10 +1125,19 @@ impl JevClient {
                     }
 
                     if matches!(status, 400 | 413 | 415 | 422) {
-                        if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref_mut())
+                        if let Some((act_tok, act_out_tok, act_nano)) =
+                            extract_explicit_usage_cost(&resp.body)
                         {
-                            if let Some((act_tok, act_nano)) =
-                                extract_explicit_usage_cost(&resp.body)
+                            metrics.cumulative_input_tokens = metrics
+                                .cumulative_input_tokens
+                                .saturating_add(act_tok.max(0) as u64);
+                            metrics.cumulative_output_tokens = metrics
+                                .cumulative_output_tokens
+                                .saturating_add(act_out_tok.max(0) as u64);
+                            metrics.cumulative_cost_nano_usd =
+                                metrics.cumulative_cost_nano_usd.saturating_add(act_nano.0);
+                            if let (Some(ref tok), Some(sdb)) =
+                                (&reservation, state_db.as_deref_mut())
                             {
                                 let _ = BudgetManager::settle(
                                     sdb,
@@ -776,10 +1146,14 @@ impl JevClient {
                                     act_tok,
                                     act_nano,
                                 );
-                            } else {
-                                // Billing unconfirmed by provider on 4xx -> hold conservative reservation as UNKNOWN
-                                let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
                             }
+                        } else if let (Some(ref tok), Some(sdb)) =
+                            (&reservation, state_db.as_deref())
+                        {
+                            let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                            metrics.held_unknown_nano_usd =
+                                metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                            metrics.has_unknown_billing_holdback = true;
                         }
                         return Err(JudgmentError::BadRequest(format!(
                             "Invalid request (HTTP {status}): {msg}"
@@ -789,11 +1163,19 @@ impl JevClient {
                     // Server 5xx or unexpected status: request may have incurred cost -> mark UNKNOWN
                     if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
                         let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                        metrics.held_unknown_nano_usd =
+                            metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                        metrics.has_unknown_billing_holdback = true;
                     }
                     if status >= 500 {
                         if attempt < self.config.max_retries {
-                            let delay = (1u64 << attempt) as f64;
-                            self.sleeper.sleep(Duration::from_secs_f64(delay));
+                            let delay = Duration::from_secs(1u64 << attempt);
+                            if !self.sleep_clamped_to_deadline(delay, deadline_ms) {
+                                metrics.deadline_exceeded = true;
+                                return Err(JudgmentError::TransientError(
+                                    "Aggregate deadline reached before retry".to_string(),
+                                ));
+                            }
                             continue;
                         }
                         return Err(JudgmentError::TransientError(format!(
@@ -804,20 +1186,42 @@ impl JevClient {
                         "Unexpected HTTP {status}: {msg}"
                     )));
                 }
-                Err(JudgmentError::TransientError(reason)) => {
-                    // Timeout / network error after send -> hold reservation as UNKNOWN (ADR-005)!
+                Err(BoundedTransportError::OversizedBody {
+                    observed_bytes,
+                    limit,
+                }) => {
+                    metrics.cumulative_response_bytes = metrics
+                        .cumulative_response_bytes
+                        .saturating_add(observed_bytes);
                     if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
                         let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                        metrics.held_unknown_nano_usd =
+                            metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                        metrics.has_unknown_billing_holdback = true;
                     }
-                    let clean = sanitize_text(&reason, secret);
+                    return Err(JudgmentError::TransientError(format!(
+                        "HTTP response exceeded body byte ceiling ({observed_bytes} > {limit})"
+                    )));
+                }
+                Err(BoundedTransportError::Other(JudgmentError::TransientError(reason))) => {
+                    if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
+                        let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                        metrics.held_unknown_nano_usd =
+                            metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                        metrics.has_unknown_billing_holdback = true;
+                    }
+                    let clean = sanitize_error_bounded(&reason, secret, 400);
                     if attempt < self.config.max_retries {
-                        let delay = (1u64 << attempt) as f64;
-                        self.sleeper.sleep(Duration::from_secs_f64(delay));
+                        let delay = Duration::from_secs(1u64 << attempt);
+                        if !self.sleep_clamped_to_deadline(delay, deadline_ms) {
+                            metrics.deadline_exceeded = true;
+                            return Err(JudgmentError::TransientError(clean));
+                        }
                         continue;
                     }
                     return Err(JudgmentError::TransientError(clean));
                 }
-                Err(other) => {
+                Err(BoundedTransportError::Other(other)) => {
                     if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
                         let _ = BudgetManager::release(sdb, &tok.reservation_id);
                     }
@@ -827,37 +1231,91 @@ impl JevClient {
         }
         unreachable!("loop returns on final attempt")
     }
+
+    fn sleep_clamped_to_deadline(&self, desired: Duration, deadline_ms: u64) -> bool {
+        let now_ms = self.clock.now_ms();
+        if now_ms >= deadline_ms {
+            return false;
+        }
+        let rem_ms = deadline_ms.saturating_sub(now_ms);
+        let desired_ms = desired.as_millis().min(u64::MAX as u128) as u64;
+        let clamped_ms = desired_ms.min(rem_ms);
+        if clamped_ms > 0 {
+            self.sleeper.sleep(Duration::from_millis(clamped_ms));
+        }
+        self.clock.now_ms() < deadline_ms
+    }
 }
 
-fn extract_usage_cost(resp: &Value, fallback_tokens: i64, fallback_nano: NanoUsd) -> (i64, NanoUsd) {
+fn scrub_exact_secret_value(val: &mut Value, secret: &str) {
+    if secret.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            *s = sanitize_text(s, secret);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_exact_secret_value(item, secret);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                scrub_exact_secret_value(v, secret);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_usage_cost(
+    resp: &Value,
+    fallback_tokens: i64,
+    fallback_nano: NanoUsd,
+) -> (i64, i64, NanoUsd) {
     let usage = resp.get("usage").and_then(|v| v.as_object());
-    let toks = usage
+    let in_toks = usage
         .and_then(|u| u.get("input_tokens"))
         .and_then(|v| v.as_f64())
         .map(|f| f as i64)
         .unwrap_or(fallback_tokens);
+    let out_toks = usage
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(|v| v.as_f64())
+        .map(|f| f as i64)
+        .unwrap_or(0);
     let nano = usage
         .and_then(|u| u.get("cost"))
         .and_then(|v| v.as_f64())
         .filter(|f| f.is_finite() && *f >= 0.0)
         .map(|usd| (usd * 1_000_000_000.0).round() as i64)
         .unwrap_or(fallback_nano.0);
-    (toks, NanoUsd(nano))
+    (in_toks, out_toks, NanoUsd(nano))
 }
 
-fn extract_explicit_usage_cost(body: &[u8]) -> Option<(i64, NanoUsd)> {
+fn extract_explicit_usage_cost(body: &[u8]) -> Option<(i64, i64, NanoUsd)> {
     let parsed = serde_json::from_slice::<Value>(body).ok()?;
     let usage = parsed.get("usage")?.as_object()?;
     let cost_usd = usage
         .get("cost")
         .and_then(|v| v.as_f64())
         .filter(|f| f.is_finite() && *f >= 0.0)?;
-    let toks = usage
+    let in_toks = usage
         .get("input_tokens")
         .and_then(|v| v.as_f64())
         .map(|f| f as i64)
         .unwrap_or(0);
-    Some((toks, NanoUsd((cost_usd * 1_000_000_000.0).round() as i64)))
+    let out_toks = usage
+        .get("output_tokens")
+        .and_then(|v| v.as_f64())
+        .map(|f| f as i64)
+        .unwrap_or(0);
+    Some((
+        in_toks,
+        out_toks,
+        NanoUsd((cost_usd * 1_000_000_000.0).round() as i64),
+    ))
 }
 
 fn payload_has_images(payload: &Value) -> bool {

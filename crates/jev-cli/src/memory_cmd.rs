@@ -218,6 +218,11 @@ pub fn handle_memory(
                             res.shard.kind.as_str(),
                             res.shard.trust.as_str()
                         );
+                        if owner_confirmed && res.shard.trust != jev_memory::TrustTier::OwnerConfirmed {
+                            println!(
+                                "NOTE: --owner-confirmed recorded unverified flag only (trust=TENTATIVE; owner_provenance=false)"
+                            );
+                        }
                         if !res.conflicts_with.is_empty() {
                             println!(
                                 "WARN: UNRESOLVED_CONFLICT with {} (both kept active)",

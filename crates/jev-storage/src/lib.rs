@@ -4,7 +4,11 @@ pub mod ir_cache_db;
 pub mod locks;
 pub mod state_db;
 
-pub use cache_db::{CacheDb, TelemetrySummary};
+pub use cache_db::{
+    compute_locate_payload_blake3, CacheDb, LocateArtifactError, LocateArtifactRecord,
+    StoreArtifactOutcome, TelemetrySummary, LOCATE_ARTIFACT_TTL_SECS, MAX_LOCATE_ARTIFACT_BYTES,
+    MAX_LOCATE_ARTIFACT_ROWS, MAX_LOCATE_CACHE_TOTAL_BYTES,
+};
 pub use graph_store::{
     cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
     ensure_strict_private_dir, finalize_readonly_file, gc_old_generations,
@@ -154,6 +158,17 @@ impl StorageManager {
 
     pub fn open_state_db_readonly(&self, budget: LockWaitBudget) -> ReadOnlyStateOpen {
         StateDb::open_readonly(&self.paths.state_db_file, budget)
+    }
+
+    pub fn open_state_db_coordinated_wal_readonly(&self, budget: LockWaitBudget) -> ReadOnlyStateOpen {
+        StateDb::open_coordinated_wal_reader(&self.paths.state_db_file, budget)
+    }
+
+    pub fn open_state_db_for_budget_ledger(
+        &self,
+        budget: LockWaitBudget,
+    ) -> Result<StateDb, StorageError> {
+        StateDb::open_for_budget_ledger(&self.paths.state_db_file, budget)
     }
 
     pub fn open_cache_db(&self, budget: LockWaitBudget) -> Result<CacheDb, StorageError> {

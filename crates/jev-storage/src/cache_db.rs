@@ -1,14 +1,20 @@
 use crate::{LockWaitBudget, StorageError};
 use jev_core::now_unix_secs;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thiserror::Error;
 
 const MAX_SILENT_COUNTER_BUCKETS: usize = 168;
 const MAX_REPOS_PER_BUCKET: usize = 32;
+
+pub const MAX_LOCATE_ARTIFACT_BYTES: usize = 2_097_152;
+pub const MAX_LOCATE_ARTIFACT_ROWS: usize = 256;
+pub const MAX_LOCATE_CACHE_TOTAL_BYTES: usize = 33_554_432;
+pub const LOCATE_ARTIFACT_TTL_SECS: f64 = 86_400.0;
 
 const CACHE_SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -62,11 +68,19 @@ CREATE TABLE IF NOT EXISTS hook_dedup (
 );
 
 CREATE TABLE IF NOT EXISTS locate_artifacts (
-    result_id           TEXT PRIMARY KEY,
-    repo_root           TEXT NOT NULL,
-    payload_json        TEXT NOT NULL,
-    created_at          REAL NOT NULL,
-    expires_at          REAL NOT NULL
+    result_id             TEXT PRIMARY KEY,
+    repo_root             TEXT NOT NULL,
+    payload_json          TEXT NOT NULL,
+    created_at            REAL NOT NULL,
+    expires_at            REAL NOT NULL,
+    schema_version        INTEGER NOT NULL DEFAULT 2,
+    worktree_root         TEXT NOT NULL DEFAULT '',
+    branch                TEXT,
+    head_commit           TEXT,
+    dirty_files_digest    TEXT NOT NULL DEFAULT '',
+    captured_files_digest TEXT NOT NULL DEFAULT '',
+    view_generation_id    TEXT NOT NULL DEFAULT '',
+    payload_blake3        TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS jev_response_cache (
@@ -165,12 +179,15 @@ impl CacheDb {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if user_ver >= 1 {
+        if user_ver >= 2 {
             return Ok(());
         }
-        self.conn
-            .execute_batch(CACHE_SCHEMA_V1)
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        if user_ver == 0 {
+            self.conn
+                .execute_batch(CACHE_SCHEMA_V1)
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        }
+        self.ensure_locate_artifacts_v2_columns()?;
         let current_ver: i64 = self
             .conn
             .query_row(
@@ -179,17 +196,49 @@ impl CacheDb {
                 |row| row.get(0),
             )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if current_ver < 1 {
+        if current_ver < 2 {
             self.conn
                 .execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
                     params![now_unix_secs()],
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
         self.conn
-            .execute_batch("PRAGMA user_version = 1;")
+            .execute_batch("PRAGMA user_version = 2;")
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        Ok(())
+    }
+
+    fn ensure_locate_artifacts_v2_columns(&self) -> Result<(), StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(locate_artifacts)")
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let alters = [
+            ("schema_version", "ALTER TABLE locate_artifacts ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 2"),
+            ("worktree_root", "ALTER TABLE locate_artifacts ADD COLUMN worktree_root TEXT NOT NULL DEFAULT ''"),
+            ("branch", "ALTER TABLE locate_artifacts ADD COLUMN branch TEXT"),
+            ("head_commit", "ALTER TABLE locate_artifacts ADD COLUMN head_commit TEXT"),
+            ("dirty_files_digest", "ALTER TABLE locate_artifacts ADD COLUMN dirty_files_digest TEXT NOT NULL DEFAULT ''"),
+            ("captured_files_digest", "ALTER TABLE locate_artifacts ADD COLUMN captured_files_digest TEXT NOT NULL DEFAULT ''"),
+            ("view_generation_id", "ALTER TABLE locate_artifacts ADD COLUMN view_generation_id TEXT NOT NULL DEFAULT ''"),
+            ("payload_blake3", "ALTER TABLE locate_artifacts ADD COLUMN payload_blake3 TEXT NOT NULL DEFAULT ''"),
+        ];
+        for (col, ddl) in alters {
+            if !cols.contains(col) {
+                self.conn
+                    .execute_batch(ddl)
+                    .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            }
+        }
         Ok(())
     }
 
@@ -499,6 +548,362 @@ impl CacheDb {
             full_result_requests,
             first_event_at,
             last_event_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocateArtifactRecord {
+    pub result_id: String,
+    pub repo_root: String,
+    pub payload_json: String,
+    pub created_at: f64,
+    pub expires_at: f64,
+    pub schema_version: i64,
+    pub worktree_root: String,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub dirty_files_digest: String,
+    pub captured_files_digest: String,
+    pub view_generation_id: String,
+    pub payload_blake3: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreArtifactOutcome {
+    Stored,
+    IdempotentNoop,
+}
+
+#[derive(Debug, Error)]
+pub enum LocateArtifactError {
+    #[error("locate artifact not found: {0}")]
+    NotFound(String),
+    #[error("ambiguous locate result prefix '{prefix}' matched {count} artifacts")]
+    AmbiguousResultPrefix { prefix: String, count: usize },
+    #[error("locate artifact id collision on '{result_id}': existing payload differs")]
+    ArtifactIdCollision { result_id: String },
+    #[error("corrupt locate artifact: {0}")]
+    CorruptArtifact(String),
+    #[error("locate artifact payload size {actual} exceeds max {max}")]
+    PayloadTooLarge { actual: usize, max: usize },
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+}
+
+pub fn compute_locate_payload_blake3(payload_json: &str) -> String {
+    jev_core::framed_blake3_hex(&[(b"LOCATE_PAYLOAD", payload_json.as_bytes())])
+}
+
+impl CacheDb {
+    /// Persist a schema-v2 `locate_artifacts` entry idempotently within bounded row/byte caps (`L5-FINAL-05`).
+    pub fn store_locate_artifact(
+        &mut self,
+        rec: &LocateArtifactRecord,
+        now_secs: f64,
+    ) -> Result<StoreArtifactOutcome, LocateArtifactError> {
+        if rec.payload_json.len() > MAX_LOCATE_ARTIFACT_BYTES {
+            return Err(LocateArtifactError::PayloadTooLarge {
+                actual: rec.payload_json.len(),
+                max: MAX_LOCATE_ARTIFACT_BYTES,
+            });
+        }
+        if !rec.created_at.is_finite()
+            || !rec.expires_at.is_finite()
+            || rec.expires_at < rec.created_at
+            || rec.created_at > now_secs + 60.0
+        {
+            return Err(LocateArtifactError::CorruptArtifact(
+                "invalid created_at/expires_at timestamp before store".to_string(),
+            ));
+        }
+        let computed_b3 = compute_locate_payload_blake3(&rec.payload_json);
+        if computed_b3 != rec.payload_blake3 {
+            return Err(LocateArtifactError::CorruptArtifact(
+                "payload_blake3 does not match payload_json".to_string(),
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms)))?;
+
+        // Check idempotence vs hash collision (`L5-FINAL-05`)
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT payload_blake3, payload_json FROM locate_artifacts WHERE result_id = ?1",
+                params![&rec.result_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms)))?;
+        if let Some((ex_b3, ex_json)) = existing {
+            if ex_b3 == rec.payload_blake3 && ex_json == rec.payload_json {
+                tx.commit().map_err(|e| {
+                    LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms))
+                })?;
+                return Ok(StoreArtifactOutcome::IdempotentNoop);
+            }
+            return Err(LocateArtifactError::ArtifactIdCollision {
+                result_id: rec.result_id.clone(),
+            });
+        }
+
+        // Evict expired entries first
+        tx.execute(
+            "DELETE FROM locate_artifacts WHERE expires_at <= ?1",
+            params![now_secs],
+        )
+        .map_err(|e| LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms)))?;
+
+        // Evict oldest rows cleanly until both row count (< 256) and total byte budget fit
+        let incoming_len = rec.payload_json.len() as i64;
+        loop {
+            let (cnt, total_bytes): (i64, i64) = tx
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM locate_artifacts",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| {
+                    LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms))
+                })?;
+            if cnt < MAX_LOCATE_ARTIFACT_ROWS as i64
+                && total_bytes.saturating_add(incoming_len) <= MAX_LOCATE_CACHE_TOTAL_BYTES as i64
+            {
+                break;
+            }
+            let deleted = tx
+                .execute(
+                    "DELETE FROM locate_artifacts
+                     WHERE rowid = (SELECT rowid FROM locate_artifacts ORDER BY created_at ASC, rowid ASC LIMIT 1)",
+                    [],
+                )
+                .map_err(|e| {
+                    LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms))
+                })?;
+            if deleted == 0 {
+                break;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO locate_artifacts (
+                result_id, repo_root, payload_json, created_at, expires_at,
+                schema_version, worktree_root, branch, head_commit,
+                dirty_files_digest, captured_files_digest, view_generation_id, payload_blake3
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                &rec.result_id,
+                &rec.repo_root,
+                &rec.payload_json,
+                rec.created_at,
+                rec.expires_at,
+                rec.schema_version,
+                &rec.worktree_root,
+                &rec.branch,
+                &rec.head_commit,
+                &rec.dirty_files_digest,
+                &rec.captured_files_digest,
+                &rec.view_generation_id,
+                &rec.payload_blake3,
+            ],
+        )
+        .map_err(|e| LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms)))?;
+
+        tx.commit().map_err(|e| {
+            LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms))
+        })?;
+        Ok(StoreArtifactOutcome::Stored)
+    }
+
+    /// Resolve a full `loc_<64hex>` ID or unambiguous `>= 8`-hex prefix and perform one coherent
+    /// conditional SQLite read inside `BEGIN DEFERRED` enforcing the 2 MiB size ceiling (`L5-FINAL-05`).
+    pub fn load_locate_artifact_bounded(
+        &mut self,
+        id_or_prefix: &str,
+        now_secs: f64,
+    ) -> Result<LocateArtifactRecord, LocateArtifactError> {
+        let trimmed = id_or_prefix.trim();
+        let norm_hex = trimmed.strip_prefix("loc_").unwrap_or(trimmed);
+        if norm_hex.len() < 8
+            || norm_hex.len() > 64
+            || !norm_hex.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(LocateArtifactError::NotFound(trimmed.to_string()));
+        }
+        let normalized_id = format!("loc_{}", norm_hex.to_ascii_lowercase());
+        let is_exact = norm_hex.len() == 64;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms)))?;
+
+        let target_id = if is_exact {
+            normalized_id
+        } else {
+            let pattern = format!("{normalized_id}%");
+            let mut stmt = tx
+                .prepare("SELECT result_id FROM locate_artifacts WHERE result_id LIKE ?1 LIMIT 2")
+                .map_err(|e| {
+                    LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms))
+                })?;
+            let matches: Vec<String> = stmt
+                .query_map(params![&pattern], |r| r.get(0))
+                .map_err(|e| {
+                    LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms))
+                })?
+                .filter_map(Result::ok)
+                .collect();
+            drop(stmt);
+            match matches.len() {
+                0 => return Err(LocateArtifactError::NotFound(trimmed.to_string())),
+                1 => matches[0].clone(),
+                n => {
+                    return Err(LocateArtifactError::AmbiguousResultPrefix {
+                        prefix: trimmed.to_string(),
+                        count: n,
+                    })
+                }
+            }
+        };
+
+        let row = tx
+            .query_row(
+                "SELECT
+                    result_id,
+                    repo_root,
+                    created_at,
+                    expires_at,
+                    LENGTH(CAST(payload_json AS BLOB)) AS blob_len,
+                    CASE
+                        WHEN LENGTH(CAST(payload_json AS BLOB)) <= ?2 THEN payload_json
+                        ELSE NULL
+                    END AS bounded_payload_json,
+                    schema_version,
+                    worktree_root,
+                    branch,
+                    head_commit,
+                    dirty_files_digest,
+                    captured_files_digest,
+                    view_generation_id,
+                    payload_blake3
+                 FROM locate_artifacts
+                 WHERE result_id = ?1",
+                params![&target_id, MAX_LOCATE_ARTIFACT_BYTES as i64],
+                |r| {
+                    let result_id: String = r.get(0)?;
+                    let repo_root: String = r.get(1)?;
+                    let created_at: Option<f64> = r.get(2)?;
+                    let expires_at: Option<f64> = r.get(3)?;
+                    let blob_len: i64 = r.get(4)?;
+                    let bounded_payload_json: Option<String> = r.get(5)?;
+                    let schema_version: i64 = r.get(6)?;
+                    let worktree_root: String = r.get(7)?;
+                    let branch: Option<String> = r.get(8)?;
+                    let head_commit: Option<String> = r.get(9)?;
+                    let dirty_files_digest: String = r.get(10)?;
+                    let captured_files_digest: String = r.get(11)?;
+                    let view_generation_id: String = r.get(12)?;
+                    let payload_blake3: String = r.get(13)?;
+                    Ok((
+                        result_id,
+                        repo_root,
+                        created_at,
+                        expires_at,
+                        blob_len,
+                        bounded_payload_json,
+                        schema_version,
+                        worktree_root,
+                        branch,
+                        head_commit,
+                        dirty_files_digest,
+                        captured_files_digest,
+                        view_generation_id,
+                        payload_blake3,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| LocateArtifactError::Storage(StorageError::map_sqlite(e, self.budget_ms)))?;
+
+        let Some((
+            result_id,
+            repo_root,
+            created_opt,
+            expires_opt,
+            blob_len,
+            bounded_payload_opt,
+            schema_version,
+            worktree_root,
+            branch,
+            head_commit,
+            dirty_files_digest,
+            captured_files_digest,
+            view_generation_id,
+            payload_blake3,
+        )) = row
+        else {
+            return Err(LocateArtifactError::NotFound(trimmed.to_string()));
+        };
+
+        let Some(payload_json) = bounded_payload_opt else {
+            return Err(LocateArtifactError::CorruptArtifact(format!(
+                "artifact payload length {blob_len} exceeds 2 MiB ceiling ({MAX_LOCATE_ARTIFACT_BYTES})"
+            )));
+        };
+        if blob_len < 0 || blob_len as usize > MAX_LOCATE_ARTIFACT_BYTES {
+            return Err(LocateArtifactError::CorruptArtifact(format!(
+                "invalid artifact payload blob length {blob_len}"
+            )));
+        }
+        let (Some(created_at), Some(expires_at)) = (created_opt, expires_opt) else {
+            return Err(LocateArtifactError::CorruptArtifact(
+                "missing or NaN artifact timestamp".to_string(),
+            ));
+        };
+        if !created_at.is_finite()
+            || !expires_at.is_finite()
+            || expires_at < created_at
+            || created_at > now_secs + 60.0
+        {
+            return Err(LocateArtifactError::CorruptArtifact(format!(
+                "corrupt artifact timestamp window created={created_at} expires={expires_at} now={now_secs}"
+            )));
+        }
+        if schema_version != 2 {
+            return Err(LocateArtifactError::CorruptArtifact(format!(
+                "unsupported schema_version={schema_version}"
+            )));
+        }
+        let actual_b3 = compute_locate_payload_blake3(&payload_json);
+        if actual_b3 != payload_blake3 {
+            return Err(LocateArtifactError::CorruptArtifact(
+                "artifact payload_blake3 checksum mismatch".to_string(),
+            ));
+        }
+        if serde_json::from_str::<Value>(&payload_json).is_err() {
+            return Err(LocateArtifactError::CorruptArtifact(
+                "artifact payload_json is invalid JSON".to_string(),
+            ));
+        }
+
+        Ok(LocateArtifactRecord {
+            result_id,
+            repo_root,
+            payload_json,
+            created_at,
+            expires_at,
+            schema_version,
+            worktree_root,
+            branch,
+            head_commit,
+            dirty_files_digest,
+            captured_files_digest,
+            view_generation_id,
+            payload_blake3,
         })
     }
 }

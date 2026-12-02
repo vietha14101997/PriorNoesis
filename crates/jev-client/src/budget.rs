@@ -424,4 +424,23 @@ impl BudgetManager {
             )
             .unwrap_or((0, 0, 0))
     }
+
+    pub fn unknown_held_totals(state_db: &StateDb, task_session_key: &str) -> (i64, i64, i64) {
+        state_db
+            .conn()
+            .query_row(
+                "SELECT COALESCE(SUM(reserved_requests), 0), COALESCE(SUM(reserved_tokens), 0), COALESCE(SUM(reserved_nano_usd), 0)
+                 FROM jev_budget_reservations
+                 WHERE task_session_key = ?1 AND state = 'UNKNOWN'",
+                params![task_session_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((0, 0, 0))
+    }
+
+    pub fn total_accounted_nano_usd(state_db: &StateDb, task_session_key: &str) -> i64 {
+        let (_, _, committed) = Self::ledger_totals(state_db, task_session_key);
+        let (_, _, held) = Self::held_totals(state_db, task_session_key);
+        committed.saturating_add(held)
+    }
 }

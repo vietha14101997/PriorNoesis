@@ -27,6 +27,12 @@ impl SecretError {
 /// Wrapper around `secrecy::SecretString` ensuring zeroize on drop and no accidental Debug leak.
 pub struct SecretApiKey(pub SecretString);
 
+impl Clone for SecretApiKey {
+    fn clone(&self) -> Self {
+        Self(SecretString::from(self.expose().to_string()))
+    }
+}
+
 impl SecretApiKey {
     pub fn expose(&self) -> &str {
         self.0.expose_secret()
@@ -110,6 +116,14 @@ pub fn sanitize_text(text: &str, secret: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Scrub explicit secrets + common key/token patterns cleanly within a bounded char budget.
+/// Note: regex + exact-key scrubbing mitigates common credential leaks and intentionally
+/// does not claim universal detection of arbitrary secrets inside repository identifiers.
+pub fn sanitize_error_bounded(text: &str, secret: &str, max_chars: usize) -> String {
+    let clean = scrub_string_secrets(&sanitize_text(text, secret));
+    clean.chars().take(max_chars).collect()
 }
 
 static RE_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {

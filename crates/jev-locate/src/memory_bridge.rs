@@ -148,6 +148,8 @@ pub struct MemoryPolicy {
     pub max_memory_dto_bytes: usize,
     pub include_preferences: bool,
     pub enable_git_ancestry_check: bool,
+    #[serde(default)]
+    pub allow_coordinated_wal_reader: bool,
 }
 
 impl Default for MemoryPolicy {
@@ -179,11 +181,19 @@ impl Default for MemoryPolicy {
             max_memory_dto_bytes: DEFAULT_MEMORY_DTO_BYTES,
             include_preferences: true,
             enable_git_ancestry_check: false,
+            allow_coordinated_wal_reader: false,
         }
     }
 }
 
 impl MemoryPolicy {
+    /// Phase 3-L5 production memory policy enabling strict read-only coordinated WAL reading.
+    pub fn l5_production_wal() -> Self {
+        Self {
+            allow_coordinated_wal_reader: true,
+            ..Self::default()
+        }
+    }
     pub fn validate(&self) -> Result<(), MemoryBridgeError> {
         let checks = [
             (
@@ -391,6 +401,7 @@ pub enum MemoryValidationStatus {
     EmptyCompleteWithinStoreKey,
     StoreAbsent,
     UnavailableWalDeferredToL5,
+    UnavailableWalRecoveryRequired,
     UnavailableReadOnlyError,
     UnavailableQueryWorkBudgetExceeded,
     PartialBudgetOrRowSkipped,
@@ -964,7 +975,7 @@ fn empty_memory_context(
         diagnostics: MemoryContextDiagnostics {
             status,
             status_reason,
-            live_wal_deferred_to_l5: true,
+            live_wal_deferred_to_l5: !policy.allow_coordinated_wal_reader,
             regime_b_activated: false,
             production_memory_availability_completed_by_l4: false,
             load_diagnostics,
@@ -1002,10 +1013,12 @@ pub(crate) fn evaluate_memory_context(
         );
     };
 
-    let open_res = StateDb::open_readonly(
-        path,
-        LockWaitBudget::RecallMs(policy.sqlite_readonly_busy_timeout_ms),
-    );
+    let budget = LockWaitBudget::RecallMs(policy.sqlite_readonly_busy_timeout_ms);
+    let open_res = if policy.allow_coordinated_wal_reader {
+        StateDb::open_coordinated_wal_reader(path, budget)
+    } else {
+        StateDb::open_readonly(path, budget)
+    };
     let db = match open_res {
         ReadOnlyStateOpen::Absent => {
             return empty_memory_context(
@@ -1018,24 +1031,30 @@ pub(crate) fn evaluate_memory_context(
             );
         }
         ReadOnlyStateOpen::Unavailable { reason, detail } => {
-            let status = match reason {
-                ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable => {
-                    MemoryValidationStatus::UnavailableWalDeferredToL5
-                }
-                ReadOnlyUnavailableReason::QueryWorkBudgetExceeded => {
-                    MemoryValidationStatus::UnavailableQueryWorkBudgetExceeded
-                }
-                _ => MemoryValidationStatus::UnavailableReadOnlyError,
+            let (status, note) = match reason {
+                ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable => (
+                    MemoryValidationStatus::UnavailableWalDeferredToL5,
+                    "Live WAL access deferred to L5; L4 read-only mode authorizes rollback mode [1, 1] only.".to_string(),
+                ),
+                ReadOnlyUnavailableReason::WalRecoveryRequiresWriter => (
+                    MemoryValidationStatus::UnavailableWalRecoveryRequired,
+                    "WAL recovery requires writer authority; read-only consumer refused WAL index recovery.".to_string(),
+                ),
+                ReadOnlyUnavailableReason::QueryWorkBudgetExceeded => (
+                    MemoryValidationStatus::UnavailableQueryWorkBudgetExceeded,
+                    "SQLite query work budget exceeded during read-only memory open.".to_string(),
+                ),
+                _ => (
+                    MemoryValidationStatus::UnavailableReadOnlyError,
+                    format!("Read-only memory open unavailable: {detail}"),
+                ),
             };
             return empty_memory_context(
                 status,
                 detail,
                 policy,
                 BoundedMemoryLoadDiagnostics::default(),
-                vec![
-                    "Live WAL access deferred to L5; L4 read-only mode authorizes rollback mode [1, 1] only."
-                        .to_string(),
-                ],
+                vec![note],
             );
         }
         ReadOnlyStateOpen::Opened(db) => db,
@@ -1149,7 +1168,7 @@ pub(crate) fn evaluate_memory_context(
         diagnostics: MemoryContextDiagnostics {
             status,
             status_reason,
-            live_wal_deferred_to_l5: true,
+            live_wal_deferred_to_l5: !policy.allow_coordinated_wal_reader,
             regime_b_activated: false,
             production_memory_availability_completed_by_l4: false,
             load_diagnostics: loaded.diagnostics,

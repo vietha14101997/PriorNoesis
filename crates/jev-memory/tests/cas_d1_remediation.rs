@@ -467,7 +467,9 @@ fn control_d_fresh_state_mutation_no_lost_corroboration_or_stale_supersession() 
             None,
         )
         .unwrap();
-        assert_eq!(r0.shard.trust, TrustTier::OwnerConfirmed);
+        assert_eq!(r0.shard.trust, TrustTier::Tentative);
+        assert_eq!(r0.shard.evidence_meta["caller_asserted_owner_flag"], true);
+        assert_eq!(r0.shard.evidence_meta["owner_provenance"], false);
 
         let bar = Arc::new(Barrier::new(4));
         let mut hs = Vec::new();
@@ -497,7 +499,8 @@ fn control_d_fresh_state_mutation_no_lost_corroboration_or_stale_supersession() 
             }));
         }
         for h in hs {
-            h.join().unwrap();
+            let outcome = h.join().unwrap();
+            assert_eq!(outcome.action, "duplicate_idempotent");
         }
         let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
         let (cnt, ver, trust_s): (u32, u32, String) = sdb
@@ -508,9 +511,9 @@ fn control_d_fresh_state_mutation_no_lost_corroboration_or_stale_supersession() 
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(cnt, 5, "all 4 concurrent corroborations must accumulate");
-        assert_eq!(ver, 5);
-        assert_eq!(trust_s, "OWNER_CONFIRMED");
+        assert_eq!(cnt, 1, "WP-MEM-02 duplicate writes must remain idempotent without inflating corroboration");
+        assert_eq!(ver, 1, "WP-MEM-02 duplicate writes must preserve semantic version");
+        assert_eq!(trust_s, "TENTATIVE", "WP-MEM-01 caller-asserted owner_confirmed must downgrade to TENTATIVE");
     }
 
     // Part 2: Concurrent forget_shard on explicit_supersedes target must NOT overwrite forgotten status
@@ -675,8 +678,8 @@ fn control_e_concurrent_identical_statements_repository_and_revision_bound() {
         )
         .unwrap();
     assert_eq!(total, 2);
-    assert_eq!(pref_corr, 8);
-    assert_eq!(rev_corr, 6);
+    assert_eq!(pref_corr, 1);
+    assert_eq!(rev_corr, 1);
 }
 
 #[test]
@@ -1036,7 +1039,7 @@ fn control_j_cross_process_distinct_identical_and_conflicting_upserts() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(hi_corr, 2);
+    assert_eq!(hi_corr, 1);
     let conflicts: i64 = sdb
         .conn()
         .query_row(
@@ -1050,7 +1053,7 @@ fn control_j_cross_process_distinct_identical_and_conflicting_upserts() {
         .conn()
         .query_row("SELECT revision FROM memory_store_revisions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(rev, 6, "all 6 cross-process writes must commit monotonically");
+    assert_eq!(rev, 5, "5 mutating writes commit monotonically (duplicate_idempotent mutates 0 rows)");
 }
 
 #[test]
@@ -1927,12 +1930,12 @@ fn control_m01_d_corroboration_link_hydration_cap_and_output_fidelity() {
     )
     .unwrap();
 
-    assert_eq!(out_at.action, "corroborated");
+    assert_eq!(out_at.action, "duplicate_idempotent");
     assert_eq!(out_at.cas_retries, 0);
     assert_eq!(tel_at.revalidation_reused_unchanged, 1);
     assert_eq!(tel_at.revalidation_fallback_candidate_cap, 0);
-    assert_eq!(out_at.shard.corroboration_count, 2);
-    assert_eq!(out_at.shard.version, 2);
+    assert_eq!(out_at.shard.corroboration_count, 1);
+    assert_eq!(out_at.shard.version, 1);
     assert_eq!(out_at.shard.conflicts_with, expected_conflicts);
     assert_eq!(out_at.shard.supersedes_candidates, expected_sup_cands);
     assert_eq!(out_at.shard.supersedes, expected_sup);
@@ -2000,11 +2003,11 @@ fn control_m01_d_corroboration_link_hydration_cap_and_output_fidelity() {
     )
     .unwrap();
 
-    assert_eq!(out_over.action, "corroborated");
+    assert_eq!(out_over.action, "duplicate_idempotent");
     assert_eq!(tel_over.revalidation_fallback_candidate_cap, 1);
     assert_eq!(out_over.cas_retries, 1);
-    assert_eq!(out_over.shard.corroboration_count, 3, "zero partial increment from aborted in-tx attempt");
-    assert_eq!(out_over.shard.version, 3, "zero partial version bump from aborted in-tx attempt");
+    assert_eq!(out_over.shard.corroboration_count, 1, "idempotent duplicate preserves corroboration_count == 1");
+    assert_eq!(out_over.shard.version, 1, "idempotent duplicate preserves semantic version == 1");
     assert_eq!(out_over.shard.conflicts_with, expected_conflicts);
     assert_eq!(out_over.shard.supersedes_candidates, expected_sup_cands);
     assert_eq!(out_over.shard.supersedes, expected_sup);
@@ -2064,7 +2067,7 @@ fn control_m01_d_corroboration_link_hydration_cap_and_output_fidelity() {
         .conn()
         .query_row("SELECT revision FROM memory_store_revisions", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(rev, 7, "1 seed + 3 peer + 2 corroborated + 1 created = 7 exact revisions");
+    assert_eq!(rev, 5, "1 seed + 3 peer + 1 created = 5 exact revisions (duplicate_idempotent mutates 0 rows)");
 }
 
 // ---------------- Candidate 4-Workload Diagnostic ----------------

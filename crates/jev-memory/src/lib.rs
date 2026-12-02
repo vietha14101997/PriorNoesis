@@ -23,10 +23,10 @@ pub use recall::{
     L4_DECAY_HALF_LIFE_DAYS, L4_DECAY_PRUNE_THRESHOLD, L4_MAX_ALLOWED_FUTURE_SKEW_SECS,
 };
 pub use store::{
-    load_recall_candidate_shards_bounded_readonly, upsert_memory_shard,
+    has_verified_l5_authority, load_recall_candidate_shards_bounded_readonly, upsert_memory_shard,
     upsert_memory_shard_with_resolver, BoundedLoadedMemory, BoundedMemoryLoadDiagnostics,
     BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary,
-    LoadedMemoryLink, LoadedShardRaw, UpsertOutcome, UpsertRequest,
+    LoadedMemoryLink, LoadedShardRaw, UpsertOutcome, UpsertRequest, MAX_EVIDENCE_OBSERVATIONS,
 };
 
 pub use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
@@ -227,6 +227,20 @@ pub fn decay_weight(trust: TrustTier, age_days: f64, corroboration_count: u32) -
     let corr_steps = corroboration_count.saturating_sub(1) as f64;
     let corr_boost = (1.0 + 0.08 * corr_steps).min(1.35);
     (corr_boost * (0.5_f64).powf(age / trust.half_life_days())).min(1.2)
+}
+
+/// Phase 3-L5 conservative decay for consumers (`recall.rs`, `maintenance.rs`):
+/// Downgrades unverified/legacy `OWNER_CONFIRMED` and `REFERENCE_CONFIRMED` shards lacking
+/// verified L5 provenance to strict Tentative 14-day decay (`min(created_at, updated_at)` age).
+pub fn effective_consumer_decay_weight(shard: &MemoryShard, now_secs: f64) -> f64 {
+    if has_verified_l5_authority(shard) {
+        let age_days = ((now_secs - shard.updated_at).max(0.0)) / 86_400.0;
+        decay_weight(shard.trust, age_days, shard.corroboration_count)
+    } else {
+        let conservative_ts = shard.created_at.min(shard.updated_at);
+        let age_days = ((now_secs - conservative_ts).max(0.0)) / 86_400.0;
+        decay_weight(TrustTier::Tentative, age_days, 1)
+    }
 }
 
 #[cfg(test)]

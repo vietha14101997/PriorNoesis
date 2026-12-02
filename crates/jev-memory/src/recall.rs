@@ -1,7 +1,7 @@
 use crate::store::load_recall_candidate_shards;
 use crate::write_gate::{has_polarity_conflict, jaccard, normalize_anchor_file};
 use crate::{
-    decay_weight, MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
+    MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
     MAX_HOOK_FILE_SHARDS, MAX_SESSION_PREF_SHARDS,
 };
 use jev_core::git::{
@@ -48,6 +48,8 @@ pub struct RecalledShard {
     pub score: f64,
     pub state_sig: String,
     pub store_key: String,
+    #[serde(default)]
+    pub verified_l5_authority: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,8 +338,7 @@ pub fn recall_shards_with_resolver(
         } else {
             0.0
         };
-        let age_days = ((now - s.updated_at).max(0.0)) / 86_400.0;
-        let fresh_mult = decay_weight(s.trust, age_days, s.corroboration_count);
+        let fresh_mult = crate::effective_consumer_decay_weight(&s, now);
         let mod_penalty = if matches!(
             anchor_state,
             AnchorState::CodeModifiedSinceSaved | AnchorState::PartialAnchorRemoved
@@ -384,10 +385,14 @@ pub fn recall_shards_with_resolver(
                     .shard
                     .conflicts_with
                     .contains(&cands[idx].shard.id);
-            if in_conflict
-                || cands[idx].shard.trust.authority_rank()
-                    < cands[t_idx].shard.trust.authority_rank()
-            {
+            let eff_rank = |sh: &MemoryShard| {
+                if crate::has_verified_l5_authority(sh) {
+                    sh.trust.authority_rank()
+                } else {
+                    TrustTier::Tentative.authority_rank()
+                }
+            };
+            if in_conflict || eff_rank(&cands[idx].shard) < eff_rank(&cands[t_idx].shard) {
                 cands[idx].conflict = true;
                 cands[t_idx].conflict = true;
                 continue;
@@ -600,6 +605,7 @@ pub fn recall_shards_with_resolver(
             score: item.score,
             state_sig,
             store_key: store_ctx.store_key.clone(),
+            verified_l5_authority: crate::has_verified_l5_authority(&item.shard),
         });
     }
 
@@ -738,10 +744,9 @@ pub fn mark_shards_delivered(
     let Ok(cache_db) = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK) else {
         return 0;
     };
-    let Some(cur_ep) = read_compact_epoch(&cache_db, ident.platform, Some(sid)) else {
+    let Some(epoch) = explicit_epoch.or_else(|| read_compact_epoch(&cache_db, ident.platform, Some(sid))) else {
         return 0;
     };
-    let epoch = explicit_epoch.unwrap_or(cur_ep);
     let default_store_key = resolve_store_context(repo_root).store_key;
     let now = now_unix_secs();
 
@@ -888,7 +893,7 @@ pub fn prepare_hook_session_recall_with_resolver(
 
     let all_owner = chosen
         .iter()
-        .all(|s| s.trust == TrustTier::OwnerConfirmed && !s.conflict);
+        .all(|s| s.verified_l5_authority && s.trust == TrustTier::OwnerConfirmed && !s.conflict);
     let header = if all_owner {
         "[Memory Sidecar — Active Owner Preferences]"
     } else {

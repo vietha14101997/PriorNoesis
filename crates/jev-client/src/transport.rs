@@ -2,8 +2,95 @@ use jev_core::secrets::{sanitize_text, SecretApiKey};
 use jev_judgment::JudgmentError;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 262_144;
+
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+#[derive(Debug, Default)]
+pub struct RealClock;
+
+impl Clock for RealClock {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+}
+
+#[derive(Debug)]
+pub struct MockClock {
+    now_ms: AtomicU64,
+}
+
+impl MockClock {
+    pub fn new(initial_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(initial_ms),
+        }
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    pub fn set_ms(&self, value_ms: u64) {
+        self.now_ms.store(value_ms, Ordering::SeqCst);
+    }
+}
+
+impl Default for MockClock {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Clock for MockClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug)]
+pub struct ClockAdvancingSleeper {
+    pub clock: Arc<MockClock>,
+    pub durations: Mutex<Vec<Duration>>,
+}
+
+impl ClockAdvancingSleeper {
+    pub fn new(clock: Arc<MockClock>) -> Self {
+        Self {
+            clock,
+            durations: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Sleeper for ClockAdvancingSleeper {
+    fn sleep(&self, dur: Duration) {
+        self.durations.lock().expect("lock").push(dur);
+        let ms = dur.as_millis().min(u64::MAX as u128) as u64;
+        self.clock.advance_ms(ms);
+    }
+}
+
+#[derive(Debug)]
+pub enum BoundedTransportError {
+    OversizedBody { observed_bytes: u64, limit: usize },
+    Other(JudgmentError),
+}
+
+impl From<JudgmentError> for BoundedTransportError {
+    fn from(value: JudgmentError) -> Self {
+        Self::Other(value)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -33,6 +120,22 @@ pub trait HttpTransport: Send + Sync {
         req: &HttpRequest,
         api_key: &SecretApiKey,
     ) -> Result<HttpResponse, JudgmentError>;
+
+    fn execute_with_limits(
+        &self,
+        req: &HttpRequest,
+        api_key: &SecretApiKey,
+        max_response_bytes: usize,
+    ) -> Result<HttpResponse, BoundedTransportError> {
+        let resp = self.execute(req, api_key).map_err(BoundedTransportError::Other)?;
+        if resp.body.len() > max_response_bytes {
+            return Err(BoundedTransportError::OversizedBody {
+                observed_bytes: resp.body.len() as u64,
+                limit: max_response_bytes,
+            });
+        }
+        Ok(resp)
+    }
 }
 
 pub trait Sleeper: Send + Sync {
@@ -71,6 +174,8 @@ impl ReqwestTransport {
             .build()
             .map_err(|e| JudgmentError::TransientError(format!("Failed to init tokio runtime: {e}")))?;
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| JudgmentError::TransientError(format!("Failed to init HTTP client: {e}")))?;
         Ok(Self { rt, client })
@@ -83,6 +188,24 @@ impl HttpTransport for ReqwestTransport {
         req: &HttpRequest,
         api_key: &SecretApiKey,
     ) -> Result<HttpResponse, JudgmentError> {
+        self.execute_with_limits(req, api_key, DEFAULT_MAX_RESPONSE_BODY_BYTES)
+            .map_err(|e| match e {
+                BoundedTransportError::OversizedBody {
+                    observed_bytes,
+                    limit,
+                } => JudgmentError::TransientError(format!(
+                    "HTTP response exceeded body byte ceiling ({observed_bytes} > {limit})"
+                )),
+                BoundedTransportError::Other(err) => err,
+            })
+    }
+
+    fn execute_with_limits(
+        &self,
+        req: &HttpRequest,
+        api_key: &SecretApiKey,
+        max_response_bytes: usize,
+    ) -> Result<HttpResponse, BoundedTransportError> {
         let secret = api_key.expose();
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -117,11 +240,11 @@ impl HttpTransport for ReqwestTransport {
         }
 
         self.rt.block_on(async move {
-            let resp = builder.send().await.map_err(|e| {
-                JudgmentError::TransientError(format!(
+            let mut resp = builder.send().await.map_err(|e| {
+                BoundedTransportError::Other(JudgmentError::TransientError(format!(
                     "Network/timeout error: {}",
                     sanitize_text(&e.to_string(), secret)
-                ))
+                )))
             })?;
             let status = resp.status().as_u16();
             let mut hdr_map = BTreeMap::new();
@@ -130,16 +253,23 @@ impl HttpTransport for ReqwestTransport {
                     hdr_map.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
                 }
             }
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| {
-                    JudgmentError::TransientError(format!(
-                        "Failed reading HTTP body: {}",
-                        sanitize_text(&e.to_string(), secret)
-                    ))
-                })?
-                .to_vec();
+            let mut body = Vec::new();
+            let mut observed_bytes: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                BoundedTransportError::Other(JudgmentError::TransientError(format!(
+                    "Failed reading HTTP body: {}",
+                    sanitize_text(&e.to_string(), secret)
+                )))
+            })? {
+                observed_bytes = observed_bytes.saturating_add(chunk.len() as u64);
+                if body.len().saturating_add(chunk.len()) > max_response_bytes {
+                    return Err(BoundedTransportError::OversizedBody {
+                        observed_bytes,
+                        limit: max_response_bytes,
+                    });
+                }
+                body.extend_from_slice(&chunk);
+            }
             Ok(HttpResponse {
                 status,
                 headers: hdr_map,
@@ -167,6 +297,13 @@ impl MockTransport {
                 ))
             })
         }));
+    }
+
+    pub fn push_handler<F>(&self, handler: F)
+    where
+        F: FnMut(&HttpRequest) -> Result<HttpResponse, JudgmentError> + Send + 'static,
+    {
+        self.handlers.lock().expect("lock").push(Box::new(handler));
     }
 
     pub fn call_count(&self) -> usize {

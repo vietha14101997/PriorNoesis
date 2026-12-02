@@ -95,7 +95,12 @@ fn multi_anchor_partial_removal_and_doctor_relocation() {
         None,
     )
     .unwrap();
-    assert_eq!(res.shard.trust, TrustTier::ReferenceConfirmed);
+    assert_eq!(res.shard.trust, TrustTier::Tentative);
+    assert_eq!(
+        res.shard.evidence_meta["evidence_classification"],
+        "weak_commit_file_association"
+    );
+    assert_eq!(res.shard.evidence_meta["technical_verification"], false);
 
     // Delete 1 of 2 anchors -> IBC #2 PARTIAL_ANCHOR_REMOVED
     fs::remove_file(repo.join("helper.ts")).unwrap();
@@ -336,7 +341,13 @@ fn cross_worktree_sharing_and_git_evidence_merge_rename_ancestry() {
         None,
     )
     .unwrap();
-    assert_eq!(res_main.shard.trust, TrustTier::ReferenceConfirmed);
+    assert_eq!(res_main.shard.trust, TrustTier::Tentative);
+    assert_eq!(res_main.shard.evidence_meta["touches_anchor"], true);
+    assert_eq!(
+        res_main.shard.evidence_meta["evidence_classification"],
+        "weak_commit_file_association"
+    );
+    assert_eq!(res_main.shard.evidence_meta["technical_verification"], false);
 
     // Recall from linked worktree MUST see the same store via $GIT_COMMON_DIR!
     let mut prim = HashMap::new();

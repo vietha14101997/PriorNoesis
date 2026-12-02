@@ -198,11 +198,13 @@ pub fn classify_evidence(
 ) -> (TrustTier, Value) {
     let ev = evidence.unwrap_or("").trim();
     if owner_confirmed {
+        // WP-MEM-01 (OD-L5-MEM-02): Caller-asserted owner flags NEVER mint verified authority.
         return (
-            TrustTier::OwnerConfirmed,
+            TrustTier::Tentative,
             json!({
                 "raw": if ev.is_empty() { "owner_confirmed" } else { ev },
-                "owner_provenance": true,
+                "owner_provenance": false,
+                "caller_asserted_owner_flag": true,
             }),
         );
     }
@@ -210,13 +212,17 @@ pub fn classify_evidence(
     if let Some(sha) = parse_commit_evidence(Some(ev)) {
         let git_ref = verify_commit_reference(repo_root, &sha, anchor_files);
         if git_ref.commit_exists && git_ref.touches_anchor {
+            // WP-MEM-03 (OD-L5-MEM-03 / L5-FINAL-06): Weak commit-file association only;
+            // NEVER promote to ReferenceConfirmed without independent technical verification.
             return (
-                TrustTier::ReferenceConfirmed,
+                TrustTier::Tentative,
                 json!({
                     "raw": ev,
                     "commit_oid": git_ref.oid,
                     "commit_exists": true,
                     "touches_anchor": true,
+                    "evidence_classification": "weak_commit_file_association",
+                    "technical_verification": false,
                 }),
             );
         }

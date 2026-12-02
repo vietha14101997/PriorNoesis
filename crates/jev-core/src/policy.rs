@@ -258,14 +258,31 @@ pub fn evaluate_outbound_policy(
     require_repo_identity: bool,
     offline_flag: bool,
 ) -> Result<PolicyEvaluation, PolicyError> {
+    let paths = ResolvedPaths::resolve(None);
+    evaluate_outbound_policy_with_policy_file(
+        &paths.policy_file,
+        repo_paths,
+        data_classes,
+        require_repo_identity,
+        offline_flag,
+    )
+}
+
+/// Enforce Round-2 outbound policy matrix against an explicit machine policy file path.
+pub fn evaluate_outbound_policy_with_policy_file(
+    policy_file: &Path,
+    repo_paths: Option<&[PathBuf]>,
+    data_classes: Option<&[String]>,
+    require_repo_identity: bool,
+    offline_flag: bool,
+) -> Result<PolicyEvaluation, PolicyError> {
     if offline_flag {
         return Err(PolicyError::Blocked(
             "Outbound blocked: --offline flag enforces zero-network mode.".to_string(),
         ));
     }
 
-    let paths = ResolvedPaths::resolve(None);
-    let m_cfg = match load_machine_policy_strict(&paths.policy_file) {
+    let m_cfg = match load_machine_policy_strict(policy_file) {
         PolicyLoadStatus::Invalid(err) => return Err(PolicyError::Blocked(format!("Outbound blocked: {err}"))),
         PolicyLoadStatus::Missing => {
             return Err(PolicyError::Blocked(

@@ -1,4 +1,5 @@
 mod anchor_cmd;
+mod locate_cmd;
 mod memory_cmd;
 mod migrate;
 
@@ -54,6 +55,8 @@ enum Commands {
     Hook,
     /// Migrate v1.3.x data to v2.0 SQLite or roll back safely
     Migrate(migrate::MigrateArgs),
+    /// Bounded structural Locate & Expand pipeline
+    Locate(locate_cmd::LocateArgs),
 }
 
 #[derive(Args)]
@@ -181,6 +184,16 @@ fn run(cli: Cli) -> ExitCode {
         Commands::Anchor(args) => dispatch_anchor(args, offline_flag, key_file, provider, base_url, timeout),
         Commands::Hook => cmd_hook(),
         Commands::Migrate(args) => migrate::handle_migrate(args),
+        Commands::Locate(args) => locate_cmd::handle_locate(
+            args,
+            locate_cmd::LocateRuntimeOpts {
+                offline: offline_flag,
+                key_file,
+                provider,
+                base_url,
+                timeout_secs: timeout,
+            },
+        ),
         Commands::Verify => dispatch_verify(offline_flag, key_file, provider, base_url, timeout),
         Commands::Decide(args) => dispatch_decide(args, offline_flag, key_file, provider, base_url, timeout),
         Commands::Batch(args) => dispatch_batch(args, offline_flag, key_file, provider, base_url, timeout),
