@@ -681,6 +681,11 @@ impl JevClient {
         // 2. Build scrubbed canonical payload (local paths & classes are NEVER serialized!)
         let known_provider = self.known_provider_without_key();
         let requested_model = req.model.clone().filter(|m| !m.trim().is_empty());
+        let cache_policy_scope = if is_locate_request {
+            format!("{}|locate_strict_qid_v2", policy_eval.policy_scope_hash)
+        } else {
+            policy_eval.policy_scope_hash.clone()
+        };
 
         let cache_db = self
             .storage
@@ -705,7 +710,7 @@ impl JevClient {
                 &prov.decide_url(),
                 &model_for_cache,
                 &payload,
-                &policy_eval.policy_scope_hash,
+                &cache_policy_scope,
             );
             if let Some(ref cdb) = cache_db {
                 if let Some(cached) = cache::get_cached_response(cdb, &cache_key) {
@@ -735,7 +740,7 @@ impl JevClient {
             &provider.decide_url(),
             &model,
             &payload,
-            &policy_eval.policy_scope_hash,
+            &cache_policy_scope,
         );
 
         if self.config.use_cache && known_provider.is_none() {
@@ -838,9 +843,32 @@ impl JevClient {
             }
         };
 
-        // 7. Request-aware fail-closed validation & per-question sanitization (P0-05)
+        // 7. Request-aware fail-closed validation & per-question sanitization (P0-05).
+        // Enforce bounded raw inspection and capture bounded pre-sanitization unknown-QID evidence
+        // for Locate before `validate_and_sanitize_response` strips unrequested keys.
+        if is_locate_request && !inspect_locate_response_value_bounded(&resp_val) {
+            return Err(JudgmentError::TransientError(
+                "Locate response exceeded bounded JSON inspection limits".to_string(),
+            ));
+        }
+        let locate_unknown_qids = if is_locate_request {
+            extract_bounded_locate_unknown_qids(&resp_val, &req.questions)
+        } else {
+            Vec::new()
+        };
+        let locate_has_unknown_qids = !locate_unknown_qids.is_empty();
         let sanitized =
             validate_and_sanitize_response(req, &resp_val, self.config.validation_mode)?;
+        let locate_has_refusals =
+            is_locate_request && !jev_judgment::find_refusals(&sanitized.value).is_empty();
+        let locate_complete_for_cache = !is_locate_request
+            || locate_response_satisfies_contract(
+                &sanitized.value,
+                &req.questions,
+                &sanitized.violations,
+                locate_has_unknown_qids,
+                locate_has_refusals,
+            );
 
         // Final closed-deadline check AFTER validation & settlement BEFORE adoption/caching (`RC-L5-CAND-03`)
         if self.clock.now_ms() >= deadline_ms {
@@ -851,18 +879,19 @@ impl JevClient {
             ));
         }
 
-        if sanitized.violations.is_empty() && self.config.use_cache {
+        if sanitized.violations.is_empty() && locate_complete_for_cache && self.config.use_cache {
             if let Some(ref cdb) = cache_db {
                 cache::store_cached_response(
                     cdb,
                     &cache_key,
                     &provider.name,
                     &model,
-                    &policy_eval.policy_scope_hash,
+                    &cache_policy_scope,
                     &sanitized.value,
                 );
             }
         } else if !sanitized.violations.is_empty()
+            && !locate_has_unknown_qids
             && sanitized.valid_or_refusal_count == 0
             && self.config.validation_mode == ValidationMode::Strict
         {
@@ -883,7 +912,7 @@ impl JevClient {
                 let _ = cdb.record_telemetry_event(
                     "jev",
                     "decide",
-                    true,
+                    !locate_has_unknown_qids,
                     "cli",
                     &self.config.caller,
                     repo_hint.as_deref(),
@@ -892,7 +921,11 @@ impl JevClient {
             }
         }
 
-        Ok(DecisionResponse::from_value(sanitized.value))
+        Ok(DecisionResponse::from_value(if locate_has_unknown_qids {
+            build_bounded_locate_unknown_qid_evidence(&sanitized.value, &locate_unknown_qids)
+        } else {
+            sanitized.value
+        }))
     }
 }
 
@@ -1982,4 +2015,154 @@ fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), Ju
         }
     }
     Ok(())
+}
+
+const MAX_LOCATE_UNKNOWN_QIDS_EVIDENCE: usize = 32;
+const MAX_LOCATE_UNKNOWN_QID_KEY_BYTES: usize = 128;
+
+fn inspect_locate_response_value_bounded(val: &Value) -> bool {
+    let mut nodes_seen = 0usize;
+    let mut bytes_seen = 0usize;
+    inspect_locate_value_rec(val, 0, &mut nodes_seen, &mut bytes_seen).is_ok()
+}
+
+fn inspect_locate_value_rec(
+    val: &Value,
+    depth: usize,
+    nodes_seen: &mut usize,
+    bytes_seen: &mut usize,
+) -> Result<(), ()> {
+    if depth > jev_locate::HARD_MAX_RESPONSE_JSON_DEPTH {
+        return Err(());
+    }
+    *nodes_seen = nodes_seen.saturating_add(1);
+    if *nodes_seen > jev_locate::HARD_MAX_RESPONSE_JSON_NODES {
+        return Err(());
+    }
+    let add = match val {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 24,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(arr) => {
+            *bytes_seen = bytes_seen.saturating_add(2);
+            if *bytes_seen > jev_locate::HARD_MAX_RESPONSE_INSPECTED_BYTES {
+                return Err(());
+            }
+            for item in arr {
+                inspect_locate_value_rec(item, depth + 1, nodes_seen, bytes_seen)?;
+            }
+            0
+        }
+        Value::Object(map) => {
+            *bytes_seen = bytes_seen.saturating_add(2);
+            if *bytes_seen > jev_locate::HARD_MAX_RESPONSE_INSPECTED_BYTES {
+                return Err(());
+            }
+            for (k, v) in map {
+                *bytes_seen = bytes_seen.saturating_add(k.len().saturating_add(4));
+                if *bytes_seen > jev_locate::HARD_MAX_RESPONSE_INSPECTED_BYTES {
+                    return Err(());
+                }
+                inspect_locate_value_rec(v, depth + 1, nodes_seen, bytes_seen)?;
+            }
+            0
+        }
+    };
+    *bytes_seen = bytes_seen.saturating_add(add);
+    if *bytes_seen > jev_locate::HARD_MAX_RESPONSE_INSPECTED_BYTES {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn truncate_utf8_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = 0usize;
+    for (idx, _) in s.char_indices() {
+        if idx <= max_bytes {
+            cut = idx;
+        } else {
+            break;
+        }
+    }
+    &s[..cut]
+}
+
+fn bounded_unknown_qid_key(raw: &str, questions: &serde_json::Map<String, Value>) -> String {
+    let prefix = truncate_utf8_at_char_boundary(raw, MAX_LOCATE_UNKNOWN_QID_KEY_BYTES);
+    let mut candidate = if prefix.is_empty() {
+        "__empty_unknown_qid__".to_string()
+    } else {
+        prefix.to_string()
+    };
+    if questions.contains_key(&candidate) {
+        candidate.push_str("_unk");
+    }
+    candidate
+}
+
+fn extract_bounded_locate_unknown_qids(
+    raw_resp: &Value,
+    questions: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    let Some(ans) = raw_resp.get("answers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = BTreeSet::new();
+    for k in ans.keys() {
+        if !questions.contains_key(k) {
+            out.insert(bounded_unknown_qid_key(k, questions));
+            if out.len() >= MAX_LOCATE_UNKNOWN_QIDS_EVIDENCE {
+                break;
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn locate_response_satisfies_contract(
+    sanitized_resp: &Value,
+    questions: &serde_json::Map<String, Value>,
+    violations: &[jev_judgment::ResponseValidationError],
+    has_unknown_qids: bool,
+    has_refusals: bool,
+) -> bool {
+    if !violations.is_empty() || has_unknown_qids || has_refusals {
+        return false;
+    }
+    let Some(ans) = sanitized_resp.get("answers").and_then(Value::as_object) else {
+        return false;
+    };
+    if ans.len() != questions.len() {
+        return false;
+    }
+    for (qid, qspec) in questions {
+        let Some(score) = jev_judgment::read_score_validated(sanitized_resp, qid, Some(qspec))
+        else {
+            return false;
+        };
+        if !score.score.is_finite() || !(0.0..=4.0).contains(&score.score) {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_bounded_locate_unknown_qid_evidence(
+    sanitized_resp: &Value,
+    unknown_qids: &[String],
+) -> Value {
+    let mut ans = sanitized_resp
+        .get("answers")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for unk in unknown_qids {
+        ans.insert(unk.clone(), json!({ "type": "unknown_qid" }));
+    }
+    json!({ "answers": Value::Object(ans) })
 }

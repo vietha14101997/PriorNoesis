@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -295,9 +295,53 @@ fn budget_table_counts(storage: &StorageManager) -> (i64, i64) {
     (ledger, res)
 }
 
+fn open_cache_db_fail_closed(storage: &StorageManager) -> jev_storage::CacheDb {
+    assert!(
+        storage.paths.cache_db_file.is_file(),
+        "expected initialized cache_db_file at {}",
+        storage.paths.cache_db_file.display()
+    );
+    storage
+        .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+        .expect("fail-closed cache.sqlite open must succeed")
+}
+
+fn response_cache_total_rows(storage: &StorageManager) -> i64 {
+    let cdb = open_cache_db_fail_closed(storage);
+    cdb.conn()
+        .query_row("SELECT COUNT(*) FROM jev_response_cache", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn response_cache_v2_rows(storage: &StorageManager) -> i64 {
+    let cdb = open_cache_db_fail_closed(storage);
+    cdb.conn()
+        .query_row(
+            "SELECT COUNT(*) FROM jev_response_cache WHERE policy_scope LIKE '%|locate_strict_qid_v2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn expected_locate_policy_scope_hash(cfg_dir: &Path, repo_root: &Path) -> String {
+    let canon = fs::canonicalize(repo_root).unwrap();
+    let policy_file = cfg_dir.join("policy.json");
+    let classes = ["locate_candidate_metadata_only".to_string()];
+    jev_core::policy::evaluate_outbound_policy_with_policy_file(
+        &policy_file,
+        Some(&[canon]),
+        Some(&classes),
+        true,
+        false,
+    )
+    .unwrap()
+    .policy_scope_hash
+}
+
 #[test]
 fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_shortlist() {
-    for mode in ["refusal", "malformed", "unknown_qid"] {
+    for mode in ["refusal", "malformed", "incomplete", "unknown_qid"] {
         let env = V42Env::new(&format!("fb_{mode}"), "online", "online");
         let repo_s = env.repo.to_string_lossy().into_owned();
         let key_s = env.key_file.to_string_lossy().into_owned();
@@ -318,7 +362,11 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
         assert!(expected_identities.len() >= 2);
 
         let mode_owned = mode.to_string();
-        let (base_url, hits, handle) = spawn_loopback_decisions_server(1, move |req| {
+        let expected_calls = if mode == "unknown_qid" { 2 } else { 1 };
+        let captured_req: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let captured_bg = Arc::clone(&captured_req);
+        let (base_url, hits, handle) = spawn_loopback_decisions_server(expected_calls, move |req| {
+            *captured_bg.lock().unwrap() = Some(req.clone());
             let qkeys: Vec<String> = req["questions"].as_object().unwrap().keys().cloned().collect();
             assert!(qkeys.len() >= 2, "expected nontrivial candidates >= 2");
             let mut ans = Map::new();
@@ -335,6 +383,11 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                         ans.insert(k.clone(), json!({"type": "score", "score": 2.0, "refusal": false}));
                     }
                 }
+                "incomplete" => {
+                    for k in &qkeys[1..] {
+                        ans.insert(k.clone(), json!({"type": "score", "score": 2.0, "refusal": false}));
+                    }
+                }
                 "unknown_qid" => {
                     ans.insert("q_unknown_999".into(), json!({"type": "score", "score": 2.0, "refusal": false}));
                     for k in &qkeys {
@@ -343,10 +396,14 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 }
                 _ => unreachable!(),
             }
-            json!({
+            let mut body = json!({
                 "answers": Value::Object(ans),
                 "usage": {"input_tokens": 120, "output_tokens": 8, "cost": 0.001}
-            })
+            });
+            if mode_owned == "unknown_qid" {
+                body["raw_provider_debug"] = json!("UNEXPECTED_RAW_PROVIDER_BLOB_DO_NOT_ECHO");
+            }
+            body
         });
 
         let out = env.run(&[
@@ -363,9 +420,13 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
             "alpha_handler_token beta_handler_token gamma_handler_token",
             "--json",
         ]);
-        handle.join().unwrap();
+        if mode != "unknown_qid" {
+            handle.join().unwrap();
+        }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(out.status.success(), "mode={mode} stderr={}", String::from_utf8_lossy(&out.stderr));
+        let stdout_s = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout_s.contains("UNEXPECTED_RAW_PROVIDER_BLOB_DO_NOT_ECHO"));
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             v["shortlist"]["view_generation_id"],
@@ -380,6 +441,7 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 .unwrap()
                 >= 2
         );
+        assert_eq!(v["execution_metrics"]["cache_hit"], false);
         assert_eq!(v["execution_metrics"]["http_attempts_executed"], 1);
         for item in v["shortlist"]["shortlist"].as_array().unwrap() {
             assert!(item["judge_score"].is_null(), "fallback must never fabricate judge_score");
@@ -394,7 +456,7 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                     .unwrap();
                 assert!(refused.iter().any(|q| q == "c00"));
             }
-            "malformed" => assert_eq!(
+            "malformed" | "incomplete" => assert_eq!(
                 v["shortlist"]["judgment"]["status"]["status"],
                 "rejected_invalid_payload"
             ),
@@ -409,6 +471,97 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 assert!(unks.iter().any(|q| q == "q_unknown_999"));
             }
             _ => unreachable!(),
+        }
+
+        // R01-A: Fail-closed verification that refusal, malformed, incomplete & unknown_qid are NEVER cached.
+        assert_eq!(
+            response_cache_total_rows(&env.storage),
+            0,
+            "mode={mode} must never write jev_response_cache"
+        );
+        assert_eq!(response_cache_v2_rows(&env.storage), 0);
+
+        if mode == "unknown_qid" {
+            // R01-C: Seed exact historical v1 (pre-Option-C) cache entry for this exact request,
+            // then prove historical row is preserved untouched AND cannot obscure Call 2's unknown_qid violation.
+            #[cfg(feature = "online")]
+            {
+                let captured = captured_req.lock().unwrap().clone().expect("captured payload");
+                let model = captured["model"].as_str().expect("captured model");
+                let hist_scope = expected_locate_policy_scope_hash(&env.cfg, &env.repo);
+                assert!(!hist_scope.contains("|locate_strict_qid_v2"));
+                let decide_url = format!("{base_url}/api/alpha/decisions");
+                let hist_key = jev_client::cache::compute_cache_key(
+                    "openrouter",
+                    &decide_url,
+                    model,
+                    &captured,
+                    &hist_scope,
+                );
+                let mut forged_ans = Map::new();
+                for k in captured["questions"].as_object().unwrap().keys() {
+                    forged_ans.insert(k.clone(), json!({"type": "score", "score": 0.5, "refusal": false}));
+                }
+                let forged_applied = json!({"answers": Value::Object(forged_ans)});
+                let cdb = open_cache_db_fail_closed(&env.storage);
+                jev_client::cache::store_cached_response(
+                    &cdb,
+                    &hist_key,
+                    "openrouter",
+                    model,
+                    &hist_scope,
+                    &forged_applied,
+                );
+                drop(cdb);
+                assert_eq!(response_cache_total_rows(&env.storage), 1);
+                assert_eq!(response_cache_v2_rows(&env.storage), 0);
+
+                let out2 = env.run(&[
+                    "--provider",
+                    "openrouter",
+                    "--base-url",
+                    &base_url,
+                    "--key-file",
+                    &key_s,
+                    "locate",
+                    "--repo",
+                    &repo_s,
+                    "--goal",
+                    "alpha_handler_token beta_handler_token gamma_handler_token",
+                    "--json",
+                ]);
+                handle.join().unwrap();
+                assert_eq!(hits.load(Ordering::SeqCst), 2);
+                assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+                let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+                assert_eq!(v2["shortlist"]["judgment"]["status"]["status"], "rejected_unknown_ids");
+                assert_eq!(v2["shortlist"]["judgment"]["fallback_used"], true);
+                assert!(v2["shortlist"]["judgment"]["unknown_qids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|q| q == "q_unknown_999"));
+                assert_eq!(v2["execution_metrics"]["cache_hit"], false);
+                assert_eq!(v2["execution_metrics"]["http_attempts_executed"], 1);
+                assert_eq!(shortlist_candidate_identities(&v2), expected_identities);
+                assert_eq!(response_cache_v2_rows(&env.storage), 0);
+                assert_eq!(response_cache_total_rows(&env.storage), 1);
+                let cdb_chk = open_cache_db_fail_closed(&env.storage);
+                let (saved_scope, saved_json): (String, String) = cdb_chk
+                    .conn()
+                    .query_row(
+                        "SELECT policy_scope, response_json FROM jev_response_cache WHERE cache_key = ?1",
+                        [&hist_key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .expect("historical cache row must be preserved untouched");
+                assert_eq!(saved_scope, hist_scope);
+                assert_eq!(serde_json::from_str::<Value>(&saved_json).unwrap(), forged_applied);
+            }
+            #[cfg(not(feature = "online"))]
+            {
+                handle.join().unwrap();
+            }
         }
     }
 }
@@ -434,7 +587,10 @@ fn l6_a2_49_loopback_valid_applied_reranks_and_records_metrics() {
     assert!(base_identities.len() >= 2);
     let expected_last_identity = base_identities.last().unwrap().clone();
 
-    let (base_url, hits, handle) = spawn_loopback_decisions_server(1, |req| {
+    let captured_req: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_bg = Arc::clone(&captured_req);
+    let (base_url, hits, handle) = spawn_loopback_decisions_server(1, move |req| {
+        *captured_bg.lock().unwrap() = Some(req.clone());
         let questions = req["questions"].as_object().unwrap();
         let candidates = req["state"]["candidates"].as_object().unwrap();
         let n = questions.len();
@@ -501,8 +657,68 @@ fn l6_a2_49_loopback_valid_applied_reranks_and_records_metrics() {
         .expect("applied rerank must populate judge_score");
     assert!((top_score - 3.75).abs() < 1e-6);
     assert_eq!(v["execution_metrics"]["logical_backend_calls"], 1);
+    assert_eq!(v["execution_metrics"]["cache_hit"], false);
     assert_eq!(v["execution_metrics"]["http_attempts_executed"], 1);
     assert_eq!(v["execution_metrics"]["cumulative_cost_nano_usd"], 2_000_000);
+
+    // R01-B: Verify exact v2 cache admission and cache-hit reuse with zero subsequent HTTP calls.
+    assert_eq!(response_cache_total_rows(&env.storage), 1);
+    assert_eq!(response_cache_v2_rows(&env.storage), 1);
+    #[cfg(feature = "online")]
+    {
+        let captured = captured_req.lock().unwrap().clone().expect("captured payload");
+        let model = captured["model"].as_str().expect("captured model");
+        let v2_scope = format!(
+            "{}|locate_strict_qid_v2",
+            expected_locate_policy_scope_hash(&env.cfg, &env.repo)
+        );
+        let expected_v2_key = jev_client::cache::compute_cache_key(
+            "openrouter",
+            &format!("{base_url}/api/alpha/decisions"),
+            model,
+            &captured,
+            &v2_scope,
+        );
+        let cdb = open_cache_db_fail_closed(&env.storage);
+        let stored_scope: String = cdb
+            .conn()
+            .query_row(
+                "SELECT policy_scope FROM jev_response_cache WHERE cache_key = ?1",
+                [&expected_v2_key],
+                |r| r.get(0),
+            )
+            .expect("expected exact v2 cache key entry");
+        assert_eq!(stored_scope, v2_scope);
+    }
+
+    let out_cached = env.run(&[
+        "--provider",
+        "openrouter",
+        "--base-url",
+        &base_url,
+        "--key-file",
+        &key_s,
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--json",
+    ]);
+    assert!(out_cached.status.success(), "{}", String::from_utf8_lossy(&out_cached.stderr));
+    let vc: Value = serde_json::from_slice(&out_cached.stdout).unwrap();
+    assert_eq!(vc["shortlist"]["judgment"]["status"]["status"], "applied");
+    assert_eq!(vc["shortlist"]["judgment"]["fallback_used"], false);
+    assert_eq!(vc["shortlist"]["judgment"]["backend_call_count"], 1);
+    assert_eq!(shortlist_candidate_identities(&vc), applied_identities);
+    let vc_top_score = vc["shortlist"]["shortlist"][0]["judge_score"]
+        .as_f64()
+        .expect("cached applied rerank must populate judge_score");
+    assert!((vc_top_score - 3.75).abs() < 1e-6);
+    assert_eq!(vc["execution_metrics"]["logical_backend_calls"], 1);
+    assert_eq!(vc["execution_metrics"]["cache_hit"], true);
+    assert_eq!(vc["execution_metrics"]["http_attempts_executed"], 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -779,33 +995,50 @@ fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives(
     let c1 = env_nb.run(&["locate", "--repo", &repo_nb, "--goal", "beta_handler_token", "--no-jev", "--json"]);
     assert!(c1.status.success());
 
-    // Case 4a: Corrupt graph.bin -> exit 12 CORRUPT_GRAPH_ARTIFACT (never silently rebuilt)
-    let mut graph_bins = Vec::new();
-    for ent in fs::read_dir(&env_nb.storage.paths.graphs_dir).unwrap() {
-        let p = ent.unwrap().path();
-        if p.is_dir() {
-            for f in fs::read_dir(&p).unwrap() {
-                let fp = f.unwrap().path();
-                if fp.extension().and_then(std::ffi::OsStr::to_str) == Some("bin") {
-                    graph_bins.push(fp);
-                }
-            }
-        }
-    }
-    assert!(!graph_bins.is_empty());
+    // Case 4a: Corrupt active worktree snapshot generation -> exit 12 CORRUPT_GRAPH_ARTIFACT (never silently rebuilt)
+    let layout = jev_graph::GraphPublisher::layout_for_worktree(
+        &env_nb.repo,
+        &env_nb.storage.paths.graphs_dir,
+    )
+    .unwrap();
+    let active_manifest = layout
+        .read_manifest()
+        .unwrap()
+        .expect("expected active manifest after default build");
+    let active_snapshot = layout
+        .resolve_snapshot_path(&active_manifest.snapshot_file)
+        .unwrap();
+    assert!(
+        active_snapshot.is_file(),
+        "missing active snapshot {}",
+        active_snapshot.display()
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for gb in &graph_bins {
-            let _ = fs::set_permissions(gb, fs::Permissions::from_mode(0o600));
-            fs::write(gb, b"CORRUPT_GRAPH_BYTES").unwrap();
-        }
+        fs::set_permissions(&active_snapshot, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&active_snapshot, b"CORRUPT_GRAPH_BYTES").unwrap();
+        // Restore 0o400 so `open_leaf_nofollow` reaches actual snapshot header/BLAKE3 validation
+        // rather than failing early on snapshot file permissions.
+        fs::set_permissions(&active_snapshot, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&active_snapshot, b"CORRUPT_GRAPH_BYTES").unwrap();
     }
     let c_corrupt = env_nb.run(&["locate", "--repo", &repo_nb, "--goal", "alpha_handler_token", "--no-jev", "--json"]);
     assert_eq!(c_corrupt.status.code(), Some(12));
     let vc: Value = serde_json::from_slice(&c_corrupt.stdout).unwrap();
+    assert_eq!(vc["ok"], false);
     assert_eq!(vc["error_code"], "CORRUPT_GRAPH_ARTIFACT");
     observed_codes.insert(vc["error_code"].as_str().unwrap().to_string());
+    let after_manifest = layout
+        .read_manifest()
+        .unwrap()
+        .expect("corrupt snapshot must never silently remove or rebuild manifest");
+    assert_eq!(after_manifest.generation_id, active_manifest.generation_id);
+    assert_eq!(after_manifest.snapshot_file, active_manifest.snapshot_file);
+    assert_eq!(fs::read(&active_snapshot).unwrap(), b"CORRUPT_GRAPH_BYTES");
 
     // Case 6: In-repo JEV_CACHE_DIR -> exit 12 IN_REPO_CACHE_BLOCKED
     let in_repo_cache = env_nb.repo.join("forbidden_in_repo_cache");
