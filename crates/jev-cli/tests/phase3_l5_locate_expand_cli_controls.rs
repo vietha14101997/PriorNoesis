@@ -509,7 +509,7 @@ fn l5c_cli_expand_ttl_86400_expired_future_nan_and_corrupt_rejected() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let rid = v["result_id"].as_str().unwrap();
 
-    // 1. Expired (> 86400s ago): default fails 12; --allow-stale succeeds with is_current=false
+    // 1. Expired (> 86400s ago): L6-DEC-03 hard TTL expiration -> exit 12 RESULT_EXPIRED ALWAYS (even with --allow-stale)
     let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
     let expired_created = now_unix_secs() - 90_000.0;
     let expired_expires = expired_created + LOCATE_ARTIFACT_TTL_SECS;
@@ -524,15 +524,15 @@ fn l5c_cli_expand_ttl_86400_expired_future_nan_and_corrupt_rejected() {
     let exp_def = env.run(&["locate", "expand", rid, "--repo", &repo_s, "--section", "impact", "--json"]);
     assert_eq!(exp_def.status.code(), Some(12));
     let ev_def: Value = serde_json::from_slice(&exp_def.stdout).unwrap();
-    assert_eq!(ev_def["error_code"], "STALE_RESULT");
+    assert_eq!(ev_def["error_code"], "RESULT_EXPIRED");
 
     let exp_stale = env.run(&[
         "locate", "expand", rid, "--repo", &repo_s, "--section", "memory", "--allow-stale", "--json",
     ]);
-    assert!(exp_stale.status.success());
+    assert_eq!(exp_stale.status.code(), Some(12));
     let ev_stale: Value = serde_json::from_slice(&exp_stale.stdout).unwrap();
-    assert_eq!(ev_stale["status"], "STALE_RESULT");
-    assert_eq!(ev_stale["is_current"], false);
+    assert_eq!(ev_stale["ok"], false);
+    assert_eq!(ev_stale["error_code"], "RESULT_EXPIRED");
 
     // 2. Future timestamp (created_at > now + 60s) -> CorruptArtifact EVEN WITH --allow-stale (exit 12!)
     let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();

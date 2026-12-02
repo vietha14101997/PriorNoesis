@@ -1093,6 +1093,86 @@ pub struct BoundedSymbolsResult {
     pub truncated: bool,
 }
 
+pub const DEFAULT_MAX_COMMUNITY_PEERS_PER_SEED: usize = 16;
+pub const HARD_MAX_COMMUNITY_PEERS_PER_SEED: usize = 64;
+pub const DEFAULT_MAX_COMMUNITY_PEERS_TOTAL: usize = 32;
+pub const HARD_MAX_COMMUNITY_PEERS_TOTAL: usize = 128;
+pub const DEFAULT_MAX_COMMUNITY_FILE_RECORDS_INSPECTED: usize = 4096;
+pub const HARD_MAX_COMMUNITY_FILE_RECORDS_INSPECTED: usize = 16_384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommunityProvenance {
+    CurrentBaseSnapshot,
+    InheritedBaseDirtyExistingFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCommunityWithProvenance {
+    pub community_id: u32,
+    pub community_name: Option<String>,
+    pub provenance: CommunityProvenance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommunityPeerScope {
+    SameCommunityAll,
+    SameDirectoryPrefix(String),
+    SameLanguage(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommunityPeerStatus {
+    Supported,
+    Empty,
+    Truncated,
+    Unknown,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerTruncationReason {
+    MaxPeers,
+    MaxFileRecordsInspected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityPeerEntry {
+    pub file_id: FileId,
+    pub rel_path: String,
+    pub community_id: u32,
+    pub provenance: CommunityProvenance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityPeersResult {
+    pub seed_rel_path: String,
+    pub community_id: Option<u32>,
+    pub community_name: Option<String>,
+    pub status: CommunityPeerStatus,
+    pub peers: Vec<CommunityPeerEntry>,
+    pub file_records_inspected: usize,
+    pub truncated: bool,
+    pub truncation_reason: Option<PeerTruncationReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RationaleProvenanceKind {
+    CurrentVerifiedUnchangedContent,
+    CurrentDirtyBufferDocstring,
+    HistoricalBaseNonCurrent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RationaleProvenanceEntry {
+    pub rel_path: String,
+    pub canonical_key: String,
+    pub symbol_name: String,
+    pub symbol_kind: String,
+    pub rationale_text: String,
+    pub provenance: RationaleProvenanceKind,
+    pub is_current: bool,
+}
+
 pub fn compute_source_content_blake3(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
@@ -1331,6 +1411,37 @@ pub trait GraphIndexView {
             total_symbols_in_file: None,
             truncated: false,
         }
+    }
+    fn file_community_with_provenance(&self, rel_path: &str) -> Option<FileCommunityWithProvenance> {
+        let cid = self.file_community_id(rel_path).filter(|&c| c > 0)?;
+        let names = self.community_names();
+        let community_name = (cid as usize).checked_sub(1).and_then(|i| names.get(i).cloned());
+        Some(FileCommunityWithProvenance {
+            community_id: cid,
+            community_name,
+            provenance: CommunityProvenance::CurrentBaseSnapshot,
+        })
+    }
+    fn community_peers_bounded(
+        &self,
+        rel_path: &str,
+        _scope: &CommunityPeerScope,
+        _max_peers: usize,
+        _max_file_records_inspected: usize,
+    ) -> CommunityPeersResult {
+        CommunityPeersResult {
+            seed_rel_path: rel_path.to_string(),
+            community_id: None,
+            community_name: None,
+            status: CommunityPeerStatus::Unsupported,
+            peers: Vec::new(),
+            file_records_inspected: 0,
+            truncated: false,
+            truncation_reason: None,
+        }
+    }
+    fn file_rationale_with_provenance(&self, _rel_path: &str) -> Vec<RationaleProvenanceEntry> {
+        Vec::new()
     }
 }
 

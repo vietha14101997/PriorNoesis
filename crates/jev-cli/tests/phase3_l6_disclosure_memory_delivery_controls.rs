@@ -1,0 +1,1185 @@
+use jev_core::git::resolve_store_context;
+use jev_core::{now_unix_secs, DeliveryScope, Platform};
+use jev_locate::{evaluate_freshness_and_open, FreshnessPolicy};
+use jev_memory::{upsert_memory_shard, ShardKind, ShardScope, UpsertRequest};
+use jev_storage::{LockWaitBudget, StorageManager, StoragePaths, LOCATE_ARTIFACT_TTL_SECS};
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+fn jev_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_jev")
+}
+
+#[cfg(unix)]
+struct PermRestoreGuard {
+    paths: Vec<(PathBuf, u32)>,
+}
+
+#[cfg(unix)]
+impl Drop for PermRestoreGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (p, mode) in self.paths.iter().rev() {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
+        }
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Standalone pure-Rust BLAKE3-256 implementation for L5 legacy wire fixture
+// (Strictly independent of candidate `jev_core`/`jev_locate`/`jev_storage` serializers)
+// ---------------------------------------------------------------------------
+const B3_IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const B3_MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const B3_CHUNK_START: u32 = 1 << 0;
+const B3_CHUNK_END: u32 = 1 << 1;
+const B3_PARENT: u32 = 1 << 2;
+const B3_ROOT: u32 = 1 << 3;
+
+#[inline]
+fn b3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
+    s[d] = (s[d] ^ s[a]).rotate_right(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_right(12);
+    s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
+    s[d] = (s[d] ^ s[a]).rotate_right(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_right(7);
+}
+
+fn b3_round(s: &mut [u32; 16], m: &[u32; 16]) {
+    b3_g(s, 0, 4, 8, 12, m[0], m[1]);
+    b3_g(s, 1, 5, 9, 13, m[2], m[3]);
+    b3_g(s, 2, 6, 10, 14, m[4], m[5]);
+    b3_g(s, 3, 7, 11, 15, m[6], m[7]);
+    b3_g(s, 0, 5, 10, 15, m[8], m[9]);
+    b3_g(s, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(s, 2, 7, 8, 13, m[12], m[13]);
+    b3_g(s, 3, 4, 9, 14, m[14], m[15]);
+}
+
+fn b3_compress(cv: &[u32; 8], block_words: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+    let mut state = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    let mut m = *block_words;
+    for r in 0..7 {
+        b3_round(&mut state, &m);
+        if r < 6 {
+            let mut next = [0u32; 16];
+            for (i, &idx) in B3_MSG_PERM.iter().enumerate() {
+                next[i] = m[idx];
+            }
+            m = next;
+        }
+    }
+    for i in 0..8 {
+        state[i] ^= state[i + 8];
+        state[i + 8] ^= cv[i];
+    }
+    state
+}
+
+fn b3_words_from_le(block: &[u8]) -> [u32; 16] {
+    let mut padded = [0u8; 64];
+    padded[..block.len()].copy_from_slice(block);
+    let mut words = [0u32; 16];
+    for (i, w) in words.iter_mut().enumerate() {
+        *w = u32::from_le_bytes([
+            padded[i * 4],
+            padded[i * 4 + 1],
+            padded[i * 4 + 2],
+            padded[i * 4 + 3],
+        ]);
+    }
+    words
+}
+
+fn b3_chunk_cv_and_last(chunk: &[u8], chunk_counter: u64, is_root: bool) -> [u32; 8] {
+    let mut cv = B3_IV;
+    if chunk.is_empty() {
+        let mut flags = B3_CHUNK_START | B3_CHUNK_END;
+        if is_root {
+            flags |= B3_ROOT;
+        }
+        let out = b3_compress(&cv, &[0u32; 16], chunk_counter, 0, flags);
+        return out[..8].try_into().unwrap();
+    }
+    let blocks: Vec<&[u8]> = chunk.chunks(64).collect();
+    for (idx, blk) in blocks.iter().enumerate() {
+        let mut flags = 0u32;
+        if idx == 0 {
+            flags |= B3_CHUNK_START;
+        }
+        if idx + 1 == blocks.len() {
+            flags |= B3_CHUNK_END;
+            if is_root {
+                flags |= B3_ROOT;
+            }
+        }
+        let words = b3_words_from_le(blk);
+        let out = b3_compress(&cv, &words, chunk_counter, blk.len() as u32, flags);
+        cv = out[..8].try_into().unwrap();
+    }
+    cv
+}
+
+fn standalone_blake3_256(input: &[u8]) -> [u8; 32] {
+    if input.len() <= 1024 {
+        let cv = b3_chunk_cv_and_last(input, 0, true);
+        let mut out = [0u8; 32];
+        for (i, w) in cv.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        return out;
+    }
+
+    let chunks: Vec<&[u8]> = input.chunks(1024).collect();
+    let total_chunks = chunks.len();
+    let mut stack: Vec<[u32; 8]> = Vec::new();
+    for (idx, ch) in chunks.into_iter().enumerate() {
+        let mut cv = b3_chunk_cv_and_last(ch, idx as u64, false);
+        let mut total = (idx + 1) as u64;
+        while total & 1 == 0 && idx + 1 < total_chunks {
+            let left = stack.pop().unwrap();
+            let mut m = [0u32; 16];
+            m[..8].copy_from_slice(&left);
+            m[8..].copy_from_slice(&cv);
+            let out = b3_compress(&B3_IV, &m, 0, 64, B3_PARENT);
+            cv = out[..8].try_into().unwrap();
+            total >>= 1;
+        }
+        if idx + 1 == total_chunks {
+            while stack.len() > 1 {
+                let left = stack.pop().unwrap();
+                let mut m = [0u32; 16];
+                m[..8].copy_from_slice(&left);
+                m[8..].copy_from_slice(&cv);
+                let out = b3_compress(&B3_IV, &m, 0, 64, B3_PARENT);
+                cv = out[..8].try_into().unwrap();
+            }
+            if let Some(left) = stack.pop() {
+                let mut m = [0u32; 16];
+                m[..8].copy_from_slice(&left);
+                m[8..].copy_from_slice(&cv);
+                let out = b3_compress(&B3_IV, &m, 0, 64, B3_PARENT | B3_ROOT);
+                cv = out[..8].try_into().unwrap();
+            }
+        }
+        stack.push(cv);
+    }
+    let root_cv = stack.pop().unwrap();
+    let mut out = [0u8; 32];
+    for (i, w) in root_cv.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn standalone_framed_blake3_hex(parts: &[(&[u8], &[u8])]) -> String {
+    let mut framed = Vec::new();
+    for &(tag, data) in parts {
+        framed.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        framed.extend_from_slice(tag);
+        framed.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        framed.extend_from_slice(data);
+    }
+    hex_lower(&standalone_blake3_256(&framed))
+}
+
+struct V44Env {
+    _tmp: TempDir,
+    home: PathBuf,
+    tmpdir: PathBuf,
+    cfg: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    repo: PathBuf,
+    storage: StorageManager,
+}
+
+impl V44Env {
+    fn new(name: &str) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let tmpdir = tmp.path().join("tmp");
+        let cfg = tmp.path().join("cfg");
+        let data = tmp.path().join("data");
+        let cache = tmp.path().join("cache");
+        let repo = tmp.path().join(name);
+        for d in [&home, &tmpdir, &cfg, &data, &cache] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&data, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o700));
+        }
+        fs::write(
+            cfg.join("policy.json"),
+            json!({
+                "version": 1,
+                "default_unconfigured_repo": "offline",
+                "network_ceiling": "offline",
+                "allow_repo_exceptions": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "v44@jev.local"]);
+        run_git(&repo, &["config", "user.name", "JEV V44"]);
+        fs::write(
+            repo.join("src/retry_policy.rs"),
+            "pub fn retry_backoff(attempt: u32) -> u64 { 1u64 << attempt.min(4) }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/cache_store.rs"),
+            "use crate::retry_policy::retry_backoff;\npub fn warm_slot(a: u32) -> u64 { retry_backoff(a) }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub mod retry_policy;\npub mod cache_store;\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/retry_test.rs"),
+            "use v44::retry_policy::retry_backoff;\npub fn test_retry_backoff() { let _ = retry_backoff(2); }\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial v44 repo"]);
+
+        let storage = StorageManager::from_paths(StoragePaths {
+            config_dir: cfg.clone(),
+            data_dir: data.clone(),
+            cache_dir: cache.clone(),
+            state_db_file: data.join("state.sqlite"),
+            cache_db_file: cache.join("cache.sqlite"),
+            backups_dir: data.join("backups"),
+            migrations_dir: data.join("migrations"),
+            graphs_dir: cache.join("graphs"),
+        });
+
+        Self {
+            _tmp: tmp,
+            home,
+            tmpdir,
+            cfg,
+            data,
+            cache,
+            repo,
+            storage,
+        }
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(jev_bin());
+        c.args(args)
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.tmpdir)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("JEV_CONFIG_DIR", &self.cfg)
+            .env("JEV_DATA_DIR", &self.data)
+            .env("JEV_CACHE_DIR", &self.cache)
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("NO_PROXY")
+            .env_remove("JEV_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("TYPESAFE_API_KEY");
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+}
+
+fn seed_two_shards(env: &V44Env) -> [String; 2] {
+    let s1 = upsert_memory_shard(
+        &env.storage,
+        &UpsertRequest {
+            repo_root: env.repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Preserve retry_backoff exponential cap in src/retry_policy.rs".into(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let s2 = upsert_memory_shard(
+        &env.storage,
+        &UpsertRequest {
+            repo_root: env.repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "cache_store warm_slot delegates directly to retry_backoff".into(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    [s1.shard.id, s2.shard.id]
+}
+
+#[cfg(unix)]
+fn snapshot_dir_tree(root: &Path) -> BTreeMap<String, (u64, u128, u64, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::UNIX_EPOCH;
+    let mut out = BTreeMap::new();
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, (u64, u128, u64, Vec<u8>)>) {
+        for ent in fs::read_dir(cur).unwrap() {
+            let p = ent.unwrap().path();
+            let md = fs::symlink_metadata(&p).unwrap();
+            if md.is_dir() {
+                walk(base, &p, out);
+            } else if md.is_file() {
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                let mtime_ns = md
+                    .modified()
+                    .unwrap()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                out.insert(rel, (md.ino(), mtime_ns, md.len(), fs::read(&p).unwrap()));
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn l6_a4_57_default_compact_never_hides_memory_shows_impact_counts_and_respects_no_memory() {
+    let env = V44Env::new("compact_mem");
+    let [id1, id2] = seed_two_shards(&env);
+    let repo_s = env.repo.to_string_lossy().into_owned();
+
+    // Default compact text (NO `--include-memory`) surfaces bounded Memory + impact_summary counts
+    let text_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot",
+        "--no-jev",
+    ]);
+    assert!(text_out.status.success(), "{}", String::from_utf8_lossy(&text_out.stderr));
+    let txt = String::from_utf8_lossy(&text_out.stdout);
+    assert!(txt.contains("impact_summary: seeds="), "missing compact impact counts line: {txt}");
+    assert!(txt.contains("memory_advisories"), "compact text must show Memory header: {txt}");
+    assert!(txt.contains(&id1) && txt.contains(&id2), "compact text must surface both shards: {txt}");
+
+    // Default compact JSON exposes required keys
+    let json_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(json_out.status.success());
+    let jv: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    for k in [
+        "schema_version",
+        "result_id",
+        "detail",
+        "shortlist",
+        "memory",
+        "impact_summary",
+        "execution_metrics",
+        "accounting",
+        "warnings",
+        "created_at",
+        "expires_at",
+    ] {
+        assert!(jv.get(k).is_some(), "missing compact json key {k}");
+    }
+    assert_eq!(jv["detail"], "compact");
+    assert_eq!(jv["memory"]["advisories"].as_array().unwrap().len(), 2);
+
+    // `--no-memory` suppresses Memory cleanly
+    let nm_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot",
+        "--no-memory",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(nm_out.status.success());
+    let nmv: Value = serde_json::from_slice(&nm_out.stdout).unwrap();
+    assert_eq!(nmv["memory"]["advisories"].as_array().unwrap().len(), 0);
+
+    // `--include-memory --no-memory` conflict -> exit 12 INVALID_FLAG_COMBINATION
+    let cf_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff",
+        "--include-memory",
+        "--no-memory",
+        "--no-jev",
+        "--json",
+    ]);
+    assert_eq!(cf_out.status.code(), Some(12));
+    let cfv: Value = serde_json::from_slice(&cf_out.stdout).unwrap();
+    assert_eq!(cfv["error_code"], "INVALID_FLAG_COMBINATION");
+}
+
+#[cfg(unix)]
+#[test]
+fn l6_a4_57_detail_impact_full_and_all_7_expand_sections_zero_network_zero_build() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = V44Env::new("expand_zero_net_build");
+    let _ = seed_two_shards(&env);
+    let repo_s = env.repo.to_string_lossy().into_owned();
+
+    // Verify `--detail impact` and `--detail full`
+    let imp_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot test_retry_backoff",
+        "--detail",
+        "impact",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(imp_out.status.success());
+    let iv: Value = serde_json::from_slice(&imp_out.stdout).unwrap();
+    assert_eq!(iv["detail"], "impact");
+    assert!(iv["impact"]["linked_tests"].is_array());
+    assert!(iv["impact"]["community_peers"].is_array());
+    assert!(iv["impact"]["rationale_provenance"].is_array());
+    let rid = iv["result_id"].as_str().unwrap().to_string();
+
+    let full_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot",
+        "--detail",
+        "full",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(full_out.status.success());
+    let fv: Value = serde_json::from_slice(&full_out.stdout).unwrap();
+    assert_eq!(fv["detail"], "full");
+    assert!(fv["accounting"]["total_l4_dto_bytes"].as_u64().unwrap() > 0);
+
+    // Prepare observable zero-network & zero-rebuild guards for Expand:
+    // 1. Pre-create state.sqlite and cache.sqlite snapshots; verify jev_response_cache/circuit_breaker == 0
+    drop(env.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap());
+    let state_before = fs::read(&env.storage.paths.state_db_file).unwrap();
+    let graphs_before = snapshot_dir_tree(&env.storage.paths.graphs_dir);
+
+    // 2. Flip policy.json to online, create chmod-0000 sentinel key, unreachable --base-url 127.0.0.1:9,
+    //    trap PATH shims, and chmod 0500 graphs/ + its subdirs.
+    fs::write(
+        env.cfg.join("policy.json"),
+        json!({
+            "version": 1,
+            "default_unconfigured_repo": "online",
+            "network_ceiling": "online",
+            "allow_repo_exceptions": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let sentinel_key = env.cfg.join("sentinel_0000.key");
+    fs::write(&sentinel_key, "sk-or-dummy-never-read\n").unwrap();
+    fs::set_permissions(&sentinel_key, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let trap_bin = env._tmp.path().join("trap_exp_bin");
+    let marker_dir = env._tmp.path().join("trap_exp_markers");
+    fs::create_dir_all(&trap_bin).unwrap();
+    fs::create_dir_all(&marker_dir).unwrap();
+    for tool in ["curl", "wget", "python", "python3", "uv", "graphify"] {
+        let p = trap_bin.join(tool);
+        fs::write(
+            &p,
+            format!("#!/bin/sh\necho hit > \"{}/{}.hit\"\nexit 99\n", marker_dir.display(), tool),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let git_dir = Command::new("which").arg("git").output().unwrap();
+    let git_parent = PathBuf::from(String::from_utf8_lossy(&git_dir.stdout).trim())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let trap_path = format!("{}:{}", trap_bin.display(), git_parent.display());
+
+    let mut restore_paths = Vec::new();
+    for ent in fs::read_dir(&env.storage.paths.graphs_dir).unwrap() {
+        let p = ent.unwrap().path();
+        if p.is_dir() {
+            restore_paths.push((p.clone(), 0o700));
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+    }
+    restore_paths.push((env.storage.paths.graphs_dir.clone(), 0o700));
+    restore_paths.push((sentinel_key.clone(), 0o600));
+    fs::set_permissions(&env.storage.paths.graphs_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let _guard = PermRestoreGuard {
+        paths: restore_paths,
+    };
+
+    for sec in ["impact", "callers", "deps", "tests", "peers", "memory", "full"] {
+        let exp = env
+            .cmd(&[
+                "--provider",
+                "openrouter",
+                "--base-url",
+                "http://127.0.0.1:9",
+                "--key-file",
+                &sentinel_key.to_string_lossy(),
+                "locate",
+                "expand",
+                &rid,
+                "--repo",
+                &repo_s,
+                "--section",
+                sec,
+                "--json",
+            ])
+            .env("PATH", &trap_path)
+            .output()
+            .unwrap();
+        assert!(
+            exp.status.success(),
+            "expand {sec} failed under read-only graphs + trap network: {}",
+            String::from_utf8_lossy(&exp.stderr)
+        );
+        let ev: Value = serde_json::from_slice(&exp.stdout).unwrap();
+        assert_eq!(ev["ok"], true);
+        assert_eq!(ev["section"], sec);
+        assert_eq!(ev["is_current"], true);
+    }
+
+    assert_eq!(fs::read_dir(&marker_dir).unwrap().count(), 0);
+    assert_eq!(snapshot_dir_tree(&env.storage.paths.graphs_dir), graphs_before);
+    assert_eq!(fs::read(&env.storage.paths.state_db_file).unwrap(), state_before);
+
+    let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let rc_cnt: i64 = cdb
+        .conn()
+        .query_row("SELECT COUNT(*) FROM jev_response_cache", [], |r| r.get(0))
+        .unwrap();
+    let cb_cnt: i64 = cdb
+        .conn()
+        .query_row("SELECT COUNT(*) FROM jev_circuit_breaker", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((rc_cnt, cb_cnt), (0, 0));
+}
+
+#[test]
+fn l6_a4_57_legacy_l5_artifact_decodes_cleanly_with_explicit_missing_l6_field_marker() {
+    // Self-check our standalone pure-Rust BLAKE3-256 function against known official empty vector
+    assert_eq!(
+        hex_lower(&standalone_blake3_256(b"")),
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    );
+
+    let env = V44Env::new("legacy_l5_wire");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+
+    // Publish initial graph via GraphPublisher and capture applicability via Stage 0 ONLY
+    // (never invoking candidate `jev locate` to construct our legacy fixture!)
+    jev_graph::GraphPublisher::publish_worktree(
+        &env.repo,
+        &env.storage.paths.graphs_dir,
+        &jev_graph::PublishOptions::default(),
+    )
+    .unwrap();
+    let sess = evaluate_freshness_and_open(
+        &env.repo,
+        &env.storage.paths.graphs_dir,
+        &FreshnessPolicy::default(),
+    );
+    let snap = sess.source_applicability_snapshot();
+
+    let created_at = (now_unix_secs() - 30.0).floor();
+    let expires_at = created_at + LOCATE_ARTIFACT_TTL_SECS;
+    let goal = "retry_backoff";
+    let detail = "compact";
+
+    // Build exact L5 schema_version=2 JSON payload modeled on B3 live witness, deliberately OMITTING
+    // L6 fields (`community_peers`, `linked_tests`, `rationale_provenance`).
+    let payload_val = json!({
+        "schema_version": 2,
+        "options": {
+            "goal": goal,
+            "terms": [],
+            "scope": Value::Null,
+            "top": 6,
+            "wide_limit": 40,
+            "deep_limit": 10,
+            "threshold": 0.32,
+            "detail": detail,
+            "no_jev": true,
+            "include_memory": false
+        },
+        "applicability": {
+            "worktree_root": snap.worktree_root,
+            "worktree_id": snap.worktree_id,
+            "branch": snap.branch,
+            "head_commit": snap.head_commit,
+            "dirty_files_digest": snap.dirty_files_digest,
+            "captured_files_digest": snap.captured_files_digest,
+            "view_generation_id": snap.view_generation_id,
+            "payload_blake3": snap.payload_blake3,
+            "lang_mask": snap.lang_mask
+        },
+        "shortlist": {
+            "view_generation_id": snap.view_generation_id,
+            "shortlist": [
+                {
+                    "rel_path": "src/retry_policy.rs",
+                    "tier": "ExactOrStrong"
+                }
+            ]
+        },
+        "execution_metrics": Value::Null,
+        "impact": {
+            "seeds": [],
+            "outgoing_relations": [],
+            "incoming_relations": [],
+            "historical_base_reports": Value::Null,
+            "diagnostics": {
+                "completeness_status": "ObservedRelationsCompleteInSupportedView",
+                "notes": []
+            }
+        },
+        "memory": { "advisories": [] },
+        "accounting": { "total_l4_dto_bytes": 512 },
+        "delivery_refs": [],
+        "created_at": created_at,
+        "expires_at": expires_at
+    });
+    let payload_json = serde_json::to_string(&payload_val).unwrap();
+    let payload_b3 = standalone_framed_blake3_hex(&[(b"LOCATE_PAYLOAD", payload_json.as_bytes())]);
+
+    // Compute exact 24-field result_id independently using standalone pure-Rust BLAKE3
+    let schema_b = 2u32.to_le_bytes();
+    let top_b = 6u64.to_le_bytes();
+    let wide_b = 40u64.to_le_bytes();
+    let deep_b = 10u64.to_le_bytes();
+    let thresh_b = 0.32f64.to_bits().to_le_bytes();
+    let mask_b = snap.lang_mask.to_le_bytes();
+    let created_b = created_at.to_bits().to_le_bytes();
+    let expires_b = expires_at.to_bits().to_le_bytes();
+    let result_id = format!(
+        "loc_{}",
+        standalone_framed_blake3_hex(&[
+            (b"DOMAIN", b"jev_locate_result_v2"),
+            (b"SCHEMA_VER", &schema_b),
+            (b"GOAL", goal.as_bytes()),
+            (b"TERMS", b""),
+            (b"SCOPE", b""),
+            (b"TOP", &top_b),
+            (b"WIDE_LIMIT", &wide_b),
+            (b"DEEP_LIMIT", &deep_b),
+            (b"THRESHOLD", &thresh_b),
+            (b"DETAIL", detail.as_bytes()),
+            (b"NO_JEV", &[1u8]),
+            (b"INCLUDE_MEM", &[0u8]),
+            (b"WORKTREE_ROOT", snap.worktree_root.as_bytes()),
+            (b"WORKTREE_ID", snap.worktree_id.as_bytes()),
+            (b"BRANCH", snap.branch.as_deref().unwrap_or("").as_bytes()),
+            (b"HEAD_COMMIT", snap.head_commit.as_deref().unwrap_or("").as_bytes()),
+            (b"DIRTY_DIGEST", snap.dirty_files_digest.as_bytes()),
+            (b"CAPTURED_DIGEST", snap.captured_files_digest.as_bytes()),
+            (b"VIEW_GEN_ID", snap.view_generation_id.as_bytes()),
+            (b"GRAPH_PAYLOAD_B3", snap.payload_blake3.as_bytes()),
+            (b"LANG_MASK", &mask_b),
+            (b"CREATED_AT", &created_b),
+            (b"EXPIRES_AT", &expires_b),
+            (b"ARTIFACT_PAYLOAD_B3", payload_b3.as_bytes()),
+        ])
+    );
+
+    let cdb = env
+        .storage
+        .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+    cdb.conn()
+        .execute(
+            "INSERT INTO locate_artifacts (
+                result_id, repo_root, payload_json, created_at, expires_at,
+                schema_version, worktree_root, branch, head_commit,
+                dirty_files_digest, captured_files_digest, view_generation_id, payload_blake3
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 2, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                &result_id,
+                &repo_s,
+                &payload_json,
+                created_at,
+                expires_at,
+                &snap.worktree_root,
+                &snap.branch,
+                &snap.head_commit,
+                &snap.dirty_files_digest,
+                &snap.captured_files_digest,
+                &snap.view_generation_id,
+                &payload_b3,
+            ],
+        )
+        .unwrap();
+    drop(cdb);
+
+    for sec in ["peers", "tests"] {
+        let out = env.run(&[
+            "locate",
+            "expand",
+            &result_id,
+            "--repo",
+            &repo_s,
+            "--section",
+            sec,
+            "--json",
+        ]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["is_current"], true);
+        assert_eq!(v["data"]["status"], "LEGACY_FIELD_ABSENT");
+        assert_eq!(v["data"]["legacy_l5_artifact_missing_l6_field"], true);
+    }
+}
+
+#[test]
+fn l6_a4_57_expired_ttl_returns_result_expired_always_even_with_allow_stale() {
+    let env = V44Env::new("ttl_prec_repo");
+    let _ = seed_two_shards(&env);
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let loc = env.run(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--no-jev", "--json"]);
+    assert!(loc.status.success());
+    let rid = serde_json::from_slice::<Value>(&loc.stdout).unwrap()["result_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Non-expired drift -> STALE_RESULT default exit 12; `--allow-stale` exit 0 is_current=false
+    fs::write(
+        env.repo.join("src/retry_policy.rs"),
+        "pub fn retry_backoff(attempt: u32) -> u64 { 999 }\n",
+    )
+    .unwrap();
+    let st_def = env.run(&["locate", "expand", &rid, "--repo", &repo_s, "--section", "impact", "--json"]);
+    assert_eq!(st_def.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&st_def.stdout).unwrap()["error_code"],
+        "STALE_RESULT"
+    );
+    let st_allow = env.run(&[
+        "locate",
+        "expand",
+        &rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+        "--allow-stale",
+        "--delivery-session",
+        "sess_exp_allow",
+        "--delivery-platform",
+        "codex",
+        "--delivery-epoch",
+        "1",
+        "--json",
+    ]);
+    assert!(st_allow.status.success());
+    let av: Value = serde_json::from_slice(&st_allow.stdout).unwrap();
+    assert_eq!(av["status"], "STALE_RESULT");
+    assert_eq!(av["is_current"], false);
+
+    // Hard expired TTL (now_secs >= expires_at) -> RESULT_EXPIRED exit 12 ALWAYS even with `--allow-stale`
+    let cdb = env
+        .storage
+        .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+    let old_created = now_unix_secs() - 90_000.0;
+    cdb.conn()
+        .execute(
+            "UPDATE locate_artifacts SET created_at = ?2, expires_at = ?3 WHERE result_id = ?1",
+            params![&rid, old_created, old_created + LOCATE_ARTIFACT_TTL_SECS],
+        )
+        .unwrap();
+    drop(cdb);
+
+    let exp_blk = env.run(&[
+        "locate",
+        "expand",
+        &rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+        "--allow-stale",
+        "--json",
+    ]);
+    assert_eq!(exp_blk.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&exp_blk.stdout).unwrap()["error_code"],
+        "RESULT_EXPIRED"
+    );
+
+    // Corrupt artifact wins over RESULT_EXPIRED (`CORRUPT_ARTIFACT` > `RESULT_EXPIRED` > `STALE_RESULT`)
+    let cdb2 = env
+        .storage
+        .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+    cdb2.conn()
+        .execute(
+            "UPDATE locate_artifacts SET payload_blake3 = 'deadbeef' WHERE result_id = ?1",
+            params![&rid],
+        )
+        .unwrap();
+    drop(cdb2);
+    let corr = env.run(&[
+        "locate",
+        "expand",
+        &rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "impact",
+        "--allow-stale",
+        "--json",
+    ]);
+    assert_eq!(corr.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&corr.stdout).unwrap()["error_code"],
+        "CORRUPT_ARTIFACT"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn l6_a4_58_compact_text_locate_broken_pipe_vs_intact_receipt_delivery() {
+    let env = V44Env::new("deliv_loc_text");
+    let [id1, id2] = seed_two_shards(&env);
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+    let scope_hash = DeliveryScope {
+        platform: Platform::parse_lossy("codex"),
+        store_key,
+        session_id: "sess_loc_text".to_string(),
+    }
+    .scope_hash();
+
+    // Seed initial graph first so broken-pipe locate reaches stdout write
+    let _ = env.run(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--no-jev"]);
+
+    // 1. Compact text BrokenPipe -> exit 13 & ZERO rows for [id1, id2]
+    let (rx, tx) = std::os::unix::net::UnixStream::pair().unwrap();
+    rx.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(rx);
+    let tx_fd = std::os::unix::io::OwnedFd::from(tx);
+    let bp = env
+        .cmd(&[
+            "locate",
+            "--repo",
+            &repo_s,
+            "--goal",
+            "retry_backoff warm_slot",
+            "--detail",
+            "compact",
+            "--delivery-session",
+            "sess_loc_text",
+            "--delivery-platform",
+            "codex",
+            "--delivery-epoch",
+            "7",
+            "--no-jev",
+        ])
+        .stdout(Stdio::from(tx_fd))
+        .stderr(Stdio::piped())
+        .status()
+        .unwrap();
+    assert_eq!(bp.code(), Some(13));
+    let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    for sid in [&id1, &id2] {
+        let cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&scope_hash, sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0);
+    }
+    drop(cdb);
+
+    // 2. Intact compact text -> exit 0 & exact (scope_hash, shard_id, state_sig, channel="locate") rows for BOTH shards
+    let ok = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot",
+        "--detail",
+        "compact",
+        "--delivery-session",
+        "sess_loc_text",
+        "--delivery-platform",
+        "codex",
+        "--delivery-epoch",
+        "7",
+        "--no-jev",
+    ]);
+    assert!(ok.status.success());
+    let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    for sid in [&id1, &id2] {
+        let (ep, sig, ch): (i64, String, String) = cdb
+            .conn()
+            .query_row(
+                "SELECT compact_epoch, state_sig, channel FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&scope_hash, sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ep, 7);
+        assert_eq!(sig.len(), 16);
+        assert_eq!(ch, "locate");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn l6_a4_59_text_expand_broken_pipe_vs_allow_stale_and_intact_memory_receipt() {
+    let env = V44Env::new("deliv_exp_text");
+    let [id1, id2] = seed_two_shards(&env);
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+    let scope_hash = DeliveryScope {
+        platform: Platform::parse_lossy("codex"),
+        store_key,
+        session_id: "sess_exp_text".to_string(),
+    }
+    .scope_hash();
+
+    let loc = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(loc.status.success());
+    let rid = serde_json::from_slice::<Value>(&loc.stdout).unwrap()["result_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Text expand BrokenPipe -> exit 13 & ZERO receipts for [id1, id2]
+    let (rx, tx) = std::os::unix::net::UnixStream::pair().unwrap();
+    rx.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(rx);
+    let tx_fd = std::os::unix::io::OwnedFd::from(tx);
+    let bp = env
+        .cmd(&[
+            "locate",
+            "expand",
+            &rid,
+            "--repo",
+            &repo_s,
+            "--section",
+            "memory",
+            "--delivery-session",
+            "sess_exp_text",
+            "--delivery-platform",
+            "codex",
+            "--delivery-epoch",
+            "9",
+        ])
+        .stdout(Stdio::from(tx_fd))
+        .stderr(Stdio::piped())
+        .status()
+        .unwrap();
+    assert_eq!(bp.code(), Some(13));
+    let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    for sid in [&id1, &id2] {
+        let cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&scope_hash, sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0);
+    }
+    drop(cdb);
+
+    // 2. Intact text expand `--section memory` -> exit 0 & exact (scope_hash, shard_id, state_sig, channel="locate_expand") rows for BOTH shards
+    let ok = env.run(&[
+        "locate",
+        "expand",
+        &rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+        "--delivery-session",
+        "sess_exp_text",
+        "--delivery-platform",
+        "codex",
+        "--delivery-epoch",
+        "9",
+    ]);
+    assert!(ok.status.success());
+    let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    for sid in [&id1, &id2] {
+        let (ep, sig, ch): (i64, String, String) = cdb
+            .conn()
+            .query_row(
+                "SELECT compact_epoch, state_sig, channel FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&scope_hash, sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ep, 9);
+        assert_eq!(sig.len(), 16);
+        assert_eq!(ch, "locate_expand");
+    }
+    drop(cdb);
+
+    // 3. After drift, `--allow-stale` text expand records ZERO new receipts
+    fs::write(
+        env.repo.join("src/retry_policy.rs"),
+        "pub fn retry_backoff(attempt: u32) -> u64 { 555 }\n",
+    )
+    .unwrap();
+    let stale_exp = env.run(&[
+        "locate",
+        "expand",
+        &rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+        "--allow-stale",
+        "--delivery-session",
+        "sess_exp_stale_only",
+        "--delivery-platform",
+        "codex",
+        "--delivery-epoch",
+        "9",
+    ]);
+    assert!(stale_exp.status.success());
+    let scope_stale = DeliveryScope {
+        platform: Platform::parse_lossy("codex"),
+        store_key: resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key,
+        session_id: "sess_exp_stale_only".to_string(),
+    }
+    .scope_hash();
+    let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let cnt_stale: i64 = cdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+            params![&scope_stale],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cnt_stale, 0);
+}
+
+#[test]
+fn l6_a4_57_memory_unavailable_preserves_valid_ranking_and_impact_results() {
+    let env = V44Env::new("mem_unavail_repo");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+
+    // Corrupt state.sqlite on disk; `jev locate --no-jev --detail impact` MUST degrade Memory gracefully
+    // while preserving exit 0 valid shortlist & Stage-3 impact.
+    fs::write(&env.storage.paths.state_db_file, b"NOT_A_VALID_SQLITE_HEADER").unwrap();
+    let out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff warm_slot",
+        "--detail",
+        "impact",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(!v["shortlist"]["shortlist"].as_array().unwrap().is_empty());
+    assert!(v["impact"]["seeds"].is_array());
+    assert_eq!(v["memory"]["advisories"].as_array().unwrap().len(), 0);
+    assert_ne!(v["memory"]["diagnostics"]["status"], "available");
+}

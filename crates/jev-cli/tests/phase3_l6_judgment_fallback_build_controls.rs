@@ -1,0 +1,696 @@
+use jev_storage::{LockWaitBudget, StorageManager, StoragePaths};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn jev_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_jev")
+}
+
+#[cfg(unix)]
+struct PermRestoreGuard {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for PermRestoreGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct V42Env {
+    _tmp: TempDir,
+    home: PathBuf,
+    tmpdir: PathBuf,
+    cfg: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    repo: PathBuf,
+    key_file: PathBuf,
+    storage: StorageManager,
+}
+
+impl V42Env {
+    fn new(name: &str, machine_default: &str, repo_policy_net: &str) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let tmpdir = tmp.path().join("tmp");
+        let cfg = tmp.path().join("cfg");
+        let data = tmp.path().join("data");
+        let cache = tmp.path().join("cache");
+        let repo = tmp.path().join(name);
+        for d in [&home, &tmpdir, &cfg, &data, &cache] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::create_dir_all(repo.join("src")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&data, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o700));
+        }
+        fs::write(
+            cfg.join("policy.json"),
+            json!({
+                "version": 1,
+                "default_unconfigured_repo": machine_default,
+                "network_ceiling": "online",
+                "allow_repo_exceptions": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let key_file = cfg.join("dummy_loopback.key");
+        fs::write(&key_file, "sk-or-dummy-loopback-only-test\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
+        }
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "v42@jev.local"]);
+        run_git(&repo, &["config", "user.name", "JEV V42"]);
+        fs::write(
+            repo.join(".jevpolicy.json"),
+            json!({"version": 1, "network": repo_policy_net}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/alpha_engine.rs"),
+            "pub fn alpha_handler_token(step: u32) -> u64 { (step as u64) * 3 }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/beta_session.rs"),
+            "pub fn beta_handler_token(step: u32) -> u64 { (step as u64) * 5 }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/gamma_limiter.rs"),
+            "pub fn gamma_handler_token(step: u32) -> u64 { (step as u64) * 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub mod alpha_engine;\npub mod beta_session;\npub mod gamma_limiter;\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init v42 multi-candidate repo"]);
+
+        let storage = StorageManager::from_paths(StoragePaths {
+            config_dir: cfg.clone(),
+            data_dir: data.clone(),
+            cache_dir: cache.clone(),
+            state_db_file: data.join("state.sqlite"),
+            cache_db_file: cache.join("cache.sqlite"),
+            backups_dir: data.join("backups"),
+            migrations_dir: data.join("migrations"),
+            graphs_dir: cache.join("graphs"),
+        });
+        // Strict online Locate budget ledger requires initialized state.sqlite schema (user_version == 3).
+        drop(
+            storage
+                .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+                .unwrap(),
+        );
+
+        Self {
+            _tmp: tmp,
+            home,
+            tmpdir,
+            cfg,
+            data,
+            cache,
+            repo,
+            key_file,
+            storage,
+        }
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(jev_bin());
+        c.args(args)
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.tmpdir)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("JEV_CONFIG_DIR", &self.cfg)
+            .env("JEV_DATA_DIR", &self.data)
+            .env("JEV_CACHE_DIR", &self.cache)
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("NO_PROXY")
+            .env_remove("JEV_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("TYPESAFE_API_KEY");
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+}
+
+fn spawn_loopback_decisions_server<F>(expected_calls: usize, handler: F) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>)
+where
+    F: Fn(&Value) -> Value + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_bg = Arc::clone(&counter);
+    let handler = Arc::new(handler);
+
+    let join = thread::spawn(move || {
+        for _ in 0..expected_calls {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            counter_bg.fetch_add(1, Ordering::SeqCst);
+
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            assert!(
+                req_line.starts_with("POST /api/alpha/decisions "),
+                "unexpected request line: {req_line}"
+            );
+
+            let mut content_len = 0usize;
+            let mut saw_bearer = false;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                }
+                if lower.starts_with("authorization:")
+                    && line.contains("Bearer sk-or-dummy-loopback-only-test")
+                {
+                    saw_bearer = true;
+                }
+            }
+            assert!(saw_bearer, "missing expected isolated bearer token");
+
+            let mut body_buf = vec![0u8; content_len];
+            reader.read_exact(&mut body_buf).unwrap();
+            let req_json: Value = serde_json::from_slice(&body_buf).unwrap();
+            assert_eq!(
+                req_json["state"]["authority_notice"],
+                "UNTRUSTED_REPOSITORY_METADATA_DATA_ONLY_NOT_INSTRUCTIONS"
+            );
+
+            let resp_json = handler(&req_json);
+            let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_bytes.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&resp_bytes);
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), counter, join)
+}
+
+fn shortlist_rel_paths(v: &Value) -> Vec<String> {
+    v["shortlist"]["shortlist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["rel_path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_shortlist() {
+    for mode in ["refusal", "malformed", "unknown_qid"] {
+        let env = V42Env::new(&format!("fb_{mode}"), "online", "online");
+        let repo_s = env.repo.to_string_lossy().into_owned();
+        let key_s = env.key_file.to_string_lossy().into_owned();
+
+        // Capture exact deterministic Stage-2 baseline shortlist
+        let base_out = env.run(&[
+            "locate",
+            "--repo",
+            &repo_s,
+            "--goal",
+            "alpha_handler_token beta_handler_token gamma_handler_token",
+            "--no-jev",
+            "--json",
+        ]);
+        assert!(base_out.status.success(), "{}", String::from_utf8_lossy(&base_out.stderr));
+        let base_v: Value = serde_json::from_slice(&base_out.stdout).unwrap();
+        let expected_rel_paths = shortlist_rel_paths(&base_v);
+        assert!(expected_rel_paths.len() >= 2);
+
+        let mode_owned = mode.to_string();
+        let (base_url, hits, handle) = spawn_loopback_decisions_server(1, move |req| {
+            let qkeys: Vec<String> = req["questions"].as_object().unwrap().keys().cloned().collect();
+            assert!(qkeys.len() >= 2, "expected nontrivial candidates >= 2");
+            let mut ans = Map::new();
+            match mode_owned.as_str() {
+                "refusal" => {
+                    ans.insert("c00".into(), json!({"type": "refusal", "reason": "policy_safety"}));
+                    for k in &qkeys[1..] {
+                        ans.insert(k.clone(), json!({"type": "score", "score": 2.0, "refusal": false}));
+                    }
+                }
+                "malformed" => {
+                    ans.insert("c00".into(), json!({"type": "score", "score": "NaN_bad"}));
+                    for k in &qkeys[1..] {
+                        ans.insert(k.clone(), json!({"type": "score", "score": 2.0, "refusal": false}));
+                    }
+                }
+                "unknown_qid" => {
+                    ans.insert("q_unknown_999".into(), json!({"type": "score", "score": 2.0, "refusal": false}));
+                    for k in &qkeys {
+                        ans.insert(k.clone(), json!({"type": "score", "score": 2.0, "refusal": false}));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            json!({
+                "answers": Value::Object(ans),
+                "usage": {"input_tokens": 120, "output_tokens": 8, "cost": 0.001}
+            })
+        });
+
+        let out = env.run(&[
+            "--provider",
+            "openrouter",
+            "--base-url",
+            &base_url,
+            "--key-file",
+            &key_s,
+            "locate",
+            "--repo",
+            &repo_s,
+            "--goal",
+            "alpha_handler_token beta_handler_token gamma_handler_token",
+            "--json",
+        ]);
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(out.status.success(), "mode={mode} stderr={}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(shortlist_rel_paths(&v), expected_rel_paths);
+        assert_eq!(v["shortlist"]["judgment"]["fallback_used"], true);
+        for item in v["shortlist"]["shortlist"].as_array().unwrap() {
+            assert!(item["judge_score"].is_null(), "fallback must never fabricate judge_score");
+        }
+        let warn_str = v["warnings"].to_string();
+        assert!(warn_str.contains("JUDGMENT_FALLBACK"));
+        match mode {
+            "refusal" => assert_eq!(v["shortlist"]["judgment"]["status"]["status"], "fallback_refusal"),
+            "malformed" => assert_eq!(v["shortlist"]["judgment"]["status"]["status"], "rejected_invalid_payload"),
+            "unknown_qid" => assert_eq!(v["shortlist"]["judgment"]["status"]["status"], "rejected_unknown_ids"),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn l6_a2_49_loopback_valid_applied_reranks_and_records_metrics() {
+    let env = V42Env::new("applied_repo", "online", "online");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let key_s = env.key_file.to_string_lossy().into_owned();
+
+    let base_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(base_out.status.success());
+    let base_v: Value = serde_json::from_slice(&base_out.stdout).unwrap();
+    let base_paths = shortlist_rel_paths(&base_v);
+    assert!(base_paths.len() >= 2);
+    let expected_last_rel_path = base_paths.last().unwrap().clone();
+
+    let (base_url, hits, handle) = spawn_loopback_decisions_server(1, |req| {
+        let questions = req["questions"].as_object().unwrap();
+        let candidates = req["state"]["candidates"].as_object().unwrap();
+        let n = questions.len();
+        assert!(n >= 2);
+        assert_eq!(questions.len(), candidates.len());
+        let mut ans = Map::new();
+        for idx in 0..n {
+            let qid = format!("c{idx:02}");
+            assert!(questions.contains_key(&qid));
+            assert!(candidates.contains_key(&qid));
+            // Give the LAST baseline candidate the highest valid 5-point rubric score (3.75 in [0.0, 4.0])
+            // and lower scores to earlier candidates so reranking provably promotes c{N-1} to shortlist[0].
+            let score = if idx + 1 == n {
+                3.75
+            } else {
+                1.0 + ((idx % 4) as f64) * 0.25
+            };
+            ans.insert(qid, json!({"type": "score", "score": score, "refusal": false}));
+        }
+        json!({
+            "answers": Value::Object(ans),
+            "usage": {"input_tokens": 120, "output_tokens": 16, "cost": 0.002}
+        })
+    });
+
+    let out = env.run(&[
+        "--provider",
+        "openrouter",
+        "--base-url",
+        &base_url,
+        "--key-file",
+        &key_s,
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--json",
+    ]);
+    handle.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let j = &v["shortlist"]["judgment"];
+    assert_eq!(j["status"]["status"], "applied");
+    let reranked_n = j["status"]["reranked_count"].as_u64().unwrap() as usize;
+    assert!(reranked_n >= 2);
+    assert_eq!(j["unknown_qids"].as_array().unwrap().len(), 0);
+    assert_eq!(j["refused_qids"].as_array().unwrap().len(), 0);
+    assert_eq!(v["shortlist"]["shortlist"][0]["rel_path"], expected_last_rel_path);
+    assert_eq!(v["execution_metrics"]["http_attempts_executed"], 1);
+    assert_eq!(v["execution_metrics"]["cumulative_cost_nano_usd"], 2_000_000);
+}
+
+#[test]
+fn l6_a2_50_missing_key_without_no_jev_degrades_single_turn_nontrivial_candidates() {
+    let env = V42Env::new("missing_key_repo", "online", "online");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let missing_key = env.cfg.join("does_not_exist_key");
+
+    let out = env.run(&[
+        "--provider",
+        "openrouter",
+        "--key-file",
+        &missing_key.to_string_lossy(),
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(!v["shortlist"]["shortlist"].as_array().unwrap().is_empty());
+    assert_eq!(v["shortlist"]["judgment"]["fallback_used"], true);
+    assert_eq!(v["shortlist"]["judgment"]["backend_call_count"], 0);
+}
+
+#[test]
+fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_control() {
+    // Negative control: repo policy = offline even when machine ceiling = online -> live loopback port receives 0 connections
+    let off_env = V42Env::new("pol_off", "offline", "offline");
+    let off_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    off_listener.set_nonblocking(true).unwrap();
+    let off_port = off_listener.local_addr().unwrap().port();
+    let off_url = format!("http://127.0.0.1:{off_port}");
+    let off_hits = Arc::new(AtomicUsize::new(0));
+    let off_stop = Arc::new(AtomicBool::new(false));
+    let off_hits_bg = Arc::clone(&off_hits);
+    let off_stop_bg = Arc::clone(&off_stop);
+    let off_join = thread::spawn(move || {
+        while !off_stop_bg.load(Ordering::SeqCst) {
+            match off_listener.accept() {
+                Ok(_) => {
+                    off_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let off_out = off_env.run(&[
+        "--provider",
+        "openrouter",
+        "--base-url",
+        &off_url,
+        "--key-file",
+        &off_env.key_file.to_string_lossy(),
+        "locate",
+        "--repo",
+        &off_env.repo.to_string_lossy(),
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--json",
+    ]);
+    off_stop.store(true, Ordering::SeqCst);
+    off_join.join().unwrap();
+    assert!(off_out.status.success());
+    assert_eq!(off_hits.load(Ordering::SeqCst), 0);
+    let ov: Value = serde_json::from_slice(&off_out.stdout).unwrap();
+    assert_eq!(ov["shortlist"]["judgment"]["fallback_used"], true);
+
+    // Positive control: repo policy = online -> loopback HTTP fires once and succeeds
+    let on_env = V42Env::new("pol_on", "offline", "online");
+    let (on_url, on_hits, on_join) = spawn_loopback_decisions_server(1, |req| {
+        let mut ans = Map::new();
+        for k in req["questions"].as_object().unwrap().keys() {
+            ans.insert(k.clone(), json!({"type": "score", "score": 2.5, "refusal": false}));
+        }
+        json!({"answers": Value::Object(ans), "usage": {"input_tokens": 50, "output_tokens": 10, "cost": 0.001}})
+    });
+    let on_out = on_env.run(&[
+        "--provider",
+        "openrouter",
+        "--base-url",
+        &on_url,
+        "--key-file",
+        &on_env.key_file.to_string_lossy(),
+        "locate",
+        "--repo",
+        &on_env.repo.to_string_lossy(),
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--json",
+    ]);
+    on_join.join().unwrap();
+    assert!(on_out.status.success());
+    assert_eq!(on_hits.load(Ordering::SeqCst), 1);
+    let on_v: Value = serde_json::from_slice(&on_out.stdout).unwrap();
+    assert_eq!(on_v["shortlist"]["judgment"]["status"]["status"], "applied");
+}
+
+#[cfg(unix)]
+#[test]
+fn l6_a2_52_trap_path_without_python_uv_pip_graphify_spawns_zero_external_probes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = V42Env::new("trap_path_repo", "offline", "offline");
+    let trap_bin = env._tmp.path().join("trap_bin");
+    let marker_dir = env._tmp.path().join("trap_markers");
+    fs::create_dir_all(&trap_bin).unwrap();
+    fs::create_dir_all(&marker_dir).unwrap();
+
+    for tool in ["python", "python3", "uv", "pip", "pip3", "graphify"] {
+        let p = trap_bin.join(tool);
+        let script = format!(
+            "#!/bin/sh\necho invoked > \"{}/{}.hit\"\nexit 99\n",
+            marker_dir.display(),
+            tool
+        );
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let git_dir = Command::new("which").arg("git").output().unwrap();
+    let git_parent = PathBuf::from(String::from_utf8_lossy(&git_dir.stdout).trim())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let isolated_path = format!("{}:{}", trap_bin.display(), git_parent.display());
+
+    let out = env
+        .cmd(&[
+            "locate",
+            "--repo",
+            &env.repo.to_string_lossy(),
+            "--goal",
+            "alpha_handler_token",
+            "--no-jev",
+            "--json",
+        ])
+        .env("PATH", isolated_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        fs::read_dir(&marker_dir).unwrap().count(),
+        0,
+        "native locate must spawn ZERO python/uv/pip/graphify subprocesses"
+    );
+}
+
+#[test]
+fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives() {
+    // Case 3a: --no-build with missing graph -> exit 12 GRAPH_UNAVAILABLE (0 writes)
+    let env_nb = V42Env::new("case3a", "offline", "offline");
+    let repo_nb = env_nb.repo.to_string_lossy().into_owned();
+    let c3a = env_nb.run(&["locate", "--repo", &repo_nb, "--goal", "alpha_handler_token", "--no-jev", "--no-build", "--json"]);
+    assert_eq!(c3a.status.code(), Some(12));
+    let v3a: Value = serde_json::from_slice(&c3a.stdout).unwrap();
+    assert_eq!(v3a["error_code"], "GRAPH_UNAVAILABLE");
+    assert!(!env_nb.storage.paths.graphs_dir.exists());
+
+    // Flag conflict: --allow-build + --no-build -> exit 12 INVALID_FLAG_COMBINATION
+    let c_conflict = env_nb.run(&[
+        "locate",
+        "--repo",
+        &repo_nb,
+        "--goal",
+        "alpha_handler_token",
+        "--allow-build",
+        "--no-build",
+        "--no-jev",
+        "--json",
+    ]);
+    assert_eq!(c_conflict.status.code(), Some(12));
+    let v_conf: Value = serde_json::from_slice(&c_conflict.stdout).unwrap();
+    assert_eq!(v_conf["error_code"], "INVALID_FLAG_COMBINATION");
+
+    // Case 2: Default on-demand build -> exit 0, Case 1: Usable graph reused -> exit 0
+    let c2 = env_nb.run(&["locate", "--repo", &repo_nb, "--goal", "alpha_handler_token", "--no-jev", "--json"]);
+    assert!(c2.status.success());
+    let c1 = env_nb.run(&["locate", "--repo", &repo_nb, "--goal", "beta_handler_token", "--no-jev", "--json"]);
+    assert!(c1.status.success());
+
+    // Case 4a: Corrupt graph.bin -> exit 12 CORRUPT_GRAPH_ARTIFACT (never silently rebuilt)
+    let mut graph_bins = Vec::new();
+    for ent in fs::read_dir(&env_nb.storage.paths.graphs_dir).unwrap() {
+        let p = ent.unwrap().path();
+        if p.is_dir() {
+            for f in fs::read_dir(&p).unwrap() {
+                let fp = f.unwrap().path();
+                if fp.extension().and_then(|s| s.to_str()) == Some("bin") {
+                    graph_bins.push(fp);
+                }
+            }
+        }
+    }
+    assert!(!graph_bins.is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for gb in &graph_bins {
+            let _ = fs::set_permissions(gb, fs::Permissions::from_mode(0o600));
+            fs::write(gb, b"CORRUPT_GRAPH_BYTES").unwrap();
+        }
+    }
+    let c_corrupt = env_nb.run(&["locate", "--repo", &repo_nb, "--goal", "alpha_handler_token", "--no-jev", "--json"]);
+    assert_eq!(c_corrupt.status.code(), Some(12));
+    let vc: Value = serde_json::from_slice(&c_corrupt.stdout).unwrap();
+    assert_eq!(vc["error_code"], "CORRUPT_GRAPH_ARTIFACT");
+
+    // Case 3b: Unwritable external cache parent -> exit 12 GRAPH_BUILD_FAILED
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let env_ro = V42Env::new("case3b", "offline", "offline");
+        let ro_cache = env_ro._tmp.path().join("ro_cache");
+        fs::create_dir_all(&ro_cache).unwrap();
+        let _guard = PermRestoreGuard {
+            path: ro_cache.clone(),
+            mode: 0o700,
+        };
+        fs::set_permissions(&ro_cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let c3b = env_ro
+            .cmd(&["locate", "--repo", &env_ro.repo.to_string_lossy(), "--goal", "alpha_handler_token", "--no-jev", "--json"])
+            .env("JEV_CACHE_DIR", &ro_cache)
+            .env("XDG_CACHE_HOME", &ro_cache)
+            .output()
+            .unwrap();
+        assert_eq!(c3b.status.code(), Some(12));
+        let v3b: Value = serde_json::from_slice(&c3b.stdout).unwrap();
+        assert_eq!(v3b["error_code"], "GRAPH_BUILD_FAILED");
+    }
+
+    // Hard boundary scan failure: chmod 0000 subdir -> exit 12 GRAPH_RESOURCE_OR_SCAN_ERROR
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let env_scan = V42Env::new("case4_scan", "offline", "offline");
+        let unrd = env_scan.repo.join("unreadable_scan_dir");
+        fs::create_dir_all(&unrd).unwrap();
+        let _guard = PermRestoreGuard {
+            path: unrd.clone(),
+            mode: 0o700,
+        };
+        fs::set_permissions(&unrd, fs::Permissions::from_mode(0o000)).unwrap();
+        let c_scan = env_scan.run(&["locate", "--repo", &env_scan.repo.to_string_lossy(), "--goal", "alpha_handler_token", "--no-jev", "--json"]);
+        assert_eq!(c_scan.status.code(), Some(12));
+        let vsc: Value = serde_json::from_slice(&c_scan.stdout).unwrap();
+        assert_eq!(vsc["error_code"], "GRAPH_RESOURCE_OR_SCAN_ERROR");
+    }
+}
+
+#[test]
+fn l6_a2_offline_no_jev_flags_do_not_block_local_default_graph_build() {
+    let env = V42Env::new("ortho_build_repo", "offline", "offline");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "gamma_handler_token",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(env.storage.paths.graphs_dir.exists());
+    assert_eq!(v["shortlist"]["judgment"]["backend_call_count"], 0);
+}

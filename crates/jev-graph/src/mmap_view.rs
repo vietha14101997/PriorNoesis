@@ -1,7 +1,8 @@
 use crate::csr::{
-    archived_capabilities, archived_community_names, archived_edges_bounded_excluding,
-    archived_file_capability, archived_file_community_id, archived_file_count, archived_file_id,
-    archived_file_path, archived_files, archived_files_with_prefix,
+    archived_capabilities, archived_community_names, archived_community_peers_bounded,
+    archived_edges_bounded_excluding, archived_file_capability, archived_file_community_id,
+    archived_file_count, archived_file_id, archived_file_path, archived_file_rationale_entries,
+    archived_files, archived_files_with_prefix,
     archived_incoming_compact_edges, archived_incoming_edges, archived_lookup_symbol,
     archived_lookup_symbols_by_name, archived_lookup_symbols_by_prefix, archived_node_ast_fp,
     archived_node_by_id, archived_node_community_id, archived_outgoing_compact_edges,
@@ -14,10 +15,11 @@ use crate::csr::{
 };
 use crate::{
     AggregateImpactBudgetState, BoundedEdgeQueryBudgets, BoundedEdgesResult, BoundedSymbolsResult,
-    CapabilitySupport, DocstringSearchError, DocstringSearchLimits, DocstringSearchResult,
-    EdgeDirection, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView,
-    GraphNodeRef, GraphViewCapabilities, NodeAstFp, PartitionedSearchError,
-    PartitionedSearchQuota, PartitionedSearchResult, SearchHit,
+    CapabilitySupport, CommunityPeerScope, CommunityPeersResult, CommunityProvenance,
+    DocstringSearchError, DocstringSearchLimits, DocstringSearchResult, EdgeDirection,
+    FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef,
+    GraphViewCapabilities, NodeAstFp, PartitionedSearchError, PartitionedSearchQuota,
+    PartitionedSearchResult, RationaleProvenanceEntry, SearchHit,
 };
 #[cfg(any(
     test,
@@ -611,6 +613,30 @@ impl GraphIndexView for MmapCsrView {
 
     fn symbols_in_file_bounded(&self, rel_path: &str, max_symbols: usize) -> BoundedSymbolsResult {
         archived_symbols_in_file_bounded(self.archived(), rel_path, max_symbols, |raw| raw)
+    }
+
+    fn community_peers_bounded(
+        &self,
+        rel_path: &str,
+        scope: &CommunityPeerScope,
+        max_peers: usize,
+        max_file_records_inspected: usize,
+    ) -> CommunityPeersResult {
+        archived_community_peers_bounded(
+            self.archived(),
+            rel_path,
+            &[],
+            false,
+            scope,
+            max_peers,
+            max_file_records_inspected,
+            |raw| raw,
+            |_| CommunityProvenance::CurrentBaseSnapshot,
+        )
+    }
+
+    fn file_rationale_with_provenance(&self, rel_path: &str) -> Vec<RationaleProvenanceEntry> {
+        archived_file_rationale_entries(self.archived(), rel_path)
     }
 }
 

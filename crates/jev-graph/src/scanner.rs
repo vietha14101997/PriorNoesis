@@ -921,6 +921,34 @@ fn scan_platform(
         Ok(names)
     }
 
+    fn check_nested_git_boundary(
+        child_fd: RawFd,
+        rel_path: &str,
+    ) -> Result<bool, SnapshotScanError> {
+        let dot_git = CString::new(".git").expect("static .git");
+        let mut git_st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                child_fd,
+                dot_git.as_ptr(),
+                &mut git_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(SnapshotScanError::UnreadableEntry {
+                path: format!("{rel_path}/.git"),
+                source: err,
+            })
+        }
+    }
+
     fn walk_fd(
         dir_fd: RawFd,
         rel_prefix: &str,
@@ -988,6 +1016,9 @@ fn scan_platform(
                     });
                 }
                 let child_owned = unsafe { OwnedFd::from_raw_fd(child_fd) };
+                if check_nested_git_boundary(child_owned.as_raw_fd(), &rel_path)? {
+                    continue;
+                }
                 walk_fd(
                     child_owned.as_raw_fd(),
                     &rel_path,
@@ -1154,6 +1185,34 @@ fn scan_platform_workspace(
         Ok(names)
     }
 
+    fn check_nested_git_boundary_ws(
+        child_fd: RawFd,
+        rel_path: &str,
+    ) -> Result<bool, SnapshotScanError> {
+        let dot_git = CString::new(".git").expect("static .git");
+        let mut git_st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                child_fd,
+                dot_git.as_ptr(),
+                &mut git_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(SnapshotScanError::UnreadableEntry {
+                path: format!("{rel_path}/.git"),
+                source: err,
+            })
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk_ws_fd(
         dir_fd: RawFd,
@@ -1261,6 +1320,9 @@ fn scan_platform_workspace(
                     });
                 }
                 let child_owned = unsafe { OwnedFd::from_raw_fd(child_fd) };
+                if check_nested_git_boundary_ws(child_owned.as_raw_fd(), &rel_path)? {
+                    continue;
+                }
                 let mut child_mask = enabled_langs_mask;
                 if (enabled_langs_mask & LANG_MASK_GO) != 0
                     && name == "vendor"

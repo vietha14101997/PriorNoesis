@@ -2141,6 +2141,59 @@ fn check_dirty_boundary_hazards(
         if is_path_excluded_by_scanner_dirs(&ent.path) {
             continue;
         }
+        if ent.x == '?' && ent.y == '?' {
+            let trimmed = ent.path.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                let mut inside_nested_repo = false;
+                let mut cur_anc = root.to_path_buf();
+                let parts: Vec<&str> = trimmed.split('/').collect();
+                for comp in parts.iter().take(parts.len().saturating_sub(1)) {
+                    cur_anc.push(comp);
+                    match fs::symlink_metadata(cur_anc.join(".git")) {
+                        Ok(_) => {
+                            inside_nested_repo = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(GraphFreshnessState::FreshnessUnavailable(
+                                UnavailableReason::WorktreeScanFailed(format!(
+                                    "ancestor boundary marker inspection failed for '{trimmed}': {e}"
+                                )),
+                            ));
+                        }
+                    }
+                }
+                if inside_nested_repo {
+                    continue;
+                }
+                let dp = root.join(trimmed);
+                match fs::symlink_metadata(&dp) {
+                    Ok(md) if md.is_dir() => {
+                        match fs::symlink_metadata(dp.join(".git")) {
+                            Ok(_) => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(GraphFreshnessState::FreshnessUnavailable(
+                                    UnavailableReason::WorktreeScanFailed(format!(
+                                        "boundary marker inspection failed for '{trimmed}/.git': {e}"
+                                    )),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(GraphFreshnessState::FreshnessUnavailable(
+                            UnavailableReason::WorktreeScanFailed(format!(
+                                "dirty boundary metadata inspection failed for '{trimmed}': {e}"
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
         if is_context_or_manifest_path(&ent.path, langs_mask) {
             return Err(GraphFreshnessState::Stale(
                 StaleReason::ManifestFileChanged {
@@ -2220,20 +2273,65 @@ fn check_dirty_boundary_hazards(
         }
     }
     for p in &dirty_paths {
-        let disk_path = root.join(p);
-        if let Ok(md) = fs::symlink_metadata(&disk_path) {
-            if md.file_type().is_symlink() {
-                return Err(GraphFreshnessState::Stale(
-                    StaleReason::TypeChangeRequiresFullSync {
-                        rel_path: p.clone(),
-                    },
-                ));
+        // Verify ancestor directories under `root` do not harbor unreadable or nested `.git` boundaries.
+        let mut cur_anc = root.to_path_buf();
+        let parts: Vec<&str> = p.split('/').collect();
+        for comp in parts.iter().take(parts.len().saturating_sub(1)) {
+            cur_anc.push(comp);
+            match fs::symlink_metadata(cur_anc.join(".git")) {
+                Ok(_) => {
+                    return Err(GraphFreshnessState::Stale(
+                        StaleReason::SubmoduleBoundaryChanged {
+                            rel_path: p.clone(),
+                        },
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(GraphFreshnessState::FreshnessUnavailable(
+                        UnavailableReason::WorktreeScanFailed(format!(
+                            "ancestor boundary marker inspection failed for '{p}': {e}"
+                        )),
+                    ));
+                }
             }
-            if md.is_dir() && disk_path.join(".git").exists() {
-                return Err(GraphFreshnessState::Stale(
-                    StaleReason::SubmoduleBoundaryChanged {
-                        rel_path: p.clone(),
-                    },
+        }
+        let disk_path = root.join(p);
+        match fs::symlink_metadata(&disk_path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(GraphFreshnessState::Stale(
+                        StaleReason::TypeChangeRequiresFullSync {
+                            rel_path: p.clone(),
+                        },
+                    ));
+                }
+                if md.is_dir() {
+                    match fs::symlink_metadata(disk_path.join(".git")) {
+                        Ok(_) => {
+                            return Err(GraphFreshnessState::Stale(
+                                StaleReason::SubmoduleBoundaryChanged {
+                                    rel_path: p.clone(),
+                                },
+                            ));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(GraphFreshnessState::FreshnessUnavailable(
+                                UnavailableReason::WorktreeScanFailed(format!(
+                                    "boundary marker inspection failed for '{p}/.git': {e}"
+                                )),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GraphFreshnessState::FreshnessUnavailable(
+                    UnavailableReason::WorktreeScanFailed(format!(
+                        "dirty boundary metadata inspection failed for '{p}': {e}"
+                    )),
                 ));
             }
         }

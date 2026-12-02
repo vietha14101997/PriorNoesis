@@ -1,5 +1,6 @@
 use crate::csr::{
-    archived_edges_bounded_excluding, archived_lookup_symbols_by_name_excluding,
+    archived_community_peers_bounded, archived_edges_bounded_excluding,
+    archived_file_rationale_entries, archived_lookup_symbols_by_name_excluding,
     archived_lookup_symbols_by_prefix_excluding, archived_search_terms_excluding,
     archived_search_terms_excluding_scoped, archived_symbols_in_file_bounded,
     ArchivedCsrGraphSnapshot, CsrBuildError, DocstringScanState, OwnedCsrView,
@@ -8,12 +9,14 @@ use crate::csr::{
 use crate::{
     allocate_two_way_partition_hits, normalize_docstring_query_terms, AggregateImpactBudgetState,
     BoundedEdgeQueryBudgets, BoundedEdgesResult, BoundedSymbolsResult, CapabilitySupport,
-    Confidence, DocstringLimitHit, DocstringPartition, DocstringScanStatus, DocstringSearchError,
-    DocstringSearchLimits, DocstringSearchResult, EdgeDirection, FileCapability, FileId,
-    FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef, GraphViewCapabilities,
-    ImpactCompletenessStatus, LexicalPartition, MmapCsrView, NodeAstFp, OrderingScope,
-    PartitionCoverage, PartitionedSearchError, PartitionedSearchQuota, PartitionedSearchResult,
-    RelationKind, SearchHit, TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
+    CommunityPeerScope, CommunityPeerStatus, CommunityPeersResult, CommunityProvenance, Confidence,
+    DocstringLimitHit, DocstringPartition, DocstringScanStatus, DocstringSearchError,
+    DocstringSearchLimits, DocstringSearchResult, EdgeDirection, FileCapability,
+    FileCommunityWithProvenance, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView,
+    GraphNodeRef, GraphViewCapabilities, ImpactCompletenessStatus, LexicalPartition, MmapCsrView,
+    NodeAstFp, OrderingScope, PartitionCoverage, PartitionedSearchError, PartitionedSearchQuota,
+    PartitionedSearchResult, RationaleProvenanceEntry, RationaleProvenanceKind, RelationKind,
+    SearchHit, TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
 };
 use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};
@@ -1885,6 +1888,156 @@ impl<B: GraphIndexView + 'static, D: GraphIndexView + 'static> GraphIndexView fo
             };
         }
         archived_symbols_in_file_bounded(base_arch, rel_path, max_symbols, encode_base_u32)
+    }
+
+    fn file_community_with_provenance(&self, rel_path: &str) -> Option<FileCommunityWithProvenance> {
+        let is_deleted_or_rejected = (self.shadowed_base_files.contains(rel_path)
+            || self.unsupported_or_rejected_dirty_paths.contains(rel_path))
+            && !self.delta_files_set.contains(rel_path);
+        if is_deleted_or_rejected {
+            return None;
+        }
+        let names = self.base.community_names();
+        if names.is_empty() {
+            return None;
+        }
+        let cid = self.base.file_community_id(rel_path).filter(|&c| c > 0)?;
+        let community_name = (cid as usize)
+            .checked_sub(1)
+            .and_then(|i| names.get(i).cloned());
+        let provenance = if self.delta_files_set.contains(rel_path) {
+            CommunityProvenance::InheritedBaseDirtyExistingFile
+        } else {
+            CommunityProvenance::CurrentBaseSnapshot
+        };
+        Some(FileCommunityWithProvenance {
+            community_id: cid,
+            community_name,
+            provenance,
+        })
+    }
+
+    fn community_peers_bounded(
+        &self,
+        rel_path: &str,
+        scope: &CommunityPeerScope,
+        max_peers: usize,
+        max_file_records_inspected: usize,
+    ) -> CommunityPeersResult {
+        let Some(base_arch) = self.base_archived_csr() else {
+            return CommunityPeersResult {
+                seed_rel_path: rel_path.to_string(),
+                community_id: None,
+                community_name: None,
+                status: CommunityPeerStatus::Unsupported,
+                peers: Vec::new(),
+                file_records_inspected: 0,
+                truncated: false,
+                truncation_reason: None,
+            };
+        };
+        let allow_shadowed_seed = self.delta_files_set.contains(rel_path);
+        archived_community_peers_bounded(
+            base_arch,
+            rel_path,
+            &self.shadowed_existing_base_fids,
+            allow_shadowed_seed,
+            scope,
+            max_peers,
+            max_file_records_inspected,
+            encode_base_u32,
+            |_| CommunityProvenance::CurrentBaseSnapshot,
+        )
+    }
+
+    fn file_rationale_with_provenance(&self, rel_path: &str) -> Vec<RationaleProvenanceEntry> {
+        let is_deleted_or_rejected = (self.shadowed_base_files.contains(rel_path)
+            || self.unsupported_or_rejected_dirty_paths.contains(rel_path))
+            && !self.delta_files_set.contains(rel_path);
+        if is_deleted_or_rejected {
+            return Vec::new();
+        }
+        if !self.delta_files_set.contains(rel_path) {
+            return self
+                .base_archived_csr()
+                .map(|b| archived_file_rationale_entries(b, rel_path))
+                .unwrap_or_default();
+        }
+        let Some(delta_arch) = self.delta_archived_csr() else {
+            return Vec::new();
+        };
+
+        let delta_entries = archived_file_rationale_entries(delta_arch, rel_path);
+        let delta_syms: BTreeMap<String, GraphNodeRef> = self
+            .delta
+            .symbols_in_file(rel_path)
+            .into_iter()
+            .map(|n| (n.canonical_key.clone(), n))
+            .collect();
+        let base_syms: BTreeMap<String, GraphNodeRef> = self
+            .base
+            .symbols_in_file(rel_path)
+            .into_iter()
+            .map(|n| (n.canonical_key.clone(), n))
+            .collect();
+        let base_entries: BTreeMap<String, RationaleProvenanceEntry> = self
+            .base_archived_csr()
+            .map(|b| archived_file_rationale_entries(b, rel_path))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.canonical_key.clone(), e))
+            .collect();
+
+        let mut out = Vec::new();
+        let mut delta_keys = BTreeSet::new();
+        for mut de in delta_entries {
+            delta_keys.insert(de.canonical_key.clone());
+            let verified_unchanged = if de.symbol_kind != "module" {
+                let base_matches_text = base_entries
+                    .get(&de.canonical_key)
+                    .is_some_and(|be| !be.rationale_text.is_empty() && be.rationale_text == de.rationale_text);
+                if base_matches_text {
+                    let delta_fp = delta_syms
+                        .get(&de.canonical_key)
+                        .map(|n| self.delta.node_ast_fp(n.id));
+                    let base_fp = base_syms
+                        .get(&de.canonical_key)
+                        .map(|n| self.base.node_ast_fp(n.id));
+                    matches!(
+                        (base_fp, delta_fp),
+                        (
+                            Some(NodeAstFp::Prefix64PreFilterOnly { prefix: p1 }),
+                            Some(NodeAstFp::Prefix64PreFilterOnly { prefix: p2 })
+                        ) if p1 == p2 && p1 != [0u8; 8]
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if verified_unchanged {
+                de.provenance = RationaleProvenanceKind::CurrentVerifiedUnchangedContent;
+                de.is_current = true;
+            } else {
+                de.provenance = RationaleProvenanceKind::CurrentDirtyBufferDocstring;
+                de.is_current = true;
+            }
+            out.push(de);
+        }
+
+        // Any base rationale on a still-existing symbol whose docstring was removed in the dirty
+        // buffer is surfaced strictly as HistoricalBaseNonCurrent (is_current: false); deleted
+        // symbols and suppressed files remain completely suppressed.
+        for (ck, mut be) in base_entries {
+            if !delta_keys.contains(&ck) && delta_syms.contains_key(&ck) {
+                be.provenance = RationaleProvenanceKind::HistoricalBaseNonCurrent;
+                be.is_current = false;
+                out.push(be);
+            }
+        }
+        out
     }
 }
 

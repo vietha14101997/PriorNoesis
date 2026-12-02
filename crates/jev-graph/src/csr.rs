@@ -3,12 +3,14 @@ use crate::{
     allocate_two_way_partition_hits, docstring_hit_estimated_bytes,
     normalize_docstring_query_terms, AggregateImpactBudgetState, BoundedEdgeEntry,
     BoundedEdgeQueryBudgets, BoundedEdgesResult, BoundedSymbolsResult, CapabilitySupport,
-    Confidence, DocstringLimitHit, DocstringMatchedSymbol, DocstringPartition, DocstringScanStatus,
-    DocstringSearchError, DocstringSearchHit, DocstringSearchLimits, DocstringSearchResult,
-    EdgeDirection, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView,
-    GraphNodeRef, GraphViewCapabilities, ImpactCompletenessStatus, LexicalPartition, NodeAstFp,
-    OrderingScope, PartitionCoverage, PartitionedSearchError, PartitionedSearchQuota,
-    PartitionedSearchResult, RelationKind, ScopedSearchHitItem, SearchHit,
+    CommunityPeerEntry, CommunityPeerScope, CommunityPeerStatus, CommunityPeersResult,
+    CommunityProvenance, Confidence, DocstringLimitHit, DocstringMatchedSymbol, DocstringPartition,
+    DocstringScanStatus, DocstringSearchError, DocstringSearchHit, DocstringSearchLimits,
+    DocstringSearchResult, EdgeDirection, FileCapability, FileId, FileUnresolvedItems,
+    GraphEdgeRef, GraphIndexView, GraphNodeRef, GraphViewCapabilities, ImpactCompletenessStatus,
+    LexicalPartition, NodeAstFp, OrderingScope, PartitionCoverage, PartitionedSearchError,
+    PartitionedSearchQuota, PartitionedSearchResult, PeerTruncationReason, RationaleProvenanceEntry,
+    RationaleProvenanceKind, RelationKind, ScopedSearchHitItem, SearchHit,
     TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
 };
 use jev_symbol::{Fingerprint, NodeId, SymbolKey};
@@ -3971,6 +3973,179 @@ pub(crate) fn archived_file_community_id(
     Some(archived.files[fid].community_id.to_native())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn archived_community_peers_bounded<FE, FP>(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+    excluded_fids: &[bool],
+    allow_shadowed_seed: bool,
+    scope: &CommunityPeerScope,
+    max_peers: usize,
+    max_file_records_inspected: usize,
+    encode_fid: FE,
+    provenance_fn: FP,
+) -> CommunityPeersResult
+where
+    FE: Fn(u32) -> u32,
+    FP: Fn(&str) -> CommunityProvenance,
+{
+    let bounded_max_peers = max_peers.min(crate::HARD_MAX_COMMUNITY_PEERS_TOTAL);
+    let bounded_max_inspected =
+        max_file_records_inspected.min(crate::HARD_MAX_COMMUNITY_FILE_RECORDS_INSPECTED);
+    if archived.community_names.is_empty() {
+        return CommunityPeersResult {
+            seed_rel_path: rel_path.to_string(),
+            community_id: None,
+            community_name: None,
+            status: CommunityPeerStatus::Unsupported,
+            peers: Vec::new(),
+            file_records_inspected: 0,
+            truncated: false,
+            truncation_reason: None,
+        };
+    }
+    let Some(seed_fid) = archived_find_file_id(archived, rel_path) else {
+        return CommunityPeersResult {
+            seed_rel_path: rel_path.to_string(),
+            community_id: None,
+            community_name: None,
+            status: CommunityPeerStatus::Unknown,
+            peers: Vec::new(),
+            file_records_inspected: 0,
+            truncated: false,
+            truncation_reason: None,
+        };
+    };
+    if !allow_shadowed_seed && excluded_fids.get(seed_fid).copied().unwrap_or(false) {
+        return CommunityPeersResult {
+            seed_rel_path: rel_path.to_string(),
+            community_id: None,
+            community_name: None,
+            status: CommunityPeerStatus::Unknown,
+            peers: Vec::new(),
+            file_records_inspected: 0,
+            truncated: false,
+            truncation_reason: None,
+        };
+    }
+    let target_cid = archived.files[seed_fid].community_id.to_native();
+    if target_cid == 0 {
+        return CommunityPeersResult {
+            seed_rel_path: rel_path.to_string(),
+            community_id: None,
+            community_name: None,
+            status: CommunityPeerStatus::Unknown,
+            peers: Vec::new(),
+            file_records_inspected: 0,
+            truncated: false,
+            truncation_reason: None,
+        };
+    }
+    let community_name = (target_cid as usize)
+        .checked_sub(1)
+        .and_then(|i| archived.community_names.get(i))
+        .map(|p| archived_arena_str(archived, p.0.to_native(), p.1.to_native()).to_string());
+
+    let mut peers: Vec<CommunityPeerEntry> = Vec::new();
+    let mut inspected: usize = 0;
+    let mut truncated = false;
+    let mut truncation_reason: Option<PeerTruncationReason> = None;
+
+    for (idx, f) in archived.files.iter().enumerate() {
+        if inspected >= bounded_max_inspected {
+            truncated = true;
+            truncation_reason = Some(PeerTruncationReason::MaxFileRecordsInspected);
+            break;
+        }
+        inspected += 1;
+        if idx == seed_fid || excluded_fids.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if f.community_id.to_native() != target_cid {
+            continue;
+        }
+        let cand_path = archived_arena_str(archived, f.path_off.to_native(), f.path_len.to_native());
+        let matches_scope = match scope {
+            CommunityPeerScope::SameCommunityAll => true,
+            CommunityPeerScope::SameDirectoryPrefix(pref) => cand_path.starts_with(pref.as_str()),
+            CommunityPeerScope::SameLanguage(lang) => archived_file_capability(archived, cand_path)
+                .is_some_and(|c| c.language.eq_ignore_ascii_case(lang)),
+        };
+        if !matches_scope {
+            continue;
+        }
+        if peers.len() >= bounded_max_peers {
+            truncated = true;
+            truncation_reason = Some(PeerTruncationReason::MaxPeers);
+            break;
+        }
+        peers.push(CommunityPeerEntry {
+            file_id: FileId(encode_fid(idx as u32)),
+            rel_path: cand_path.to_string(),
+            community_id: target_cid,
+            provenance: provenance_fn(cand_path),
+        });
+    }
+
+    peers.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.file_id.0.cmp(&b.file_id.0)));
+    let status = if truncated {
+        CommunityPeerStatus::Truncated
+    } else if peers.is_empty() {
+        CommunityPeerStatus::Empty
+    } else {
+        CommunityPeerStatus::Supported
+    };
+
+    CommunityPeersResult {
+        seed_rel_path: rel_path.to_string(),
+        community_id: Some(target_cid),
+        community_name,
+        status,
+        peers,
+        file_records_inspected: inspected,
+        truncated,
+        truncation_reason,
+    }
+}
+
+pub(crate) fn archived_file_rationale_entries(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+) -> Vec<RationaleProvenanceEntry> {
+    let Some(fid) = archived_find_file_id(archived, rel_path) else {
+        return Vec::new();
+    };
+    let f = &archived.files[fid];
+    let ns = f.node_range.0.to_native();
+    let ne = f.node_range.1.to_native();
+    let mut out = Vec::new();
+    for nid in ns..ne {
+        let Some(n) = archived.nodes.get(nid as usize) else {
+            break;
+        };
+        let rlen = n.rationale_len.to_native();
+        if rlen == 0 {
+            continue;
+        }
+        let roff = n.rationale_off.to_native();
+        let text = archived_arena_str(archived, roff, rlen);
+        if text.is_empty() {
+            continue;
+        }
+        let nr = archived_node_ref(archived, nid);
+        out.push(RationaleProvenanceEntry {
+            rel_path: rel_path.to_string(),
+            canonical_key: nr.canonical_key,
+            symbol_name: nr.name,
+            symbol_kind: nr.kind,
+            rationale_text: text.to_string(),
+            provenance: RationaleProvenanceKind::CurrentVerifiedUnchangedContent,
+            is_current: true,
+        });
+    }
+    out
+}
+
 pub(crate) fn archived_capabilities(archived: &ArchivedCsrGraphSnapshot) -> GraphViewCapabilities {
     let communities = if archived.community_names.is_empty() {
         CapabilitySupport::Unsupported
@@ -4415,6 +4590,30 @@ impl GraphIndexView for OwnedCsrView {
 
     fn symbols_in_file_bounded(&self, rel_path: &str, max_symbols: usize) -> BoundedSymbolsResult {
         archived_symbols_in_file_bounded(self.archived(), rel_path, max_symbols, |raw| raw)
+    }
+
+    fn community_peers_bounded(
+        &self,
+        rel_path: &str,
+        scope: &CommunityPeerScope,
+        max_peers: usize,
+        max_file_records_inspected: usize,
+    ) -> CommunityPeersResult {
+        archived_community_peers_bounded(
+            self.archived(),
+            rel_path,
+            &[],
+            false,
+            scope,
+            max_peers,
+            max_file_records_inspected,
+            |raw| raw,
+            |_| CommunityProvenance::CurrentBaseSnapshot,
+        )
+    }
+
+    fn file_rationale_with_provenance(&self, rel_path: &str) -> Vec<RationaleProvenanceEntry> {
+        archived_file_rationale_entries(self.archived(), rel_path)
     }
 }
 

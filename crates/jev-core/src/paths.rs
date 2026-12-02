@@ -58,7 +58,9 @@ impl ResolvedPaths {
         });
 
         let mut cache_dir = env_path("JEV_CACHE_DIR").unwrap_or_else(|| {
-            if let Some(ref pd) = proj_dirs {
+            if let Some(xdg) = env_path("XDG_CACHE_HOME") {
+                xdg.join("jev-suite")
+            } else if let Some(ref pd) = proj_dirs {
                 pd.cache_dir().to_path_buf()
             } else if let Some(ref bd) = base_dirs {
                 bd.cache_dir().join("jev-suite")
@@ -67,15 +69,17 @@ impl ResolvedPaths {
             }
         });
 
-        // IBC #6: If workspace canonicalizes to $HOME, route cache outside $HOME into temp_dir
-        if env_path("JEV_CACHE_DIR").is_none() {
+        // IBC #6 & L6-A1 (#56): If workspace canonicalizes to $HOME OR resolved fallback cache_dir
+        // (no explicit JEV_CACHE_DIR or XDG_CACHE_HOME) lands inside canonical workspace, route cache
+        // outside workspace into owner-private temp root. Explicit XDG_CACHE_HOME inside --repo is
+        // preserved so CLI storage preflight rejects it fail-closed (IN_REPO_CACHE_BLOCKED).
+        if env_path("JEV_CACHE_DIR").is_none() && env_path("XDG_CACHE_HOME").is_none() {
             if let Some(ws) = workspace {
-                if let (Ok(ws_canon), Ok(home_canon)) = (fs::canonicalize(ws), fs::canonicalize(&home_dir)) {
-                    if ws_canon == home_canon {
-                        let disc = std::env::var("USER")
-                            .or_else(|_| std::env::var("USERNAME"))
-                            .unwrap_or_else(|_| "user".to_string());
-                        cache_dir = std::env::temp_dir().join(format!("jev-suite-{disc}"));
+                if let Ok(ws_canon) = fs::canonicalize(ws) {
+                    let home_is_ws = fs::canonicalize(&home_dir)
+                        .is_ok_and(|home_canon| ws_canon == home_canon);
+                    if home_is_ws || path_is_within_workspace(&cache_dir, &ws_canon) {
+                        cache_dir = owner_private_temp_cache_dir();
                     }
                 }
             }
@@ -113,6 +117,60 @@ fn env_path(var: &str) -> Option<PathBuf> {
         return None;
     }
     Some(expand_tilde(trimmed))
+}
+
+#[cfg(unix)]
+pub fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` takes no arguments and is always safe to call.
+    unsafe { geteuid() }
+}
+
+/// Canonicalize `path` via its nearest existing ancestor and re-append non-existent tail components.
+pub fn canonical_nearest_existing(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&cur) {
+            let mut out = canon;
+            for seg in missing.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        if !cur.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
+/// Return true if `path` (resolving symlinked existing ancestors) lies at or inside `canonical_workspace`.
+pub fn path_is_within_workspace(path: &Path, canonical_workspace: &Path) -> bool {
+    canonical_nearest_existing(path).starts_with(canonical_workspace)
+}
+
+/// Deterministic owner-private temporary cache root outside $HOME / workspace.
+pub fn owner_private_temp_cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("jev-cache-uid-{}", current_euid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let disc = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "user".to_string());
+        std::env::temp_dir().join(format!("jev-cache-{disc}"))
+    }
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {

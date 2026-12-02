@@ -1,14 +1,16 @@
 use clap::{Args, Subcommand, ValueEnum};
 use jev_core::git::{find_nearest_git_root, git_snapshot, read_git_head_oid_bytes, resolve_store_context, GitHeadOidResult};
+use jev_core::paths::{owner_private_temp_cache_dir, path_is_within_workspace};
 use jev_core::{framed_blake3_hex, now_unix_secs, ExitCode};
-use jev_graph::{GraphPublisher, PublishOptions};
+use jev_graph::{GraphPublisher, PublishError, PublishOptions};
 use jev_locate::{
     analyze_l4_verified, build_shortlist_verified_sealed, check_locate_result_applicability,
     compute_locate_result_id, evaluate_freshness_and_open, harvest_verified_from_session,
     judge_verified, rank_verified, FreshnessPolicy, GraphFreshnessState, HarvestBudgets,
-    HarvestL3Policy, HarvestRequest, JudgmentPolicy, L4Policy, L4Request,
+    HarvestL3Policy, HarvestRequest, IncompatibleReason, JudgmentPolicy, L4Policy, L4Request,
     LocateResultIdentityInputs, LocateResultOptionsBinding, RankPolicy, ShortlistPolicy,
-    SourceApplicabilitySnapshot, Stage0Session, StoredApplicabilityBinding, HARD_MAX_SHORTLIST,
+    SourceApplicabilitySnapshot, Stage0Session, StoredApplicabilityBinding, UnavailableReason,
+    HARD_MAX_SHORTLIST,
 };
 #[cfg(feature = "online")]
 use jev_locate::{JudgmentConfig, ProductionLocateJevAdapter, HARD_MAX_JUDGE_CANDIDATES};
@@ -51,10 +53,14 @@ pub struct LocateArgs {
     pub json: bool,
     #[arg(long = "no-jev", help = "Disable JEV re-ranking and remain Stage-2 offline")]
     pub no_jev: bool,
-    #[arg(long = "allow-build", help = "Allow building/refreshing graph inside external cache_dir")]
+    #[arg(long = "allow-build", help = "Explicitly allow building/refreshing graph inside external cache_dir (compat)")]
     pub allow_build: bool,
-    #[arg(long = "include-memory", help = "Include L4 read-only WAL Memory advisories")]
+    #[arg(long = "no-build", help = "Disable default on-demand local graph build inside external cache_dir")]
+    pub no_build: bool,
+    #[arg(long = "include-memory", help = "Include L4 read-only WAL Memory advisories (compat)")]
     pub include_memory: bool,
+    #[arg(long = "no-memory", help = "Suppress default-on L4 read-only WAL Memory advisories")]
+    pub no_memory: bool,
     #[arg(long = "no-cache-result", help = "Skip persisting result into cache.sqlite")]
     pub no_cache_result: bool,
     #[arg(long = "delivery-session", help = "Session ID for delivery receipt tracking")]
@@ -82,7 +88,7 @@ pub struct ExpandArgs {
     pub json: bool,
     #[arg(
         long = "allow-stale",
-        help = "Serve valid expired/drifted result marked non-current with 0 delivery receipts"
+        help = "Serve valid non-expired drifted result marked non-current with 0 delivery receipts"
     )]
     pub allow_stale: bool,
     #[arg(long = "delivery-session")]
@@ -96,6 +102,7 @@ pub struct ExpandArgs {
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LocateDetail {
     Compact,
+    Impact,
     Full,
 }
 
@@ -103,6 +110,7 @@ impl LocateDetail {
     fn as_str(self) -> &'static str {
         match self {
             Self::Compact => "compact",
+            Self::Impact => "impact",
             Self::Full => "full",
         }
     }
@@ -182,33 +190,296 @@ fn write_flush_and_maybe_commit<W: Write, F: FnOnce()>(
     ExitCode::Ok
 }
 
-fn validate_locate_flags(args: &LocateArgs) -> Result<String, String> {
+fn validate_locate_flags(args: &LocateArgs) -> Result<String, (&'static str, String)> {
+    if args.allow_build && args.no_build {
+        return Err((
+            "INVALID_FLAG_COMBINATION",
+            "Conflicting flags: --allow-build cannot be combined with --no-build.".to_string(),
+        ));
+    }
+    if args.include_memory && args.no_memory {
+        return Err((
+            "INVALID_FLAG_COMBINATION",
+            "Conflicting flags: --include-memory cannot be combined with --no-memory.".to_string(),
+        ));
+    }
     let goal = args
         .goal
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing required non-empty --goal for `jev locate`.".to_string())?
+        .ok_or_else(|| {
+            (
+                "BAD_REQUEST",
+                "Missing required non-empty --goal for `jev locate`.".to_string(),
+            )
+        })?
         .to_string();
     if !(1..=HARD_MAX_SHORTLIST).contains(&args.top) {
-        return Err(format!("--top ({}) must be in 1..={HARD_MAX_SHORTLIST}", args.top));
+        return Err((
+            "BAD_REQUEST",
+            format!("--top ({}) must be in 1..={HARD_MAX_SHORTLIST}", args.top),
+        ));
     }
     if !(1..=200).contains(&args.wide_limit) {
-        return Err(format!("--wide-limit ({}) must be in 1..=200", args.wide_limit));
+        return Err((
+            "BAD_REQUEST",
+            format!("--wide-limit ({}) must be in 1..=200", args.wide_limit),
+        ));
     }
     if !(1..=HARD_MAX_SHORTLIST).contains(&args.deep_limit) {
-        return Err(format!(
-            "--deep-limit ({}) must be in 1..={HARD_MAX_SHORTLIST}",
-            args.deep_limit
+        return Err((
+            "BAD_REQUEST",
+            format!(
+                "--deep-limit ({}) must be in 1..={HARD_MAX_SHORTLIST}",
+                args.deep_limit
+            ),
         ));
     }
     if !args.threshold.is_finite() || !(0.0..=1.0).contains(&args.threshold) {
-        return Err(format!(
-            "--threshold ({}) must be finite in [0.0, 1.0]",
-            args.threshold
+        return Err((
+            "BAD_REQUEST",
+            format!(
+                "--threshold ({}) must be finite in [0.0, 1.0]",
+                args.threshold
+            ),
         ));
     }
     Ok(goal)
+}
+
+#[cfg(unix)]
+fn verify_private_cache_dir_stat(
+    expected_uid: u32,
+    is_symlink: bool,
+    actual_uid: u32,
+    mode: u32,
+) -> Result<(), &'static str> {
+    if is_symlink || actual_uid != expected_uid || (mode & 0o777) != 0o700 {
+        return Err("INSECURE_CACHE_DIR");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_private_temp_cache_dir_secure(
+    path: &Path,
+    create_if_missing: bool,
+) -> Result<(), (&'static str, String)> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let expected_uid = jev_core::paths::current_euid();
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            verify_private_cache_dir_stat(
+                expected_uid,
+                md.file_type().is_symlink(),
+                md.uid(),
+                md.mode(),
+            )
+            .map_err(|code| {
+                (
+                    code,
+                    format!(
+                        "Refusing insecure temporary cache directory '{}': mode={:o}, uid={}, symlink={}",
+                        path.display(),
+                        md.mode() & 0o777,
+                        md.uid(),
+                        md.file_type().is_symlink()
+                    ),
+                )
+            })?;
+            if !md.is_dir() {
+                return Err((
+                    "INSECURE_CACHE_DIR",
+                    format!("Private temp cache path '{}' is not a directory", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(());
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|pe| {
+                    (
+                        "INSECURE_CACHE_DIR",
+                        format!("Failed creating parent temp cache dir '{}': {pe}", parent.display()),
+                    )
+                })?;
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(ce) => {
+                    return Err((
+                        "INSECURE_CACHE_DIR",
+                        format!("Failed creating private temp cache dir '{}': {ce}", path.display()),
+                    ));
+                }
+            }
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            let md = std::fs::symlink_metadata(path).map_err(|se| {
+                (
+                    "INSECURE_CACHE_DIR",
+                    format!("Failed stating private temp cache dir '{}': {se}", path.display()),
+                )
+            })?;
+            verify_private_cache_dir_stat(
+                expected_uid,
+                md.file_type().is_symlink(),
+                md.uid(),
+                md.mode(),
+            )
+            .map_err(|code| {
+                (
+                    code,
+                    format!(
+                        "Refusing insecure temporary cache directory '{}' after create: mode={:o}, uid={}, symlink={}",
+                        path.display(),
+                        md.mode() & 0o777,
+                        md.uid(),
+                        md.file_type().is_symlink()
+                    ),
+                )
+            })?;
+            if !md.is_dir() {
+                return Err((
+                    "INSECURE_CACHE_DIR",
+                    format!("Private temp cache path '{}' is not a directory", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err((
+            "INSECURE_CACHE_DIR",
+            format!("Cannot stat private temp cache dir '{}': {e}", path.display()),
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_private_temp_cache_dir_secure(
+    path: &Path,
+    create_if_missing: bool,
+) -> Result<(), (&'static str, String)> {
+    if create_if_missing {
+        std::fs::create_dir_all(path).map_err(|e| {
+            (
+                "INSECURE_CACHE_DIR",
+                format!("Failed creating private temp cache dir '{}': {e}", path.display()),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn preflight_locate_storage(
+    storage: &StorageManager,
+    canonical_repo: &Path,
+    check_online_state_db: bool,
+    create_temp_cache: bool,
+) -> Result<(), (&'static str, String)> {
+    for (label, path) in [
+        ("cache_dir", storage.paths.cache_dir.as_path()),
+        ("graphs_dir", storage.paths.graphs_dir.as_path()),
+        ("cache_db_file", storage.paths.cache_db_file.as_path()),
+    ] {
+        if path_is_within_workspace(path, canonical_repo) {
+            return Err((
+                "IN_REPO_CACHE_BLOCKED",
+                format!(
+                    "Refusing in-repository {label} '{}' inside workspace '{}'",
+                    path.display(),
+                    canonical_repo.display()
+                ),
+            ));
+        }
+    }
+    if check_online_state_db {
+        for (label, path) in [
+            ("data_dir", storage.paths.data_dir.as_path()),
+            ("state_db_file", storage.paths.state_db_file.as_path()),
+        ] {
+            if path_is_within_workspace(path, canonical_repo) {
+                return Err((
+                    "IN_REPO_CACHE_BLOCKED",
+                    format!(
+                        "Refusing write-capable online {label} '{}' inside workspace '{}'",
+                        path.display(),
+                        canonical_repo.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let priv_temp = owner_private_temp_cache_dir();
+    if storage.paths.cache_dir == priv_temp
+        || jev_core::paths::canonical_nearest_existing(&storage.paths.cache_dir)
+            == jev_core::paths::canonical_nearest_existing(&priv_temp)
+    {
+        ensure_private_temp_cache_dir_secure(&storage.paths.cache_dir, create_temp_cache)?;
+    }
+    Ok(())
+}
+
+fn classify_unusable_session(sess: &Stage0Session) -> Option<(&'static str, String)> {
+    match &sess.state {
+        GraphFreshnessState::UsableFresh { .. }
+        | GraphFreshnessState::UsableWithDirtyOverlay { .. } => None,
+        GraphFreshnessState::Incompatible(
+            IncompatibleReason::MalformedManifest(m)
+            | IncompatibleReason::SnapshotValidationFailed(m),
+        ) => Some((
+            "CORRUPT_GRAPH_ARTIFACT",
+            format!("Graph artifact failed integrity/manifest validation: {m}"),
+        )),
+        GraphFreshnessState::FreshnessUnavailable(
+            UnavailableReason::WorktreeScanFailed(m)
+            | UnavailableReason::WorktreeIdFailed(m)
+            | UnavailableReason::GitHeadLookupFailed(m)
+            | UnavailableReason::GitStatusFailed(m),
+        ) => Some((
+            "GRAPH_RESOURCE_OR_SCAN_ERROR",
+            format!("Worktree boundary or filesystem scan failed closed: {m}"),
+        )),
+        GraphFreshnessState::FreshnessUnavailable(
+            UnavailableReason::ObservationBudgetExceeded {
+                resource,
+                actual,
+                limit,
+            },
+        ) => Some((
+            "GRAPH_RESOURCE_OR_SCAN_ERROR",
+            format!("Worktree observation budget '{resource}' exceeded ({actual} > {limit})"),
+        )),
+        GraphFreshnessState::Unsupported(r) => Some((
+            "GRAPH_UNAVAILABLE",
+            format!("Graph unsupported for repository: {r:?}"),
+        )),
+        other => Some((
+            "GRAPH_UNAVAILABLE",
+            format!("Graph view not fresh or missing ({:?})", other.kind()),
+        )),
+    }
+}
+
+fn session_allows_on_demand_build(sess: &Stage0Session) -> bool {
+    matches!(
+        &sess.state,
+        GraphFreshnessState::Missing(_)
+            | GraphFreshnessState::Stale(_)
+            | GraphFreshnessState::Incompatible(
+                IncompatibleReason::ManifestSchemaMismatch { .. }
+                    | IncompatibleReason::FormatOrAbiMismatch { .. }
+                    | IncompatibleReason::BuilderSemanticsMismatch { .. }
+            )
+            | GraphFreshnessState::FreshnessUnavailable(
+                UnavailableReason::SnapshotGcRaceExhausted(_)
+                    | UnavailableReason::ConcurrentWorktreeChange(_)
+                    | UnavailableReason::OverlayBuildFailed(_)
+            )
+    )
 }
 
 fn session_is_usable(sess: &Stage0Session) -> bool {
@@ -358,7 +629,7 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
     let json_mode = args.json;
     let goal = match validate_locate_flags(&args) {
         Ok(g) => g,
-        Err(msg) => return emit_cli_error(json_mode, "BAD_REQUEST", &msg, ExitCode::BadRequest),
+        Err((code, msg)) => return emit_cli_error(json_mode, code, &msg, ExitCode::BadRequest),
     };
     let canonical_repo = match std::fs::canonicalize(&args.repo) {
         Ok(p) if p.is_dir() => p,
@@ -381,49 +652,61 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
     };
 
     let storage = StorageManager::new(Some(&canonical_repo));
+    let online_write_capable = cfg!(feature = "online") && !rt.offline && !args.no_jev;
+    if let Err((code, msg)) =
+        preflight_locate_storage(&storage, &canonical_repo, online_write_capable, true)
+    {
+        return emit_cli_error(json_mode, code, &msg, ExitCode::BadRequest);
+    }
+
     let mut sess = evaluate_freshness_and_open(
         &canonical_repo,
         &storage.paths.graphs_dir,
         &FreshnessPolicy::default(),
     );
     if !session_is_usable(&sess) {
-        if args.allow_build {
-            if let Err(e) = GraphPublisher::publish_worktree(
-                &canonical_repo,
-                &storage.paths.graphs_dir,
-                &PublishOptions::default(),
-            ) {
-                return emit_cli_error(
-                    json_mode,
-                    "GRAPH_BUILD_FAILED",
-                    &format!("Graph build failed: {e}"),
-                    ExitCode::BadRequest,
-                );
+        if !session_allows_on_demand_build(&sess) {
+            if let Some((code, msg)) = classify_unusable_session(&sess) {
+                return emit_cli_error(json_mode, code, &msg, ExitCode::BadRequest);
             }
-            sess = evaluate_freshness_and_open(
-                &canonical_repo,
-                &storage.paths.graphs_dir,
-                &FreshnessPolicy::default(),
-            );
-        } else {
+        }
+        if args.no_build {
             return emit_cli_error(
                 json_mode,
                 "GRAPH_UNAVAILABLE",
                 &format!(
-                    "Graph view not fresh or missing ({:?}); pass --allow-build to publish into cache_dir.",
+                    "Graph view not fresh or missing ({:?}) and --no-build was specified.",
                     sess.state.kind()
                 ),
                 ExitCode::BadRequest,
             );
         }
-    }
-    if !session_is_usable(&sess) {
-        return emit_cli_error(
-            json_mode,
-            "GRAPH_UNUSABLE",
-            &format!("Graph view remains unusable after build: {:?}", sess.state.kind()),
-            ExitCode::BadRequest,
+        // L6-DEC-02: Default `jev locate` builds/refreshes local graph on demand inside authorized
+        // external cache_dir (orthogonal to `--offline` and `--no-jev`).
+        if let Err(e) = GraphPublisher::publish_worktree(
+            &canonical_repo,
+            &storage.paths.graphs_dir,
+            &PublishOptions::default(),
+        ) {
+            let err_code = match &e {
+                PublishError::Scan(_) => "GRAPH_RESOURCE_OR_SCAN_ERROR",
+                _ => "GRAPH_BUILD_FAILED",
+            };
+            return emit_cli_error(
+                json_mode,
+                err_code,
+                &format!("Graph build failed: {e}"),
+                ExitCode::BadRequest,
+            );
+        }
+        sess = evaluate_freshness_and_open(
+            &canonical_repo,
+            &storage.paths.graphs_dir,
+            &FreshnessPolicy::default(),
         );
+    }
+    if let Some((code, msg)) = classify_unusable_session(&sess) {
+        return emit_cli_error(json_mode, code, &msg, ExitCode::BadRequest);
     }
 
     let budgets = HarvestBudgets {
@@ -507,19 +790,20 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         .iter()
         .map(|c| c.rel_path.clone())
         .collect();
+    let effective_memory = !args.no_memory;
     let store_ctx = resolve_store_context(&canonical_repo);
     let mut l4_pol = L4Policy::l5_production_wal();
-    if !args.include_memory {
+    if !effective_memory {
         l4_pol.memory.include_preferences = false;
     }
     let l4_req = L4Request {
         store_key: store_ctx.store_key,
-        memory_db_path: if args.include_memory {
+        memory_db_path: if effective_memory {
             Some(storage.paths.state_db_file.clone())
         } else {
             None
         },
-        memory_candidate_files: if args.include_memory {
+        memory_candidate_files: if effective_memory {
             sl_files
         } else {
             Vec::new()
@@ -541,7 +825,7 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
     let created_at = now_unix_secs();
     let expires_at = created_at + LOCATE_ARTIFACT_TTL_SECS;
     let applicability = sess.source_applicability_snapshot();
-    let delivery_refs = if args.include_memory {
+    let delivery_refs = if effective_memory {
         build_delivery_refs(&l4_res.memory.advisories)
     } else {
         Vec::new()
@@ -557,7 +841,7 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         threshold: args.threshold,
         detail: args.detail.as_str().to_string(),
         no_jev: args.no_jev || rt.offline,
-        include_memory: args.include_memory,
+        include_memory: effective_memory,
     };
 
     let artifact_payload = json!({
@@ -631,7 +915,35 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         }
     }
 
+    let mut warnings: Vec<String> = Vec::new();
+    if l4_res.shortlist.judgment.fallback_used {
+        warnings.push(format!(
+            "JUDGMENT_FALLBACK: {:?}; preserved deterministic Stage-2 shortlist without JEV scores",
+            l4_res.shortlist.judgment.status
+        ));
+    }
+    if !cache_persisted && !args.no_cache_result {
+        warnings.push("CACHE_DEGRADED: failed persisting artifact to cache.sqlite".to_string());
+    }
+    if effective_memory && l4_res.memory.advisories.is_empty() {
+        warnings.extend(l4_res.memory.diagnostics.notes.iter().cloned());
+    }
+
+    let impact_summary = json!({
+        "seeds": l4_res.impact.seeds.len(),
+        "incoming_count": l4_res.impact.incoming_relations.len(),
+        "outgoing_count": l4_res.impact.outgoing_relations.len(),
+        "linked_tests_count": l4_res.impact.linked_tests.len(),
+        "community_peers_count": l4_res.impact.community_peers.len(),
+        "rationale_provenance_count": l4_res.impact.rationale_provenance.len(),
+        "peer_status": l4_res.impact.peer_status,
+    });
+
     let rendered = if args.json {
+        let impact_val = match args.detail {
+            LocateDetail::Compact => impact_summary.clone(),
+            LocateDetail::Impact | LocateDetail::Full => json!(l4_res.impact),
+        };
         let out_obj = json!({
             "ok": true,
             "result_id": result_id,
@@ -641,9 +953,12 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
             "threshold_recorded": args.threshold,
             "detail": args.detail.as_str(),
             "shortlist": l4_res.shortlist,
-            "execution_metrics": exec_metrics,
-            "impact": if args.detail == LocateDetail::Full { json!(l4_res.impact) } else { json!({"outgoing_count": l4_res.impact.outgoing_relations.len(), "incoming_count": l4_res.impact.incoming_relations.len()}) },
             "memory": l4_res.memory,
+            "impact_summary": impact_summary,
+            "impact": impact_val,
+            "execution_metrics": exec_metrics,
+            "accounting": l4_res.accounting,
+            "warnings": warnings,
             "applicability": applicability,
             "created_at": created_at,
             "expires_at": expires_at,
@@ -652,21 +967,70 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
     } else {
         let mut lines = Vec::new();
         lines.push(format!(
-            "LOCATE_OK | id={result_id} | cached={cache_persisted} | candidates={} | advisories={}",
+            "LOCATE_OK | id={result_id} | cached={cache_persisted} | detail={} | candidates={} | advisories={}",
+            args.detail.as_str(),
             l4_res.shortlist.shortlist.len(),
             l4_res.memory.advisories.len()
         ));
+        for w in &warnings {
+            lines.push(format!("  warning: {w}"));
+        }
         for (i, c) in l4_res.shortlist.shortlist.iter().enumerate() {
             lines.push(format!("  [{i}] {} ({:?})", c.rel_path, c.tier));
         }
+        lines.push(format!(
+            "  impact_summary: seeds={} callers={} deps={} tests={} peers={}",
+            l4_res.impact.seeds.len(),
+            l4_res.impact.incoming_relations.len(),
+            l4_res.impact.outgoing_relations.len(),
+            l4_res.impact.linked_tests.len(),
+            l4_res.impact.community_peers.len(),
+        ));
+        if effective_memory && !l4_res.memory.advisories.is_empty() {
+            lines.push(format!("  memory_advisories ({}):", l4_res.memory.advisories.len()));
+            for adv in &l4_res.memory.advisories {
+                lines.push(format!("    memory[{}|{}]: {}", adv.shard_id, adv.trust_raw, adv.statement));
+            }
+        }
+        if matches!(args.detail, LocateDetail::Impact | LocateDetail::Full) {
+            lines.push(format!(
+                "  impact: outgoing={} incoming={} linked_tests={} peers={} rationale={}",
+                l4_res.impact.outgoing_relations.len(),
+                l4_res.impact.incoming_relations.len(),
+                l4_res.impact.linked_tests.len(),
+                l4_res.impact.community_peers.len(),
+                l4_res.impact.rationale_provenance.len(),
+            ));
+            for rel in l4_res.impact.incoming_relations.iter().take(16) {
+                lines.push(format!("    caller: {} -> {} ({:?})", rel.peer_rel_path, rel.peer_name, rel.relation));
+            }
+            for rel in l4_res.impact.outgoing_relations.iter().take(16) {
+                lines.push(format!("    dep: {} ({:?})", rel.peer_rel_path, rel.relation));
+            }
+            for lt in l4_res.impact.linked_tests.iter().take(16) {
+                lines.push(format!("    test: {} ({:?})", lt.rel_path, lt.evidence_kind));
+            }
+            for peer in l4_res.impact.community_peers.iter().take(16) {
+                lines.push(format!("    peer: {} (cid={}, {:?})", peer.rel_path, peer.community_id, peer.provenance));
+            }
+            for rp in l4_res.impact.rationale_provenance.iter().take(16) {
+                lines.push(format!("    rationale[{}|current={}]: {}", rp.canonical_key, rp.is_current, rp.rationale_text));
+            }
+        }
         if args.detail == LocateDetail::Full {
             lines.push(format!(
-                "  impact: outgoing={} incoming={}",
-                l4_res.impact.outgoing_relations.len(),
-                l4_res.impact.incoming_relations.len()
+                "  accounting: shortlist_bytes={} impact_bytes={} memory_bytes={} total_bytes={} max_bytes={}",
+                l4_res.accounting.shortlist_logical_bytes,
+                l4_res.accounting.impact_logical_bytes,
+                l4_res.accounting.memory_logical_bytes,
+                l4_res.accounting.total_l4_dto_bytes,
+                l4_res.accounting.max_total_l4_dto_bytes,
             ));
-            for adv in &l4_res.memory.advisories {
-                lines.push(format!("  memory[{}]: {}", adv.trust_raw, adv.statement));
+            if let Some(ref em) = exec_metrics {
+                lines.push(format!(
+                    "  execution_metrics: logical_calls={} http_attempts={} cost_nano_usd={}",
+                    em.logical_backend_calls, em.http_attempts_executed, em.cumulative_cost_nano_usd,
+                ));
             }
         }
         format!("{}\n", lines.join("\n"))
@@ -675,7 +1039,7 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     write_flush_and_maybe_commit(&mut writer, rendered.as_bytes(), || {
-        if args.include_memory {
+        if effective_memory {
             commit_delivery_receipts(
                 &storage,
                 &canonical_repo,
@@ -740,28 +1104,46 @@ fn render_expand_section(payload: &Value, section: ExpandSection) -> Value {
             .cloned()
             .unwrap_or_else(|| json!([])),
         ExpandSection::Tests => {
-            let mut hits = Vec::new();
-            if let Some(arr) = payload.pointer("/shortlist/shortlist").and_then(Value::as_array) {
-                for item in arr {
-                    let rp = item.get("rel_path").and_then(Value::as_str).unwrap_or("");
-                    if rp.contains("test") || rp.contains("spec") {
-                        hits.push(item.clone());
-                    }
+            if let Some(lt) = payload.pointer("/impact/linked_tests") {
+                if !lt.is_null() {
+                    return json!({
+                        "status": "OK",
+                        "legacy_l5_artifact_missing_l6_field": false,
+                        "linked_tests": lt,
+                        "test_candidates": lt,
+                    });
                 }
             }
-            json!({ "test_candidates": hits })
+            json!({
+                "status": "LEGACY_FIELD_ABSENT",
+                "legacy_l5_artifact_missing_l6_field": true,
+                "missing_field": "impact.linked_tests",
+                "linked_tests": Value::Null,
+            })
         }
         ExpandSection::Peers => {
-            let mut peers = Vec::new();
-            if let Some(arr) = payload.pointer("/shortlist/shortlist").and_then(Value::as_array) {
-                for item in arr {
-                    peers.push(json!({
-                        "rel_path": item.get("rel_path"),
-                        "community": item.get("community"),
-                    }));
+            if let Some(cp) = payload.pointer("/impact/community_peers") {
+                if !cp.is_null() {
+                    let peer_status = payload.pointer("/impact/peer_status").cloned().unwrap_or(Value::Null);
+                    let inspected = payload
+                        .pointer("/impact/peer_file_records_inspected")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    return json!({
+                        "status": "OK",
+                        "legacy_l5_artifact_missing_l6_field": false,
+                        "peer_status": peer_status,
+                        "peer_file_records_inspected": inspected,
+                        "peers": cp,
+                    });
                 }
             }
-            json!({ "peers": peers })
+            json!({
+                "status": "LEGACY_FIELD_ABSENT",
+                "legacy_l5_artifact_missing_l6_field": true,
+                "missing_field": "impact.community_peers",
+                "peers": Value::Null,
+            })
         }
         ExpandSection::Memory => payload.get("memory").cloned().unwrap_or(Value::Null),
         ExpandSection::Full => payload.clone(),
@@ -791,6 +1173,9 @@ fn cmd_expand(args: ExpandArgs) -> ExitCode {
     };
 
     let storage = StorageManager::new(Some(&canonical_repo));
+    if let Err((code, msg)) = preflight_locate_storage(&storage, &canonical_repo, false, false) {
+        return emit_cli_error(json_mode, code, &msg, ExitCode::BadRequest);
+    }
     let mut cdb = match storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
         Ok(c) => c,
         Err(e) => {
@@ -848,6 +1233,19 @@ fn cmd_expand(args: ExpandArgs) -> ExitCode {
             )
         }
     };
+
+    // L6-DEC-03 Precedence:
+    // 1. CORRUPT_ARTIFACT (already rejected above, never overridable)
+    // 2. RESULT_EXPIRED (`now_secs >= rec.expires_at` hard 24h TTL -> exit 12 ALWAYS, never overridable via `--allow-stale`)
+    // 3. STALE_RESULT (repo/branch/head/graph drift within TTL -> exit 12 default; `--allow-stale` non-current with 0 receipts)
+    if !rec.expires_at.is_finite() || now_secs >= rec.expires_at {
+        return emit_cli_error(
+            json_mode,
+            "RESULT_EXPIRED",
+            "RESULT_EXPIRED: cached locate artifact exceeded 24h TTL (not overridable with --allow-stale)",
+            ExitCode::BadRequest,
+        );
+    }
 
     let live_sess = evaluate_freshness_and_open(
         &canonical_repo,
@@ -971,4 +1369,111 @@ fn cmd_expand(args: ExpandArgs) -> ExitCode {
             );
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TraceWriter {
+        fail_flush: bool,
+        written: Vec<u8>,
+        trace: Rc<RefCell<Vec<&'static str>>>,
+        write_logged: bool,
+    }
+
+    impl Write for TraceWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            if !self.write_logged {
+                self.trace.borrow_mut().push("write_ok");
+                self.write_logged = true;
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.trace.borrow_mut().push("flush_attempted");
+            if self.fail_flush {
+                self.trace.borrow_mut().push("flush_err_broken_pipe");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated broken pipe",
+                ))
+            } else {
+                self.trace.borrow_mut().push("flush_ok");
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn l6_a4_58_59_write_flush_and_maybe_commit_flush_failure_skips_commit() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut writer = TraceWriter {
+            fail_flush: true,
+            written: Vec::new(),
+            trace: Rc::clone(&trace),
+            write_logged: false,
+        };
+        let payload = b"compact output payload\n";
+        let commit_trace = Rc::clone(&trace);
+        let code = write_flush_and_maybe_commit(&mut writer, payload, || {
+            commit_trace.borrow_mut().push("commit_invoked");
+        });
+        assert_eq!(code, ExitCode::TransientError);
+        assert_eq!(code as i32, 13);
+        assert_eq!(writer.written, payload);
+        assert_eq!(
+            *trace.borrow(),
+            vec!["write_ok", "flush_attempted", "flush_err_broken_pipe"]
+        );
+    }
+
+    #[test]
+    fn l6_a4_58_59_write_flush_and_maybe_commit_success_invokes_commit() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut writer = TraceWriter {
+            fail_flush: false,
+            written: Vec::new(),
+            trace: Rc::clone(&trace),
+            write_logged: false,
+        };
+        let payload = b"compact output payload\n";
+        let commit_trace = Rc::clone(&trace);
+        let code = write_flush_and_maybe_commit(&mut writer, payload, || {
+            commit_trace.borrow_mut().push("commit_invoked");
+        });
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(code as i32, 0);
+        assert_eq!(writer.written, payload);
+        assert_eq!(
+            *trace.borrow(),
+            vec!["write_ok", "flush_attempted", "flush_ok", "commit_invoked"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn l6_a1_56_private_cache_stat_rejects_wrong_owner_wrong_mode_and_symlink() {
+        let uid: u32 = 1000;
+        assert_eq!(
+            verify_private_cache_dir_stat(uid, false, uid.wrapping_add(1), 0o700),
+            Err("INSECURE_CACHE_DIR")
+        );
+        assert_eq!(
+            verify_private_cache_dir_stat(uid, false, uid, 0o755),
+            Err("INSECURE_CACHE_DIR")
+        );
+        assert_eq!(
+            verify_private_cache_dir_stat(uid, true, uid, 0o700),
+            Err("INSECURE_CACHE_DIR")
+        );
+        assert_eq!(
+            verify_private_cache_dir_stat(uid, false, uid, 0o700),
+            Ok(())
+        );
+    }
 }
