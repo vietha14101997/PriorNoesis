@@ -2381,3 +2381,392 @@ fn l3_ds09_all_features_unsupported_adapter_docstring_honesty() {
     assert!(!sl.completeness.exhaustive_repository_source_search);
     assert!(sl.completeness.empty_is_not_proof_of_source_absence);
 }
+
+#[test]
+fn l3_succ_cand01_non_adapter_direct_identity_retention_controls() {
+    use jev_locate::{locate_unverified_external, HarvestBudgets, LocateError, LocatePolicy};
+
+    let caps = GraphViewCapabilities {
+        node_by_id: CapabilitySupport::Supported,
+        file_enumeration: CapabilitySupport::Supported,
+        short_name_lookup: CapabilitySupport::Supported,
+        prefix_lookup: CapabilitySupport::Supported,
+        ast_fp_prefilter: CapabilitySupport::Unsupported,
+        unresolved_items: CapabilitySupport::Unsupported,
+        communities: CapabilitySupport::Unsupported,
+        source_revision: CapabilitySupport::Unsupported,
+    };
+    let node_a = GraphNodeRef {
+        id: NodeId(0),
+        file_id: FileId(0),
+        canonical_key: "src/alpha.py::fn_a#function".to_string(),
+        name: "fn_a".to_string(),
+        kind: "function".to_string(),
+        start_line: 1,
+        end_line: 2,
+    };
+    let node_a2 = GraphNodeRef {
+        id: NodeId(1),
+        file_id: FileId(0),
+        canonical_key: "src/alpha.py::fn_a2#function".to_string(),
+        name: "fn_a2".to_string(),
+        kind: "function".to_string(),
+        start_line: 3,
+        end_line: 4,
+    };
+    let node_b = GraphNodeRef {
+        id: NodeId(2),
+        file_id: FileId(1),
+        canonical_key: "src/beta.py::fn_b#function".to_string(),
+        name: "fn_b".to_string(),
+        kind: "function".to_string(),
+        start_line: 1,
+        end_line: 2,
+    };
+    let view = MockExternalView {
+        gen_id: "ext-cand01".to_string(),
+        files: vec!["src/alpha.py".to_string(), "src/beta.py".to_string()],
+        nodes: vec![node_a, node_a2, node_b],
+        search_hits: Vec::new(),
+        caps,
+    };
+    let handle = HarvestViewHandle::for_unverified_external_view(&view).unwrap();
+    let l3_pol = HarvestL3Policy::default();
+    let loc_pol = LocatePolicy::default();
+
+    // A: 2 distinct FilePath with max_unique_files_considered=1 -> fail closed
+    let req_a = HarvestRequest {
+        file_paths: vec!["src/alpha.py".to_string(), "src/beta.py".to_string()],
+        budgets: HarvestBudgets {
+            max_unique_files_considered: 1,
+            wide_limit: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_unverified_external_harvest(&handle, &req_a, &l3_pol).unwrap_err(),
+        HarvestError::BudgetExceeded {
+            resource: "max_unique_files_considered",
+            actual: 2,
+            limit: 1,
+        }
+    );
+    assert!(matches!(
+        locate_unverified_external(&handle, &req_a, &loc_pol, None).unwrap_err(),
+        LocateError::Harvest(HarvestError::BudgetExceeded {
+            resource: "max_unique_files_considered",
+            actual: 2,
+            limit: 1,
+        })
+    ));
+
+    // B: 2 distinct CanonicalKey in different files with cap=1 -> fail closed
+    let req_b = HarvestRequest {
+        canonical_keys: vec![
+            "src/alpha.py::fn_a#function".to_string(),
+            "src/beta.py::fn_b#function".to_string(),
+        ],
+        budgets: HarvestBudgets {
+            max_unique_files_considered: 1,
+            wide_limit: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_unverified_external_harvest(&handle, &req_b, &l3_pol).unwrap_err(),
+        HarvestError::BudgetExceeded {
+            resource: "max_unique_files_considered",
+            actual: 2,
+            limit: 1,
+        }
+    );
+
+    // C: Mixed CanonicalKey + FilePath in different files with cap=1 -> fail closed
+    let req_c = HarvestRequest {
+        canonical_keys: vec!["src/alpha.py::fn_a#function".to_string()],
+        file_paths: vec!["src/beta.py".to_string()],
+        budgets: HarvestBudgets {
+            max_unique_files_considered: 1,
+            wide_limit: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_unverified_external_harvest(&handle, &req_c, &l3_pol).unwrap_err(),
+        HarvestError::BudgetExceeded {
+            resource: "max_unique_files_considered",
+            actual: 2,
+            limit: 1,
+        }
+    );
+
+    // D: Multiple direct requests resolving to SAME file under cap=1 -> clean deduplication
+    let req_d = HarvestRequest {
+        canonical_keys: vec![
+            "src/alpha.py::fn_a#function".to_string(),
+            "src/alpha.py::fn_a2#function".to_string(),
+        ],
+        file_paths: vec!["src/alpha.py".to_string()],
+        budgets: HarvestBudgets {
+            max_unique_files_considered: 1,
+            wide_limit: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sl_d = locate_unverified_external(&handle, &req_d, &loc_pol, None).unwrap();
+    assert_eq!(sl_d.diagnostics.requested_pinned_identities, 3);
+    assert_eq!(sl_d.diagnostics.resolved_pinned_identities, 1);
+    assert_eq!(sl_d.diagnostics.retained_pinned_identities, 1);
+    assert_eq!(sl_d.diagnostics.missing_absent_or_shadowed, 0);
+    assert_eq!(sl_d.diagnostics.missing_out_of_scope, 0);
+    assert_eq!(sl_d.shortlist.len(), 1);
+    assert_eq!(sl_d.shortlist[0].rel_path, "src/alpha.py");
+
+    // E: cap=0 with resolved pin -> BudgetExceeded(1 > 0); cap=0 with missing pin only -> Ok(0)
+    let req_e_hit = HarvestRequest {
+        file_paths: vec!["src/alpha.py".to_string()],
+        budgets: HarvestBudgets {
+            max_unique_files_considered: 0,
+            wide_limit: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_unverified_external_harvest(&handle, &req_e_hit, &l3_pol).unwrap_err(),
+        HarvestError::BudgetExceeded {
+            resource: "max_unique_files_considered",
+            actual: 1,
+            limit: 0,
+        }
+    );
+    let req_e_miss = HarvestRequest {
+        file_paths: vec!["src/missing.py".to_string()],
+        budgets: HarvestBudgets {
+            max_unique_files_considered: 0,
+            wide_limit: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sl_e_miss = locate_unverified_external(&handle, &req_e_miss, &loc_pol, None).unwrap();
+    assert_eq!(sl_e_miss.shortlist.len(), 0);
+    assert_eq!(sl_e_miss.diagnostics.requested_pinned_identities, 1);
+    assert_eq!(sl_e_miss.diagnostics.resolved_pinned_identities, 0);
+    assert_eq!(sl_e_miss.diagnostics.missing_absent_or_shadowed, 1);
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l3_succ_cand01_verified_session_direct_identity_retention_controls() {
+    use jev_locate::{
+        evaluate_freshness_and_open, harvest_from_session, harvest_verified_from_session,
+        locate_from_session, FreshnessPolicy, HarvestBudgets, LocateError, LocatePolicy,
+        OpenViewMode,
+    };
+    use tempfile::TempDir;
+
+    for open_mode in [OpenViewMode::Owned, OpenViewMode::Mmap] {
+        let repo = TempDir::new().unwrap();
+        let graphs = TempDir::new().unwrap();
+        session_harness::init_git_repo(repo.path());
+        session_harness::write_files(
+            repo.path(),
+            &[
+                ("src/in/keep.py", "def fn_a():\n    return 1\n\ndef fn_a2():\n    return 2\n"),
+                ("src/in/beta.py", "def fn_b():\n    return 3\n"),
+                ("src/in/deleted.py", "def gone():\n    return 4\n"),
+                ("src/out/other.py", "def outside():\n    return 5\n"),
+            ],
+        );
+        session_harness::commit_all(repo.path(), "base");
+        session_harness::publish_snapshot(repo.path(), graphs.path(), 1);
+        std::fs::remove_file(repo.path().join("src/in/deleted.py")).unwrap();
+
+        let sess = evaluate_freshness_and_open(
+            repo.path(),
+            graphs.path(),
+            &FreshnessPolicy {
+                open_mode,
+                ..FreshnessPolicy::default()
+            },
+        );
+        let l3_pol = HarvestL3Policy::default();
+        let loc_pol = LocatePolicy {
+            shortlist: ShortlistPolicy {
+                min_shortlist: 4,
+                max_shortlist: 10,
+                context_byte_budget: 4096,
+                max_symbols_per_shortlist_candidate: 8,
+            },
+            ..LocatePolicy::default()
+        };
+
+        // A & G: Two distinct in-scope FilePaths with max_unique_files_considered=1 -> BudgetExceeded; L2 harvest_from_session remains unchanged
+        let req_a = HarvestRequest {
+            file_paths: vec!["src/in/keep.py".to_string(), "src/in/beta.py".to_string()],
+            budgets: HarvestBudgets {
+                max_unique_files_considered: 1,
+                wide_limit: 8,
+                ..HarvestBudgets::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            harvest_verified_from_session(&sess, &req_a, &l3_pol)
+                .err()
+                .unwrap(),
+            HarvestError::BudgetExceeded {
+                resource: "max_unique_files_considered",
+                actual: 2,
+                limit: 1,
+            }
+        );
+        assert!(matches!(
+            locate_from_session(&sess, &req_a, &loc_pol, None).unwrap_err(),
+            LocateError::Harvest(HarvestError::BudgetExceeded {
+                resource: "max_unique_files_considered",
+                actual: 2,
+                limit: 1,
+            })
+        ));
+        let l2_kept = harvest_from_session(&sess, &req_a).unwrap();
+        assert_eq!(l2_kept.candidates.len(), 1);
+
+        // B: Two distinct CanonicalKeys in different files with cap=1 -> fail closed
+        let req_b = HarvestRequest {
+            canonical_keys: vec![
+                "src/in/keep.py::fn_a#function".to_string(),
+                "src/in/beta.py::fn_b#function".to_string(),
+            ],
+            budgets: HarvestBudgets {
+                max_unique_files_considered: 1,
+                wide_limit: 8,
+                ..HarvestBudgets::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            harvest_verified_from_session(&sess, &req_b, &l3_pol)
+                .err()
+                .unwrap(),
+            HarvestError::BudgetExceeded {
+                resource: "max_unique_files_considered",
+                actual: 2,
+                limit: 1,
+            }
+        ));
+
+        // C: Mixed CanonicalKey + FilePath resolving to different files with cap=1 -> fail closed
+        let req_c = HarvestRequest {
+            canonical_keys: vec!["src/in/keep.py::fn_a#function".to_string()],
+            file_paths: vec!["src/in/beta.py".to_string()],
+            budgets: HarvestBudgets {
+                max_unique_files_considered: 1,
+                wide_limit: 8,
+                ..HarvestBudgets::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            locate_from_session(&sess, &req_c, &loc_pol, None).unwrap_err(),
+            LocateError::Harvest(HarvestError::BudgetExceeded {
+                resource: "max_unique_files_considered",
+                actual: 2,
+                limit: 1,
+            })
+        ));
+
+        // D: Multiple direct requests resolving to SAME file under cap=1 -> valid dedup + request vs resolved distinct counts
+        let req_d = HarvestRequest {
+            canonical_keys: vec![
+                "src/in/keep.py::fn_a#function".to_string(),
+                "src/in/keep.py::fn_a2#function".to_string(),
+            ],
+            file_paths: vec!["src/in/keep.py".to_string()],
+            budgets: HarvestBudgets {
+                max_unique_files_considered: 1,
+                wide_limit: 8,
+                ..HarvestBudgets::default()
+            },
+            ..Default::default()
+        };
+        let sl_d = locate_from_session(&sess, &req_d, &loc_pol, None).unwrap();
+        assert_eq!(sl_d.diagnostics.requested_pinned_identities, 3);
+        assert_eq!(sl_d.diagnostics.resolved_pinned_identities, 1);
+        assert_eq!(sl_d.diagnostics.retained_pinned_identities, 1);
+        assert_eq!(sl_d.diagnostics.missing_absent_or_shadowed, 0);
+        assert_eq!(sl_d.diagnostics.missing_out_of_scope, 0);
+        assert_eq!(sl_d.shortlist.len(), 1);
+        assert_eq!(sl_d.shortlist[0].rel_path, "src/in/keep.py");
+
+        // F: Missing + out-of-scope + deleted-shadowed + 1 valid in-scope under cap=1 -> Ok with exact accounting
+        let req_f = HarvestRequest {
+            scope_prefix: Some("src/in/".to_string()),
+            file_paths: vec![
+                "src/in/keep.py".to_string(),
+                "src/in/absent.py".to_string(),
+                "src/out/other.py".to_string(),
+                "src/in/deleted.py".to_string(),
+            ],
+            budgets: HarvestBudgets {
+                max_unique_files_considered: 1,
+                wide_limit: 8,
+                ..HarvestBudgets::default()
+            },
+            ..Default::default()
+        };
+        let sl_f = locate_from_session(&sess, &req_f, &loc_pol, None).unwrap();
+        assert_eq!(sl_f.diagnostics.requested_pinned_identities, 4);
+        assert_eq!(sl_f.diagnostics.resolved_pinned_identities, 1);
+        assert_eq!(sl_f.diagnostics.retained_pinned_identities, 1);
+        assert_eq!(sl_f.diagnostics.missing_absent_or_shadowed, 2);
+        assert_eq!(sl_f.diagnostics.missing_out_of_scope, 1);
+        assert!(!sl_f.diagnostics.trivially_short_circuited);
+        assert_eq!(sl_f.shortlist.len(), 1);
+        assert_eq!(sl_f.shortlist[0].rel_path, "src/in/keep.py");
+
+        // E & G: cap=0 with resolved pin fails closed; sufficient unique cap still enforces wide_limit/shortlist/context pinned errors
+        let req_e = HarvestRequest {
+            file_paths: vec!["src/in/keep.py".to_string()],
+            budgets: HarvestBudgets {
+                max_unique_files_considered: 0,
+                wide_limit: 4,
+                ..HarvestBudgets::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            harvest_verified_from_session(&sess, &req_e, &l3_pol)
+                .err()
+                .unwrap(),
+            HarvestError::BudgetExceeded {
+                resource: "max_unique_files_considered",
+                actual: 1,
+                limit: 0,
+            }
+        );
+        let req_g_wide = HarvestRequest {
+            file_paths: vec!["src/in/keep.py".to_string(), "src/in/beta.py".to_string()],
+            budgets: HarvestBudgets {
+                max_unique_files_considered: 8,
+                wide_limit: 1,
+                ..HarvestBudgets::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            harvest_verified_from_session(&sess, &req_g_wide, &l3_pol)
+                .err()
+                .unwrap(),
+            HarvestError::PinnedIdentityExceedsWideLimit {
+                resolved: 2,
+                wide_limit: 1,
+            }
+        );
+    }
+}

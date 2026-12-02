@@ -3862,3 +3862,324 @@ fn l3_ds_adapter_all_features_unsupported_adapter_docstring_honesty() {
     assert_eq!(r.hits.len(), 1);
     assert_eq!(r.hits[0].rel_path, "src/Ring.java");
 }
+
+#[test]
+fn l3_succ_cand02_docstring_pending_buffer_simultaneous_accounting_controls() {
+    let hdr = CsrHeaderMetadata {
+        generation_id: 25,
+        git_oid_len: 0,
+        git_head_oid: [0u8; 32],
+        dirty_sig: [0u8; 16],
+        built_at_unix: 1_700_000_000,
+    };
+
+    // A: Single file exact 233B hit charge exceeds limit=232
+    let ir_single = make_doc_ir_with_files(&[(
+        "src/alpha.py",
+        "rotate_keys",
+        Some("Uses mirendol token."),
+    )]);
+    let mat_a = materialize_base(&ir_single, hdr, None, "", "cand02-a");
+    let q_mir = vec!["mirendol".to_string()];
+    assert_eq!(
+        mat_a.owned.search_stored_docstrings(
+            &q_mir,
+            None,
+            &DocstringSearchLimits {
+                max_intermediate_retained_bytes: 232,
+                ..DocstringSearchLimits::default()
+            }
+        ),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_intermediate_retained_bytes",
+            actual: 233,
+            limit: 232,
+        })
+    );
+    let ok_a = mat_a
+        .owned
+        .search_stored_docstrings(
+            &q_mir,
+            None,
+            &DocstringSearchLimits {
+                max_intermediate_retained_bytes: 233,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("exact 233 boundary");
+    assert_eq!(ok_a.hits.len(), 1);
+    assert_eq!(ok_a.estimated_returned_bytes, 233);
+
+    // B & D: Existing heap (233B src/alpha.py) + pending worse second hit (233B src/gamma.py) = 466B
+    let ir_worse = make_doc_ir_with_files(&[
+        ("src/alpha.py", "rotate_keys", Some("Uses mirendol token.")),
+        ("src/gamma.py", "rotate_keys", Some("Also uses mirendol token.")),
+    ]);
+    let mat_b = materialize_base(&ir_worse, hdr, None, "", "cand02-b");
+    for view in [&mat_b.owned as &dyn GraphIndexView, &mat_b.mmap as &dyn GraphIndexView] {
+        for bad_lim in [300usize, 465usize] {
+            assert_eq!(
+                view.search_stored_docstrings(
+                    &q_mir,
+                    None,
+                    &DocstringSearchLimits {
+                        max_file_candidates: 1,
+                        max_intermediate_retained_bytes: bad_lim,
+                        ..DocstringSearchLimits::default()
+                    }
+                ),
+                Err(DocstringSearchError::BudgetExceeded {
+                    resource: "max_intermediate_retained_bytes",
+                    actual: 466,
+                    limit: bad_lim,
+                })
+            );
+        }
+        let ok_b = view
+            .search_stored_docstrings(
+                &q_mir,
+                None,
+                &DocstringSearchLimits {
+                    max_file_candidates: 1,
+                    max_intermediate_retained_bytes: 466,
+                    ..DocstringSearchLimits::default()
+                },
+            )
+            .expect("exact 466 boundary");
+        assert_eq!(ok_b.hits.len(), 1);
+        assert_eq!(ok_b.hits[0].rel_path, "src/alpha.py");
+        assert_eq!(ok_b.estimated_returned_bytes, 233);
+        assert_eq!(ok_b.matching_files_observed, 2);
+        assert_eq!(ok_b.truncated_file_candidates, 1);
+    }
+
+    // C & D: Existing heap (233B src/alpha.py, 1 term) + pending better replacement (255B src/gamma.py, 2 terms) = 488B
+    let ir_replace = make_doc_ir_with_files(&[
+        ("src/alpha.py", "rotate_keys", Some("Uses mirendol once.")),
+        ("src/gamma.py", "rotate_keys", Some("Uses mirendol and quasar.")),
+    ]);
+    let mat_c = materialize_base(&ir_replace, hdr, None, "", "cand02-c");
+    let q_both = vec!["mirendol".to_string(), "quasar".to_string()];
+    for view in [&mat_c.owned as &dyn GraphIndexView, &mat_c.mmap as &dyn GraphIndexView] {
+        for bad_lim in [300usize, 487usize] {
+            assert_eq!(
+                view.search_stored_docstrings(
+                    &q_both,
+                    None,
+                    &DocstringSearchLimits {
+                        max_file_candidates: 1,
+                        max_intermediate_retained_bytes: bad_lim,
+                        ..DocstringSearchLimits::default()
+                    }
+                ),
+                Err(DocstringSearchError::BudgetExceeded {
+                    resource: "max_intermediate_retained_bytes",
+                    actual: 488,
+                    limit: bad_lim,
+                })
+            );
+        }
+        let ok_c = view
+            .search_stored_docstrings(
+                &q_both,
+                None,
+                &DocstringSearchLimits {
+                    max_file_candidates: 1,
+                    max_intermediate_retained_bytes: 488,
+                    ..DocstringSearchLimits::default()
+                },
+            )
+            .expect("exact 488 replacement boundary");
+        assert_eq!(ok_c.hits.len(), 1);
+        assert_eq!(ok_c.hits[0].rel_path, "src/gamma.py");
+        assert_eq!(ok_c.estimated_returned_bytes, 255);
+        assert_eq!(ok_c.truncated_file_candidates, 1);
+    }
+
+    // E: Multiple matched symbols (fn_a, fn_b -> 87B each) + duplicate query terms -> 96 + 12 + 24 + 87 + 87 = 306B
+    let ir_multi = {
+        let mut ir = make_doc_ir_with_files(&[("src/alpha.py", "fn_a", Some("Uses mirendol in a."))]);
+        let mut fn_b = make_ir_node(
+            "src/alpha.py::fn_b#function",
+            "src/alpha.py",
+            "src.alpha",
+            None,
+            "fn_b",
+            "function",
+            11,
+            20,
+            NodeIdentityKind::Symbol,
+            false,
+            None,
+        );
+        fn_b.docstring = Some("Uses mirendol in b.".to_string());
+        ir.nodes.insert("src/alpha.py::fn_b#function".to_string(), fn_b);
+        ir
+    };
+    let mat_e = materialize_base(&ir_multi, hdr, None, "", "cand02-e");
+    let q_dup = vec!["mirendol".to_string(), "MIRENDOL".to_string()];
+    assert_eq!(
+        mat_e.owned.search_stored_docstrings(
+            &q_dup,
+            None,
+            &DocstringSearchLimits {
+                max_intermediate_retained_bytes: 305,
+                ..DocstringSearchLimits::default()
+            }
+        ),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_intermediate_retained_bytes",
+            actual: 306,
+            limit: 305,
+        })
+    );
+    let ok_e = mat_e
+        .owned
+        .search_stored_docstrings(
+            &q_dup,
+            None,
+            &DocstringSearchLimits {
+                max_intermediate_retained_bytes: 306,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("exact 306 multi-sym");
+    assert_eq!(ok_e.hits[0].matched_terms, vec!["mirendol"]);
+    assert_eq!(ok_e.hits[0].matched_symbols.len(), 2);
+    assert_eq!(ok_e.estimated_returned_bytes, 306);
+
+    // F: max_matched_symbols_per_file == 0 -> 96 + 12 + 24 + 0 = 132B
+    let ir_g = make_doc_ir_with_files(&[("src/gamma.py", "rotate_keys", Some("Uses mirendol."))]);
+    let mat_f = materialize_base(&ir_g, hdr, None, "", "cand02-f");
+    assert_eq!(
+        mat_f.owned.search_stored_docstrings(
+            &q_mir,
+            None,
+            &DocstringSearchLimits {
+                max_matched_symbols_per_file: 0,
+                max_intermediate_retained_bytes: 131,
+                ..DocstringSearchLimits::default()
+            }
+        ),
+        Err(DocstringSearchError::BudgetExceeded {
+            resource: "max_intermediate_retained_bytes",
+            actual: 132,
+            limit: 131,
+        })
+    );
+    let ok_f = mat_f
+        .owned
+        .search_stored_docstrings(
+            &q_mir,
+            None,
+            &DocstringSearchLimits {
+                max_matched_symbols_per_file: 0,
+                max_intermediate_retained_bytes: 132,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("exact 132 zero-sym");
+    assert!(ok_f.hits[0].matched_symbols.is_empty());
+    assert_eq!(ok_f.estimated_returned_bytes, 132);
+
+    // G & H: Unshadowed Base + Delta merged accounting (Shadowed base file incurs 0B; Delta 233B + unshadowed Base 233B = 466B)
+    let ir_base = make_doc_ir_with_files(&[
+        ("src/base1.py", "rotate_keys", Some("Uses mirendol in base.")),
+        ("src/delta.py", "rotate_keys", Some("Shadowed base mirendol.")),
+    ]);
+    let mat_g = materialize_base(&ir_base, hdr, None, "", "cand02-g-base");
+    let delta_only_shadow = build_doc_ir_with_empty_delta_for_shadow();
+    let delta_hit_ir = make_doc_ir_with_files(&[(
+        "src/delta.py",
+        "rotate_keys",
+        Some("Dirty delta mirendol."),
+    )]);
+    let shadowed = BTreeSet::from(["src/delta.py".to_string()]);
+    let view_owned = BasePlusDeltaView::from_owned_base(
+        mat_g.owned,
+        build_synthetic_owned_delta(&delta_hit_ir),
+        shadowed.clone(),
+        BTreeSet::new(),
+        "01".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("owned b+d");
+    let view_mmap = BasePlusDeltaView::from_mmap_base(
+        mat_g.mmap,
+        build_synthetic_owned_delta(&delta_hit_ir),
+        shadowed.clone(),
+        BTreeSet::new(),
+        "01".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("mmap b+d");
+    let _ = delta_only_shadow;
+
+    for bdv in [&view_owned as &dyn GraphIndexView, &view_mmap as &dyn GraphIndexView] {
+        assert_eq!(
+            bdv.search_stored_docstrings(
+                &q_mir,
+                None,
+                &DocstringSearchLimits {
+                    max_file_candidates: 1,
+                    max_intermediate_retained_bytes: 465,
+                    ..DocstringSearchLimits::default()
+                }
+            ),
+            Err(DocstringSearchError::BudgetExceeded {
+                resource: "max_intermediate_retained_bytes",
+                actual: 466,
+                limit: 465,
+            })
+        );
+        let ok_g = bdv
+            .search_stored_docstrings(
+                &q_mir,
+                None,
+                &DocstringSearchLimits {
+                    max_file_candidates: 1,
+                    max_intermediate_retained_bytes: 466,
+                    ..DocstringSearchLimits::default()
+                },
+            )
+            .expect("exact 466 merged");
+        assert_eq!(ok_g.hits.len(), 1);
+        assert_eq!(ok_g.hits[0].rel_path, "src/base1.py");
+        assert_eq!(ok_g.hits[0].partition, DocstringPartition::Base);
+        assert_eq!(ok_g.matching_files_observed, 2);
+        assert_eq!(ok_g.truncated_file_candidates, 1);
+    }
+
+    // Shadowed base file alone (without matching delta content) consumes 0B pending bytes when replaced by non-matching delta
+    let mat_shadow = materialize_base(&ir_base, hdr, None, "", "cand02-g-sh");
+    let delta_non_match = make_doc_ir_with_files(&[("src/delta.py", "rotate_keys", Some("Unrelated text."))]);
+    let view_sh = BasePlusDeltaView::from_owned_base(
+        mat_shadow.owned,
+        build_synthetic_owned_delta(&delta_non_match),
+        shadowed,
+        BTreeSet::new(),
+        "02".repeat(16),
+        1,
+        RESOLUTION_PROFILE_ID_V1,
+    )
+    .expect("shadow view");
+    let ok_sh = view_sh
+        .search_stored_docstrings(
+            &q_mir,
+            None,
+            &DocstringSearchLimits {
+                max_file_candidates: 1,
+                max_intermediate_retained_bytes: 233,
+                ..DocstringSearchLimits::default()
+            },
+        )
+        .expect("shadowed base excluded before pending charge");
+    assert_eq!(ok_sh.hits.len(), 1);
+    assert_eq!(ok_sh.hits[0].rel_path, "src/base1.py");
+}
+
+fn build_doc_ir_with_empty_delta_for_shadow() -> GraphIr {
+    build_graph_ir(vec![], vec![], vec![])
+}

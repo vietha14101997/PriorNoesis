@@ -3209,6 +3209,71 @@ pub(crate) fn archived_search_terms_partitioned_single_base(
     })
 }
 
+#[derive(Clone, Copy)]
+struct PendingBorrowedSymbol<'a> {
+    node_id: NodeId,
+    canonical_key: &'a str,
+    name: &'a str,
+    kind: &'a str,
+    start_line: u32,
+    end_line: u32,
+}
+
+fn borrowed_symbol_kind(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some((rel_path, rest)) = trimmed.split_once("::") else {
+        return "unknown";
+    };
+    if rel_path.is_empty()
+        || rel_path.chars().any(char::is_control)
+        || rest.contains("::")
+    {
+        return "unknown";
+    }
+    let mut hash_parts = rest.split('#');
+    let Some(sym_part) = hash_parts.next() else {
+        return "unknown";
+    };
+    let Some(kind) = hash_parts.next() else {
+        return "unknown";
+    };
+    let sig_hash_opt = hash_parts.next();
+    if hash_parts.next().is_some()
+        || sym_part.is_empty()
+        || kind.is_empty()
+        || sym_part.chars().any(char::is_whitespace)
+        || kind.chars().any(char::is_whitespace)
+    {
+        return "unknown";
+    }
+    if let Some(sh) = sig_hash_opt {
+        if sh.is_empty() || sh.chars().any(char::is_whitespace) {
+            return "unknown";
+        }
+    }
+    if !sym_part.split('.').all(|seg| !seg.is_empty()) {
+        return "unknown";
+    }
+    kind
+}
+
+fn pending_docstring_hit_bytes(
+    rel_path: &str,
+    matched_term_indices: &BTreeSet<usize>,
+    query_terms: &[String],
+    matched_symbols: &[PendingBorrowedSymbol<'_>],
+) -> usize {
+    let term_bytes: usize = matched_term_indices
+        .iter()
+        .map(|&idx| 16 + query_terms[idx].len())
+        .sum();
+    let sym_bytes: usize = matched_symbols
+        .iter()
+        .map(|s| 48 + s.canonical_key.len() + s.name.len() + s.kind.len())
+        .sum();
+    96 + rel_path.len() + term_bytes + sym_bytes
+}
+
 #[derive(Clone, Eq, PartialEq)]
 struct BoundedDocstringHit {
     hit: DocstringSearchHit,
@@ -3236,7 +3301,7 @@ impl PartialOrd for BoundedDocstringHit {
 
 pub(crate) struct DocstringScanState {
     limits: DocstringSearchLimits,
-    query_terms: BTreeSet<String>,
+    query_terms: Vec<String>,
     nodes_inspected: usize,
     non_empty_docstrings_inspected: usize,
     docstring_bytes_inspected: usize,
@@ -3253,7 +3318,7 @@ impl DocstringScanState {
     pub(crate) fn new(limits: DocstringSearchLimits, query_terms: BTreeSet<String>) -> Self {
         Self {
             limits,
-            query_terms,
+            query_terms: query_terms.into_iter().collect(),
             nodes_inspected: 0,
             non_empty_docstrings_inspected: 0,
             docstring_bytes_inspected: 0,
@@ -3271,48 +3336,108 @@ impl DocstringScanState {
         self.stopped_by_scan_limit.is_some()
     }
 
-    fn admit_file_hit(&mut self, hit: DocstringSearchHit) -> Result<(), DocstringSearchError> {
+    fn is_better_than_worst(
+        worst: &BoundedDocstringHit,
+        matched_term_count: usize,
+        matched_node_count: usize,
+        rel_path: &str,
+    ) -> bool {
+        worst
+            .hit
+            .matched_term_count
+            .cmp(&matched_term_count)
+            .then_with(|| worst.hit.matched_node_count.cmp(&matched_node_count))
+            .then_with(|| rel_path.cmp(&worst.hit.rel_path))
+            == std::cmp::Ordering::Less
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_borrowed_file_hit(
+        &mut self,
+        file_id: FileId,
+        rel_path: &str,
+        partition: DocstringPartition,
+        matched_term_indices: &BTreeSet<usize>,
+        matched_node_count: usize,
+        matched_symbols: &mut [PendingBorrowedSymbol<'_>],
+    ) -> Result<(), DocstringSearchError> {
+        // RC-L3-CAND-02: compute borrowed pending hit charge and enforce simultaneous retention
+        // alongside existing heap contents BEFORE any eviction check or owned materialization.
+        let pending_bytes = pending_docstring_hit_bytes(
+            rel_path,
+            matched_term_indices,
+            &self.query_terms,
+            matched_symbols,
+        );
+        let simultaneous = self.retained_bytes.saturating_add(pending_bytes);
+        if simultaneous > self.limits.max_intermediate_retained_bytes {
+            return Err(DocstringSearchError::BudgetExceeded {
+                resource: "max_intermediate_retained_bytes",
+                actual: simultaneous,
+                limit: self.limits.max_intermediate_retained_bytes,
+            });
+        }
+
         self.matching_files_observed += 1;
-        let bytes = docstring_hit_estimated_bytes(&hit);
-        let item = BoundedDocstringHit { hit, bytes };
         let cap = self.limits.max_file_candidates;
         if cap == 0 {
             return Ok(());
         }
-        if self.heap.len() < cap {
-            let next = self.retained_bytes.saturating_add(item.bytes);
-            if next > self.limits.max_intermediate_retained_bytes {
-                return Err(DocstringSearchError::BudgetExceeded {
-                    resource: "max_intermediate_retained_bytes",
-                    actual: next,
-                    limit: self.limits.max_intermediate_retained_bytes,
-                });
-            }
-            self.retained_bytes = next;
-            self.heap.push(item);
+
+        let need_replace = if self.heap.len() < cap {
+            false
         } else if let Some(worst) = self.heap.peek() {
-            // Item is strictly better than `worst` when it sorts LESS in worst-first heap order
-            // (higher matched_term_count / matched_node_count / lexicographically smaller rel_path).
-            if item < *worst {
-                let next = self
-                    .retained_bytes
-                    .saturating_sub(worst.bytes)
-                    .saturating_add(item.bytes);
-                if next > self.limits.max_intermediate_retained_bytes {
-                    return Err(DocstringSearchError::BudgetExceeded {
-                        resource: "max_intermediate_retained_bytes",
-                        actual: next,
-                        limit: self.limits.max_intermediate_retained_bytes,
-                    });
-                }
-                let popped = self.heap.pop().expect("non-empty heap");
-                self.retained_bytes = self
-                    .retained_bytes
-                    .saturating_sub(popped.bytes)
-                    .saturating_add(item.bytes);
-                self.heap.push(item);
+            if !Self::is_better_than_worst(
+                worst,
+                matched_term_indices.len(),
+                matched_node_count,
+                rel_path,
+            ) {
+                return Ok(());
             }
+            true
+        } else {
+            return Ok(());
+        };
+
+        matched_symbols.sort_by(|a, b| a.canonical_key.cmp(b.canonical_key));
+        let owned_symbols = matched_symbols
+            .iter()
+            .map(|s| DocstringMatchedSymbol {
+                node_id: s.node_id,
+                canonical_key: s.canonical_key.to_string(),
+                name: s.name.to_string(),
+                kind: s.kind.to_string(),
+                start_line: s.start_line,
+                end_line: s.end_line,
+            })
+            .collect();
+        let owned_terms = matched_term_indices
+            .iter()
+            .map(|&idx| self.query_terms[idx].clone())
+            .collect();
+        let hit = DocstringSearchHit {
+            file_id,
+            rel_path: rel_path.to_string(),
+            partition,
+            matched_term_count: matched_term_indices.len(),
+            matched_node_count,
+            matched_terms: owned_terms,
+            matched_symbols: owned_symbols,
+        };
+        let bytes = docstring_hit_estimated_bytes(&hit);
+        debug_assert_eq!(bytes, pending_bytes);
+
+        if need_replace {
+            let popped = self.heap.pop().expect("non-empty heap");
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(popped.bytes)
+                .saturating_add(bytes);
+        } else {
+            self.retained_bytes = self.retained_bytes.saturating_add(bytes);
         }
+        self.heap.push(BoundedDocstringHit { hit, bytes });
         Ok(())
     }
 
@@ -3354,9 +3479,9 @@ impl DocstringScanState {
 
             let ns = f.node_range.0.to_native();
             let ne = f.node_range.1.to_native();
-            let mut file_matched_terms: BTreeSet<String> = BTreeSet::new();
+            let mut file_matched_term_indices: BTreeSet<usize> = BTreeSet::new();
             let mut file_matched_nodes = 0usize;
-            let mut file_matched_symbols: Vec<DocstringMatchedSymbol> = Vec::new();
+            let mut file_matched_symbols: Vec<PendingBorrowedSymbol<'_>> = Vec::new();
 
             for nid in ns..ne {
                 if self.nodes_inspected >= self.limits.max_nodes_inspected {
@@ -3390,13 +3515,16 @@ impl DocstringScanState {
                 self.non_empty_docstrings_inspected += 1;
                 self.docstring_bytes_inspected = next_total_bytes;
 
-                let mut node_terms: BTreeSet<String> = BTreeSet::new();
+                let mut node_term_indices: BTreeSet<usize> = BTreeSet::new();
+                let query_terms_slice = &self.query_terms;
                 let (_, per_node_tok_trunc) = tokenize_field_streaming(
                     doc_slice,
                     self.limits.max_tokens_per_node_docstring,
                     |tok| {
-                        if let Some(qt) = self.query_terms.get(tok) {
-                            node_terms.insert(qt.clone());
+                        if let Ok(idx) =
+                            query_terms_slice.binary_search_by(|qt| qt.as_str().cmp(tok))
+                        {
+                            node_term_indices.insert(idx);
                         }
                     },
                 );
@@ -3411,16 +3539,14 @@ impl DocstringScanState {
                         .get_or_insert(DocstringLimitHit::MaxTokensPerNodeDocstring);
                 }
 
-                if !node_terms.is_empty() {
+                if !node_term_indices.is_empty() {
                     if self.raw_matches_observed >= self.limits.max_raw_matches {
                         self.stopped_by_scan_limit = Some(DocstringLimitHit::MaxRawMatches);
                         break;
                     }
                     self.raw_matches_observed += 1;
                     file_matched_nodes += 1;
-                    for t in node_terms {
-                        file_matched_terms.insert(t);
-                    }
+                    file_matched_term_indices.extend(node_term_indices);
                     if file_matched_symbols.len() < self.limits.max_matched_symbols_per_file {
                         let ck = archived_arena_str(
                             archived,
@@ -3432,13 +3558,11 @@ impl DocstringScanState {
                             n.label_off.to_native(),
                             n.label_len.to_native(),
                         );
-                        let kind = SymbolKey::from_canonical_string(ck)
-                            .map(|s| s.kind)
-                            .unwrap_or_else(|| "unknown".to_string());
-                        file_matched_symbols.push(DocstringMatchedSymbol {
+                        let kind = borrowed_symbol_kind(ck);
+                        file_matched_symbols.push(PendingBorrowedSymbol {
                             node_id: NodeId(encode_id(nid)),
-                            canonical_key: ck.to_string(),
-                            name: name.to_string(),
+                            canonical_key: ck,
+                            name,
                             kind,
                             start_line: n.start_line.to_native(),
                             end_line: n.end_line.to_native(),
@@ -3448,17 +3572,14 @@ impl DocstringScanState {
             }
 
             if file_matched_nodes > 0 {
-                file_matched_symbols.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
-                let hit = DocstringSearchHit {
-                    file_id: FileId(encode_id(fid as u32)),
-                    rel_path: rel_path.to_string(),
+                self.admit_borrowed_file_hit(
+                    FileId(encode_id(fid as u32)),
+                    rel_path,
                     partition,
-                    matched_term_count: file_matched_terms.len(),
-                    matched_node_count: file_matched_nodes,
-                    matched_terms: file_matched_terms.into_iter().collect(),
-                    matched_symbols: file_matched_symbols,
-                };
-                self.admit_file_hit(hit)?;
+                    &file_matched_term_indices,
+                    file_matched_nodes,
+                    &mut file_matched_symbols,
+                )?;
             }
 
             if self.stopped() {

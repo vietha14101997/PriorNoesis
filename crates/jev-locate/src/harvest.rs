@@ -1616,6 +1616,16 @@ fn execute_l3_stage1_harvest(
             }
 
             if self.by_file.len() >= self.budgets.max_unique_files_considered {
+                if matches!(
+                    channel,
+                    HarvestChannel::CanonicalKey | HarvestChannel::FilePath
+                ) {
+                    return Err(HarvestError::BudgetExceeded {
+                        resource: "max_unique_files_considered",
+                        actual: self.by_file.len().saturating_add(1),
+                        limit: self.budgets.max_unique_files_considered,
+                    });
+                }
                 self.upstream_channel_saturated = true;
                 return Ok(());
             }
@@ -1705,6 +1715,7 @@ fn execute_l3_stage1_harvest(
     };
 
     let requested_pinned_identities = canonical_keys.len() + file_paths.len();
+    let mut distinct_resolved_pinned_files: BTreeSet<String> = BTreeSet::new();
     let mut missing_absent_or_shadowed = 0usize;
     let mut missing_out_of_scope = 0usize;
 
@@ -1724,6 +1735,7 @@ fn execute_l3_stage1_harvest(
                 missing_absent_or_shadowed += 1;
             } else {
                 ck_raw += 1;
+                distinct_resolved_pinned_files.insert(rp.clone());
                 collector.record_hit(
                     rp,
                     Some(n.file_id),
@@ -1754,6 +1766,7 @@ fn execute_l3_stage1_harvest(
             missing_absent_or_shadowed += 1;
         } else if exists {
             fp_raw += 1;
+            distinct_resolved_pinned_files.insert(fp.clone());
             let sym = view.representative_symbol_in_file(fp);
             collector.record_hit(fp.clone(), fid, HarvestChannel::FilePath, sym, None, None, None)?;
         } else {
@@ -1972,6 +1985,13 @@ fn execute_l3_stage1_harvest(
         }
     }
     let resolved_pinned_identities = pinned.len();
+    if resolved_pinned_identities < distinct_resolved_pinned_files.len() {
+        return Err(HarvestError::BudgetExceeded {
+            resource: "max_unique_files_considered",
+            actual: distinct_resolved_pinned_files.len(),
+            limit: budgets.max_unique_files_considered,
+        });
+    }
     if resolved_pinned_identities > budgets.wide_limit {
         return Err(HarvestError::PinnedIdentityExceedsWideLimit {
             resolved: resolved_pinned_identities,
