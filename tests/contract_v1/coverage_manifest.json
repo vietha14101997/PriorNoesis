@@ -751,9 +751,13 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted: New L6 controls (V41/V45) + inherited V39 + source-level (jev-core/src/git.rs, jev-graph/src/scanner.rs, jev-locate/src/freshness.rs). External cache eliminates .git/info/exclude mutation while preserving clean status.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a1_47_linked_worktree_arbitrary_folder_isolates_outer_cache_and_clean_status",
+        "l6_a1_47_nested_worktree_and_subrepo_excluded_across_scan_and_dirty_routes",
+        "l5_stage0_session_binds_canonical_root_cross_repo_cwd_blocked"
+      ]
     },
     {
       "idx": 48,
@@ -765,9 +769,15 @@
       "uses_mock": false,
       "v2_strategy": "rust_unit",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted (L6-DEC-04 Option B): New L6 controls (V43) + source-level (jev-graph/{lib,csr,mmap_view,delta_view}.rs, jev-locate/src/impact.rs, jev-cli/src/locate_cmd.rs). Rationale preserved only on canonical_key+ast_fp+live-buffer match; no dirty-comment semantic extraction.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a3_48_dirty_existing_file_retains_community_with_provenance_and_exposes_new_symbol",
+        "l6_a3_48_stage3_and_view_return_bounded_same_community_peers_excluding_other_clusters",
+        "l6_a3_48_dirty_rationale_requires_live_buffer_content_not_ast_fp_alone",
+        "l6_a3_48_shadowed_and_deleted_file_edges_never_surface_as_current_peers_or_rationale",
+        "l6_a3_48_peer_query_respects_hard_bounds_scope_typed_status_and_inspected_count"
+      ]
     },
     {
       "idx": 49,
@@ -779,9 +789,14 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "Approved intentional divergence (L6-DEC-01 Option A + Option C + R02, not literal v1.3.3 parity): New L6 controls (V42) + inherited (V37/V39) + compile-fail/source evidence (V20/V40, jev-client/src/lib.rs, jev-cli/src/locate_cmd.rs). Preserves L3/L5 deterministic shortlist on FallbackRefusal (no file_role choice or 0.32 cutoff) with ValidationMode::Strict, |locate_strict_qid_v2 cache namespace, and secret/unknown-QID scrubbing.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_shortlist",
+        "l6_a2_49_loopback_valid_applied_reranks_and_records_metrics",
+        "l5c_cli_locate_compact_and_full_preserves_l3_c2_no_032_cutoff",
+        "l5_unverified_synthetic_isolated_from_live_transport"
+      ]
     },
     {
       "idx": 50,
@@ -793,9 +808,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted: New L6 control (V42) + inherited V39 + source-level (jev-cli/src/locate_cmd.rs). Missing JEV_API_KEY_FILE degrades single-turn to Stage-2 deterministic shortlist (exit 0, KEY_MISSING warning, 0 HTTP/budget writes); native Stage-2 replaces Python disk_fallback_only.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a2_50_missing_key_without_no_jev_degrades_single_turn_nontrivial_candidates",
+        "l5_judge_verified_tracks_logical_vs_http_attempts_and_deadline_fallback"
+      ]
     },
     {
       "idx": 51,
@@ -807,9 +825,15 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted: New L6 control (V42) + inherited (V38/V39) + compile/source evidence (V18 offline build, jev-client/src/lib.rs, jev-cli/src/locate_cmd.rs). Repo .jevpolicy.json offline blocks HTTP policy-before-cache and degrades single-turn with POLICY_BLOCKED warning.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_control",
+        "l5_offline_build_locate_and_expand_succeed_with_zero_network",
+        "l5_offline_build_locate_writes_zero_budget_rows_to_state_sqlite",
+        "l5_locate_offline_mode_zero_network_zero_state_budget_writes",
+        "l5_session_and_policy_revalidated_before_transmission"
+      ]
     },
     {
       "idx": 52,
@@ -821,9 +845,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "Check IBC-01/08; approved structural equivalence (L6-DEC-05): New L6 control (V42) + source-level (native compiled jev-graph with zero runtime graphify/python3/uv/pip probes). Standalone Graphify retirement deferred to separate post-parity Owner decision.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a2_52_trap_path_without_python_uv_pip_graphify_spawns_zero_external_probes"
+      ]
     },
     {
       "idx": 53,
@@ -835,9 +861,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted (L6-DEC-02 Option A): New L6 controls (V41/V45) + inherited V37 + source-level (jev-cli/src/locate_cmd.rs, jev-core/src/paths.rs). Default on-demand CSR build writes exclusively to external JEV_CACHE_DIR with zero repo or .git/info/exclude footprint.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a1_53_default_locate_builds_external_cache_with_zero_repo_footprint",
+        "l5c_cli_locate_expand_all_sections_zero_repo_footprint_and_home_temp"
+      ]
     },
     {
       "idx": 54,
@@ -849,9 +878,12 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "Approved intentional divergence (L6-DEC-02 + L6-DEC-02B Option A, not literal v1.3.3 parity): New L6 controls (V42) + source-level (jev-cli/src/locate_cmd.rs). Default on-demand build exits 0 (orthogonal to --offline/--no-jev); unavailable/unbuildable native graph fails closed exit 12 (GRAPH_UNAVAILABLE/GRAPH_BUILD_FAILED) distinct from hard negatives instead of exit-0 disk_fallback_only; legacy --graph flag omitted.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives",
+        "l6_a2_offline_no_jev_flags_do_not_block_local_default_graph_build"
+      ]
     },
     {
       "idx": 55,
@@ -863,9 +895,11 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "Check IBC-01/08",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "Check IBC-01/08; approved intentional divergence (L6-DEC-02): New L6 controls (V41/V45) + source-level (jev-core/src/paths.rs, jev-cli/src/locate_cmd.rs). Preflight blocks in-repo JEV_CACHE_DIR/DBs exit 12 IN_REPO_CACHE_BLOCKED with 0 FS writes and leaves legacy repo/graphify-out/graph.json untouched; legacy --graph in-repo read-only mode omitted.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a1_55_legacy_in_repo_graphify_untouched_and_in_repo_existing_dbs_blocked_exit_12"
+      ]
     },
     {
       "idx": 56,
@@ -877,9 +911,14 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "Check IBC-06 (directories)",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "Check IBC-06 (directories): New L6 controls (V41/V45/V46) + inherited V37 + source-level (jev-core/src/paths.rs, jev-cli/src/locate_cmd.rs). Workspace==$HOME or ancestor of cache falls back to owner-private 0700 temp cache; symlink/wrong-owner/wrong-mode/in-repo temp rejected fail-closed exit 12 INSECURE_CACHE_DIR.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a1_56_home_and_workspace_ancestor_with_empty_cache_env_uses_owner_private_temp",
+        "l6_a1_56_neg_symlink_mode_owner_and_tmpdir_in_repo_rejected_fail_closed",
+        "locate_cmd::tests::l6_a1_56_private_cache_stat_rejects_wrong_owner_wrong_mode_and_symlink",
+        "l5c_cli_locate_expand_all_sections_zero_repo_footprint_and_home_temp"
+      ]
     },
     {
       "idx": 57,
@@ -891,9 +930,24 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted with approved divergence / prospective V37 amendment (L6-DEC-03): New L6 controls (V44) + inherited (V37 amended expiry, V38, V39) + source-level (jev-cli/src/locate_cmd.rs, jev-locate/src/freshness.rs, jev-locate/src/impact.rs). Default-on Memory, --detail impact, 7 zero-network/zero-build Expand sections, fail-closed STALE_RESULT (--allow-stale historical with 0 receipts), hard-expiration RESULT_EXPIRED exit 12 ALWAYS even with --allow-stale, and non-overridable CORRUPT_ARTIFACT.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a4_57_default_compact_never_hides_memory_shows_impact_counts_and_respects_no_memory",
+        "l6_a4_57_detail_impact_full_and_all_7_expand_sections_zero_network_zero_build",
+        "l6_a4_57_expired_ttl_returns_result_expired_always_even_with_allow_stale",
+        "l6_a4_57_legacy_l5_artifact_decodes_cleanly_with_explicit_missing_l6_field_marker",
+        "l6_a4_57_memory_unavailable_preserves_valid_ranking_and_impact_results",
+        "l5c_cli_expand_ttl_86400_expired_future_nan_and_corrupt_rejected",
+        "l5c_cli_expand_detects_dirty_branch_head_gen_drift_and_never_calls_jev",
+        "l5c_cli_expand_allow_stale_non_current_only_zero_delivery_receipts",
+        "l5c_cli_full_256bit_result_id_and_ambiguous_prefix_rejected",
+        "l5c_cli_artifact_2mib_precheck_and_256_row_eviction_and_cache_degrade",
+        "l5_full_result_identity_binds_repo_dirty_generation_schema_ttl_payload",
+        "l5_locate_degrades_gracefully_on_wal_recovery_required_or_busy",
+        "l5_locate_pipeline_consumes_live_wal_memory_readonly_with_l4_guards",
+        "l5_offline_build_consumes_live_wal_memory_readonly"
+      ]
     },
     {
       "idx": 58,
@@ -905,9 +959,14 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted: New L6 controls (V44/V46) + inherited V37 + source-level (jev-cli/src/locate_cmd.rs write_flush_and_maybe_commit). Write/flush failure exits 13 (TransientError) with 0 memory_seen_deliveries rows; --no-memory records 0 rows; intact Compact/Full stdout commits receipts after flush.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a4_58_compact_text_locate_broken_pipe_vs_intact_receipt_delivery",
+        "locate_cmd::tests::l6_a4_58_59_write_flush_and_maybe_commit_success_invokes_commit",
+        "locate_cmd::tests::l6_a4_58_59_write_flush_and_maybe_commit_flush_failure_skips_commit",
+        "l5c_cli_delivery_tracking_locate_success_vs_write_and_flush_failures"
+      ]
     },
     {
       "idx": 59,
@@ -919,9 +978,15 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-locate + jev-graph",
-      "intentional_note": "",
-      "status": "deferred_phase_3",
-      "v2_rust_tests": []
+      "intentional_note": "L6-A accepted: New L6 controls (V44/V46) + inherited V37 + source-level (jev-cli/src/locate_cmd.rs cmd_expand + write_flush_and_maybe_commit). Receipt commit gated on is_current && section in {Memory,Full} strictly after write+flush; broken pipe/flush failure exits 13 and --allow-stale historical expand record 0 receipts.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "l6_a4_59_text_expand_broken_pipe_vs_allow_stale_and_intact_memory_receipt",
+        "locate_cmd::tests::l6_a4_58_59_write_flush_and_maybe_commit_success_invokes_commit",
+        "locate_cmd::tests::l6_a4_58_59_write_flush_and_maybe_commit_flush_failure_skips_commit",
+        "l5c_cli_delivery_tracking_expand_success_vs_write_and_flush_failures",
+        "l5c_cli_expand_allow_stale_non_current_only_zero_delivery_receipts"
+      ]
     },
     {
       "idx": 60,
@@ -1251,8 +1316,8 @@
     }
   ],
   "status_summary": {
-    "passed": 60,
+    "passed": 73,
     "deferred_phase_4": 6,
-    "deferred_phase_3": 13
+    "deferred_phase_3": 0
   }
 }
