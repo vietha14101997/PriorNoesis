@@ -254,6 +254,27 @@ impl Drop for SealedLocateDispatchGuard {
     }
 }
 
+/// Read-only verification that an active `SealedLocateMetadataRequest` dispatch guard on this thread
+/// authorizes `req` for `canonical_root` (`RC-L5-CAND-02`). No external setter exists.
+pub fn verify_active_sealed_locate_dispatch(
+    canonical_root: &Path,
+    req: &DecisionRequest,
+) -> Result<(), JudgmentError> {
+    let digest = compute_sealed_request_digest(req)?;
+    let is_sealed = ACTIVE_SEALED_LOCATE_DISPATCH.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|(r, d)| r == canonical_root && d == &digest)
+    });
+    if !is_sealed {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only requires active SealedLocateMetadataRequest"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn contains_unauthorized_abs_path(val: &str, canonical_root: &Path) -> bool {
     let root_s = canonical_root.to_string_lossy();
     if root_s.len() > 1 && val.contains(&*root_s) {
@@ -338,12 +359,25 @@ fn validate_locate_metadata_request_strict(
     }
     if req.data_classes.as_slice() != ["locate_candidate_metadata_only"] {
         return Err(JudgmentError::PolicyBlocked(
-            "Locate metadata payload requires exact data_classes=['locate_candidate_metadata_only']".to_string(),
+            "Locate metadata payload requires exact data_classes=['locate_candidate_metadata_only']"
+                .to_string(),
         ));
+    }
+    if let Some(ref m) = req.model {
+        if m.len() > HARD_MAX_JUDGE_MODEL_BYTES {
+            return Err(JudgmentError::PolicyBlocked(
+                "Locate metadata model exceeds HARD_MAX_JUDGE_MODEL_BYTES".to_string(),
+            ));
+        }
     }
     if req.questions.is_empty() || req.questions.len() > HARD_MAX_JUDGE_CANDIDATES {
         return Err(JudgmentError::PolicyBlocked(
             "Locate metadata payload question count out of bounds".to_string(),
+        ));
+    }
+    if json_serialized_len(req) > HARD_MAX_JUDGE_REQUEST_BYTES {
+        return Err(JudgmentError::PolicyBlocked(
+            "Locate metadata payload exceeds HARD_MAX_JUDGE_REQUEST_BYTES".to_string(),
         ));
     }
     let Some(state_obj) = req.state.as_object() else {
@@ -351,6 +385,11 @@ fn validate_locate_metadata_request_strict(
             "Locate metadata state must be a JSON object".to_string(),
         ));
     };
+    if json_serialized_len(&req.state) > HARD_MAX_JUDGE_STATE_BYTES {
+        return Err(JudgmentError::PolicyBlocked(
+            "Locate metadata state exceeds HARD_MAX_JUDGE_STATE_BYTES".to_string(),
+        ));
+    }
     let expected_state_keys: BTreeSet<&str> = [
         "authority_notice",
         "view_generation_id",
@@ -377,6 +416,11 @@ fn validate_locate_metadata_request_strict(
             "Locate metadata view_generation_id must be a string".to_string(),
         ));
     };
+    if vgen.is_empty() || vgen.len() > HARD_MAX_JUDGE_VIEW_GEN_BYTES {
+        return Err(JudgmentError::PolicyBlocked(
+            "Locate metadata view_generation_id length out of bounds".to_string(),
+        ));
+    }
     if contains_unauthorized_abs_path(vgen, canonical_root) {
         return Err(JudgmentError::PolicyBlocked(
             "Locate metadata view_generation_id leaked unauthorized absolute path".to_string(),
@@ -387,6 +431,11 @@ fn validate_locate_metadata_request_strict(
             "Locate metadata query_text_untrusted must be a string".to_string(),
         ));
     };
+    if query_s.len() > HARD_MAX_JUDGE_QUERY_BYTES {
+        return Err(JudgmentError::PolicyBlocked(
+            "Locate metadata query_text_untrusted exceeds HARD_MAX_JUDGE_QUERY_BYTES".to_string(),
+        ));
+    }
     if contains_unauthorized_abs_path(query_s, canonical_root) {
         return Err(JudgmentError::PolicyBlocked(
             "Locate metadata query_text_untrusted leaked unauthorized absolute path".to_string(),
@@ -397,13 +446,23 @@ fn validate_locate_metadata_request_strict(
             "Locate metadata candidates must be a JSON object".to_string(),
         ));
     };
-    let q_keys: BTreeSet<&str> = req.questions.keys().map(String::as_str).collect();
-    let c_keys: BTreeSet<&str> = cands_obj.keys().map(String::as_str).collect();
-    if q_keys != c_keys {
+    let expected_ids: BTreeSet<String> = (0..cands_obj.len()).map(|i| format!("c{i:02}")).collect();
+    let c_keys: BTreeSet<String> = cands_obj.keys().cloned().collect();
+    let q_keys: BTreeSet<String> = req.questions.keys().cloned().collect();
+    if c_keys != expected_ids || q_keys != c_keys {
         return Err(JudgmentError::PolicyBlocked(
-            "Locate metadata candidates and questions keys must match bijectively".to_string(),
+            "Locate metadata candidates and questions keys must match c00..cNN bijectively"
+                .to_string(),
         ));
     }
+    let required_cand_keys: [&str; 6] = [
+        "rel_path",
+        "source",
+        "rank_tier",
+        "partition_local_rank",
+        "channels",
+        "matched_symbols",
+    ];
     let allowed_cand_keys: BTreeSet<&str> = [
         "rel_path",
         "source",
@@ -415,15 +474,44 @@ fn validate_locate_metadata_request_strict(
     ]
     .into_iter()
     .collect();
+    let allowed_channels: BTreeSet<&str> = [
+        "canonical_key",
+        "file_path",
+        "short_name_exact",
+        "short_name_prefix",
+        "path_prefix",
+        "lexical_search_delta",
+        "lexical_search_base",
+        "stored_docstring_delta",
+        "stored_docstring_base",
+    ]
+    .into_iter()
+    .collect();
     let allowed_sym_keys: BTreeSet<&str> = ["name", "kind", "start_line", "end_line"]
         .into_iter()
         .collect();
+    let expected_question_keys: BTreeSet<&str> = ["type", "instructions", "criteria"]
+        .into_iter()
+        .collect();
+
     for (qid, cand_val) in cands_obj {
         let Some(cobj) = cand_val.as_object() else {
             return Err(JudgmentError::PolicyBlocked(format!(
                 "Locate candidate {qid} must be an object"
             )));
         };
+        if json_serialized_len(cand_val) > HARD_MAX_CANDIDATE_META_BYTES {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} exceeds HARD_MAX_CANDIDATE_META_BYTES"
+            )));
+        }
+        for rk in required_cand_keys {
+            if !cobj.contains_key(rk) {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Locate candidate {qid} missing required field '{rk}'"
+                )));
+            }
+        }
         for k in cobj.keys() {
             if !allowed_cand_keys.contains(k.as_str()) {
                 return Err(JudgmentError::PolicyBlocked(format!(
@@ -433,7 +521,7 @@ fn validate_locate_metadata_request_strict(
         }
         let Some(rp) = cobj.get("rel_path").and_then(Value::as_str) else {
             return Err(JudgmentError::PolicyBlocked(format!(
-                "Locate candidate {qid} missing rel_path"
+                "Locate candidate {qid} rel_path must be string"
             )));
         };
         if !is_safe_repo_rel_path(rp, canonical_root) {
@@ -441,11 +529,71 @@ fn validate_locate_metadata_request_strict(
                 "Locate candidate {qid} contains unsafe/absolute path '{rp}'"
             )));
         }
+        let Some(src) = cobj.get("source").and_then(Value::as_str) else {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} source must be string"
+            )));
+        };
+        if !matches!(src, "base_snapshot" | "dirty_delta") {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} unauthorized source '{src}'"
+            )));
+        }
+        if !cobj
+            .get("rank_tier")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n <= 7)
+        {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} invalid rank_tier"
+            )));
+        }
+        let plr = cobj.get("partition_local_rank").unwrap();
+        if !(plr.is_null() || plr.as_u64().is_some()) {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} invalid partition_local_rank"
+            )));
+        }
+        if let Some(doc_cnt) = cobj.get("docstring_matched_term_count") {
+            if doc_cnt.as_u64().is_none() {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Locate candidate {qid} invalid docstring_matched_term_count"
+                )));
+            }
+        }
+        let Some(chans) = cobj.get("channels").and_then(Value::as_array) else {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} channels must be an array"
+            )));
+        };
+        if chans.is_empty() || chans.len() > 10 {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} channels length out of bounds"
+            )));
+        }
+        let mut seen_ch = BTreeSet::new();
+        for ch in chans {
+            let Some(cs) = ch.as_str() else {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Locate candidate {qid} channel entry must be string"
+                )));
+            };
+            if !allowed_channels.contains(cs) || !seen_ch.insert(cs) {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Locate candidate {qid} invalid or duplicate channel '{cs}'"
+                )));
+            }
+        }
         let Some(syms) = cobj.get("matched_symbols").and_then(Value::as_array) else {
             return Err(JudgmentError::PolicyBlocked(format!(
                 "Locate candidate {qid} missing matched_symbols array"
             )));
         };
+        if syms.len() > HARD_MAX_JUDGE_SYMBOLS_PER_CAND {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate candidate {qid} matched_symbols exceeds bound"
+            )));
+        }
         for sym in syms {
             let Some(sobj) = sym.as_object() else {
                 return Err(JudgmentError::PolicyBlocked(format!(
@@ -464,11 +612,31 @@ fn validate_locate_metadata_request_strict(
                         "Locate candidate {qid} symbol '{sfield}' must be string"
                     )));
                 };
+                if sval.is_empty() || sval.len() > HARD_MAX_JUDGE_SYMBOL_FIELD_BYTES {
+                    return Err(JudgmentError::PolicyBlocked(format!(
+                        "Locate candidate {qid} symbol '{sfield}' length out of bounds"
+                    )));
+                }
                 if contains_unauthorized_abs_path(sval, canonical_root) {
                     return Err(JudgmentError::PolicyBlocked(format!(
                         "Locate candidate {qid} symbol '{sfield}' leaked unauthorized absolute path"
                     )));
                 }
+            }
+            let Some(sline) = sobj.get("start_line").and_then(Value::as_u64) else {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Locate candidate {qid} symbol start_line must be u64"
+                )));
+            };
+            let Some(eline) = sobj.get("end_line").and_then(Value::as_u64) else {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Locate candidate {qid} symbol end_line must be u64"
+                )));
+            };
+            if sline == 0 || eline < sline {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Locate candidate {qid} invalid symbol line range ({sline}..={eline})"
+                )));
             }
         }
         let Some(qval) = req.questions.get(qid).and_then(Value::as_object) else {
@@ -476,9 +644,38 @@ fn validate_locate_metadata_request_strict(
                 "Locate question {qid} missing object"
             )));
         };
+        let qk: BTreeSet<&str> = qval.keys().map(String::as_str).collect();
+        if qk != expected_question_keys {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate question {qid} contains unauthorized or missing fields"
+            )));
+        }
         if qval.get("type").and_then(Value::as_str) != Some("score") {
             return Err(JudgmentError::PolicyBlocked(format!(
                 "Locate question {qid} must use score primitive"
+            )));
+        }
+        let expected_inst = format!(
+            "Rate how likely the candidate metadata for {qid} {SCORE_INSTRUCTIONS_SUFFIX}"
+        );
+        if qval.get("instructions").and_then(Value::as_str) != Some(expected_inst.as_str()) {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate question {qid} instructions deviate from frozen template"
+            )));
+        }
+        let Some(crit) = qval.get("criteria").and_then(Value::as_array) else {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate question {qid} criteria must be an array"
+            )));
+        };
+        if crit.len() != SCORE_CRITERIA.len()
+            || !crit
+                .iter()
+                .zip(SCORE_CRITERIA.iter())
+                .all(|(got, exp)| got.as_str() == Some(*exp))
+        {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Locate question {qid} criteria deviate from frozen rubric"
             )));
         }
     }

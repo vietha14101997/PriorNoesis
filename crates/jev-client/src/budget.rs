@@ -341,6 +341,23 @@ impl BudgetManager {
         Ok(())
     }
 
+    /// Release an `IN_FLIGHT` reservation ONLY when proved unsent strictly before
+    /// `HttpTransport::execute_with_limits` is invoked (`RC-L5-CAND-03`).
+    pub fn release_provably_unsent_in_flight(
+        state_db: &StateDb,
+        reservation_id: &str,
+    ) -> Result<bool, JudgmentError> {
+        let changed = state_db
+            .conn()
+            .execute(
+                "UPDATE jev_budget_reservations SET state = 'RELEASED', settled_at = ?2
+                 WHERE reservation_id = ?1 AND state = 'IN_FLIGHT'",
+                params![reservation_id, now_unix_secs()],
+            )
+            .map_err(|e| JudgmentError::TransientError(e.to_string()))?;
+        Ok(changed == 1)
+    }
+
     /// Idempotent settlement: `IN_FLIGHT | UNKNOWN -> SETTLED`, updating `jev_budget_ledger` at most once.
     pub fn settle(
         state_db: &mut StateDb,

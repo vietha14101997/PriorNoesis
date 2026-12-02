@@ -40,7 +40,8 @@ pub use harvest::{
     HARD_MAX_TOTAL_INPUT_BYTES, HARD_MAX_UNIQUE_FILES_CONSIDERED, HARD_MAX_WIDE_LIMIT,
 };
 pub use judge::{
-    build_metadata_only_decision_request, judge_unverified_synthetic, judge_verified, JudgeError,
+    build_metadata_only_decision_request, judge_unverified_synthetic, judge_verified,
+    verify_active_sealed_locate_dispatch, JudgeError,
     JudgedResultDto, JudgmentConfig, JudgmentDiagnostics, JudgmentPolicy, JudgmentStatus,
     PreparedDecisionRequest, ProductionLocateJevAdapter, SealedLocateMetadataRequest,
     UnverifiedSyntheticJudged, VerifiedJudged, VerifiedLocateSessionAuthority,

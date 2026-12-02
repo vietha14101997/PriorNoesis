@@ -171,6 +171,7 @@ struct LoadedKeyState {
 }
 
 type PreAttemptHook = Arc<dyn Fn(usize) -> Result<(), JudgmentError> + Send + Sync>;
+type LocateSealVerifier = Arc<dyn Fn(&Path, &DecisionRequest) -> Result<(), JudgmentError> + Send + Sync>;
 
 pub struct JevClient {
     key_state: Mutex<Option<LoadedKeyState>>,
@@ -186,6 +187,7 @@ pub struct JevClient {
     require_repo_identity: bool,
     strict_locate_budget_db: bool,
     pre_attempt_hook: Option<PreAttemptHook>,
+    locate_seal_verifier: Option<LocateSealVerifier>,
     last_metrics: Mutex<DecisionExecutionMetrics>,
 }
 
@@ -223,6 +225,7 @@ impl JevClient {
             require_repo_identity: false,
             strict_locate_budget_db: false,
             pre_attempt_hook: None,
+            locate_seal_verifier: None,
             last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
         })
     }
@@ -263,6 +266,7 @@ impl JevClient {
             require_repo_identity: false,
             strict_locate_budget_db: false,
             pre_attempt_hook: None,
+            locate_seal_verifier: None,
             last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
         }
     }
@@ -304,6 +308,13 @@ impl JevClient {
 
     pub fn with_pre_attempt_hook(mut self, hook: PreAttemptHook) -> Self {
         self.pre_attempt_hook = Some(hook);
+        self
+    }
+
+    /// Require callers passing `locate_candidate_metadata_only` to present an active
+    /// verified Locate dispatch seal matching `(canonical_repo_root, req)` (`RC-L5-CAND-02`).
+    pub fn with_locate_seal_verifier(mut self, verifier: LocateSealVerifier) -> Self {
+        self.locate_seal_verifier = Some(verifier);
         self
     }
 
@@ -648,11 +659,24 @@ impl JevClient {
 
         // 1. Policy-Before-Cache & Policy-Before-Key (`L5-RC04`)
         let policy_eval = self.evaluate_policy_for_request(req, enforce_repo_id)?;
-        if req
+        let is_locate_request = req
             .data_classes
             .iter()
-            .any(|c| c == "locate_candidate_metadata_only")
-        {
+            .any(|c| c == "locate_candidate_metadata_only");
+        if is_locate_request {
+            let verifier = self.locate_seal_verifier.as_ref().ok_or_else(|| {
+                JudgmentError::PolicyBlocked(
+                    "Outbound blocked: locate_candidate_metadata_only requires verified Locate dispatch seal"
+                        .to_string(),
+                )
+            })?;
+            if req.repo_paths.len() != 1 {
+                return Err(JudgmentError::PolicyBlocked(
+                    "Outbound blocked: locate_candidate_metadata_only requires single canonical repo path"
+                        .to_string(),
+                ));
+            }
+            verifier(&req.repo_paths[0], req)?;
             validate_locate_metadata_only_payload(req)?;
         }
 
@@ -733,15 +757,16 @@ impl JevClient {
 
         // 5. TypeSafe danger-zone headers
         let mut extra_headers = BTreeMap::new();
-        let long_ctx = req.long_context
-            || matches!(
-                std::env::var("JEV_LONG_CONTEXT")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true" | "yes"
-            );
+        let long_ctx = !is_locate_request
+            && (req.long_context
+                || matches!(
+                    std::env::var("JEV_LONG_CONTEXT")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "1" | "true" | "yes"
+                ));
         if provider.name == "typesafe" {
             if payload_has_images(&payload) {
                 extra_headers.insert("TypeSafe-Danger-Zone-Images".to_string(), "true".to_string());
@@ -776,9 +801,12 @@ impl JevClient {
             None
         };
 
+        let deadline_ms = self.clock.now_ms().saturating_add(self.aggregate_deadline_ms);
         let resp_res = self.execute_decide_attempts(
             req,
             enforce_repo_id,
+            is_locate_request,
+            deadline_ms,
             caller_hook,
             &api_key,
             &key_file,
@@ -815,6 +843,16 @@ impl JevClient {
         // 7. Request-aware fail-closed validation & per-question sanitization (P0-05)
         let sanitized =
             validate_and_sanitize_response(req, &resp_val, self.config.validation_mode)?;
+
+        // Final closed-deadline check AFTER validation & settlement BEFORE adoption/caching (`RC-L5-CAND-03`)
+        if self.clock.now_ms() >= deadline_ms {
+            metrics.deadline_exceeded = true;
+            self.record_metrics(&metrics);
+            return Err(JudgmentError::TransientError(
+                "Aggregate deadline reached before final response adoption".to_string(),
+            ));
+        }
+
         if sanitized.violations.is_empty() && self.config.use_cache {
             if let Some(ref cdb) = cache_db {
                 cache::store_cached_response(
@@ -888,6 +926,8 @@ impl JevClient {
         &self,
         req: &DecisionRequest,
         enforce_repo_id: bool,
+        is_locate_request: bool,
+        deadline_ms: u64,
         caller_hook: Option<&dyn Fn(usize) -> Result<(), JudgmentError>>,
         api_key: &SecretApiKey,
         key_file: &Path,
@@ -900,8 +940,6 @@ impl JevClient {
     ) -> Result<Value, JudgmentError> {
         let secret = api_key.expose();
         let est_nano = NanoUsd(self.config.estimated_request_nano_usd.max(1));
-        let start_ms = self.clock.now_ms();
-        let deadline_ms = start_ms.saturating_add(self.aggregate_deadline_ms);
         let url = provider.decide_url();
 
         for attempt in 0..=self.config.max_retries {
@@ -930,7 +968,7 @@ impl JevClient {
                 ));
             }
 
-            // 4. Ledger admission in RESERVED state only (not IN_FLIGHT until dispatch check passes)
+            // 4. Ledger admission + IN_FLIGHT transition strictly before final dispatch clock check
             let reservation = match (&self.config.budget_limits, state_db.as_deref_mut()) {
                 (Some(limits), Some(sdb)) => Some(BudgetManager::reserve(
                     sdb,
@@ -944,11 +982,32 @@ impl JevClient {
                 _ => None,
             };
 
-            // 5. Final closed-deadline check & timeout recalculation IMMEDIATELY before transport dispatch (`RC-L5-CAND-03`)
+            if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
+                if let Err(e) = BudgetManager::mark_in_flight(sdb, &tok.reservation_id) {
+                    if BudgetManager::release(sdb, &tok.reservation_id).is_err() {
+                        metrics.held_unknown_nano_usd =
+                            metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                        metrics.has_unknown_billing_holdback = true;
+                    }
+                    return Err(e);
+                }
+            }
+
+            // 5. Final closed-deadline check & timeout recalculation AFTER all ledger prep,
+            // strictly BEFORE constructing HttpRequest, mutating attempt/byte metrics, or dispatch (`RC-L5-CAND-03`)
             let dispatch_now_ms = self.clock.now_ms();
             if dispatch_now_ms >= deadline_ms {
                 if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
-                    let _ = BudgetManager::release(sdb, &tok.reservation_id);
+                    match BudgetManager::release_provably_unsent_in_flight(sdb, &tok.reservation_id)
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => {
+                            let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                            metrics.held_unknown_nano_usd =
+                                metrics.held_unknown_nano_usd.saturating_add(est_nano.0);
+                            metrics.has_unknown_billing_holdback = true;
+                        }
+                    }
                 }
                 metrics.deadline_exceeded = true;
                 return Err(JudgmentError::TransientError(
@@ -960,13 +1019,6 @@ impl JevClient {
                 .config
                 .timeout
                 .min(Duration::from_millis(remaining_ms.max(1)));
-
-            if let (Some(ref tok), Some(sdb)) = (&reservation, state_db.as_deref()) {
-                if let Err(e) = BudgetManager::mark_in_flight(sdb, &tok.reservation_id) {
-                    let _ = BudgetManager::release(sdb, &tok.reservation_id);
-                    return Err(e);
-                }
-            }
 
             metrics.http_attempts_executed += 1;
             if attempt > 0 {
@@ -1051,6 +1103,47 @@ impl JevClient {
                                             .to_string(),
                                     ));
                                 }
+                                if is_locate_request {
+                                    if let Some((act_in_tok, act_out_tok, act_nano)) =
+                                        extract_explicit_usage_cost_value(&parsed)
+                                    {
+                                        metrics.cumulative_input_tokens = metrics
+                                            .cumulative_input_tokens
+                                            .saturating_add(act_in_tok.max(0) as u64);
+                                        metrics.cumulative_output_tokens = metrics
+                                            .cumulative_output_tokens
+                                            .saturating_add(act_out_tok.max(0) as u64);
+                                        metrics.cumulative_cost_nano_usd = metrics
+                                            .cumulative_cost_nano_usd
+                                            .saturating_add(act_nano.0);
+                                        if let (Some(ref tok), Some(sdb)) =
+                                            (&reservation, state_db.as_deref_mut())
+                                        {
+                                            BudgetManager::settle(
+                                                sdb,
+                                                &tok.reservation_id,
+                                                1,
+                                                act_in_tok,
+                                                act_nano,
+                                            )?;
+                                        }
+                                    } else if let (Some(ref tok), Some(sdb)) =
+                                        (&reservation, state_db.as_deref())
+                                    {
+                                        let _ = BudgetManager::mark_unknown(sdb, &tok.reservation_id);
+                                        metrics.held_unknown_nano_usd = metrics
+                                            .held_unknown_nano_usd
+                                            .saturating_add(est_nano.0);
+                                        metrics.has_unknown_billing_holdback = true;
+                                    } else {
+                                        metrics.held_unknown_nano_usd = metrics
+                                            .held_unknown_nano_usd
+                                            .saturating_add(est_nano.0);
+                                        metrics.has_unknown_billing_holdback = true;
+                                    }
+                                    return Ok(parsed);
+                                }
+
                                 let (act_in_tok, act_out_tok, act_nano) =
                                     extract_usage_cost(&parsed, est_tokens, est_nano);
                                 metrics.cumulative_input_tokens = metrics
@@ -1386,6 +1479,10 @@ fn extract_usage_cost(
 
 fn extract_explicit_usage_cost(body: &[u8]) -> Option<(i64, i64, NanoUsd)> {
     let parsed = serde_json::from_slice::<Value>(body).ok()?;
+    extract_explicit_usage_cost_value(&parsed)
+}
+
+fn extract_explicit_usage_cost_value(parsed: &Value) -> Option<(i64, i64, NanoUsd)> {
     let usage = parsed.get("usage")?.as_object()?;
     let cost_usd = usage
         .get("cost")
@@ -1512,10 +1609,73 @@ fn value_contains_disallowed_abs_path(s: &str, repo_paths: &[PathBuf]) -> bool {
     false
 }
 
+const LOCATE_SCORE_CRITERIA: [&str; 5] = [
+    "No observable relevance between the candidate path or symbol metadata and the query",
+    "Weak or indirect lexical overlap in path or module naming with unclear functional fit",
+    "Plausible partial match involving related domain terms or neighboring subsystem naming",
+    "Strong match in path, symbol names, or multi-channel structural alignment with query intent",
+    "Direct exact target match where symbol names and module path clearly satisfy the query",
+];
+
+fn json_serialized_len(v: &impl Serialize) -> usize {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, v).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
 fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), JudgmentError> {
+    const HARD_MAX_CANDS: usize = 24;
+    const HARD_MAX_CAND_BYTES: usize = 1_024;
+    const HARD_MAX_SYMS: usize = 8;
+    const HARD_MAX_SYM_FIELD_BYTES: usize = 64;
+    const HARD_MAX_STATE_BYTES: usize = 24_000;
+    const HARD_MAX_REQ_BYTES: usize = 32_768;
+    const HARD_MAX_MODEL_BYTES: usize = 128;
+    const HARD_MAX_VIEW_GEN_BYTES: usize = 256;
+    const HARD_MAX_QUERY_BYTES: usize = 2_048;
+
     if req.assets.is_some() || req.long_context {
         return Err(JudgmentError::PolicyBlocked(
             "Outbound blocked: locate_candidate_metadata_only forbids assets or long_context"
+                .to_string(),
+        ));
+    }
+    if req.data_classes.as_slice() != ["locate_candidate_metadata_only"] {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only cannot mix or duplicate data_classes"
+                .to_string(),
+        ));
+    }
+    if let Some(ref m) = req.model {
+        if m.len() > HARD_MAX_MODEL_BYTES {
+            return Err(JudgmentError::PolicyBlocked(
+                "Outbound blocked: locate_candidate_metadata_only model exceeds 128 bytes"
+                    .to_string(),
+            ));
+        }
+    }
+    if req.questions.is_empty() || req.questions.len() > HARD_MAX_CANDS {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only question count out of bounds"
+                .to_string(),
+        ));
+    }
+    if json_serialized_len(req) > HARD_MAX_REQ_BYTES {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only request exceeds 32768 bytes"
                 .to_string(),
         ));
     }
@@ -1525,6 +1685,11 @@ fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), Ju
                 .to_string(),
         ));
     };
+    if json_serialized_len(&req.state) > HARD_MAX_STATE_BYTES {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only state exceeds 24000 bytes".to_string(),
+        ));
+    }
     let expected_state_keys: BTreeSet<&str> = [
         "authority_notice",
         "view_generation_id",
@@ -1547,17 +1712,33 @@ fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), Ju
             "Outbound blocked: locate_candidate_metadata_only missing untrusted notice".to_string(),
         ));
     }
-    for sfield in ["view_generation_id", "query_text_untrusted"] {
-        let Some(sv) = state_obj.get(sfield).and_then(Value::as_str) else {
-            return Err(JudgmentError::PolicyBlocked(format!(
-                "Outbound blocked: locate_candidate_metadata_only '{sfield}' must be string"
-            )));
-        };
-        if value_contains_disallowed_abs_path(sv, &req.repo_paths) {
-            return Err(JudgmentError::PolicyBlocked(format!(
-                "Outbound blocked: '{sfield}' leaked unauthorized filesystem path"
-            )));
-        }
+    let Some(vgen) = state_obj.get("view_generation_id").and_then(Value::as_str) else {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only 'view_generation_id' must be string"
+                .to_string(),
+        ));
+    };
+    if vgen.is_empty()
+        || vgen.len() > HARD_MAX_VIEW_GEN_BYTES
+        || value_contains_disallowed_abs_path(vgen, &req.repo_paths)
+    {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only invalid 'view_generation_id'"
+                .to_string(),
+        ));
+    }
+    let Some(qtxt) = state_obj.get("query_text_untrusted").and_then(Value::as_str) else {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only 'query_text_untrusted' must be string"
+                .to_string(),
+        ));
+    };
+    if qtxt.len() > HARD_MAX_QUERY_BYTES || value_contains_disallowed_abs_path(qtxt, &req.repo_paths)
+    {
+        return Err(JudgmentError::PolicyBlocked(
+            "Outbound blocked: locate_candidate_metadata_only invalid 'query_text_untrusted'"
+                .to_string(),
+        ));
     }
     let Some(cands_obj) = state_obj.get("candidates").and_then(Value::as_object) else {
         return Err(JudgmentError::PolicyBlocked(
@@ -1565,14 +1746,23 @@ fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), Ju
                 .to_string(),
         ));
     };
-    let q_keys: BTreeSet<&str> = req.questions.keys().map(String::as_str).collect();
-    let c_keys: BTreeSet<&str> = cands_obj.keys().map(String::as_str).collect();
-    if q_keys != c_keys {
+    let expected_ids: BTreeSet<String> = (0..cands_obj.len()).map(|i| format!("c{i:02}")).collect();
+    let q_keys: BTreeSet<String> = req.questions.keys().cloned().collect();
+    let c_keys: BTreeSet<String> = cands_obj.keys().cloned().collect();
+    if c_keys != expected_ids || q_keys != c_keys {
         return Err(JudgmentError::PolicyBlocked(
-            "Outbound blocked: locate_candidate_metadata_only candidate/question key mismatch"
+            "Outbound blocked: locate_candidate_metadata_only candidate/question c00..cNN mismatch"
                 .to_string(),
         ));
     }
+    let required_cand_keys: [&str; 6] = [
+        "rel_path",
+        "source",
+        "rank_tier",
+        "partition_local_rank",
+        "channels",
+        "matched_symbols",
+    ];
     let allowed_cand_keys: BTreeSet<&str> = [
         "rel_path",
         "source",
@@ -1584,15 +1774,42 @@ fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), Ju
     ]
     .into_iter()
     .collect();
+    let allowed_channels: BTreeSet<&str> = [
+        "canonical_key",
+        "file_path",
+        "short_name_exact",
+        "short_name_prefix",
+        "path_prefix",
+        "lexical_search_delta",
+        "lexical_search_base",
+        "stored_docstring_delta",
+        "stored_docstring_base",
+    ]
+    .into_iter()
+    .collect();
     let allowed_sym_keys: BTreeSet<&str> = ["name", "kind", "start_line", "end_line"]
         .into_iter()
         .collect();
+    let expected_q_keys: BTreeSet<&str> = ["type", "instructions", "criteria"].into_iter().collect();
+
     for (qid, cval) in cands_obj {
         let Some(cobj) = cval.as_object() else {
             return Err(JudgmentError::PolicyBlocked(format!(
                 "Outbound blocked: candidate {qid} must be object"
             )));
         };
+        if json_serialized_len(cval) > HARD_MAX_CAND_BYTES {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} exceeds 1024 bytes"
+            )));
+        }
+        for rk in required_cand_keys {
+            if !cobj.contains_key(rk) {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Outbound blocked: candidate {qid} missing required field '{rk}'"
+                )));
+            }
+        }
         for k in cobj.keys() {
             if !allowed_cand_keys.contains(k.as_str()) {
                 return Err(JudgmentError::PolicyBlocked(format!(
@@ -1615,11 +1832,71 @@ fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), Ju
                 "Outbound blocked: candidate {qid} unsafe/absolute rel_path '{rp}'"
             )));
         }
+        let Some(src) = cobj.get("source").and_then(Value::as_str) else {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} source must be string"
+            )));
+        };
+        if !matches!(src, "base_snapshot" | "dirty_delta") {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} unauthorized source '{src}'"
+            )));
+        }
+        if !cobj
+            .get("rank_tier")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n <= 7)
+        {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} invalid rank_tier"
+            )));
+        }
+        let plr = cobj.get("partition_local_rank").unwrap();
+        if !(plr.is_null() || plr.as_u64().is_some()) {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} invalid partition_local_rank"
+            )));
+        }
+        if let Some(doc_cnt) = cobj.get("docstring_matched_term_count") {
+            if doc_cnt.as_u64().is_none() {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Outbound blocked: candidate {qid} invalid docstring_matched_term_count"
+                )));
+            }
+        }
+        let Some(chans) = cobj.get("channels").and_then(Value::as_array) else {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} channels must be array"
+            )));
+        };
+        if chans.is_empty() || chans.len() > 10 {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} channels length out of bounds"
+            )));
+        }
+        let mut seen_ch = BTreeSet::new();
+        for ch in chans {
+            let Some(cs) = ch.as_str() else {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Outbound blocked: candidate {qid} channel entry must be string"
+                )));
+            };
+            if !allowed_channels.contains(cs) || !seen_ch.insert(cs) {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Outbound blocked: candidate {qid} unauthorized or duplicate channel '{cs}'"
+                )));
+            }
+        }
         let Some(syms) = cobj.get("matched_symbols").and_then(Value::as_array) else {
             return Err(JudgmentError::PolicyBlocked(format!(
                 "Outbound blocked: candidate {qid} missing matched_symbols"
             )));
         };
+        if syms.len() > HARD_MAX_SYMS {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: candidate {qid} matched_symbols exceeds 8"
+            )));
+        }
         for sym in syms {
             let Some(sobj) = sym.as_object() else {
                 return Err(JudgmentError::PolicyBlocked(format!(
@@ -1638,12 +1915,72 @@ fn validate_locate_metadata_only_payload(req: &DecisionRequest) -> Result<(), Ju
                         "Outbound blocked: candidate {qid} symbol field '{f}' must be string"
                     )));
                 };
+                if v.is_empty() || v.len() > HARD_MAX_SYM_FIELD_BYTES {
+                    return Err(JudgmentError::PolicyBlocked(format!(
+                        "Outbound blocked: candidate {qid} symbol field '{f}' length out of bounds"
+                    )));
+                }
                 if value_contains_disallowed_abs_path(v, &req.repo_paths) {
                     return Err(JudgmentError::PolicyBlocked(format!(
                         "Outbound blocked: candidate {qid} symbol '{f}' leaked absolute path"
                     )));
                 }
             }
+            let Some(sline) = sobj.get("start_line").and_then(Value::as_u64) else {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Outbound blocked: candidate {qid} symbol start_line must be u64"
+                )));
+            };
+            let Some(eline) = sobj.get("end_line").and_then(Value::as_u64) else {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Outbound blocked: candidate {qid} symbol end_line must be u64"
+                )));
+            };
+            if sline == 0 || eline < sline {
+                return Err(JudgmentError::PolicyBlocked(format!(
+                    "Outbound blocked: candidate {qid} invalid symbol line range ({sline}..={eline})"
+                )));
+            }
+        }
+
+        let Some(qval) = req.questions.get(qid).and_then(Value::as_object) else {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: question {qid} must be object"
+            )));
+        };
+        let qk: BTreeSet<&str> = qval.keys().map(String::as_str).collect();
+        if qk != expected_q_keys {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: question {qid} unauthorized or missing fields"
+            )));
+        }
+        if qval.get("type").and_then(Value::as_str) != Some("score") {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: question {qid} must use score primitive"
+            )));
+        }
+        let expected_inst = format!(
+            "Rate how likely the candidate metadata for {qid} addresses the technical search query."
+        );
+        if qval.get("instructions").and_then(Value::as_str) != Some(expected_inst.as_str()) {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: question {qid} instructions deviate from frozen Locate template"
+            )));
+        }
+        let Some(crit) = qval.get("criteria").and_then(Value::as_array) else {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: question {qid} criteria must be array"
+            )));
+        };
+        if crit.len() != LOCATE_SCORE_CRITERIA.len()
+            || !crit
+                .iter()
+                .zip(LOCATE_SCORE_CRITERIA.iter())
+                .all(|(got, exp)| got.as_str() == Some(*exp))
+        {
+            return Err(JudgmentError::PolicyBlocked(format!(
+                "Outbound blocked: question {qid} criteria deviate from frozen Locate rubric"
+            )));
         }
     }
     Ok(())

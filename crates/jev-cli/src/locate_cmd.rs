@@ -310,6 +310,9 @@ fn execute_judge_for_locate<'s>(
             .with_policy_file(policy_file.clone())
             .with_strict_locate_budget_db(true)
             .with_require_repo_identity(true)
+            .with_locate_seal_verifier(std::sync::Arc::new(|root, req| {
+                jev_locate::verify_active_sealed_locate_dispatch(root, req)
+            }))
             .with_aggregate_deadline_ms(jev_client::DEFAULT_LOCATE_AGGREGATE_DEADLINE_MS)?;
         if let Some(val) = validator {
             built = built.with_pre_attempt_hook(std::sync::Arc::new(move |_attempt| {

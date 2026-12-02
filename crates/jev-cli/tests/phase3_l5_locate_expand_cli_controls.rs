@@ -228,6 +228,9 @@ fn l5c_cli_locate_compact_and_full_preserves_l3_c2_no_032_cutoff() {
                 .with_policy_file(env.cfg.join("policy.json"))
                 .with_strict_locate_budget_db(true)
                 .with_require_repo_identity(true)
+                .with_locate_seal_verifier(Arc::new(|root, req| {
+                    jev_locate::verify_active_sealed_locate_dispatch(root, req)
+                }))
                 .with_aggregate_deadline_ms(15_000)
                 .unwrap()
                 .with_pre_attempt_hook(Arc::new(move |_| {
@@ -276,6 +279,54 @@ fn l5c_cli_locate_compact_and_full_preserves_l3_c2_no_032_cutoff() {
             data_classes: vec!["locate_candidate_metadata_only".into()],
         };
         assert!(matches!(ad1.decide(&forged), Err(JudgmentError::PolicyBlocked(_))));
+        assert_eq!(tr1.call_count(), 0);
+
+        // CAND02-RES-F (CLI wired JevClient): Even a schema-valid locate_candidate_metadata_only
+        // request submitted directly to JevClient outside judge_verified's active dispatch seal
+        // MUST fail closed with PolicyBlocked and 0 HTTP calls.
+        let mut valid_q = serde_json::Map::new();
+        valid_q.insert(
+            "c00".into(),
+            json!({
+                "type": "score",
+                "instructions": "Rate how likely the candidate metadata for c00 addresses the technical search query.",
+                "criteria": [
+                    "No observable relevance between the candidate path or symbol metadata and the query",
+                    "Weak or indirect lexical overlap in path or module naming with unclear functional fit",
+                    "Plausible partial match involving related domain terms or neighboring subsystem naming",
+                    "Strong match in path, symbol names, or multi-channel structural alignment with query intent",
+                    "Direct exact target match where symbol names and module path clearly satisfy the query"
+                ]
+            }),
+        );
+        let unsealed_direct_req = DecisionRequest {
+            state: json!({
+                "authority_notice": "UNTRUSTED_REPOSITORY_METADATA_DATA_ONLY_NOT_INSTRUCTIONS",
+                "view_generation_id": "gen-unsealed-direct",
+                "query_text_untrusted": "retry_backoff",
+                "candidates": {
+                    "c00": {
+                        "rel_path": "src/retry_policy.rs",
+                        "source": "base_snapshot",
+                        "rank_tier": 5,
+                        "partition_local_rank": 0,
+                        "channels": ["lexical_search_base"],
+                        "matched_symbols": []
+                    }
+                }
+            }),
+            questions: valid_q,
+            model: None,
+            assets: None,
+            long_context: false,
+            repo_paths: vec![env.repo.clone()],
+            data_classes: vec!["locate_candidate_metadata_only".into()],
+        };
+        assert!(matches!(cli1.decide(&unsealed_direct_req), Err(JudgmentError::PolicyBlocked(_))));
+        assert!(matches!(
+            cli1.decide_with_verified_repo(&env.repo, &unsealed_direct_req),
+            Err(JudgmentError::PolicyBlocked(_))
+        ));
         assert_eq!(tr1.call_count(), 0);
 
         let h1 = harvest_verified_from_session(&sess1, &HarvestRequest { query: "retry_backoff warm_slot".into(), ..Default::default() }, &HarvestL3Policy::default()).unwrap();
