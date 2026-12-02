@@ -304,11 +304,23 @@ fn execute_judge_for_locate<'s>(
         estimated_request_nano_usd: jev_client::DEFAULT_LOCATE_ESTIMATED_REQUEST_NANO_USD,
     };
     let policy_file = storage.paths.config_dir.join("policy.json");
+    let validator = session.live_identity_validator().ok();
     let client_res = jev_client::JevClient::new_lazy(cfg, storage.clone()).and_then(|c| {
-        c.with_policy_file(policy_file.clone())
+        let mut built = c
+            .with_policy_file(policy_file.clone())
             .with_strict_locate_budget_db(true)
             .with_require_repo_identity(true)
-            .with_aggregate_deadline_ms(jev_client::DEFAULT_LOCATE_AGGREGATE_DEADLINE_MS)
+            .with_aggregate_deadline_ms(jev_client::DEFAULT_LOCATE_AGGREGATE_DEADLINE_MS)?;
+        if let Some(val) = validator {
+            built = built.with_pre_attempt_hook(std::sync::Arc::new(move |_attempt| {
+                val.revalidate().map_err(|reason| {
+                    jev_judgment::JudgmentError::PolicyBlocked(format!(
+                        "Stage0Session drift detected: {reason}"
+                    ))
+                })
+            }));
+        }
+        Ok(built)
     });
     let jcfg = JudgmentConfig {
         max_judge_candidates: deep_limit.min(HARD_MAX_JUDGE_CANDIDATES),

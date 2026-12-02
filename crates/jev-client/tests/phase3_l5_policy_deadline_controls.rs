@@ -366,6 +366,49 @@ fn l5b_serialized_envelope_metadata_only_zero_raw_source_or_abs_paths() {
     assert!(!raw_body.contains("abcdefghijklmnopqrstuvwxyz1234"), "bearer leaked");
     assert!(!raw_body.contains("sk-or-v1-l5b-test-secret"), "api key leaked");
     assert!(!raw_body.contains("locate_candidate_metadata_only"));
+    drop(rec);
+
+    // RC-L5-CAND-02: Negative controls against arbitrary content relabeled as locate_candidate_metadata_only
+    let before_calls = transport.call_count();
+    let assert_blocked = |bad_req: &DecisionRequest, label: &str| {
+        let e = client.decide_with_verified_repo(&repo, bad_req).unwrap_err();
+        assert!(
+            matches!(e, JudgmentError::PolicyBlocked(_)),
+            "{label} expected PolicyBlocked, got {e:?}"
+        );
+        assert_eq!(transport.call_count(), before_calls, "{label} must perform 0 HTTP calls");
+    };
+
+    // CAND02-NEG-01: Raw source field smuggled into state
+    let mut r_src = locate_req(vec![repo.clone()], vec!["locate_candidate_metadata_only".into()]);
+    r_src.state["raw_source"] = json!("fn secret() {}");
+    assert_blocked(&r_src, "CAND02-NEG-01");
+
+    // CAND02-NEG-02: Memory statements / anchors smuggled into state
+    let mut r_mem = locate_req(vec![repo.clone()], vec!["locate_candidate_metadata_only".into()]);
+    r_mem.state["memory_shards"] = json!([{"statement": "Never leak", "anchors": ["src/a.rs"]}]);
+    assert_blocked(&r_mem, "CAND02-NEG-02");
+
+    // CAND02-NEG-03: Unauthorized assets attached
+    let mut r_assets = locate_req(vec![repo.clone()], vec!["locate_candidate_metadata_only".into()]);
+    r_assets.assets = Some(json!({"raw_file": "secret"}));
+    assert_blocked(&r_assets, "CAND02-NEG-03");
+
+    // CAND02-NEG-04: Unknown extra payload field in candidate metadata
+    let mut r_extra = locate_req(vec![repo.clone()], vec!["locate_candidate_metadata_only".into()]);
+    r_extra.state["candidates"]["c00"]["raw_docstring"] = json!("internal docstring text");
+    assert_blocked(&r_extra, "CAND02-NEG-04");
+
+    // CAND02-NEG-05: Unauthorized absolute filesystem paths in rel_path & query_text_untrusted
+    let mut r_abs_path = locate_req(vec![repo.clone()], vec!["locate_candidate_metadata_only".into()]);
+    r_abs_path.state["candidates"]["c00"]["rel_path"] = json!("/etc/passwd");
+    assert_blocked(&r_abs_path, "CAND02-NEG-05a");
+    let mut r_abs_query = locate_req(vec![repo.clone()], vec!["locate_candidate_metadata_only".into()]);
+    r_abs_query.state["query_text_untrusted"] = json!(format!("inspect {}", repo.display()));
+    assert_blocked(&r_abs_query, "CAND02-NEG-05b");
+    let mut r_abs_etc = locate_req(vec![repo.clone()], vec!["locate_candidate_metadata_only".into()]);
+    r_abs_etc.state["query_text_untrusted"] = json!("inspect /etc/passwd");
+    assert_blocked(&r_abs_etc, "CAND02-NEG-05c");
 }
 
 #[test]
@@ -419,6 +462,151 @@ fn l5b_deterministic_mock_clock_clamps_retry_wait_to_aggregate_deadline() {
     assert_eq!(m.retries_executed, 0);
     assert!(m.deadline_exceeded);
     assert_eq!(m.aggregate_deadline_ms, 1_500);
+
+    // RC-L5-CAND-03 deterministic deadline sequences (SequenceClock)
+    struct SequenceClock {
+        seq: Vec<u64>,
+        idx: AtomicUsize,
+    }
+    impl SequenceClock {
+        fn new(seq: Vec<u64>) -> Self {
+            Self {
+                seq,
+                idx: AtomicUsize::new(0),
+            }
+        }
+    }
+    impl Clock for SequenceClock {
+        fn now_ms(&self) -> u64 {
+            let i = self.idx.fetch_add(1, Ordering::SeqCst);
+            *self.seq.get(i).unwrap_or_else(|| self.seq.last().unwrap())
+        }
+    }
+
+    let tmp_s = TempDir::new().unwrap();
+    let (st_s, kf_s, pf_s) = setup_isolated(
+        &tmp_s,
+        true,
+        Some(json!({"version": 1, "default_unconfigured_repo": "offline", "network_ceiling": "online", "allow_repo_exceptions": true})),
+    );
+    let _ = st_s.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+    let repo_s = make_git_repo(&tmp_s.path().join("repo_seq"), Some(r#"{"version":1,"network":"online"}"#));
+    let req_s = locate_req(vec![repo_s.clone()], vec!["locate_candidate_metadata_only".into()]);
+
+    // CAND03-01: Preparation consumes remaining deadline BEFORE reservation -> 0 reservations, 0 HTTP calls
+    let prep_clock = Arc::new(MockClock::new(10_000));
+    let prep_clock_hook = prep_clock.clone();
+    let tr_prep = Arc::new(MockTransport::default());
+    let c_prep = JevClient::with_transport_lazy(
+        ClientConfig {
+            key_file: Some(kf_s.clone()),
+            provider: Some("openrouter".into()),
+            max_retries: 0,
+            use_cache: false,
+            budget_limits: Some(BudgetLimits {
+                max_requests: Some(5),
+                max_input_tokens: None,
+                max_cost_nano_usd: Some(NanoUsd(50_000_000)),
+            }),
+            task_session_key: "cand03_prep".into(),
+            ..Default::default()
+        },
+        st_s.clone(),
+        tr_prep.clone(),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .with_clock(prep_clock)
+    .with_aggregate_deadline_ms(1_000)
+    .unwrap()
+    .with_policy_file(pf_s.clone())
+    .with_strict_locate_budget_db(true)
+    .with_pre_attempt_hook(Arc::new(move |_| {
+        prep_clock_hook.advance_ms(1_000);
+        Ok(())
+    }));
+    assert!(matches!(c_prep.decide_with_verified_repo(&repo_s, &req_s), Err(JudgmentError::TransientError(_))));
+    assert!(c_prep.last_metrics().deadline_exceeded);
+    assert_eq!(c_prep.last_metrics().http_attempts_executed, 0);
+    assert_eq!(tr_prep.call_count(), 0);
+    {
+        let sdb = st_s.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = sdb.conn().query_row("SELECT COUNT(*) FROM jev_budget_reservations WHERE task_session_key='cand03_prep'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 0, "prep consuming deadline must not allocate reservation");
+    }
+
+    // CAND03-03a: Clock reaches deadline AFTER reservation & BEFORE dispatch -> RELEASED cleanly, 0 held/unknown/ledger, 0 HTTP
+    // sequence: now_ms() calls -> [start_ms=10000, pre-prep=10200, post-prep=10400, dispatch_now_ms=11000]
+    let seq_clock_a = Arc::new(SequenceClock::new(vec![10_000, 10_200, 10_400, 11_000]));
+    let tr_late_res = Arc::new(MockTransport::default());
+    let c_late_res = JevClient::with_transport_lazy(
+        ClientConfig {
+            key_file: Some(kf_s.clone()),
+            provider: Some("openrouter".into()),
+            max_retries: 0,
+            use_cache: false,
+            budget_limits: Some(BudgetLimits {
+                max_requests: Some(5),
+                max_input_tokens: None,
+                max_cost_nano_usd: Some(NanoUsd(50_000_000)),
+            }),
+            task_session_key: "cand03_late_res".into(),
+            ..Default::default()
+        },
+        st_s.clone(),
+        tr_late_res.clone(),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .with_clock(seq_clock_a)
+    .with_aggregate_deadline_ms(1_000)
+    .unwrap()
+    .with_policy_file(pf_s.clone())
+    .with_strict_locate_budget_db(true);
+    assert!(matches!(c_late_res.decide_with_verified_repo(&repo_s, &req_s), Err(JudgmentError::TransientError(_))));
+    assert!(c_late_res.last_metrics().deadline_exceeded);
+    assert_eq!(c_late_res.last_metrics().http_attempts_executed, 0);
+    assert_eq!(tr_late_res.call_count(), 0);
+    {
+        let sdb = st_s.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert_eq!(BudgetManager::held_totals(&sdb, "cand03_late_res").2, 0);
+        assert_eq!(BudgetManager::unknown_held_totals(&sdb, "cand03_late_res").2, 0);
+        assert_eq!(BudgetManager::ledger_totals(&sdb, "cand03_late_res").2, 0);
+        let st_str: String = sdb.conn().query_row("SELECT state FROM jev_budget_reservations WHERE task_session_key='cand03_late_res'", [], |r| r.get(0)).unwrap();
+        assert_eq!(st_str, "RELEASED", "provably unsent reservation must transition RESERVED -> RELEASED");
+    }
+
+    // CAND03-03b: Post-reserve clock=10_600 -> HttpRequest.timeout recalculated to 400ms (deadline 11_000 - 10_600)
+    let seq_clock_b = Arc::new(SequenceClock::new(vec![10_000, 10_100, 10_200, 10_600, 10_700, 10_750]));
+    let tr_recalc = Arc::new(MockTransport::default());
+    tr_recalc.push_response(Ok(valid_score_resp(0.85, 0.002)));
+    let c_recalc = JevClient::with_transport_lazy(
+        ClientConfig {
+            key_file: Some(kf_s),
+            provider: Some("openrouter".into()),
+            timeout: Duration::from_millis(8_000),
+            max_retries: 0,
+            use_cache: false,
+            budget_limits: Some(BudgetLimits {
+                max_requests: Some(5),
+                max_input_tokens: None,
+                max_cost_nano_usd: Some(NanoUsd(50_000_000)),
+            }),
+            task_session_key: "cand03_recalc".into(),
+            ..Default::default()
+        },
+        st_s,
+        tr_recalc.clone(),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .with_clock(seq_clock_b)
+    .with_aggregate_deadline_ms(1_000)
+    .unwrap()
+    .with_policy_file(pf_s)
+    .with_strict_locate_budget_db(true);
+    assert!(c_recalc.decide_with_verified_repo(&repo_s, &req_s).is_ok());
+    assert_eq!(
+        tr_recalc.recorded_requests.lock().unwrap()[0].timeout,
+        Duration::from_millis(400)
+    );
 }
 
 #[test]
@@ -617,6 +805,147 @@ fn l5b_all_attempts_billed_and_unknown_held_across_retry_sequence() {
     let blocked = client.decide_with_verified_repo(&repo, &req).unwrap_err();
     assert!(matches!(blocked, JudgmentError::PolicyBlocked(_)));
     assert_eq!(transport.call_count(), 2);
+
+    // CAND03-05..07: 401/402/403/429 without explicit usage -> UNKNOWN (never 0);
+    // explicit usage cost=0.0 -> settled 0; explicit nonzero usage -> settled exact.
+    // Isolate each sub-case with its own TempDir/StorageManager so 401's circuit breaker trip
+    // does not short-circuit subsequent HTTP error-billing assertions.
+    let policy_cfg = Some(json!({
+        "version": 1,
+        "default_unconfigured_repo": "offline",
+        "network_ceiling": "online",
+        "allow_repo_exceptions": true
+    }));
+
+    for (idx, st_code) in [401u16, 402, 403, 429].into_iter().enumerate() {
+        let tmp_u = TempDir::new().unwrap();
+        let (st_u, kf_u, pf_u) = setup_isolated(&tmp_u, true, policy_cfg.clone());
+        let _ = st_u.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let repo_u = make_git_repo(&tmp_u.path().join("repo_u"), Some(r#"{"version":1,"network":"online"}"#));
+        let req_u = locate_req(vec![repo_u.clone()], vec!["locate_candidate_metadata_only".into()]);
+        let sess = format!("cand03_missing_{st_code}");
+        let tr = Arc::new(MockTransport::default());
+        tr.push_response(Ok(HttpResponse {
+            status: st_code,
+            headers: BTreeMap::new(),
+            body: br#"{"error":{"message":"rejected without usage"}}"#.to_vec(),
+        }));
+        let cli = JevClient::with_transport_lazy(
+            ClientConfig {
+                key_file: Some(kf_u),
+                provider: Some("openrouter".into()),
+                max_retries: 0,
+                use_cache: false,
+                estimated_request_nano_usd: 5_000_000,
+                budget_limits: Some(BudgetLimits {
+                    max_requests: Some(10),
+                    max_input_tokens: None,
+                    max_cost_nano_usd: Some(NanoUsd(50_000_000)),
+                }),
+                task_session_key: sess.clone(),
+                ..Default::default()
+            },
+            st_u.clone(),
+            tr,
+            Arc::new(RecordingSleeper::default()),
+        )
+        .with_policy_file(pf_u)
+        .with_strict_locate_budget_db(true);
+
+        let err = cli.decide_with_verified_repo(&repo_u, &req_u).unwrap_err();
+        assert!(matches!(err, JudgmentError::KeyUnavailable(_) | JudgmentError::RateLimited(_)), "idx={idx} err={err:?}");
+        let m_u = cli.last_metrics();
+        assert!(m_u.has_unknown_billing_holdback, "HTTP {st_code} missing usage MUST stay UNKNOWN");
+        assert_eq!(m_u.held_unknown_nano_usd, 5_000_000);
+        assert_eq!(m_u.cumulative_cost_nano_usd, 0);
+        let sdb = st_u.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert_eq!(BudgetManager::ledger_totals(&sdb, &sess).2, 0);
+        assert_eq!(BudgetManager::unknown_held_totals(&sdb, &sess).2, 5_000_000);
+    }
+
+    // CAND03-06: Explicit confirmed zero billing on HTTP 401 -> SETTLED 0, 0 UNKNOWN holdback
+    {
+        let tmp_u = TempDir::new().unwrap();
+        let (st_u, kf_u, pf_u) = setup_isolated(&tmp_u, true, policy_cfg.clone());
+        let _ = st_u.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let repo_u = make_git_repo(&tmp_u.path().join("repo_u"), Some(r#"{"version":1,"network":"online"}"#));
+        let req_u = locate_req(vec![repo_u.clone()], vec!["locate_candidate_metadata_only".into()]);
+        let tr = Arc::new(MockTransport::default());
+        tr.push_response(Ok(HttpResponse {
+            status: 401,
+            headers: BTreeMap::new(),
+            body: br#"{"error":{"message":"invalid key"},"usage":{"input_tokens":0,"output_tokens":0,"cost":0.0}}"#.to_vec(),
+        }));
+        let cli = JevClient::with_transport_lazy(
+            ClientConfig {
+                key_file: Some(kf_u),
+                provider: Some("openrouter".into()),
+                max_retries: 0,
+                use_cache: false,
+                estimated_request_nano_usd: 5_000_000,
+                budget_limits: Some(BudgetLimits {
+                    max_requests: Some(10),
+                    max_input_tokens: None,
+                    max_cost_nano_usd: Some(NanoUsd(50_000_000)),
+                }),
+                task_session_key: "cand03_zero".into(),
+                ..Default::default()
+            },
+            st_u.clone(),
+            tr,
+            Arc::new(RecordingSleeper::default()),
+        )
+        .with_policy_file(pf_u)
+        .with_strict_locate_budget_db(true);
+        assert!(matches!(cli.decide_with_verified_repo(&repo_u, &req_u), Err(JudgmentError::KeyUnavailable(_))));
+        assert!(!cli.last_metrics().has_unknown_billing_holdback);
+        assert_eq!(cli.last_metrics().held_unknown_nano_usd, 0);
+        let sdb = st_u.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert_eq!(BudgetManager::ledger_totals(&sdb, "cand03_zero").2, 0);
+        assert_eq!(BudgetManager::unknown_held_totals(&sdb, "cand03_zero").2, 0);
+    }
+
+    // CAND03-07: Explicit nonzero billing on HTTP 429 -> SETTLED 3_000_000, 0 UNKNOWN holdback
+    {
+        let tmp_u = TempDir::new().unwrap();
+        let (st_u, kf_u, pf_u) = setup_isolated(&tmp_u, true, policy_cfg);
+        let _ = st_u.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let repo_u = make_git_repo(&tmp_u.path().join("repo_u"), Some(r#"{"version":1,"network":"online"}"#));
+        let req_u = locate_req(vec![repo_u.clone()], vec!["locate_candidate_metadata_only".into()]);
+        let tr = Arc::new(MockTransport::default());
+        tr.push_response(Ok(HttpResponse {
+            status: 429,
+            headers: BTreeMap::new(),
+            body: br#"{"error":{"message":"rate limited"},"usage":{"input_tokens":42,"output_tokens":5,"cost":0.003}}"#.to_vec(),
+        }));
+        let cli = JevClient::with_transport_lazy(
+            ClientConfig {
+                key_file: Some(kf_u),
+                provider: Some("openrouter".into()),
+                max_retries: 0,
+                use_cache: false,
+                estimated_request_nano_usd: 5_000_000,
+                budget_limits: Some(BudgetLimits {
+                    max_requests: Some(10),
+                    max_input_tokens: None,
+                    max_cost_nano_usd: Some(NanoUsd(50_000_000)),
+                }),
+                task_session_key: "cand03_nonzero".into(),
+                ..Default::default()
+            },
+            st_u.clone(),
+            tr,
+            Arc::new(RecordingSleeper::default()),
+        )
+        .with_policy_file(pf_u)
+        .with_strict_locate_budget_db(true);
+        assert!(matches!(cli.decide_with_verified_repo(&repo_u, &req_u), Err(JudgmentError::RateLimited(_))));
+        assert!(!cli.last_metrics().has_unknown_billing_holdback);
+        assert_eq!(cli.last_metrics().cumulative_cost_nano_usd, 3_000_000);
+        let sdb = st_u.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert_eq!(BudgetManager::ledger_totals(&sdb, "cand03_nonzero").2, 3_000_000);
+        assert_eq!(BudgetManager::unknown_held_totals(&sdb, "cand03_nonzero").2, 0);
+    }
 }
 
 #[test]

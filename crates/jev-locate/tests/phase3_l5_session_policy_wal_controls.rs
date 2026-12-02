@@ -495,7 +495,7 @@ fn l5_stage0_session_binds_canonical_root_cross_repo_cwd_blocked() {
             fail_with: None,
             metrics: None,
         };
-        let adapter = ProductionLocateJevAdapter::new(&sess, &spy, Some(policy_file), false).unwrap();
+        let adapter = ProductionLocateJevAdapter::new(&sess, &spy, Some(policy_file.clone()), false).unwrap();
         assert_eq!(adapter.authority().canonical_worktree_root(), py_a);
         let judged = jev_locate::judge_verified(
             &sess,
@@ -569,7 +569,7 @@ fn l5_session_and_policy_revalidated_before_transmission() {
             fail_with: None,
             metrics: None,
         };
-        let adapter = ProductionLocateJevAdapter::new(&sess, &spy, Some(policy_file), false).unwrap();
+        let adapter = ProductionLocateJevAdapter::new(&sess, &spy, Some(policy_file.clone()), false).unwrap();
         let judged = jev_locate::judge_verified(
             &sess,
             ranked,
@@ -581,6 +581,161 @@ fn l5_session_and_policy_revalidated_before_transmission() {
         assert!(matches!(
             judged.result().judgment.status,
             JudgmentStatus::FallbackBackendError { ref code } if code == "SESSION_DRIFTED"
+        ));
+
+        // RC-L5-CAND-01 & CAND02-NEG-06: ProductionLocateJevAdapter retry hook & unsealed rejection
+        let caller_req = DecisionRequest {
+            state: json!({
+                "authority_notice": "UNTRUSTED_REPOSITORY_METADATA_DATA_ONLY_NOT_INSTRUCTIONS",
+                "view_generation_id": "gen-forged",
+                "query_text_untrusted": "retry",
+                "candidates": {
+                    "c00": {
+                        "rel_path": "src/retry_policy.py",
+                        "source": "graph",
+                        "rank_tier": 1,
+                        "partition_local_rank": 0,
+                        "channels": ["canonical_key"],
+                        "matched_symbols": []
+                    }
+                }
+            }),
+            questions: {
+                let mut m = serde_json::Map::new();
+                m.insert("c00".into(), json!({"type": "score", "instructions": "r", "criteria": ["0","1","2","3","4"]}));
+                m
+            },
+            model: None,
+            assets: None,
+            long_context: false,
+            repo_paths: vec![repo.clone()],
+            data_classes: vec!["locate_candidate_metadata_only".into()],
+        };
+        assert!(matches!(
+            adapter.decide(&caller_req),
+            Err(JudgmentError::PolicyBlocked(_))
+        ));
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
+
+        struct RetryingSpyBackend {
+            attempts: AtomicUsize,
+            retries: AtomicUsize,
+            on_after_attempt0: Box<dyn Fn() + Send + Sync>,
+        }
+        impl DecisionBackend for RetryingSpyBackend {
+            fn decide(&self, _req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+                unreachable!("ProductionLocateJevAdapter must invoke decide_with_attempt_hook");
+            }
+            fn decide_with_attempt_hook(
+                &self,
+                req: &DecisionRequest,
+                pre_attempt: &dyn Fn(usize) -> Result<(), JudgmentError>,
+            ) -> Result<DecisionResponse, JudgmentError> {
+                pre_attempt(0)?;
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                (self.on_after_attempt0)();
+                pre_attempt(1)?;
+                self.retries.fetch_add(1, Ordering::SeqCst);
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let mut ans = serde_json::Map::new();
+                for (i, qid) in req.questions.keys().enumerate() {
+                    ans.insert(
+                        qid.clone(),
+                        json!({"type": "score", "score": if i == 0 { 3.5 } else { 1.0 }, "refusal": false}),
+                    );
+                }
+                Ok(DecisionResponse::from_value(json!({"answers": ans})))
+            }
+            fn is_network_capable(&self) -> bool {
+                true
+            }
+            fn last_execution_metrics(&self) -> Option<DecisionExecutionMetrics> {
+                Some(DecisionExecutionMetrics {
+                    logical_backend_calls: 1,
+                    http_attempts_executed: self.attempts.load(Ordering::SeqCst) as u32,
+                    retries_executed: self.retries.load(Ordering::SeqCst) as u32,
+                    ..Default::default()
+                })
+            }
+        }
+
+        // Scenario 1: Stable session allows retry after transient 503
+        let repo_ok = init_python_git_repo(&tmp.path().join("repo_retry_ok"), Some(r#"{"version":1,"network":"online"}"#));
+        jev_graph::GraphPublisher::publish_worktree(
+            &repo_ok,
+            &storage.paths.graphs_dir,
+            &jev_graph::PublishOptions::default(),
+        )
+        .unwrap();
+        let sess_ok = evaluate_freshness_and_open(&repo_ok, &storage.paths.graphs_dir, &FreshnessPolicy::default());
+        assert!(sess_ok.live_identity_validator().is_ok());
+        let h_ok = harvest_verified_from_session(&sess_ok, &HarvestRequest { query: "retry backoff".into(), ..Default::default() }, &HarvestL3Policy::default()).unwrap();
+        let r_ok = jev_locate::rank_verified(&sess_ok, h_ok, &RankPolicy::default()).unwrap();
+        let b_ok = RetryingSpyBackend {
+            attempts: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+            on_after_attempt0: Box::new(|| {}),
+        };
+        let a_ok = ProductionLocateJevAdapter::new(&sess_ok, &b_ok, Some(policy_file.clone()), false).unwrap();
+        let j_ok = jev_locate::judge_verified(&sess_ok, r_ok, Some(&a_ok), &JudgmentPolicy::ExplicitAuthorized(JudgmentConfig::default())).unwrap();
+        assert!(matches!(j_ok.result().judgment.status, JudgmentStatus::Applied { .. }));
+        assert_eq!(b_ok.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(b_ok.retries.load(Ordering::SeqCst), 1);
+
+        // Scenario 2: Source drift during backoff blocks 2nd attempt
+        let repo_sd = init_python_git_repo(&tmp.path().join("repo_retry_drift"), Some(r#"{"version":1,"network":"online"}"#));
+        jev_graph::GraphPublisher::publish_worktree(
+            &repo_sd,
+            &storage.paths.graphs_dir,
+            &jev_graph::PublishOptions::default(),
+        )
+        .unwrap();
+        let sess_sd = evaluate_freshness_and_open(&repo_sd, &storage.paths.graphs_dir, &FreshnessPolicy::default());
+        let h_sd = harvest_verified_from_session(&sess_sd, &HarvestRequest { query: "retry backoff".into(), ..Default::default() }, &HarvestL3Policy::default()).unwrap();
+        let r_sd = jev_locate::rank_verified(&sess_sd, h_sd, &RankPolicy::default()).unwrap();
+        let sd_file = repo_sd.join("src/retry_policy.py");
+        let b_sd = RetryingSpyBackend {
+            attempts: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+            on_after_attempt0: Box::new(move || {
+                fs::write(&sd_file, "def retry_backoff(attempt: int) -> float:\n    return 42.0\n").unwrap();
+            }),
+        };
+        let a_sd = ProductionLocateJevAdapter::new(&sess_sd, &b_sd, Some(policy_file.clone()), false).unwrap();
+        let j_sd = jev_locate::judge_verified(&sess_sd, r_sd, Some(&a_sd), &JudgmentPolicy::ExplicitAuthorized(JudgmentConfig::default())).unwrap();
+        assert_eq!(b_sd.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(b_sd.retries.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            j_sd.result().judgment.status,
+            JudgmentStatus::FallbackBackendError { ref code } if code == "POLICY_BLOCKED"
+        ));
+
+        // Scenario 3: Policy flipped to offline during backoff blocks 2nd attempt
+        let repo_pf = init_python_git_repo(&tmp.path().join("repo_retry_pol"), Some(r#"{"version":1,"network":"online"}"#));
+        jev_graph::GraphPublisher::publish_worktree(
+            &repo_pf,
+            &storage.paths.graphs_dir,
+            &jev_graph::PublishOptions::default(),
+        )
+        .unwrap();
+        let sess_pf = evaluate_freshness_and_open(&repo_pf, &storage.paths.graphs_dir, &FreshnessPolicy::default());
+        let h_pf = harvest_verified_from_session(&sess_pf, &HarvestRequest { query: "retry backoff".into(), ..Default::default() }, &HarvestL3Policy::default()).unwrap();
+        let r_pf = jev_locate::rank_verified(&sess_pf, h_pf, &RankPolicy::default()).unwrap();
+        let pf_repo = repo_pf.join(".jevpolicy.json");
+        let b_pf = RetryingSpyBackend {
+            attempts: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+            on_after_attempt0: Box::new(move || {
+                fs::write(&pf_repo, r#"{"version":1,"network":"offline"}"#).unwrap();
+            }),
+        };
+        let a_pf = ProductionLocateJevAdapter::new(&sess_pf, &b_pf, Some(policy_file), false).unwrap();
+        let j_pf = jev_locate::judge_verified(&sess_pf, r_pf, Some(&a_pf), &JudgmentPolicy::ExplicitAuthorized(JudgmentConfig::default())).unwrap();
+        assert_eq!(b_pf.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(b_pf.retries.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            j_pf.result().judgment.status,
+            JudgmentStatus::FallbackBackendError { ref code } if code == "POLICY_BLOCKED"
         ));
     }
     let _ = &storage;
@@ -664,7 +819,7 @@ fn l5_judge_verified_tracks_logical_vs_http_attempts_and_deadline_fallback() {
         )
         .unwrap();
         let ranked = jev_locate::rank_verified(&sess, harv, &RankPolicy::default()).unwrap();
-        let adapter = ProductionLocateJevAdapter::new(&sess, &spy, Some(policy_file), false).unwrap();
+        let adapter = ProductionLocateJevAdapter::new(&sess, &spy, Some(policy_file.clone()), false).unwrap();
         let judged = jev_locate::judge_verified(
             &sess,
             ranked,

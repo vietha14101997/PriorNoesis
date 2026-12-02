@@ -132,6 +132,17 @@ pub struct DecisionExecutionMetrics {
 pub trait DecisionBackend: Send + Sync {
     fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError>;
 
+    /// Execute a judgment call with a caller-supplied pre-attempt hook invoked before dispatch
+    /// and before every retry attempt.
+    fn decide_with_attempt_hook(
+        &self,
+        req: &DecisionRequest,
+        pre_attempt: &dyn Fn(usize) -> Result<(), JudgmentError>,
+    ) -> Result<DecisionResponse, JudgmentError> {
+        pre_attempt(0)?;
+        self.decide(req)
+    }
+
     /// Whether this backend can perform real network/HTTP dispatch.
     fn is_network_capable(&self) -> bool {
         false

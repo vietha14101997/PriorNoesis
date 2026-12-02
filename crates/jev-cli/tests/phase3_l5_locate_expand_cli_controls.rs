@@ -189,6 +189,133 @@ fn l5c_cli_locate_compact_and_full_preserves_l3_c2_no_032_cutoff() {
     );
     assert_eq!(v_high["detail"], "full");
 
+    // RC-L5-CAND-01 & CAND02 end-to-end production CLI JevClient + ProductionLocateJevAdapter retry wiring
+    #[cfg(feature = "online")]
+    {
+        use jev_client::{ClockAdvancingSleeper, HttpResponse, JevClient, MockClock, MockTransport};
+        use jev_judgment::{DecisionBackend, DecisionRequest, JudgmentError};
+        use jev_locate::{
+            evaluate_freshness_and_open, harvest_verified_from_session, judge_verified,
+            rank_verified, FreshnessPolicy, HarvestL3Policy, HarvestRequest, JudgmentConfig,
+            JudgmentPolicy, JudgmentStatus, ProductionLocateJevAdapter, RankPolicy,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        fs::write(
+            env.cfg.join("policy.json"),
+            json!({"version": 1, "default_unconfigured_repo": "offline", "network_ceiling": "online", "allow_repo_exceptions": true}).to_string(),
+        )
+        .unwrap();
+        fs::write(env.cfg.join("api_key"), "sk-or-v1-cli-retry-test-key\n").unwrap();
+        fs::write(env.repo.join(".jevpolicy.json"), r#"{"version":1,"network":"online"}"#).unwrap();
+
+        let make_wired_client = |transport: Arc<MockTransport>, sess: &jev_locate::Stage0Session| {
+            let validator = sess.live_identity_validator().unwrap();
+            let clock = Arc::new(MockClock::new(1_000));
+            let sleeper = Arc::new(ClockAdvancingSleeper::new(clock.clone()));
+            let cfg = jev_client::ClientConfig {
+                key_file: Some(env.cfg.join("api_key")),
+                provider: Some("openrouter".into()),
+                timeout: Duration::from_millis(8_000),
+                max_retries: 2,
+                use_cache: false,
+                ..Default::default()
+            };
+            JevClient::with_transport_lazy(cfg, env.storage.clone(), transport, sleeper)
+                .with_clock(clock)
+                .with_policy_file(env.cfg.join("policy.json"))
+                .with_strict_locate_budget_db(true)
+                .with_require_repo_identity(true)
+                .with_aggregate_deadline_ms(15_000)
+                .unwrap()
+                .with_pre_attempt_hook(Arc::new(move |_| {
+                    validator.revalidate().map_err(|r| {
+                        JudgmentError::PolicyBlocked(format!("Stage0Session drift detected: {r}"))
+                    })
+                }))
+        };
+
+        // 1. Stable session: attempt 0 fails 503 -> attempt 1 returns 200 -> Applied
+        let sess1 = evaluate_freshness_and_open(&env.repo, &env.cache.join("graphs"), &FreshnessPolicy::default());
+        let tr1 = Arc::new(MockTransport::default());
+        tr1.push_response(Ok(HttpResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: br#"{"error":"busy"}"#.to_vec(),
+        }));
+        tr1.push_response(Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&json!({
+                "answers": {
+                    "c00": {"type": "score", "score": 3.5, "refusal": false},
+                    "c01": {"type": "score", "score": 2.0, "refusal": false},
+                    "c02": {"type": "score", "score": 1.0, "refusal": false}
+                },
+                "usage": {"input_tokens": 50, "output_tokens": 10, "cost": 0.001}
+            }))
+            .unwrap(),
+        }));
+        let cli1 = make_wired_client(tr1.clone(), &sess1);
+        let ad1 = ProductionLocateJevAdapter::new(&sess1, &cli1, Some(env.cfg.join("policy.json")), false).unwrap();
+
+        // Direct caller request bypassing sealed composition rejected with 0 HTTP calls
+        let forged = DecisionRequest {
+            state: json!({"raw_source": "leak"}),
+            questions: {
+                let mut m = serde_json::Map::new();
+                m.insert("c00".into(), json!({"type": "score"}));
+                m
+            },
+            model: None,
+            assets: None,
+            long_context: false,
+            repo_paths: vec![env.repo.clone()],
+            data_classes: vec!["locate_candidate_metadata_only".into()],
+        };
+        assert!(matches!(ad1.decide(&forged), Err(JudgmentError::PolicyBlocked(_))));
+        assert_eq!(tr1.call_count(), 0);
+
+        let h1 = harvest_verified_from_session(&sess1, &HarvestRequest { query: "retry_backoff warm_slot".into(), ..Default::default() }, &HarvestL3Policy::default()).unwrap();
+        let r1 = rank_verified(&sess1, h1, &RankPolicy::default()).unwrap();
+        let j1 = judge_verified(&sess1, r1, Some(&ad1), &JudgmentPolicy::ExplicitAuthorized(JudgmentConfig::default())).unwrap();
+        assert!(matches!(j1.result().judgment.status, JudgmentStatus::Applied { .. }));
+        assert_eq!(tr1.call_count(), 2);
+
+        // 2. Policy flipped offline during backoff -> attempt 0 fires, 0 second attempts
+        let tr2 = Arc::new(MockTransport::default());
+        let rp_pol = env.repo.join(".jevpolicy.json");
+        tr2.push_handler(move |_| {
+            fs::write(&rp_pol, r#"{"version":1,"network":"offline"}"#).unwrap();
+            Ok(HttpResponse { status: 503, headers: BTreeMap::new(), body: br#"{"error":"busy"}"#.to_vec() })
+        });
+        let cli2 = make_wired_client(tr2.clone(), &sess1);
+        let ad2 = ProductionLocateJevAdapter::new(&sess1, &cli2, Some(env.cfg.join("policy.json")), false).unwrap();
+        let h2 = harvest_verified_from_session(&sess1, &HarvestRequest { query: "retry_backoff warm_slot".into(), ..Default::default() }, &HarvestL3Policy::default()).unwrap();
+        let r2 = rank_verified(&sess1, h2, &RankPolicy::default()).unwrap();
+        let j2 = judge_verified(&sess1, r2, Some(&ad2), &JudgmentPolicy::ExplicitAuthorized(JudgmentConfig::default())).unwrap();
+        assert_eq!(tr2.call_count(), 1);
+        assert!(matches!(j2.result().judgment.status, JudgmentStatus::FallbackBackendError { ref code } if code == "POLICY_BLOCKED"));
+
+        // 3. Source drift during backoff -> attempt 0 fires, 0 second attempts
+        fs::write(env.repo.join(".jevpolicy.json"), r#"{"version":1,"network":"online"}"#).unwrap();
+        let tr3 = Arc::new(MockTransport::default());
+        let src_file = env.repo.join("src/retry_policy.rs");
+        tr3.push_handler(move |_| {
+            fs::write(&src_file, "pub fn retry_backoff(attempt: u32) -> u64 { 999 }\n").unwrap();
+            Ok(HttpResponse { status: 503, headers: BTreeMap::new(), body: br#"{"error":"busy"}"#.to_vec() })
+        });
+        let cli3 = make_wired_client(tr3.clone(), &sess1);
+        let ad3 = ProductionLocateJevAdapter::new(&sess1, &cli3, Some(env.cfg.join("policy.json")), false).unwrap();
+        let h3 = harvest_verified_from_session(&sess1, &HarvestRequest { query: "retry_backoff warm_slot".into(), ..Default::default() }, &HarvestL3Policy::default()).unwrap();
+        let r3 = rank_verified(&sess1, h3, &RankPolicy::default()).unwrap();
+        let j3 = judge_verified(&sess1, r3, Some(&ad3), &JudgmentPolicy::ExplicitAuthorized(JudgmentConfig::default())).unwrap();
+        assert_eq!(tr3.call_count(), 1);
+        assert!(matches!(j3.result().judgment.status, JudgmentStatus::FallbackBackendError { ref code } if code == "POLICY_BLOCKED"));
+    }
+
     // Out-of-bounds threshold (> 1.0) or top (> 64) rejected exit 12
     let bad = env.run(&[
         "locate",

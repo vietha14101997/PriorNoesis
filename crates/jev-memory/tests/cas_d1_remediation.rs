@@ -994,8 +994,233 @@ fn control_i_error_propagation_cas_conflict_exhausted() {
     assert_eq!(backend.calls.load(Ordering::SeqCst), 16);
 }
 
+fn validate_control_j_worker_outputs(
+    outputs: &[(usize, bool, &str)],
+) -> Result<std::collections::BTreeMap<usize, (String, String)>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if outputs.len() != 6 {
+        return Err(format!("expected 6 worker outputs, got {}", outputs.len()));
+    }
+    let mut seen_indices = BTreeSet::new();
+    let mut parsed_workers = BTreeMap::new();
+
+    for &(expected_pidx, exit_ok, stdout) in outputs {
+        if expected_pidx >= 6 {
+            return Err(format!("invalid expected_pidx {expected_pidx}"));
+        }
+        if !seen_indices.insert(expected_pidx) {
+            return Err(format!("duplicate expected_pidx {expected_pidx}"));
+        }
+        if !exit_ok {
+            return Err(format!("worker pidx={expected_pidx} exited non-zero"));
+        }
+
+        let mut running_1_count = 0usize;
+        let mut test_line_count = 0usize;
+        let mut worker_ok = false;
+        let mut summary_count = 0usize;
+        let mut summary_ok = false;
+        let mut witnesses: Vec<(usize, String, String)> = Vec::new();
+
+        for raw_ln in stdout.lines() {
+            let ln = raw_ln.trim();
+            if ln.is_empty() {
+                continue;
+            }
+            if ln == "running 1 test" {
+                running_1_count += 1;
+            } else if ln.starts_with("running ") && ln.ends_with(" tests") {
+                return Err(format!(
+                    "worker pidx={expected_pidx} unexpected running suite header: {ln}"
+                ));
+            }
+            if ln.starts_with("test ") && ln.contains(" ... ") {
+                test_line_count += 1;
+                if ln == "test d1_control_j_worker ... ok" {
+                    worker_ok = true;
+                } else {
+                    return Err(format!(
+                        "worker pidx={expected_pidx} unexpected test line: {ln}"
+                    ));
+                }
+            }
+            if ln.starts_with("test result:") {
+                summary_count += 1;
+                if ln.starts_with(
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out;",
+                ) {
+                    summary_ok = true;
+                } else {
+                    return Err(format!(
+                        "worker pidx={expected_pidx} invalid child summary: {ln}"
+                    ));
+                }
+            }
+            if let Some(rest) = ln.strip_prefix("JEV_D1_CTRL_J_WORKER_COMPLETE ") {
+                let mut w_pidx: Option<usize> = None;
+                let mut w_action: Option<String> = None;
+                let mut w_shard: Option<String> = None;
+                for tok in rest.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("pidx=") {
+                        w_pidx = v.parse::<usize>().ok();
+                    } else if let Some(v) = tok.strip_prefix("action=") {
+                        w_action = Some(v.to_string());
+                    } else if let Some(v) = tok.strip_prefix("shard_id=") {
+                        w_shard = Some(v.to_string());
+                    }
+                }
+                match (w_pidx, w_action, w_shard) {
+                    (Some(p), Some(act), Some(sid))
+                        if (act == "created" || act == "duplicate_idempotent")
+                            && sid.starts_with("mem_") =>
+                    {
+                        witnesses.push((p, act, sid));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "worker pidx={expected_pidx} malformed completion witness: {ln}"
+                        ))
+                    }
+                }
+            }
+        }
+
+        if running_1_count != 1 {
+            return Err(format!(
+                "worker pidx={expected_pidx} running_1_count={running_1_count}"
+            ));
+        }
+        if test_line_count != 1 || !worker_ok {
+            return Err(format!(
+                "worker pidx={expected_pidx} missing exact d1_control_j_worker ok line"
+            ));
+        }
+        if summary_count != 1 || !summary_ok {
+            return Err(format!(
+                "worker pidx={expected_pidx} missing exact single child test summary"
+            ));
+        }
+        if witnesses.len() != 1 {
+            return Err(format!(
+                "worker pidx={expected_pidx} witness_count={} != 1",
+                witnesses.len()
+            ));
+        }
+        let (wp, act, sid) = witnesses.into_iter().next().unwrap();
+        if wp != expected_pidx {
+            return Err(format!(
+                "worker pidx={expected_pidx} witness pidx={wp} mismatch"
+            ));
+        }
+        parsed_workers.insert(expected_pidx, (act, sid));
+    }
+
+    if seen_indices.len() != 6 {
+        return Err("missing worker indices".to_string());
+    }
+    let mut distinct_ids = BTreeSet::new();
+    for p in [0usize, 1, 4, 5] {
+        let (act, sid) = parsed_workers
+            .get(&p)
+            .ok_or_else(|| format!("missing p={p}"))?;
+        if act != "created" {
+            return Err(format!("p={p} expected action=created, got {act}"));
+        }
+        if !distinct_ids.insert(sid.clone()) {
+            return Err(format!("p={p} collided shard_id={sid}"));
+        }
+    }
+    let (a2, s2) = parsed_workers.get(&2).ok_or("missing p=2")?;
+    let (a3, s3) = parsed_workers.get(&3).ok_or("missing p=3")?;
+    if s2 != s3 || distinct_ids.contains(s2) {
+        return Err(format!("p=2/3 must share distinct invariant shard_id ({s2} vs {s3})"));
+    }
+    let mut pair_actions = vec![a2.as_str(), a3.as_str()];
+    pair_actions.sort();
+    if pair_actions != ["created", "duplicate_idempotent"] {
+        return Err(format!(
+            "p=2/3 actions must be unordered [created, duplicate_idempotent], got {pair_actions:?}"
+        ));
+    }
+
+    Ok(parsed_workers)
+}
+
+fn assert_control_j_output_oracle_fixtures() {
+    let mk = |pidx: usize, act: &str, sid: &str| {
+        format!(
+            "\nrunning 1 test\ntest d1_control_j_worker ... ok\nJEV_D1_CTRL_J_WORKER_COMPLETE pidx={pidx} action={act} shard_id={sid}\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s\n"
+        )
+    };
+    let base_ok = vec![
+        mk(0, "created", "mem_0000000000"),
+        mk(1, "created", "mem_1111111111"),
+        mk(2, "created", "mem_2222222222"),
+        mk(3, "duplicate_idempotent", "mem_2222222222"),
+        mk(4, "created", "mem_4444444444"),
+        mk(5, "created", "mem_5555555555"),
+    ];
+    let refs_pos1: Vec<(usize, bool, &str)> = base_ok
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, true, s.as_str()))
+        .collect();
+    assert!(validate_control_j_worker_outputs(&refs_pos1).is_ok());
+
+    let mut pos2 = base_ok.clone();
+    pos2[2] = mk(2, "duplicate_idempotent", "mem_3333333333");
+    pos2[3] = mk(3, "created", "mem_3333333333");
+    let refs_pos2: Vec<(usize, bool, &str)> = pos2
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, true, s.as_str()))
+        .collect();
+    assert!(validate_control_j_worker_outputs(&refs_pos2).is_ok());
+
+    // NEG-01: missing worker
+    assert!(validate_control_j_worker_outputs(&refs_pos1[..5]).is_err());
+
+    // NEG-02: zero-test child exit 0
+    let mut neg2 = base_ok.clone();
+    neg2[3] = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s\n".to_string();
+    let refs_neg2: Vec<(usize, bool, &str)> = neg2.iter().enumerate().map(|(i, s)| (i, true, s.as_str())).collect();
+    assert!(validate_control_j_worker_outputs(&refs_neg2).is_err());
+
+    // NEG-03: wrong worker identity
+    let mut neg3 = base_ok.clone();
+    neg3[3] = "\nrunning 1 test\ntest other_worker_name ... ok\nJEV_D1_CTRL_J_WORKER_COMPLETE pidx=3 action=duplicate_idempotent shard_id=mem_2222222222\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s\n".to_string();
+    let refs_neg3: Vec<(usize, bool, &str)> = neg3.iter().enumerate().map(|(i, s)| (i, true, s.as_str())).collect();
+    assert!(validate_control_j_worker_outputs(&refs_neg3).is_err());
+
+    // NEG-04: duplicate completion witness
+    let mut neg4 = base_ok.clone();
+    neg4[3] = "\nrunning 1 test\ntest d1_control_j_worker ... ok\nJEV_D1_CTRL_J_WORKER_COMPLETE pidx=3 action=duplicate_idempotent shard_id=mem_2222222222\nJEV_D1_CTRL_J_WORKER_COMPLETE pidx=3 action=duplicate_idempotent shard_id=mem_2222222222\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s\n".to_string();
+    let refs_neg4: Vec<(usize, bool, &str)> = neg4.iter().enumerate().map(|(i, s)| (i, true, s.as_str())).collect();
+    assert!(validate_control_j_worker_outputs(&refs_neg4).is_err());
+
+    // NEG-05: failed child exit
+    let mut refs_neg5 = refs_pos1.clone();
+    refs_neg5[5].1 = false;
+    assert!(validate_control_j_worker_outputs(&refs_neg5).is_err());
+
+    // NEG-06: wrong pidx in witness
+    let mut neg6 = base_ok.clone();
+    neg6[3] = mk(2, "duplicate_idempotent", "mem_2222222222");
+    let refs_neg6: Vec<(usize, bool, &str)> = neg6.iter().enumerate().map(|(i, s)| (i, true, s.as_str())).collect();
+    assert!(validate_control_j_worker_outputs(&refs_neg6).is_err());
+
+    // NEG-07: missing witness
+    let mut neg7 = base_ok;
+    neg7[3] = "\nrunning 1 test\ntest d1_control_j_worker ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s\n".to_string();
+    let refs_neg7: Vec<(usize, bool, &str)> = neg7.iter().enumerate().map(|(i, s)| (i, true, s.as_str())).collect();
+    assert!(validate_control_j_worker_outputs(&refs_neg7).is_err());
+}
+
 #[test]
 fn control_j_cross_process_distinct_identical_and_conflicting_upserts() {
+    assert_control_j_output_oracle_fixtures();
+
     let tmp = TempDir::new().unwrap();
     let storage = setup_storage(tmp.path());
     let repo = tmp.path().join("repo_j");
@@ -1004,8 +1229,8 @@ fn control_j_cross_process_distinct_identical_and_conflicting_upserts() {
 
     // Spawn 6 independent child processes hitting the exact same store_key:
     // p=0,1: distinct OwnerPreference
-    // p=2,3: identical HiddenInvariant on app.ts -> corroboration_count == 2
-    // p=4,5: opposing polarity OwnerPreference ("Never log..." vs "Always log...") -> conflict group
+    // p=2,3: identical HiddenInvariant on app.ts -> WP-MEM-02 duplicate_idempotent
+    // p=4,5: opposing polarity OwnerPreference ("Never ..." vs "Always ...") -> conflict group
     let mut children = Vec::new();
     for p in 0..6 {
         let ch = Command::new(&exe)
@@ -1019,10 +1244,25 @@ fn control_j_cross_process_distinct_identical_and_conflicting_upserts() {
             .unwrap();
         children.push(ch);
     }
+    let mut owned_outputs: Vec<(usize, bool, String)> = Vec::with_capacity(6);
     for (p, ch) in children.into_iter().enumerate() {
         let out = ch.wait_with_output().unwrap();
-        assert!(out.status.success(), "child {p} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "child {p} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        owned_outputs.push((
+            p,
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ));
     }
+    let borrowed: Vec<(usize, bool, &str)> = owned_outputs
+        .iter()
+        .map(|(p, ok, s)| (*p, *ok, s.as_str()))
+        .collect();
+    validate_control_j_worker_outputs(&borrowed).expect("all 6 worker outputs must be independently validated");
 
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
     assert!(sdb.integrity_check().unwrap());
@@ -1113,7 +1353,11 @@ fn d1_control_j_worker() {
             skip_durability_gate: false,
         },
     };
-    upsert_memory_shard(&storage, &req, None).unwrap();
+    let out = upsert_memory_shard(&storage, &req, None).unwrap();
+    println!(
+        "JEV_D1_CTRL_J_WORKER_COMPLETE pidx={} action={} shard_id={}",
+        pidx, out.action, out.shard.id
+    );
 }
 
 // ---------------- D1-M01 Bounded Materialization Controls A-D ----------------

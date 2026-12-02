@@ -587,6 +587,84 @@ pub fn build_captured_file_blake3_map(
     Ok(map)
 }
 
+/// Owned, thread-safe identity validator bound to a verified `Stage0Session` capture (`RC-L5-CAND-01`).
+///
+/// Constructible ONLY via [`Stage0Session::live_identity_validator`]; fields are strictly private
+/// so callers cannot forge or substitute arbitrary repository roots.
+#[derive(Debug, Clone)]
+pub struct LiveSessionIdentityValidator {
+    canonical_worktree_root: PathBuf,
+    live_git_head: Option<String>,
+    captured_file_blake3: BTreeMap<String, ([u8; 32], usize)>,
+    _private: (),
+}
+
+impl LiveSessionIdentityValidator {
+    pub fn canonical_worktree_root(&self) -> &Path {
+        &self.canonical_worktree_root
+    }
+
+    pub fn revalidate(&self) -> Result<(), String> {
+        revalidate_live_identity_fields(
+            &self.canonical_worktree_root,
+            self.live_git_head.as_deref(),
+            &self.captured_file_blake3,
+        )
+    }
+}
+
+fn revalidate_live_identity_fields(
+    worktree_root: &Path,
+    live_git_head: Option<&str>,
+    captured_file_blake3: &BTreeMap<String, ([u8; 32], usize)>,
+) -> Result<(), String> {
+    let canon = std::fs::canonicalize(worktree_root)
+        .map_err(|e| format!("Stage0Session worktree_root canonicalization failed: {e}"))?;
+    if !canon.is_dir() {
+        return Err("Stage0Session worktree_root is not a directory".to_string());
+    }
+    if let Some(expected_head) = live_git_head {
+        let live_oid = read_git_head_oid_bytes(&canon)
+            .map_err(|e| format!("Failed re-reading live git HEAD: {e:?}"))?;
+        let live_hex = match live_oid {
+            GitHeadOidResult::Sha1(b) => hex_encode_slice(&b),
+            GitHeadOidResult::Sha256(b) => hex_encode_slice(&b),
+            other => return Err(format!("Live git HEAD drifted to non-commit state: {other:?}")),
+        };
+        if live_hex != expected_head {
+            return Err(format!(
+                "Live git HEAD drifted ({live_hex} != {expected_head})"
+            ));
+        }
+    }
+    for (rel_path, (expected_hash, expected_len)) in captured_file_blake3 {
+        let fp = canon.join(rel_path);
+        let meta = std::fs::symlink_metadata(&fp)
+            .map_err(|e| format!("Captured source '{rel_path}' missing or unreadable: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "Captured source '{rel_path}' replaced with non-regular file"
+            ));
+        }
+        if meta.len() as usize != *expected_len {
+            return Err(format!(
+                "Captured source '{rel_path}' length drifted ({} != {})",
+                meta.len(),
+                expected_len
+            ));
+        }
+        let bytes = std::fs::read(&fp)
+            .map_err(|e| format!("Captured source '{rel_path}' read error: {e}"))?;
+        let digest = compute_source_content_blake3(&bytes);
+        if &digest != expected_hash {
+            return Err(format!(
+                "Captured source '{rel_path}' content drifted after Stage0 capture"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct Stage0Session {
     pub state: GraphFreshnessState,
     pub worktree_id: String,
@@ -708,8 +786,8 @@ impl Stage0Session {
         }
     }
 
-    /// Revalidate live filesystem & git identity against Stage 0 session capture before outbound dispatch/retry.
-    pub fn revalidate_live_identity(&self) -> Result<(), String> {
+    /// Derive an owned `Send + Sync` live identity validator for retry-attempt hooks (`RC-L5-CAND-01`).
+    pub fn live_identity_validator(&self) -> Result<LiveSessionIdentityValidator, String> {
         if !matches!(
             self.state,
             GraphFreshnessState::UsableFresh { .. } | GraphFreshnessState::UsableWithDirtyOverlay { .. }
@@ -724,42 +802,30 @@ impl Stage0Session {
         if !canon.is_dir() {
             return Err("Stage0Session worktree_root is not a directory".to_string());
         }
-        if let Some(ref expected_head) = self.live_git_head {
-            let live_oid = read_git_head_oid_bytes(&canon)
-                .map_err(|e| format!("Failed re-reading live git HEAD: {e:?}"))?;
-            let live_hex = match live_oid {
-                GitHeadOidResult::Sha1(b) => hex_encode_slice(&b),
-                GitHeadOidResult::Sha256(b) => hex_encode_slice(&b),
-                other => return Err(format!("Live git HEAD drifted to non-commit state: {other:?}")),
-            };
-            if &live_hex != expected_head {
-                return Err(format!(
-                    "Live git HEAD drifted ({live_hex} != {expected_head})"
-                ));
-            }
+        Ok(LiveSessionIdentityValidator {
+            canonical_worktree_root: canon,
+            live_git_head: self.live_git_head.clone(),
+            captured_file_blake3: self.captured_file_blake3.clone(),
+            _private: (),
+        })
+    }
+
+    /// Revalidate live filesystem & git identity against Stage 0 session capture before outbound dispatch/retry.
+    pub fn revalidate_live_identity(&self) -> Result<(), String> {
+        if !matches!(
+            self.state,
+            GraphFreshnessState::UsableFresh { .. } | GraphFreshnessState::UsableWithDirtyOverlay { .. }
+        ) {
+            return Err(format!("Stage0Session is not usable: {:?}", self.state.kind()));
         }
-        for (rel_path, (expected_hash, expected_len)) in &self.captured_file_blake3 {
-            let fp = canon.join(rel_path);
-            let meta = std::fs::symlink_metadata(&fp)
-                .map_err(|e| format!("Captured source '{rel_path}' missing or unreadable: {e}"))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!("Captured source '{rel_path}' replaced with non-regular file"));
-            }
-            if meta.len() as usize != *expected_len {
-                return Err(format!(
-                    "Captured source '{rel_path}' length drifted ({} != {})",
-                    meta.len(),
-                    expected_len
-                ));
-            }
-            let bytes = std::fs::read(&fp)
-                .map_err(|e| format!("Captured source '{rel_path}' read error: {e}"))?;
-            let digest = compute_source_content_blake3(&bytes);
-            if &digest != expected_hash {
-                return Err(format!("Captured source '{rel_path}' content drifted after Stage0 capture"));
-            }
-        }
-        Ok(())
+        let Some(ref root) = self.worktree_root else {
+            return Err("Stage0Session has no bound worktree_root".to_string());
+        };
+        revalidate_live_identity_fields(
+            root,
+            self.live_git_head.as_deref(),
+            &self.captured_file_blake3,
+        )
     }
 
     /// Production session-bound Stage 1 handle: pairs the verified view & Stage 0 provenance atomically.
