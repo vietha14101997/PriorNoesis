@@ -339,9 +339,84 @@ fn expected_locate_policy_scope_hash(cfg_dir: &Path, repo_root: &Path) -> String
     .policy_scope_hash
 }
 
+const SYNTH_ACTIVE_KEY: &str = "sk-or-dummy-loopback-only-test";
+const SYNTH_PATTERN_SK_OR_1: &str = "sk-or-v1-synthPatternSecret1234567890abcd";
+const SYNTH_PATTERN_SK_OR_2: &str = "sk-or-v1-secondPatternSecret999988887777";
+const SYNTH_PATTERN_BEARER: &str = "Bearer synthTokenPattern1234567890ABCDEF";
+const SYNTH_PATTERN_CROSS: &str = "sk-or-v1-crossBoundSecret9876543210wxyz";
+const SYNTH_PATTERN_GAP02_SK: &str = "sk-or-v1-gap02PatternSecret1234567890abcd";
+const SYNTH_PATTERN_GAP02_BEARER: &str = "Bearer gap02BearerSecret1234567890ABCDEF";
+
+fn assert_no_synth_secrets(label: &str, text: &str) {
+    for forbidden in [
+        SYNTH_ACTIVE_KEY,
+        "sk-or-dummy",
+        "sk-or-du",
+        "dummy-loopback-only-test",
+        SYNTH_PATTERN_SK_OR_1,
+        SYNTH_PATTERN_SK_OR_2,
+        SYNTH_PATTERN_BEARER,
+        SYNTH_PATTERN_CROSS,
+        SYNTH_PATTERN_GAP02_SK,
+        SYNTH_PATTERN_GAP02_BEARER,
+        "synthPatternSecret",
+        "secondPatternSecret",
+        "synthTokenPattern",
+        "crossBoundSecret",
+        "gap02PatternSecret",
+        "gap02BearerSecret",
+        "sk-or-v1-",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "{label}: leaked secret/fragment '{forbidden}' inside output/artifact"
+        );
+    }
+}
+
+fn read_locate_artifact_payload_fail_closed(storage: &StorageManager, result_id: &str) -> String {
+    let cdb = open_cache_db_fail_closed(storage);
+    cdb.conn()
+        .query_row(
+            "SELECT payload_json FROM locate_artifacts WHERE result_id = ?1",
+            [result_id],
+            |r| r.get(0),
+        )
+        .expect("expected locate_artifacts row for result_id")
+}
+
+fn assert_no_secrets_in_response_cache_rows(storage: &StorageManager) {
+    let cdb = open_cache_db_fail_closed(storage);
+    let mut stmt = cdb
+        .conn()
+        .prepare("SELECT cache_key, policy_scope, response_json FROM jev_response_cache")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap();
+    for row in rows {
+        let (k, sc, body) = row.unwrap();
+        assert_no_synth_secrets("jev_response_cache.cache_key", &k);
+        assert_no_synth_secrets("jev_response_cache.policy_scope", &sc);
+        assert_no_synth_secrets("jev_response_cache.response_json", &body);
+    }
+}
+
 #[test]
 fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_shortlist() {
-    for mode in ["refusal", "malformed", "incomplete", "unknown_qid"] {
+    for mode in [
+        "refusal",
+        "malformed",
+        "incomplete",
+        "unknown_qid",
+        "unknown_qid_secret_only",
+    ] {
         let env = V42Env::new(&format!("fb_{mode}"), "online", "online");
         let repo_s = env.repo.to_string_lossy().into_owned();
         let key_s = env.key_file.to_string_lossy().into_owned();
@@ -362,13 +437,15 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
         assert!(expected_identities.len() >= 2);
 
         let mode_owned = mode.to_string();
-        let expected_calls = if cfg!(feature = "online") && mode == "unknown_qid" {
-            2
+        let expected_calls = if mode == "unknown_qid" {
+            if cfg!(feature = "online") { 3 } else { 2 }
         } else {
             1
         };
         let captured_req: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
         let captured_bg = Arc::clone(&captured_req);
+        let secret_keys_sent = Arc::new(AtomicUsize::new(0));
+        let secret_keys_sent_bg = Arc::clone(&secret_keys_sent);
         let (base_url, hits, handle) = spawn_loopback_decisions_server(expected_calls, move |req| {
             *captured_bg.lock().unwrap() = Some(req.clone());
             let qkeys: Vec<String> = req["questions"].as_object().unwrap().keys().cloned().collect();
@@ -394,6 +471,37 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 }
                 "unknown_qid" => {
                     ans.insert("q_unknown_999".into(), json!({"type": "score", "score": 2.0, "refusal": false}));
+                    for bad_key in [
+                        SYNTH_ACTIVE_KEY.to_string(),
+                        SYNTH_PATTERN_SK_OR_1.to_string(),
+                        SYNTH_PATTERN_SK_OR_2.to_string(),
+                        SYNTH_PATTERN_BEARER.to_string(),
+                        format!("{}{SYNTH_ACTIVE_KEY}", "p".repeat(120)),
+                        format!("{}:{SYNTH_PATTERN_CROSS}", "q".repeat(119)),
+                        format!("{}:{SYNTH_PATTERN_CROSS}2", "q".repeat(119)),
+                        format!("c00:{SYNTH_ACTIVE_KEY}"),
+                        String::new(),
+                    ] {
+                        ans.insert(bad_key, json!({"type": "score", "score": 2.0, "refusal": false}));
+                        secret_keys_sent_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    for k in &qkeys {
+                        ans.insert(k.clone(), json!({"type": "score", "score": 2.0, "refusal": false}));
+                    }
+                }
+                "unknown_qid_secret_only" => {
+                    for bad_key in [
+                        SYNTH_ACTIVE_KEY.to_string(),
+                        SYNTH_PATTERN_SK_OR_1.to_string(),
+                        SYNTH_PATTERN_SK_OR_2.to_string(),
+                        SYNTH_PATTERN_BEARER.to_string(),
+                        format!("{}{SYNTH_ACTIVE_KEY}", "p".repeat(120)),
+                        format!("{}:{SYNTH_PATTERN_CROSS}", "q".repeat(119)),
+                        String::new(),
+                    ] {
+                        ans.insert(bad_key, json!({"type": "score", "score": 2.0, "refusal": false}));
+                        secret_keys_sent_bg.fetch_add(1, Ordering::SeqCst);
+                    }
                     for k in &qkeys {
                         ans.insert(k.clone(), json!({"type": "score", "score": 2.0, "refusal": false}));
                     }
@@ -404,7 +512,7 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 "answers": Value::Object(ans),
                 "usage": {"input_tokens": 120, "output_tokens": 8, "cost": 0.001}
             });
-            if mode_owned == "unknown_qid" {
+            if matches!(mode_owned.as_str(), "unknown_qid" | "unknown_qid_secret_only") {
                 body["raw_provider_debug"] = json!("UNEXPECTED_RAW_PROVIDER_BLOB_DO_NOT_ECHO");
             }
             body
@@ -432,6 +540,7 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
             handle.take().unwrap().join().unwrap();
         }
         let stdout_s = String::from_utf8_lossy(&out.stdout);
+        let stderr_s = String::from_utf8_lossy(&out.stderr);
         assert!(!stdout_s.contains("UNEXPECTED_RAW_PROVIDER_BLOB_DO_NOT_ECHO"));
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
@@ -466,15 +575,83 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 v["shortlist"]["judgment"]["status"]["status"],
                 "rejected_invalid_payload"
             ),
-            "unknown_qid" => {
+            "unknown_qid" | "unknown_qid_secret_only" => {
+                assert!(secret_keys_sent.load(Ordering::SeqCst) >= 7);
                 assert_eq!(
                     v["shortlist"]["judgment"]["status"]["status"],
                     "rejected_unknown_ids"
                 );
-                let unks = v["shortlist"]["judgment"]["unknown_qids"]
+                let unks: Vec<&str> = v["shortlist"]["judgment"]["unknown_qids"]
                     .as_array()
-                    .unwrap();
-                assert!(unks.iter().any(|q| q == "q_unknown_999"));
+                    .unwrap()
+                    .iter()
+                    .map(|q| q.as_str().unwrap())
+                    .collect();
+                assert!(!unks.is_empty());
+                for u in &unks {
+                    assert!(u.len() <= 128, "unknown_qid '{u}' exceeds 128 bytes");
+                    assert!(!["c00", "c01", "c02"].contains(u), "collided with admitted QID: {u}");
+                }
+                assert!(unks.contains(&"[REDACTED]"));
+                assert!(unks.contains(&"[REDACTED_API_KEY]"));
+                assert!(unks.contains(&"Bearer [REDACTED_TOKEN]"));
+                assert!(unks.contains(&"__empty_unknown_qid__"));
+                if mode == "unknown_qid" {
+                    assert!(unks.contains(&"q_unknown_999"));
+                    assert!(unks.contains(&"c00:[REDACTED]"));
+                }
+
+                assert_no_synth_secrets(&format!("{mode}.stdout_json"), &stdout_s);
+                assert_no_synth_secrets(&format!("{mode}.stderr"), &stderr_s);
+                assert_no_synth_secrets(&format!("{mode}.warnings"), &warn_str);
+                assert_no_synth_secrets(
+                    &format!("{mode}.judgment"),
+                    &v["shortlist"]["judgment"].to_string(),
+                );
+                let rid = v["result_id"].as_str().unwrap();
+                let payload_json = read_locate_artifact_payload_fail_closed(&env.storage, rid);
+                assert_no_synth_secrets(&format!("{mode}.locate_artifact"), &payload_json);
+
+                let exp_json = env.run(&[
+                    "locate",
+                    "expand",
+                    rid,
+                    "--repo",
+                    &repo_s,
+                    "--section",
+                    "full",
+                    "--json",
+                ]);
+                assert!(exp_json.status.success(), "{}", String::from_utf8_lossy(&exp_json.stderr));
+                let ejv: Value = serde_json::from_slice(&exp_json.stdout).unwrap();
+                assert_eq!(ejv["is_current"], true);
+                assert_no_synth_secrets(
+                    &format!("{mode}.expand_full_json"),
+                    &String::from_utf8_lossy(&exp_json.stdout),
+                );
+                assert_no_synth_secrets(
+                    &format!("{mode}.expand_full_json_stderr"),
+                    &String::from_utf8_lossy(&exp_json.stderr),
+                );
+
+                let exp_txt = env.run(&[
+                    "locate",
+                    "expand",
+                    rid,
+                    "--repo",
+                    &repo_s,
+                    "--section",
+                    "full",
+                ]);
+                assert!(exp_txt.status.success(), "{}", String::from_utf8_lossy(&exp_txt.stderr));
+                assert_no_synth_secrets(
+                    &format!("{mode}.expand_full_text"),
+                    &String::from_utf8_lossy(&exp_txt.stdout),
+                );
+                assert_no_synth_secrets(
+                    &format!("{mode}.expand_full_text_stderr"),
+                    &String::from_utf8_lossy(&exp_txt.stderr),
+                );
             }
             _ => unreachable!(),
         }
@@ -486,10 +663,45 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
             "mode={mode} must never write jev_response_cache"
         );
         assert_eq!(response_cache_v2_rows(&env.storage), 0);
+        assert_no_secrets_in_response_cache_rows(&env.storage);
 
         if mode == "unknown_qid" {
+            // S02 text output & persisted artifact inspection on direct compact locate
+            let text_out = env.run(&[
+                "--provider",
+                "openrouter",
+                "--base-url",
+                &base_url,
+                "--key-file",
+                &key_s,
+                "locate",
+                "--repo",
+                &repo_s,
+                "--goal",
+                "alpha_handler_token beta_handler_token gamma_handler_token",
+            ]);
+            assert!(text_out.status.success(), "{}", String::from_utf8_lossy(&text_out.stderr));
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            let txt_stdout = String::from_utf8_lossy(&text_out.stdout);
+            let txt_stderr = String::from_utf8_lossy(&text_out.stderr);
+            assert!(txt_stdout.contains("LOCATE_OK"));
+            assert!(txt_stdout.contains("JUDGMENT_FALLBACK"));
+            assert!(txt_stdout.contains("q_unknown_999"));
+            assert_no_synth_secrets("unknown_qid.text_stdout", &txt_stdout);
+            assert_no_synth_secrets("unknown_qid.text_stderr", &txt_stderr);
+            let text_rid = txt_stdout
+                .lines()
+                .next()
+                .and_then(|line| line.split(" | ").find_map(|part| part.strip_prefix("id=")))
+                .expect("compact text header must include result_id")
+                .trim();
+            let text_payload_json = read_locate_artifact_payload_fail_closed(&env.storage, text_rid);
+            assert_no_synth_secrets("unknown_qid.text_locate_artifact", &text_payload_json);
+            assert_eq!(response_cache_total_rows(&env.storage), 0);
+            assert_eq!(response_cache_v2_rows(&env.storage), 0);
+
             // R01-C: Seed exact historical v1 (pre-Option-C) cache entry for this exact request,
-            // then prove historical row is preserved untouched AND cannot obscure Call 2's unknown_qid violation.
+            // then prove historical row is preserved untouched AND cannot obscure Call 3's unknown_qid violation.
             #[cfg(feature = "online")]
             {
                 let captured = captured_req.lock().unwrap().clone().expect("captured payload");
@@ -539,10 +751,14 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
                 assert_eq!(
                     hits.load(Ordering::SeqCst),
-                    2,
-                    "historical v1 cache entry must not suppress second HTTP request"
+                    3,
+                    "historical v1 cache entry must not suppress third HTTP request"
                 );
                 handle.take().unwrap().join().unwrap();
+                let out2_stdout = String::from_utf8_lossy(&out2.stdout);
+                let out2_stderr = String::from_utf8_lossy(&out2.stderr);
+                assert_no_synth_secrets("unknown_qid.call3_stdout", &out2_stdout);
+                assert_no_synth_secrets("unknown_qid.call3_stderr", &out2_stderr);
                 let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
                 assert_eq!(v2["shortlist"]["judgment"]["status"]["status"], "rejected_unknown_ids");
                 assert_eq!(v2["shortlist"]["judgment"]["fallback_used"], true);
@@ -551,11 +767,17 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                     .unwrap()
                     .iter()
                     .any(|q| q == "q_unknown_999"));
+                let rid2 = v2["result_id"].as_str().unwrap();
+                assert_no_synth_secrets(
+                    "unknown_qid.call3_locate_artifact",
+                    &read_locate_artifact_payload_fail_closed(&env.storage, rid2),
+                );
                 assert_eq!(v2["execution_metrics"]["cache_hit"], false);
                 assert_eq!(v2["execution_metrics"]["http_attempts_executed"], 1);
                 assert_eq!(shortlist_candidate_identities(&v2), expected_identities);
                 assert_eq!(response_cache_v2_rows(&env.storage), 0);
                 assert_eq!(response_cache_total_rows(&env.storage), 1);
+                assert_no_secrets_in_response_cache_rows(&env.storage);
                 let cdb_chk = open_cache_db_fail_closed(&env.storage);
                 let (saved_scope, saved_json): (String, String) = cdb_chk
                     .conn()
@@ -573,6 +795,103 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 handle.take().unwrap().join().unwrap();
             }
         }
+    }
+
+    // R02-GAP-02: Verify Strict validation error summary & degraded response scrubbing via direct JevClient::decide
+    #[cfg(feature = "online")]
+    {
+        use jev_client::{ClientConfig, HttpResponse, JevClient, MockTransport, RecordingSleeper};
+        use jev_judgment::{DecisionBackend, DecisionRequest, JudgmentError, ValidationMode};
+        use std::collections::BTreeMap;
+
+        let gap_env = V42Env::new("gap02_direct", "online", "online");
+        let canon_repo = fs::canonicalize(&gap_env.repo).unwrap();
+        let transport = Arc::new(MockTransport::default());
+        transport.push_response(Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&json!({
+                "answers": {
+                    "q0": {"type": SYNTH_ACTIVE_KEY},
+                    "q1": {"type": SYNTH_PATTERN_GAP02_SK},
+                    "q2": {"type": SYNTH_PATTERN_GAP02_BEARER},
+                    "q3": {"type": format!("{}{SYNTH_ACTIVE_KEY}", "z".repeat(380))}
+                }
+            }))
+            .unwrap(),
+        }));
+        transport.push_response(Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&json!({
+                "answers": {
+                    "q0": {"type": "noul", "noul": 0.8},
+                    "q1": {"type": SYNTH_ACTIVE_KEY}
+                }
+            }))
+            .unwrap(),
+        }));
+
+        let client = JevClient::with_transport_lazy(
+            ClientConfig {
+                key_file: Some(gap_env.key_file.clone()),
+                provider: Some("openrouter".to_string()),
+                base_url: Some("http://127.0.0.1:9".to_string()),
+                validation_mode: ValidationMode::Strict,
+                use_cache: true,
+                record_telemetry: false,
+                ..ClientConfig::default()
+            },
+            gap_env.storage.clone(),
+            transport.clone(),
+            Arc::new(RecordingSleeper::default()),
+        )
+        .with_policy_file(gap_env.cfg.join("policy.json"));
+
+        let mut q4 = Map::new();
+        for q in ["q0", "q1", "q2", "q3"] {
+            q4.insert(q.to_string(), json!({"type": "noul"}));
+        }
+        let err = client
+            .decide(&DecisionRequest {
+                state: json!({"task": "gap02 all invalid"}),
+                questions: q4,
+                model: None,
+                assets: None,
+                long_context: false,
+                repo_paths: vec![canon_repo.clone()],
+                data_classes: Vec::new(),
+            })
+            .expect_err("all-invalid Strict response must return TransientError");
+        match err {
+            JudgmentError::TransientError(msg) => {
+                assert!(msg.starts_with("JEV response failed strict validation: "));
+                assert!(msg.contains("[REDACTED]"));
+                assert_no_synth_secrets("gap02_strict_err", &msg);
+            }
+            other => panic!("expected TransientError for GAP-02, got {other:?}"),
+        }
+
+        let mut q2 = Map::new();
+        q2.insert("q0".to_string(), json!({"type": "noul"}));
+        q2.insert("q1".to_string(), json!({"type": "noul"}));
+        let partial = client
+            .decide(&DecisionRequest {
+                state: json!({"task": "gap02 partial invalid"}),
+                questions: q2,
+                model: None,
+                assets: None,
+                long_context: false,
+                repo_paths: vec![canon_repo],
+                data_classes: Vec::new(),
+            })
+            .expect("partial-valid Strict response must return scrubbed degraded response");
+        assert_eq!(partial.as_value()["_jev_validation"]["degraded"], true);
+        let partial_s = partial.as_value().to_string();
+        assert!(partial_s.contains("[REDACTED]"));
+        assert_no_synth_secrets("gap02_partial_resp", &partial_s);
+        assert_eq!(transport.call_count(), 2);
+        assert_eq!(response_cache_total_rows(&gap_env.storage), 0);
     }
 }
 

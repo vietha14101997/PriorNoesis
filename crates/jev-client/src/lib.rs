@@ -852,13 +852,17 @@ impl JevClient {
             ));
         }
         let locate_unknown_qids = if is_locate_request {
-            extract_bounded_locate_unknown_qids(&resp_val, &req.questions)
+            extract_bounded_locate_unknown_qids(&resp_val, &req.questions, api_key.expose())
         } else {
             Vec::new()
         };
         let locate_has_unknown_qids = !locate_unknown_qids.is_empty();
-        let sanitized =
+        let mut sanitized =
             validate_and_sanitize_response(req, &resp_val, self.config.validation_mode)?;
+        if !sanitized.violations.is_empty() {
+            scrub_payload_secrets(&mut sanitized.value);
+            scrub_exact_secret_value(&mut sanitized.value, api_key.expose());
+        }
         let locate_has_refusals =
             is_locate_request && !jev_judgment::find_refusals(&sanitized.value).is_empty();
         let locate_complete_for_cache = !is_locate_request
@@ -901,8 +905,9 @@ impl JevClient {
                 .map(|v| v.to_string())
                 .collect::<Vec<_>>()
                 .join("; ");
+            let clean_summary = sanitize_error_bounded(&summary, api_key.expose(), 400);
             return Err(JudgmentError::TransientError(format!(
-                "JEV response failed strict validation: {summary}"
+                "JEV response failed strict validation: {clean_summary}"
             )));
         }
 
@@ -2092,34 +2097,67 @@ fn truncate_utf8_at_char_boundary(s: &str, max_bytes: usize) -> &str {
     &s[..cut]
 }
 
-fn bounded_unknown_qid_key(raw: &str, questions: &serde_json::Map<String, Value>) -> String {
-    let prefix = truncate_utf8_at_char_boundary(raw, MAX_LOCATE_UNKNOWN_QID_KEY_BYTES);
-    let mut candidate = if prefix.is_empty() {
+fn bounded_unknown_qid_key(
+    raw: &str,
+    questions: &serde_json::Map<String, Value>,
+    secret: &str,
+) -> String {
+    // Scrub exact credential and secret patterns BEFORE any destructive byte truncation
+    // so secrets crossing the final 128-byte cut cannot leave partial leaked prefixes.
+    let scrubbed = jev_core::secrets::scrub_string_secrets(&sanitize_text(raw, secret));
+    let prefix = truncate_utf8_at_char_boundary(&scrubbed, MAX_LOCATE_UNKNOWN_QID_KEY_BYTES);
+    let candidate = if prefix.is_empty() {
         "__empty_unknown_qid__".to_string()
     } else {
         prefix.to_string()
     };
-    if questions.contains_key(&candidate) {
-        candidate.push_str("_unk");
+    if !questions.contains_key(&candidate) {
+        return candidate;
     }
-    candidate
+    for idx in 0usize..=questions.len() {
+        let suffix = if idx == 0 {
+            "_unk".to_string()
+        } else {
+            format!("_unk_{idx}")
+        };
+        let base_max = MAX_LOCATE_UNKNOWN_QID_KEY_BYTES.saturating_sub(suffix.len());
+        let base = truncate_utf8_at_char_boundary(&candidate, base_max);
+        let trial = format!("{base}{suffix}");
+        if !questions.contains_key(&trial) {
+            return trial;
+        }
+    }
+    "__unknown_qid_redacted__".to_string()
 }
 
 fn extract_bounded_locate_unknown_qids(
     raw_resp: &Value,
     questions: &serde_json::Map<String, Value>,
+    secret: &str,
 ) -> Vec<String> {
     let Some(ans) = raw_resp.get("answers").and_then(Value::as_object) else {
         return Vec::new();
     };
+    let mut saw_unknown = false;
     let mut out = BTreeSet::new();
     for k in ans.keys() {
         if !questions.contains_key(k) {
-            out.insert(bounded_unknown_qid_key(k, questions));
-            if out.len() >= MAX_LOCATE_UNKNOWN_QIDS_EVIDENCE {
-                break;
+            saw_unknown = true;
+            let sanitized = bounded_unknown_qid_key(k, questions, secret);
+            if !sanitized.is_empty() && !questions.contains_key(&sanitized) {
+                out.insert(sanitized);
+                if out.len() >= MAX_LOCATE_UNKNOWN_QIDS_EVIDENCE {
+                    break;
+                }
             }
         }
+    }
+    if saw_unknown && out.is_empty() {
+        out.insert(bounded_unknown_qid_key(
+            "__unknown_qid_marker__",
+            questions,
+            secret,
+        ));
     }
     out.into_iter().collect()
 }
