@@ -192,9 +192,7 @@ pub fn resolve_path_fail_closed(path: &Path) -> Result<PathBuf, PathResolutionEr
         match seg {
             PendingSeg::Parent => {
                 resolved.pop();
-                if missing_depth > 0 {
-                    missing_depth -= 1;
-                }
+                missing_depth = missing_depth.saturating_sub(1);
             }
             PendingSeg::Normal(name) => {
                 if missing_depth > 0 {
