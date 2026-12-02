@@ -1,17 +1,19 @@
 use crate::csr::{
-    archived_lookup_symbols_by_name_excluding, archived_lookup_symbols_by_prefix_excluding,
-    archived_search_terms_excluding, archived_search_terms_excluding_scoped,
+    archived_edges_bounded_excluding, archived_lookup_symbols_by_name_excluding,
+    archived_lookup_symbols_by_prefix_excluding, archived_search_terms_excluding,
+    archived_search_terms_excluding_scoped, archived_symbols_in_file_bounded,
     ArchivedCsrGraphSnapshot, CsrBuildError, DocstringScanState, OwnedCsrView,
     SnapshotValidationError,
 };
 use crate::{
-    allocate_two_way_partition_hits, normalize_docstring_query_terms, CapabilitySupport, Confidence,
-    DocstringLimitHit, DocstringPartition, DocstringScanStatus, DocstringSearchError,
-    DocstringSearchLimits, DocstringSearchResult, FileCapability, FileId, FileUnresolvedItems,
-    GraphEdgeRef, GraphIndexView, GraphNodeRef, GraphViewCapabilities, LexicalPartition,
-    MmapCsrView, NodeAstFp, PartitionCoverage, PartitionedSearchError, PartitionedSearchQuota,
-    PartitionedSearchResult, RelationKind, SearchHit, TwoWayPartitionAllocInput,
-    UnresolvedItemsUnavailableReason,
+    allocate_two_way_partition_hits, normalize_docstring_query_terms, AggregateImpactBudgetState,
+    BoundedEdgeQueryBudgets, BoundedEdgesResult, BoundedSymbolsResult, CapabilitySupport,
+    Confidence, DocstringLimitHit, DocstringPartition, DocstringScanStatus, DocstringSearchError,
+    DocstringSearchLimits, DocstringSearchResult, EdgeDirection, FileCapability, FileId,
+    FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef, GraphViewCapabilities,
+    ImpactCompletenessStatus, LexicalPartition, MmapCsrView, NodeAstFp, OrderingScope,
+    PartitionCoverage, PartitionedSearchError, PartitionedSearchQuota, PartitionedSearchResult,
+    RelationKind, SearchHit, TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
 };
 use jev_symbol::NodeId;
 use serde::{Deserialize, Serialize};
@@ -802,6 +804,18 @@ impl<B: GraphIndexView, D: GraphIndexView> BasePlusDeltaView<B, D> {
 
     pub fn delta_files_set(&self) -> &BTreeSet<String> {
         &self.delta_files_set
+    }
+
+    pub fn is_dirty_overlay(&self) -> bool {
+        self.is_dirty_overlay
+    }
+
+    pub fn base_payload_binding_hex(&self) -> &str {
+        &self.base_payload_binding_hex
+    }
+
+    pub fn shadowed_base_files(&self) -> &BTreeSet<String> {
+        &self.shadowed_base_files
     }
 
     pub fn provenance(&self) -> DeltaViewProvenance {
@@ -1739,6 +1753,138 @@ impl<B: GraphIndexView + 'static, D: GraphIndexView + 'static> GraphIndexView fo
             };
         }
         self.base.unresolved_items_in_file(rel_path)
+    }
+
+    fn bounded_adjacency_capability(&self) -> CapabilitySupport {
+        if self.base_archived_csr().is_some() && self.delta_archived_csr().is_some() {
+            CapabilitySupport::Supported
+        } else {
+            CapabilitySupport::Unsupported
+        }
+    }
+
+    fn edges_bounded(
+        &self,
+        node: NodeId,
+        direction: EdgeDirection,
+        budgets: &BoundedEdgeQueryBudgets,
+        aggregate: &mut AggregateImpactBudgetState,
+    ) -> BoundedEdgesResult {
+        let (Some(base_arch), Some(delta_arch)) =
+            (self.base_archived_csr(), self.delta_archived_csr())
+        else {
+            return BoundedEdgesResult {
+                capability_support: CapabilitySupport::Unsupported,
+                edges: Vec::new(),
+                raw_records_inspected: 0,
+                unique_edges_observed_before_limit: 0,
+                truncated_by_raw_budget: false,
+                truncated_by_edge_limit: false,
+                ordering_scope: OrderingScope::BoundedObservedSubsetOnly,
+                completeness_status: ImpactCompletenessStatus::UnsupportedByView,
+                shadowed_records_filtered: 0,
+            };
+        };
+
+        let empty_completeness = if self.is_dirty_overlay {
+            ImpactCompletenessStatus::PartialDirtyTopology
+        } else {
+            ImpactCompletenessStatus::ObservedRelationsCompleteInSupportedView
+        };
+
+        match decode_tagged_u32(node.0) {
+            Some(DecodedId::Delta(raw)) => {
+                if (raw as usize) >= self.delta_node_count {
+                    return BoundedEdgesResult {
+                        capability_support: CapabilitySupport::Supported,
+                        edges: Vec::new(),
+                        raw_records_inspected: 0,
+                        unique_edges_observed_before_limit: 0,
+                        truncated_by_raw_budget: false,
+                        truncated_by_edge_limit: false,
+                        ordering_scope: OrderingScope::CompleteObservedOrder,
+                        completeness_status: empty_completeness,
+                        shadowed_records_filtered: 0,
+                    };
+                }
+                archived_edges_bounded_excluding(
+                    delta_arch,
+                    NodeId(raw),
+                    direction,
+                    budgets,
+                    aggregate,
+                    &[],
+                    self.is_dirty_overlay,
+                    encode_delta_u32,
+                )
+            }
+            Some(DecodedId::Base(raw)) => {
+                let Some((raw_node, _)) = self.decode_base_node_if_unshadowed(raw) else {
+                    return BoundedEdgesResult {
+                        capability_support: CapabilitySupport::Supported,
+                        edges: Vec::new(),
+                        raw_records_inspected: 0,
+                        unique_edges_observed_before_limit: 0,
+                        truncated_by_raw_budget: false,
+                        truncated_by_edge_limit: false,
+                        ordering_scope: OrderingScope::CompleteObservedOrder,
+                        completeness_status: empty_completeness,
+                        shadowed_records_filtered: 0,
+                    };
+                };
+                archived_edges_bounded_excluding(
+                    base_arch,
+                    raw_node,
+                    direction,
+                    budgets,
+                    aggregate,
+                    &self.shadowed_existing_base_fids,
+                    self.is_dirty_overlay,
+                    encode_base_u32,
+                )
+            }
+            None => BoundedEdgesResult {
+                capability_support: CapabilitySupport::Supported,
+                edges: Vec::new(),
+                raw_records_inspected: 0,
+                unique_edges_observed_before_limit: 0,
+                truncated_by_raw_budget: false,
+                truncated_by_edge_limit: false,
+                ordering_scope: OrderingScope::CompleteObservedOrder,
+                completeness_status: empty_completeness,
+                shadowed_records_filtered: 0,
+            },
+        }
+    }
+
+    fn symbols_in_file_bounded(&self, rel_path: &str, max_symbols: usize) -> BoundedSymbolsResult {
+        let (Some(base_arch), Some(delta_arch)) =
+            (self.base_archived_csr(), self.delta_archived_csr())
+        else {
+            return BoundedSymbolsResult {
+                capability_support: CapabilitySupport::Unsupported,
+                symbols: Vec::new(),
+                total_symbols_in_file: None,
+                truncated: false,
+            };
+        };
+        if self.delta_files_set.contains(rel_path) {
+            return archived_symbols_in_file_bounded(
+                delta_arch,
+                rel_path,
+                max_symbols,
+                encode_delta_u32,
+            );
+        }
+        if self.shadowed_base_files.contains(rel_path) {
+            return BoundedSymbolsResult {
+                capability_support: CapabilitySupport::Supported,
+                symbols: Vec::new(),
+                total_symbols_in_file: Some(0),
+                truncated: false,
+            };
+        }
+        archived_symbols_in_file_bounded(base_arch, rel_path, max_symbols, encode_base_u32)
     }
 }
 

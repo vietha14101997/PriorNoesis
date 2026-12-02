@@ -980,6 +980,123 @@ pub(crate) fn allocate_two_way_partition_hits(
     })
 }
 
+pub const HARD_MAX_EDGES_PER_SEED_PER_DIRECTION: usize = 128;
+pub const DEFAULT_MAX_EDGES_PER_SEED_PER_DIRECTION: usize = 32;
+pub const HARD_MAX_RAW_EDGE_RECORDS_INSPECTED_PER_CALL: usize = 2_048;
+pub const DEFAULT_MAX_RAW_EDGE_RECORDS_INSPECTED_PER_CALL: usize = 512;
+pub const MIN_AGGREGATE_RAW_EDGE_RECORDS_INSPECTED: usize = 64;
+pub const DEFAULT_AGGREGATE_RAW_EDGE_RECORDS_INSPECTED: usize = 2_048;
+pub const HARD_MAX_AGGREGATE_RAW_EDGE_RECORDS_INSPECTED: usize = 8_192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeDirection {
+    Outgoing,
+    Incoming,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderingScope {
+    CompleteObservedOrder,
+    BoundedObservedSubsetOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactCompletenessStatus {
+    ObservedRelationsCompleteInSupportedView,
+    PartialDirtyTopology,
+    BudgetLimitedEnumeration,
+    PartialDirtyAndBudgetLimited,
+    UnsupportedByView,
+    UnverifiedExternalView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedEdgeQueryBudgets {
+    pub max_edges_returned: usize,
+    pub max_raw_edge_records_inspected: usize,
+}
+
+impl Default for BoundedEdgeQueryBudgets {
+    fn default() -> Self {
+        Self {
+            max_edges_returned: DEFAULT_MAX_EDGES_PER_SEED_PER_DIRECTION,
+            max_raw_edge_records_inspected: DEFAULT_MAX_RAW_EDGE_RECORDS_INSPECTED_PER_CALL,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateImpactBudgetState {
+    pub max_aggregate_raw_edge_records_inspected: usize,
+    pub total_raw_edge_records_inspected: usize,
+}
+
+impl Default for AggregateImpactBudgetState {
+    fn default() -> Self {
+        Self {
+            max_aggregate_raw_edge_records_inspected: DEFAULT_AGGREGATE_RAW_EDGE_RECORDS_INSPECTED,
+            total_raw_edge_records_inspected: 0,
+        }
+    }
+}
+
+impl AggregateImpactBudgetState {
+    pub fn new(max_aggregate_raw_edge_records_inspected: usize) -> Self {
+        Self {
+            max_aggregate_raw_edge_records_inspected,
+            total_raw_edge_records_inspected: 0,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.max_aggregate_raw_edge_records_inspected
+            .saturating_sub(self.total_raw_edge_records_inspected)
+    }
+
+    pub fn consume(&mut self, n: usize) {
+        self.total_raw_edge_records_inspected =
+            self.total_raw_edge_records_inspected.saturating_add(n);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedEdgeEntry {
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub relation: RelationKind,
+    pub confidence: Confidence,
+    pub source_line: u32,
+    pub site_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedEdgesResult {
+    pub capability_support: CapabilitySupport,
+    pub edges: Vec<BoundedEdgeEntry>,
+    pub raw_records_inspected: usize,
+    pub unique_edges_observed_before_limit: usize,
+    pub truncated_by_raw_budget: bool,
+    pub truncated_by_edge_limit: bool,
+    pub ordering_scope: OrderingScope,
+    pub completeness_status: ImpactCompletenessStatus,
+    pub shadowed_records_filtered: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedSymbolsResult {
+    pub capability_support: CapabilitySupport,
+    pub symbols: Vec<GraphNodeRef>,
+    pub total_symbols_in_file: Option<usize>,
+    pub truncated: bool,
+}
+
+pub fn compute_source_content_blake3(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
 /// Abstraction over graph snapshot views (`MmapCsrView` in v2.0; extensible to `BasePlusDeltaView`).
 pub trait GraphIndexView {
     fn generation_id(&self) -> &str;
@@ -1183,6 +1300,36 @@ pub trait GraphIndexView {
         FileUnresolvedItems::Unavailable {
             known_count: None,
             reason: UnresolvedItemsUnavailableReason::UnsupportedByView,
+        }
+    }
+    fn bounded_adjacency_capability(&self) -> CapabilitySupport {
+        CapabilitySupport::Unsupported
+    }
+    fn edges_bounded(
+        &self,
+        _node: NodeId,
+        _direction: EdgeDirection,
+        _budgets: &BoundedEdgeQueryBudgets,
+        _aggregate: &mut AggregateImpactBudgetState,
+    ) -> BoundedEdgesResult {
+        BoundedEdgesResult {
+            capability_support: CapabilitySupport::Unsupported,
+            edges: Vec::new(),
+            raw_records_inspected: 0,
+            unique_edges_observed_before_limit: 0,
+            truncated_by_raw_budget: false,
+            truncated_by_edge_limit: false,
+            ordering_scope: OrderingScope::BoundedObservedSubsetOnly,
+            completeness_status: ImpactCompletenessStatus::UnsupportedByView,
+            shadowed_records_filtered: 0,
+        }
+    }
+    fn symbols_in_file_bounded(&self, _rel_path: &str, _max_symbols: usize) -> BoundedSymbolsResult {
+        BoundedSymbolsResult {
+            capability_support: CapabilitySupport::Unsupported,
+            symbols: Vec::new(),
+            total_symbols_in_file: None,
+            truncated: false,
         }
     }
 }

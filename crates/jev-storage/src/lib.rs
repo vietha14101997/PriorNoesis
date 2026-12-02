@@ -23,7 +23,10 @@ pub use ir_cache_db::{
     MAX_TOTAL_HYDRATED_BYTES, MAX_UNRESOLVED_WAITERS,
 };
 pub use locks::{AdvisoryFileLock, WorktreeBuildGuard, WorktreeBuildLock, WorktreeBuildLockHandle};
-pub use state_db::StateDb;
+pub use state_db::{
+    QueryWorkError, ReadOnlyAccessMode, ReadOnlyStateDb, ReadOnlyStateOpen,
+    ReadOnlyUnavailableReason, SqliteQueryWorkGuard, StateDb,
+};
 
 use jev_core::paths::{ensure_private_dir, ResolvedPaths};
 use std::path::{Path, PathBuf};
@@ -149,8 +152,252 @@ impl StorageManager {
         StateDb::open(&self.paths.state_db_file, budget)
     }
 
+    pub fn open_state_db_readonly(&self, budget: LockWaitBudget) -> ReadOnlyStateOpen {
+        StateDb::open_readonly(&self.paths.state_db_file, budget)
+    }
+
     pub fn open_cache_db(&self, budget: LockWaitBudget) -> Result<CacheDb, StorageError> {
         ensure_private_dir(&self.paths.cache_dir)?;
         CacheDb::open(&self.paths.cache_db_file, budget)
+    }
+}
+
+/// Open a normalized repository-relative regular file strictly contained inside `repo_root`,
+/// traversing every intermediate directory and the leaf with `O_NOFOLLOW` so neither parent
+/// symlinks nor leaf symlinks/special files can escape containment.
+pub fn open_contained_regular_file_nofollow(
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<std::fs::File, StorageError> {
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains("//")
+    {
+        return Err(StorageError::UnsafePath(format!(
+            "invalid relative path '{rel_path}'"
+        )));
+    }
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(StorageError::UnsafePath(format!(
+            "invalid path segment in '{rel_path}'"
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let abs_root = if repo_root.is_absolute() {
+            repo_root.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(repo_root)
+        };
+        let slash = CString::new("/").expect("static slash");
+        let root_raw = unsafe {
+            libc::open(
+                slash.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Err(StorageError::Io(std::io::Error::last_os_error()));
+        }
+        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        let mut depth = 0usize;
+        for comp in abs_root.components() {
+            match comp {
+                std::path::Component::RootDir | std::path::Component::CurDir => {}
+                std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                    return Err(StorageError::UnsafePath(format!(
+                        "repo_root '{}' contains unsupported component",
+                        repo_root.display()
+                    )));
+                }
+                std::path::Component::Normal(seg) => {
+                    let seg_c = CString::new(seg.as_bytes()).map_err(|_| {
+                        StorageError::UnsafePath(repo_root.display().to_string())
+                    })?;
+                    let next_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if next_raw >= 0 {
+                        cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                        depth += 1;
+                        continue;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    let is_macos_alias = cfg!(target_os = "macos")
+                        && depth == 0
+                        && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+                        && matches!(seg.to_str(), Some("var" | "tmp" | "etc"));
+                    if is_macos_alias {
+                        let priv_c = CString::new("private").expect("static private");
+                        let priv_raw = unsafe {
+                            libc::openat(
+                                cur_fd.as_raw_fd(),
+                                priv_c.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if priv_raw < 0 {
+                            return Err(StorageError::Io(std::io::Error::last_os_error()));
+                        }
+                        let priv_fd = unsafe { OwnedFd::from_raw_fd(priv_raw) };
+                        let target_raw = unsafe {
+                            libc::openat(
+                                priv_fd.as_raw_fd(),
+                                seg_c.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if target_raw < 0 {
+                            return Err(StorageError::Io(std::io::Error::last_os_error()));
+                        }
+                        cur_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
+                        depth += 1;
+                        continue;
+                    }
+                    if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                        return Err(StorageError::UnsafePath(format!(
+                            "repo_root '{}' traverses symlink or non-directory",
+                            repo_root.display()
+                        )));
+                    }
+                    return Err(StorageError::Io(err));
+                }
+            }
+        }
+
+        // Strict componentwise traversal inside repo_root: ZERO symlink tolerance.
+        for dir_seg in &segments[..segments.len() - 1] {
+            let seg_c = CString::new(dir_seg.as_bytes())
+                .map_err(|_| StorageError::UnsafePath(rel_path.to_string()))?;
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                    return Err(StorageError::UnsafePath(format!(
+                        "relative path '{}' traverses symlink or non-directory component '{}'",
+                        rel_path, dir_seg
+                    )));
+                }
+                return Err(StorageError::Io(err));
+            }
+            cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        let leaf_c = CString::new(segments[segments.len() - 1].as_bytes())
+            .map_err(|_| StorageError::UnsafePath(rel_path.to_string()))?;
+        let leaf_raw = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if leaf_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(StorageError::UnsafePath(format!(
+                    "leaf path '{rel_path}' is a symlink"
+                )));
+            }
+            return Err(StorageError::Io(err));
+        }
+        let leaf_fd = unsafe { OwnedFd::from_raw_fd(leaf_raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(leaf_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(StorageError::Io(std::io::Error::last_os_error()));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(StorageError::UnsafePath(format!(
+                "path '{rel_path}' is not a regular file"
+            )));
+        }
+        Ok(std::fs::File::from(leaf_fd))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = repo_root;
+        Err(StorageError::UnsupportedPlatform(
+            "contained O_NOFOLLOW source reads require Unix".to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use tempfile::TempDir;
+
+    #[test]
+    fn l4_final04_contained_repo_open_rejects_parent_and_leaf_symlink_escape() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(repo.join("src/nested")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let good_file = repo.join("src/nested/ok.py");
+        std::fs::write(&good_file, b"def ok(): return 1\n").unwrap();
+
+        let secret = outside.join("secret.py");
+        std::fs::write(&secret, b"SECRET=1\n").unwrap();
+
+        // Normal regular file inside repo succeeds
+        let mut f = open_contained_regular_file_nofollow(&repo, "src/nested/ok.py").unwrap();
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"def ok(): return 1\n");
+
+        #[cfg(unix)]
+        {
+            // Parent symlink dir escape even when leaf is regular file
+            std::os::unix::fs::symlink(&outside, repo.join("src/linkdir")).unwrap();
+            let parent_err = open_contained_regular_file_nofollow(&repo, "src/linkdir/secret.py")
+                .unwrap_err();
+            assert!(
+                matches!(parent_err, StorageError::UnsafePath(_)),
+                "got {parent_err:?}"
+            );
+
+            // Leaf symlink escape
+            std::os::unix::fs::symlink(&secret, repo.join("src/leaf_link.py")).unwrap();
+            let leaf_err =
+                open_contained_regular_file_nofollow(&repo, "src/leaf_link.py").unwrap_err();
+            assert!(matches!(leaf_err, StorageError::UnsafePath(_)));
+        }
+
+        assert!(matches!(
+            open_contained_regular_file_nofollow(&repo, "../outside/secret.py"),
+            Err(StorageError::UnsafePath(_))
+        ));
     }
 }

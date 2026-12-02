@@ -3,7 +3,7 @@ use crate::harvest::{
     harvest_verified_from_session, reconcile_completeness_for_final_count, DocstringEvidenceRecord,
     DocstringCoverageRecord, HarvestError, HarvestL3Policy, HarvestRequest, HarvestChannel,
     PartitionCoverageRecord, RetrievalCompleteness, RetrievalSummaryStatus,
-    RetrievalVocabularyScope, L3_DOCUMENTED_LIMITATIONS,
+    RetrievalVocabularyScope, VerifiedSessionSeal, L3_DOCUMENTED_LIMITATIONS,
 };
 use crate::judge::{
     judge_verified, JudgeError, JudgmentDiagnostics, JudgmentPolicy, UnverifiedSyntheticJudged,
@@ -660,7 +660,69 @@ pub fn build_shortlist_verified<'s>(
     judged: VerifiedJudged<'s>,
     policy: &ShortlistPolicy,
 ) -> Result<ShortlistResult, ShortlistError> {
-    let (session_ptr, view_data_ptr, handle, _seal, dto, completeness) = judged.into_parts();
+    let verified = build_shortlist_verified_sealed(session, judged, policy)?;
+    Ok(verified.dto)
+}
+
+/// Sealed session-bound Stage 3b shortlist carrier (`L4-RC07`).
+///
+/// Rejects mutating `shortlist` in place after L3 shortlist construction:
+/// ```rust,compile_fail,E0596
+/// fn check(verified: jev_locate::VerifiedShortlist<'_>) {
+///     verified.result().shortlist.clear();
+/// }
+/// ```
+///
+/// Rejects deserializing forged `VerifiedShortlist` values:
+/// ```rust,compile_fail,E0277
+/// fn check<T: serde::de::DeserializeOwned>(_v: T) {}
+/// fn use_it() {
+///     check::<jev_locate::VerifiedShortlist<'static>>;
+/// }
+/// ```
+pub struct VerifiedShortlist<'s> {
+    pub(crate) session_ptr: Option<usize>,
+    pub(crate) view_data_ptr: usize,
+    pub(crate) handle: HarvestViewHandle<'s>,
+    pub(crate) _seal: VerifiedSessionSeal,
+    dto: ShortlistResult,
+}
+
+impl<'s> VerifiedShortlist<'s> {
+    /// Immutable read-only borrow of the sealed Stage 3b shortlist DTO.
+    pub fn result(&self) -> &ShortlistResult {
+        &self.dto
+    }
+
+    /// Effective Stage 0 view generation bound to this shortlist.
+    pub fn view_generation_id(&self) -> &str {
+        self.handle.summary().effective_view_generation_id.as_str()
+    }
+
+    pub(crate) fn parts(
+        &self,
+    ) -> (
+        Option<usize>,
+        usize,
+        &HarvestViewHandle<'s>,
+        &ShortlistResult,
+    ) {
+        (
+            self.session_ptr,
+            self.view_data_ptr,
+            &self.handle,
+            &self.dto,
+        )
+    }
+}
+
+/// Verified Stage 3b finite adaptive shortlist builder returning a sealed `VerifiedShortlist<'s>`.
+pub fn build_shortlist_verified_sealed<'s>(
+    session: &'s Stage0Session,
+    judged: VerifiedJudged<'s>,
+    policy: &ShortlistPolicy,
+) -> Result<VerifiedShortlist<'s>, ShortlistError> {
+    let (session_ptr, view_data_ptr, handle, seal, dto, completeness) = judged.into_parts();
     if let Err(reason) = check_session_matches_verified(
         session,
         session_ptr,
@@ -671,7 +733,85 @@ pub fn build_shortlist_verified<'s>(
         return Err(ShortlistError::StaleOrMismatchedSession { reason });
     }
     let comm_sup = handle.view().capabilities().communities;
-    execute_shortlist_engine(dto, Some(completeness), policy, comm_sup)
+    let shortlist_dto = execute_shortlist_engine(dto, Some(completeness), policy, comm_sup)?;
+    Ok(VerifiedShortlist {
+        session_ptr,
+        view_data_ptr,
+        handle,
+        _seal: seal,
+        dto: shortlist_dto,
+    })
+}
+
+/// Deterministic logical UTF-8 payload byte charge for `ShortlistResult` (`L4-RC04`).
+///
+/// Covers all retained fields in `ShortlistResult` with fixed-width 8-byte charges for
+/// index slices (`selected_indices_before_budget.len() * 8`, `admitted_positions.len() * 8`).
+pub fn shortlist_result_logical_bytes(res: &ShortlistResult) -> usize {
+    let mut total: usize = 128usize.saturating_add(res.view_generation_id.len());
+    for c in &res.shortlist {
+        let mut c_bytes: usize = 64usize
+            .saturating_add(c.rel_path.len())
+            .saturating_add(c.view_generation_id.len())
+            .saturating_add(c.channels.len().saturating_mul(4));
+        for sym in &c.matched_symbols {
+            c_bytes = c_bytes
+                .saturating_add(32)
+                .saturating_add(sym.canonical_key.len())
+                .saturating_add(sym.name.len())
+                .saturating_add(sym.kind.len());
+        }
+        if let Some(ref fc) = c.file_capability {
+            c_bytes = c_bytes
+                .saturating_add(24)
+                .saturating_add(fc.language.len())
+                .saturating_add(fc.parse_status.len())
+                .saturating_add(fc.symbol_resolution.len())
+                .saturating_add(fc.call_graph.len());
+        }
+        if let Some(ref cm) = c.community {
+            c_bytes = c_bytes
+                .saturating_add(16)
+                .saturating_add(cm.name.as_deref().map_or(0, str::len));
+        }
+        if let Some(ref dev) = c.docstring_evidence {
+            c_bytes = c_bytes.saturating_add(dev.shortlist_byte_charge());
+        }
+        total = total.saturating_add(c_bytes);
+    }
+
+    let d = &res.diagnostics;
+    let mut diag_bytes: usize = 96usize
+        .saturating_add(d.reasons.len().saturating_mul(4))
+        .saturating_add(d.omitted_partitions.len().saturating_mul(8))
+        .saturating_add(d.tokenizer_model_independent_note.len())
+        .saturating_add(d.selected_indices_before_budget.len().saturating_mul(8));
+    for s in &d.p1_expanded_short_names {
+        diag_bytes = diag_bytes.saturating_add(s.len());
+    }
+    total = total.saturating_add(diag_bytes);
+
+    let j = &res.judgment;
+    let mut judge_bytes: usize = 48usize.saturating_add(j.admitted_positions.len().saturating_mul(8));
+    for q in &j.unknown_qids {
+        judge_bytes = judge_bytes.saturating_add(q.len());
+    }
+    for q in &j.refused_qids {
+        judge_bytes = judge_bytes.saturating_add(q.len());
+    }
+    total = total.saturating_add(judge_bytes);
+
+    let rc = &res.completeness;
+    let mut comp_bytes: usize = 160usize
+        .saturating_add(rc.channel_coverage.len().saturating_mul(40))
+        .saturating_add(64);
+    for u in &rc.unsupported_capabilities {
+        comp_bytes = comp_bytes.saturating_add(u.len());
+    }
+    for l in &rc.documented_limitations {
+        comp_bytes = comp_bytes.saturating_add(l.len());
+    }
+    total.saturating_add(comp_bytes)
 }
 
 /// Explicitly isolated synthetic/unverified shortlist builder (`ER-L3-01`).
@@ -710,10 +850,21 @@ pub fn locate_from_session(
     policy: &LocatePolicy,
     backend: Option<&dyn DecisionBackend>,
 ) -> Result<ShortlistResult, LocateError> {
+    let verified = locate_verified_from_session(session, req, policy, backend)?;
+    Ok(verified.dto)
+}
+
+/// End-to-end verified production pipeline returning a session-sealed `VerifiedShortlist<'s>` (`L4-RC07`).
+pub fn locate_verified_from_session<'s>(
+    session: &'s Stage0Session,
+    req: &HarvestRequest,
+    policy: &LocatePolicy,
+    backend: Option<&dyn DecisionBackend>,
+) -> Result<VerifiedShortlist<'s>, LocateError> {
     let verified_harvest = harvest_verified_from_session(session, req, &policy.harvest)?;
     let verified_ranked = rank_verified(session, verified_harvest, &policy.rank)?;
     let verified_judged = judge_verified(session, verified_ranked, backend, &policy.judgment)?;
-    Ok(build_shortlist_verified(
+    Ok(build_shortlist_verified_sealed(
         session,
         verified_judged,
         &policy.shortlist,

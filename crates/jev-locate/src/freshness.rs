@@ -27,8 +27,8 @@ use jev_graph::scanner::{
 };
 use jev_graph::scanner::enabled_implemented_langs_mask;
 use jev_graph::{
-    compute_external_view_content_binding, BasePlusDeltaView, DeltaViewProvenance,
-    GraphIndexView, MmapCsrView, OwnedCsrView, TopologyCompleteness,
+    compute_external_view_content_binding, compute_source_content_blake3, BasePlusDeltaView,
+    DeltaViewProvenance, GraphIndexView, MmapCsrView, OwnedCsrView, TopologyCompleteness,
 };
 #[cfg(any(
     feature = "lang-python",
@@ -53,20 +53,7 @@ use jev_graph::OverlayBudgets;
 ))]
 use jev_storage::{GraphManifest, GraphWorktreeLayout, WorktreeDirHandle};
 use serde::{Deserialize, Serialize};
-#[cfg(any(
-    feature = "lang-python",
-    feature = "tier1a-langs",
-    feature = "tier1b-langs",
-    feature = "tier2-langs"
-))]
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(not(any(
-    feature = "lang-python",
-    feature = "tier1a-langs",
-    feature = "tier1b-langs",
-    feature = "tier2-langs"
-)))]
-use std::collections::BTreeSet;
 #[cfg(any(
     feature = "lang-python",
     feature = "tier1a-langs",
@@ -81,7 +68,7 @@ use std::fs;
     feature = "tier2-langs"
 ))]
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(any(
     feature = "lang-python",
     feature = "tier1a-langs",
@@ -96,6 +83,9 @@ pub const DEFAULT_MAX_OBSERVED_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 pub const HARD_MAX_OBSERVED_SOURCE_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_REVALIDATION_RETRIES: usize = 2;
 pub const HARD_MAX_REVALIDATION_RETRIES: usize = 8;
+pub const MIN_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES: usize = 4_096;
+pub const DEFAULT_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES: usize = 8_388_608;
+pub const HARD_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES: usize = 16_777_216;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +102,7 @@ pub struct FreshnessPolicy {
     pub max_observed_worktree_files: usize,
     pub max_observed_source_bytes: usize,
     pub max_revalidation_retries: usize,
+    pub max_observed_capture_digest_metadata_bytes: usize,
 }
 
 impl Default for FreshnessPolicy {
@@ -123,6 +114,8 @@ impl Default for FreshnessPolicy {
             max_observed_worktree_files: DEFAULT_MAX_OBSERVED_WORKTREE_FILES,
             max_observed_source_bytes: DEFAULT_MAX_OBSERVED_SOURCE_BYTES,
             max_revalidation_retries: DEFAULT_MAX_REVALIDATION_RETRIES,
+            max_observed_capture_digest_metadata_bytes:
+                DEFAULT_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES,
         }
     }
 }
@@ -149,6 +142,23 @@ impl FreshnessPolicy {
                 resource: "max_revalidation_retries".to_string(),
                 actual: self.max_revalidation_retries,
                 limit: HARD_MAX_REVALIDATION_RETRIES,
+            });
+        }
+        if self.max_observed_capture_digest_metadata_bytes
+            < MIN_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+            || self.max_observed_capture_digest_metadata_bytes
+                > HARD_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+        {
+            return Err(UnavailableReason::ObservationBudgetExceeded {
+                resource: "max_observed_capture_digest_metadata_bytes".to_string(),
+                actual: self.max_observed_capture_digest_metadata_bytes,
+                limit: if self.max_observed_capture_digest_metadata_bytes
+                    < MIN_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+                {
+                    MIN_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+                } else {
+                    HARD_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+                },
             });
         }
         if let Err(e) = self.overlay_budgets.validate() {
@@ -504,6 +514,65 @@ impl Stage0ActiveView {
     }
 }
 
+pub fn build_captured_file_blake3_map(
+    sources: &BTreeMap<String, Vec<u8>>,
+    max_observed_capture_digest_metadata_bytes: usize,
+) -> Result<BTreeMap<String, ([u8; 32], usize)>, UnavailableReason> {
+    if !(MIN_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+        ..=HARD_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES)
+        .contains(&max_observed_capture_digest_metadata_bytes)
+    {
+        return Err(UnavailableReason::ObservationBudgetExceeded {
+            resource: "max_observed_capture_digest_metadata_bytes".to_string(),
+            actual: max_observed_capture_digest_metadata_bytes,
+            limit: if max_observed_capture_digest_metadata_bytes
+                < MIN_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+            {
+                MIN_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+            } else {
+                HARD_MAX_OBSERVED_CAPTURE_DIGEST_METADATA_BYTES
+            },
+        });
+    }
+    if sources.len() > HARD_MAX_OBSERVED_WORKTREE_FILES {
+        return Err(UnavailableReason::ObservationBudgetExceeded {
+            resource: "max_observed_worktree_files".to_string(),
+            actual: sources.len(),
+            limit: HARD_MAX_OBSERVED_WORKTREE_FILES,
+        });
+    }
+    let mut map = BTreeMap::new();
+    let mut used_bytes: usize = 0;
+    for (rel_path, bytes) in sources {
+        let entry_bytes = rel_path.len().checked_add(32 + 24).ok_or(
+            UnavailableReason::ObservationBudgetExceeded {
+                resource: "max_observed_capture_digest_metadata_bytes".to_string(),
+                actual: usize::MAX,
+                limit: max_observed_capture_digest_metadata_bytes,
+            },
+        )?;
+        used_bytes = used_bytes.checked_add(entry_bytes).ok_or(
+            UnavailableReason::ObservationBudgetExceeded {
+                resource: "max_observed_capture_digest_metadata_bytes".to_string(),
+                actual: usize::MAX,
+                limit: max_observed_capture_digest_metadata_bytes,
+            },
+        )?;
+        if used_bytes > max_observed_capture_digest_metadata_bytes {
+            return Err(UnavailableReason::ObservationBudgetExceeded {
+                resource: "max_observed_capture_digest_metadata_bytes".to_string(),
+                actual: used_bytes,
+                limit: max_observed_capture_digest_metadata_bytes,
+            });
+        }
+        map.insert(
+            rel_path.clone(),
+            (compute_source_content_blake3(bytes), bytes.len()),
+        );
+    }
+    Ok(map)
+}
+
 pub struct Stage0Session {
     pub state: GraphFreshnessState,
     pub worktree_id: String,
@@ -511,6 +580,9 @@ pub struct Stage0Session {
     pub live_git_head: Option<String>,
     active_view: Option<Stage0ActiveView>,
     provenance_summary: Option<HarvestProvenanceSummary>,
+    worktree_root: Option<PathBuf>,
+    captured_file_blake3: BTreeMap<String, ([u8; 32], usize)>,
+    captured_dirty_overlay_sources: BTreeMap<String, Vec<u8>>,
 }
 
 impl Stage0Session {
@@ -518,8 +590,30 @@ impl Stage0Session {
         self.active_view.as_ref().map(Stage0ActiveView::as_view)
     }
 
+    pub(crate) fn active_view_enum(&self) -> Option<&Stage0ActiveView> {
+        self.active_view.as_ref()
+    }
+
     pub fn provenance_summary(&self) -> Option<&HarvestProvenanceSummary> {
         self.provenance_summary.as_ref()
+    }
+
+    pub fn worktree_root(&self) -> Option<&Path> {
+        self.worktree_root.as_deref()
+    }
+
+    pub fn captured_file_blake3(&self, rel_path: &str) -> Option<([u8; 32], usize)> {
+        self.captured_file_blake3.get(rel_path).copied()
+    }
+
+    pub fn captured_file_blake3_count(&self) -> usize {
+        self.captured_file_blake3.len()
+    }
+
+    pub(crate) fn captured_dirty_overlay_source(&self, rel_path: &str) -> Option<&[u8]> {
+        self.captured_dirty_overlay_sources
+            .get(rel_path)
+            .map(Vec::as_slice)
     }
 
     /// Production session-bound Stage 1 handle: pairs the verified view & Stage 0 provenance atomically.
@@ -557,6 +651,9 @@ fn non_usable_session(
         live_git_head,
         active_view: None,
         provenance_summary: None,
+        worktree_root: None,
+        captured_file_blake3: BTreeMap::new(),
+        captured_dirty_overlay_sources: BTreeMap::new(),
     }
 }
 
@@ -937,6 +1034,21 @@ fn evaluate_unix_with_adapters<F: FnMut(usize)>(
                 }
             }
 
+            let captured_file_blake3 = match build_captured_file_blake3_map(
+                &live_snap.sources,
+                policy.max_observed_capture_digest_metadata_bytes,
+            ) {
+                Ok(m) => m,
+                Err(reason) => {
+                    return non_usable_session(
+                        GraphFreshnessState::FreshnessUnavailable(reason),
+                        worktree_id,
+                        Some(base_ident),
+                        live_head_hex,
+                    );
+                }
+            };
+
             let state = GraphFreshnessState::UsableFresh {
                 exact_live_state_match: true,
                 git_worktree_clean: git_clean,
@@ -986,6 +1098,9 @@ fn evaluate_unix_with_adapters<F: FnMut(usize)>(
                 live_git_head: live_head_hex,
                 active_view: Some(active),
                 provenance_summary: Some(summary),
+                worktree_root: Some(root.to_path_buf()),
+                captured_file_blake3,
+                captured_dirty_overlay_sources: BTreeMap::new(),
             };
         }
 
@@ -1116,6 +1231,21 @@ fn evaluate_unix_with_adapters<F: FnMut(usize)>(
                     }
                 }
 
+                let captured_file_blake3 = match build_captured_file_blake3_map(
+                    &live_snap.sources,
+                    policy.max_observed_capture_digest_metadata_bytes,
+                ) {
+                    Ok(m) => m,
+                    Err(reason) => {
+                        return non_usable_session(
+                            GraphFreshnessState::FreshnessUnavailable(reason),
+                            worktree_id,
+                            Some(base_ident),
+                            live_head_hex,
+                        );
+                    }
+                };
+                let captured_dirty_overlay_sources = dirty_changes.upserted_sources();
                 let shadowed = dirty_changes.shadowed_paths().clone();
                 let digest_hex = dirty_changes.change_set_digest_hex().to_string();
                 let state = GraphFreshnessState::UsableWithDirtyOverlay {
@@ -1206,6 +1336,9 @@ fn evaluate_unix_with_adapters<F: FnMut(usize)>(
                     live_git_head: live_head_hex,
                     active_view: Some(active),
                     provenance_summary: Some(summary),
+                    worktree_root: Some(root.to_path_buf()),
+                    captured_file_blake3,
+                    captured_dirty_overlay_sources,
                 };
             }
         }

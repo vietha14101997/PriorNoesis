@@ -1,21 +1,23 @@
 use crate::csr::{
-    archived_capabilities, archived_community_names, archived_file_capability,
-    archived_file_community_id, archived_file_count, archived_file_id, archived_file_path,
-    archived_files, archived_files_with_prefix, archived_incoming_compact_edges,
-    archived_incoming_edges, archived_lookup_symbol, archived_lookup_symbols_by_name,
-    archived_lookup_symbols_by_prefix, archived_node_ast_fp, archived_node_by_id,
-    archived_node_community_id, archived_outgoing_compact_edges, archived_outgoing_edges,
-    archived_representative_symbol_in_file, archived_search_stored_docstrings_single_base,
-    archived_search_terms, archived_search_terms_partitioned_single_base, archived_source_revision,
-    archived_symbols_in_file, archived_unresolved_items_in_file, decode_preamble,
-    validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
+    archived_capabilities, archived_community_names, archived_edges_bounded_excluding,
+    archived_file_capability, archived_file_community_id, archived_file_count, archived_file_id,
+    archived_file_path, archived_files, archived_files_with_prefix,
+    archived_incoming_compact_edges, archived_incoming_edges, archived_lookup_symbol,
+    archived_lookup_symbols_by_name, archived_lookup_symbols_by_prefix, archived_node_ast_fp,
+    archived_node_by_id, archived_node_community_id, archived_outgoing_compact_edges,
+    archived_outgoing_edges, archived_representative_symbol_in_file,
+    archived_search_stored_docstrings_single_base, archived_search_terms,
+    archived_search_terms_partitioned_single_base, archived_source_revision,
+    archived_symbols_in_file, archived_symbols_in_file_bounded, archived_unresolved_items_in_file,
+    decode_preamble, validate_framed_snapshot, ArchivedCsrGraphSnapshot, CompactEdge, IndexHeader,
     ManifestExpectation, OwnedCsrView, SnapshotValidationError, MAX_SNAPSHOT_BYTES, PREAMBLE_SIZE,
 };
 use crate::{
+    AggregateImpactBudgetState, BoundedEdgeQueryBudgets, BoundedEdgesResult, BoundedSymbolsResult,
     CapabilitySupport, DocstringSearchError, DocstringSearchLimits, DocstringSearchResult,
-    FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef,
-    GraphViewCapabilities, NodeAstFp, PartitionedSearchError, PartitionedSearchQuota,
-    PartitionedSearchResult, SearchHit,
+    EdgeDirection, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView,
+    GraphNodeRef, GraphViewCapabilities, NodeAstFp, PartitionedSearchError,
+    PartitionedSearchQuota, PartitionedSearchResult, SearchHit,
 };
 #[cfg(any(
     test,
@@ -582,6 +584,33 @@ impl GraphIndexView for MmapCsrView {
 
     fn unresolved_items_in_file(&self, rel_path: &str) -> FileUnresolvedItems {
         archived_unresolved_items_in_file(self.archived(), rel_path)
+    }
+
+    fn bounded_adjacency_capability(&self) -> CapabilitySupport {
+        CapabilitySupport::Supported
+    }
+
+    fn edges_bounded(
+        &self,
+        node: NodeId,
+        direction: EdgeDirection,
+        budgets: &BoundedEdgeQueryBudgets,
+        aggregate: &mut AggregateImpactBudgetState,
+    ) -> BoundedEdgesResult {
+        archived_edges_bounded_excluding(
+            self.archived(),
+            node,
+            direction,
+            budgets,
+            aggregate,
+            &[],
+            false,
+            |raw| raw,
+        )
+    }
+
+    fn symbols_in_file_bounded(&self, rel_path: &str, max_symbols: usize) -> BoundedSymbolsResult {
+        archived_symbols_in_file_bounded(self.archived(), rel_path, max_symbols, |raw| raw)
     }
 }
 

@@ -1079,3 +1079,267 @@ pub fn prepare_hook_file_recall_with_resolver(
         suppressed_count,
     }
 }
+
+pub const L4_DECAY_HALF_LIFE_DAYS: f64 = 14.0;
+pub const L4_DECAY_PRUNE_THRESHOLD: f64 = 0.12;
+pub const L4_MAX_ALLOWED_FUTURE_SKEW_SECS: f64 = 300.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum L4DecaySuppressionReason {
+    MalformedTimestamp,
+    FutureTimestampBeyondSkew,
+    BelowInfluenceThreshold,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct L4ConservativeDecayResult {
+    pub effective_ts: f64,
+    pub age_days: f64,
+    pub raw_weight: f64,
+    pub rounded_weight: f64,
+    pub half_life_days: f64,
+    pub corroboration_multiplier: f64,
+    pub clamped_future_skew: bool,
+    pub skew_secs: f64,
+    pub corroboration_refresh_suspect: bool,
+    pub below_threshold: bool,
+    pub suppression_reason: Option<L4DecaySuppressionReason>,
+}
+
+pub fn round_half_away_to_6_decimals(val: f64) -> f64 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    (val * 1_000_000.0).round() / 1_000_000.0
+}
+
+pub fn compute_l4_conservative_decay(
+    created_at: f64,
+    updated_at: f64,
+    now: f64,
+    corroboration_count: u32,
+) -> L4ConservativeDecayResult {
+    let corroboration_refresh_suspect = corroboration_count > 1 && updated_at > created_at;
+    if !created_at.is_finite()
+        || !updated_at.is_finite()
+        || !now.is_finite()
+        || created_at < 0.0
+        || updated_at < 0.0
+        || now < 0.0
+    {
+        return L4ConservativeDecayResult {
+            effective_ts: 0.0,
+            age_days: 0.0,
+            raw_weight: 0.0,
+            rounded_weight: 0.0,
+            half_life_days: L4_DECAY_HALF_LIFE_DAYS,
+            corroboration_multiplier: 1.0,
+            clamped_future_skew: false,
+            skew_secs: 0.0,
+            corroboration_refresh_suspect,
+            below_threshold: true,
+            suppression_reason: Some(L4DecaySuppressionReason::MalformedTimestamp),
+        };
+    }
+
+    let effective_ts = created_at.min(updated_at);
+    let max_ts = created_at.max(updated_at);
+    let skew_secs = (max_ts - now).max(0.0);
+    if skew_secs > L4_MAX_ALLOWED_FUTURE_SKEW_SECS {
+        return L4ConservativeDecayResult {
+            effective_ts,
+            age_days: 0.0,
+            raw_weight: 0.0,
+            rounded_weight: 0.0,
+            half_life_days: L4_DECAY_HALF_LIFE_DAYS,
+            corroboration_multiplier: 1.0,
+            clamped_future_skew: false,
+            skew_secs,
+            corroboration_refresh_suspect,
+            below_threshold: true,
+            suppression_reason: Some(L4DecaySuppressionReason::FutureTimestampBeyondSkew),
+        };
+    }
+
+    let clamped_future_skew = effective_ts > now || skew_secs > 0.0;
+    let age_secs = (now - effective_ts).max(0.0);
+    let age_days = age_secs / 86_400.0;
+    let raw_weight = (0.5_f64).powf(age_days / L4_DECAY_HALF_LIFE_DAYS);
+    let rounded_weight = round_half_away_to_6_decimals(raw_weight);
+    let below_threshold = rounded_weight < L4_DECAY_PRUNE_THRESHOLD;
+
+    L4ConservativeDecayResult {
+        effective_ts,
+        age_days,
+        raw_weight,
+        rounded_weight,
+        half_life_days: L4_DECAY_HALF_LIFE_DAYS,
+        corroboration_multiplier: 1.0,
+        clamped_future_skew,
+        skew_secs,
+        corroboration_refresh_suspect,
+        below_threshold,
+        suppression_reason: if below_threshold {
+            Some(L4DecaySuppressionReason::BelowInfluenceThreshold)
+        } else {
+            None
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TechnicalEvidenceStrength {
+    UnverifiedAssertion,
+    WeakCommitAssociation,
+    StoredVerificationClaimUnreplayed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HumanAuthorityStrength {
+    None,
+    CallerAssertedOwnerFlagOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct L4AuthorityAssessment {
+    pub technical_evidence: TechnicalEvidenceStrength,
+    pub human_authority: HumanAuthorityStrength,
+    pub binding_authority_granted: bool,
+    pub malformed_metadata: bool,
+    pub caveats: Vec<&'static str>,
+}
+
+pub fn classify_l4_authority(
+    trust_raw: &str,
+    evidence_raw: &str,
+    evidence_meta_json: &str,
+) -> L4AuthorityAssessment {
+    let mut caveats = Vec::new();
+    let parsed_meta = serde_json::from_str::<serde_json::Value>(evidence_meta_json).ok();
+    let meta_valid = parsed_meta.as_ref().is_some_and(|v| v.is_object());
+    let trust_valid = matches!(
+        trust_raw,
+        "TENTATIVE" | "REFERENCE_CONFIRMED" | "OWNER_CONFIRMED" | "EVIDENCE_VERIFIED"
+    );
+
+    if !meta_valid || !trust_valid {
+        caveats.push("MalformedOrUnverifiedMetadata");
+        return L4AuthorityAssessment {
+            technical_evidence: TechnicalEvidenceStrength::UnverifiedAssertion,
+            human_authority: HumanAuthorityStrength::None,
+            binding_authority_granted: false,
+            malformed_metadata: true,
+            caveats,
+        };
+    }
+
+    let meta_obj = parsed_meta
+        .as_ref()
+        .and_then(|v| v.as_object());
+    let owner_flag_in_meta = meta_obj
+        .and_then(|m| m.get("owner_provenance"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let human_authority =
+        if trust_raw == "OWNER_CONFIRMED" || owner_flag_in_meta || evidence_raw == "owner_confirmed"
+        {
+            caveats.push("CallerAssertedOwnerDowngraded");
+            HumanAuthorityStrength::CallerAssertedOwnerFlagOnly
+        } else {
+            HumanAuthorityStrength::None
+        };
+
+    let technical_evidence = if evidence_raw.starts_with("test:")
+        || (trust_raw == "EVIDENCE_VERIFIED" && human_authority == HumanAuthorityStrength::None)
+    {
+        TechnicalEvidenceStrength::StoredVerificationClaimUnreplayed
+    } else if evidence_raw.starts_with("commit:")
+        || (trust_raw == "REFERENCE_CONFIRMED" && human_authority == HumanAuthorityStrength::None)
+    {
+        TechnicalEvidenceStrength::WeakCommitAssociation
+    } else {
+        TechnicalEvidenceStrength::UnverifiedAssertion
+    };
+
+    L4AuthorityAssessment {
+        technical_evidence,
+        human_authority,
+        binding_authority_granted: false,
+        malformed_metadata: false,
+        caveats,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l4_rc03_conservative_decay_boundaries_and_skew_clamping() {
+        let now = 1_796_000_000.0_f64;
+
+        let d0 = compute_l4_conservative_decay(now, now, now, 1);
+        assert_eq!(d0.effective_ts, now);
+        assert!(!d0.clamped_future_skew);
+        assert_eq!(d0.age_days, 0.0);
+        assert_eq!(d0.raw_weight, 1.0);
+        assert_eq!(d0.rounded_weight, 1.0);
+        assert!(!d0.below_threshold);
+        assert_eq!(d0.corroboration_multiplier, 1.0);
+
+        let d14 = compute_l4_conservative_decay(now - 14.0 * 86_400.0, now - 14.0 * 86_400.0, now, 1);
+        assert_eq!(d14.age_days, 14.0);
+        assert_eq!(d14.rounded_weight, 0.5);
+        assert!(!d14.below_threshold);
+
+        let d42 = compute_l4_conservative_decay(now - 42.0 * 86_400.0, now - 42.0 * 86_400.0, now, 1);
+        assert_eq!(d42.age_days, 42.0);
+        assert_eq!(d42.rounded_weight, 0.125);
+        assert!(!d42.below_threshold);
+
+        let d43 = compute_l4_conservative_decay(now - 43.0 * 86_400.0, now - 43.0 * 86_400.0, now, 1);
+        assert_eq!(d43.age_days, 43.0);
+        assert_eq!(d43.rounded_weight, 0.118962);
+        assert!(d43.below_threshold);
+        assert_eq!(
+            d43.suppression_reason,
+            Some(L4DecaySuppressionReason::BelowInfluenceThreshold)
+        );
+
+        let d_skew_ok = compute_l4_conservative_decay(now + 120.0, now + 120.0, now, 1);
+        assert!(d_skew_ok.clamped_future_skew);
+        assert_eq!(d_skew_ok.age_days, 0.0);
+        assert_eq!(d_skew_ok.rounded_weight, 1.0);
+        assert!(!d_skew_ok.below_threshold);
+
+        let d_skew_bad = compute_l4_conservative_decay(now + 600.0, now + 600.0, now, 1);
+        assert!(d_skew_bad.below_threshold);
+        assert_eq!(
+            d_skew_bad.suppression_reason,
+            Some(L4DecaySuppressionReason::FutureTimestampBeyondSkew)
+        );
+
+        let d_neg = compute_l4_conservative_decay(-5.0, now, now, 1);
+        assert!(d_neg.below_threshold);
+        assert_eq!(
+            d_neg.suppression_reason,
+            Some(L4DecaySuppressionReason::MalformedTimestamp)
+        );
+    }
+
+    #[test]
+    fn l4_rc03_corroboration_refresh_suspect_and_no_multiplier() {
+        let now = 120.0 * 86_400.0;
+        let created = 0.0;
+        let refreshed_updated = now;
+        let res = compute_l4_conservative_decay(created, refreshed_updated, now, 15);
+        assert_eq!(res.effective_ts, 0.0);
+        assert_eq!(res.age_days, 120.0);
+        assert_eq!(res.corroboration_multiplier, 1.0);
+        assert_eq!(res.rounded_weight, 0.002629);
+        assert!(res.below_threshold);
+        assert!(res.corroboration_refresh_suspect);
+    }
+}

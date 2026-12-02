@@ -1,8 +1,14 @@
 use crate::{LockWaitBudget, StorageError};
 use jev_core::now_unix_secs;
-use rusqlite::{backup::Backup, params, Connection};
+use rusqlite::{backup::Backup, params, Connection, InterruptHandle, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use thiserror::Error;
 
 const STATE_SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -298,5 +304,1072 @@ impl StateDb {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         Ok(res.eq_ignore_ascii_case("ok"))
+    }
+
+    /// Strict read-only Consumer opener for Phase 3-L4:
+    /// - Deferred live WAL entirely to L5 (`WalModeDeferredToL5ReadOnlyUnavailable` BEFORE SQLite open).
+    /// - Authorizes ONLY rollback-journal SQLite v3 databases with `header[18..20] == [1, 1]`
+    ///   and absent or 0-byte regular `-journal` on a stable, owner-private regular path.
+    pub fn open_readonly(path: &Path, budget: LockWaitBudget) -> ReadOnlyStateOpen {
+        open_readonly_impl(path, budget)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOnlyAccessMode {
+    RollbackJournalStrictNonMutating,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOnlyUnavailableReason {
+    WalModeDeferredToL5ReadOnlyUnavailable,
+    HotRollbackJournalPresentCannotRecoverReadOnly,
+    UnsafeNonRegularPath,
+    MalformedDatabase,
+    UnsupportedEncoding,
+    UnsupportedSchema,
+    UnsupportedJournalMode,
+    BusyTimeout,
+    QueryWorkBudgetExceeded,
+    SqliteOpenFailed,
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum QueryWorkError {
+    #[error("SQLite query work deadline exceeded")]
+    DeadlineExceeded,
+}
+
+/// Latched aggregate monotonic deadline guard pairing an `Arc<AtomicBool>` latch with
+/// `rusqlite::InterruptHandle`. Checking `check_deadline()` at all 4 checkpoints prevents
+/// any subsequent SQL statement from running after timeout expiry.
+pub struct SqliteQueryWorkGuard {
+    expired: Arc<AtomicBool>,
+    deadline: Instant,
+    disarmed: Arc<(Mutex<bool>, Condvar)>,
+    watchdog: Option<JoinHandle<()>>,
+}
+
+impl SqliteQueryWorkGuard {
+    pub fn arm(interrupt_handle: InterruptHandle, timeout: Duration) -> Self {
+        let expired = Arc::new(AtomicBool::new(false));
+        let disarmed = Arc::new((Mutex::new(false), Condvar::new()));
+        let deadline = Instant::now() + timeout;
+
+        let expired_bg = Arc::clone(&expired);
+        let disarmed_bg = Arc::clone(&disarmed);
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*disarmed_bg;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while !*guard {
+                let now = Instant::now();
+                if now >= deadline {
+                    // Latch expired FIRST, then interrupt any in-flight SQLite VDBE call.
+                    expired_bg.store(true, Ordering::Release);
+                    interrupt_handle.interrupt();
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                let (next_g, wait_res) = match cvar.wait_timeout(guard, rem) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard = next_g;
+                if *guard {
+                    break;
+                }
+                if wait_res.timed_out() || Instant::now() >= deadline {
+                    expired_bg.store(true, Ordering::Release);
+                    interrupt_handle.interrupt();
+                    break;
+                }
+            }
+        });
+
+        Self {
+            expired,
+            deadline,
+            disarmed,
+            watchdog: Some(handle),
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        if self.expired.load(Ordering::Acquire) {
+            return true;
+        }
+        if Instant::now() >= self.deadline {
+            self.expired.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    pub fn check_deadline(&self) -> Result<(), QueryWorkError> {
+        if self.is_expired() {
+            Err(QueryWorkError::DeadlineExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
+impl Drop for SqliteQueryWorkGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.disarmed;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.watchdog.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub struct ReadOnlyStateDb {
+    conn: Connection,
+    budget_ms: u64,
+    access_mode: ReadOnlyAccessMode,
+}
+
+impl ReadOnlyStateDb {
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn budget_ms(&self) -> u64 {
+        self.budget_ms
+    }
+
+    pub fn access_mode(&self) -> ReadOnlyAccessMode {
+        self.access_mode
+    }
+
+    pub fn arm_query_work_guard(&self, timeout: Duration) -> SqliteQueryWorkGuard {
+        SqliteQueryWorkGuard::arm(self.conn.get_interrupt_handle(), timeout)
+    }
+}
+
+pub enum ReadOnlyStateOpen {
+    Absent,
+    Opened(ReadOnlyStateDb),
+    Unavailable {
+        reason: ReadOnlyUnavailableReason,
+        detail: String,
+    },
+}
+
+fn unavailable(reason: ReadOnlyUnavailableReason, detail: impl Into<String>) -> ReadOnlyStateOpen {
+    ReadOnlyStateOpen::Unavailable {
+        reason,
+        detail: detail.into(),
+    }
+}
+
+#[cfg(unix)]
+enum ParentLookup {
+    Absent,
+    Opened(std::os::unix::io::OwnedFd),
+    Unsafe(String),
+    Io(std::io::Error),
+}
+
+#[cfg(unix)]
+fn open_parent_dir_componentwise_nofollow(parent: &Path) -> ParentLookup {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let abs = if parent.as_os_str().is_empty() {
+        match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => return ParentLookup::Io(e),
+        }
+    } else if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(d) => d.join(parent),
+            Err(e) => return ParentLookup::Io(e),
+        }
+    };
+
+    let slash = CString::new("/").expect("static slash");
+    let root_raw = unsafe {
+        libc::open(
+            slash.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return ParentLookup::Io(std::io::Error::last_os_error());
+    }
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let mut depth = 0usize;
+
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return ParentLookup::Unsafe(format!(
+                    "parent path '{}' contains unsupported traversal component",
+                    parent.display()
+                ));
+            }
+            std::path::Component::Normal(seg) => {
+                let Ok(seg_c) = CString::new(seg.as_bytes()) else {
+                    return ParentLookup::Unsafe("NUL byte in parent path".to_string());
+                };
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        seg_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw >= 0 {
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                    depth += 1;
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    return ParentLookup::Absent;
+                }
+                let is_macos_alias = cfg!(target_os = "macos")
+                    && depth == 0
+                    && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+                    && matches!(seg.to_str(), Some("var" | "tmp" | "etc"));
+                if is_macos_alias {
+                    let priv_c = CString::new("private").expect("static private");
+                    let priv_raw = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            priv_c.as_ptr(),
+                            libc::O_RDONLY
+                                | libc::O_DIRECTORY
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                        )
+                    };
+                    if priv_raw < 0 {
+                        let pe = std::io::Error::last_os_error();
+                        if pe.raw_os_error() == Some(libc::ENOENT) {
+                            return ParentLookup::Absent;
+                        }
+                        return ParentLookup::Io(pe);
+                    }
+                    let priv_fd = unsafe { OwnedFd::from_raw_fd(priv_raw) };
+                    let target_raw = unsafe {
+                        libc::openat(
+                            priv_fd.as_raw_fd(),
+                            seg_c.as_ptr(),
+                            libc::O_RDONLY
+                                | libc::O_DIRECTORY
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                        )
+                    };
+                    if target_raw < 0 {
+                        let te = std::io::Error::last_os_error();
+                        if te.raw_os_error() == Some(libc::ENOENT) {
+                            return ParentLookup::Absent;
+                        }
+                        return ParentLookup::Unsafe(format!(
+                            "parent dir '{}' traversal failed: {te}",
+                            parent.display()
+                        ));
+                    }
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
+                    depth += 1;
+                    continue;
+                }
+                if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                    return ParentLookup::Unsafe(format!(
+                        "parent directory '{}' traverses symlink or non-directory",
+                        parent.display()
+                    ));
+                }
+                return ParentLookup::Unsafe(format!(
+                    "parent directory '{}' open failed: {err}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    ParentLookup::Opened(cur_fd)
+}
+
+#[cfg(unix)]
+fn check_owner_private_regular_stat(st: &libc::stat, label: &str) -> Result<(), String> {
+    let euid = unsafe { libc::geteuid() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!("{label} is not a regular file"));
+    }
+    if st.st_uid != euid {
+        return Err(format!("{label} owner uid {} != euid {}", st.st_uid, euid));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(format!(
+            "{label} has unsafe group/other permissions {:o}",
+            st.st_mode & 0o777
+        ));
+    }
+    if st.st_nlink != 1 {
+        return Err(format!("{label} link count {} != 1", st.st_nlink));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_readonly_impl(path: &Path, budget: LockWaitBudget) -> ReadOnlyStateOpen {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let Some(parent) = path.parent() else {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "state db path has no parent directory",
+        );
+    };
+    let Some(file_name) = path.file_name() else {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "state db path has no file name",
+        );
+    };
+    let parent_fd = match open_parent_dir_componentwise_nofollow(parent) {
+        ParentLookup::Absent => return ReadOnlyStateOpen::Absent,
+        ParentLookup::Opened(fd) => fd,
+        ParentLookup::Unsafe(msg) => {
+            return unavailable(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg);
+        }
+        ParentLookup::Io(e) => {
+            return unavailable(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("parent lookup io error: {e}"),
+            );
+        }
+    };
+
+    let mut parent_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(parent_fd.as_raw_fd(), &mut parent_st) } != 0 {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!("parent fstat failed: {}", std::io::Error::last_os_error()),
+        );
+    }
+    let euid = unsafe { libc::geteuid() };
+    if (parent_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || parent_st.st_uid != euid
+        || (parent_st.st_mode & 0o077) != 0
+    {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!(
+                "parent directory has unsafe owner/mode ({:o})",
+                parent_st.st_mode & 0o777
+            ),
+        );
+    }
+
+    let Ok(leaf_c) = CString::new(file_name.as_bytes()) else {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "state db file name contains NUL",
+        );
+    };
+    let leaf_raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if leaf_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return ReadOnlyStateOpen::Absent;
+        }
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!("state db leaf open failed: {err}"),
+        );
+    }
+    let leaf_fd = unsafe { OwnedFd::from_raw_fd(leaf_raw) };
+    let mut pre_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(leaf_fd.as_raw_fd(), &mut pre_st) } != 0 {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!("state db leaf fstat failed: {}", std::io::Error::last_os_error()),
+        );
+    }
+    if let Err(msg) = check_owner_private_regular_stat(&pre_st, "state_db") {
+        return unavailable(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg);
+    }
+    let pre_dev = pre_st.st_dev;
+    let pre_ino = pre_st.st_ino;
+
+    let mut hdr = [0u8; 100];
+    let mut leaf_file = std::fs::File::from(leaf_fd);
+    let mut filled = 0usize;
+    while filled < 100 {
+        match leaf_file.read(&mut hdr[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return unavailable(
+                    ReadOnlyUnavailableReason::MalformedDatabase,
+                    format!("failed reading SQLite header: {e}"),
+                );
+            }
+        }
+    }
+    if filled < 100 || &hdr[0..16] != b"SQLite format 3\0" {
+        return unavailable(
+            ReadOnlyUnavailableReason::MalformedDatabase,
+            "missing or invalid SQLite format 3 header",
+        );
+    }
+    // Check WAL header bits BEFORE encoding check because uncheckpointed WAL files may still
+    // carry hdr[56..60] == 0 while active schema/encoding frames sit in `-wal`.
+    if hdr[18] == 2 || hdr[19] == 2 {
+        return unavailable(
+            ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable,
+            "WAL-mode SQLite databases are deferred to L5; read-only open refused before SQLite open",
+        );
+    }
+    let text_encoding = u32::from_be_bytes([hdr[56], hdr[57], hdr[58], hdr[59]]);
+    if text_encoding != 1 {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsupportedEncoding,
+            format!("SQLite text encoding code {text_encoding} != 1 (UTF-8)"),
+        );
+    }
+    if hdr[18] != 1 || hdr[19] != 1 {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsupportedJournalMode,
+            format!(
+                "unsupported SQLite file-format write/read versions [{}, {}]; only [1, 1] rollback journal is authorized in L4",
+                hdr[18], hdr[19]
+            ),
+        );
+    }
+
+    // Inspect `<db>-journal` strictly via O_NOFOLLOW + O_NONBLOCK before opening SQLite.
+    let mut journal_bytes = file_name.as_bytes().to_vec();
+    journal_bytes.extend_from_slice(b"-journal");
+    let Ok(journal_c) = CString::new(journal_bytes) else {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "journal path contains NUL",
+        );
+    };
+    let j_raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            journal_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if j_raw < 0 {
+        let j_err = std::io::Error::last_os_error();
+        if j_err.raw_os_error() != Some(libc::ENOENT) {
+            return unavailable(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("rollback journal sidecar unsafe or unreadable: {j_err}"),
+            );
+        }
+    } else {
+        let j_fd = unsafe { OwnedFd::from_raw_fd(j_raw) };
+        let mut j_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(j_fd.as_raw_fd(), &mut j_st) } != 0 {
+            return unavailable(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("journal fstat failed: {}", std::io::Error::last_os_error()),
+            );
+        }
+        if (j_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || j_st.st_uid != euid
+            || j_st.st_nlink != 1
+        {
+            return unavailable(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                "rollback journal sidecar is non-regular, hardlinked, or wrong owner",
+            );
+        }
+        if j_st.st_size > 0 {
+            return unavailable(
+                ReadOnlyUnavailableReason::HotRollbackJournalPresentCannotRecoverReadOnly,
+                format!(
+                    "non-empty rollback journal ({} bytes) cannot recover read-only",
+                    j_st.st_size
+                ),
+            );
+        }
+    }
+
+    let budget_ms = budget.millis();
+    let conn = match Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return map_sqlite_open_err(e, budget_ms);
+        }
+    };
+
+    // Post-open stable-path identity verification (re-open leaf via O_NOFOLLOW and compare dev/ino).
+    let post_raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if post_raw < 0 {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!(
+                "post-open leaf verification failed: {}",
+                std::io::Error::last_os_error()
+            ),
+        );
+    }
+    let post_fd = unsafe { OwnedFd::from_raw_fd(post_raw) };
+    let mut post_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(post_fd.as_raw_fd(), &mut post_st) } != 0 {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!("post-open fstat failed: {}", std::io::Error::last_os_error()),
+        );
+    }
+    if let Err(msg) = check_owner_private_regular_stat(&post_st, "state_db(post-open)") {
+        return unavailable(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg);
+    }
+    if post_st.st_dev != pre_dev || post_st.st_ino != pre_ino {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "state_db pathname identity changed during open",
+        );
+    }
+
+    if let Err(e) = conn.busy_timeout(Duration::from_millis(budget_ms)) {
+        return map_sqlite_open_err(e, budget_ms);
+    }
+    if let Err(e) = conn.execute_batch("PRAGMA query_only = ON;") {
+        return map_sqlite_open_err(e, budget_ms);
+    }
+
+    let encoding: String = match conn.query_row("PRAGMA encoding", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(e) => return map_sqlite_open_err(e, budget_ms),
+    };
+    if !encoding.eq_ignore_ascii_case("UTF-8") {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsupportedEncoding,
+            format!("PRAGMA encoding = '{encoding}' != 'UTF-8'"),
+        );
+    }
+
+    let journal_mode: String = match conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(e) => return map_sqlite_open_err(e, budget_ms),
+    };
+    if journal_mode.eq_ignore_ascii_case("wal") {
+        return unavailable(
+            ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable,
+            "post-open PRAGMA journal_mode transitioned to wal",
+        );
+    }
+    if !matches!(
+        journal_mode.to_ascii_lowercase().as_str(),
+        "delete" | "truncate" | "persist" | "memory"
+    ) {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsupportedJournalMode,
+            format!("unsupported PRAGMA journal_mode '{journal_mode}'"),
+        );
+    }
+
+    let user_ver: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(e) => return map_sqlite_open_err(e, budget_ms),
+    };
+    if user_ver != 3 {
+        return unavailable(
+            ReadOnlyUnavailableReason::UnsupportedSchema,
+            format!("PRAGMA user_version = {user_ver} != 3"),
+        );
+    }
+
+    for tbl in ["memory_shards", "memory_anchors", "memory_links"] {
+        let found: i64 = match conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![tbl],
+            |r| r.get(0),
+        ) {
+            Ok(v) => v,
+            Err(e) => return map_sqlite_open_err(e, budget_ms),
+        };
+        if found != 1 {
+            return unavailable(
+                ReadOnlyUnavailableReason::UnsupportedSchema,
+                format!("required table '{tbl}' missing"),
+            );
+        }
+    }
+
+    ReadOnlyStateOpen::Opened(ReadOnlyStateDb {
+        conn,
+        budget_ms,
+        access_mode: ReadOnlyAccessMode::RollbackJournalStrictNonMutating,
+    })
+}
+
+#[cfg(not(unix))]
+fn open_readonly_impl(_path: &Path, _budget: LockWaitBudget) -> ReadOnlyStateOpen {
+    unavailable(
+        ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+        "read-only O_NOFOLLOW storage opening requires Unix",
+    )
+}
+
+fn map_sqlite_open_err(err: rusqlite::Error, budget_ms: u64) -> ReadOnlyStateOpen {
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.code == rusqlite::ErrorCode::DatabaseBusy
+                || ffi.code == rusqlite::ErrorCode::DatabaseLocked =>
+        {
+            unavailable(
+                ReadOnlyUnavailableReason::BusyTimeout,
+                format!("busy after {budget_ms} ms: {err}"),
+            )
+        }
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.code == rusqlite::ErrorCode::NotADatabase
+                || ffi.code == rusqlite::ErrorCode::DatabaseCorrupt =>
+        {
+            unavailable(ReadOnlyUnavailableReason::MalformedDatabase, err.to_string())
+        }
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            unavailable(
+                ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
+                err.to_string(),
+            )
+        }
+        _ => unavailable(ReadOnlyUnavailableReason::SqliteOpenFailed, err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tempfile::TempDir;
+
+    fn snapshot_dir_names(dir: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn private_tmp() -> (TempDir, std::path::PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let priv_dir = tmp.path().join("priv");
+        jev_core::paths::ensure_private_dir(&priv_dir).unwrap();
+        (tmp, priv_dir)
+    }
+
+    fn create_rollback_delete_v3_db(path: &Path) {
+        if let Some(p) = path.parent() {
+            let _ = jev_core::paths::ensure_private_dir(p);
+        }
+        let sdb = StateDb::open(path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        drop(sdb);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    #[test]
+    fn l4_rc01_missing_db_returns_absent_creates_no_dir_or_files() {
+        let (_tmp, priv_dir) = private_tmp();
+        let nested_dir = priv_dir.join("absent_data_dir");
+        let db_path = nested_dir.join("state.sqlite");
+        assert!(!nested_dir.exists());
+
+        let res = StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL);
+        assert!(matches!(res, ReadOnlyStateOpen::Absent));
+        assert!(!nested_dir.exists());
+        assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn l4_rc01_closed_wal_without_sidecars_refuses_open_zero_files_created() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state.sqlite");
+        let sdb = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        drop(sdb);
+        let _ = std::fs::remove_file(priv_dir.join("state.sqlite-wal"));
+        let _ = std::fs::remove_file(priv_dir.join("state.sqlite-shm"));
+        let before = snapshot_dir_names(&priv_dir);
+
+        match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(
+                    reason,
+                    ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable
+                );
+            }
+            other => panic!("expected WAL deferral unavailable, got {}", matches!(other, ReadOnlyStateOpen::Absent)),
+        }
+        assert_eq!(snapshot_dir_names(&priv_dir), before);
+    }
+
+    #[test]
+    fn l4_rc01_active_wal_writable_dir_returns_unavailable_zero_shm_mutation() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state.sqlite");
+        let _active_writer = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let shm_path = priv_dir.join("state.sqlite-shm");
+        let wal_path = priv_dir.join("state.sqlite-wal");
+        let shm_before = std::fs::read(&shm_path).unwrap_or_default();
+        let wal_before = std::fs::read(&wal_path).unwrap_or_default();
+        let db_before = std::fs::read(&db_path).unwrap();
+
+        match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(
+                    reason,
+                    ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable
+                );
+            }
+            _ => panic!("expected WalModeDeferredToL5ReadOnlyUnavailable"),
+        }
+        assert_eq!(std::fs::read(&shm_path).unwrap_or_default(), shm_before);
+        assert_eq!(std::fs::read(&wal_path).unwrap_or_default(), wal_before);
+        assert_eq!(std::fs::read(&db_path).unwrap(), db_before);
+    }
+
+    #[test]
+    fn l4_rc01_active_wal_with_sidecars_any_dir_returns_deferred_unavailable_zero_mutation() {
+        let (_tmp, priv_dir) = private_tmp();
+        let dir = priv_dir.join("ro_dir");
+        jev_core::paths::ensure_private_dir(&dir).unwrap();
+        let db_path = dir.join("state.sqlite");
+        let _active_writer = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+
+        let shm_path = dir.join("state.sqlite-shm");
+        let shm_before = std::fs::read(&shm_path).unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let open_res = StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        match open_res {
+            ReadOnlyStateOpen::Unavailable { reason, detail } => {
+                assert_eq!(
+                    reason,
+                    ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable,
+                    "detail: {detail}"
+                );
+            }
+            _ => panic!("Regime B must NOT be activated in L4; expected deferral"),
+        }
+        assert_eq!(std::fs::read(&shm_path).unwrap_or_default(), shm_before);
+    }
+
+    #[test]
+    fn l4_rc01_wal_deferred_before_open_immune_to_writer_close_race() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state.sqlite");
+        let writer = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        writer
+            .conn()
+            .execute_batch("CREATE TABLE IF NOT EXISTS t(x INT); INSERT INTO t VALUES (1);")
+            .unwrap();
+        drop(writer);
+        let entries_before = snapshot_dir_names(&priv_dir);
+        match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(
+                    reason,
+                    ReadOnlyUnavailableReason::WalModeDeferredToL5ReadOnlyUnavailable
+                );
+            }
+            _ => panic!("expected WAL deferral"),
+        }
+        assert_eq!(snapshot_dir_names(&priv_dir), entries_before);
+    }
+
+    #[test]
+    fn l4_rc01_unsafe_path_parent_symlink_and_sidecar_fifo_replacement_rejected() {
+        let (_tmp, priv_dir) = private_tmp();
+        let real_dir = priv_dir.join("real");
+        jev_core::paths::ensure_private_dir(&real_dir).unwrap();
+        let db_path = real_dir.join("state.sqlite");
+        create_rollback_delete_v3_db(&db_path);
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::PermissionsExt;
+
+            // 1. Parent symlink dir rejected
+            let sym_dir = priv_dir.join("sym_dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            match StateDb::open_readonly(&sym_dir.join("state.sqlite"), LockWaitBudget::DEFAULT_RECALL)
+            {
+                ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                    assert_eq!(reason, ReadOnlyUnavailableReason::UnsafeNonRegularPath);
+                }
+                _ => panic!("expected UnsafeNonRegularPath on parent symlink"),
+            }
+
+            // 2. Non-zero -journal replaced by FIFO sidecar rejected without blocking
+            let journal_path = real_dir.join("state.sqlite-journal");
+            let j_c = CString::new(journal_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(j_c.as_ptr(), 0o600) }, 0);
+            match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+                ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                    assert_eq!(reason, ReadOnlyUnavailableReason::UnsafeNonRegularPath);
+                }
+                _ => panic!("expected UnsafeNonRegularPath on FIFO journal"),
+            }
+            let _ = std::fs::remove_file(&journal_path);
+
+            // 3. World-readable db permissions rejected
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+                ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                    assert_eq!(reason, ReadOnlyUnavailableReason::UnsafeNonRegularPath);
+                }
+                _ => panic!("expected UnsafeNonRegularPath on 0644 mode"),
+            }
+        }
+    }
+
+    #[test]
+    fn l4_rc01_rollback_delete_mode_empty_opens_strict_non_mutating_and_refuses_hot_journal() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state.sqlite");
+        create_rollback_delete_v3_db(&db_path);
+        let db_bytes_before = std::fs::read(&db_path).unwrap();
+
+        let opened = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Opened(db) => db,
+            ReadOnlyStateOpen::Unavailable { reason, detail } => {
+                panic!("expected Opened, got Unavailable({reason:?}): {detail}")
+            }
+            ReadOnlyStateOpen::Absent => panic!("unexpected Absent"),
+        };
+        assert_eq!(
+            opened.access_mode(),
+            ReadOnlyAccessMode::RollbackJournalStrictNonMutating
+        );
+        let cnt: i64 = opened
+            .conn()
+            .query_row("SELECT COUNT(*) FROM memory_shards", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 0);
+        drop(opened);
+        assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes_before);
+
+        // 0-byte regular `-journal` opens cleanly and mutates 0 bytes
+        let j_path = priv_dir.join("state.sqlite-journal");
+        std::fs::write(&j_path, b"").unwrap();
+        let opened_empty_j = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Opened(db) => db,
+            other => panic!(
+                "expected 0-byte regular -journal to open cleanly, got absent={}",
+                matches!(other, ReadOnlyStateOpen::Absent)
+            ),
+        };
+        assert_eq!(
+            opened_empty_j.access_mode(),
+            ReadOnlyAccessMode::RollbackJournalStrictNonMutating
+        );
+        drop(opened_empty_j);
+        assert_eq!(std::fs::read(&j_path).unwrap(), b"");
+
+        // Non-zero hot -journal refuses read-only open
+        std::fs::write(&j_path, b"hot-journal-bytes").unwrap();
+        match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(
+                    reason,
+                    ReadOnlyUnavailableReason::HotRollbackJournalPresentCannotRecoverReadOnly
+                );
+            }
+            _ => panic!("expected HotRollbackJournalPresentCannotRecoverReadOnly"),
+        }
+    }
+
+    #[test]
+    fn l4_rc01_rollback_delete_mode_exclusive_writer_hits_busy_timeout() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state.sqlite");
+        create_rollback_delete_v3_db(&db_path);
+
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        match StateDb::open_readonly(&db_path, LockWaitBudget::SilentHookMs(15)) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::BusyTimeout);
+            }
+            _ => panic!("expected BusyTimeout while BEGIN EXCLUSIVE held"),
+        }
+        writer.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn l4_final02_latched_deadline_blocks_subsequent_sql_between_statements() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state.sqlite");
+        create_rollback_delete_v3_db(&db_path);
+        let ro = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected opened"),
+        };
+
+        // Bare sqlite3_interrupt() while idle would allow a subsequent SELECT to succeed;
+        // SqliteQueryWorkGuard latches `expired=true` + monotonic deadline and blocks new SQL.
+        let guard = ro.arm_query_work_guard(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(guard.is_expired());
+        assert_eq!(guard.check_deadline(), Err(QueryWorkError::DeadlineExceeded));
+        drop(guard);
+    }
+
+    #[test]
+    fn l4_rc01_unsupported_schema_non_utf8_and_write_attempt_refused_without_migration() {
+        let (_tmp, priv_dir) = private_tmp();
+
+        // 1. Unsupported [0, 0] header bytes explicitly rejected per Owner Section 5 clarification
+        let zero_hdr_db = priv_dir.join("zero_hdr.sqlite");
+        create_rollback_delete_v3_db(&zero_hdr_db);
+        let mut raw_bytes = std::fs::read(&zero_hdr_db).unwrap();
+        raw_bytes[18] = 0;
+        raw_bytes[19] = 0;
+        std::fs::write(&zero_hdr_db, &raw_bytes).unwrap();
+        match StateDb::open_readonly(&zero_hdr_db, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::UnsupportedJournalMode);
+            }
+            _ => panic!("expected [0, 0] header rejected as UnsupportedJournalMode"),
+        }
+
+        // 2. Non-UTF-8 (UTF-16) rejected without migration
+        let utf16_db = priv_dir.join("utf16.sqlite");
+        let c16 = Connection::open(&utf16_db).unwrap();
+        c16.execute_batch("PRAGMA encoding = 'UTF-16le'; PRAGMA journal_mode = DELETE; PRAGMA user_version = 3; CREATE TABLE t(x INT);")
+            .unwrap();
+        drop(c16);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&utf16_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        match StateDb::open_readonly(&utf16_db, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::UnsupportedEncoding);
+            }
+            _ => panic!("expected UnsupportedEncoding"),
+        }
+
+        // 3. Unsupported user_version != 3 rejected WITHOUT migrating
+        let ver_db = priv_dir.join("badver.sqlite");
+        create_rollback_delete_v3_db(&ver_db);
+        let cver = Connection::open(&ver_db).unwrap();
+        cver.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2;")
+            .unwrap();
+        drop(cver);
+        match StateDb::open_readonly(&ver_db, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::UnsupportedSchema);
+            }
+            _ => panic!("expected UnsupportedSchema"),
+        }
+        let check_ver: i64 = Connection::open(&ver_db)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check_ver, 2, "must never migrate schema on read-only open");
+
+        // 4. Write attempt refused on opened ReadOnlyStateDb
+        let ro_db = priv_dir.join("ro.sqlite");
+        create_rollback_delete_v3_db(&ro_db);
+        let ro = match StateDb::open_readonly(&ro_db, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected opened"),
+        };
+        assert!(ro
+            .conn()
+            .execute("CREATE TABLE hacked(x INT)", [])
+            .is_err());
+    }
+
+    #[test]
+    fn l4_final02_query_work_guard_interrupts_stalled_query_without_new_features() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state.sqlite");
+        create_rollback_delete_v3_db(&db_path);
+        let ro = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected opened"),
+        };
+
+        let guard = ro.arm_query_work_guard(Duration::from_millis(30));
+        let query_res: Result<i64, _> = ro.conn().query_row(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT SUM(x) FROM cnt",
+            [],
+            |r| r.get(0),
+        );
+        match query_res {
+            Err(rusqlite::Error::SqliteFailure(ffi, _)) => {
+                assert_eq!(ffi.code, rusqlite::ErrorCode::OperationInterrupted);
+            }
+            other => panic!("expected OperationInterrupted, got {other:?}"),
+        }
+        assert!(guard.is_expired());
+        assert_eq!(guard.check_deadline(), Err(QueryWorkError::DeadlineExceeded));
+        drop(guard);
     }
 }

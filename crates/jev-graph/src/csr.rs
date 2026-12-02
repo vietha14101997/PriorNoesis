@@ -1,13 +1,15 @@
 use crate::ir::{GraphIr, IrInvariantError, NodeIdentityKind};
 use crate::{
     allocate_two_way_partition_hits, docstring_hit_estimated_bytes,
-    normalize_docstring_query_terms, CapabilitySupport, Confidence, DocstringLimitHit,
-    DocstringMatchedSymbol, DocstringPartition, DocstringScanStatus, DocstringSearchError,
-    DocstringSearchHit, DocstringSearchLimits, DocstringSearchResult, FileCapability, FileId,
-    FileUnresolvedItems, GraphEdgeRef, GraphIndexView, GraphNodeRef, GraphViewCapabilities,
-    LexicalPartition, NodeAstFp, PartitionCoverage, PartitionedSearchError,
-    PartitionedSearchQuota, PartitionedSearchResult, RelationKind, ScopedSearchHitItem,
-    SearchHit, TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
+    normalize_docstring_query_terms, AggregateImpactBudgetState, BoundedEdgeEntry,
+    BoundedEdgeQueryBudgets, BoundedEdgesResult, BoundedSymbolsResult, CapabilitySupport,
+    Confidence, DocstringLimitHit, DocstringMatchedSymbol, DocstringPartition, DocstringScanStatus,
+    DocstringSearchError, DocstringSearchHit, DocstringSearchLimits, DocstringSearchResult,
+    EdgeDirection, FileCapability, FileId, FileUnresolvedItems, GraphEdgeRef, GraphIndexView,
+    GraphNodeRef, GraphViewCapabilities, ImpactCompletenessStatus, LexicalPartition, NodeAstFp,
+    OrderingScope, PartitionCoverage, PartitionedSearchError, PartitionedSearchQuota,
+    PartitionedSearchResult, RelationKind, ScopedSearchHitItem, SearchHit,
+    TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
 };
 use jev_symbol::{Fingerprint, NodeId, SymbolKey};
 use rkyv::rancor;
@@ -2880,6 +2882,236 @@ pub(crate) fn archived_incoming_compact_edges(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn archived_edges_bounded_excluding<F>(
+    archived: &ArchivedCsrGraphSnapshot,
+    node: NodeId,
+    direction: EdgeDirection,
+    budgets: &BoundedEdgeQueryBudgets,
+    aggregate: &mut AggregateImpactBudgetState,
+    excluded_fids: &[bool],
+    is_partial_dirty_overlay: bool,
+    encode_id: F,
+) -> BoundedEdgesResult
+where
+    F: Fn(u32) -> u32,
+{
+    let idx = node.0 as usize;
+    if idx >= archived.nodes.len() {
+        return BoundedEdgesResult {
+            capability_support: CapabilitySupport::Supported,
+            edges: Vec::new(),
+            raw_records_inspected: 0,
+            unique_edges_observed_before_limit: 0,
+            truncated_by_raw_budget: false,
+            truncated_by_edge_limit: false,
+            ordering_scope: OrderingScope::CompleteObservedOrder,
+            completeness_status: if is_partial_dirty_overlay {
+                ImpactCompletenessStatus::PartialDirtyTopology
+            } else {
+                ImpactCompletenessStatus::ObservedRelationsCompleteInSupportedView
+            },
+            shadowed_records_filtered: 0,
+        };
+    }
+
+    let raw_slice = match direction {
+        EdgeDirection::Outgoing => {
+            let s = archived.out_offsets[idx].to_native() as usize;
+            let e = archived.out_offsets[idx + 1].to_native() as usize;
+            &archived.out_edges[s..e]
+        }
+        EdgeDirection::Incoming => {
+            let s = archived.in_offsets[idx].to_native() as usize;
+            let e = archived.in_offsets[idx + 1].to_native() as usize;
+            &archived.in_edges[s..e]
+        }
+    };
+
+    if raw_slice.is_empty() {
+        return BoundedEdgesResult {
+            capability_support: CapabilitySupport::Supported,
+            edges: Vec::new(),
+            raw_records_inspected: 0,
+            unique_edges_observed_before_limit: 0,
+            truncated_by_raw_budget: false,
+            truncated_by_edge_limit: false,
+            ordering_scope: OrderingScope::CompleteObservedOrder,
+            completeness_status: if is_partial_dirty_overlay {
+                ImpactCompletenessStatus::PartialDirtyTopology
+            } else {
+                ImpactCompletenessStatus::ObservedRelationsCompleteInSupportedView
+            },
+            shadowed_records_filtered: 0,
+        };
+    }
+
+    let eff_raw_cap = budgets
+        .max_raw_edge_records_inspected
+        .min(aggregate.remaining());
+    if eff_raw_cap == 0 || budgets.max_edges_returned == 0 {
+        let truncated_by_raw = eff_raw_cap == 0;
+        let truncated_by_edge = !truncated_by_raw && budgets.max_edges_returned == 0;
+        return BoundedEdgesResult {
+            capability_support: CapabilitySupport::Supported,
+            edges: Vec::new(),
+            raw_records_inspected: 0,
+            unique_edges_observed_before_limit: 0,
+            truncated_by_raw_budget: truncated_by_raw,
+            truncated_by_edge_limit: truncated_by_edge,
+            ordering_scope: OrderingScope::BoundedObservedSubsetOnly,
+            completeness_status: if is_partial_dirty_overlay {
+                ImpactCompletenessStatus::PartialDirtyAndBudgetLimited
+            } else {
+                ImpactCompletenessStatus::BudgetLimitedEnumeration
+            },
+            shadowed_records_filtered: 0,
+        };
+    }
+
+    let mut raw_inspected = 0usize;
+    let mut shadowed_records_filtered = 0usize;
+    let mut dedup: BTreeMap<(u32, RelationKind, Confidence), (u32, usize)> = BTreeMap::new();
+
+    for edge in raw_slice.iter().take(eff_raw_cap) {
+        raw_inspected += 1;
+        aggregate.consume(1);
+        let peer_raw = edge.target_node.to_native();
+        let peer_fid = archived
+            .nodes
+            .get(peer_raw as usize)
+            .map(|n| n.file_id.to_native() as usize);
+        let is_shadowed = peer_fid.is_none_or(|fid| excluded_fids.get(fid).copied().unwrap_or(false));
+        if is_shadowed {
+            shadowed_records_filtered += 1;
+            continue;
+        }
+        let rel = u8_to_relation(edge.relation as u8);
+        let conf = u8_to_confidence(edge.confidence as u8);
+        let sline = edge.source_line.to_native();
+        dedup
+            .entry((peer_raw, rel, conf))
+            .and_modify(|(best_line, cnt)| {
+                *best_line = (*best_line).min(sline);
+                *cnt = cnt.saturating_add(1);
+            })
+            .or_insert((sline, 1));
+    }
+
+    let truncated_by_raw_budget = raw_slice.len() > eff_raw_cap;
+    let mut entries: Vec<(u32, RelationKind, Confidence, u32, usize)> = dedup
+        .into_iter()
+        .map(|((peer_raw, rel, conf), (sline, cnt))| (peer_raw, rel, conf, sline, cnt))
+        .collect();
+
+    entries.sort_by(|a, b| {
+        let a_ck = archived_arena_str(
+            archived,
+            archived.nodes[a.0 as usize].canonical_key_off.to_native(),
+            archived.nodes[a.0 as usize].canonical_key_len.to_native(),
+        );
+        let b_ck = archived_arena_str(
+            archived,
+            archived.nodes[b.0 as usize].canonical_key_off.to_native(),
+            archived.nodes[b.0 as usize].canonical_key_len.to_native(),
+        );
+        a.2.cmp(&b.2)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a_ck.cmp(b_ck))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let unique_edges_observed_before_limit = entries.len();
+    let truncated_by_edge_limit = unique_edges_observed_before_limit > budgets.max_edges_returned;
+    if truncated_by_edge_limit {
+        entries.truncate(budgets.max_edges_returned);
+    }
+
+    let encoded_node = NodeId(encode_id(node.0));
+    let edges = entries
+        .into_iter()
+        .map(|(peer_raw, rel, conf, sline, cnt)| {
+            let encoded_peer = NodeId(encode_id(peer_raw));
+            let (src, dst) = match direction {
+                EdgeDirection::Outgoing => (encoded_node, encoded_peer),
+                EdgeDirection::Incoming => (encoded_peer, encoded_node),
+            };
+            BoundedEdgeEntry {
+                src,
+                dst,
+                relation: rel,
+                confidence: conf,
+                source_line: sline,
+                site_count: cnt,
+            }
+        })
+        .collect();
+
+    let ordering_scope = if truncated_by_raw_budget {
+        OrderingScope::BoundedObservedSubsetOnly
+    } else {
+        OrderingScope::CompleteObservedOrder
+    };
+    let any_truncated = truncated_by_raw_budget || truncated_by_edge_limit;
+    let completeness_status = match (is_partial_dirty_overlay, any_truncated) {
+        (true, true) => ImpactCompletenessStatus::PartialDirtyAndBudgetLimited,
+        (false, true) => ImpactCompletenessStatus::BudgetLimitedEnumeration,
+        (true, false) => ImpactCompletenessStatus::PartialDirtyTopology,
+        (false, false) => ImpactCompletenessStatus::ObservedRelationsCompleteInSupportedView,
+    };
+
+    BoundedEdgesResult {
+        capability_support: CapabilitySupport::Supported,
+        edges,
+        raw_records_inspected: raw_inspected,
+        unique_edges_observed_before_limit,
+        truncated_by_raw_budget,
+        truncated_by_edge_limit,
+        ordering_scope,
+        completeness_status,
+        shadowed_records_filtered,
+    }
+}
+
+pub(crate) fn archived_symbols_in_file_bounded<F>(
+    archived: &ArchivedCsrGraphSnapshot,
+    rel_path: &str,
+    max_symbols: usize,
+    encode_id: F,
+) -> BoundedSymbolsResult
+where
+    F: Fn(u32) -> u32,
+{
+    let Some(fid) = archived_find_file_id(archived, rel_path) else {
+        return BoundedSymbolsResult {
+            capability_support: CapabilitySupport::Supported,
+            symbols: Vec::new(),
+            total_symbols_in_file: Some(0),
+            truncated: false,
+        };
+    };
+    let f = &archived.files[fid];
+    let ns = f.node_range.0.to_native();
+    let ne = f.node_range.1.to_native();
+    let total = ne.saturating_sub(ns) as usize;
+    let take_n = total.min(max_symbols);
+    let symbols = (ns..ns.saturating_add(take_n as u32))
+        .map(|nid| {
+            let mut r = archived_node_ref(archived, nid);
+            r.id = NodeId(encode_id(r.id.0));
+            r.file_id = FileId(encode_id(r.file_id.0));
+            r
+        })
+        .collect();
+    BoundedSymbolsResult {
+        capability_support: CapabilitySupport::Supported,
+        symbols,
+        total_symbols_in_file: Some(total),
+        truncated: total > max_symbols,
+    }
+}
+
 pub(crate) fn archived_search_terms(
     archived: &ArchivedCsrGraphSnapshot,
     terms: &[String],
@@ -4156,6 +4388,33 @@ impl GraphIndexView for OwnedCsrView {
 
     fn unresolved_items_in_file(&self, rel_path: &str) -> FileUnresolvedItems {
         archived_unresolved_items_in_file(self.archived(), rel_path)
+    }
+
+    fn bounded_adjacency_capability(&self) -> CapabilitySupport {
+        CapabilitySupport::Supported
+    }
+
+    fn edges_bounded(
+        &self,
+        node: NodeId,
+        direction: EdgeDirection,
+        budgets: &BoundedEdgeQueryBudgets,
+        aggregate: &mut AggregateImpactBudgetState,
+    ) -> BoundedEdgesResult {
+        archived_edges_bounded_excluding(
+            self.archived(),
+            node,
+            direction,
+            budgets,
+            aggregate,
+            &[],
+            false,
+            |raw| raw,
+        )
+    }
+
+    fn symbols_in_file_bounded(&self, rel_path: &str, max_symbols: usize) -> BoundedSymbolsResult {
+        archived_symbols_in_file_bounded(self.archived(), rel_path, max_symbols, |raw| raw)
     }
 }
 

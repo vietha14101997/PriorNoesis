@@ -10,14 +10,20 @@ use crate::{
 use jev_core::git::{git_snapshot, resolve_store_context};
 use jev_core::now_unix_secs;
 use jev_judgment::DecisionBackend;
-use jev_storage::{LockWaitBudget, StateDb, StorageManager};
+use jev_storage::{
+    LockWaitBudget, QueryWorkError, ReadOnlyStateDb, SqliteQueryWorkGuard, StateDb, StorageError,
+    StorageManager,
+};
 use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use thiserror::Error;
 
 const MAX_CAS_RETRIES: usize = 16;
 const MAX_BUSY_RETRIES: usize = 8;
@@ -1502,6 +1508,1015 @@ fn upsert_memory_shard_inner(
     Err(MemoryError::CasConflictExhausted)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedReadOnlyMemoryBudgets {
+    pub max_candidate_files: usize,
+    pub max_candidate_path_bytes: usize,
+    pub max_sql_shard_rows: usize,
+    pub max_statement_bytes: usize,
+    pub max_evidence_raw_bytes: usize,
+    pub max_evidence_meta_bytes: usize,
+    pub max_identity_field_bytes: usize,
+    pub max_anchor_field_bytes: usize,
+    pub max_anchors_per_shard: usize,
+    pub max_total_anchors_loaded: usize,
+    pub max_links_per_shard: usize,
+    pub max_total_links_loaded: usize,
+    pub max_conflict_partners_per_shard: usize,
+    pub max_intermediate_memory_retained_bytes: usize,
+    pub sqlite_query_work_timeout_ms: u64,
+}
+
+impl Default for BoundedReadOnlyMemoryBudgets {
+    fn default() -> Self {
+        Self {
+            max_candidate_files: 32,
+            max_candidate_path_bytes: 8_192,
+            max_sql_shard_rows: 64,
+            max_statement_bytes: 1_024,
+            max_evidence_raw_bytes: 1_024,
+            max_evidence_meta_bytes: 4_096,
+            max_identity_field_bytes: 256,
+            max_anchor_field_bytes: 1_024,
+            max_anchors_per_shard: 8,
+            max_total_anchors_loaded: 192,
+            max_links_per_shard: 16,
+            max_total_links_loaded: 256,
+            max_conflict_partners_per_shard: 4,
+            max_intermediate_memory_retained_bytes: 262_144,
+            sqlite_query_work_timeout_ms: 250,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum BoundedReadOnlyLoadError {
+    #[error("invalid read-only memory budget '{field}': actual={actual} not in [{min}, {max}]")]
+    InvalidBudget {
+        field: &'static str,
+        actual: usize,
+        min: usize,
+        max: usize,
+    },
+    #[error("SQLite query work budget exceeded")]
+    QueryWorkBudgetExceeded,
+    #[error("SQLite busy timeout exceeded: {0}")]
+    BusyTimeout(String),
+    #[error("intermediate memory retained byte budget exceeded: actual={actual} > limit={limit}")]
+    IntermediateByteBudgetExceeded { actual: usize, limit: usize },
+    #[error("SQLite error during bounded read-only load: {0}")]
+    Sqlite(rusqlite::Error),
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+}
+
+impl BoundedReadOnlyMemoryBudgets {
+    pub fn validate(&self) -> Result<(), BoundedReadOnlyLoadError> {
+        let checks = [
+            ("max_candidate_files", self.max_candidate_files, 1, 128),
+            ("max_candidate_path_bytes", self.max_candidate_path_bytes, 64, 32_768),
+            ("max_sql_shard_rows", self.max_sql_shard_rows, 1, 256),
+            ("max_statement_bytes", self.max_statement_bytes, 64, 4_096),
+            ("max_evidence_raw_bytes", self.max_evidence_raw_bytes, 64, 4_096),
+            ("max_evidence_meta_bytes", self.max_evidence_meta_bytes, 128, 16_384),
+            ("max_identity_field_bytes", self.max_identity_field_bytes, 32, 1_024),
+            ("max_anchor_field_bytes", self.max_anchor_field_bytes, 64, 4_096),
+            ("max_anchors_per_shard", self.max_anchors_per_shard, 1, 32),
+            ("max_total_anchors_loaded", self.max_total_anchors_loaded, 1, 768),
+            ("max_links_per_shard", self.max_links_per_shard, 0, 64),
+            ("max_total_links_loaded", self.max_total_links_loaded, 0, 1_024),
+            ("max_conflict_partners_per_shard", self.max_conflict_partners_per_shard, 0, 8),
+            (
+                "max_intermediate_memory_retained_bytes",
+                self.max_intermediate_memory_retained_bytes,
+                1_024,
+                1_048_576,
+            ),
+            (
+                "sqlite_query_work_timeout_ms",
+                self.sqlite_query_work_timeout_ms as usize,
+                10,
+                2_000,
+            ),
+        ];
+        for (field, actual, min, max) in checks {
+            if actual < min || actual > max {
+                return Err(BoundedReadOnlyLoadError::InvalidBudget {
+                    field,
+                    actual,
+                    min,
+                    max,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedMemoryLink {
+    pub src_shard_id: String,
+    pub dst_shard_id: String,
+    pub link_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictPartnerSummary {
+    pub partner_id: String,
+    pub kind_raw: String,
+    pub trust_raw: String,
+    pub status_raw: String,
+    pub statement: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadedShardRaw {
+    pub shard: MemoryShard,
+    pub kind_raw: String,
+    pub scope_raw: String,
+    pub trust_raw: String,
+    pub status_raw: String,
+    pub evidence_meta_json: String,
+    pub evidence_meta_parse_error: bool,
+    pub links: Vec<LoadedMemoryLink>,
+    pub conflict_partner_summaries: Vec<ConflictPartnerSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedMemoryLoadDiagnostics {
+    pub candidates_truncated_pre_query: bool,
+    pub shard_rows_truncated: bool,
+    pub relevant_rows_skipped_by_byte_or_malformed_filter: bool,
+    pub per_shard_anchors_truncated: bool,
+    pub total_anchors_truncated: bool,
+    pub relevant_anchors_skipped_by_byte_or_malformed_filter: bool,
+    pub per_shard_links_truncated: bool,
+    pub total_links_truncated: bool,
+    pub relevant_links_skipped_by_byte_or_malformed_filter: bool,
+    pub conflict_partners_truncated: bool,
+    pub truncated_by_budget_or_malformed: bool,
+    pub intermediate_bytes_used: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundedLoadedMemory {
+    pub shards: Vec<LoadedShardRaw>,
+    pub diagnostics: BoundedMemoryLoadDiagnostics,
+}
+
+fn map_ro_sqlite_err(err: rusqlite::Error) -> BoundedReadOnlyLoadError {
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            BoundedReadOnlyLoadError::QueryWorkBudgetExceeded
+        }
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.code == rusqlite::ErrorCode::DatabaseBusy
+                || ffi.code == rusqlite::ErrorCode::DatabaseLocked =>
+        {
+            BoundedReadOnlyLoadError::BusyTimeout(err.to_string())
+        }
+        _ => BoundedReadOnlyLoadError::Sqlite(err),
+    }
+}
+
+fn check_guard(guard: &SqliteQueryWorkGuard) -> Result<(), BoundedReadOnlyLoadError> {
+    guard
+        .check_deadline()
+        .map_err(|QueryWorkError::DeadlineExceeded| BoundedReadOnlyLoadError::QueryWorkBudgetExceeded)
+}
+
+fn req_text_pred(col: &str, cap_param: usize) -> String {
+    format!(
+        "typeof({col}) = 'text' AND INSTR(CAST({col} AS BLOB), X'00') = 0 AND LENGTH(CAST({col} AS BLOB)) <= ?{cap_param}"
+    )
+}
+
+fn opt_text_pred(col: &str, cap_param: usize) -> String {
+    format!(
+        "({col} IS NULL OR (typeof({col}) = 'text' AND INSTR(CAST({col} AS BLOB), X'00') = 0 AND LENGTH(CAST({col} AS BLOB)) <= ?{cap_param}))"
+    )
+}
+
+fn shard_valid_sql(
+    id_cap_idx: usize,
+    stmt_cap_idx: usize,
+    ev_raw_cap_idx: usize,
+    ev_meta_cap_idx: usize,
+) -> String {
+    format!(
+        "({id_ok} AND {sk_ok} AND {kind_ok} AND {stmt_ok} AND {scope_ok} AND {trust_ok} AND {status_ok} \
+         AND {src_commit_ok} AND {branch_ok} AND {ev_raw_ok} AND {ev_meta_ok} AND {sup_ok} \
+         AND typeof(s.corroboration_count) = 'integer' AND s.corroboration_count >= 1 \
+         AND typeof(s.version) = 'integer' AND s.version >= 1 \
+         AND typeof(s.created_at) IN ('real', 'integer') AND typeof(s.updated_at) IN ('real', 'integer'))",
+        id_ok = req_text_pred("s.id", id_cap_idx),
+        sk_ok = req_text_pred("s.store_key", id_cap_idx),
+        kind_ok = req_text_pred("s.kind", id_cap_idx),
+        stmt_ok = req_text_pred("s.statement", stmt_cap_idx),
+        scope_ok = req_text_pred("s.scope", id_cap_idx),
+        trust_ok = req_text_pred("s.trust", id_cap_idx),
+        status_ok = req_text_pred("s.status", id_cap_idx),
+        src_commit_ok = opt_text_pred("s.source_commit", id_cap_idx),
+        branch_ok = opt_text_pred("s.recorded_branch", id_cap_idx),
+        ev_raw_ok = opt_text_pred("s.evidence_raw", ev_raw_cap_idx),
+        ev_meta_ok = req_text_pred("s.evidence_meta_json", ev_meta_cap_idx),
+        sup_ok = opt_text_pred("s.superseded_by", id_cap_idx),
+    )
+}
+
+fn anchor_valid_sql(id_cap_idx: usize, anchor_cap_idx: usize) -> String {
+    format!(
+        "({aid_ok} AND {sid_ok} AND typeof(a.anchor_idx) = 'integer' AND a.anchor_idx >= 0 \
+         AND {fp_ok} AND {sym_ok} AND {ck_ok} AND {sig_ok} AND {fp1_ok} AND {fp2_ok} AND {ls_ok})",
+        aid_ok = req_text_pred("a.anchor_id", id_cap_idx),
+        sid_ok = req_text_pred("a.shard_id", id_cap_idx),
+        fp_ok = req_text_pred("a.file_path", anchor_cap_idx),
+        sym_ok = opt_text_pred("a.symbol_name", anchor_cap_idx),
+        ck_ok = opt_text_pred("a.canonical_key", anchor_cap_idx),
+        sig_ok = opt_text_pred("a.signature_hash", anchor_cap_idx),
+        fp1_ok = opt_text_pred("a.fp_v1_legacy", anchor_cap_idx),
+        fp2_ok = opt_text_pred("a.fp_v2_ast", anchor_cap_idx),
+        ls_ok = req_text_pred("a.last_state", id_cap_idx),
+    )
+}
+
+fn link_valid_sql(id_cap_idx: usize) -> String {
+    format!(
+        "({src_ok} AND {dst_ok} AND {lt_ok})",
+        src_ok = req_text_pred("ml.src_shard_id", id_cap_idx),
+        dst_ok = req_text_pred("ml.dst_shard_id", id_cap_idx),
+        lt_ok = req_text_pred("ml.link_type", id_cap_idx),
+    )
+}
+
+fn charge_intermediate_bytes(
+    used: &mut usize,
+    delta: usize,
+    limit: usize,
+) -> Result<(), BoundedReadOnlyLoadError> {
+    let next = used.saturating_add(delta);
+    if next > limit {
+        return Err(BoundedReadOnlyLoadError::IntermediateByteBudgetExceeded {
+            actual: next,
+            limit,
+        });
+    }
+    *used = next;
+    Ok(())
+}
+
+/// Strict Phase 3-L4 bounded read-only recall candidate loader (`L4-RC04`).
+pub fn load_recall_candidate_shards_bounded_readonly(
+    db: &ReadOnlyStateDb,
+    store_key: &str,
+    candidate_files: &[String],
+    include_preferences: bool,
+    budgets: &BoundedReadOnlyMemoryBudgets,
+) -> Result<BoundedLoadedMemory, BoundedReadOnlyLoadError> {
+    budgets.validate()?;
+    let guard = db.arm_query_work_guard(Duration::from_millis(budgets.sqlite_query_work_timeout_ms));
+    load_recall_candidate_shards_with_guard(
+        db.conn(),
+        &guard,
+        store_key,
+        candidate_files,
+        include_preferences,
+        budgets,
+    )
+}
+
+pub(crate) fn load_recall_candidate_shards_with_guard(
+    conn: &Connection,
+    guard: &SqliteQueryWorkGuard,
+    store_key: &str,
+    candidate_files: &[String],
+    include_preferences: bool,
+    budgets: &BoundedReadOnlyMemoryBudgets,
+) -> Result<BoundedLoadedMemory, BoundedReadOnlyLoadError> {
+    budgets.validate()?;
+    let mut diag = BoundedMemoryLoadDiagnostics::default();
+
+    let mut unique_cands: Vec<String> = candidate_files
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    if unique_cands.len() != candidate_files.len() {
+        // Deduplication alone isn't truncation, only count/byte capping below sets truncation.
+    }
+    let mut bounded_cands = Vec::new();
+    let mut cand_path_bytes = 0usize;
+    for p in unique_cands.drain(..) {
+        if bounded_cands.len() >= budgets.max_candidate_files {
+            diag.candidates_truncated_pre_query = true;
+            break;
+        }
+        let next_bytes = cand_path_bytes.saturating_add(p.len());
+        if next_bytes > budgets.max_candidate_path_bytes {
+            diag.candidates_truncated_pre_query = true;
+            continue;
+        }
+        cand_path_bytes = next_bytes;
+        bounded_cands.push(p);
+    }
+
+    if bounded_cands.is_empty() && !include_preferences {
+        diag.truncated_by_budget_or_malformed = diag.candidates_truncated_pre_query;
+        return Ok(BoundedLoadedMemory {
+            shards: Vec::new(),
+            diagnostics: diag,
+        });
+    }
+
+    // Build shared WHERE clause matching active shards in `store_key` via EXISTS (distinct shards).
+    // Fixed param layout:
+    // ?1 = store_key (TEXT)
+    // ?2 = max_identity_field_bytes (INTEGER)
+    // ?3 = max_statement_bytes (INTEGER)
+    // ?4 = max_evidence_raw_bytes (INTEGER)
+    // ?5 = max_evidence_meta_bytes (INTEGER)
+    // ?6 = max_anchor_field_bytes (INTEGER)
+    // ?7 = shard_limit_plus_one (INTEGER)
+    // ?8.. = bounded_cands...
+    let mut params_1a: Vec<SqlValue> = Vec::with_capacity(7 + bounded_cands.len());
+    params_1a.push(SqlValue::Text(store_key.to_string()));
+    params_1a.push(SqlValue::Integer(budgets.max_identity_field_bytes as i64));
+    params_1a.push(SqlValue::Integer(budgets.max_statement_bytes as i64));
+    params_1a.push(SqlValue::Integer(budgets.max_evidence_raw_bytes as i64));
+    params_1a.push(SqlValue::Integer(budgets.max_evidence_meta_bytes as i64));
+    params_1a.push(SqlValue::Integer(budgets.max_anchor_field_bytes as i64));
+    params_1a.push(SqlValue::Integer((budgets.max_sql_shard_rows + 1) as i64));
+    for c in &bounded_cands {
+        params_1a.push(SqlValue::Text(c.clone()));
+    }
+
+    let exists_clause = if bounded_cands.is_empty() {
+        String::new()
+    } else {
+        let ph = (0..bounded_cands.len())
+            .map(|i| format!("?{}", i + 8))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "EXISTS (SELECT 1 FROM memory_anchors a WHERE a.shard_id = s.id \
+             AND typeof(a.file_path) = 'text' AND INSTR(CAST(a.file_path AS BLOB), X'00') = 0 \
+             AND LENGTH(CAST(a.file_path AS BLOB)) <= ?6 AND a.file_path IN ({ph}))"
+        )
+    };
+    let match_filter = match (include_preferences, exists_clause.is_empty()) {
+        (true, false) => format!("(s.kind = 'OWNER_PREFERENCE' OR {exists_clause})"),
+        (true, true) => "s.kind = 'OWNER_PREFERENCE'".to_string(),
+        (false, false) => exists_clause.clone(),
+        (false, true) => unreachable!("handled above"),
+    };
+    let valid_s = shard_valid_sql(2, 3, 4, 5);
+
+    // Query 1A: Distinct eligible shards with byte-exact SQL filter and LIMIT + 1 sentinel.
+    check_guard(guard)?;
+    let sql_1a = format!(
+        "SELECT s.id, s.store_key, s.kind, s.statement, s.scope, s.trust, s.status, \
+                s.source_commit, s.recorded_branch, s.evidence_raw, s.evidence_meta_json, \
+                s.corroboration_count, s.version, s.superseded_by, s.created_at, s.updated_at \
+         FROM memory_shards s \
+         WHERE s.store_key = ?1 AND s.status = 'active' AND {match_filter} AND {valid_s} \
+         ORDER BY s.updated_at DESC, s.id ASC \
+         LIMIT ?7"
+    );
+    let mut stmt_1a = conn.prepare(&sql_1a).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut rows_1a = stmt_1a
+        .query_map(params_from_iter(params_1a.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, f64>(14)?,
+                r.get::<_, f64>(15)?,
+            ))
+        })
+        .map_err(map_ro_sqlite_err)?;
+
+    let mut shards_raw: Vec<LoadedShardRaw> = Vec::new();
+    let mut idx_by_id: BTreeMap<String, usize> = BTreeMap::new();
+    let mut row_count = 0usize;
+    for item in rows_1a.by_ref() {
+        check_guard(guard)?;
+        let (
+            id,
+            sk,
+            kind_raw,
+            statement,
+            scope_raw,
+            trust_raw,
+            status_raw,
+            source_commit,
+            recorded_branch,
+            ev_raw_opt,
+            ev_meta_json,
+            corr_i64,
+            ver_i64,
+            superseded_by,
+            created_at,
+            updated_at,
+        ) = item.map_err(map_ro_sqlite_err)?;
+        row_count += 1;
+        if row_count > budgets.max_sql_shard_rows {
+            diag.shard_rows_truncated = true;
+            break;
+        }
+
+        let row_bytes = 128
+            + id.len()
+            + sk.len()
+            + kind_raw.len()
+            + statement.len()
+            + scope_raw.len()
+            + trust_raw.len()
+            + status_raw.len()
+            + source_commit.as_deref().map_or(0, str::len)
+            + recorded_branch.as_deref().map_or(0, str::len)
+            + ev_raw_opt.as_deref().map_or(0, str::len)
+            + ev_meta_json.len()
+            + superseded_by.as_deref().map_or(0, str::len);
+        charge_intermediate_bytes(
+            &mut diag.intermediate_bytes_used,
+            row_bytes,
+            budgets.max_intermediate_memory_retained_bytes,
+        )?;
+
+        let (evidence_meta, evidence_meta_parse_error) = match serde_json::from_str::<Value>(&ev_meta_json) {
+            Ok(v) if v.is_object() => (v, false),
+            Ok(v) => (v, true),
+            Err(_) => (Value::Object(Default::default()), true),
+        };
+        let evidence_raw = ev_raw_opt.unwrap_or_else(|| "unspecified".to_string());
+        let corroboration_count = u32::try_from(corr_i64.max(1)).unwrap_or(u32::MAX);
+        let version = u32::try_from(ver_i64.max(1)).unwrap_or(u32::MAX);
+
+        let shard = MemoryShard {
+            id: id.clone(),
+            store_key: sk,
+            kind: ShardKind::parse_strict(&kind_raw).unwrap_or(ShardKind::HiddenInvariant),
+            statement,
+            scope: ShardScope::parse_strict(&scope_raw).unwrap_or(ShardScope::Repository),
+            trust: TrustTier::parse_lossy(&trust_raw),
+            status: ShardStatus::parse_lossy(&status_raw),
+            source_commit,
+            recorded_branch,
+            evidence_raw,
+            evidence_meta,
+            corroboration_count,
+            version,
+            superseded_by,
+            created_at,
+            updated_at,
+            anchors: Vec::new(),
+            conflicts_with: Vec::new(),
+            supersedes_candidates: Vec::new(),
+            supersedes: Vec::new(),
+        };
+        idx_by_id.insert(id, shards_raw.len());
+        shards_raw.push(LoadedShardRaw {
+            shard,
+            kind_raw,
+            scope_raw,
+            trust_raw,
+            status_raw,
+            evidence_meta_json: ev_meta_json,
+            evidence_meta_parse_error,
+            links: Vec::new(),
+            conflict_partner_summaries: Vec::new(),
+        });
+    }
+    drop(rows_1a);
+    drop(stmt_1a);
+    check_guard(guard)?;
+
+    // Query 1B: Zero-payload probe detecting relevant shards skipped by byte/type/NUL filters.
+    check_guard(guard)?;
+    let mut params_1b: Vec<SqlValue> = Vec::with_capacity(6 + bounded_cands.len());
+    params_1b.push(SqlValue::Text(store_key.to_string()));
+    params_1b.push(SqlValue::Integer(budgets.max_identity_field_bytes as i64));
+    params_1b.push(SqlValue::Integer(budgets.max_statement_bytes as i64));
+    params_1b.push(SqlValue::Integer(budgets.max_evidence_raw_bytes as i64));
+    params_1b.push(SqlValue::Integer(budgets.max_evidence_meta_bytes as i64));
+    params_1b.push(SqlValue::Integer(budgets.max_anchor_field_bytes as i64));
+    for c in &bounded_cands {
+        params_1b.push(SqlValue::Text(c.clone()));
+    }
+    let exists_clause_1b = if bounded_cands.is_empty() {
+        String::new()
+    } else {
+        let ph = (0..bounded_cands.len())
+            .map(|i| format!("?{}", i + 7))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "EXISTS (SELECT 1 FROM memory_anchors a WHERE a.shard_id = s.id \
+             AND typeof(a.file_path) = 'text' AND INSTR(CAST(a.file_path AS BLOB), X'00') = 0 \
+             AND LENGTH(CAST(a.file_path AS BLOB)) <= ?6 AND a.file_path IN ({ph}))"
+        )
+    };
+    let match_filter_1b = match (include_preferences, exists_clause_1b.is_empty()) {
+        (true, false) => format!("(s.kind = 'OWNER_PREFERENCE' OR {exists_clause_1b})"),
+        (true, true) => "s.kind = 'OWNER_PREFERENCE'".to_string(),
+        (false, false) => exists_clause_1b,
+        (false, true) => unreachable!("handled above"),
+    };
+    let sql_1b = format!(
+        "SELECT 1 FROM memory_shards s \
+         WHERE s.store_key = ?1 AND s.status = 'active' AND {match_filter_1b} AND NOT {valid_s} \
+         LIMIT 1"
+    );
+    let mut stmt_1b = conn.prepare(&sql_1b).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut rows_1b = stmt_1b
+        .query_map(params_from_iter(params_1b.iter()), |r| r.get::<_, i64>(0))
+        .map_err(map_ro_sqlite_err)?;
+    if let Some(res_1b) = rows_1b.next() {
+        check_guard(guard)?;
+        let _ = res_1b.map_err(map_ro_sqlite_err)?;
+        diag.relevant_rows_skipped_by_byte_or_malformed_filter = true;
+    }
+    drop(rows_1b);
+    drop(stmt_1b);
+    check_guard(guard)?;
+
+    if shards_raw.is_empty() {
+        diag.truncated_by_budget_or_malformed = diag.candidates_truncated_pre_query
+            || diag.shard_rows_truncated
+            || diag.relevant_rows_skipped_by_byte_or_malformed_filter;
+        return Ok(BoundedLoadedMemory {
+            shards: Vec::new(),
+            diagnostics: diag,
+        });
+    }
+
+    let admitted_ids: Vec<String> = shards_raw.iter().map(|s| s.shard.id.clone()).collect();
+
+    // Query 2A: Bounded per-shard and global anchors for admitted shards only.
+    // ?1 = max_identity_field_bytes
+    // ?2 = max_anchor_field_bytes
+    // ?3 = max_anchors_per_shard + 1
+    // ?4 = max_total_anchors_loaded + 1
+    // ?5.. = admitted_ids...
+    let mut params_2: Vec<SqlValue> = Vec::with_capacity(4 + admitted_ids.len());
+    params_2.push(SqlValue::Integer(budgets.max_identity_field_bytes as i64));
+    params_2.push(SqlValue::Integer(budgets.max_anchor_field_bytes as i64));
+    params_2.push(SqlValue::Integer((budgets.max_anchors_per_shard + 1) as i64));
+    params_2.push(SqlValue::Integer((budgets.max_total_anchors_loaded + 1) as i64));
+    for id in &admitted_ids {
+        params_2.push(SqlValue::Text(id.clone()));
+    }
+    let id_ph = (0..admitted_ids.len())
+        .map(|i| format!("?{}", i + 5))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let valid_a = anchor_valid_sql(1, 2);
+
+    check_guard(guard)?;
+    let sql_2a = format!(
+        "SELECT shard_id, anchor_id, anchor_idx, file_path, symbol_name, canonical_key, \
+                signature_hash, fp_v1_legacy, fp_v2_ast, last_state, rn \
+         FROM ( \
+             SELECT a.shard_id, a.anchor_id, a.anchor_idx, a.file_path, a.symbol_name, a.canonical_key, \
+                    a.signature_hash, a.fp_v1_legacy, a.fp_v2_ast, a.last_state, \
+                    ROW_NUMBER() OVER (PARTITION BY a.shard_id ORDER BY a.anchor_idx ASC, a.anchor_id ASC) AS rn \
+             FROM memory_anchors a \
+             WHERE a.shard_id IN ({id_ph}) AND {valid_a} \
+         ) \
+         WHERE rn <= ?3 \
+         ORDER BY shard_id ASC, anchor_idx ASC, anchor_id ASC \
+         LIMIT ?4"
+    );
+    let mut stmt_2a = conn.prepare(&sql_2a).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut rows_2a = stmt_2a
+        .query_map(params_from_iter(params_2.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, i64>(10)?,
+            ))
+        })
+        .map_err(map_ro_sqlite_err)?;
+
+    let mut total_anchors = 0usize;
+    let mut row_2_seen = 0usize;
+    for item in rows_2a.by_ref() {
+        check_guard(guard)?;
+        let (sid, aid, _aidx, fp, sym, ckey, sig, fp1, fp2, ls, rn) =
+            item.map_err(map_ro_sqlite_err)?;
+        row_2_seen += 1;
+        if row_2_seen > budgets.max_total_anchors_loaded {
+            diag.total_anchors_truncated = true;
+            break;
+        }
+        if (rn as usize) > budgets.max_anchors_per_shard {
+            diag.per_shard_anchors_truncated = true;
+            continue;
+        }
+        if total_anchors >= budgets.max_total_anchors_loaded {
+            diag.total_anchors_truncated = true;
+            break;
+        }
+        let abytes = 64
+            + aid.len()
+            + sid.len()
+            + fp.len()
+            + sym.as_deref().map_or(0, str::len)
+            + ckey.as_deref().map_or(0, str::len)
+            + sig.as_deref().map_or(0, str::len)
+            + fp1.as_deref().map_or(0, str::len)
+            + fp2.as_deref().map_or(0, str::len)
+            + ls.len();
+        charge_intermediate_bytes(
+            &mut diag.intermediate_bytes_used,
+            abytes,
+            budgets.max_intermediate_memory_retained_bytes,
+        )?;
+        if let Some(&idx) = idx_by_id.get(&sid) {
+            let state = serde_json::from_str(&format!("\"{ls}\""))
+                .unwrap_or(AnchorState::AnchorUnchanged);
+            shards_raw[idx].shard.anchors.push(MemoryAnchor {
+                anchor_id: aid,
+                file_path: fp,
+                symbol_name: sym,
+                canonical_key: ckey,
+                signature_hash: sig,
+                fp_v1_legacy: fp1,
+                fp_v2_ast: fp2,
+                last_state: state,
+            });
+            total_anchors += 1;
+        }
+    }
+    drop(rows_2a);
+    drop(stmt_2a);
+    check_guard(guard)?;
+
+    // Query 2B: Skipped malformed/oversized anchor probe.
+    check_guard(guard)?;
+    let mut params_2b: Vec<SqlValue> = Vec::with_capacity(2 + admitted_ids.len());
+    params_2b.push(SqlValue::Integer(budgets.max_identity_field_bytes as i64));
+    params_2b.push(SqlValue::Integer(budgets.max_anchor_field_bytes as i64));
+    for id in &admitted_ids {
+        params_2b.push(SqlValue::Text(id.clone()));
+    }
+    let id_ph_2b = (0..admitted_ids.len())
+        .map(|i| format!("?{}", i + 3))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let valid_a_2b = anchor_valid_sql(1, 2);
+    let sql_2b = format!(
+        "SELECT 1 FROM memory_anchors a WHERE a.shard_id IN ({id_ph_2b}) AND NOT {valid_a_2b} LIMIT 1"
+    );
+    let mut stmt_2b = conn.prepare(&sql_2b).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut rows_2b = stmt_2b
+        .query_map(params_from_iter(params_2b.iter()), |r| r.get::<_, i64>(0))
+        .map_err(map_ro_sqlite_err)?;
+    if let Some(res_2b) = rows_2b.next() {
+        check_guard(guard)?;
+        let _ = res_2b.map_err(map_ro_sqlite_err)?;
+        diag.relevant_anchors_skipped_by_byte_or_malformed_filter = true;
+    }
+    drop(rows_2b);
+    drop(stmt_2b);
+    check_guard(guard)?;
+
+    // Query 3: Bounded non-recursive 1-hop links (`max_recursive_link_hops = 1`) + partner summaries.
+    let valid_l = link_valid_sql(1);
+    let mut params_3: Vec<SqlValue> = Vec::with_capacity(4 + admitted_ids.len());
+    params_3.push(SqlValue::Integer(budgets.max_identity_field_bytes as i64));
+    params_3.push(SqlValue::Integer((budgets.max_links_per_shard + 1) as i64));
+    params_3.push(SqlValue::Integer((budgets.max_total_links_loaded + 1) as i64));
+    params_3.push(SqlValue::Text(store_key.to_string()));
+    for id in &admitted_ids {
+        params_3.push(SqlValue::Text(id.clone()));
+    }
+    let mut params_3b: Vec<SqlValue> = Vec::with_capacity(2 + admitted_ids.len());
+    params_3b.push(SqlValue::Integer(budgets.max_identity_field_bytes as i64));
+    params_3b.push(SqlValue::Text(store_key.to_string()));
+    for id in &admitted_ids {
+        params_3b.push(SqlValue::Text(id.clone()));
+    }
+    let id_ph_3b = (0..admitted_ids.len())
+        .map(|i| format!("?{}", i + 3))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let admitted_set: BTreeSet<String> = admitted_ids.iter().cloned().collect();
+    let mut partner_ids: BTreeSet<String> = BTreeSet::new();
+
+    if budgets.max_links_per_shard > 0 && budgets.max_total_links_loaded > 0 {
+        check_guard(guard)?;
+        let sql_3a = format!(
+            "SELECT src_shard_id, dst_shard_id, link_type \
+             FROM ( \
+                 SELECT ml.src_shard_id, ml.dst_shard_id, ml.link_type, \
+                        ROW_NUMBER() OVER (PARTITION BY ml.src_shard_id ORDER BY ml.src_shard_id ASC, ml.dst_shard_id ASC, ml.link_type ASC) AS rn \
+                 FROM memory_links ml \
+                 WHERE (ml.src_shard_id IN ({id_ph}) OR ml.dst_shard_id IN ({id_ph})) \
+                   AND EXISTS (SELECT 1 FROM memory_shards s1 WHERE s1.id = ml.src_shard_id AND s1.store_key = ?4) \
+                   AND EXISTS (SELECT 1 FROM memory_shards s2 WHERE s2.id = ml.dst_shard_id AND s2.store_key = ?4) \
+                   AND {valid_l} \
+             ) \
+             WHERE rn <= ?2 \
+             ORDER BY src_shard_id ASC, dst_shard_id ASC, link_type ASC \
+             LIMIT ?3"
+        );
+        let mut stmt_3a = conn.prepare(&sql_3a).map_err(map_ro_sqlite_err)?;
+        check_guard(guard)?;
+        let mut rows_3a = stmt_3a
+            .query_map(params_from_iter(params_3.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_ro_sqlite_err)?;
+
+        let mut per_shard_link_count: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seen_links: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut total_links = 0usize;
+        for item in rows_3a.by_ref() {
+            check_guard(guard)?;
+            let (src, dst, ltype) = item.map_err(map_ro_sqlite_err)?;
+            total_links += 1;
+            if total_links > budgets.max_total_links_loaded {
+                diag.total_links_truncated = true;
+                break;
+            }
+            let lbytes = 48 + src.len() + dst.len() + ltype.len();
+            charge_intermediate_bytes(
+                &mut diag.intermediate_bytes_used,
+                lbytes,
+                budgets.max_intermediate_memory_retained_bytes,
+            )?;
+
+            if !seen_links.insert((src.clone(), dst.clone(), ltype.clone())) {
+                continue;
+            }
+
+            if let Some(&sidx) = idx_by_id.get(&src) {
+                let cnt = per_shard_link_count.entry(src.clone()).or_insert(0);
+                if *cnt >= budgets.max_links_per_shard {
+                    diag.per_shard_links_truncated = true;
+                } else {
+                    *cnt += 1;
+                    let raw = &mut shards_raw[sidx];
+                    raw.links.push(LoadedMemoryLink {
+                        src_shard_id: src.clone(),
+                        dst_shard_id: dst.clone(),
+                        link_type: ltype.clone(),
+                    });
+                    match ltype.as_str() {
+                        "conflicts_with" => {
+                            if !raw.shard.conflicts_with.contains(&dst) {
+                                raw.shard.conflicts_with.push(dst.clone());
+                            }
+                            partner_ids.insert(dst.clone());
+                        }
+                        "supersedes_candidate" => {
+                            if !raw.shard.supersedes_candidates.contains(&dst) {
+                                raw.shard.supersedes_candidates.push(dst.clone());
+                            }
+                        }
+                        "superseded_by" if !raw.shard.supersedes.contains(&dst) => {
+                            raw.shard.supersedes.push(dst.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if dst != src {
+                if let Some(&didx) = idx_by_id.get(&dst) {
+                    let cnt = per_shard_link_count.entry(dst.clone()).or_insert(0);
+                    if *cnt >= budgets.max_links_per_shard {
+                        diag.per_shard_links_truncated = true;
+                    } else {
+                        *cnt += 1;
+                        let raw = &mut shards_raw[didx];
+                        raw.links.push(LoadedMemoryLink {
+                            src_shard_id: src.clone(),
+                            dst_shard_id: dst.clone(),
+                            link_type: ltype.clone(),
+                        });
+                        if ltype == "conflicts_with" {
+                            if !raw.shard.conflicts_with.contains(&src) {
+                                raw.shard.conflicts_with.push(src.clone());
+                            }
+                            partner_ids.insert(src.clone());
+                        }
+                    }
+                }
+            }
+        }
+        drop(rows_3a);
+        drop(stmt_3a);
+        check_guard(guard)?;
+    } else {
+        // Check if links existed when max_links_per_shard == 0 or max_total_links_loaded == 0
+        check_guard(guard)?;
+        let sql_3zero = format!(
+            "SELECT 1 FROM memory_links ml \
+             WHERE (ml.src_shard_id IN ({id_ph_3b}) OR ml.dst_shard_id IN ({id_ph_3b})) \
+               AND EXISTS (SELECT 1 FROM memory_shards s1 WHERE s1.id = ml.src_shard_id AND s1.store_key = ?2) \
+               AND EXISTS (SELECT 1 FROM memory_shards s2 WHERE s2.id = ml.dst_shard_id AND s2.store_key = ?2) \
+               AND {valid_l} LIMIT 1"
+        );
+        let mut stmt_3zero = conn.prepare(&sql_3zero).map_err(map_ro_sqlite_err)?;
+        check_guard(guard)?;
+        let mut rows_3zero = stmt_3zero
+            .query_map(params_from_iter(params_3b.iter()), |r| r.get::<_, i64>(0))
+            .map_err(map_ro_sqlite_err)?;
+        if let Some(res_z) = rows_3zero.next() {
+            check_guard(guard)?;
+            let _ = res_z.map_err(map_ro_sqlite_err)?;
+            if budgets.max_links_per_shard == 0 {
+                diag.per_shard_links_truncated = true;
+            }
+            if budgets.max_total_links_loaded == 0 {
+                diag.total_links_truncated = true;
+            }
+        }
+        drop(rows_3zero);
+        drop(stmt_3zero);
+        check_guard(guard)?;
+    }
+
+    // Query 3B: Skipped malformed/oversized link probe.
+    check_guard(guard)?;
+    let sql_3b = format!(
+        "SELECT 1 FROM memory_links ml \
+         WHERE (ml.src_shard_id IN ({id_ph_3b}) OR ml.dst_shard_id IN ({id_ph_3b})) \
+           AND EXISTS (SELECT 1 FROM memory_shards s1 WHERE s1.id = ml.src_shard_id AND s1.store_key = ?2) \
+           AND EXISTS (SELECT 1 FROM memory_shards s2 WHERE s2.id = ml.dst_shard_id AND s2.store_key = ?2) \
+           AND NOT {valid_l} LIMIT 1"
+    );
+    let mut stmt_3b = conn.prepare(&sql_3b).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut rows_3b = stmt_3b
+        .query_map(params_from_iter(params_3b.iter()), |r| r.get::<_, i64>(0))
+        .map_err(map_ro_sqlite_err)?;
+    if let Some(res_3b) = rows_3b.next() {
+        check_guard(guard)?;
+        let _ = res_3b.map_err(map_ro_sqlite_err)?;
+        diag.relevant_links_skipped_by_byte_or_malformed_filter = true;
+    }
+    drop(rows_3b);
+    drop(stmt_3b);
+    check_guard(guard)?;
+
+    // Fetch bounded active conflict partner summaries strictly inside the SAME `store_key`.
+    let mut partner_summary_map: BTreeMap<String, ConflictPartnerSummary> = BTreeMap::new();
+    for sraw in &shards_raw {
+        if admitted_set.contains(&sraw.shard.id) && partner_ids.contains(&sraw.shard.id) {
+            partner_summary_map.insert(
+                sraw.shard.id.clone(),
+                ConflictPartnerSummary {
+                    partner_id: sraw.shard.id.clone(),
+                    kind_raw: sraw.kind_raw.clone(),
+                    trust_raw: sraw.trust_raw.clone(),
+                    status_raw: sraw.status_raw.clone(),
+                    statement: sraw.shard.statement.clone(),
+                },
+            );
+        }
+    }
+    let external_cap = budgets.max_admitted_max_partners_cap(shards_raw.len());
+    let mut external_partners_all: Vec<String> = partner_ids
+        .into_iter()
+        .filter(|pid| !partner_summary_map.contains_key(pid))
+        .collect();
+    if external_partners_all.len() > external_cap {
+        diag.conflict_partners_truncated = true;
+        external_partners_all.truncate(external_cap);
+    }
+    let external_partners = external_partners_all;
+    if !external_partners.is_empty() && budgets.max_conflict_partners_per_shard > 0 {
+        // ?1 = store_key, ?2 = max_identity_field_bytes, ?3 = max_statement_bytes, ?4.. = partner_ids
+        let mut p_vals: Vec<SqlValue> = Vec::with_capacity(3 + external_partners.len());
+        p_vals.push(SqlValue::Text(store_key.to_string()));
+        p_vals.push(SqlValue::Integer(budgets.max_identity_field_bytes as i64));
+        p_vals.push(SqlValue::Integer(budgets.max_statement_bytes as i64));
+        for p in &external_partners {
+            p_vals.push(SqlValue::Text(p.clone()));
+        }
+        let p_ph = (0..external_partners.len())
+            .map(|i| format!("?{}", i + 4))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql_p = format!(
+            "SELECT s.id, s.kind, s.trust, s.status, s.statement \
+             FROM memory_shards s \
+             WHERE s.store_key = ?1 AND s.status = 'active' AND s.id IN ({p_ph}) \
+               AND {id_ok} AND {k_ok} AND {t_ok} AND {st_ok} AND {stmt_ok} \
+             ORDER BY s.id ASC",
+            id_ok = req_text_pred("s.id", 2),
+            k_ok = req_text_pred("s.kind", 2),
+            t_ok = req_text_pred("s.trust", 2),
+            st_ok = req_text_pred("s.status", 2),
+            stmt_ok = req_text_pred("s.statement", 3),
+        );
+        check_guard(guard)?;
+        let mut stmt_p = conn.prepare(&sql_p).map_err(map_ro_sqlite_err)?;
+        check_guard(guard)?;
+        let mut rows_p = stmt_p
+            .query_map(params_from_iter(p_vals.iter()), |r| {
+                Ok(ConflictPartnerSummary {
+                    partner_id: r.get(0)?,
+                    kind_raw: r.get(1)?,
+                    trust_raw: r.get(2)?,
+                    status_raw: r.get(3)?,
+                    statement: r.get(4)?,
+                })
+            })
+            .map_err(map_ro_sqlite_err)?;
+        for item in rows_p.by_ref() {
+            check_guard(guard)?;
+            let ps = item.map_err(map_ro_sqlite_err)?;
+            let pbytes = 32 + ps.partner_id.len() + ps.statement.len();
+            charge_intermediate_bytes(
+                &mut diag.intermediate_bytes_used,
+                pbytes,
+                budgets.max_intermediate_memory_retained_bytes,
+            )?;
+            partner_summary_map.insert(ps.partner_id.clone(), ps);
+        }
+        drop(rows_p);
+        drop(stmt_p);
+        check_guard(guard)?;
+    }
+
+    for sraw in &mut shards_raw {
+        let mut filtered_partners = Vec::new();
+        for pid in &sraw.shard.conflicts_with {
+            if let Some(summary) = partner_summary_map.get(pid) {
+                if filtered_partners.len() >= budgets.max_conflict_partners_per_shard {
+                    diag.conflict_partners_truncated = true;
+                    break;
+                }
+                filtered_partners.push(summary.clone());
+            }
+        }
+        sraw.shard.conflicts_with = filtered_partners
+            .iter()
+            .map(|p| p.partner_id.clone())
+            .collect();
+        sraw.conflict_partner_summaries = filtered_partners;
+    }
+
+    diag.truncated_by_budget_or_malformed = diag.candidates_truncated_pre_query
+        || diag.shard_rows_truncated
+        || diag.relevant_rows_skipped_by_byte_or_malformed_filter
+        || diag.per_shard_anchors_truncated
+        || diag.total_anchors_truncated
+        || diag.relevant_anchors_skipped_by_byte_or_malformed_filter
+        || diag.per_shard_links_truncated
+        || diag.total_links_truncated
+        || diag.relevant_links_skipped_by_byte_or_malformed_filter
+        || diag.conflict_partners_truncated;
+
+    Ok(BoundedLoadedMemory {
+        shards: shards_raw,
+        diagnostics: diag,
+    })
+}
+
+impl BoundedReadOnlyMemoryBudgets {
+    fn max_admitted_max_partners_cap(&self, shard_count: usize) -> usize {
+        shard_count
+            .saturating_mul(self.max_conflict_partners_per_shard)
+            .max(self.max_conflict_partners_per_shard)
+    }
+}
+
 fn insert_link(
     tx: &rusqlite::Transaction<'_>,
     src: &str,
@@ -1611,5 +2626,285 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, MemoryError::Storage(jev_storage::StorageError::BusyTimeout { .. })));
         holder.conn().execute_batch("ROLLBACK;").unwrap();
+    }
+
+    fn setup_rollback_delete_db(priv_dir: &std::path::Path) -> std::path::PathBuf {
+        jev_core::paths::ensure_private_dir(priv_dir).unwrap();
+        let db_path = priv_dir.join("state.sqlite");
+        let sdb = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        drop(sdb);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
+        db_path
+    }
+
+    fn insert_shard_row(
+        conn: &Connection,
+        id: &str,
+        store_key: &str,
+        kind: &str,
+        statement: &str,
+        trust: &str,
+        ts: f64,
+    ) {
+        conn.execute(
+            "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'repository', ?5, 'active', 'manual', '{}', 1, 1, ?6, ?6)",
+            params![id, store_key, kind, statement, trust, ts],
+        )
+        .unwrap();
+    }
+
+    fn insert_anchor_row(
+        conn: &Connection,
+        anchor_id: &str,
+        shard_id: &str,
+        anchor_idx: i64,
+        file_path: &str,
+        symbol_name: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'ANCHOR_UNCHANGED')",
+            params![anchor_id, shard_id, anchor_idx, file_path, symbol_name],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn l4_rc04_bounded_readonly_loader_enforces_byte_exact_ascii_multibyte_and_embedded_nul() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = setup_rollback_delete_db(&tmp.path().join("priv"));
+        let sk = "repo:l4_byte_exact";
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")
+            .unwrap();
+
+        // 1024 copies of U+00E9 ('é'): char len == 1024, UTF-8 byte len == 2048 > 1024 cap!
+        let multibyte_2048: String = "\u{00e9}".repeat(1024);
+        assert_eq!(multibyte_2048.chars().count(), 1024);
+        assert_eq!(multibyte_2048.len(), 2048);
+        insert_shard_row(&conn, "sh_mb", sk, "HIDDEN_INVARIANT", &multibyte_2048, "TENTATIVE", 10.0);
+        insert_anchor_row(&conn, "a_mb", "sh_mb", 0, "src/f.py", "fn_a");
+
+        // Embedded NUL ("a\0" + 2048*"b"): SQLite CHAR LENGTH == 1, BLOB len == 2050, INSTR(X'00') > 0!
+        let nul_stmt = format!("a\0{}", "b".repeat(2048));
+        insert_shard_row(&conn, "sh_nul", sk, "HIDDEN_INVARIANT", &nul_stmt, "TENTATIVE", 11.0);
+        insert_anchor_row(&conn, "a_nul", "sh_nul", 0, "src/f.py", "fn_a");
+
+        // Valid ASCII <= 1024 bytes admitted cleanly
+        insert_shard_row(&conn, "sh_ok", sk, "HIDDEN_INVARIANT", "valid ascii statement", "TENTATIVE", 12.0);
+        insert_anchor_row(&conn, "a_ok", "sh_ok", 0, "src/f.py", "fn_a");
+        drop(conn);
+
+        let ro = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected Opened"),
+        };
+        let loaded = load_recall_candidate_shards_bounded_readonly(
+            &ro,
+            sk,
+            &["src/f.py".to_string()],
+            false,
+            &BoundedReadOnlyMemoryBudgets::default(),
+        )
+        .unwrap();
+        assert_eq!(loaded.shards.len(), 1);
+        assert_eq!(loaded.shards[0].shard.id, "sh_ok");
+        assert!(loaded.diagnostics.relevant_rows_skipped_by_byte_or_malformed_filter);
+        assert!(loaded.diagnostics.truncated_by_budget_or_malformed);
+    }
+
+    #[test]
+    fn l4_rc04_distinct_shard_admission_exists_no_multi_anchor_starvation_and_no_false_empty_complete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = setup_rollback_delete_db(&tmp.path().join("priv"));
+        let sk = "repo:l4_distinct";
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")
+            .unwrap();
+
+        // Shard 1 has 10 anchors, Shard 2 has 1 anchor; max_sql_shard_rows = 2 -> BOTH distinct shards admitted!
+        insert_shard_row(&conn, "sh_10a", sk, "HIDDEN_INVARIANT", "ten anchors", "TENTATIVE", 10.0);
+        for i in 0..10 {
+            insert_anchor_row(&conn, &format!("a10_{i}"), "sh_10a", i, "src/f.py", &format!("s_{i}"));
+        }
+        insert_shard_row(&conn, "sh_1a", sk, "HIDDEN_INVARIANT", "one anchor", "TENTATIVE", 20.0);
+        insert_anchor_row(&conn, "a1_0", "sh_1a", 0, "src/f.py", "s_other");
+        drop(conn);
+
+        let ro = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected Opened"),
+        };
+        let b = BoundedReadOnlyMemoryBudgets {
+            max_sql_shard_rows: 2,
+            ..BoundedReadOnlyMemoryBudgets::default()
+        };
+        let loaded = load_recall_candidate_shards_bounded_readonly(
+            &ro,
+            sk,
+            &["src/f.py".to_string()],
+            false,
+            &b,
+        )
+        .unwrap();
+        assert_eq!(loaded.shards.len(), 2);
+        let ids: BTreeSet<&str> = loaded.shards.iter().map(|s| s.shard.id.as_str()).collect();
+        assert!(ids.contains("sh_10a") && ids.contains("sh_1a"));
+        assert!(loaded.diagnostics.per_shard_anchors_truncated);
+        assert!(loaded.diagnostics.truncated_by_budget_or_malformed);
+
+        // Separate DB with ONLY oversized statement -> 0 admitted shards, yet skipped probe MUST forbid EmptyComplete!
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let db2 = setup_rollback_delete_db(&tmp2.path().join("priv2"));
+        let c2 = Connection::open(&db2).unwrap();
+        c2.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")
+            .unwrap();
+        let too_long = "x".repeat(2049);
+        insert_shard_row(&c2, "sh_big", sk, "HIDDEN_INVARIANT", &too_long, "TENTATIVE", 5.0);
+        insert_anchor_row(&c2, "a_big", "sh_big", 0, "src/f.py", "s");
+        drop(c2);
+        let ro2 = match StateDb::open_readonly(&db2, LockWaitBudget::DEFAULT_RECALL) {
+            jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected Opened"),
+        };
+        let loaded2 = load_recall_candidate_shards_bounded_readonly(
+            &ro2,
+            sk,
+            &["src/f.py".to_string()],
+            false,
+            &BoundedReadOnlyMemoryBudgets::default(),
+        )
+        .unwrap();
+        assert!(loaded2.shards.is_empty());
+        assert!(loaded2.diagnostics.relevant_rows_skipped_by_byte_or_malformed_filter);
+        assert!(loaded2.diagnostics.truncated_by_budget_or_malformed);
+    }
+
+    #[test]
+    fn l4_rc04_bounded_readonly_loader_bounds_anchors_and_1hop_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = setup_rollback_delete_db(&tmp.path().join("priv"));
+        let sk = "repo:l4_links";
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")
+            .unwrap();
+
+        insert_shard_row(&conn, "s_main", sk, "HIDDEN_INVARIANT", "main", "TENTATIVE", 50.0);
+        for i in 0..12 {
+            insert_anchor_row(&conn, &format!("am_{i}"), "s_main", i, "src/main.py", "m");
+        }
+        // Create 6 conflict partners linked in 1 hop; with max_links_per_shard=3 & max_conflict_partners_per_shard=2
+        for i in 0..6 {
+            let pid = format!("s_p{i}");
+            insert_shard_row(&conn, &pid, sk, "HIDDEN_INVARIANT", &format!("partner {i}"), "TENTATIVE", 40.0 - i as f64);
+            conn.execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES (?1, ?2, 'conflicts_with')",
+                params!["s_main", pid],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let ro = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected Opened"),
+        };
+        let budgets = BoundedReadOnlyMemoryBudgets {
+            max_anchors_per_shard: 5,
+            max_links_per_shard: 3,
+            max_conflict_partners_per_shard: 2,
+            ..BoundedReadOnlyMemoryBudgets::default()
+        };
+        let loaded = load_recall_candidate_shards_bounded_readonly(
+            &ro,
+            sk,
+            &["src/main.py".to_string()],
+            false,
+            &budgets,
+        )
+        .unwrap();
+        assert_eq!(loaded.shards.len(), 1);
+        assert_eq!(loaded.shards[0].shard.anchors.len(), 5);
+        assert!(loaded.diagnostics.per_shard_anchors_truncated);
+        assert!(loaded.diagnostics.per_shard_links_truncated);
+        assert!(loaded.diagnostics.conflict_partners_truncated);
+        assert_eq!(loaded.shards[0].conflict_partner_summaries.len(), 2);
+    }
+
+    #[test]
+    fn l4_rc04_query_work_timeout_maps_operation_interrupted_to_unavailable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = setup_rollback_delete_db(&tmp.path().join("priv"));
+        let ro = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected Opened"),
+        };
+        let guard = ro.arm_query_work_guard(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(35));
+        let err = load_recall_candidate_shards_with_guard(
+            ro.conn(),
+            &guard,
+            "repo:any",
+            &["src/a.py".to_string()],
+            false,
+            &BoundedReadOnlyMemoryBudgets::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, BoundedReadOnlyLoadError::QueryWorkBudgetExceeded));
+    }
+
+    #[test]
+    fn l4_rc04_namespace_isolation_excludes_foreign_store_key_shards() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = setup_rollback_delete_db(&tmp.path().join("priv"));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")
+            .unwrap();
+
+        let target_sk = "repo:conflict_target_01";
+        let foreign_sk = "repo:foreign_other_02";
+        insert_shard_row(&conn, "S1", target_sk, "HIDDEN_INVARIANT", "Invariant S1 must use mode A", "TENTATIVE", 10.0);
+        insert_shard_row(&conn, "S2", target_sk, "HIDDEN_INVARIANT", "Invariant S2 must use mode B", "TENTATIVE", 10.0);
+        insert_shard_row(&conn, "S_FOREIGN", foreign_sk, "HIDDEN_INVARIANT", "Foreign store shard must never leak", "TENTATIVE", 10.0);
+        insert_shard_row(&conn, "S_FOREIGN_PREF", foreign_sk, "OWNER_PREFERENCE", "Foreign owner pref must never leak", "OWNER_CONFIRMED", 10.0);
+
+        insert_anchor_row(&conn, "anc_s1", "S1", 0, "src/mode.py", "run_mode");
+        insert_anchor_row(&conn, "anc_s2", "S2", 0, "src/mode.py", "run_mode");
+        insert_anchor_row(&conn, "anc_for", "S_FOREIGN", 0, "src/mode.py", "run_mode");
+        conn.execute(
+            "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES ('S1', 'S2', 'conflicts_with'), ('S2', 'S1', 'conflicts_with')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ro = match StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected Opened"),
+        };
+        let loaded = load_recall_candidate_shards_bounded_readonly(
+            &ro,
+            target_sk,
+            &["src/mode.py".to_string()],
+            true,
+            &BoundedReadOnlyMemoryBudgets::default(),
+        )
+        .unwrap();
+        let ids: BTreeSet<&str> = loaded.shards.iter().map(|s| s.shard.id.as_str()).collect();
+        assert_eq!(ids, BTreeSet::from(["S1", "S2"]));
+        assert!(!ids.contains("S_FOREIGN"));
+        assert!(!ids.contains("S_FOREIGN_PREF"));
+        let s1 = loaded.shards.iter().find(|s| s.shard.id == "S1").unwrap();
+        let s2 = loaded.shards.iter().find(|s| s.shard.id == "S2").unwrap();
+        assert_eq!(s1.conflict_partner_summaries.iter().map(|p| p.partner_id.as_str()).collect::<Vec<_>>(), vec!["S2"]);
+        assert_eq!(s2.conflict_partner_summaries.iter().map(|p| p.partner_id.as_str()).collect::<Vec<_>>(), vec!["S1"]);
     }
 }

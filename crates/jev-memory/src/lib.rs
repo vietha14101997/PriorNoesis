@@ -13,13 +13,21 @@ pub use maintenance::{
     MemoryStatusSummary, PurgeReport,
 };
 pub use recall::{
-    mark_shards_delivered, prepare_hook_file_recall, prepare_hook_file_recall_with_resolver,
+    classify_l4_authority, compute_l4_conservative_decay, mark_shards_delivered,
+    prepare_hook_file_recall, prepare_hook_file_recall_with_resolver,
     prepare_hook_session_recall, prepare_hook_session_recall_with_resolver, recall_shards,
-    recall_shards_with_resolver, verify_shard_against_disk,
-    verify_shard_against_disk_with_resolver, DeliveredShardRef, HookRecallResult, RecallQuery,
-    RecalledShard,
+    recall_shards_with_resolver, round_half_away_to_6_decimals, verify_shard_against_disk,
+    verify_shard_against_disk_with_resolver, DeliveredShardRef, HookRecallResult,
+    HumanAuthorityStrength, L4AuthorityAssessment, L4ConservativeDecayResult,
+    L4DecaySuppressionReason, RecallQuery, RecalledShard, TechnicalEvidenceStrength,
+    L4_DECAY_HALF_LIFE_DAYS, L4_DECAY_PRUNE_THRESHOLD, L4_MAX_ALLOWED_FUTURE_SKEW_SECS,
 };
-pub use store::{upsert_memory_shard, upsert_memory_shard_with_resolver, UpsertOutcome, UpsertRequest};
+pub use store::{
+    load_recall_candidate_shards_bounded_readonly, upsert_memory_shard,
+    upsert_memory_shard_with_resolver, BoundedLoadedMemory, BoundedMemoryLoadDiagnostics,
+    BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary,
+    LoadedMemoryLink, LoadedShardRaw, UpsertOutcome, UpsertRequest,
+};
 
 pub use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
 use serde::{Deserialize, Serialize};
