@@ -248,12 +248,37 @@ where
     (format!("http://127.0.0.1:{}", addr.port()), counter, join)
 }
 
-fn shortlist_rel_paths(v: &Value) -> Vec<String> {
+fn shortlist_candidate_identities(v: &Value) -> Vec<Value> {
     v["shortlist"]["shortlist"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|item| item["rel_path"].as_str().unwrap().to_string())
+        .map(|item| {
+            assert!(
+                item["file_id"].is_u64(),
+                "admitted candidate must carry stable file_id: {item}"
+            );
+            assert!(
+                !item["view_generation_id"].as_str().unwrap_or("").is_empty(),
+                "admitted candidate must carry non-empty view_generation_id: {item}"
+            );
+            assert!(
+                !item["source"].is_null(),
+                "admitted candidate must carry source: {item}"
+            );
+            json!({
+                "rel_path": item["rel_path"],
+                "file_id": item["file_id"],
+                "view_generation_id": item["view_generation_id"],
+                "source": item["source"],
+                "tier": item["tier"],
+                "identity_pinned": item["identity_pinned"],
+                "best_channel": item["best_channel"],
+                "channels": item["channels"],
+                "partition_local_rank": item["partition_local_rank"],
+                "matched_symbols": item["matched_symbols"],
+            })
+        })
         .collect()
 }
 
@@ -289,8 +314,8 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
         ]);
         assert!(base_out.status.success(), "{}", String::from_utf8_lossy(&base_out.stderr));
         let base_v: Value = serde_json::from_slice(&base_out.stdout).unwrap();
-        let expected_rel_paths = shortlist_rel_paths(&base_v);
-        assert!(expected_rel_paths.len() >= 2);
+        let expected_identities = shortlist_candidate_identities(&base_v);
+        assert!(expected_identities.len() >= 2);
 
         let mode_owned = mode.to_string();
         let (base_url, hits, handle) = spawn_loopback_decisions_server(1, move |req| {
@@ -342,7 +367,11 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(out.status.success(), "mode={mode} stderr={}", String::from_utf8_lossy(&out.stderr));
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(shortlist_rel_paths(&v), expected_rel_paths);
+        assert_eq!(
+            v["shortlist"]["view_generation_id"],
+            base_v["shortlist"]["view_generation_id"]
+        );
+        assert_eq!(shortlist_candidate_identities(&v), expected_identities);
         assert_eq!(v["shortlist"]["judgment"]["fallback_used"], true);
         assert_eq!(v["shortlist"]["judgment"]["backend_call_count"], 1);
         assert!(
@@ -401,9 +430,9 @@ fn l6_a2_49_loopback_valid_applied_reranks_and_records_metrics() {
     ]);
     assert!(base_out.status.success());
     let base_v: Value = serde_json::from_slice(&base_out.stdout).unwrap();
-    let base_paths = shortlist_rel_paths(&base_v);
-    assert!(base_paths.len() >= 2);
-    let expected_last_rel_path = base_paths.last().unwrap().clone();
+    let base_identities = shortlist_candidate_identities(&base_v);
+    assert!(base_identities.len() >= 2);
+    let expected_last_identity = base_identities.last().unwrap().clone();
 
     let (base_url, hits, handle) = spawn_loopback_decisions_server(1, |req| {
         let questions = req["questions"].as_object().unwrap();
@@ -457,7 +486,16 @@ fn l6_a2_49_loopback_valid_applied_reranks_and_records_metrics() {
     assert!(reranked_n >= 2);
     assert_eq!(j["unknown_qids"].as_array().unwrap().len(), 0);
     assert_eq!(j["refused_qids"].as_array().unwrap().len(), 0);
-    assert_eq!(v["shortlist"]["shortlist"][0]["rel_path"], expected_last_rel_path);
+    assert_eq!(
+        v["shortlist"]["view_generation_id"],
+        base_v["shortlist"]["view_generation_id"]
+    );
+    let applied_identities = shortlist_candidate_identities(&v);
+    assert_eq!(applied_identities.len(), base_identities.len());
+    assert_eq!(applied_identities[0], expected_last_identity);
+    let base_id_set: BTreeSet<String> = base_identities.iter().map(Value::to_string).collect();
+    let applied_id_set: BTreeSet<String> = applied_identities.iter().map(Value::to_string).collect();
+    assert_eq!(applied_id_set, base_id_set);
     let top_score = v["shortlist"]["shortlist"][0]["judge_score"]
         .as_f64()
         .expect("applied rerank must populate judge_score");
@@ -484,8 +522,8 @@ fn l6_a2_50_missing_key_without_no_jev_degrades_single_turn_nontrivial_candidate
     ]);
     assert!(base_out.status.success(), "{}", String::from_utf8_lossy(&base_out.stderr));
     let base_v: Value = serde_json::from_slice(&base_out.stdout).unwrap();
-    let base_paths = shortlist_rel_paths(&base_v);
-    assert!(base_paths.len() >= 2, "expected nontrivial Stage-2 candidates >= 2");
+    let base_identities = shortlist_candidate_identities(&base_v);
+    assert!(base_identities.len() >= 2, "expected nontrivial Stage-2 candidates >= 2");
 
     let out = env.run(&[
         "--provider",
@@ -502,7 +540,11 @@ fn l6_a2_50_missing_key_without_no_jev_degrades_single_turn_nontrivial_candidate
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
-    assert_eq!(shortlist_rel_paths(&v), base_paths);
+    assert_eq!(
+        v["shortlist"]["view_generation_id"],
+        base_v["shortlist"]["view_generation_id"]
+    );
+    assert_eq!(shortlist_candidate_identities(&v), base_identities);
     assert_eq!(v["shortlist"]["judgment"]["fallback_used"], true);
     assert_eq!(
         v["shortlist"]["judgment"]["status"]["status"],
@@ -544,8 +586,8 @@ fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_contro
     ]);
     assert!(off_base_out.status.success());
     let off_base_v: Value = serde_json::from_slice(&off_base_out.stdout).unwrap();
-    let off_base_paths = shortlist_rel_paths(&off_base_v);
-    assert!(off_base_paths.len() >= 2);
+    let off_base_identities = shortlist_candidate_identities(&off_base_v);
+    assert!(off_base_identities.len() >= 2);
 
     let off_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     off_listener.set_nonblocking(true).unwrap();
@@ -587,7 +629,11 @@ fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_contro
     assert!(off_out.status.success());
     assert_eq!(off_hits.load(Ordering::SeqCst), 0);
     let ov: Value = serde_json::from_slice(&off_out.stdout).unwrap();
-    assert_eq!(shortlist_rel_paths(&ov), off_base_paths);
+    assert_eq!(
+        ov["shortlist"]["view_generation_id"],
+        off_base_v["shortlist"]["view_generation_id"]
+    );
+    assert_eq!(shortlist_candidate_identities(&ov), off_base_identities);
     assert_eq!(ov["shortlist"]["judgment"]["fallback_used"], true);
     assert_eq!(
         ov["shortlist"]["judgment"]["status"]["status"],
@@ -740,7 +786,7 @@ fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives(
         if p.is_dir() {
             for f in fs::read_dir(&p).unwrap() {
                 let fp = f.unwrap().path();
-                if fp.extension().and_then(|s| s.to_str()) == Some("bin") {
+                if fp.extension().and_then(std::ffi::OsStr::to_str) == Some("bin") {
                     graph_bins.push(fp);
                 }
             }

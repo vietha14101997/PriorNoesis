@@ -1281,7 +1281,7 @@ fn collect_bounded_community_peers_for_seeds(
     view: &dyn GraphIndexView,
     seed_files: &[String],
 ) -> (Vec<CommunityPeerEntry>, Option<CommunityPeerStatus>, usize) {
-    let seed_set: BTreeSet<&str> = seed_files.iter().map(|s| s.as_str()).collect();
+    let seed_set: BTreeSet<&str> = seed_files.iter().map(String::as_str).collect();
     let mut by_path: BTreeMap<String, CommunityPeerEntry> = BTreeMap::new();
     let mut overall_status: Option<CommunityPeerStatus> = None;
     let mut total_inspected: usize = 0;

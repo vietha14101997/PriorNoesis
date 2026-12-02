@@ -268,7 +268,7 @@ fn ensure_private_temp_cache_dir_secure(
     path: &Path,
     create_if_missing: bool,
 ) -> Result<(), (&'static str, String)> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let expected_uid = jev_core::paths::current_euid();
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
