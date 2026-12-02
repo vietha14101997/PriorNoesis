@@ -228,9 +228,6 @@ fn l5c_cli_locate_compact_and_full_preserves_l3_c2_no_032_cutoff() {
                 .with_policy_file(env.cfg.join("policy.json"))
                 .with_strict_locate_budget_db(true)
                 .with_require_repo_identity(true)
-                .with_locate_seal_verifier(Arc::new(|root, req| {
-                    jev_locate::verify_active_sealed_locate_dispatch(root, req)
-                }))
                 .with_aggregate_deadline_ms(15_000)
                 .unwrap()
                 .with_pre_attempt_hook(Arc::new(move |_| {

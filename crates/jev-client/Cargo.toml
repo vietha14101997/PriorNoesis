@@ -9,6 +9,7 @@ blake3.workspace = true
 hex.workspace = true
 jev-core.workspace = true
 jev-judgment.workspace = true
+jev-locate = { path = "../jev-locate", version = "2.0.0-alpha.0", default-features = false }
 jev-storage.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -17,4 +18,6 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+jev-graph = { path = "../jev-graph", version = "2.0.0-alpha.0", default-features = false, features = ["lang-python"] }
+jev-locate = { path = "../jev-locate", version = "2.0.0-alpha.0", default-features = false, features = ["lang-python"] }
 tempfile.workspace = true

@@ -171,8 +171,22 @@ struct LoadedKeyState {
 }
 
 type PreAttemptHook = Arc<dyn Fn(usize) -> Result<(), JudgmentError> + Send + Sync>;
-type LocateSealVerifier = Arc<dyn Fn(&Path, &DecisionRequest) -> Result<(), JudgmentError> + Send + Sync>;
 
+/// Production JEV judgment client enforcing outbound policy, budget accounting, retries, and fixed Locate dispatch authority.
+///
+/// External callers cannot install a caller-chosen Locate seal verifier (`V40-DOC-01`):
+/// ```rust,compile_fail,E0599
+/// use std::path::Path;
+/// use std::sync::Arc;
+///
+/// fn check(client: jev_client::JevClient) {
+///     let _ = client.with_locate_seal_verifier(Arc::new(
+///         |_root: &Path, _req: &jev_judgment::DecisionRequest| -> Result<(), jev_judgment::JudgmentError> {
+///             Ok(())
+///         },
+///     ));
+/// }
+/// ```
 pub struct JevClient {
     key_state: Mutex<Option<LoadedKeyState>>,
     provider_hint: Option<ProviderConfig>,
@@ -187,7 +201,6 @@ pub struct JevClient {
     require_repo_identity: bool,
     strict_locate_budget_db: bool,
     pre_attempt_hook: Option<PreAttemptHook>,
-    locate_seal_verifier: Option<LocateSealVerifier>,
     last_metrics: Mutex<DecisionExecutionMetrics>,
 }
 
@@ -225,7 +238,6 @@ impl JevClient {
             require_repo_identity: false,
             strict_locate_budget_db: false,
             pre_attempt_hook: None,
-            locate_seal_verifier: None,
             last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
         })
     }
@@ -266,7 +278,6 @@ impl JevClient {
             require_repo_identity: false,
             strict_locate_budget_db: false,
             pre_attempt_hook: None,
-            locate_seal_verifier: None,
             last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
         }
     }
@@ -308,13 +319,6 @@ impl JevClient {
 
     pub fn with_pre_attempt_hook(mut self, hook: PreAttemptHook) -> Self {
         self.pre_attempt_hook = Some(hook);
-        self
-    }
-
-    /// Require callers passing `locate_candidate_metadata_only` to present an active
-    /// verified Locate dispatch seal matching `(canonical_repo_root, req)` (`RC-L5-CAND-02`).
-    pub fn with_locate_seal_verifier(mut self, verifier: LocateSealVerifier) -> Self {
-        self.locate_seal_verifier = Some(verifier);
         self
     }
 
@@ -664,20 +668,14 @@ impl JevClient {
             .iter()
             .any(|c| c == "locate_candidate_metadata_only");
         if is_locate_request {
-            let verifier = self.locate_seal_verifier.as_ref().ok_or_else(|| {
-                JudgmentError::PolicyBlocked(
-                    "Outbound blocked: locate_candidate_metadata_only requires verified Locate dispatch seal"
-                        .to_string(),
-                )
-            })?;
             if req.repo_paths.len() != 1 {
                 return Err(JudgmentError::PolicyBlocked(
                     "Outbound blocked: locate_candidate_metadata_only requires single canonical repo path"
                         .to_string(),
                 ));
             }
-            verifier(&req.repo_paths[0], req)?;
             validate_locate_metadata_only_payload(req)?;
+            jev_locate::verify_active_sealed_locate_dispatch(&req.repo_paths[0], req)?;
         }
 
         // 2. Build scrubbed canonical payload (local paths & classes are NEVER serialized!)

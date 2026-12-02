@@ -164,6 +164,13 @@ pub struct ReservationToken {
 }
 
 /// Atomic Budget Reservation State Machine backed by `state.sqlite` (ADR-005).
+///
+/// External callers cannot invoke crate-internal pre-dispatch unsent release (`V40-DOC-02`):
+/// ```rust,compile_fail,E0624
+/// fn check(state_db: &jev_storage::StateDb) {
+///     let _ = jev_client::BudgetManager::release_provably_unsent_in_flight(state_db, "res-1");
+/// }
+/// ```
 pub struct BudgetManager;
 
 impl BudgetManager {
@@ -343,7 +350,7 @@ impl BudgetManager {
 
     /// Release an `IN_FLIGHT` reservation ONLY when proved unsent strictly before
     /// `HttpTransport::execute_with_limits` is invoked (`RC-L5-CAND-03`).
-    pub fn release_provably_unsent_in_flight(
+    pub(crate) fn release_provably_unsent_in_flight(
         state_db: &StateDb,
         reservation_id: &str,
     ) -> Result<bool, JudgmentError> {
