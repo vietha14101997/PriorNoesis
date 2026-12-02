@@ -399,20 +399,24 @@ pub enum MemoryValidationStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionCoherenceState {
     CoherentWithStage0Capture,
+    CallerSuppliedDigestMatchedUnverified,
     SessionDriftDetected,
     RemovedInSession,
+    SourceReadBudgetExceeded,
     UnverifiedExternalSession,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolverAuthority {
     VerifiedNativeUnifiedResolver,
+    NativeResolverUnverifiedSession,
     ExternalUnverifiedResolver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnchorVerificationQuality {
     FullAstV2Verified,
+    UnverifiedExternalFullAstV2Match,
     FullAstV2Mismatch,
     InsufficientPrefix64Only,
     LegacyV1Only,
@@ -439,6 +443,7 @@ pub enum MemoryInfluenceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MemoryReasonCode {
     CallerAssertedOwnerDowngraded,
+    UnverifiedExternalSessionAuthority,
     FreeTextNotSemanticallyEvaluated,
     StructuredAnchorPresenceMismatch,
     TargetRemoved,
@@ -450,6 +455,7 @@ pub enum MemoryReasonCode {
     MalformedOrUnverifiedMetadata,
     ExternalResolverDowngraded,
     RemovedInSession,
+    AnchorSourceReadBudgetExceeded,
     CorroborationRefreshSuspect,
     BelowDecayPruneThreshold,
     ConflictGroupPreserved,
@@ -461,6 +467,7 @@ impl MemoryReasonCode {
     pub fn as_tag(self) -> &'static str {
         match self {
             Self::CallerAssertedOwnerDowngraded => "CallerAssertedOwnerDowngraded",
+            Self::UnverifiedExternalSessionAuthority => "UnverifiedExternalSessionAuthority",
             Self::FreeTextNotSemanticallyEvaluated => "FreeTextNotSemanticallyEvaluated",
             Self::StructuredAnchorPresenceMismatch => "StructuredAnchorPresenceMismatch",
             Self::TargetRemoved => "TargetRemoved",
@@ -472,6 +479,7 @@ impl MemoryReasonCode {
             Self::MalformedOrUnverifiedMetadata => "MalformedOrUnverifiedMetadata",
             Self::ExternalResolverDowngraded => "ExternalResolverDowngraded",
             Self::RemovedInSession => "RemovedInSession",
+            Self::AnchorSourceReadBudgetExceeded => "AnchorSourceReadBudgetExceeded",
             Self::CorroborationRefreshSuspect => "CorroborationRefreshSuspect",
             Self::BelowDecayPruneThreshold => "BelowDecayPruneThreshold",
             Self::ConflictGroupPreserved => "ConflictGroupPreserved",
@@ -598,7 +606,10 @@ pub struct MemoryContextDiagnostics {
     pub production_memory_availability_completed_by_l4: bool,
     pub load_diagnostics: BoundedMemoryLoadDiagnostics,
     pub anchor_files_read: usize,
+    pub clean_anchor_source_bytes_read: usize,
+    pub dirty_anchor_source_bytes_charged: usize,
     pub aggregate_anchor_source_bytes_read: usize,
+    pub anchor_source_budget_rejections: usize,
     pub git_ancestry_checks_run: usize,
     pub truncated_by_dto_budget: bool,
     pub dto_logical_bytes: usize,
@@ -633,12 +644,20 @@ enum CachedSourceResult {
     DriftDetected(String),
     RemovedInSession(String),
     BudgetExceeded(String),
+    NoCaptureAvailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionVerificationAuthority {
+    VerifiedStage0Session,
+    UnverifiedExternalEntrypoint,
 }
 
 pub(crate) type CaptureDigestLookup<'a> = &'a dyn Fn(&str) -> Option<([u8; 32], usize)>;
 pub(crate) type DirtySourceLookup<'a> = &'a dyn Fn(&str) -> Option<&'a [u8]>;
 
 pub(crate) struct MemorySessionView<'a> {
+    pub session_authority: SessionVerificationAuthority,
     pub worktree_root: Option<&'a Path>,
     pub view: &'a dyn GraphIndexView,
     pub captured_digests: Option<&'a BTreeMap<String, ([u8; 32], usize)>>,
@@ -661,68 +680,175 @@ impl<'a> MemorySessionView<'a> {
     }
 }
 
+/// Strictly bounded read of a contained regular file under BOTH single-file and remaining aggregate budgets.
+/// Never reads an uncharged `remaining + 1` byte and unconditionally charges every byte read from OS.
+fn read_bounded_regular_file(
+    mut file: std::fs::File,
+    rel_path: &str,
+    expected_len: usize,
+    remaining_agg_bytes: usize,
+    max_single_file_bytes: usize,
+    clean_bytes_read: &mut usize,
+    agg_bytes_read: &mut usize,
+) -> Result<Vec<u8>, CachedSourceResult> {
+    if let Ok(meta) = file.metadata() {
+        let live_len = meta.len();
+        if live_len != expected_len as u64 {
+            return Err(CachedSourceResult::DriftDetected(format!(
+                "Stage 0 capture length drift for '{rel_path}': expected {expected_len}, live {live_len}"
+            )));
+        }
+    }
+
+    let effective_cap = remaining_agg_bytes.min(max_single_file_bytes);
+    // Allow at most 1 sentinel byte ONLY if it fits strictly inside `effective_cap <= remaining_agg_bytes`.
+    let read_limit = if expected_len < effective_cap {
+        expected_len.saturating_add(1)
+    } else {
+        effective_cap
+    };
+
+    let mut buf = Vec::with_capacity(expected_len.min(read_limit));
+    let mut chunk = [0u8; 4096];
+    let mut read_err: Option<std::io::Error> = None;
+
+    while buf.len() < read_limit {
+        let left = read_limit - buf.len();
+        let to_read = left.min(chunk.len());
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    // Charge actual bytes read unconditionally (including partial, drifted, or oversized reads).
+    *clean_bytes_read = clean_bytes_read.saturating_add(buf.len());
+    *agg_bytes_read = agg_bytes_read.saturating_add(buf.len());
+
+    if let Some(e) = read_err {
+        return Err(CachedSourceResult::DriftDetected(format!(
+            "failed reading contained file '{rel_path}': {e}"
+        )));
+    }
+    if buf.len() != expected_len {
+        return Err(CachedSourceResult::DriftDetected(format!(
+            "Stage 0 capture length mismatch for '{rel_path}': expected {expected_len}, read {}",
+            buf.len()
+        )));
+    }
+    if read_limit == expected_len {
+        if let Ok(post_meta) = file.metadata() {
+            let post_len = post_meta.len();
+            if post_len != expected_len as u64 {
+                return Err(CachedSourceResult::DriftDetected(format!(
+                    "Stage 0 capture post-read length drift for '{rel_path}': expected {expected_len}, live {post_len}"
+                )));
+            }
+        }
+    }
+
+    Ok(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_coherent_source_for_anchor(
     rel_path: &str,
     ctx: &MemorySessionView<'_>,
     policy: &MemoryPolicy,
     cache: &mut BTreeMap<String, CachedSourceResult>,
     files_read: &mut usize,
+    clean_bytes_read: &mut usize,
+    dirty_bytes_charged: &mut usize,
     agg_bytes_read: &mut usize,
+    budget_rejections: &mut usize,
 ) -> CachedSourceResult {
     if let Some(existing) = cache.get(rel_path) {
         return existing.clone();
     }
 
-    let result = if let Some(dirty_bytes) = ctx.dirty_source(rel_path) {
-        if dirty_bytes.len() > policy.max_single_anchor_file_bytes
-            || agg_bytes_read.saturating_add(dirty_bytes.len())
-                > policy.max_aggregate_anchor_source_bytes
+    let result = if ctx.session_authority
+        == SessionVerificationAuthority::UnverifiedExternalEntrypoint
+        && ctx.captured_digests.is_none()
+        && ctx.lookup_captured_digest.is_none()
+    {
+        CachedSourceResult::NoCaptureAvailable(format!(
+            "no Stage 0 or caller-supplied capture digest map for external entrypoint on '{rel_path}'"
+        ))
+    } else if let Some(dirty_bytes) = ctx.dirty_source(rel_path) {
+        let remaining = policy
+            .max_aggregate_anchor_source_bytes
+            .saturating_sub(*agg_bytes_read);
+        if remaining == 0
+            || dirty_bytes.len() > policy.max_single_anchor_file_bytes
+            || dirty_bytes.len() > remaining
         {
+            *budget_rejections = budget_rejections.saturating_add(1);
             CachedSourceResult::BudgetExceeded(format!(
-                "dirty anchor source '{rel_path}' exceeds anchor source byte budget"
+                "dirty anchor source '{rel_path}' ({} bytes) rejected under remaining aggregate budget ({remaining}) / single-file limit ({})",
+                dirty_bytes.len(),
+                policy.max_single_anchor_file_bytes
             ))
         } else {
+            *dirty_bytes_charged = dirty_bytes_charged.saturating_add(dirty_bytes.len());
             *agg_bytes_read = agg_bytes_read.saturating_add(dirty_bytes.len());
             CachedSourceResult::Coherent(dirty_bytes.to_vec())
         }
     } else if let Some((expected_hash, expected_len)) = ctx.captured_digest(rel_path) {
+        let remaining = policy
+            .max_aggregate_anchor_source_bytes
+            .saturating_sub(*agg_bytes_read);
         if *files_read >= policy.max_anchor_files_read {
+            *budget_rejections = budget_rejections.saturating_add(1);
             CachedSourceResult::BudgetExceeded(format!(
                 "max_anchor_files_read ({}) reached before '{rel_path}'",
                 policy.max_anchor_files_read
             ))
+        } else if remaining == 0 {
+            *budget_rejections = budget_rejections.saturating_add(1);
+            CachedSourceResult::BudgetExceeded(format!(
+                "max_aggregate_anchor_source_bytes ({}) exhausted before '{rel_path}'",
+                policy.max_aggregate_anchor_source_bytes
+            ))
+        } else if expected_len > policy.max_single_anchor_file_bytes {
+            *budget_rejections = budget_rejections.saturating_add(1);
+            CachedSourceResult::BudgetExceeded(format!(
+                "captured anchor '{rel_path}' expected_len ({expected_len}) exceeds max_single_anchor_file_bytes ({})",
+                policy.max_single_anchor_file_bytes
+            ))
+        } else if expected_len > remaining {
+            *budget_rejections = budget_rejections.saturating_add(1);
+            CachedSourceResult::BudgetExceeded(format!(
+                "captured anchor '{rel_path}' expected_len ({expected_len}) exceeds remaining aggregate source budget ({remaining})"
+            ))
         } else if let Some(root) = ctx.worktree_root {
             *files_read = files_read.saturating_add(1);
             match open_contained_regular_file_nofollow(root, rel_path) {
-                Ok(file) => {
-                    let cap = policy.max_single_anchor_file_bytes.saturating_add(1);
-                    let mut buf = Vec::new();
-                    match file.take(cap as u64).read_to_end(&mut buf) {
-                        Ok(_) => {
-                            if buf.len() > policy.max_single_anchor_file_bytes
-                                || agg_bytes_read.saturating_add(buf.len())
-                                    > policy.max_aggregate_anchor_source_bytes
-                            {
-                                CachedSourceResult::BudgetExceeded(format!(
-                                    "anchor source '{rel_path}' exceeds read byte cap"
-                                ))
-                            } else {
-                                *agg_bytes_read = agg_bytes_read.saturating_add(buf.len());
-                                let actual_hash = compute_source_content_blake3(&buf);
-                                if actual_hash == expected_hash && buf.len() == expected_len {
-                                    CachedSourceResult::Coherent(buf)
-                                } else {
-                                    CachedSourceResult::DriftDetected(format!(
-                                        "Stage 0 capture BLAKE3 mismatch for '{rel_path}'"
-                                    ))
-                                }
-                            }
+                Ok(file) => match read_bounded_regular_file(
+                    file,
+                    rel_path,
+                    expected_len,
+                    remaining,
+                    policy.max_single_anchor_file_bytes,
+                    clean_bytes_read,
+                    agg_bytes_read,
+                ) {
+                    Ok(buf) => {
+                        let actual_hash = compute_source_content_blake3(&buf);
+                        if actual_hash == expected_hash && buf.len() == expected_len {
+                            CachedSourceResult::Coherent(buf)
+                        } else {
+                            CachedSourceResult::DriftDetected(format!(
+                                "Stage 0 capture BLAKE3 mismatch for '{rel_path}'"
+                            ))
                         }
-                        Err(e) => CachedSourceResult::DriftDetected(format!(
-                            "failed reading contained file '{rel_path}': {e}"
-                        )),
                     }
-                }
+                    Err(err_res) => err_res,
+                },
                 Err(e) => CachedSourceResult::DriftDetected(format!(
                     "contained file check rejected '{rel_path}': {e}"
                 )),
@@ -843,7 +969,10 @@ fn empty_memory_context(
             production_memory_availability_completed_by_l4: false,
             load_diagnostics,
             anchor_files_read: 0,
+            clean_anchor_source_bytes_read: 0,
+            dirty_anchor_source_bytes_charged: 0,
             aggregate_anchor_source_bytes_read: 0,
+            anchor_source_budget_rejections: 0,
             git_ancestry_checks_run: 0,
             truncated_by_dto_budget: false,
             dto_logical_bytes: 0,
@@ -951,7 +1080,10 @@ pub(crate) fn evaluate_memory_context(
 
     let mut source_cache: BTreeMap<String, CachedSourceResult> = BTreeMap::new();
     let mut files_read: usize = 0;
+    let mut clean_bytes_read: usize = 0;
+    let mut dirty_bytes_charged: usize = 0;
     let mut agg_bytes_read: usize = 0;
+    let mut budget_rejections: usize = 0;
     let mut git_checks_run: usize = 0;
     let mut advisories = Vec::new();
     let mut any_truncated = loaded.diagnostics.truncated_by_budget_or_malformed;
@@ -970,10 +1102,17 @@ pub(crate) fn evaluate_memory_context(
             now_secs,
             &mut source_cache,
             &mut files_read,
+            &mut clean_bytes_read,
+            &mut dirty_bytes_charged,
             &mut agg_bytes_read,
+            &mut budget_rejections,
             &mut git_checks_run,
         );
         advisories.push(adv);
+    }
+
+    if budget_rejections > 0 {
+        any_truncated = true;
     }
 
     let status = if any_truncated {
@@ -990,13 +1129,19 @@ pub(crate) fn evaluate_memory_context(
                 .to_string()
         }
         MemoryValidationStatus::PartialBudgetOrRowSkipped => {
-            "Read-only memory load encountered bounded row/byte/anchor/link caps or malformed skipped rows."
+            "Read-only memory load encountered bounded row/byte/anchor/link caps, source-read limits, or malformed skipped rows."
                 .to_string()
         }
-        _ => format!(
-            "Read-only rollback-mode lookup validated {} shard(s) against Stage 0 session.",
-            advisories.len()
-        ),
+        _ => match ctx.session_authority {
+            SessionVerificationAuthority::VerifiedStage0Session => format!(
+                "Read-only rollback-mode lookup validated {} shard(s) against Stage 0 session.",
+                advisories.len()
+            ),
+            SessionVerificationAuthority::UnverifiedExternalEntrypoint => format!(
+                "Read-only rollback-mode lookup evaluated {} shard(s) via unverified external entrypoint (no verified Stage 0 session authority).",
+                advisories.len()
+            ),
+        },
     };
 
     let mut mem_ctx = L4MemoryContext {
@@ -1009,7 +1154,10 @@ pub(crate) fn evaluate_memory_context(
             production_memory_availability_completed_by_l4: false,
             load_diagnostics: loaded.diagnostics,
             anchor_files_read: files_read,
+            clean_anchor_source_bytes_read: clean_bytes_read,
+            dirty_anchor_source_bytes_charged: dirty_bytes_charged,
             aggregate_anchor_source_bytes_read: agg_bytes_read,
+            anchor_source_budget_rejections: budget_rejections,
             git_ancestry_checks_run: git_checks_run,
             truncated_by_dto_budget: false,
             dto_logical_bytes: 0,
@@ -1029,7 +1177,10 @@ fn validate_single_shard(
     now_secs: f64,
     source_cache: &mut BTreeMap<String, CachedSourceResult>,
     files_read: &mut usize,
+    clean_bytes_read: &mut usize,
+    dirty_bytes_charged: &mut usize,
     agg_bytes_read: &mut usize,
+    budget_rejections: &mut usize,
     git_checks_run: &mut usize,
 ) -> ValidatedMemoryAdvisory {
     let authority = classify_l4_authority(
@@ -1044,15 +1195,23 @@ fn validate_single_shard(
         raw.shard.corroboration_count,
     );
 
+    let is_verified_session =
+        ctx.session_authority == SessionVerificationAuthority::VerifiedStage0Session;
+
     let resolver_authority = if ctx.external_resolver.is_some() {
         ResolverAuthority::ExternalUnverifiedResolver
-    } else {
+    } else if is_verified_session {
         ResolverAuthority::VerifiedNativeUnifiedResolver
+    } else {
+        ResolverAuthority::NativeResolverUnverifiedSession
     };
 
     let mut reason_set: BTreeSet<MemoryReasonCode> = BTreeSet::new();
     let mut caveat_set: BTreeSet<String> = BTreeSet::new();
     reason_set.insert(MemoryReasonCode::FreeTextNotSemanticallyEvaluated);
+    if !is_verified_session {
+        reason_set.insert(MemoryReasonCode::UnverifiedExternalSessionAuthority);
+    }
 
     if authority.malformed_metadata || raw.evidence_meta_parse_error {
         caveat_set.insert("MalformedOrUnverifiedMetadata".to_string());
@@ -1096,32 +1255,17 @@ fn validate_single_shard(
 
     let mut validated_anchors = Vec::with_capacity(raw.shard.anchors.len());
     let mut any_drift = false;
+    let mut any_budget_exceeded = false;
+    let mut any_no_capture = false;
     let mut any_removed_in_session = false;
     let mut any_structured_mismatch = false;
     let mut any_epoch_mismatch = false;
-    let mut any_full_v2_match = false;
     let mut any_modified = false;
     let mut any_unavailable = false;
-    let mut overall_quality = if raw.shard.anchors.is_empty() {
-        AnchorVerificationQuality::Unanchored
-    } else {
-        AnchorVerificationQuality::VerificationUnavailable
-    };
-    let mut overall_state = if raw.shard.anchors.is_empty() {
-        AnchorState::VerificationUnavailable
-    } else {
-        AnchorState::AnchorUnchanged
-    };
+    let mut matched_full_v2_count: usize = 0;
 
     for anc in &raw.shard.anchors {
-        let mut anc_coherence = if ctx.external_resolver.is_some()
-            && ctx.captured_digests.is_none()
-            && ctx.lookup_captured_digest.is_none()
-        {
-            SessionCoherenceState::UnverifiedExternalSession
-        } else {
-            SessionCoherenceState::CoherentWithStage0Capture
-        };
+        let anc_coherence: SessionCoherenceState;
         let mut anc_quality = AnchorVerificationQuality::VerificationUnavailable;
         let mut anc_state = AnchorState::VerificationUnavailable;
 
@@ -1131,7 +1275,10 @@ fn validate_single_shard(
             policy,
             source_cache,
             files_read,
+            clean_bytes_read,
+            dirty_bytes_charged,
             agg_bytes_read,
+            budget_rejections,
         );
 
         let view_sym_present = check_structured_symbol_present_in_view(
@@ -1142,8 +1289,17 @@ fn validate_single_shard(
         );
 
         match loaded_src {
+            CachedSourceResult::NoCaptureAvailable(msg) => {
+                any_no_capture = true;
+                any_unavailable = true;
+                anc_coherence = SessionCoherenceState::UnverifiedExternalSession;
+                anc_state = AnchorState::VerificationUnavailable;
+                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                caveat_set.insert(msg);
+            }
             CachedSourceResult::DriftDetected(msg) => {
                 any_drift = true;
+                any_unavailable = true;
                 anc_coherence = SessionCoherenceState::SessionDriftDetected;
                 anc_state = AnchorState::VerificationUnavailable;
                 anc_quality = AnchorVerificationQuality::VerificationUnavailable;
@@ -1162,12 +1318,21 @@ fn validate_single_shard(
                 caveat_set.insert(msg);
             }
             CachedSourceResult::BudgetExceeded(msg) => {
+                any_budget_exceeded = true;
                 any_unavailable = true;
+                anc_coherence = SessionCoherenceState::SourceReadBudgetExceeded;
                 anc_state = AnchorState::VerificationUnavailable;
                 anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                reason_set.insert(MemoryReasonCode::AnchorSourceReadBudgetExceeded);
                 caveat_set.insert(msg);
             }
             CachedSourceResult::Coherent(source_bytes) => {
+                anc_coherence = if is_verified_session {
+                    SessionCoherenceState::CoherentWithStage0Capture
+                } else {
+                    SessionCoherenceState::CallerSuppliedDigestMatchedUnverified
+                };
+
                 if view_sym_present == Some(false) {
                     any_structured_mismatch = true;
                     anc_state = AnchorState::TargetRemoved;
@@ -1190,7 +1355,9 @@ fn validate_single_shard(
                         anc_state = AnchorState::VerificationUnavailable;
                     }
                     any_unavailable = true;
-                } else if let Some(saved_v2) = anc.fp_v2_ast.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                } else if let Some(saved_v2) =
+                    anc.fp_v2_ast.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
                     let parsed_saved = Fingerprint::parse_ast_v2(saved_v2);
                     let exp_lang =
                         UnifiedSymbolResolver::expected_ast_v2_lang_for_path(&anc.file_path);
@@ -1233,8 +1400,12 @@ fn validate_single_shard(
                         match ver.state {
                             AnchorState::AnchorUnchanged => {
                                 anc_state = AnchorState::AnchorUnchanged;
-                                anc_quality = AnchorVerificationQuality::FullAstV2Verified;
-                                any_full_v2_match = true;
+                                anc_quality = if is_verified_session {
+                                    AnchorVerificationQuality::FullAstV2Verified
+                                } else {
+                                    AnchorVerificationQuality::UnverifiedExternalFullAstV2Match
+                                };
+                                matched_full_v2_count = matched_full_v2_count.saturating_add(1);
                                 reason_set.insert(MemoryReasonCode::Full128BitAstV2Match);
                                 reason_set
                                     .insert(MemoryReasonCode::AnchorStabilityDoesNotProveClaimTruth);
@@ -1282,6 +1453,8 @@ fn validate_single_shard(
                                 }
                             }
                         }
+                    } else {
+                        any_unavailable = true;
                     }
                 } else if anc.fp_v1_legacy.is_some() && anc_state != AnchorState::TargetRemoved {
                     let input = AnchorVerifyInput {
@@ -1298,6 +1471,8 @@ fn validate_single_shard(
                     if ver.state != AnchorState::AnchorUnchanged {
                         any_modified = true;
                     }
+                } else {
+                    any_unavailable = true;
                 }
             }
         }
@@ -1317,29 +1492,60 @@ fn validate_single_shard(
         });
     }
 
-    if let Some(first) = validated_anchors.first() {
-        overall_quality = first.verification_quality;
-        overall_state = first.verified_state;
-        if validated_anchors.len() > 1 {
-            if any_structured_mismatch {
-                overall_state = AnchorState::PartialAnchorRemoved;
-            } else if any_modified {
-                overall_state = AnchorState::CodeModifiedSinceSaved;
-            } else if any_unavailable {
-                overall_state = AnchorState::VerificationUnavailable;
+    let all_anchors_full_v2_matched =
+        !validated_anchors.is_empty() && matched_full_v2_count == validated_anchors.len();
+
+    let (mut overall_quality, mut overall_state) = if let Some(first) = validated_anchors.first() {
+        (first.verification_quality, first.verified_state)
+    } else {
+        (
+            AnchorVerificationQuality::Unanchored,
+            AnchorState::VerificationUnavailable,
+        )
+    };
+
+    if validated_anchors.len() > 1 {
+        if any_structured_mismatch {
+            overall_state = AnchorState::PartialAnchorRemoved;
+        } else if any_modified {
+            overall_state = AnchorState::CodeModifiedSinceSaved;
+        } else if any_unavailable {
+            overall_state = AnchorState::VerificationUnavailable;
+        }
+        if !all_anchors_full_v2_matched {
+            if resolver_authority == ResolverAuthority::ExternalUnverifiedResolver {
+                overall_quality = AnchorVerificationQuality::ExternalResolverUnverified;
+            } else if validated_anchors.iter().any(|a| {
+                a.verification_quality == AnchorVerificationQuality::InsufficientPrefix64Only
+            }) {
+                overall_quality = AnchorVerificationQuality::InsufficientPrefix64Only;
+            } else if validated_anchors
+                .iter()
+                .any(|a| a.verification_quality == AnchorVerificationQuality::FullAstV2Mismatch)
+            {
+                overall_quality = AnchorVerificationQuality::FullAstV2Mismatch;
+            } else {
+                overall_quality = AnchorVerificationQuality::VerificationUnavailable;
             }
         }
     }
 
     let overall_coherence = if any_drift {
         SessionCoherenceState::SessionDriftDetected
+    } else if any_budget_exceeded {
+        SessionCoherenceState::SourceReadBudgetExceeded
     } else if any_removed_in_session && validated_anchors.len() == 1 {
         SessionCoherenceState::RemovedInSession
-    } else if ctx.external_resolver.is_some()
-        && ctx.captured_digests.is_none()
-        && ctx.lookup_captured_digest.is_none()
-    {
-        SessionCoherenceState::UnverifiedExternalSession
+    } else if !is_verified_session {
+        if !any_no_capture
+            && validated_anchors.iter().any(|a| {
+                a.session_coherence == SessionCoherenceState::CallerSuppliedDigestMatchedUnverified
+            })
+        {
+            SessionCoherenceState::CallerSuppliedDigestMatchedUnverified
+        } else {
+            SessionCoherenceState::UnverifiedExternalSession
+        }
     } else {
         SessionCoherenceState::CoherentWithStage0Capture
     };
@@ -1354,6 +1560,7 @@ fn validate_single_shard(
         MemoryInfluenceState::SuppressedStaleDecay
     } else if any_drift
         || any_epoch_mismatch
+        || any_budget_exceeded
         || resolver_authority == ResolverAuthority::ExternalUnverifiedResolver
     {
         MemoryInfluenceState::UnavailableUnverified
@@ -1363,8 +1570,11 @@ fn validate_single_shard(
         || raw.evidence_meta_parse_error
     {
         MemoryInfluenceState::AdvisoryWithCaveat
-    } else if any_full_v2_match
+    } else if is_verified_session
+        && all_anchors_full_v2_matched
         && overall_coherence == SessionCoherenceState::CoherentWithStage0Capture
+        && resolver_authority == ResolverAuthority::VerifiedNativeUnifiedResolver
+        && overall_quality == AnchorVerificationQuality::FullAstV2Verified
         && authority.human_authority == HumanAuthorityStrength::None
     {
         MemoryInfluenceState::AdmittedAdvisory

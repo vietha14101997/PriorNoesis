@@ -2465,3 +2465,1054 @@ fn l4_py_04_rc01_synthetic_isolated_wal_and_absent_db_verified_session() {
     assert_eq!(out_abs.memory.diagnostics.status, MemoryValidationStatus::StoreAbsent);
     assert!(!abs_db.exists());
 }
+
+fn make_sized_py_module(tag: &str, total_len: usize) -> Vec<u8> {
+    let header = format!("def fn_{tag}():\n    return 1\n# ");
+    assert!(total_len > header.len());
+    let mut out = header.into_bytes();
+    out.resize(total_len, b'a');
+    out
+}
+
+#[test]
+fn l4_cand01_external_entrypoint_session_authority_and_preserved_diagnostics() {
+    let src_bytes = b"def verify_token(token: str) -> bool:\n    return len(token) == 32\n";
+    let drift_bytes = b"def verify_token(token: str) -> bool:\n    return len(token) >= 64\n";
+    let repo = TempDir::new().unwrap();
+    let auth_py = repo.path().join("src/auth.py");
+    fs::create_dir_all(auth_py.parent().unwrap()).unwrap();
+    fs::write(&auth_py, src_bytes).unwrap();
+
+    let mut ir = GraphIr::default();
+    add_file(&mut ir, "src/auth.py", "auth", 0);
+    add_fn_node_with_fp(&mut ir, "src/auth.py", "auth", "verify_token", 1, 2, None);
+    let view = build_owned_view(ir, 1);
+
+    let mut digests = BTreeMap::new();
+    digests.insert(
+        "src/auth.py".to_string(),
+        (jev_graph::compute_source_content_blake3(src_bytes), src_bytes.len()),
+    );
+
+    let full_fp = if cfg!(feature = "lang-python") {
+        let unified = jev_graph::UnifiedSymbolResolver::new();
+        unified
+            .build_anchor_from_bytes("src/auth.py", src_bytes, Some("verify_token"))
+            .unwrap()
+            .fp_v2_ast
+            .unwrap()
+    } else {
+        "ast-v2:python:1:1:112233445566778899aabbccddeeff00".to_string()
+    };
+
+    let db_dir = TempDir::new().unwrap();
+    let (db_path, db) = open_private_rollback_db(db_dir.path(), "state.db");
+    db.conn()
+        .execute_batch(&format!(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('mem_c01_full', 'repo:cand01', 'HIDDEN_INVARIANT',
+              'Unverified external full fp test', 'repository', 'TENTATIVE', 'active',
+              'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('mem_c01_owner', 'repo:cand01', 'HIDDEN_INVARIANT',
+              'Caller owner flag on external map', 'repository', 'OWNER_CONFIRMED', 'active',
+              'owner_confirmed', '{{\"owner_provenance\":true}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('mem_c01_epoch', 'repo:cand01', 'HIDDEN_INVARIANT',
+              'Epoch mismatch preserved', 'repository', 'TENTATIVE', 'active',
+              'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0);
+             INSERT INTO memory_anchors (
+                anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key,
+                fp_v2_ast, last_state
+             ) VALUES
+             ('anc_c01_full', 'mem_c01_full', 0, 'src/auth.py', 'verify_token',
+              'src/auth.py::verify_token#function', '{full_fp}', 'ANCHOR_UNCHANGED'),
+             ('anc_c01_owner', 'mem_c01_owner', 0, 'src/auth.py', 'verify_token',
+              'src/auth.py::verify_token#function', NULL, 'ANCHOR_UNCHANGED'),
+             ('anc_c01_epoch', 'mem_c01_epoch', 0, 'src/auth.py', 'verify_token',
+              'src/auth.py::verify_token#function',
+              'ast-v2:python:1:99:00112233445566778899aabbccddeeff', 'ANCHOR_UNCHANGED');"
+        ))
+        .unwrap();
+    drop(db);
+
+    let sl = make_synthetic_shortlist(view.generation_id(), &["src/auth.py"]);
+    let req = L4Request {
+        store_key: "repo:cand01".to_string(),
+        memory_db_path: Some(db_path),
+        memory_candidate_files: vec!["src/auth.py".to_string()],
+        ..L4Request::default()
+    };
+    let pol = L4Policy {
+        now_unix_secs: Some(1_796_000_000),
+        ..L4Policy::default()
+    };
+
+    // Controls B, D, F: external_resolver = None + matching caller digests MUST NEVER claim verified Stage0 authority.
+    let out_ext_none = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &req,
+        &pol,
+        None,
+    )
+    .unwrap();
+    assert!(!out_ext_none.provenance_verified);
+    assert_eq!(out_ext_none.memory.advisories.len(), 3);
+    for adv in &out_ext_none.memory.advisories {
+        assert_eq!(
+            adv.validation.resolver_authority,
+            ResolverAuthority::NativeResolverUnverifiedSession
+        );
+        assert_ne!(
+            adv.validation.resolver_authority,
+            ResolverAuthority::VerifiedNativeUnifiedResolver
+        );
+        assert_ne!(
+            adv.validation.session_coherence,
+            SessionCoherenceState::CoherentWithStage0Capture
+        );
+        assert_ne!(
+            adv.validation.anchor_verification_quality,
+            AnchorVerificationQuality::FullAstV2Verified
+        );
+        assert_ne!(
+            adv.validation.influence_state,
+            MemoryInfluenceState::AdmittedAdvisory
+        );
+        assert!(!adv.validation.binding_authority_granted);
+        assert!(!adv.validation.may_override_graph);
+        assert!(adv
+            .validation
+            .reason_codes
+            .contains(&MemoryReasonCode::UnverifiedExternalSessionAuthority));
+    }
+
+    let full_adv = out_ext_none
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "mem_c01_full")
+        .unwrap();
+    assert_eq!(
+        full_adv.validation.session_coherence,
+        SessionCoherenceState::CallerSuppliedDigestMatchedUnverified
+    );
+    #[cfg(feature = "lang-python")]
+    {
+        assert_eq!(
+            full_adv.validation.anchor_verification_quality,
+            AnchorVerificationQuality::UnverifiedExternalFullAstV2Match
+        );
+        assert_eq!(full_adv.validation.anchor_state, AnchorState::AnchorUnchanged);
+        assert_eq!(
+            full_adv.validation.influence_state,
+            MemoryInfluenceState::AdvisoryCandidate
+        );
+        assert!(full_adv
+            .validation
+            .reason_codes
+            .contains(&MemoryReasonCode::Full128BitAstV2Match));
+    }
+
+    let owner_adv = out_ext_none
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "mem_c01_owner")
+        .unwrap();
+    assert!(owner_adv
+        .validation
+        .reason_codes
+        .contains(&MemoryReasonCode::CallerAssertedOwnerDowngraded));
+    assert_ne!(
+        owner_adv.validation.influence_state,
+        MemoryInfluenceState::AdmittedAdvisory
+    );
+
+    let epoch_adv = out_ext_none
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "mem_c01_epoch")
+        .unwrap();
+    assert!(epoch_adv
+        .validation
+        .reason_codes
+        .contains(&MemoryReasonCode::AstV2EpochOrNormalizerMismatch));
+    assert_eq!(
+        epoch_adv.validation.influence_state,
+        MemoryInfluenceState::UnavailableUnverified
+    );
+
+    // Control C: spoofed resolver also denied verified authority.
+    let spoof = SpoofedExternalResolver;
+    let out_spoof = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        Some(&spoof),
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &req,
+        &pol,
+        None,
+    )
+    .unwrap();
+    for adv in &out_spoof.memory.advisories {
+        assert_eq!(
+            adv.validation.resolver_authority,
+            ResolverAuthority::ExternalUnverifiedResolver
+        );
+        assert_eq!(
+            adv.validation.influence_state,
+            MemoryInfluenceState::UnavailableUnverified
+        );
+        assert!(adv
+            .validation
+            .reason_codes
+            .contains(&MemoryReasonCode::UnverifiedExternalSessionAuthority));
+    }
+
+    // Control F (drift on caller digest): live bytes modified triggers SessionDriftDetected.
+    fs::write(&auth_py, drift_bytes).unwrap();
+    let out_drift = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &req,
+        &pol,
+        None,
+    )
+    .unwrap();
+    for adv in &out_drift.memory.advisories {
+        assert_eq!(
+            adv.validation.session_coherence,
+            SessionCoherenceState::SessionDriftDetected
+        );
+        assert!(adv
+            .validation
+            .reason_codes
+            .contains(&MemoryReasonCode::Stage0CaptureDigestMismatch));
+    }
+}
+
+#[test]
+fn l4_cand02_pre_read_aggregate_budget_and_rejected_read_accounting_external() {
+    let a_bytes = make_sized_py_module("a", 1024);
+    let b_bytes = make_sized_py_module("b", 1024);
+    let big_bytes = make_sized_py_module("big", 2048);
+    assert_eq!(a_bytes.len(), 1024);
+    assert_eq!(b_bytes.len(), 1024);
+    assert_eq!(big_bytes.len(), 2048);
+
+    let repo = TempDir::new().unwrap();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("src/a.py"), &a_bytes).unwrap();
+    fs::write(repo.path().join("src/b.py"), &b_bytes).unwrap();
+    fs::write(repo.path().join("src/big.py"), &big_bytes).unwrap();
+
+    let mut ir = GraphIr::default();
+    add_file(&mut ir, "src/a.py", "a", 0);
+    add_file(&mut ir, "src/b.py", "b", 0);
+    add_file(&mut ir, "src/big.py", "big", 0);
+    add_fn_node_with_fp(&mut ir, "src/a.py", "a", "fn_a", 1, 2, None);
+    add_fn_node_with_fp(&mut ir, "src/b.py", "b", "fn_b", 1, 2, None);
+    add_fn_node_with_fp(&mut ir, "src/big.py", "big", "fn_big", 1, 2, None);
+    let view = build_owned_view(ir, 1);
+
+    let mut digests = BTreeMap::new();
+    digests.insert(
+        "src/a.py".to_string(),
+        (jev_graph::compute_source_content_blake3(&a_bytes), 1024),
+    );
+    digests.insert(
+        "src/b.py".to_string(),
+        (jev_graph::compute_source_content_blake3(&b_bytes), 1024),
+    );
+    digests.insert(
+        "src/big.py".to_string(),
+        (jev_graph::compute_source_content_blake3(&big_bytes), 2048),
+    );
+
+    // Control B: two distinct 1024-byte files with max_single=1024, max_aggregate=1024.
+    let db_dir = TempDir::new().unwrap();
+    let (db_b_path, db_b) = open_private_rollback_db(db_dir.path(), "ctrl_b.db");
+    db_b.conn()
+        .execute_batch(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('sh_a', 'repo:cand02_b', 'HIDDEN_INVARIANT', 'Anchor A', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000020.0, 1796000020.0),
+             ('sh_b', 'repo:cand02_b', 'HIDDEN_INVARIANT', 'Anchor B', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000010.0, 1796000010.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state) VALUES
+             ('anc_a', 'sh_a', 0, 'src/a.py', 'fn_a', 'ANCHOR_UNCHANGED'),
+             ('anc_b', 'sh_b', 0, 'src/b.py', 'fn_b', 'ANCHOR_UNCHANGED');",
+        )
+        .unwrap();
+    drop(db_b);
+
+    let sl = make_synthetic_shortlist(view.generation_id(), &["src/a.py", "src/b.py"]);
+    let mut pol = L4Policy {
+        now_unix_secs: Some(1_796_000_020),
+        ..L4Policy::default()
+    };
+    pol.memory.max_single_anchor_file_bytes = 1024;
+    pol.memory.max_aggregate_anchor_source_bytes = 1024;
+
+    let out_b = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &L4Request {
+            store_key: "repo:cand02_b".to_string(),
+            memory_db_path: Some(db_b_path.clone()),
+            memory_candidate_files: vec!["src/a.py".to_string(), "src/b.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_b.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_b.memory.diagnostics.clean_anchor_source_bytes_read, 1024);
+    assert_eq!(out_b.memory.diagnostics.dirty_anchor_source_bytes_charged, 0);
+    assert_eq!(out_b.memory.diagnostics.aggregate_anchor_source_bytes_read, 1024);
+    assert_eq!(out_b.memory.diagnostics.anchor_source_budget_rejections, 1);
+    assert_eq!(
+        out_b.memory.diagnostics.status,
+        MemoryValidationStatus::PartialBudgetOrRowSkipped
+    );
+    let sh_b = out_b
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "sh_b")
+        .unwrap();
+    assert_eq!(
+        sh_b.validation.session_coherence,
+        SessionCoherenceState::SourceReadBudgetExceeded
+    );
+    assert!(sh_b
+        .validation
+        .reason_codes
+        .contains(&MemoryReasonCode::AnchorSourceReadBudgetExceeded));
+
+    // Control E: Anchor A read is rejected due to content-digest drift (same 1024-byte length).
+    // Its 1024 read bytes MUST be charged so Anchor B is NEVER opened or read!
+    let mut drifted_a = a_bytes.clone();
+    drifted_a[1000] = b'z';
+    fs::write(repo.path().join("src/a.py"), &drifted_a).unwrap();
+    let out_e = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &L4Request {
+            store_key: "repo:cand02_b".to_string(),
+            memory_db_path: Some(db_b_path),
+            memory_candidate_files: vec!["src/a.py".to_string(), "src/b.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_e.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_e.memory.diagnostics.clean_anchor_source_bytes_read, 1024);
+    assert_eq!(out_e.memory.diagnostics.aggregate_anchor_source_bytes_read, 1024);
+    assert_eq!(out_e.memory.diagnostics.anchor_source_budget_rejections, 1);
+    let sh_a_e = out_e
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "sh_a")
+        .unwrap();
+    assert_eq!(
+        sh_a_e.validation.session_coherence,
+        SessionCoherenceState::SessionDriftDetected
+    );
+    let sh_b_e = out_e
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "sh_b")
+        .unwrap();
+    assert_eq!(
+        sh_b_e.validation.session_coherence,
+        SessionCoherenceState::SourceReadBudgetExceeded
+    );
+
+    // Restore clean src/a.py for Control D & G & F.
+    fs::write(repo.path().join("src/a.py"), &a_bytes).unwrap();
+
+    // Control F: oversized captured file (2048 > single=1024) rejected BEFORE open/read/allocation!
+    let (db_f_path, db_f) = open_private_rollback_db(db_dir.path(), "ctrl_f.db");
+    db_f.conn()
+        .execute_batch(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES ('sh_big', 'repo:cand02_f', 'HIDDEN_INVARIANT', 'Big file', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000020.0, 1796000020.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state) VALUES
+             ('anc_big', 'sh_big', 0, 'src/big.py', 'fn_big', 'ANCHOR_UNCHANGED');",
+        )
+        .unwrap();
+    drop(db_f);
+
+    let mut pol_f = pol.clone();
+    pol_f.memory.max_aggregate_anchor_source_bytes = 2048;
+    let out_f = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &L4Request {
+            store_key: "repo:cand02_f".to_string(),
+            memory_db_path: Some(db_f_path),
+            memory_candidate_files: vec!["src/big.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol_f,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_f.memory.diagnostics.anchor_files_read, 0);
+    assert_eq!(out_f.memory.diagnostics.aggregate_anchor_source_bytes_read, 0);
+    assert_eq!(out_f.memory.diagnostics.anchor_source_budget_rejections, 1);
+    assert_eq!(
+        out_f.memory.advisories[0].validation.session_coherence,
+        SessionCoherenceState::SourceReadBudgetExceeded
+    );
+
+    // Control G: repeated anchors referencing the same cached file hit cache without recharging.
+    let (db_g_path, db_g) = open_private_rollback_db(db_dir.path(), "ctrl_g.db");
+    db_g.conn()
+        .execute_batch(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('sh_g1', 'repo:cand02_g', 'HIDDEN_INVARIANT', 'First ref', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000020.0, 1796000020.0),
+             ('sh_g2', 'repo:cand02_g', 'HIDDEN_INVARIANT', 'Second ref', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000010.0, 1796000010.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state) VALUES
+             ('anc_g1', 'sh_g1', 0, 'src/a.py', 'fn_a', 'ANCHOR_UNCHANGED'),
+             ('anc_g2', 'sh_g2', 0, 'src/a.py', 'fn_a', 'ANCHOR_UNCHANGED');",
+        )
+        .unwrap();
+    drop(db_g);
+    let out_g = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &L4Request {
+            store_key: "repo:cand02_g".to_string(),
+            memory_db_path: Some(db_g_path),
+            memory_candidate_files: vec!["src/a.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_g.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_g.memory.diagnostics.aggregate_anchor_source_bytes_read, 1024);
+    assert_eq!(out_g.memory.diagnostics.anchor_source_budget_rejections, 0);
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l4_py_05_cand01_verified_vs_external_session_authority_and_cross_session_pre_memory_reject() {
+    use jev_locate::{
+        analyze_l4_verified, evaluate_freshness_and_open, locate_verified_from_session,
+        FreshnessPolicy, HarvestRequest, LocatePolicy, OpenViewMode,
+    };
+
+    let src_bytes = b"def verify_token(token: str) -> bool:\n    return len(token) == 32\n";
+    let repo_a = TempDir::new().unwrap();
+    let graphs_a = TempDir::new().unwrap();
+    py_session_harness::init_git_repo(repo_a.path());
+    py_session_harness::write_files(
+        repo_a.path(),
+        &[("src/auth.py", std::str::from_utf8(src_bytes).unwrap())],
+    );
+    py_session_harness::commit_all(repo_a.path(), "init");
+    py_session_harness::publish_snapshot(repo_a.path(), graphs_a.path(), 1);
+
+    let repo_b = TempDir::new().unwrap();
+    let graphs_b = TempDir::new().unwrap();
+    py_session_harness::init_git_repo(repo_b.path());
+    py_session_harness::write_files(repo_b.path(), &[("src/other.py", "def other(): return 1\n")]);
+    py_session_harness::commit_all(repo_b.path(), "other");
+    py_session_harness::publish_snapshot(repo_b.path(), graphs_b.path(), 1);
+
+    let unified = jev_graph::UnifiedSymbolResolver::new();
+    let full_v2 = unified
+        .build_anchor_from_bytes("src/auth.py", src_bytes, Some("verify_token"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+
+    let db_dir = TempDir::new().unwrap();
+    let (db_path, db) = open_private_rollback_db(db_dir.path(), "py05.db");
+    db.conn()
+        .execute_batch(&format!(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES (
+                'mem_py05', 'repo:py05', 'HIDDEN_INVARIANT',
+                'Verified vs external authority', 'repository', 'TENTATIVE',
+                'active', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0
+             );
+             INSERT INTO memory_anchors (
+                anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key,
+                fp_v2_ast, last_state
+             ) VALUES (
+                'anc_py05', 'mem_py05', 0, 'src/auth.py', 'verify_token',
+                'src/auth.py::verify_token#function', '{full_v2}', 'ANCHOR_UNCHANGED'
+             );"
+        ))
+        .unwrap();
+    drop(db);
+
+    let sess_a = evaluate_freshness_and_open(
+        repo_a.path(),
+        graphs_a.path(),
+        &FreshnessPolicy {
+            open_mode: OpenViewMode::Owned,
+            ..FreshnessPolicy::default()
+        },
+    );
+    let sess_b = evaluate_freshness_and_open(
+        repo_b.path(),
+        graphs_b.path(),
+        &FreshnessPolicy {
+            open_mode: OpenViewMode::Owned,
+            ..FreshnessPolicy::default()
+        },
+    );
+    let hreq = HarvestRequest {
+        query: "verify_token".to_string(),
+        canonical_keys: vec!["src/auth.py::verify_token#function".to_string()],
+        ..HarvestRequest::default()
+    };
+    let verified_sl =
+        locate_verified_from_session(&sess_a, &hreq, &LocatePolicy::default(), None).unwrap();
+
+    let req = L4Request {
+        store_key: "repo:py05".to_string(),
+        memory_db_path: Some(db_path.clone()),
+        memory_candidate_files: vec!["src/auth.py".to_string()],
+        ..L4Request::default()
+    };
+    let pol = L4Policy {
+        now_unix_secs: Some(1_796_000_000),
+        ..L4Policy::default()
+    };
+
+    // Control A: real verified Stage0Session gets VerifiedNativeUnifiedResolver + CoherentWithStage0Capture + FullAstV2Verified + AdmittedAdvisory.
+    let out_verified = analyze_l4_verified(&sess_a, &verified_sl, &req, &pol).unwrap();
+    assert!(out_verified.provenance_verified);
+    let v_adv = &out_verified.memory.advisories[0];
+    assert_eq!(
+        v_adv.validation.resolver_authority,
+        ResolverAuthority::VerifiedNativeUnifiedResolver
+    );
+    assert_eq!(
+        v_adv.validation.session_coherence,
+        SessionCoherenceState::CoherentWithStage0Capture
+    );
+    assert_eq!(
+        v_adv.validation.anchor_verification_quality,
+        AnchorVerificationQuality::FullAstV2Verified
+    );
+    assert_eq!(
+        v_adv.validation.influence_state,
+        MemoryInfluenceState::AdmittedAdvisory
+    );
+    assert!(!v_adv.validation.binding_authority_granted);
+    assert!(!v_adv.validation.may_override_graph);
+    assert!(!v_adv
+        .validation
+        .reason_codes
+        .contains(&MemoryReasonCode::UnverifiedExternalSessionAuthority));
+
+    // Control B: external entrypoint with identical digests + external_resolver=None + same full_v2 FP MUST NOT claim verified authority.
+    let mut digests = BTreeMap::new();
+    digests.insert(
+        "src/auth.py".to_string(),
+        (jev_graph::compute_source_content_blake3(src_bytes), src_bytes.len()),
+    );
+    let out_ext = analyze_l4_unverified_external(
+        verified_sl.result(),
+        sess_a.active_view().unwrap(),
+        None,
+        None,
+        Some(repo_a.path()),
+        Some(&digests),
+        false,
+        &req,
+        &pol,
+        None,
+    )
+    .unwrap();
+    assert!(!out_ext.provenance_verified);
+    let e_adv = &out_ext.memory.advisories[0];
+    assert_eq!(
+        e_adv.validation.resolver_authority,
+        ResolverAuthority::NativeResolverUnverifiedSession
+    );
+    assert_eq!(
+        e_adv.validation.session_coherence,
+        SessionCoherenceState::CallerSuppliedDigestMatchedUnverified
+    );
+    assert_eq!(
+        e_adv.validation.anchor_verification_quality,
+        AnchorVerificationQuality::UnverifiedExternalFullAstV2Match
+    );
+    assert_eq!(
+        e_adv.validation.influence_state,
+        MemoryInfluenceState::AdvisoryCandidate
+    );
+    assert!(e_adv
+        .validation
+        .reason_codes
+        .contains(&MemoryReasonCode::UnverifiedExternalSessionAuthority));
+    assert!(!e_adv.validation.binding_authority_granted);
+    assert!(!e_adv.validation.may_override_graph);
+
+    // Control E: cross-session substitution rejects BEFORE Memory access (even with WAL DB path).
+    let wal_db = open_private_wal_db(db_dir.path(), "wal_cross.db");
+    let req_wal = L4Request {
+        store_key: "repo:py05".to_string(),
+        memory_db_path: Some(wal_db),
+        memory_candidate_files: vec!["src/auth.py".to_string()],
+        ..L4Request::default()
+    };
+    let cross_err = analyze_l4_verified(&sess_b, &verified_sl, &req_wal, &pol).unwrap_err();
+    assert!(matches!(cross_err, L4Error::StaleOrMismatchedSession { .. }));
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn l4_py_06_cand02_verified_session_aggregate_budget_drift_growth_cache_and_dirty_ceiling() {
+    use jev_locate::{
+        analyze_l4_verified, evaluate_freshness_and_open, locate_verified_from_session,
+        FreshnessPolicy, GraphFreshnessState, HarvestRequest, LocatePolicy, OpenViewMode,
+    };
+
+    let a_bytes = String::from_utf8(make_sized_py_module("a", 1024)).unwrap();
+    let b_bytes = String::from_utf8(make_sized_py_module("b", 1024)).unwrap();
+    let small_clean_bytes = String::from_utf8(make_sized_py_module("c", 512)).unwrap();
+    let big_bytes = String::from_utf8(make_sized_py_module("big", 2048)).unwrap();
+    let medium_bytes = String::from_utf8(make_sized_py_module("med", 1000)).unwrap();
+    let remain_ok_bytes = String::from_utf8(make_sized_py_module("rem", 400)).unwrap();
+
+    let repo = TempDir::new().unwrap();
+    let graphs = TempDir::new().unwrap();
+    py_session_harness::init_git_repo(repo.path());
+    py_session_harness::write_files(
+        repo.path(),
+        &[
+            ("src/a.py", &a_bytes),
+            ("src/b.py", &b_bytes),
+            ("src/c.py", &small_clean_bytes),
+            ("src/big.py", &big_bytes),
+            ("src/med.py", &medium_bytes),
+            ("src/rem.py", &remain_ok_bytes),
+        ],
+    );
+    py_session_harness::commit_all(repo.path(), "init");
+    py_session_harness::publish_snapshot(repo.path(), graphs.path(), 1);
+
+    let unified = jev_graph::UnifiedSymbolResolver::new();
+    let fp_a = unified
+        .build_anchor_from_bytes("src/a.py", a_bytes.as_bytes(), Some("fn_a"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+    let fp_b = unified
+        .build_anchor_from_bytes("src/b.py", b_bytes.as_bytes(), Some("fn_b"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+    let fp_c = unified
+        .build_anchor_from_bytes("src/c.py", small_clean_bytes.as_bytes(), Some("fn_c"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+
+    let sess = evaluate_freshness_and_open(
+        repo.path(),
+        graphs.path(),
+        &FreshnessPolicy {
+            open_mode: OpenViewMode::Owned,
+            ..FreshnessPolicy::default()
+        },
+    );
+    let verified_sl = locate_verified_from_session(
+        &sess,
+        &HarvestRequest {
+            query: "fn_a".to_string(),
+            canonical_keys: vec!["src/a.py::fn_a#function".to_string()],
+            ..HarvestRequest::default()
+        },
+        &LocatePolicy::default(),
+        None,
+    )
+    .unwrap();
+
+    let db_dir = TempDir::new().unwrap();
+    let (db_ab_path, db_ab) = open_private_rollback_db(db_dir.path(), "ab.db");
+    db_ab.conn()
+        .execute_batch(&format!(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('sh_a', 'repo:ab', 'HIDDEN_INVARIANT', 'A 1024', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000030.0, 1796000030.0),
+             ('sh_b', 'repo:ab', 'HIDDEN_INVARIANT', 'B 1024', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000020.0, 1796000020.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, fp_v2_ast, last_state) VALUES
+             ('anc_a', 'sh_a', 0, 'src/a.py', 'fn_a', 'src/a.py::fn_a#function', '{fp_a}', 'ANCHOR_UNCHANGED'),
+             ('anc_b', 'sh_b', 0, 'src/b.py', 'fn_b', 'src/b.py::fn_b#function', '{fp_b}', 'ANCHOR_UNCHANGED');"
+        ))
+        .unwrap();
+    drop(db_ab);
+
+    let mut pol_1024 = L4Policy {
+        now_unix_secs: Some(1_796_000_030),
+        ..L4Policy::default()
+    };
+    pol_1024.memory.max_single_anchor_file_bytes = 1024;
+    pol_1024.memory.max_aggregate_anchor_source_bytes = 1024;
+
+    // Control A: exact legal 1024-byte boundary.
+    let out_a = analyze_l4_verified(
+        &sess,
+        &verified_sl,
+        &L4Request {
+            store_key: "repo:ab".to_string(),
+            memory_db_path: Some(db_ab_path.clone()),
+            memory_candidate_files: vec!["src/a.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol_1024,
+    )
+    .unwrap();
+    assert_eq!(out_a.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_a.memory.diagnostics.aggregate_anchor_source_bytes_read, 1024);
+    assert_eq!(out_a.memory.diagnostics.anchor_source_budget_rejections, 0);
+    assert_eq!(
+        out_a.memory.advisories[0].validation.anchor_verification_quality,
+        AnchorVerificationQuality::FullAstV2Verified
+    );
+
+    // Control B: two distinct 1024-byte sources exhaust aggregate; second read prohibited before open/read.
+    let out_b = analyze_l4_verified(
+        &sess,
+        &verified_sl,
+        &L4Request {
+            store_key: "repo:ab".to_string(),
+            memory_db_path: Some(db_ab_path.clone()),
+            memory_candidate_files: vec!["src/a.py".to_string(), "src/b.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol_1024,
+    )
+    .unwrap();
+    assert_eq!(out_b.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_b.memory.diagnostics.aggregate_anchor_source_bytes_read, 1024);
+    assert_eq!(out_b.memory.diagnostics.anchor_source_budget_rejections, 1);
+    let adv_b = out_b
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "sh_b")
+        .unwrap();
+    assert_eq!(
+        adv_b.validation.session_coherence,
+        SessionCoherenceState::SourceReadBudgetExceeded
+    );
+
+    // Control C1 & C2: remaining aggregate capacity (1500 - 1000 = 500) < single-file limit (2048).
+    let (db_c_path, db_c) = open_private_rollback_db(db_dir.path(), "c.db");
+    db_c.conn()
+        .execute_batch(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('sh_med', 'repo:c1', 'HIDDEN_INVARIANT', '1000 bytes', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000030.0, 1796000030.0),
+             ('sh_b1', 'repo:c1', 'HIDDEN_INVARIANT', '1024 bytes > rem 500', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000020.0, 1796000020.0),
+             ('sh_med2', 'repo:c2', 'HIDDEN_INVARIANT', '1000 bytes', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000030.0, 1796000030.0),
+             ('sh_rem', 'repo:c2', 'HIDDEN_INVARIANT', '400 captured grown to 900', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000020.0, 1796000020.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state) VALUES
+             ('anc_m1', 'sh_med', 0, 'src/med.py', 'fn_med', 'ANCHOR_UNCHANGED'),
+             ('anc_b1', 'sh_b1', 0, 'src/b.py', 'fn_b', 'ANCHOR_UNCHANGED'),
+             ('anc_m2', 'sh_med2', 0, 'src/med.py', 'fn_med', 'ANCHOR_UNCHANGED'),
+             ('anc_r2', 'sh_rem', 0, 'src/rem.py', 'fn_rem', 'ANCHOR_UNCHANGED');",
+        )
+        .unwrap();
+    drop(db_c);
+
+    let mut pol_1500 = L4Policy {
+        now_unix_secs: Some(1_796_000_030),
+        ..L4Policy::default()
+    };
+    pol_1500.memory.max_single_anchor_file_bytes = 2048;
+    pol_1500.memory.max_aggregate_anchor_source_bytes = 1500;
+
+    let out_c1 = analyze_l4_verified(
+        &sess,
+        &verified_sl,
+        &L4Request {
+            store_key: "repo:c1".to_string(),
+            memory_db_path: Some(db_c_path.clone()),
+            memory_candidate_files: vec!["src/med.py".to_string(), "src/b.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol_1500,
+    )
+    .unwrap();
+    assert_eq!(out_c1.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_c1.memory.diagnostics.aggregate_anchor_source_bytes_read, 1000);
+    assert_eq!(out_c1.memory.diagnostics.anchor_source_budget_rejections, 1);
+
+    // Control C2 + D: grow src/rem.py (captured=400) to 900 bytes post-Stage0; remaining=500 -> aggregate NEVER exceeds 1500.
+    let grown_rem = String::from_utf8(make_sized_py_module("rem", 900)).unwrap();
+    py_session_harness::write_files(repo.path(), &[("src/rem.py", &grown_rem)]);
+    let out_c2 = analyze_l4_verified(
+        &sess,
+        &verified_sl,
+        &L4Request {
+            store_key: "repo:c2".to_string(),
+            memory_db_path: Some(db_c_path),
+            memory_candidate_files: vec!["src/med.py".to_string(), "src/rem.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol_1500,
+    )
+    .unwrap();
+    assert!(out_c2.memory.diagnostics.aggregate_anchor_source_bytes_read <= 1500);
+    let rem_adv = out_c2
+        .memory
+        .advisories
+        .iter()
+        .find(|a| a.shard_id == "sh_rem")
+        .unwrap();
+    assert_eq!(
+        rem_adv.validation.session_coherence,
+        SessionCoherenceState::SessionDriftDetected
+    );
+
+    // Control D: 1024-byte captured file grows to 1025 and 2048 -> SessionDriftDetected, never reads/charges > 1024.
+    for grown_len in [1025usize, 2048usize] {
+        let grown_a = String::from_utf8(make_sized_py_module("a", grown_len)).unwrap();
+        py_session_harness::write_files(repo.path(), &[("src/a.py", &grown_a)]);
+        let out_d = analyze_l4_verified(
+            &sess,
+            &verified_sl,
+            &L4Request {
+                store_key: "repo:ab".to_string(),
+                memory_db_path: Some(db_ab_path.clone()),
+                memory_candidate_files: vec!["src/a.py".to_string()],
+                ..L4Request::default()
+            },
+            &pol_1024,
+        )
+        .unwrap();
+        assert_eq!(
+            out_d.memory.advisories[0].validation.session_coherence,
+            SessionCoherenceState::SessionDriftDetected
+        );
+        assert!(out_d.memory.diagnostics.aggregate_anchor_source_bytes_read <= 1024);
+    }
+
+    // Control E: same-length content-digest drift on src/a.py charges 1024 bytes, blocking src/b.py pre-open.
+    let mut drifted_same_len = a_bytes.as_bytes().to_vec();
+    drifted_same_len[1000] = b'z';
+    fs::write(repo.path().join("src/a.py"), &drifted_same_len).unwrap();
+    let out_e = analyze_l4_verified(
+        &sess,
+        &verified_sl,
+        &L4Request {
+            store_key: "repo:ab".to_string(),
+            memory_db_path: Some(db_ab_path.clone()),
+            memory_candidate_files: vec!["src/a.py".to_string(), "src/b.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol_1024,
+    )
+    .unwrap();
+    assert_eq!(out_e.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_e.memory.diagnostics.aggregate_anchor_source_bytes_read, 1024);
+    assert_eq!(out_e.memory.diagnostics.anchor_source_budget_rejections, 1);
+    assert_eq!(
+        out_e.memory.advisories[0].validation.session_coherence,
+        SessionCoherenceState::SessionDriftDetected
+    );
+    assert_eq!(
+        out_e.memory.advisories[1].validation.session_coherence,
+        SessionCoherenceState::SourceReadBudgetExceeded
+    );
+
+    // Control F: oversized captured file (2048 > single=1024) rejected pre-open even with agg=2048.
+    let (db_f_path, db_f) = open_private_rollback_db(db_dir.path(), "f.db");
+    db_f.conn()
+        .execute_batch(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES ('sh_big', 'repo:f', 'HIDDEN_INVARIANT', '2048 > 1024', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 1796000030.0, 1796000030.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state) VALUES
+             ('anc_big', 'sh_big', 0, 'src/big.py', 'fn_big', 'ANCHOR_UNCHANGED');",
+        )
+        .unwrap();
+    drop(db_f);
+    let mut pol_f = pol_1024.clone();
+    pol_f.memory.max_aggregate_anchor_source_bytes = 2048;
+    let out_f = analyze_l4_verified(
+        &sess,
+        &verified_sl,
+        &L4Request {
+            store_key: "repo:f".to_string(),
+            memory_db_path: Some(db_f_path),
+            memory_candidate_files: vec!["src/big.py".to_string()],
+            ..L4Request::default()
+        },
+        &pol_f,
+    )
+    .unwrap();
+    assert_eq!(out_f.memory.diagnostics.anchor_files_read, 0);
+    assert_eq!(out_f.memory.diagnostics.aggregate_anchor_source_bytes_read, 0);
+    assert_eq!(out_f.memory.diagnostics.anchor_source_budget_rejections, 1);
+
+    // Control H: real UsableWithDirtyOverlay sharing max_aggregate_anchor_source_bytes between dirty & clean sources!
+    let dirty_bytes = String::from_utf8(make_sized_py_module("d", 600)).unwrap();
+    let fp_dirty = unified
+        .build_anchor_from_bytes("src/a.py", dirty_bytes.as_bytes(), Some("fn_d"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+    // Write dirty_bytes to src/a.py (dirty against HEAD), restore clean b_bytes, c_bytes, rem.py, etc.
+    py_session_harness::write_files(
+        repo.path(),
+        &[
+            ("src/a.py", &dirty_bytes),
+            ("src/rem.py", &remain_ok_bytes),
+        ],
+    );
+    let sess_dirty = evaluate_freshness_and_open(
+        repo.path(),
+        graphs.path(),
+        &FreshnessPolicy {
+            open_mode: OpenViewMode::Owned,
+            ..FreshnessPolicy::default()
+        },
+    );
+    assert!(matches!(
+        sess_dirty.state,
+        GraphFreshnessState::UsableWithDirtyOverlay { .. }
+    ));
+    let verified_sl_dirty = locate_verified_from_session(
+        &sess_dirty,
+        &HarvestRequest {
+            query: "fn_c".to_string(),
+            canonical_keys: vec!["src/c.py::fn_c#function".to_string()],
+            ..HarvestRequest::default()
+        },
+        &LocatePolicy::default(),
+        None,
+    )
+    .unwrap();
+
+    // Shared ceiling = 1120:
+    //   1) dirty src/a.py (600B) -> charged to dirty & aggregate (remaining = 520)
+    //   2) clean src/b.py (1024B > 520) -> rejected pre-open!
+    //   3) clean src/c.py (512B <= 520) -> read & admitted!
+    //   4) repeated dirty src/a.py -> cache hit, ZERO recharge!
+    let (db_h_path, db_h) = open_private_rollback_db(db_dir.path(), "h.db");
+    db_h.conn()
+        .execute_batch(&format!(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('sh_h1_dirty', 'repo:h', 'HIDDEN_INVARIANT', 'Dirty 600', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000040.0, 1796000040.0),
+             ('sh_h2_bigclean', 'repo:h', 'HIDDEN_INVARIANT', 'Clean 1024 > rem 520', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000030.0, 1796000030.0),
+             ('sh_h3_fitclean', 'repo:h', 'HIDDEN_INVARIANT', 'Clean 512 <= rem 520', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000020.0, 1796000020.0),
+             ('sh_h4_dirty_cache', 'repo:h', 'HIDDEN_INVARIANT', 'Dirty cached hit', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000010.0, 1796000010.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, fp_v2_ast, last_state) VALUES
+             ('anc_h1', 'sh_h1_dirty', 0, 'src/a.py', 'fn_d', 'src/a.py::fn_d#function', '{fp_dirty}', 'ANCHOR_UNCHANGED'),
+             ('anc_h2', 'sh_h2_bigclean', 0, 'src/b.py', 'fn_b', 'src/b.py::fn_b#function', '{fp_b}', 'ANCHOR_UNCHANGED'),
+             ('anc_h3', 'sh_h3_fitclean', 0, 'src/c.py', 'fn_c', 'src/c.py::fn_c#function', '{fp_c}', 'ANCHOR_UNCHANGED'),
+             ('anc_h4', 'sh_h4_dirty_cache', 0, 'src/a.py', 'fn_d', 'src/a.py::fn_d#function', '{fp_dirty}', 'ANCHOR_UNCHANGED');"
+        ))
+        .unwrap();
+    drop(db_h);
+
+    let mut pol_h = L4Policy {
+        now_unix_secs: Some(1_796_000_040),
+        ..L4Policy::default()
+    };
+    pol_h.memory.max_single_anchor_file_bytes = 1024;
+    pol_h.memory.max_aggregate_anchor_source_bytes = 1120;
+
+    let out_h = analyze_l4_verified(
+        &sess_dirty,
+        &verified_sl_dirty,
+        &L4Request {
+            store_key: "repo:h".to_string(),
+            memory_db_path: Some(db_h_path),
+            memory_candidate_files: vec![
+                "src/a.py".to_string(),
+                "src/b.py".to_string(),
+                "src/c.py".to_string(),
+            ],
+            ..L4Request::default()
+        },
+        &pol_h,
+    )
+    .unwrap();
+    assert_eq!(out_h.memory.diagnostics.dirty_anchor_source_bytes_charged, 600);
+    assert_eq!(out_h.memory.diagnostics.clean_anchor_source_bytes_read, 512);
+    assert_eq!(out_h.memory.diagnostics.aggregate_anchor_source_bytes_read, 1112);
+    assert_eq!(out_h.memory.diagnostics.anchor_files_read, 1);
+    assert_eq!(out_h.memory.diagnostics.anchor_source_budget_rejections, 1);
+
+    let h1 = out_h.memory.advisories.iter().find(|a| a.shard_id == "sh_h1_dirty").unwrap();
+    let h2 = out_h.memory.advisories.iter().find(|a| a.shard_id == "sh_h2_bigclean").unwrap();
+    let h3 = out_h.memory.advisories.iter().find(|a| a.shard_id == "sh_h3_fitclean").unwrap();
+    let h4 = out_h.memory.advisories.iter().find(|a| a.shard_id == "sh_h4_dirty_cache").unwrap();
+    assert_eq!(h1.validation.anchor_verification_quality, AnchorVerificationQuality::FullAstV2Verified);
+    assert_eq!(h2.validation.session_coherence, SessionCoherenceState::SourceReadBudgetExceeded);
+    assert_eq!(h3.validation.anchor_verification_quality, AnchorVerificationQuality::FullAstV2Verified);
+    assert_eq!(h4.validation.anchor_verification_quality, AnchorVerificationQuality::FullAstV2Verified);
+}

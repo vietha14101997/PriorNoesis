@@ -8,7 +8,7 @@ use crate::impact::{
 use crate::memory_bridge::{
     enforce_memory_cap, evaluate_memory_context, memory_context_logical_bytes,
     memory_diagnostics_logical_bytes, validated_memory_advisory_logical_bytes, L4MemoryContext,
-    MemoryBridgeError, MemoryPolicy, MemorySessionView,
+    MemoryBridgeError, MemoryPolicy, MemorySessionView, SessionVerificationAuthority,
 };
 use crate::rank::check_session_matches_verified;
 use crate::shortlist::{shortlist_result_logical_bytes, ShortlistResult, VerifiedShortlist};
@@ -231,6 +231,7 @@ pub fn analyze_l4_verified<'s>(
     let lookup_digest = |rel: &str| session.captured_file_blake3(rel);
     let lookup_dirty = |rel: &str| session.captured_dirty_overlay_source(rel);
     let mem_ctx_view = MemorySessionView {
+        session_authority: SessionVerificationAuthority::VerifiedStage0Session,
         worktree_root: session.worktree_root(),
         view: handle.view(),
         captured_digests: None,
@@ -280,7 +281,7 @@ pub fn analyze_l4_verified<'s>(
     })
 }
 
-/// Strictly isolated synthetic/external L4 entrypoint (`provenance_verified = false`, `ExternalUnverifiedResolver`).
+/// Strictly isolated synthetic/external L4 entrypoint (`provenance_verified = false`, never grants verified Stage 0 session authority).
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_l4_unverified_external(
     shortlist: &ShortlistResult,
@@ -331,6 +332,7 @@ pub fn analyze_l4_unverified_external(
     )?;
 
     let mem_ctx_view = MemorySessionView {
+        session_authority: SessionVerificationAuthority::UnverifiedExternalEntrypoint,
         worktree_root,
         view,
         captured_digests,
