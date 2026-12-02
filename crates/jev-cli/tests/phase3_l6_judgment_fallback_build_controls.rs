@@ -324,6 +324,7 @@ fn response_cache_v2_rows(storage: &StorageManager) -> i64 {
         .unwrap()
 }
 
+#[cfg(feature = "online")]
 fn expected_locate_policy_scope_hash(cfg_dir: &Path, repo_root: &Path) -> String {
     let canon = fs::canonicalize(repo_root).unwrap();
     let policy_file = cfg_dir.join("policy.json");
