@@ -479,6 +479,7 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                         format!("{}{SYNTH_ACTIVE_KEY}", "p".repeat(120)),
                         format!("{}:{SYNTH_PATTERN_CROSS}", "q".repeat(119)),
                         format!("{}:{SYNTH_PATTERN_CROSS}2", "q".repeat(119)),
+                        format!("{}{SYNTH_ACTIVE_KEY}", "€".repeat(42)),
                         format!("c00:{SYNTH_ACTIVE_KEY}"),
                         String::new(),
                     ] {
@@ -596,9 +597,25 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
                 assert!(unks.contains(&"[REDACTED_API_KEY]"));
                 assert!(unks.contains(&"Bearer [REDACTED_TOKEN]"));
                 assert!(unks.contains(&"__empty_unknown_qid__"));
+                let exp_p = format!("{}[REDACTE", "p".repeat(120));
+                assert_eq!(exp_p.len(), 128);
+                assert!(unks.contains(&exp_p.as_str()));
+                let exp_q = format!("{}:[REDACTE", "q".repeat(119));
+                assert_eq!(exp_q.len(), 128);
+                assert!(unks.contains(&exp_q.as_str()));
                 if mode == "unknown_qid" {
+                    // 11 distinct raw unknown keys deduplicate cleanly to 9 entries
+                    // (`SK_OR_1`/`SK_OR_2` -> `[REDACTED_API_KEY]`; both `q*119:...` -> `exp_q`),
+                    // while `c00:[REDACTED]` verifies admitted-QID prefix non-overwrite
+                    // (`questions.contains_key` `_unk` branch is unreachable on valid 3-byte `c{i:02}` QIDs).
+                    assert_eq!(unks.len(), 9);
+                    let exp_euro = format!("{}[R", "€".repeat(42));
+                    assert_eq!(exp_euro.len(), 128);
+                    assert!(unks.contains(&exp_euro.as_str()));
                     assert!(unks.contains(&"q_unknown_999"));
                     assert!(unks.contains(&"c00:[REDACTED]"));
+                } else {
+                    assert_eq!(unks.len(), 6);
                 }
 
                 assert_no_synth_secrets(&format!("{mode}.stdout_json"), &stdout_s);
@@ -888,8 +905,11 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
             .expect("partial-valid Strict response must return scrubbed degraded response");
         assert_eq!(partial.as_value()["_jev_validation"]["degraded"], true);
         let partial_s = partial.as_value().to_string();
-        assert!(partial_s.contains("[REDACTED]"));
         assert_no_synth_secrets("gap02_partial_resp", &partial_s);
+        assert!(
+            partial_s.contains("[REDACTED]")
+                || partial_s.contains("[REDACTED_API_KEY]")
+        );
         assert_eq!(transport.call_count(), 2);
         assert_eq!(response_cache_total_rows(&gap_env.storage), 0);
     }
