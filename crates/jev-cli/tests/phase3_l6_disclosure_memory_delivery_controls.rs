@@ -365,7 +365,7 @@ fn seed_two_shards(env: &V44Env) -> [String; 2] {
             repo_root: env.repo.clone(),
             kind: ShardKind::HiddenInvariant,
             statement: "cache_store warm_slot delegates directly to retry_backoff".into(),
-            anchors_raw: vec![],
+            anchors_raw: vec![("src/cache_store.rs".into(), None)],
             evidence: Some("user_explicit".into()),
             explicit_supersedes: vec![],
             scope: Some(ShardScope::Repository),
@@ -377,6 +377,93 @@ fn seed_two_shards(env: &V44Env) -> [String; 2] {
     )
     .unwrap();
     [s1.shard.id, s2.shard.id]
+}
+
+#[cfg(unix)]
+fn expected_state_sigs_from_authoritative_shards(
+    env: &V44Env,
+    store_key: &str,
+    candidate_files: &[String],
+) -> BTreeMap<String, String> {
+    use jev_core::framed_blake3_hex;
+    use jev_memory::{load_recall_candidate_shards_bounded_readonly, BoundedReadOnlyMemoryBudgets};
+    use jev_storage::{ReadOnlyStateOpen, StateDb};
+
+    let db = match StateDb::open_coordinated_wal_reader(
+        &env.storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_RECALL,
+    ) {
+        ReadOnlyStateOpen::Opened(db) => db,
+        ReadOnlyStateOpen::Absent => panic!("expected authoritative state.sqlite to exist"),
+        ReadOnlyStateOpen::Unavailable { reason, detail } => {
+            panic!("authoritative state.sqlite unavailable ({reason:?}): {detail}");
+        }
+    };
+    let loaded = load_recall_candidate_shards_bounded_readonly(
+        &db,
+        store_key,
+        candidate_files,
+        true,
+        &BoundedReadOnlyMemoryBudgets::default(),
+    )
+    .unwrap();
+
+    let mut out = BTreeMap::new();
+    for raw in loaded.shards {
+        let anchor_display = raw
+            .shard
+            .anchors
+            .first()
+            .map(|a| a.canonical_key.as_deref().unwrap_or(a.file_path.as_str()))
+            .unwrap_or("");
+        let parts: [(&[u8], &[u8]); 5] = [
+            (b"SHARD_SIG", raw.shard.id.as_bytes()),
+            (b"STORE", raw.shard.store_key.as_bytes()),
+            (b"STMT", raw.shard.statement.as_bytes()),
+            (b"TRUST", raw.trust_raw.as_bytes()),
+            (b"ANCHOR", anchor_display.as_bytes()),
+        ];
+        let prod_sig = framed_blake3_hex(&parts);
+        let indep_sig = standalone_framed_blake3_hex(&parts);
+        assert_eq!(prod_sig, indep_sig);
+        let expected = prod_sig[..16].to_string();
+        assert_eq!(expected.len(), 16);
+        assert!(expected.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(
+            out.insert(raw.shard.id, expected).is_none(),
+            "duplicate shard id in authoritative shard load"
+        );
+    }
+    out
+}
+
+#[cfg(unix)]
+fn expected_state_sigs_from_sealed_artifact(
+    env: &V44Env,
+    store_key: &str,
+    result_id: &str,
+) -> BTreeMap<String, String> {
+    use jev_memory::DeliveredShardRef;
+
+    let mut cdb = env
+        .storage
+        .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+        .unwrap();
+    let rec = cdb
+        .load_locate_artifact_bounded(result_id, now_unix_secs())
+        .unwrap();
+    let payload: Value = serde_json::from_str(&rec.payload_json).unwrap();
+    let refs: Vec<DeliveredShardRef> =
+        serde_json::from_value(payload["delivery_refs"].clone()).unwrap();
+    let mut out = BTreeMap::new();
+    for r in refs {
+        assert_eq!(r.store_key, store_key);
+        assert!(
+            out.insert(r.id, r.state_sig).is_none(),
+            "duplicate shard id in sealed artifact delivery_refs"
+        );
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -1026,10 +1113,19 @@ fn l6_a4_58_compact_text_locate_broken_pipe_vs_intact_receipt_delivery() {
     let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
     let scope_hash = DeliveryScope {
         platform: Platform::parse_lossy("codex"),
-        store_key,
+        store_key: store_key.clone(),
         session_id: "sess_loc_text".to_string(),
     }
     .scope_hash();
+
+    let expected_sigs = expected_state_sigs_from_authoritative_shards(
+        &env,
+        &store_key,
+        &["src/cache_store.rs".to_string()],
+    );
+    assert_eq!(expected_sigs.len(), 2);
+    assert!(expected_sigs.contains_key(&id1) && expected_sigs.contains_key(&id2));
+    assert_ne!(expected_sigs[&id1], expected_sigs[&id2]);
 
     // Seed initial graph first so broken-pipe locate reaches stdout write
     let _ = env.run(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--no-jev"]);
@@ -1093,18 +1189,45 @@ fn l6_a4_58_compact_text_locate_broken_pipe_vs_intact_receipt_delivery() {
         "--no-jev",
     ]);
     assert!(ok.status.success());
+    let ok_txt = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_txt.contains(&id1) && ok_txt.contains(&id2));
+    let loc_rid = ok_txt
+        .lines()
+        .next()
+        .and_then(|line| {
+            line.split(" | ")
+                .find_map(|part| part.strip_prefix("id="))
+        })
+        .expect("compact text header must include result_id")
+        .trim()
+        .to_string();
+    assert_eq!(
+        expected_state_sigs_from_sealed_artifact(&env, &store_key, &loc_rid),
+        expected_sigs
+    );
     let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let total_rows: i64 = cdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+            params![&scope_hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total_rows, 2);
     for sid in [&id1, &id2] {
-        let (ep, sig, ch): (i64, String, String) = cdb
+        let (got_scope, got_sid, ep, sig, ch): (String, String, i64, String, String) = cdb
             .conn()
             .query_row(
-                "SELECT compact_epoch, state_sig, channel FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                "SELECT delivery_scope_hash, shard_id, compact_epoch, state_sig, channel FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
                 params![&scope_hash, sid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
+        assert_eq!(got_scope, scope_hash);
+        assert_eq!(got_sid, *sid);
         assert_eq!(ep, 7);
-        assert_eq!(sig.len(), 16);
+        assert_eq!(sig, expected_sigs[sid]);
         assert_eq!(ch, "locate");
     }
 }
@@ -1118,10 +1241,19 @@ fn l6_a4_59_text_expand_broken_pipe_vs_allow_stale_and_intact_memory_receipt() {
     let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
     let scope_hash = DeliveryScope {
         platform: Platform::parse_lossy("codex"),
-        store_key,
+        store_key: store_key.clone(),
         session_id: "sess_exp_text".to_string(),
     }
     .scope_hash();
+
+    let expected_sigs = expected_state_sigs_from_authoritative_shards(
+        &env,
+        &store_key,
+        &["src/cache_store.rs".to_string()],
+    );
+    assert_eq!(expected_sigs.len(), 2);
+    assert!(expected_sigs.contains_key(&id1) && expected_sigs.contains_key(&id2));
+    assert_ne!(expected_sigs[&id1], expected_sigs[&id2]);
 
     let loc = env.run(&[
         "locate",
@@ -1137,6 +1269,8 @@ fn l6_a4_59_text_expand_broken_pipe_vs_allow_stale_and_intact_memory_receipt() {
         .as_str()
         .unwrap()
         .to_string();
+    let artifact_sigs = expected_state_sigs_from_sealed_artifact(&env, &store_key, &rid);
+    assert_eq!(artifact_sigs, expected_sigs);
 
     // 1. Text expand BrokenPipe -> exit 13 & ZERO receipts for [id1, id2]
     let (rx, tx) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1195,18 +1329,31 @@ fn l6_a4_59_text_expand_broken_pipe_vs_allow_stale_and_intact_memory_receipt() {
         "9",
     ]);
     assert!(ok.status.success());
+    let ok_txt = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_txt.contains(&id1) && ok_txt.contains(&id2));
     let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let total_rows: i64 = cdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+            params![&scope_hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total_rows, 2);
     for sid in [&id1, &id2] {
-        let (ep, sig, ch): (i64, String, String) = cdb
+        let (got_scope, got_sid, ep, sig, ch): (String, String, i64, String, String) = cdb
             .conn()
             .query_row(
-                "SELECT compact_epoch, state_sig, channel FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                "SELECT delivery_scope_hash, shard_id, compact_epoch, state_sig, channel FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
                 params![&scope_hash, sid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
+        assert_eq!(got_scope, scope_hash);
+        assert_eq!(got_sid, *sid);
         assert_eq!(ep, 9);
-        assert_eq!(sig.len(), 16);
+        assert_eq!(sig, expected_sigs[sid]);
         assert_eq!(ch, "locate_expand");
     }
     drop(cdb);
