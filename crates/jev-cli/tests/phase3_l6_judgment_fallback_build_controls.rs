@@ -1,5 +1,6 @@
 use jev_storage::{LockWaitBudget, StorageManager, StoragePaths};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -256,6 +257,19 @@ fn shortlist_rel_paths(v: &Value) -> Vec<String> {
         .collect()
 }
 
+fn budget_table_counts(storage: &StorageManager) -> (i64, i64) {
+    let db = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let ledger: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM jev_budget_ledger", [], |r| r.get(0))
+        .unwrap();
+    let res: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM jev_budget_reservations", [], |r| r.get(0))
+        .unwrap();
+    (ledger, res)
+}
+
 #[test]
 fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_shortlist() {
     for mode in ["refusal", "malformed", "unknown_qid"] {
@@ -330,15 +344,41 @@ fn l6_a2_49_loopback_refusal_malformed_unknown_qid_preserve_exact_admitted_short
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(shortlist_rel_paths(&v), expected_rel_paths);
         assert_eq!(v["shortlist"]["judgment"]["fallback_used"], true);
+        assert_eq!(v["shortlist"]["judgment"]["backend_call_count"], 1);
+        assert!(
+            v["shortlist"]["judgment"]["judged_window_count"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
+        assert_eq!(v["execution_metrics"]["http_attempts_executed"], 1);
         for item in v["shortlist"]["shortlist"].as_array().unwrap() {
             assert!(item["judge_score"].is_null(), "fallback must never fabricate judge_score");
         }
         let warn_str = v["warnings"].to_string();
         assert!(warn_str.contains("JUDGMENT_FALLBACK"));
         match mode {
-            "refusal" => assert_eq!(v["shortlist"]["judgment"]["status"]["status"], "fallback_refusal"),
-            "malformed" => assert_eq!(v["shortlist"]["judgment"]["status"]["status"], "rejected_invalid_payload"),
-            "unknown_qid" => assert_eq!(v["shortlist"]["judgment"]["status"]["status"], "rejected_unknown_ids"),
+            "refusal" => {
+                assert_eq!(v["shortlist"]["judgment"]["status"]["status"], "fallback_refusal");
+                let refused = v["shortlist"]["judgment"]["refused_qids"]
+                    .as_array()
+                    .unwrap();
+                assert!(refused.iter().any(|q| q == "c00"));
+            }
+            "malformed" => assert_eq!(
+                v["shortlist"]["judgment"]["status"]["status"],
+                "rejected_invalid_payload"
+            ),
+            "unknown_qid" => {
+                assert_eq!(
+                    v["shortlist"]["judgment"]["status"]["status"],
+                    "rejected_unknown_ids"
+                );
+                let unks = v["shortlist"]["judgment"]["unknown_qids"]
+                    .as_array()
+                    .unwrap();
+                assert!(unks.iter().any(|q| q == "q_unknown_999"));
+            }
             _ => unreachable!(),
         }
     }
@@ -411,11 +451,18 @@ fn l6_a2_49_loopback_valid_applied_reranks_and_records_metrics() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let j = &v["shortlist"]["judgment"];
     assert_eq!(j["status"]["status"], "applied");
+    assert_eq!(j["fallback_used"], false);
+    assert_eq!(j["backend_call_count"], 1);
     let reranked_n = j["status"]["reranked_count"].as_u64().unwrap() as usize;
     assert!(reranked_n >= 2);
     assert_eq!(j["unknown_qids"].as_array().unwrap().len(), 0);
     assert_eq!(j["refused_qids"].as_array().unwrap().len(), 0);
     assert_eq!(v["shortlist"]["shortlist"][0]["rel_path"], expected_last_rel_path);
+    let top_score = v["shortlist"]["shortlist"][0]["judge_score"]
+        .as_f64()
+        .expect("applied rerank must populate judge_score");
+    assert!((top_score - 3.75).abs() < 1e-6);
+    assert_eq!(v["execution_metrics"]["logical_backend_calls"], 1);
     assert_eq!(v["execution_metrics"]["http_attempts_executed"], 1);
     assert_eq!(v["execution_metrics"]["cumulative_cost_nano_usd"], 2_000_000);
 }
@@ -425,6 +472,20 @@ fn l6_a2_50_missing_key_without_no_jev_degrades_single_turn_nontrivial_candidate
     let env = V42Env::new("missing_key_repo", "online", "online");
     let repo_s = env.repo.to_string_lossy().into_owned();
     let missing_key = env.cfg.join("does_not_exist_key");
+
+    let base_out = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(base_out.status.success(), "{}", String::from_utf8_lossy(&base_out.stderr));
+    let base_v: Value = serde_json::from_slice(&base_out.stdout).unwrap();
+    let base_paths = shortlist_rel_paths(&base_v);
+    assert!(base_paths.len() >= 2, "expected nontrivial Stage-2 candidates >= 2");
 
     let out = env.run(&[
         "--provider",
@@ -441,15 +502,51 @@ fn l6_a2_50_missing_key_without_no_jev_degrades_single_turn_nontrivial_candidate
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true);
-    assert!(!v["shortlist"]["shortlist"].as_array().unwrap().is_empty());
+    assert_eq!(shortlist_rel_paths(&v), base_paths);
     assert_eq!(v["shortlist"]["judgment"]["fallback_used"], true);
-    assert_eq!(v["shortlist"]["judgment"]["backend_call_count"], 0);
+    assert_eq!(
+        v["shortlist"]["judgment"]["status"]["status"],
+        "fallback_backend_error"
+    );
+    assert_eq!(v["shortlist"]["judgment"]["status"]["code"], "KEY_MISSING");
+    assert_eq!(v["shortlist"]["judgment"]["backend_call_count"], 1);
+    assert!(
+        v["shortlist"]["judgment"]["judged_window_count"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert_eq!(v["execution_metrics"]["logical_backend_calls"], 1);
+    assert_eq!(v["execution_metrics"]["http_attempts_executed"], 0);
+    assert!(v["warnings"].to_string().contains("JUDGMENT_FALLBACK"));
+    for item in v["shortlist"]["shortlist"].as_array().unwrap() {
+        assert!(
+            item["judge_score"].is_null(),
+            "KEY_MISSING fallback must never fabricate judge_score"
+        );
+    }
+    assert_eq!(budget_table_counts(&env.storage), (0, 0));
 }
 
 #[test]
 fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_control() {
     // Negative control: repo policy = offline even when machine ceiling = online -> live loopback port receives 0 connections
-    let off_env = V42Env::new("pol_off", "offline", "offline");
+    let off_env = V42Env::new("pol_off", "online", "offline");
+    let off_repo_s = off_env.repo.to_string_lossy().into_owned();
+    let off_base_out = off_env.run(&[
+        "locate",
+        "--repo",
+        &off_repo_s,
+        "--goal",
+        "alpha_handler_token beta_handler_token gamma_handler_token",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(off_base_out.status.success());
+    let off_base_v: Value = serde_json::from_slice(&off_base_out.stdout).unwrap();
+    let off_base_paths = shortlist_rel_paths(&off_base_v);
+    assert!(off_base_paths.len() >= 2);
+
     let off_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     off_listener.set_nonblocking(true).unwrap();
     let off_port = off_listener.local_addr().unwrap().port();
@@ -480,7 +577,7 @@ fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_contro
         &off_env.key_file.to_string_lossy(),
         "locate",
         "--repo",
-        &off_env.repo.to_string_lossy(),
+        &off_repo_s,
         "--goal",
         "alpha_handler_token beta_handler_token gamma_handler_token",
         "--json",
@@ -490,7 +587,30 @@ fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_contro
     assert!(off_out.status.success());
     assert_eq!(off_hits.load(Ordering::SeqCst), 0);
     let ov: Value = serde_json::from_slice(&off_out.stdout).unwrap();
+    assert_eq!(shortlist_rel_paths(&ov), off_base_paths);
     assert_eq!(ov["shortlist"]["judgment"]["fallback_used"], true);
+    assert_eq!(
+        ov["shortlist"]["judgment"]["status"]["status"],
+        "fallback_backend_error"
+    );
+    assert_eq!(ov["shortlist"]["judgment"]["status"]["code"], "POLICY_BLOCKED");
+    assert_eq!(ov["shortlist"]["judgment"]["backend_call_count"], 1);
+    assert!(
+        ov["shortlist"]["judgment"]["judged_window_count"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert_eq!(ov["execution_metrics"]["logical_backend_calls"], 1);
+    assert_eq!(ov["execution_metrics"]["http_attempts_executed"], 0);
+    assert!(ov["warnings"].to_string().contains("JUDGMENT_FALLBACK"));
+    for item in ov["shortlist"]["shortlist"].as_array().unwrap() {
+        assert!(
+            item["judge_score"].is_null(),
+            "POLICY_BLOCKED fallback must never fabricate judge_score"
+        );
+    }
+    assert_eq!(budget_table_counts(&off_env.storage), (0, 0));
 
     // Positive control: repo policy = online -> loopback HTTP fires once and succeeds
     let on_env = V42Env::new("pol_on", "offline", "online");
@@ -520,6 +640,10 @@ fn l6_a2_51_repo_offline_policy_blocks_loopback_http_with_online_positive_contro
     assert_eq!(on_hits.load(Ordering::SeqCst), 1);
     let on_v: Value = serde_json::from_slice(&on_out.stdout).unwrap();
     assert_eq!(on_v["shortlist"]["judgment"]["status"]["status"], "applied");
+    assert_eq!(on_v["shortlist"]["judgment"]["fallback_used"], false);
+    assert_eq!(on_v["shortlist"]["judgment"]["backend_call_count"], 1);
+    assert_eq!(on_v["execution_metrics"]["http_attempts_executed"], 1);
+    assert!(!on_v["shortlist"]["shortlist"][0]["judge_score"].is_null());
 }
 
 #[cfg(unix)]
@@ -574,6 +698,8 @@ fn l6_a2_52_trap_path_without_python_uv_pip_graphify_spawns_zero_external_probes
 
 #[test]
 fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives() {
+    let mut observed_codes: BTreeSet<String> = BTreeSet::new();
+
     // Case 3a: --no-build with missing graph -> exit 12 GRAPH_UNAVAILABLE (0 writes)
     let env_nb = V42Env::new("case3a", "offline", "offline");
     let repo_nb = env_nb.repo.to_string_lossy().into_owned();
@@ -581,6 +707,7 @@ fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives(
     assert_eq!(c3a.status.code(), Some(12));
     let v3a: Value = serde_json::from_slice(&c3a.stdout).unwrap();
     assert_eq!(v3a["error_code"], "GRAPH_UNAVAILABLE");
+    observed_codes.insert(v3a["error_code"].as_str().unwrap().to_string());
     assert!(!env_nb.storage.paths.graphs_dir.exists());
 
     // Flag conflict: --allow-build + --no-build -> exit 12 INVALID_FLAG_COMBINATION
@@ -598,6 +725,7 @@ fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives(
     assert_eq!(c_conflict.status.code(), Some(12));
     let v_conf: Value = serde_json::from_slice(&c_conflict.stdout).unwrap();
     assert_eq!(v_conf["error_code"], "INVALID_FLAG_COMBINATION");
+    observed_codes.insert(v_conf["error_code"].as_str().unwrap().to_string());
 
     // Case 2: Default on-demand build -> exit 0, Case 1: Usable graph reused -> exit 0
     let c2 = env_nb.run(&["locate", "--repo", &repo_nb, "--goal", "alpha_handler_token", "--no-jev", "--json"]);
@@ -631,6 +759,50 @@ fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives(
     assert_eq!(c_corrupt.status.code(), Some(12));
     let vc: Value = serde_json::from_slice(&c_corrupt.stdout).unwrap();
     assert_eq!(vc["error_code"], "CORRUPT_GRAPH_ARTIFACT");
+    observed_codes.insert(vc["error_code"].as_str().unwrap().to_string());
+
+    // Case 6: In-repo JEV_CACHE_DIR -> exit 12 IN_REPO_CACHE_BLOCKED
+    let in_repo_cache = env_nb.repo.join("forbidden_in_repo_cache");
+    let c_in_repo = env_nb
+        .cmd(&["locate", "--repo", &repo_nb, "--goal", "alpha_handler_token", "--no-jev", "--json"])
+        .env("JEV_CACHE_DIR", &in_repo_cache)
+        .env("XDG_CACHE_HOME", &in_repo_cache)
+        .output()
+        .unwrap();
+    assert_eq!(c_in_repo.status.code(), Some(12));
+    let vir: Value = serde_json::from_slice(&c_in_repo.stdout).unwrap();
+    assert_eq!(vir["error_code"], "IN_REPO_CACHE_BLOCKED");
+    observed_codes.insert(vir["error_code"].as_str().unwrap().to_string());
+    assert!(!in_repo_cache.exists());
+
+    // Case 7: Symlinked UID-private temp cache -> exit 12 INSECURE_CACHE_DIR
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = fs::metadata(&env_nb.tmpdir).unwrap().uid();
+        let tmp_sym = env_nb._tmp.path().join("v42_tmp_sym");
+        let sym_target = env_nb._tmp.path().join("v42_sym_target");
+        fs::create_dir_all(&tmp_sym).unwrap();
+        fs::create_dir_all(&sym_target).unwrap();
+        fs::set_permissions(&sym_target, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&sym_target, tmp_sym.join(format!("jev-cache-uid-{uid}"))).unwrap();
+
+        let c_insecure = env_nb
+            .cmd(&["locate", "--repo", &repo_nb, "--goal", "alpha_handler_token", "--no-jev", "--json"])
+            .env("HOME", &env_nb.repo)
+            .env("TMPDIR", &tmp_sym)
+            .env("XDG_CACHE_HOME", "")
+            .env_remove("JEV_CACHE_DIR")
+            .output()
+            .unwrap();
+        assert_eq!(c_insecure.status.code(), Some(12));
+        let vins: Value = serde_json::from_slice(&c_insecure.stdout).unwrap();
+        assert_eq!(vins["error_code"], "INSECURE_CACHE_DIR");
+        observed_codes.insert(vins["error_code"].as_str().unwrap().to_string());
+        assert_eq!(fs::read_dir(&sym_target).unwrap().count(), 0);
+    }
 
     // Case 3b: Unwritable external cache parent -> exit 12 GRAPH_BUILD_FAILED
     #[cfg(unix)]
@@ -653,6 +825,7 @@ fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives(
         assert_eq!(c3b.status.code(), Some(12));
         let v3b: Value = serde_json::from_slice(&c3b.stdout).unwrap();
         assert_eq!(v3b["error_code"], "GRAPH_BUILD_FAILED");
+        observed_codes.insert(v3b["error_code"].as_str().unwrap().to_string());
     }
 
     // Hard boundary scan failure: chmod 0000 subdir -> exit 12 GRAPH_RESOURCE_OR_SCAN_ERROR
@@ -671,7 +844,13 @@ fn l6_a2_54_matrix_usable_build_no_build_unwritable_and_distinct_hard_negatives(
         assert_eq!(c_scan.status.code(), Some(12));
         let vsc: Value = serde_json::from_slice(&c_scan.stdout).unwrap();
         assert_eq!(vsc["error_code"], "GRAPH_RESOURCE_OR_SCAN_ERROR");
+        observed_codes.insert(vsc["error_code"].as_str().unwrap().to_string());
     }
+
+    #[cfg(unix)]
+    assert_eq!(observed_codes.len(), 7, "expected 7 distinct error codes: {observed_codes:?}");
+    #[cfg(not(unix))]
+    assert_eq!(observed_codes.len(), 4, "expected 4 distinct non-unix error codes: {observed_codes:?}");
 }
 
 #[test]

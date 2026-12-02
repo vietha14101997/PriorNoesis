@@ -1,10 +1,12 @@
 use jev_graph::{
     AggregateImpactBudgetState, BasePlusDeltaView, BoundedEdgeQueryBudgets, CapabilitySupport,
-    CommunityPeerEntry, CommunityPeerScope, CommunityPeerStatus, CommunityPeersResult, Confidence,
-    EdgeDirection, FileCommunityWithProvenance, FileUnresolvedItems, GraphIndexView, GraphNodeRef,
-    ImpactCompletenessStatus, MmapCsrView, OrderingScope, OwnedCsrView, RationaleProvenanceEntry,
-    RelationKind, UnresolvedItemsUnavailableReason, DEFAULT_MAX_COMMUNITY_FILE_RECORDS_INSPECTED,
+    CommunityPeerEntry, CommunityPeerScope, CommunityPeerStatus, CommunityPeersResult,
+    CommunityProvenance, Confidence, EdgeDirection, FileCommunityWithProvenance,
+    FileUnresolvedItems, GraphIndexView, GraphNodeRef, ImpactCompletenessStatus, MmapCsrView,
+    OrderingScope, OwnedCsrView, RationaleProvenanceEntry, RelationKind,
+    UnresolvedItemsUnavailableReason, DEFAULT_MAX_COMMUNITY_FILE_RECORDS_INSPECTED,
     DEFAULT_MAX_COMMUNITY_PEERS_PER_SEED, DEFAULT_MAX_COMMUNITY_PEERS_TOTAL,
+    HARD_MAX_COMMUNITY_FILE_RECORDS_INSPECTED,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -380,6 +382,14 @@ pub struct LinkedTestEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedCommunityBinding {
+    pub rel_path: String,
+    pub community_id: u32,
+    pub community_name: Option<String>,
+    pub provenance: CommunityProvenance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirtyCommunityRationaleSummary {
     pub seed_communities: Vec<(String, Option<FileCommunityWithProvenance>)>,
     pub peers: Vec<CommunityPeersResult>,
@@ -393,6 +403,8 @@ pub struct L4ImpactResult {
     pub incoming_relations: Vec<ImpactRelation>,
     pub historical_base_reports: Option<Vec<HistoricalBaseImpactReport>>,
     pub diagnostics: ImpactDiagnostics,
+    #[serde(default)]
+    pub seed_communities: Vec<SeedCommunityBinding>,
     #[serde(default)]
     pub community_peers: Vec<CommunityPeerEntry>,
     #[serde(default)]
@@ -420,6 +432,10 @@ pub fn impact_result_logical_bytes(res: &L4ImpactResult) -> usize {
         for h in hist {
             total = total.saturating_add(historical_report_logical_bytes(h));
         }
+    }
+    for sc in &res.seed_communities {
+        let cname_len = sc.community_name.as_ref().map_or(0, |s| s.len());
+        total = total.saturating_add(40usize.saturating_add(sc.rel_path.len()).saturating_add(cname_len));
     }
     for p in &res.community_peers {
         total = total.saturating_add(48usize.saturating_add(p.rel_path.len()));
@@ -880,6 +896,7 @@ pub(crate) fn compute_impact_1hop(
         OrderingScope::CompleteObservedOrder
     };
 
+    let seed_communities = collect_bounded_seed_communities(view, seed_files);
     let (community_peers, peer_status, peer_file_records_inspected) =
         collect_bounded_community_peers_for_seeds(view, seed_files);
     let linked_tests = classify_bounded_linked_tests(&incoming_relations, seed_files);
@@ -908,6 +925,7 @@ pub(crate) fn compute_impact_1hop(
             recursive_traversal_hops_max: IMPACT_RECURSIVE_TRAVERSAL_HOPS_MAX,
             notes,
         },
+        seed_communities,
         community_peers,
         peer_status,
         peer_file_records_inspected,
@@ -1098,6 +1116,11 @@ pub(crate) fn enforce_impact_cap(
             trimmed = true;
             continue;
         }
+        if !result.seed_communities.is_empty() {
+            result.seed_communities.pop();
+            trimmed = true;
+            continue;
+        }
         if let Some(ref mut hist) = result.historical_base_reports {
             if let Some(last_hist) = hist.iter_mut().rev().find(|h| !h.relations.is_empty()) {
                 last_hist.relations.pop();
@@ -1232,6 +1255,28 @@ fn is_test_like_symbol(sym_name: &str) -> bool {
     lower.starts_with("test_") || lower.contains("_test")
 }
 
+fn collect_bounded_seed_communities(
+    view: &dyn GraphIndexView,
+    seed_files: &[String],
+) -> Vec<SeedCommunityBinding> {
+    let mut out = Vec::new();
+    let mut seen_files = BTreeSet::new();
+    for sf in seed_files.iter().take(DEFAULT_IMPACT_SEED_FILES) {
+        if !seen_files.insert(sf.clone()) {
+            continue;
+        }
+        if let Some(meta) = view.file_community_with_provenance(sf) {
+            out.push(SeedCommunityBinding {
+                rel_path: sf.clone(),
+                community_id: meta.community_id,
+                community_name: meta.community_name,
+                provenance: meta.provenance,
+            });
+        }
+    }
+    out
+}
+
 fn collect_bounded_community_peers_for_seeds(
     view: &dyn GraphIndexView,
     seed_files: &[String],
@@ -1240,15 +1285,31 @@ fn collect_bounded_community_peers_for_seeds(
     let mut by_path: BTreeMap<String, CommunityPeerEntry> = BTreeMap::new();
     let mut overall_status: Option<CommunityPeerStatus> = None;
     let mut total_inspected: usize = 0;
+    let mut remaining_inspected_budget = HARD_MAX_COMMUNITY_FILE_RECORDS_INSPECTED;
 
     for sf in seed_files.iter().take(DEFAULT_IMPACT_SEED_FILES) {
+        if by_path.len() >= DEFAULT_MAX_COMMUNITY_PEERS_TOTAL
+            && matches!(overall_status, Some(CommunityPeerStatus::Truncated))
+        {
+            break;
+        }
+        let per_call_inspected =
+            DEFAULT_MAX_COMMUNITY_FILE_RECORDS_INSPECTED.min(remaining_inspected_budget);
+        if per_call_inspected == 0 {
+            if overall_status.is_some() {
+                overall_status = Some(CommunityPeerStatus::Truncated);
+            }
+            break;
+        }
         let res = view.community_peers_bounded(
             sf,
             &CommunityPeerScope::SameCommunityAll,
             DEFAULT_MAX_COMMUNITY_PEERS_PER_SEED,
-            DEFAULT_MAX_COMMUNITY_FILE_RECORDS_INSPECTED,
+            per_call_inspected,
         );
         total_inspected = total_inspected.saturating_add(res.file_records_inspected);
+        remaining_inspected_budget =
+            remaining_inspected_budget.saturating_sub(res.file_records_inspected);
         overall_status = Some(match (overall_status, res.status) {
             (None, s) => s,
             (Some(CommunityPeerStatus::Truncated), _) | (_, CommunityPeerStatus::Truncated) => {
@@ -1271,15 +1332,21 @@ fn collect_bounded_community_peers_for_seeds(
             if seed_set.contains(p.rel_path.as_str()) {
                 continue;
             }
-            by_path.entry(p.rel_path.clone()).or_insert(p);
+            let current_len = by_path.len();
+            match by_path.entry(p.rel_path.clone()) {
+                std::collections::btree_map::Entry::Occupied(_) => {}
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    if current_len >= DEFAULT_MAX_COMMUNITY_PEERS_TOTAL {
+                        overall_status = Some(CommunityPeerStatus::Truncated);
+                        break;
+                    }
+                    slot.insert(p);
+                }
+            }
         }
     }
 
-    let mut peers: Vec<CommunityPeerEntry> = by_path.into_values().collect();
-    if peers.len() > DEFAULT_MAX_COMMUNITY_PEERS_TOTAL {
-        peers.truncate(DEFAULT_MAX_COMMUNITY_PEERS_TOTAL);
-        overall_status = Some(CommunityPeerStatus::Truncated);
-    }
+    let peers: Vec<CommunityPeerEntry> = by_path.into_values().collect();
     (peers, overall_status, total_inspected)
 }
 

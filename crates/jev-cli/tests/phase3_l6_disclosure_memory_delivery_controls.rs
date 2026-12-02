@@ -516,6 +516,23 @@ fn l6_a4_57_detail_impact_full_and_all_7_expand_sections_zero_network_zero_build
     assert!(iv["impact"]["linked_tests"].is_array());
     assert!(iv["impact"]["community_peers"].is_array());
     assert!(iv["impact"]["rationale_provenance"].is_array());
+    assert!(
+        iv["impact_summary"]["seed_communities_count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    let seed_comms = iv["impact"]["seed_communities"]
+        .as_array()
+        .expect("impact.seed_communities must be array");
+    let clean_sc = seed_comms
+        .iter()
+        .find(|sc| sc["rel_path"] == "src/retry_policy.rs")
+        .expect("src/retry_policy.rs must have seed_communities entry in clean impact JSON");
+    assert_eq!(clean_sc["provenance"], "CurrentBaseSnapshot");
+    let clean_cid = clean_sc["community_id"].as_u64().unwrap();
+    assert!(clean_cid >= 1);
+    let clean_cname = clean_sc["community_name"].clone();
     let rid = iv["result_id"].as_str().unwrap().to_string();
 
     let full_out = env.run(&[
@@ -622,6 +639,18 @@ fn l6_a4_57_detail_impact_full_and_all_7_expand_sections_zero_network_zero_build
         assert_eq!(ev["ok"], true);
         assert_eq!(ev["section"], sec);
         assert_eq!(ev["is_current"], true);
+        if sec == "peers" {
+            assert_eq!(ev["data"]["status"], "OK");
+            let psc = ev["data"]["seed_communities"]
+                .as_array()
+                .expect("expand peers must deliver seed_communities");
+            let entry = psc
+                .iter()
+                .find(|sc| sc["rel_path"] == "src/retry_policy.rs")
+                .expect("expand peers seed_communities must contain src/retry_policy.rs");
+            assert_eq!(entry["provenance"], "CurrentBaseSnapshot");
+            assert_eq!(entry["community_id"], clean_cid);
+        }
     }
 
     assert_eq!(fs::read_dir(&marker_dir).unwrap().count(), 0);
@@ -638,6 +667,73 @@ fn l6_a4_57_detail_impact_full_and_all_7_expand_sections_zero_network_zero_build
         .query_row("SELECT COUNT(*) FROM jev_circuit_breaker", [], |r| r.get(0))
         .unwrap();
     assert_eq!((rc_cnt, cb_cnt), (0, 0));
+
+    // Restore permissions before testing dirty-overlay CLI provenance delivery without rebuild
+    drop(cdb);
+    drop(_guard);
+
+    let orig_retry = fs::read_to_string(env.repo.join("src/retry_policy.rs")).unwrap();
+    fs::write(
+        env.repo.join("src/retry_policy.rs"),
+        format!("{orig_retry}pub fn dirty_retry_extra_probe(x: u32) -> u64 {{ retry_backoff(x) + 1 }}\n"),
+    )
+    .unwrap();
+
+    let dirty_imp = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "dirty_retry_extra_probe retry_backoff",
+        "--detail",
+        "impact",
+        "--no-build",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(
+        dirty_imp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dirty_imp.stderr)
+    );
+    let dv: Value = serde_json::from_slice(&dirty_imp.stdout).unwrap();
+    let dirty_sc = dv["impact"]["seed_communities"]
+        .as_array()
+        .expect("dirty impact.seed_communities must be array")
+        .iter()
+        .find(|sc| sc["rel_path"] == "src/retry_policy.rs")
+        .expect("dirty src/retry_policy.rs must deliver inherited base community");
+    assert_eq!(dirty_sc["provenance"], "InheritedBaseDirtyExistingFile");
+    assert_eq!(dirty_sc["community_id"], clean_cid);
+    assert_eq!(dirty_sc["community_name"], clean_cname);
+
+    let dirty_rid = dv["result_id"].as_str().unwrap();
+    let dirty_exp = env.run(&[
+        "locate",
+        "expand",
+        dirty_rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "peers",
+        "--json",
+    ]);
+    assert!(
+        dirty_exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dirty_exp.stderr)
+    );
+    let dev: Value = serde_json::from_slice(&dirty_exp.stdout).unwrap();
+    assert_eq!(dev["data"]["status"], "OK");
+    let exp_dirty_sc = dev["data"]["seed_communities"]
+        .as_array()
+        .expect("dirty expand peers must include seed_communities")
+        .iter()
+        .find(|sc| sc["rel_path"] == "src/retry_policy.rs")
+        .expect("dirty expand peers seed_communities must include src/retry_policy.rs");
+    assert_eq!(exp_dirty_sc["provenance"], "InheritedBaseDirtyExistingFile");
+    assert_eq!(exp_dirty_sc["community_id"], clean_cid);
+    assert_eq!(exp_dirty_sc["community_name"], clean_cname);
 }
 
 #[test]

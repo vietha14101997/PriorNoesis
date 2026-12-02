@@ -508,6 +508,26 @@ fn l6_a1_55_legacy_in_repo_graphify_untouched_and_in_repo_existing_dbs_blocked_e
         assert_eq!(bsv["error_code"], "IN_REPO_CACHE_BLOCKED");
         assert_eq!(fs::read(inside_data.join("state.sqlite")).unwrap(), before_state_db);
     }
+
+    // Dangling leaf symlink ext_cache/cache.sqlite -> <repo>/dangling_in_repo_cache.sqlite MUST be
+    // chased before any SQLite open and fail closed with IN_REPO_CACHE_BLOCKED.
+    #[cfg(unix)]
+    {
+        let ext_dangling_dir = env._tmp.path().join("ext_dangling_leaf_cache");
+        fs::create_dir_all(&ext_dangling_dir).unwrap();
+        let dangling_target = env.repo.join("dangling_in_repo_cache.sqlite");
+        std::os::unix::fs::symlink(&dangling_target, ext_dangling_dir.join("cache.sqlite"))
+            .unwrap();
+        let out_dangling_leaf = env
+            .base_cmd(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--no-jev", "--json"])
+            .env("JEV_CACHE_DIR", &ext_dangling_dir)
+            .output()
+            .unwrap();
+        assert_eq!(out_dangling_leaf.status.code(), Some(12));
+        let vdl: Value = serde_json::from_slice(&out_dangling_leaf.stdout).unwrap();
+        assert_eq!(vdl["error_code"], "IN_REPO_CACHE_BLOCKED");
+        assert!(!dangling_target.exists());
+    }
 }
 
 #[cfg(unix)]
@@ -610,6 +630,11 @@ fn l6_a1_56_neg_symlink_mode_owner_and_tmpdir_in_repo_rejected_fail_closed() {
     assert_eq!(out_mode.status.code(), Some(12));
     let vm: Value = serde_json::from_slice(&out_mode.stdout).unwrap();
     assert_eq!(vm["error_code"], "INSECURE_CACHE_DIR");
+    assert_eq!(
+        fs::symlink_metadata(&uid_dir_mode).unwrap().mode() & 0o777,
+        0o755,
+        "fail-closed preflight must NOT mutate mode of pre-existing insecure cache dir"
+    );
 
     // 3. Symlinked UID-private temp cache -> exit 12 INSECURE_CACHE_DIR (0 writes to target)
     // (Wrong-owner actual_uid != expected_uid check is proven via production helper unit test
@@ -635,4 +660,57 @@ fn l6_a1_56_neg_symlink_mode_owner_and_tmpdir_in_repo_rejected_fail_closed() {
     let vs: Value = serde_json::from_slice(&out_sym.stdout).unwrap();
     assert_eq!(vs["error_code"], "INSECURE_CACHE_DIR");
     assert_eq!(fs::read_dir(&sym_target).unwrap().count(), 0);
+
+    // 4. Lexical `..` over non-existent directory prefix back into --repo -> exit 12 IN_REPO_CACHE_BLOCKED
+    let repo_dir_name = env.repo.file_name().unwrap().to_owned();
+    let dotdot_in_repo = env
+        ._tmp
+        .path()
+        .join("missing_intermediate_prefix")
+        .join("..")
+        .join(repo_dir_name)
+        .join("cache_via_dotdot");
+    let out_dotdot = env
+        .base_cmd(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--no-jev", "--json"])
+        .env("JEV_CACHE_DIR", &dotdot_in_repo)
+        .output()
+        .unwrap();
+    assert_eq!(out_dotdot.status.code(), Some(12));
+    let vdd: Value = serde_json::from_slice(&out_dotdot.stdout).unwrap();
+    assert_eq!(vdd["error_code"], "IN_REPO_CACHE_BLOCKED");
+    assert!(!env.repo.join("cache_via_dotdot").exists());
+
+    // 5. Dangling symlinked JEV_CACHE_DIR targeting inside --repo -> exit 12 IN_REPO_CACHE_BLOCKED
+    let dangling_cache_link = env._tmp.path().join("dangling_cache_link");
+    let dangling_cache_target = env.repo.join("dangling_cache_target");
+    std::os::unix::fs::symlink(&dangling_cache_target, &dangling_cache_link).unwrap();
+    let out_dangling_dir = env
+        .base_cmd(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--no-jev", "--json"])
+        .env("JEV_CACHE_DIR", &dangling_cache_link)
+        .output()
+        .unwrap();
+    assert_eq!(out_dangling_dir.status.code(), Some(12));
+    let vdl: Value = serde_json::from_slice(&out_dangling_dir.stdout).unwrap();
+    assert_eq!(vdl["error_code"], "IN_REPO_CACHE_BLOCKED");
+    assert!(!dangling_cache_target.exists());
+
+    // 6. Unresolvable intermediate parent (chmod 0o000) fails closed -> exit 12 IN_REPO_CACHE_BLOCKED
+    if uid != 0 {
+        let locked_parent = env._tmp.path().join("locked_cache_parent");
+        fs::create_dir_all(&locked_parent).unwrap();
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = PermRestoreGuard {
+            path: locked_parent.clone(),
+            mode: 0o755,
+        };
+        let locked_child_cache = locked_parent.join("sub_cache");
+        let out_locked = env
+            .base_cmd(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--no-jev", "--json"])
+            .env("JEV_CACHE_DIR", &locked_child_cache)
+            .output()
+            .unwrap();
+        assert_eq!(out_locked.status.code(), Some(12));
+        let vlock: Value = serde_json::from_slice(&out_locked.stdout).unwrap();
+        assert_eq!(vlock["error_code"], "IN_REPO_CACHE_BLOCKED");
+    }
 }

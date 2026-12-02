@@ -3989,7 +3989,7 @@ where
     FE: Fn(u32) -> u32,
     FP: Fn(&str) -> CommunityProvenance,
 {
-    let bounded_max_peers = max_peers.min(crate::HARD_MAX_COMMUNITY_PEERS_TOTAL);
+    let bounded_max_peers = max_peers.min(crate::HARD_MAX_COMMUNITY_PEERS_PER_SEED);
     let bounded_max_inspected =
         max_file_records_inspected.min(crate::HARD_MAX_COMMUNITY_FILE_RECORDS_INSPECTED);
     if archived.community_names.is_empty() {
@@ -4046,7 +4046,8 @@ where
         .and_then(|i| archived.community_names.get(i))
         .map(|p| archived_arena_str(archived, p.0.to_native(), p.1.to_native()).to_string());
 
-    let mut peers: Vec<CommunityPeerEntry> = Vec::new();
+    let mut peers: Vec<CommunityPeerEntry> =
+        Vec::with_capacity(bounded_max_peers.min(crate::HARD_MAX_COMMUNITY_PEERS_PER_SEED));
     let mut inspected: usize = 0;
     let mut truncated = false;
     let mut truncation_reason: Option<PeerTruncationReason> = None;

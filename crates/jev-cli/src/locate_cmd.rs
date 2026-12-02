@@ -1,6 +1,8 @@
 use clap::{Args, Subcommand, ValueEnum};
 use jev_core::git::{find_nearest_git_root, git_snapshot, read_git_head_oid_bytes, resolve_store_context, GitHeadOidResult};
-use jev_core::paths::{owner_private_temp_cache_dir, path_is_within_workspace};
+use jev_core::paths::{
+    owner_private_temp_cache_dir, path_is_within_workspace_checked, resolve_path_fail_closed,
+};
 use jev_core::{framed_blake3_hex, now_unix_secs, ExitCode};
 use jev_graph::{GraphPublisher, PublishError, PublishOptions};
 use jev_locate::{
@@ -318,7 +320,6 @@ fn ensure_private_temp_cache_dir_secure(
                     ));
                 }
             }
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
             let md = std::fs::symlink_metadata(path).map_err(|se| {
                 (
                     "INSECURE_CACHE_DIR",
@@ -374,50 +375,78 @@ fn ensure_private_temp_cache_dir_secure(
     Ok(())
 }
 
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn check_path_outside_workspace(
+    label: &str,
+    path: &Path,
+    canonical_repo: &Path,
+    online_prefix: &str,
+) -> Result<(), (&'static str, String)> {
+    match path_is_within_workspace_checked(path, canonical_repo) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err((
+            "IN_REPO_CACHE_BLOCKED",
+            format!(
+                "Refusing {online_prefix}{label} '{}' inside workspace '{}'",
+                path.display(),
+                canonical_repo.display()
+            ),
+        )),
+        Err(e) => Err((
+            "IN_REPO_CACHE_BLOCKED",
+            format!(
+                "Fail-closed blocking {online_prefix}{label} '{}' inside workspace '{}' after path resolution error: {e}",
+                path.display(),
+                canonical_repo.display()
+            ),
+        )),
+    }
+}
+
 fn preflight_locate_storage(
     storage: &StorageManager,
     canonical_repo: &Path,
     check_online_state_db: bool,
     create_temp_cache: bool,
 ) -> Result<(), (&'static str, String)> {
+    let cache_db_wal = sqlite_sidecar_path(&storage.paths.cache_db_file, "-wal");
+    let cache_db_shm = sqlite_sidecar_path(&storage.paths.cache_db_file, "-shm");
     for (label, path) in [
         ("cache_dir", storage.paths.cache_dir.as_path()),
         ("graphs_dir", storage.paths.graphs_dir.as_path()),
         ("cache_db_file", storage.paths.cache_db_file.as_path()),
+        ("cache_db_wal", cache_db_wal.as_path()),
+        ("cache_db_shm", cache_db_shm.as_path()),
     ] {
-        if path_is_within_workspace(path, canonical_repo) {
-            return Err((
-                "IN_REPO_CACHE_BLOCKED",
-                format!(
-                    "Refusing in-repository {label} '{}' inside workspace '{}'",
-                    path.display(),
-                    canonical_repo.display()
-                ),
-            ));
-        }
+        check_path_outside_workspace(label, path, canonical_repo, "in-repository ")?;
     }
     if check_online_state_db {
+        let state_db_wal = sqlite_sidecar_path(&storage.paths.state_db_file, "-wal");
+        let state_db_shm = sqlite_sidecar_path(&storage.paths.state_db_file, "-shm");
         for (label, path) in [
             ("data_dir", storage.paths.data_dir.as_path()),
             ("state_db_file", storage.paths.state_db_file.as_path()),
+            ("state_db_wal", state_db_wal.as_path()),
+            ("state_db_shm", state_db_shm.as_path()),
         ] {
-            if path_is_within_workspace(path, canonical_repo) {
-                return Err((
-                    "IN_REPO_CACHE_BLOCKED",
-                    format!(
-                        "Refusing write-capable online {label} '{}' inside workspace '{}'",
-                        path.display(),
-                        canonical_repo.display()
-                    ),
-                ));
-            }
+            check_path_outside_workspace(label, path, canonical_repo, "write-capable online ")?;
         }
     }
     let priv_temp = owner_private_temp_cache_dir();
-    if storage.paths.cache_dir == priv_temp
-        || jev_core::paths::canonical_nearest_existing(&storage.paths.cache_dir)
-            == jev_core::paths::canonical_nearest_existing(&priv_temp)
-    {
+    let resolves_to_priv_temp = storage.paths.cache_dir == priv_temp
+        || match (
+            resolve_path_fail_closed(&storage.paths.cache_dir),
+            resolve_path_fail_closed(&priv_temp),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+    if resolves_to_priv_temp {
         ensure_private_temp_cache_dir_secure(&storage.paths.cache_dir, create_temp_cache)?;
     }
     Ok(())
@@ -934,6 +963,7 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         "incoming_count": l4_res.impact.incoming_relations.len(),
         "outgoing_count": l4_res.impact.outgoing_relations.len(),
         "linked_tests_count": l4_res.impact.linked_tests.len(),
+        "seed_communities_count": l4_res.impact.seed_communities.len(),
         "community_peers_count": l4_res.impact.community_peers.len(),
         "rationale_provenance_count": l4_res.impact.rationale_provenance.len(),
         "peer_status": l4_res.impact.peer_status,
@@ -994,13 +1024,23 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         }
         if matches!(args.detail, LocateDetail::Impact | LocateDetail::Full) {
             lines.push(format!(
-                "  impact: outgoing={} incoming={} linked_tests={} peers={} rationale={}",
+                "  impact: outgoing={} incoming={} linked_tests={} seed_communities={} peers={} rationale={}",
                 l4_res.impact.outgoing_relations.len(),
                 l4_res.impact.incoming_relations.len(),
                 l4_res.impact.linked_tests.len(),
+                l4_res.impact.seed_communities.len(),
                 l4_res.impact.community_peers.len(),
                 l4_res.impact.rationale_provenance.len(),
             ));
+            for sc in l4_res.impact.seed_communities.iter().take(16) {
+                lines.push(format!(
+                    "    seed_community: {} (cid={}, name={}, {:?})",
+                    sc.rel_path,
+                    sc.community_id,
+                    sc.community_name.as_deref().unwrap_or("<unnamed>"),
+                    sc.provenance,
+                ));
+            }
             for rel in l4_res.impact.incoming_relations.iter().take(16) {
                 lines.push(format!("    caller: {} -> {} ({:?})", rel.peer_rel_path, rel.peer_name, rel.relation));
             }
@@ -1129,11 +1169,16 @@ fn render_expand_section(payload: &Value, section: ExpandSection) -> Value {
                         .pointer("/impact/peer_file_records_inspected")
                         .cloned()
                         .unwrap_or(Value::Null);
+                    let seed_communities = payload
+                        .pointer("/impact/seed_communities")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
                     return json!({
                         "status": "OK",
                         "legacy_l5_artifact_missing_l6_field": false,
                         "peer_status": peer_status,
                         "peer_file_records_inspected": inspected,
+                        "seed_communities": seed_communities,
                         "peers": cp,
                     });
                 }

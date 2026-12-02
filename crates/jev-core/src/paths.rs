@@ -1,7 +1,9 @@
 use directories::{BaseDirs, ProjectDirs};
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -128,34 +130,148 @@ pub fn current_euid() -> u32 {
     unsafe { geteuid() }
 }
 
-/// Canonicalize `path` via its nearest existing ancestor and re-append non-existent tail components.
-pub fn canonical_nearest_existing(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path.to_path_buf();
-    loop {
-        if let Ok(canon) = fs::canonicalize(&cur) {
-            let mut out = canon;
-            for seg in missing.into_iter().rev() {
-                out.push(seg);
-            }
-            return out;
-        }
-        let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
-            return path.to_path_buf();
-        };
-        missing.push(name);
-        if !cur.pop() {
-            return path.to_path_buf();
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PathResolutionError {
+    #[error("symlink loop encountered while resolving path '{path}'")]
+    SymlinkLoop { path: PathBuf },
+    #[error("failed resolving path component '{path}': {message}")]
+    MetadataFailure { path: PathBuf, message: String },
+}
+
+#[derive(Debug, Clone)]
+enum PendingSeg {
+    Parent,
+    Normal(OsString),
+}
+
+fn push_root_prefix(resolved: &mut PathBuf, path: &Path) {
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(pref) => resolved.push(pref.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            _ => break,
         }
     }
 }
 
-/// Return true if `path` (resolving symlinked existing ancestors) lies at or inside `canonical_workspace`.
+fn collect_relative_segs(path: &Path) -> Vec<PendingSeg> {
+    let mut out = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => out.push(PendingSeg::Parent),
+            Component::Normal(s) => out.push(PendingSeg::Normal(s.to_os_string())),
+        }
+    }
+    out
+}
+
+/// Resolve `path` component-by-component, chasing intermediate and dangling leaf symlinks and
+/// normalizing `..` segments over non-existent descendants. Fails closed on symlink loops or
+/// non-`NotFound` metadata/permission errors.
+pub fn resolve_path_fail_closed(path: &Path) -> Result<PathBuf, PathResolutionError> {
+    let abs_input = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| PathResolutionError::MetadataFailure {
+            path: path.to_path_buf(),
+            message: format!("failed determining current_dir: {e}"),
+        })?;
+        cwd.join(path)
+    };
+
+    let mut resolved = PathBuf::new();
+    push_root_prefix(&mut resolved, &abs_input);
+    let mut queue: VecDeque<PendingSeg> = collect_relative_segs(&abs_input).into();
+    let mut missing_depth: usize = 0;
+    let mut symlink_hops: usize = 0;
+
+    while let Some(seg) = queue.pop_front() {
+        match seg {
+            PendingSeg::Parent => {
+                resolved.pop();
+                if missing_depth > 0 {
+                    missing_depth -= 1;
+                }
+            }
+            PendingSeg::Normal(name) => {
+                if missing_depth > 0 {
+                    resolved.push(name);
+                    missing_depth += 1;
+                    continue;
+                }
+                let cand = resolved.join(&name);
+                match fs::symlink_metadata(&cand) {
+                    Ok(md) => {
+                        if md.file_type().is_symlink() {
+                            symlink_hops += 1;
+                            if symlink_hops > MAX_SYMLINK_DEPTH {
+                                return Err(PathResolutionError::SymlinkLoop { path: cand });
+                            }
+                            let target = fs::read_link(&cand).map_err(|e| {
+                                PathResolutionError::MetadataFailure {
+                                    path: cand.clone(),
+                                    message: e.to_string(),
+                                }
+                            })?;
+                            let target_segs = collect_relative_segs(&target);
+                            if target.is_absolute() {
+                                resolved = PathBuf::new();
+                                push_root_prefix(&mut resolved, &target);
+                                missing_depth = 0;
+                            }
+                            for tseg in target_segs.into_iter().rev() {
+                                queue.push_front(tseg);
+                            }
+                        } else {
+                            resolved = fs::canonicalize(&cand).map_err(|e| {
+                                PathResolutionError::MetadataFailure {
+                                    path: cand.clone(),
+                                    message: e.to_string(),
+                                }
+                            })?;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        resolved = cand;
+                        missing_depth += 1;
+                    }
+                    Err(e) => {
+                        return Err(PathResolutionError::MetadataFailure {
+                            path: cand,
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
+/// Canonicalize `path` via its nearest existing ancestor and re-append non-existent tail components.
+pub fn canonical_nearest_existing(path: &Path) -> PathBuf {
+    resolve_path_fail_closed(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Return `Ok(true)` if `path` (resolving intermediate and dangling leaf symlinks and lexical `..`)
+/// lies at or inside `canonical_workspace`, failing closed (`Err`) on loops or metadata errors.
+pub fn path_is_within_workspace_checked(
+    path: &Path,
+    canonical_workspace: &Path,
+) -> Result<bool, PathResolutionError> {
+    let resolved_ws = resolve_path_fail_closed(canonical_workspace)?;
+    let resolved_path = resolve_path_fail_closed(path)?;
+    Ok(resolved_path.starts_with(&resolved_ws))
+}
+
+/// Return true if `path` (resolving symlinked ancestors/leaf targets) lies at or inside
+/// `canonical_workspace`, or if containment resolution fails (fail-closed default).
 pub fn path_is_within_workspace(path: &Path, canonical_workspace: &Path) -> bool {
-    canonical_nearest_existing(path).starts_with(canonical_workspace)
+    path_is_within_workspace_checked(path, canonical_workspace).unwrap_or(true)
 }
 
 /// Deterministic owner-private temporary cache root outside $HOME / workspace.
