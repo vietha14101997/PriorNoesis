@@ -38,6 +38,11 @@ impl TestEnv {
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&cache).unwrap();
         fs::create_dir_all(&bin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self {
             _tmp: tmp,
             home,

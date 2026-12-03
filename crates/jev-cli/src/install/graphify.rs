@@ -1159,7 +1159,10 @@ fn mode_or_default(md: &fs::Metadata, _default: u32) -> u32 {
 }
 
 #[cfg(target_os = "macos")]
-fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
+fn check_no_unsupported_xattrs_or_acl_with_code(
+    path: &Path,
+    err_code: &'static str,
+) -> Result<(), InstallError> {
     use std::ffi::{c_char, c_int, c_void, CString};
 
     const XATTR_NOFOLLOW: c_int = 0x0001;
@@ -1195,7 +1198,7 @@ fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
         let len = listxattr(cpath.as_ptr(), std::ptr::null_mut(), 0, XATTR_NOFOLLOW);
         if len < 0 {
             return Err(InstallError::new(
-                "BACKUP_FAILED",
+                err_code,
                 format!(
                     "Failed inspecting extended attributes at '{}': {}",
                     path.display(),
@@ -1213,7 +1216,7 @@ fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
             );
             if got < 0 {
                 return Err(InstallError::new(
-                    "BACKUP_FAILED",
+                    err_code,
                     format!(
                         "Failed reading extended attributes at '{}': {}",
                         path.display(),
@@ -1229,9 +1232,9 @@ fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
                 // macOS attaches immutable OS provenance tags automatically; refuse all user/security xattrs.
                 if name != "com.apple.provenance" {
                     return Err(InstallError::new(
-                        "BACKUP_FAILED",
+                        err_code,
                         format!(
-                            "Refusing archive/delete of '{}' with extended attribute '{}' (unsupported metadata).",
+                            "Refusing '{}' with extended attribute '{}' (unsupported metadata).",
                             path.display(),
                             name
                         ),
@@ -1247,9 +1250,9 @@ fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
             acl_free(acl);
             if has_entry {
                 return Err(InstallError::new(
-                    "BACKUP_FAILED",
+                    err_code,
                     format!(
-                        "Refusing archive/delete of '{}' with POSIX/macOS ACL entries (unsupported metadata).",
+                        "Refusing '{}' with POSIX/macOS ACL entries (unsupported metadata).",
                         path.display()
                     ),
                 ));
@@ -1260,7 +1263,10 @@ fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
 }
 
 #[cfg(target_os = "linux")]
-fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
+fn check_no_unsupported_xattrs_or_acl_with_code(
+    path: &Path,
+    err_code: &'static str,
+) -> Result<(), InstallError> {
     use std::ffi::{c_char, CString};
     extern "C" {
         fn llistxattr(path: *const c_char, list: *mut c_char, size: usize) -> isize;
@@ -1274,9 +1280,9 @@ fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
     let len = unsafe { llistxattr(cpath.as_ptr(), std::ptr::null_mut(), 0) };
     if len != 0 {
         return Err(InstallError::new(
-            "BACKUP_FAILED",
+            err_code,
             format!(
-                "Refusing archive/delete of '{}' with extended attributes or ACLs (listxattr={len}).",
+                "Refusing '{}' with extended attributes or ACLs (listxattr={len}).",
                 path.display()
             ),
         ));
@@ -1285,14 +1291,26 @@ fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn check_no_unsupported_xattrs_or_acl(_path: &Path) -> Result<(), InstallError> {
+fn check_no_unsupported_xattrs_or_acl_with_code(
+    _path: &Path,
+    _err_code: &'static str,
+) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn validate_dir_entry_security(dir: &Path, md: &fs::Metadata) -> Result<(), InstallError> {
+fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
+    check_no_unsupported_xattrs_or_acl_with_code(path, "BACKUP_FAILED")
+}
+
+pub(super) fn validate_dir_entry_security_with_code(
+    dir: &Path,
+    md: &fs::Metadata,
+    dir_err_code: &'static str,
+    xattr_err_code: &'static str,
+) -> Result<(), InstallError> {
     if md.file_type().is_symlink() || !md.is_dir() {
         return Err(InstallError::new(
-            "UNSAFE_TARGET_PATH",
+            dir_err_code,
             format!("Refusing non-regular or symlinked directory '{}'", dir.display()),
         ));
     }
@@ -1301,7 +1319,7 @@ fn validate_dir_entry_security(dir: &Path, md: &fs::Metadata) -> Result<(), Inst
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if md.uid() != current_euid() {
             return Err(InstallError::new(
-                "UNSAFE_TARGET_PATH",
+                dir_err_code,
                 format!(
                     "Refusing directory owned by uid {} (expected {}) at '{}'",
                     md.uid(),
@@ -1312,7 +1330,7 @@ fn validate_dir_entry_security(dir: &Path, md: &fs::Metadata) -> Result<(), Inst
         }
         if (md.permissions().mode() & 0o7000) != 0 {
             return Err(InstallError::new(
-                "UNSAFE_TARGET_PATH",
+                dir_err_code,
                 format!(
                     "Refusing directory with setuid/setgid/sticky mode bits at '{}'",
                     dir.display()
@@ -1327,12 +1345,16 @@ fn validate_dir_entry_security(dir: &Path, md: &fs::Metadata) -> Result<(), Inst
         const SF_IMMUTABLE: u32 = 0x0002_0000;
         if (md.st_flags() & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0 {
             return Err(InstallError::new(
-                "UNSAFE_TARGET_PATH",
+                dir_err_code,
                 format!("Refusing immutable directory '{}'", dir.display()),
             ));
         }
     }
-    check_no_unsupported_xattrs_or_acl(dir)
+    check_no_unsupported_xattrs_or_acl_with_code(dir, xattr_err_code)
+}
+
+fn validate_dir_entry_security(dir: &Path, md: &fs::Metadata) -> Result<(), InstallError> {
+    validate_dir_entry_security_with_code(dir, md, "UNSAFE_TARGET_PATH", "BACKUP_FAILED")
 }
 
 fn validate_move_file_security(file: &Path, md: &fs::Metadata) -> Result<(), InstallError> {

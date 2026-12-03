@@ -356,7 +356,10 @@ fn is_cargo_build_path(path: &Path) -> bool {
     false
 }
 
-pub(super) fn ensure_safe_directory_target(dir: &Path) -> Result<(), InstallError> {
+fn ensure_safe_directory_target_with_code(
+    dir: &Path,
+    err_code: &'static str,
+) -> Result<(), InstallError> {
     for anc in dir.ancestors() {
         if anc.as_os_str().is_empty() {
             break;
@@ -370,13 +373,13 @@ pub(super) fn ensure_safe_directory_target(dir: &Path) -> Result<(), InstallErro
                         && matches!(anc.file_name().and_then(|n| n.to_str()), Some("tmp" | "var" | "etc"));
                     if !is_macos_root_alias {
                         return Err(InstallError::new(
-                            "UNSAFE_TARGET_PATH",
+                            err_code,
                             format!("Refusing target path with symlink ancestor '{}'", anc.display()),
                         ));
                     }
                 } else if !md.is_dir() {
                     return Err(InstallError::new(
-                        "UNSAFE_TARGET_PATH",
+                        err_code,
                         format!("Non-directory ancestor at '{}'", anc.display()),
                     ));
                 }
@@ -384,13 +387,197 @@ pub(super) fn ensure_safe_directory_target(dir: &Path) -> Result<(), InstallErro
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 return Err(InstallError::new(
-                    "UNSAFE_TARGET_PATH",
+                    err_code,
                     format!("Failed inspecting '{}': {e}", anc.display()),
                 ))
             }
         }
     }
     Ok(())
+}
+
+pub(super) fn ensure_safe_directory_target(dir: &Path) -> Result<(), InstallError> {
+    ensure_safe_directory_target_with_code(dir, "UNSAFE_TARGET_PATH")
+}
+
+fn validate_existing_private_dir(
+    dir: &Path,
+    md: &fs::Metadata,
+    err_code: &'static str,
+) -> Result<(), InstallError> {
+    graphify::validate_dir_entry_security_with_code(dir, md, err_code, err_code)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = md.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(InstallError::new(
+                err_code,
+                format!(
+                    "Refusing pre-existing directory '{}' with unsafe group/other permissions ({:03o}; expected owner-private 0700).",
+                    dir.display(),
+                    mode
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_missing_parent_dirs(clean_dir: &Path, err_code: &'static str) -> Result<(), InstallError> {
+    let Some(parent) = clean_dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(_) => Ok(()),
+        Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(|ce| {
+                InstallError::new(
+                    err_code,
+                    format!("Failed creating parent directory '{}': {ce}", parent.display()),
+                )
+            })
+        }
+        Err(pe) => Err(InstallError::new(
+            err_code,
+            format!("Failed inspecting parent directory '{}': {pe}", parent.display()),
+        )),
+    }
+}
+
+fn verify_newly_created_private_dir(clean_dir: &Path, err_code: &'static str) -> Result<(), InstallError> {
+    let md = fs::symlink_metadata(clean_dir).map_err(|me| {
+        InstallError::new(
+            err_code,
+            format!(
+                "Failed inspecting newly created private directory '{}': {me}",
+                clean_dir.display()
+            ),
+        )
+    })?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(InstallError::new(
+            err_code,
+            format!(
+                "Newly created private directory '{}' is not a regular directory.",
+                clean_dir.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use jev_core::paths::current_euid;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if md.uid() != current_euid() {
+            return Err(InstallError::new(
+                err_code,
+                format!(
+                    "Newly created private directory '{}' has unexpected owner uid {} (expected {}).",
+                    clean_dir.display(),
+                    md.uid(),
+                    current_euid()
+                ),
+            ));
+        }
+        let mode = md.permissions().mode() & 0o7777;
+        if mode != 0o700 {
+            return Err(InstallError::new(
+                err_code,
+                format!(
+                    "Newly created private directory '{}' has unsafe mode {:04o} (expected 0700 from creation).",
+                    clean_dir.display(),
+                    mode
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn create_private_dir_exact(clean_dir: &Path, err_code: &'static str) -> Result<(), InstallError> {
+    ensure_missing_parent_dirs(clean_dir, err_code)?;
+
+    #[cfg(unix)]
+    let create_res = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(clean_dir)
+    };
+    #[cfg(not(unix))]
+    let create_res = fs::DirBuilder::new().create(clean_dir);
+
+    match create_res {
+        Ok(()) => verify_newly_created_private_dir(clean_dir, err_code),
+        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+            let md = fs::symlink_metadata(clean_dir).map_err(|me| {
+                InstallError::new(
+                    err_code,
+                    format!("Failed inspecting '{}': {me}", clean_dir.display()),
+                )
+            })?;
+            validate_existing_private_dir(clean_dir, &md, err_code)
+        }
+        Err(ce) => Err(InstallError::new(
+            err_code,
+            format!(
+                "Failed creating private directory '{}': {ce}",
+                clean_dir.display()
+            ),
+        )),
+    }
+}
+
+fn normalize_private_dir_target(
+    dir: &Path,
+    err_code: &'static str,
+) -> Result<PathBuf, InstallError> {
+    let clean_dir: PathBuf = dir.components().collect();
+    if clean_dir.as_os_str().is_empty() {
+        return Err(InstallError::new(
+            err_code,
+            format!("Invalid empty private directory path '{}'", dir.display()),
+        ));
+    }
+    ensure_safe_directory_target_with_code(&clean_dir, err_code)?;
+    Ok(clean_dir)
+}
+
+fn ensure_private_app_dir_impl(
+    dir: &Path,
+    err_code: &'static str,
+    create_if_missing: bool,
+) -> Result<(), InstallError> {
+    let clean_dir = normalize_private_dir_target(dir, err_code)?;
+    match fs::symlink_metadata(&clean_dir) {
+        Ok(md) => validate_existing_private_dir(&clean_dir, &md, err_code),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create_if_missing {
+                create_private_dir_exact(&clean_dir, err_code)
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(InstallError::new(
+            err_code,
+            format!("Failed inspecting '{}': {e}", clean_dir.display()),
+        )),
+    }
+}
+
+/// Validate `dir` fail-closed if it already exists without creating or modifying anything on disk.
+pub(super) fn validate_private_app_dir_if_present(
+    dir: &Path,
+    err_code: &'static str,
+) -> Result<(), InstallError> {
+    ensure_private_app_dir_impl(dir, err_code, false)
+}
+
+/// Ensure an application-owned private directory exists with safe ancestry and owner-private
+/// `0700` permissions on Unix from creation, without mutating shared parents or adopting unsafe
+/// pre-existing roots.
+pub(super) fn ensure_private_app_dir(dir: &Path, err_code: &'static str) -> Result<(), InstallError> {
+    ensure_private_app_dir_impl(dir, err_code, true)
 }
 
 pub(super) fn ensure_safe_file_target(file_path: &Path) -> Result<(), InstallError> {
@@ -1111,6 +1298,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
     let identity = BinaryIdentity::current();
     let home = resolve_home_dir();
     let paths = ResolvedPaths::resolve(scope.project_root());
+    validate_private_app_dir_if_present(&paths.data_dir, "UNSAFE_TARGET_PATH")?;
     let manifest_path = manifest_path_for(&paths.data_dir, &scope);
 
     let existing_manifest = load_manifest(&manifest_path)
@@ -1566,7 +1754,11 @@ pub(super) fn write_pending_backups(
                 file_name,
                 orig_path,
             } => {
-                let bak_path = data_dir.join("backups").join(&subdir).join(&file_name);
+                let backups_root = data_dir.join("backups");
+                ensure_private_app_dir(&backups_root, "BACKUP_FAILED")?;
+                let bak_subdir = backups_root.join(&subdir);
+                ensure_private_app_dir(&bak_subdir, "BACKUP_FAILED")?;
+                let bak_path = bak_subdir.join(&file_name);
                 write_private_atomic(&bak_path, &item.orig_bytes)
                     .map_err(|e| {
                         InstallError::new(
@@ -1747,7 +1939,8 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         graphify::revalidate_retire_targets(retire)?;
     }
 
-    // Phase B: Create ALL required backups BEFORE the first installation mutation.
+    // Phase B: Ensure private data root & create ALL required backups BEFORE first mutation.
+    ensure_private_app_dir(&plan.data_dir, "UNSAFE_TARGET_PATH")?;
     let created_backups = write_pending_backups(&plan.data_dir, &plan.run_stamp, pending_backups)?;
     if let Some(ref retire) = plan.graphify_retirement {
         if let Err(err) = graphify::stage_retire_backups(retire) {
@@ -3213,5 +3406,106 @@ mod tests {
         assert_eq!(updated_disk.owned_hooks.len(), 2);
         assert_eq!(updated_disk.owned_rule_blocks.len(), 1);
         assert_eq!(updated_disk.backups.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_app_dir_creates_0700_and_rejects_unsafe_existing_roots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("shared_parent");
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data_root = parent.join("app_data");
+        ensure_private_app_dir(&data_root, "UNSAFE_TARGET_PATH").unwrap();
+        assert_eq!(fs::metadata(&data_root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&parent).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // PrivateSubdir backups create 0700 backups/ and <subdir>/ and 0600 backup files.
+        let recs = write_pending_backups(
+            &data_root,
+            "100",
+            vec![PendingBackup {
+                kind: PendingBackupKind::PrivateSubdir {
+                    subdir: "bin-100".to_string(),
+                    file_name: "jev".to_string(),
+                    orig_path: tmp.path().join("bin/jev"),
+                },
+                orig_bytes: b"bin-payload".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            fs::metadata(data_root.join("backups")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(data_root.join("backups/bin-100"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&recs[0].backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Unsafe existing roots (0755, 0750, 0777, special bits, non-dir, symlink) rejected without chmod/adoption.
+        for bad_mode in [0o755u32, 0o750u32, 0o777u32] {
+            let bad_dir = parent.join(format!("unsafe_mode_{bad_mode:03o}"));
+            fs::create_dir_all(&bad_dir).unwrap();
+            fs::set_permissions(&bad_dir, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert_eq!(
+                ensure_private_app_dir(&bad_dir, "UNSAFE_TARGET_PATH")
+                    .unwrap_err()
+                    .code,
+                "UNSAFE_TARGET_PATH"
+            );
+            assert_eq!(
+                fs::metadata(&bad_dir).unwrap().permissions().mode() & 0o777,
+                bad_mode
+            );
+        }
+
+        let sticky_dir = parent.join("sticky_dir");
+        fs::create_dir_all(&sticky_dir).unwrap();
+        fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1700)).unwrap();
+        assert_eq!(
+            ensure_private_app_dir(&sticky_dir, "UNSAFE_TARGET_PATH")
+                .unwrap_err()
+                .code,
+            "UNSAFE_TARGET_PATH"
+        );
+
+        let reg_file = parent.join("reg_file");
+        fs::write(&reg_file, b"x").unwrap();
+        assert_eq!(
+            ensure_private_app_dir(&reg_file, "UNSAFE_TARGET_PATH")
+                .unwrap_err()
+                .code,
+            "UNSAFE_TARGET_PATH"
+        );
+        let bak_err = ensure_private_app_dir(&reg_file, "BACKUP_FAILED").unwrap_err();
+        assert_eq!(bak_err.code, "BACKUP_FAILED");
+        assert!(bak_err.message.contains("Non-directory ancestor"));
+
+        let link_root = parent.join("link_root");
+        std::os::unix::fs::symlink(&data_root, &link_root).unwrap();
+        let with_trailing = PathBuf::from(format!("{}/", link_root.display()));
+        assert_eq!(
+            ensure_private_app_dir(&with_trailing, "UNSAFE_TARGET_PATH")
+                .unwrap_err()
+                .code,
+            "UNSAFE_TARGET_PATH"
+        );
     }
 }

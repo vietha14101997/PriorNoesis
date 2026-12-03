@@ -283,6 +283,9 @@ pub fn load_manifest(path: &Path) -> Result<Option<NativeInstallManifest>, Strin
 }
 
 pub fn save_manifest(path: &Path, manifest: &NativeInstallManifest) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        super::ensure_private_app_dir(parent, "WRITE_FAILED").map_err(|e| e.message)?;
+    }
     let mut bytes = serde_json::to_vec_pretty(&manifest.to_json_value())
         .map_err(|e| format!("Failed serializing install manifest: {e}"))?;
     bytes.push(b'\n');

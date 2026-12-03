@@ -54,6 +54,11 @@ impl TestEnv {
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&cache).unwrap();
         fs::create_dir_all(&bin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Self {
             _tmp: tmp,
             home,
@@ -1647,4 +1652,110 @@ fn p4_safety_partial_uninstall_retains_full_prior_ownership() {
             .unwrap();
     assert_eq!(claude_after["keep"], true);
     assert!(claude_after.get("hooks").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn p4_first_install_creates_private_data_root_0700_and_preserves_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let shared_parent = env._tmp.path().join("shared_app_support");
+    fs::create_dir_all(&shared_parent).unwrap();
+    fs::set_permissions(&shared_parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let data_root = shared_parent.join("ai.typesafe.jev-suite");
+    assert!(!data_root.exists());
+
+    let run_with_umask_022 = |home_override: &Path, data_override: &Path, args: &[&str]| -> Output {
+        let mut sh_args = vec!["-c", "umask 022 && exec \"$@\"", "sh", jev_bin()];
+        sh_args.extend_from_slice(args);
+        Command::new("/bin/sh")
+            .args(&sh_args)
+            .env("HOME", home_override)
+            .env("JEV_CONFIG_DIR", &env.cfg)
+            .env("JEV_DATA_DIR", data_override)
+            .env("JEV_CACHE_DIR", &env.cache)
+            .env("PATH", env.path_without_python())
+            .env_remove("JEV_BIN_DIR")
+            .env_remove("JEV_API_KEY_FILE")
+            .env_remove("JEV_POLICY_FILE")
+            .output()
+            .unwrap()
+    };
+
+    // Dry-run must remain strictly read-only and create no state directories.
+    let bin_str = env.bin.to_string_lossy().into_owned();
+    let dry = run_with_umask_022(
+        &env.home,
+        &data_root,
+        &["install", "--global", "--bin-dir", &bin_str, "--dry-run", "--json"],
+    );
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_v: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_v["dry_run"], true);
+    assert!(!data_root.exists());
+    assert_eq!(
+        fs::metadata(&shared_parent).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // First real install under ordinary non-restrictive umask 022 creates 0700 root & 0600 manifest
+    // without modifying unrelated parent permissions.
+    let apply = run_with_umask_022(
+        &env.home,
+        &data_root,
+        &["install", "--global", "--bin-dir", &bin_str, "--json"],
+    );
+    assert!(apply.status.success(), "{}", String::from_utf8_lossy(&apply.stderr));
+    let apply_v: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(apply_v["ok"], true);
+
+    let root_meta = fs::symlink_metadata(&data_root).unwrap();
+    assert!(!root_meta.file_type().is_symlink() && root_meta.is_dir());
+    assert_eq!(root_meta.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(data_root.join("install_manifests"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(data_root.join("install_manifests/global.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&shared_parent).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Unsafe pre-existing private roots (0755, 0750, 0777) are refused without silent chmod/adoption.
+    let bad_home = env._tmp.path().join("bad_home");
+    let bad_bin = env._tmp.path().join("bad_bin");
+    fs::create_dir_all(&bad_home).unwrap();
+    fs::create_dir_all(&bad_bin).unwrap();
+    let bad_bin_str = bad_bin.to_string_lossy().into_owned();
+    for bad_mode in [0o755u32, 0o750u32, 0o777u32] {
+        let unsafe_root = shared_parent.join(format!("unsafe_data_{bad_mode:03o}"));
+        fs::create_dir_all(&unsafe_root).unwrap();
+        fs::set_permissions(&unsafe_root, fs::Permissions::from_mode(bad_mode)).unwrap();
+        let bad = run_with_umask_022(
+            &bad_home,
+            &unsafe_root,
+            &["install", "--global", "--bin-dir", &bad_bin_str, "--json"],
+        );
+        assert_eq!(bad.status.code(), Some(12), "mode={bad_mode:03o}");
+        let bad_err: Value = serde_json::from_slice(&bad.stderr).unwrap();
+        assert_eq!(bad_err["error_code"], "UNSAFE_TARGET_PATH");
+        assert_eq!(
+            fs::metadata(&unsafe_root).unwrap().permissions().mode() & 0o777,
+            bad_mode
+        );
+        assert!(!unsafe_root.join("install_manifests").exists());
+    }
 }
