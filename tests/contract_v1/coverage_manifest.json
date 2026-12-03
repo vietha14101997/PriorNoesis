@@ -130,7 +130,7 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "P4-I1 accepted (commit fbe07c3b16271718d30611096cf29f8172f5aa5e, tree 6a75f081c9249620572e7c9870e86f8adb77e087; Grant P4-I1-RESIDUAL-FINAL-01): Zero-mutation --dry-run, backup-before-mutation with UID/GID/mode/ACL/xattr preservation, fail-closed target/symlink/hardlink guards, legacy Python conflict refusal, and key status/set-stdin parity.",
+      "intentional_note": "P4-I1 accepted (commit fbe07c3b16271718d30611096cf29f8172f5aa5e, tree 6a75f081c9249620572e7c9870e86f8adb77e087; Grant P4-I1-RESIDUAL-FINAL-01): Zero-mutation --dry-run, backup-before-mutation with UID/GID/mode/ACL/xattr preservation, fail-closed target/symlink/hardlink guards, legacy Python conflict refusal, and key status/set-stdin parity. P4-I3 prospective baseline correction accepted for future builds (candidate b4d6e55bcb457eadf920705cc621c77e2d1985aa, tree ac72b56291bbe16ac02189110d217d2cc8456f3c; Grant P4-I3-BASELINE-CLOSURE-01: retained F1-F8 + custody C1-C6 exit 0): enforces 0700 private data root on first install without modifying shared parents or live 6511fe35 binary (6242f0c0...); records prior grant P4-I3-PRIVATE-ROOT-FINAL-01 historical noncompliance (Step 2382 F9 exit 1 on JSON keys, post-STOP F9/commit, overwritten closure log).",
       "status": "passed",
       "v2_rust_tests": [
         "p4_08_dry_run_unmanaged_skill_backup_and_unrelated_hook",
@@ -139,7 +139,9 @@
         "p4_malformed_config_and_unrelated_binary_refusal",
         "p4_legacy_python_conflict_refusal_and_v1_data_advisory",
         "p4_key_status_and_set_stdin_never_expose_secret_or_modify_policy",
-        "unix_group_ownership_preservation_and_refusal"
+        "unix_group_ownership_preservation_and_refusal",
+        "p4_first_install_creates_private_data_root_0700_and_preserves_parent",
+        "ensure_private_app_dir_creates_0700_and_rejects_unsafe_existing_roots"
       ]
     },
     {
