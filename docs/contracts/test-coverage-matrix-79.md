@@ -5,19 +5,21 @@ Tổng hợp trực tiếp từ `jev-suite-installer/tests/` (**79 tests**). Ph�
 - `rust_unit`: **13** tests (unit test thuần trong các crate Rust)
 - `integration_doubles`: **44** tests (dùng fake HTTP transport / golden fixtures thay thế `mock.patch`)
 
+> **Trạng thái chấp nhận hiện tại (P4-I1 Accepted — 76/79):** Nghĩa vụ `#4`, `#8`, `#11` đã được nghiệm thu tại commit `fbe07c3b16271718d30611096cf29f8172f5aa5e` (`tree 6a75f081c9249620572e7c9870e86f8adb77e087`, Grant `P4-I1-RESIDUAL-FINAL-01`: `12/12 jev-core`, `6/6 install::tests`, `16/16 phase4_native_installer` trên cả hồ sơ default và offline feature, clippy strict sạch, `docs_snapshot_manifest.sha256` khớp `61cba3aa717f3cb954cc6a67e6f4ec4d2dc9c97433e1b80b4a6b52bab3eed67a4`). Ba nghĩa vụ `#18`, `#19`, `#27` thuộc phạm vi P4-I2 (`deferred_phase_4`).
+
 | # | File | Method | Line | Strategy v2.0 | Target Crate | Lưu ý |
 |---:|---|---|---:|---|---|---|
 | 1 | `test_anchor_and_hooks.py` | `test_a4_worktree_isolation_without_worktrees_folder_name` | 81 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 2 | `test_anchor_and_hooks.py` | `test_a2_a3_antigravity_hooks_injectsteps_posttooluse_queue_and_compact_shrink` | 122 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 3 | `test_anchor_and_hooks.py` | `test_claude_codex_devin_standard_hook_protocol` | 197 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
-| 4 | `test_anchor_and_hooks.py` | `test_a1_i1_installer_project_idempotency_and_four_agent_hooks` | 236 | `blackbox_cli` | `jev-cli (install/migrate)` | - |
+| 4 | `test_anchor_and_hooks.py` | `test_a1_i1_installer_project_idempotency_and_four_agent_hooks` | 236 | `blackbox_cli` | `jev-cli (install/migrate)` | P4-I1 accepted (`fbe07c3b`) |
 | 5 | `test_anchor_and_hooks.py` | `test_h03_audit_empty_or_refused_response_is_fail_closed` | 272 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 6 | `test_anchor_and_hooks.py` | `test_h06_r2_13_to_r2_17_antigravity_system_checkpoint_lifecycle` | 285 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 7 | `test_anchor_and_hooks.py` | `test_h08_multi_agent_same_worktree_anchor_isolation` | 372 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
-| 8 | `test_anchor_and_hooks.py` | `test_h09_installer_safety_preserves_unmanaged_skill_and_unrelated_hook_and_dry_run` | 391 | `blackbox_cli` | `jev-cli (install/migrate)` | - |
+| 8 | `test_anchor_and_hooks.py` | `test_h09_installer_safety_preserves_unmanaged_skill_and_unrelated_hook_and_dry_run` | 391 | `blackbox_cli` | `jev-cli (install/migrate)` | P4-I1 accepted (`fbe07c3b`) |
 | 9 | `test_anchor_and_hooks.py` | `test_r06_same_task_different_sessions_and_roles_isolated` | 436 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 10 | `test_anchor_and_hooks.py` | `test_r07_sanitized_live_antigravity_checkpoint_fixture` | 455 | `rust_unit` | `jev-anchor + jev-hooks` | - |
-| 11 | `test_anchor_and_hooks.py` | `test_r08_project_install_and_uninstall_preserve_unmanaged_workflows_and_rules` | 471 | `blackbox_cli` | `jev-cli (install/migrate)` | - |
+| 11 | `test_anchor_and_hooks.py` | `test_r08_project_install_and_uninstall_preserve_unmanaged_workflows_and_rules` | 471 | `blackbox_cli` | `jev-cli (install/migrate)` | P4-I1 accepted (`fbe07c3b`) |
 | 12 | `test_anchor_and_hooks.py` | `test_r09_legacy_v1_upgrade_migrates_with_backup_while_unmanaged_dir_blocked` | 500 | `blackbox_cli` | `jev-cli (install/migrate)` | - |
 | 13 | `test_anchor_and_hooks.py` | `test_v12_quick_save_one_liner_and_dirty_pin_inference` | 531 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 14 | `test_anchor_and_hooks.py` | `test_v12_auto_shadow_anchor_restores_on_unexpected_compaction_without_manual_save` | 559 | `blackbox_cli` | `jev-anchor + jev-hooks` | - |

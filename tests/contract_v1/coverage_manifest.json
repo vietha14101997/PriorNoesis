@@ -60,9 +60,17 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "",
-      "status": "deferred_phase_4",
-      "v2_rust_tests": []
+      "intentional_note": "P4-I1 accepted (commit fbe07c3b16271718d30611096cf29f8172f5aa5e, tree 6a75f081c9249620572e7c9870e86f8adb77e087; Grant P4-I1-RESIDUAL-FINAL-01): Native Rust project/global install idempotency across 4 hosts, spaces-safe POSIX quoting, exact manifest ownership, binary identity separation (jev vs jev-offline), and durable safety invariants.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "p4_04_project_idempotency_spaces_four_hosts_and_native_only",
+        "p4_global_install_and_uninstall_preserve_data_creds_graphify_and_perms",
+        "p4_offline_identity_distinct_and_non_clobbering",
+        "p4_bin_dir_precedence_modified_rule_block_and_ambiguous_marker_guard",
+        "p4_binary_identity_hash_and_manifest_trust_controls",
+        "p4_safety_manifest_scope_authority_and_binary_continuity",
+        "p4_safety_exact_hook_ownership_and_duplicate_json_guards"
+      ]
     },
     {
       "idx": 5,
@@ -122,9 +130,17 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "",
-      "status": "deferred_phase_4",
-      "v2_rust_tests": []
+      "intentional_note": "P4-I1 accepted (commit fbe07c3b16271718d30611096cf29f8172f5aa5e, tree 6a75f081c9249620572e7c9870e86f8adb77e087; Grant P4-I1-RESIDUAL-FINAL-01): Zero-mutation --dry-run, backup-before-mutation with UID/GID/mode/ACL/xattr preservation, fail-closed target/symlink/hardlink guards, legacy Python conflict refusal, and key status/set-stdin parity.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "p4_08_dry_run_unmanaged_skill_backup_and_unrelated_hook",
+        "p4_safety_backup_before_mutation_and_safe_replacement",
+        "p4_path_validation_targets_and_symlink_guards",
+        "p4_malformed_config_and_unrelated_binary_refusal",
+        "p4_legacy_python_conflict_refusal_and_v1_data_advisory",
+        "p4_key_status_and_set_stdin_never_expose_secret_or_modify_policy",
+        "unix_group_ownership_preservation_and_refusal"
+      ]
     },
     {
       "idx": 9,
@@ -169,9 +185,14 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "",
-      "status": "deferred_phase_4",
-      "v2_rust_tests": []
+      "intentional_note": "P4-I1 accepted (commit fbe07c3b16271718d30611096cf29f8172f5aa5e, tree 6a75f081c9249620572e7c9870e86f8adb77e087; Grant P4-I1-RESIDUAL-FINAL-01): Project install/uninstall preserve unmanaged workflows/rules and modified managed files, retain complete prior ownership inventory + honest manifest_save_error reporting on partial uninstall failure, and recover cleanly.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "p4_11_project_install_uninstall_preserve_unmanaged_workflows_and_rules",
+        "p4_modified_managed_file_and_rule_block_preserved_across_install_and_uninstall",
+        "p4_safety_partial_uninstall_retains_full_prior_ownership",
+        "partial_uninstall_manifest_save_failure_reports_honestly_and_retains_prior_inventory"
+      ]
     },
     {
       "idx": 12,
@@ -1316,8 +1337,8 @@
     }
   ],
   "status_summary": {
-    "passed": 73,
-    "deferred_phase_4": 6,
+    "passed": 76,
+    "deferred_phase_4": 3,
     "deferred_phase_3": 0
   }
 }
