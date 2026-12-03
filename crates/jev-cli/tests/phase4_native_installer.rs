@@ -1561,3 +1561,90 @@ fn p4_safety_backup_before_mutation_and_safe_replacement() {
         fs::remove_file(&backups_blocker).unwrap();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn p4_safety_partial_uninstall_retains_full_prior_ownership() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let proj = env._tmp.path().join("partial_uninstall_proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    // Seed an existing host config so uninstall cleans rather than deletes the file,
+    // ensuring backup records are generated before Phase C removals execute.
+    fs::create_dir_all(proj.join(".claude")).unwrap();
+    fs::write(proj.join(".claude/settings.local.json"), "{\"keep\":true}\n").unwrap();
+
+    assert!(env
+        .run(&[
+            "install",
+            "--project",
+            &proj.to_string_lossy(),
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--json",
+        ])
+        .status
+        .success());
+
+    let mf_dir = env.data.join("install_manifests");
+    let mf_path = fs::read_dir(&mf_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("project_"))
+        .unwrap();
+    let prior_mf: Value = serde_json::from_slice(&fs::read(&mf_path).unwrap()).unwrap();
+    let prior_hooks = prior_mf["owned_hooks"].as_array().unwrap().clone();
+    let prior_files = prior_mf["owned_files"].as_array().unwrap().clone();
+    assert_eq!(prior_hooks.len(), 4);
+
+    // Block deletion of `.codex/skills/memory/*` during Phase C remove_files AFTER Phase B backups succeed.
+    let mem_skill_dir = proj.join(".codex/skills/memory");
+    fs::set_permissions(&mem_skill_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let part_un = env.run(&["uninstall", "--project", &proj.to_string_lossy(), "--json"]);
+    assert_eq!(part_un.status.code(), Some(12));
+    let part_err: Value = serde_json::from_slice(&part_un.stderr).unwrap();
+    assert_eq!(part_err["error_code"], "UNINSTALL_FAILED");
+    assert_eq!(part_err["details"]["partial_execution"], true);
+    assert_eq!(part_err["details"]["manifest_preserved"], true);
+    assert!(!part_err["details"]["created_backups"].as_array().unwrap().is_empty());
+
+    let remaining = part_err["details"]["remaining_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>();
+    assert!(remaining.iter().any(|t| t.ends_with(".claude/settings.local.json")));
+    assert!(remaining.iter().any(|t| t.ends_with(".codex/hooks.json")));
+
+    // Verify complete prior ownership inventory + newly created backups remain persisted in manifest.
+    let retained_mf: Value = serde_json::from_slice(&fs::read(&mf_path).unwrap()).unwrap();
+    assert_eq!(retained_mf["owned_hooks"].as_array().unwrap(), &prior_hooks);
+    assert_eq!(retained_mf["owned_files"].as_array().unwrap(), &prior_files);
+    assert!(!retained_mf["backups"].as_array().unwrap().is_empty());
+
+    // Note: deterministic manifest save failure reporting (`manifest_preserved=false` +
+    // `manifest_save_error` without overwriting/destroying the prior on-disk manifest) is tested
+    // directly at the production persistence boundary in
+    // `install::tests::partial_uninstall_manifest_save_failure_reports_honestly_and_retains_prior_inventory`.
+    fs::set_permissions(&mem_skill_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // With permissions restored, retained ownership lets subsequent clean uninstall finish removing pending hooks!
+    let final_un = env.run(&["uninstall", "--project", &proj.to_string_lossy(), "--json"]);
+    assert!(
+        final_un.status.success(),
+        "{}",
+        String::from_utf8_lossy(&final_un.stderr)
+    );
+    assert!(!mf_path.exists());
+    assert!(!proj.join(".codex/hooks.json").exists());
+    let claude_after: Value =
+        serde_json::from_str(&fs::read_to_string(proj.join(".claude/settings.local.json")).unwrap())
+            .unwrap();
+    assert_eq!(claude_after["keep"], true);
+    assert!(claude_after.get("hooks").is_none());
+}

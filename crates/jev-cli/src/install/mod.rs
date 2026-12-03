@@ -165,7 +165,6 @@ struct InstallPlan {
 struct RemoveFileTarget {
     path: PathBuf,
     expected_sha256: String,
-    kind: String,
 }
 
 struct UninstallPlan {
@@ -1919,7 +1918,6 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
                 remove_files.push(RemoveFileTarget {
                     path: p.clone(),
                     expected_sha256: rec.sha256.clone(),
-                    kind: rec.kind.clone(),
                 });
                 if let Some(par) = p.parent() {
                     if allowed_prune.iter().any(|ap| same_logical_path(par, ap)) {
@@ -2034,6 +2032,58 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
     })
 }
 
+fn build_partial_uninstall_error(
+    prior_manifest: Option<&NativeInstallManifest>,
+    manifest_path: &Path,
+    msg: String,
+    done: &[String],
+    created_backups: &[BackupRecord],
+    planned_ops: &[String],
+    save_fn: impl FnOnce(&Path, &NativeInstallManifest) -> Result<(), String>,
+) -> InstallError {
+    let (manifest_persisted, manifest_save_error) = match prior_manifest {
+        Some(prior) => {
+            let mut all_backups = prior.backups.clone();
+            all_backups.extend(created_backups.iter().cloned());
+            let mut updated = prior.clone();
+            // Retain complete prior ownership inventory (`owned_files`, `owned_hooks`,
+            // `owned_rule_blocks`) so pending or uncertain targets stay tracked.
+            updated.backups = all_backups;
+            match save_fn(manifest_path, &updated) {
+                Ok(()) => (true, None),
+                Err(se) => (false, Some(se)),
+            }
+        }
+        None => (false, None),
+    };
+    let full_msg = match &manifest_save_error {
+        Some(se) => format!(
+            "{msg}; failed persisting backup references in manifest '{}': {se}",
+            manifest_path.display()
+        ),
+        None => msg,
+    };
+    let remaining: Vec<String> = planned_ops
+        .iter()
+        .filter(|t| !done.contains(t))
+        .cloned()
+        .collect();
+    let mut err = partial_apply_error(
+        "UNINSTALL_FAILED",
+        full_msg,
+        done,
+        created_backups,
+        &remaining,
+        Some(manifest_persisted),
+    );
+    if let Some(se) = manifest_save_error {
+        if let Some(ref mut d) = err.details {
+            d["manifest_save_error"] = json!(se);
+        }
+    }
+    err
+}
+
 fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, InstallError> {
     if !plan.manifest_present {
         return Ok(UninstallOutcome {
@@ -2144,53 +2194,25 @@ fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, Instal
     }
 
     let mut completed = Vec::new();
-    let preserve_manifest_with_backups = |remaining_file_recs: Vec<OwnedFileRecord>| {
-        if let Some(ref prior) = plan.prior_manifest {
-            let mut all_backups = prior.backups.clone();
-            all_backups.extend(created_backups.clone());
-            let mut updated = prior.clone();
-            updated.owned_files = remaining_file_recs;
-            updated.owned_hooks = plan.preserved_hooks.clone();
-            updated.owned_rule_blocks = plan.preserved_rule_blocks.clone();
-            updated.backups = all_backups;
-            let _ = save_manifest(&plan.manifest_path, &updated);
-        }
-    };
-    let on_partial_err = |msg: String, done: &Vec<String>, next_idx: usize| -> InstallError {
-        let mut remaining_files = plan.preserved_files.clone();
-        for rf in plan.remove_files.iter().skip(next_idx) {
-            if rf.path.exists() {
-                remaining_files.push(OwnedFileRecord {
-                    path: rf.path.to_string_lossy().into_owned(),
-                    sha256: rf.expected_sha256.clone(),
-                    kind: rf.kind.clone(),
-                });
-            }
-        }
-        preserve_manifest_with_backups(remaining_files);
-        let remaining: Vec<String> = planned_ops
-            .iter()
-            .filter(|t| !done.contains(t))
-            .cloned()
-            .collect();
-        partial_apply_error(
-            "UNINSTALL_FAILED",
+    let on_partial_err = |msg: String, done: &[String]| -> InstallError {
+        build_partial_uninstall_error(
+            plan.prior_manifest.as_ref(),
+            &plan.manifest_path,
             msg,
             done,
             &created_backups,
-            &remaining,
-            Some(true),
+            &planned_ops,
+            save_manifest,
         )
     };
 
     // Phase C: Perform removals, restricted directory prunes, and host cleanups.
-    for (idx, rf) in plan.remove_files.iter().enumerate() {
+    for rf in &plan.remove_files {
         if rf.path.exists() {
             if let Err(e) = fs::remove_file(&rf.path) {
                 return Err(on_partial_err(
                     format!("Failed removing '{}': {e}", rf.path.display()),
                     &completed,
-                    idx,
                 ));
             }
             completed.push(rf.path.to_string_lossy().into_owned());
@@ -2218,7 +2240,6 @@ fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, Instal
                         return Err(on_partial_err(
                             format!("Failed removing empty rule file '{}': {e}", path.display()),
                             &completed,
-                            plan.remove_files.len(),
                         ));
                     }
                     completed.push(path.to_string_lossy().into_owned());
@@ -2228,7 +2249,6 @@ fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, Instal
                     return Err(on_partial_err(
                         format!("Failed cleaning rule file '{}': {e}", path.display()),
                         &completed,
-                        plan.remove_files.len(),
                     ));
                 }
                 completed.push(path.to_string_lossy().into_owned());
@@ -2246,7 +2266,6 @@ fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, Instal
                             hm.config_path.display()
                         ),
                         &completed,
-                        plan.remove_files.len(),
                     ));
                 }
                 completed.push(hm.config_path.to_string_lossy().into_owned());
@@ -2259,7 +2278,6 @@ fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, Instal
                         hm.config_path.display()
                     ),
                     &completed,
-                    plan.remove_files.len(),
                 ));
             }
             completed.push(hm.config_path.to_string_lossy().into_owned());
@@ -2278,23 +2296,36 @@ fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, Instal
             updated.owned_hooks = plan.preserved_hooks.clone();
             updated.owned_rule_blocks = plan.preserved_rule_blocks.clone();
             updated.backups = all_backups;
-            save_manifest(&plan.manifest_path, &updated).map_err(|msg| {
-                on_partial_err(msg, &completed, plan.remove_files.len())
-            })?;
+            if let Err(msg) = save_manifest(&plan.manifest_path, &updated) {
+                let mut err = partial_apply_error(
+                    "UNINSTALL_FAILED",
+                    format!(
+                        "Failed persisting updated manifest '{}': {msg}",
+                        plan.manifest_path.display()
+                    ),
+                    &completed,
+                    &created_backups,
+                    &[],
+                    Some(false),
+                );
+                if let Some(ref mut d) = err.details {
+                    d["manifest_save_error"] = json!(msg);
+                }
+                return Err(err);
+            }
         }
         true
     } else {
         if plan.manifest_path.is_file() {
-            fs::remove_file(&plan.manifest_path).map_err(|e| {
-                on_partial_err(
+            if let Err(e) = fs::remove_file(&plan.manifest_path) {
+                return Err(on_partial_err(
                     format!(
                         "Failed removing install manifest '{}': {e}",
                         plan.manifest_path.display()
                     ),
                     &completed,
-                    plan.remove_files.len(),
-                )
-            })?;
+                ));
+            }
         }
         false
     };
@@ -2856,5 +2887,161 @@ mod tests {
                 .code,
             "INVALID_MANIFEST"
         );
+    }
+
+    #[test]
+    fn partial_uninstall_manifest_save_failure_reports_honestly_and_retains_prior_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let scope = InstallScope::Project(proj.clone());
+        let mf_path = manifest_path_for(&data_dir, &scope);
+
+        let prior = NativeInstallManifest {
+            manifest_version: MANIFEST_VERSION,
+            suite_version: "2.0.0-alpha.0".to_string(),
+            install_id: "inst_partial".to_string(),
+            scope_kind: scope.kind_str().to_string(),
+            project_root: Some(proj.to_string_lossy().into_owned()),
+            installed_at: 100.0,
+            binary: ManifestBinary {
+                identity: BinaryIdentity::current().as_str().to_string(),
+                path: tmp.path().join("bin/jev").to_string_lossy().into_owned(),
+                sha256: "binsha".to_string(),
+                copied_by_installer: true,
+            },
+            owned_files: vec![
+                OwnedFileRecord {
+                    path: proj.join(".codex/skills/locate/SKILL.md").to_string_lossy().into_owned(),
+                    sha256: "fsha1".to_string(),
+                    kind: "skill_file".to_string(),
+                },
+                OwnedFileRecord {
+                    path: proj.join(".codex/skills/memory/SKILL.md").to_string_lossy().into_owned(),
+                    sha256: "fsha2".to_string(),
+                    kind: "skill_file".to_string(),
+                },
+            ],
+            owned_hooks: vec![
+                OwnedHookRecord {
+                    config_path: proj.join(".claude/settings.local.json").to_string_lossy().into_owned(),
+                    flavor: "claude".to_string(),
+                    command: "jev hook".to_string(),
+                    events: vec!["SessionStart".to_string()],
+                },
+                OwnedHookRecord {
+                    config_path: proj.join(".codex/hooks.json").to_string_lossy().into_owned(),
+                    flavor: "codex".to_string(),
+                    command: "jev hook".to_string(),
+                    events: vec!["Stop".to_string()],
+                },
+            ],
+            owned_rule_blocks: vec![OwnedRuleBlockRecord {
+                path: proj.join(".claude/rules/locate.md").to_string_lossy().into_owned(),
+                block_sha256: "rsha1".to_string(),
+            }],
+            backups: vec![BackupRecord {
+                run_stamp: "prior_install".to_string(),
+                original_path: proj.join(".claude/settings.local.json").to_string_lossy().into_owned(),
+                backup_path: data_dir.join("backups/b0").to_string_lossy().into_owned(),
+                sha256: "bsha0".to_string(),
+            }],
+        };
+
+        save_manifest(&mf_path, &prior).unwrap();
+        let pre_disk_bytes = fs::read(&mf_path).unwrap();
+
+        let done = vec![proj
+            .join(".codex/skills/locate/SKILL.md")
+            .to_string_lossy()
+            .into_owned()];
+        let planned_ops = vec![
+            done[0].clone(),
+            proj.join(".codex/skills/memory/SKILL.md").to_string_lossy().into_owned(),
+            proj.join(".claude/settings.local.json").to_string_lossy().into_owned(),
+            proj.join(".codex/hooks.json").to_string_lossy().into_owned(),
+        ];
+        let created_backups = vec![BackupRecord {
+            run_stamp: "uninstall_1".to_string(),
+            original_path: proj.join(".codex/skills/memory/SKILL.md").to_string_lossy().into_owned(),
+            backup_path: data_dir.join("backups/b1").to_string_lossy().into_owned(),
+            sha256: "bsha1".to_string(),
+        }];
+
+        let mut save_attempts = 0usize;
+        let mut attempted_payload: Option<NativeInstallManifest> = None;
+        let err = build_partial_uninstall_error(
+            Some(&prior),
+            &mf_path,
+            "Failed removing memory skill".to_string(),
+            &done,
+            &created_backups,
+            &planned_ops,
+            |target_path, updated| {
+                save_attempts += 1;
+                assert_eq!(target_path, mf_path.as_path());
+                attempted_payload = Some(updated.clone());
+                Err("simulated manifest write failure: read-only store".to_string())
+            },
+        );
+
+        assert_eq!(save_attempts, 1);
+        assert_eq!(err.code, "UNINSTALL_FAILED");
+        assert!(err.message.contains("Failed removing memory skill"));
+        assert!(err.message.contains("failed persisting backup references"));
+        assert!(err.message.contains("simulated manifest write failure: read-only store"));
+
+        let details = err.details.as_ref().unwrap();
+        assert_eq!(details["partial_execution"], true);
+        assert_eq!(details["manifest_preserved"], false);
+        assert_eq!(
+            details["manifest_save_error"],
+            "simulated manifest write failure: read-only store"
+        );
+        assert_eq!(details["created_backups"].as_array().unwrap().len(), 1);
+        assert_eq!(details["remaining_targets"].as_array().unwrap().len(), 3);
+
+        // Updated payload passed to save retained complete prior ownership plus newly created backup.
+        let attempted = attempted_payload.unwrap();
+        assert_eq!(attempted.owned_files.len(), 2);
+        assert_eq!(attempted.owned_files[0].path, prior.owned_files[0].path);
+        assert_eq!(attempted.owned_files[1].path, prior.owned_files[1].path);
+        assert_eq!(attempted.owned_hooks.len(), 2);
+        assert_eq!(attempted.owned_hooks[0].config_path, prior.owned_hooks[0].config_path);
+        assert_eq!(attempted.owned_hooks[1].config_path, prior.owned_hooks[1].config_path);
+        assert_eq!(attempted.owned_rule_blocks.len(), 1);
+        assert_eq!(attempted.owned_rule_blocks[0].path, prior.owned_rule_blocks[0].path);
+        assert_eq!(attempted.backups.len(), 2);
+        assert_eq!(attempted.backups[1].backup_path, created_backups[0].backup_path);
+
+        // Distinguish failed persistence of the updated manifest from loss/destruction of prior disk state.
+        assert!(mf_path.is_file());
+        assert_eq!(fs::read(&mf_path).unwrap(), pre_disk_bytes);
+        let disk_prior = load_manifest(&mf_path).unwrap().unwrap();
+        assert_eq!(disk_prior.owned_files.len(), 2);
+        assert_eq!(disk_prior.owned_hooks.len(), 2);
+        assert_eq!(disk_prior.owned_rule_blocks.len(), 1);
+        assert_eq!(disk_prior.backups.len(), 1);
+
+        // Control: when save_manifest succeeds, manifest_preserved=true and updated backups persist cleanly.
+        let ok_err = build_partial_uninstall_error(
+            Some(&prior),
+            &mf_path,
+            "Failed removing memory skill".to_string(),
+            &done,
+            &created_backups,
+            &planned_ops,
+            save_manifest,
+        );
+        assert_eq!(ok_err.code, "UNINSTALL_FAILED");
+        let ok_details = ok_err.details.as_ref().unwrap();
+        assert_eq!(ok_details["manifest_preserved"], true);
+        assert!(ok_details.get("manifest_save_error").is_none());
+        let updated_disk = load_manifest(&mf_path).unwrap().unwrap();
+        assert_eq!(updated_disk.owned_files.len(), 2);
+        assert_eq!(updated_disk.owned_hooks.len(), 2);
+        assert_eq!(updated_disk.owned_rule_blocks.len(), 1);
+        assert_eq!(updated_disk.backups.len(), 2);
     }
 }

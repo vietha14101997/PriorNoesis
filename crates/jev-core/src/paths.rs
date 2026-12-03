@@ -472,6 +472,80 @@ pub fn validate_existing_file_security(path: &Path, md: &fs::Metadata) -> std::i
     Ok(())
 }
 
+#[cfg(unix)]
+fn verify_fd_ownership_and_mode(
+    file: &fs::File,
+    expected_uid: u32,
+    expected_gid: u32,
+    expected_mode: Option<u32>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "temporary replacement target is not a regular file",
+        ));
+    }
+    if md.uid() != expected_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "owner UID mismatch before rename (expected {}, actual {})",
+                expected_uid,
+                md.uid()
+            ),
+        ));
+    }
+    if md.gid() != expected_gid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "group ownership GID mismatch before rename (expected {}, actual {})",
+                expected_gid,
+                md.gid()
+            ),
+        ));
+    }
+    if let Some(m) = expected_mode {
+        let actual_m = md.permissions().mode() & 0o777;
+        if actual_m != (m & 0o777) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "mode mismatch before rename (expected {:o}, actual {:o})",
+                    m & 0o777,
+                    actual_m
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn preserve_group_ownership(
+    src_uid: u32,
+    src_gid: u32,
+    dst_file: &fs::File,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    let dst_md = dst_file.metadata()?;
+    if dst_md.gid() != src_gid {
+        extern "C" {
+            fn fchown(fd: i32, owner: u32, group: u32) -> i32;
+        }
+        const NO_UID_CHANGE: u32 = u32::MAX;
+        // SAFETY: `dst_file` is a valid open regular file descriptor; `u32::MAX` leaves UID unchanged per POSIX.
+        let rc = unsafe { fchown(dst_file.as_raw_fd(), NO_UID_CHANGE, src_gid) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    verify_fd_ownership_and_mode(dst_file, src_uid, src_gid, None)
+}
+
 #[cfg(target_os = "macos")]
 fn copy_macos_security_metadata(src_fd: &fs::File, dst_fd: &fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -551,7 +625,17 @@ fn write_atomic_with_temp_path(
     // Only unlink `tmp_path` on failure because this call exclusively created it above.
     let write_res = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
-        f.sync_all()?;
+        #[cfg(unix)]
+        let expected_owner: Option<(u32, u32)> = {
+            use std::os::unix::fs::MetadataExt;
+            if let Some(ref src_fd) = existing_src {
+                let src_md = src_fd.metadata()?;
+                preserve_group_ownership(src_md.uid(), src_md.gid(), &f)?;
+                Some((src_md.uid(), src_md.gid()))
+            } else {
+                None
+            }
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -562,6 +646,11 @@ fn write_atomic_with_temp_path(
         #[cfg(target_os = "macos")]
         if let Some(ref src_fd) = existing_src {
             copy_macos_security_metadata(src_fd, &f)?;
+        }
+        f.sync_all()?;
+        #[cfg(unix)]
+        if let Some((expected_uid, expected_gid)) = expected_owner {
+            verify_fd_ownership_and_mode(&f, expected_uid, expected_gid, Some(effective_mode))?;
         }
         drop(existing_src);
         drop(f);
@@ -824,6 +913,76 @@ mod tests {
             let acl_after = unsafe { acl_get_file(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
             assert!(!acl_after.is_null(), "extended ACL must be preserved across replacement");
             unsafe { acl_free(acl_after) };
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_group_ownership_preservation_and_refusal() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        extern "C" {
+            fn getgroups(gidsetsize: i32, grouplist: *mut u32) -> i32;
+            fn fchown(fd: i32, owner: u32, group: u32) -> i32;
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("group_cfg.json");
+        fs::write(&target, b"v1").unwrap();
+        let parent_gid = fs::metadata(tmp.path()).unwrap().gid();
+
+        // If the current user belongs to a supplementary GID different from `parent_gid`,
+        // assign that supplementary GID cleanly without sudo and verify atomic replacement keeps it.
+        let n_groups = unsafe { getgroups(0, std::ptr::null_mut()) };
+        let mut gids = if n_groups > 0 {
+            vec![0u32; n_groups as usize]
+        } else {
+            Vec::new()
+        };
+        if !gids.is_empty() {
+            let got = unsafe { getgroups(n_groups, gids.as_mut_ptr()) };
+            if got > 0 {
+                gids.truncate(got as usize);
+            } else {
+                gids.clear();
+            }
+        }
+        if let Some(&alt_gid) = gids.iter().find(|&&g| g != parent_gid) {
+            let f = fs::File::open(&target).unwrap();
+            let rc = unsafe { fchown(f.as_raw_fd(), u32::MAX, alt_gid) };
+            if rc == 0 {
+                drop(f);
+                assert_eq!(fs::metadata(&target).unwrap().gid(), alt_gid);
+                write_atomic_mode(&target, b"v2-keep-gid", Some(0o640)).unwrap();
+                let after = fs::metadata(&target).unwrap();
+                assert_eq!(after.gid(), alt_gid);
+                assert_eq!(after.permissions().mode() & 0o777, 0o640);
+            }
+        }
+
+        // Deterministic unit control: pre-rename group mismatch must always fail closed,
+        // and unprivileged fchown to an unowned GID must refuse replacement.
+        let probe = tmp.path().join("probe.tmp");
+        let probe_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .unwrap();
+        let actual_gid = probe_file.metadata().unwrap().gid();
+        let impossible_gid = actual_gid.wrapping_add(13_371);
+        let mismatch_err =
+            verify_fd_ownership_and_mode(&probe_file, current_euid(), impossible_gid, None)
+                .unwrap_err();
+        assert_eq!(mismatch_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        if current_euid() != 0 && !gids.contains(&impossible_gid) {
+            let unpriv_err =
+                preserve_group_ownership(current_euid(), impossible_gid, &probe_file).unwrap_err();
+            assert!(matches!(
+                unpriv_err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+            ));
         }
     }
 }
