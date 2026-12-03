@@ -1,0 +1,198 @@
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryIdentity {
+    Jev,
+    JevOffline,
+}
+
+impl BinaryIdentity {
+    pub fn current() -> Self {
+        if cfg!(feature = "online") {
+            Self::Jev
+        } else {
+            Self::JevOffline
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jev => "jev",
+            Self::JevOffline => "jev-offline",
+        }
+    }
+
+    pub fn exe_filename(self) -> &'static str {
+        #[cfg(windows)]
+        {
+            match self {
+                Self::Jev => "jev.exe",
+                Self::JevOffline => "jev-offline.exe",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.as_str()
+        }
+    }
+}
+
+pub const SKILL_NAMES: [&str; 4] = ["jev", "locate", "anchor", "memory"];
+pub const MANAGED_DIR_MARKER_FILE: &str = ".jev_suite_managed";
+pub const MANAGED_DIR_MARKER_CONTENT: &str = "jev-suite-v2\n";
+pub const RULE_BLOCK_START: &str = "<!-- jev-locate-routing:start -->";
+pub const RULE_BLOCK_END: &str = "<!-- jev-locate-routing:end -->";
+
+/// Escape a binary path for the host command parser cleanly without double-quoting.
+pub fn quote_cli_arg(path: &Path) -> Result<String, String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(format!("Unsupported control character in executable path '{}'", raw));
+    }
+
+    #[cfg(unix)]
+    {
+        let safe_unquoted = raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'));
+        if safe_unquoted {
+            return Ok(raw.into_owned());
+        }
+        let mut out = String::with_capacity(raw.len() + 8);
+        out.push('\'');
+        for ch in raw.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        Ok(out)
+    }
+
+    #[cfg(not(unix))]
+    {
+        if raw.contains('"') || raw.contains('%') {
+            return Err(format!(
+                "Unsupported quote or '%' character in executable path '{}'",
+                raw
+            ));
+        }
+        let safe_unquoted = raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'\\' | b'/' | b':')
+        });
+        if safe_unquoted {
+            Ok(raw.into_owned())
+        } else {
+            Ok(format!("\"{raw}\""))
+        }
+    }
+}
+
+pub fn render_template(raw: &str, jev_cmd: &str, skill_root: &str) -> String {
+    raw.replace("{{JEV_CMD}}", jev_cmd)
+        .replace("{{SKILL_ROOT}}", skill_root)
+}
+
+pub fn skill_templates(skill: &str) -> Vec<(&'static str, &'static str)> {
+    match skill {
+        "jev" => vec![
+            ("SKILL.md", include_str!("../../assets/skills/jev/SKILL.md")),
+            (
+                "agents/openai.yaml",
+                include_str!("../../assets/skills/jev/agents/openai.yaml"),
+            ),
+            (
+                "references/api-and-primitives.md",
+                include_str!("../../assets/skills/jev/references/api-and-primitives.md"),
+            ),
+            (
+                "references/patterns-and-craft.md",
+                include_str!("../../assets/skills/jev/references/patterns-and-craft.md"),
+            ),
+        ],
+        "locate" => vec![
+            ("SKILL.md", include_str!("../../assets/skills/locate/SKILL.md")),
+            (
+                "agents/openai.yaml",
+                include_str!("../../assets/skills/locate/agents/openai.yaml"),
+            ),
+            (
+                "references/locate-architecture.md",
+                include_str!("../../assets/skills/locate/references/locate-architecture.md"),
+            ),
+        ],
+        "anchor" => vec![
+            ("SKILL.md", include_str!("../../assets/skills/anchor/SKILL.md")),
+            (
+                "agents/openai.yaml",
+                include_str!("../../assets/skills/anchor/agents/openai.yaml"),
+            ),
+            (
+                "references/anchor-schema.md",
+                include_str!("../../assets/skills/anchor/references/anchor-schema.md"),
+            ),
+        ],
+        "memory" => vec![
+            ("SKILL.md", include_str!("../../assets/skills/memory/SKILL.md")),
+            (
+                "agents/openai.yaml",
+                include_str!("../../assets/skills/memory/agents/openai.yaml"),
+            ),
+            (
+                "references/memory-architecture.md",
+                include_str!("../../assets/skills/memory/references/memory-architecture.md"),
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub fn workflow_templates() -> [(&'static str, &'static str); 4] {
+    [
+        (
+            "jev.md",
+            include_str!("../../assets/antigravity/workflows/jev.md"),
+        ),
+        (
+            "locate.md",
+            include_str!("../../assets/antigravity/workflows/locate.md"),
+        ),
+        (
+            "anchor.md",
+            include_str!("../../assets/antigravity/workflows/anchor.md"),
+        ),
+        (
+            "memory.md",
+            include_str!("../../assets/antigravity/workflows/memory.md"),
+        ),
+    ]
+}
+
+pub fn rule_locate_template() -> &'static str {
+    include_str!("../../assets/antigravity/rules/locate.md")
+}
+
+pub fn always_on_rule_block(jev_cmd: &str, skill_root: &str) -> String {
+    format!(
+        "{RULE_BLOCK_START}\n\
+## Always-On Suite (Adaptive Tool Routing): `/locate`, `/jev`, `/anchor`, `/memory`\n\n\
+Choose the right tool for the task; **do not require `jev locate` for every task**:\n\n\
+1. **Adaptive Codebase Search Routing (`SKIP` / `DIRECT` / `LOCATE` / `EXPAND`):**\n\
+   - **`SKIP`:** Current context is sufficient. Do not invoke search or `locate`.\n\
+   - **`DIRECT`:** Exact path, symbol, or literal is known, or exhaustive search is required. Use direct `grep` / `glob` / `read`.\n\
+   - **`LOCATE`:** Structural discovery or semantic navigation across modules/callers/impact would materially improve the next action. Run `{jev_cmd} locate --repo . --goal \"<observable behavior>\" --terms \"<seed1,seed2,...>\"` (default `--detail compact`; pass `--detail impact` when planning edits, or `--no-jev` / `--offline` when offline or key-unavailable).\n\
+   - **`EXPAND`:** Additional local context is necessary after Locate. Run `{jev_cmd} locate expand <result_id> --repo . --section impact` (`impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full`).\n\
+   - **Verify Live Source:** Read sufficient current source and surrounding dependencies to verify an intended edit.\n\
+2. **Selective Semantic Judgment (`/jev`):**\n\
+   - Consider `/jev` (`{skill_root}/jev/SKILL.md`) for bulk semantic triage or interactive decision-changing uncertainty before resolving it; skip deterministic checks, `EXPLORE`, or post-hoc confirmation (`SKIPPED_NO_DECISION_VALUE`).\n\
+   - Check `{jev_cmd} policy show` and `{jev_cmd} key status` (never read `~/.config/jev/api_key`), confirm outbound authorization for proprietary data, and lint offline first via `{jev_cmd} lint --input <questions.json> --strict`.\n\
+3. **Plan-Bound Context Anchoring (`/anchor` — Outside Repo):**\n\
+   - Redirect verbose test/build dumps to `/tmp/*.log` and keep only summaries + failing tracebacks.\n\
+   - Checkpoint via `{jev_cmd} anchor quick-save --compact --repo . --goal \"<objective>\" --pin \"<file:L# — invariant>\" --next \"<next step>\"` at phase transitions, after commits, or when `[Anchor Meter]` fires; inspect telemetry via `{jev_cmd} anchor telemetry`.\n\
+4. **Code-Anchored Long-Term Memory (`/memory`):**\n\
+   - Record verified non-obvious `OWNER_PREFERENCE`, `HIDDEN_INVARIANT`, or `COSTLY_DEAD_END` shards via `{jev_cmd} memory remember --compact ...` or `{jev_cmd} anchor clear --distill --evidence <sha>`. Verify live source before relying on recalled shards.\n\
+{RULE_BLOCK_END}"
+    )
+}

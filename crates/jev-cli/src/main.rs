@@ -1,4 +1,6 @@
 mod anchor_cmd;
+mod install;
+mod key_cmd;
 mod locate_cmd;
 mod memory_cmd;
 mod migrate;
@@ -9,6 +11,7 @@ use jev_core::policy::{
     discover_repo_policy_files, evaluate_outbound_policy, load_machine_policy_strict,
     load_repo_policy_strict, write_machine_policy, PolicyLoadStatus, RepoPolicyInspection,
 };
+use jev_core::secrets::inspect_key_status;
 use jev_core::ExitCode;
 use jev_judgment::lint_questions;
 use serde_json::json;
@@ -57,6 +60,12 @@ enum Commands {
     Migrate(migrate::MigrateArgs),
     /// Bounded structural Locate & Expand pipeline
     Locate(locate_cmd::LocateArgs),
+    /// Install native JEV Suite skills, rules, workflows, and host lifecycle hooks
+    Install(install::InstallArgs),
+    /// Remove native JEV Suite managed integrations while preserving user data
+    Uninstall(install::UninstallArgs),
+    /// Inspect or configure private JEV API credentials locally (zero network calls)
+    Key(key_cmd::KeyArgs),
 }
 
 #[derive(Args)]
@@ -163,12 +172,26 @@ fn run(cli: Cli) -> ExitCode {
     match cli.command {
         Commands::Doctor => {
             let paths = ResolvedPaths::resolve(None);
+            let key_info = inspect_key_status(key_file.as_deref(), provider.as_deref());
+            let policy_status = match load_machine_policy_strict(&paths.policy_file) {
+                PolicyLoadStatus::Missing => "missing",
+                PolicyLoadStatus::Valid(_) => "configured",
+                PolicyLoadStatus::Invalid(_) => "invalid",
+            };
             let out = json!({
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
+                "binary_identity": install::assets::BinaryIdentity::current().as_str(),
                 "online_compiled": online_compiled,
                 "offline_flag": offline_flag,
                 "judgment_available": true,
+                "key_status": {
+                    "present": key_info.present,
+                    "provider": key_info.provider,
+                    "perms": key_info.perms,
+                    "perms_ok": key_info.perms_ok,
+                },
+                "policy_status": policy_status,
                 "paths": {
                     "config_dir": paths.config_dir,
                     "data_dir": paths.data_dir,
@@ -194,6 +217,9 @@ fn run(cli: Cli) -> ExitCode {
                 timeout_secs: timeout,
             },
         ),
+        Commands::Install(args) => install::handle_install(args),
+        Commands::Uninstall(args) => install::handle_uninstall(args),
+        Commands::Key(args) => key_cmd::handle_key(args, key_file, provider),
         Commands::Verify => dispatch_verify(offline_flag, key_file, provider, base_url, timeout),
         Commands::Decide(args) => dispatch_decide(args, offline_flag, key_file, provider, base_url, timeout),
         Commands::Batch(args) => dispatch_batch(args, offline_flag, key_file, provider, base_url, timeout),

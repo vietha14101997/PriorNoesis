@@ -1,12 +1,14 @@
-use crate::paths::ResolvedPaths;
+use crate::paths::{write_private_atomic, PathError, ResolvedPaths};
 use crate::ExitCode;
 use regex::Regex;
 use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use thiserror::Error;
+use zeroize::Zeroize;
 
 #[derive(Debug, Error)]
 pub enum SecretError {
@@ -91,6 +93,146 @@ pub fn load_key_and_provider(
     }
 
     Ok((SecretApiKey(SecretString::from(api_key)), provider, path))
+}
+
+#[derive(Debug, Error)]
+pub enum SecretWriteError {
+    #[error("API key must not be empty")]
+    EmptyKey,
+    #[error("Unsupported provider '{0}' (expected 'openrouter' or 'typesafe')")]
+    InvalidProvider(String),
+    #[error("Failed storing private credential file: {0}")]
+    Path(#[from] PathError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyStatusInfo {
+    pub present: bool,
+    pub key_file: PathBuf,
+    pub provider: Option<String>,
+    pub endpoint: Option<String>,
+    pub default_model: Option<String>,
+    pub perms: String,
+    pub perms_ok: bool,
+    pub error: Option<String>,
+}
+
+pub fn provider_metadata(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "openrouter" => Some((
+            "https://openrouter.ai/api/alpha/decisions",
+            "typesafe/jev-1.14",
+        )),
+        "typesafe" => Some(("https://api.typesafe.ai/v1/systemone", "jev-1.14.0")),
+        _ => None,
+    }
+}
+
+fn file_perms_label(path: &Path) -> (String, bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                let mode = md.permissions().mode() & 0o777;
+                (format!("{mode:03o}"), mode == 0o600)
+            }
+            Err(_) => ("missing".to_string(), false),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if path.is_file() {
+            ("ok".to_string(), true)
+        } else {
+            ("missing".to_string(), false)
+        }
+    }
+}
+
+/// Inspect private API key presence, permissions, and provider metadata without leaking secrets.
+pub fn inspect_key_status(
+    key_file_override: Option<&Path>,
+    provider_override: Option<&str>,
+) -> KeyStatusInfo {
+    let resolved = ResolvedPaths::resolve(None);
+    let target = key_file_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or(resolved.api_key_file);
+    let (perms, perms_ok) = file_perms_label(&target);
+    match load_key_and_provider(Some(&target), provider_override) {
+        Ok((secret_key, prov, path)) => {
+            drop(secret_key);
+            let (endpoint, model) = provider_metadata(&prov)
+                .map(|(e, m)| (Some(e.to_string()), Some(m.to_string())))
+                .unwrap_or((None, None));
+            KeyStatusInfo {
+                present: true,
+                key_file: path,
+                provider: Some(prov),
+                endpoint,
+                default_model: model,
+                perms,
+                perms_ok,
+                error: None,
+            }
+        }
+        Err(err) => KeyStatusInfo {
+            present: false,
+            key_file: target,
+            provider: None,
+            endpoint: None,
+            default_model: None,
+            perms,
+            perms_ok: false,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+/// Store an API key and provider identifier privately (`0700` dir, `0600` files) and zeroize input.
+pub fn store_key_and_provider(
+    mut raw_key: String,
+    explicit_provider: Option<&str>,
+    key_file_override: Option<&Path>,
+) -> Result<(String, PathBuf, PathBuf), SecretWriteError> {
+    let trimmed = raw_key.trim().to_string();
+    raw_key.zeroize();
+    let secret = SecretString::from(trimmed);
+    if secret.expose_secret().is_empty() {
+        return Err(SecretWriteError::EmptyKey);
+    }
+
+    let provider = match explicit_provider
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) if p == "openrouter" || p == "typesafe" => p,
+        Some(other) => return Err(SecretWriteError::InvalidProvider(other)),
+        None => {
+            if secret.expose_secret().starts_with("sk-or-") {
+                "openrouter".to_string()
+            } else {
+                "typesafe".to_string()
+            }
+        }
+    };
+
+    let resolved = ResolvedPaths::resolve(None);
+    let key_path = key_file_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or(resolved.api_key_file);
+    let prov_path = key_path
+        .parent()
+        .map(|p| p.join("provider"))
+        .unwrap_or_else(|| resolved.config_dir.join("provider"));
+
+    write_private_atomic(&key_path, secret.expose_secret().as_bytes())?;
+    let mut prov_bytes = provider.as_bytes().to_vec();
+    prov_bytes.push(b'\n');
+    write_private_atomic(&prov_path, &prov_bytes)?;
+
+    Ok((provider, key_path, prov_path))
 }
 
 /// Deterministic stat signature (`<canonical>:<mtime_ns>:<size>`) for circuit breaker auto-reset on key change.
@@ -183,5 +325,30 @@ mod tests {
         assert!(!serialized.contains("abcdefghijklmnopqrstuvwxyz"));
         assert!(serialized.contains("[REDACTED_API_KEY]"));
         assert!(serialized.contains("Bearer [REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    fn store_and_inspect_key_writes_0600_without_leaking_secret() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let key_path = tmp.path().join("cfg/api_key");
+        let (prov, kp, pp) = store_key_and_provider(
+            "  sk-or-v1-test-secret-0123456789abcdef  \n".to_string(),
+            None,
+            Some(&key_path),
+        )
+        .unwrap();
+        assert_eq!(prov, "openrouter");
+        assert_eq!(kp, key_path);
+        assert_eq!(fs::read_to_string(&pp).unwrap().trim(), "openrouter");
+        let status = inspect_key_status(Some(&key_path), None);
+        assert!(status.present);
+        assert_eq!(status.provider.as_deref(), Some("openrouter"));
+        #[cfg(unix)]
+        {
+            assert!(status.perms_ok);
+            assert_eq!(status.perms, "600");
+        }
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains("sk-or-v1-test-secret"));
     }
 }

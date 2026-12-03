@@ -1,0 +1,74 @@
+---
+name: memory
+description: >-
+  Code-anchored long-term Memory Sidecar (`jev memory`) for Antigravity, Claude Code, Codex, and
+  Devin. Stores `OWNER_PREFERENCE`, `HIDDEN_INVARIANT`, and `COSTLY_DEAD_END` shards in durable
+  `state.sqlite` (shared across git worktrees), verifies live symbol fingerprints to detect drift,
+  and recalls automatically via `jev locate` and `jev hook`.
+argument-hint: "[remember|distill|recall|list|status|prune|forget|purge|export|import|doctor|upgrade-anchors]"
+allowed-tools:
+  - read
+  - exec
+triggers:
+  - user
+  - model
+---
+
+# `/memory` — Code-Anchored Long-Term Memory Sidecar
+
+`/memory` (`{{JEV_CMD}} memory`) stores durable engineering knowledge across sessions and
+git worktrees in `JEV_DATA_DIR/state.sqlite` without touching repository files.
+
+---
+
+## 1. Strict 3-Kind Write Policy
+
+Only record non-obvious verified facts:
+1. `OWNER_PREFERENCE` — Durable architectural/workflow rules explicitly stated by the user (`--scope repository`, omit `--file`).
+2. `HIDDEN_INVARIANT` — Non-obvious cross-module, schema, or state-machine invariants anchored to `--file` (and `--symbol` when applicable).
+3. `COSTLY_DEAD_END` — Plausible approaches proven to fail or cause regressions, anchored to `--file` (`--symbol`). Pass a Git commit SHA in `--evidence` once committed for `REFERENCE_CONFIRMED`.
+
+Never save temporary progress or speculative guesses.
+
+---
+
+## 2. Core Native Commands (`jev memory`)
+
+```bash
+# Save a verified hidden invariant or dead-end anchored to a symbol
+{{JEV_CMD}} memory remember --compact \
+  --repo . \
+  --kind HIDDEN_INVARIANT \
+  --file "src/core/ledger.rs" \
+  --symbol "check_admission_gate" \
+  --evidence "239d079" \
+  --statement "Stopped tasks retain status='IN_PROGRESS' after delegation close."
+
+# Save a repository-wide owner preference
+{{JEV_CMD}} memory remember --compact \
+  --repo . \
+  --kind OWNER_PREFERENCE \
+  --evidence "user_explicit" \
+  --statement "Keep generated indexes outside tracked repository files."
+
+# Distill verified items when closing an Anchor Capsule
+{{JEV_CMD}} anchor clear --repo . --distill --evidence "<commit_sha>"
+
+# Inspect, query, forget, purge, prune, or check relocations
+{{JEV_CMD}} memory status --repo .
+{{JEV_CMD}} memory list --repo .
+{{JEV_CMD}} memory recall --repo . --file "src/app.py" --symbol "run"
+{{JEV_CMD}} memory forget --repo . --id mem_xxxxxxxxxx
+{{JEV_CMD}} memory purge --repo . --id mem_xxxxxxxxxx [--secure]
+{{JEV_CMD}} memory prune --repo .
+{{JEV_CMD}} memory doctor --repo .
+```
+
+---
+
+## 3. Dual-Channel Recall & Verification Discipline
+
+1. **Channel 1 (`jev locate` Stage 3):** Joins active shards across shortlisted files, 1-hop AST neighbors, and communities (default on; opt out via `--no-memory`).
+2. **Channel 2 (`jev hook`):** `SessionStart` / `PreInvocation` surfaces active `OWNER_PREFERENCE` shards once per compaction epoch; `PostToolUse` surfaces file-anchored shards once per session epoch.
+
+Shards carry `[ANCHOR_UNCHANGED]`, `[CODE_MODIFIED_SINCE_SAVED]`, `[PARTIAL_ANCHOR_REMOVED]`, `[TARGET_REMOVED]`, or `[UNRESOLVED_CONFLICT]`. Always verify live source code before relying on any historical shard. Architecture details: [references/memory-architecture.md](./references/memory-architecture.md).

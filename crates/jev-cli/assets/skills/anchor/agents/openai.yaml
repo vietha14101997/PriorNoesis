@@ -1,0 +1,7 @@
+interface:
+  display_name: "Anchor (Smart Context Compaction)"
+  short_description: "Proactive phase-boundary context anchor & lossless compaction via `jev anchor`"
+  default_prompt: "Use $anchor to save, inspect, or clear a <=550-token 5-slot Anchor Capsule with `jev anchor` at clean phase boundaries."
+
+policy:
+  allow_implicit_invocation: true

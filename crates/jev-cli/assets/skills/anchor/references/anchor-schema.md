@@ -1,0 +1,32 @@
+# `jev anchor` — Schema, Quality Gate & Lifecycle Hooks Reference
+
+Technical reference for `{{JEV_CMD}} anchor` and `{{JEV_CMD}} hook`.
+
+## 1. Five-Slot Anchor Capsule Schema (`<= 2,200` chars / `<= ~550` est. tokens)
+
+| Field | Type | Bounds | Purpose |
+|---|---|---|---|
+| `goal` | `string` | required | Active objective |
+| `user_constraints` | `string[]` | bounded list | Explicit user rules that must survive compaction |
+| `pinned_locations` | `string[]` | verified pre-save | Exact `path:L<line>` symbols & invariants |
+| `dead_ends` | `string[]` | bounded list | Tested/ruled-out approaches + why |
+| `completed_evicted` | `string[]` | `<= 160` chars/item | 1-line completed outcomes |
+| `next_steps` | `string[]` | bounded list | Immediate next actions |
+
+Manual capsules persist in durable `JEV_DATA_DIR/state.sqlite` (`anchor_capsules`, `AUTO_EXPIRE_SECONDS = 18h`). Shadow tracking and adaptive context meters persist in `JEV_CACHE_DIR/cache.sqlite` as best-effort ephemeral session state.
+
+## 2. Native CLI Flags
+
+- `{{JEV_CMD}} anchor save [--input <FILE>] [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>] [--handoff] [--no-jev] [--no-verify-pins] [--force] [--compact]`
+- `{{JEV_CMD}} anchor quick-save [--repo .] --goal <TEXT> [--constraint <TEXT>...] [--pin <TEXT>...] [--dead-end <TEXT>...] [--done <TEXT>...] [--next <TEXT>...] [--handoff] [--audit] [--no-verify-pins] [--force] [--compact]`
+- `{{JEV_CMD}} anchor show [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>] [--json]`
+- `{{JEV_CMD}} anchor status [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>]`
+- `{{JEV_CMD}} anchor clear [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>] [--distill] [--evidence <STR>] [--no-jev]`
+- `{{JEV_CMD}} anchor telemetry [--repo .] [--since-hours 0] [--json]`
+
+## 3. Multi-Host Lifecycle Hook (`{{JEV_CMD}} hook`)
+
+- **Antigravity:** `SessionStart`, `PreInvocation`, `PostToolUse` (`injectSteps`, incremental transcript JSONL scanner, pending queue).
+- **Claude Code:** `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `PreCompact` (`hookSpecificOutput.additionalContext`).
+- **OpenAI Codex:** `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `PreCompact`, `PostCompact` (`5s` compaction dedup).
+- **Devin CLI:** `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `PostCompaction` (`2.5s` stdin hash dedup).

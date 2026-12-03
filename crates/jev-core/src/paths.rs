@@ -1,4 +1,5 @@
 use directories::{BaseDirs, ProjectDirs};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
@@ -302,6 +303,51 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Compute lowercase 64-char SHA-256 hex digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Resolve the active home directory, honoring `HOME` overrides on Unix before OS fallbacks.
+pub fn resolve_home_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(h) = env_path("HOME") {
+            return h;
+        }
+    }
+    BaseDirs::new()
+        .map(|b| b.home_dir().to_path_buf())
+        .or_else(|| env_path("HOME"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Platform default directory for native binary placement (`~/.local/bin` on macOS/Linux).
+pub fn default_bin_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        resolve_home_dir().join(".local").join("bin")
+    }
+    #[cfg(not(unix))]
+    {
+        BaseDirs::new()
+            .map(|b| b.data_local_dir().join("jev-suite").join("bin"))
+            .unwrap_or_else(|| resolve_home_dir().join(".local").join("bin"))
+    }
+}
+
+/// Resolve installation binary directory with precedence:
+/// explicit `--bin-dir` > `JEV_BIN_DIR` > platform default (`~/.local/bin` on macOS/Linux).
+pub fn resolve_bin_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        if let Some(s) = p.to_str() {
+            return expand_tilde(s);
+        }
+        return p.to_path_buf();
+    }
+    env_path("JEV_BIN_DIR").unwrap_or_else(default_bin_dir)
+}
+
 /// Ensure a directory exists with private 0700 permissions on Unix.
 pub fn ensure_private_dir(path: &Path) -> Result<(), PathError> {
     fs::create_dir_all(path).map_err(|source| PathError::CreateDir {
@@ -316,11 +362,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), PathError> {
     Ok(())
 }
 
-/// Atomically write a file in the same parent directory with 0600 permissions on Unix.
-pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathError> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
+fn write_atomic_temp_rename(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), PathError> {
     let pid = std::process::id();
     let tid = format!("{:?}", std::thread::current().id());
     let clean_tid: String = tid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -335,10 +377,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathError> 
         f.write_all(bytes)?;
         f.sync_all()?;
         #[cfg(unix)]
-        {
+        if let Some(m) = mode {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(m))?;
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
@@ -351,6 +395,69 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathError> 
         });
     }
     Ok(())
+}
+
+/// Atomically write a file in the same parent directory with 0600 permissions on Unix.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    write_atomic_temp_rename(path, bytes, Some(0o600))
+}
+
+/// Atomically write a regular file without modifying existing parent directory permissions.
+/// Refuses symlink or directory targets fail-closed and preserves existing Unix file mode when `mode` is `None`.
+pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), PathError> {
+    if let Some(parent) = path.parent() {
+        if let Ok(md) = fs::symlink_metadata(parent) {
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return Err(PathError::AtomicWrite {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unsafe non-directory or symlink parent '{}'", parent.display()),
+                    ),
+                });
+            }
+        }
+        fs::create_dir_all(parent).map_err(|source| PathError::CreateDir {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let mut effective_mode = mode;
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || md.is_dir() {
+                return Err(PathError::AtomicWrite {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to overwrite symlink or directory at '{}'", path.display()),
+                    ),
+                });
+            }
+            #[cfg(unix)]
+            if effective_mode.is_none() {
+                use std::os::unix::fs::PermissionsExt;
+                effective_mode = Some(md.permissions().mode() & 0o777);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if effective_mode.is_none() {
+                effective_mode = Some(0o644);
+            }
+        }
+        Err(source) => {
+            return Err(PathError::AtomicWrite {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    write_atomic_temp_rename(path, bytes, effective_mode)
 }
 
 #[cfg(test)]
@@ -366,6 +473,36 @@ mod tests {
                 let p = ResolvedPaths::resolve(Some(&home));
                 assert!(!p.cache_dir.starts_with(&home));
             }
+        }
+    }
+
+    #[test]
+    fn write_atomic_mode_preserves_parent_and_file_mode_and_rejects_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent = tmp.path().join("host_dir");
+        fs::create_dir_all(&parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let target = parent.join("cfg.json");
+        write_atomic_mode(&target, b"{\"a\":1}\n", Some(0o640)).unwrap();
+        write_atomic_mode(&target, b"{\"a\":2}\n", None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"a\":2}\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&parent).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+
+            let outside = tmp.path().join("outside.txt");
+            fs::write(&outside, b"keep").unwrap();
+            let link = parent.join("link.json");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(write_atomic_mode(&link, b"bad", Some(0o644)).is_err());
+            assert_eq!(fs::read(&outside).unwrap(), b"keep");
         }
     }
 }

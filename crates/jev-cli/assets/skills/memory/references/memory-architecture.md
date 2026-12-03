@@ -1,0 +1,18 @@
+# `jev memory` — Storage, Fingerprinting & Lifecycle Reference
+
+Technical reference for `{{JEV_CMD}} memory`.
+
+## 1. Durable Storage (`JEV_DATA_DIR/state.sqlite`)
+
+- **Isolation:** Memory shards (`memory_shards`), anchors (`memory_anchors`), links (`memory_links`), and revision counters (`memory_store_revisions`) reside in durable SQLite WAL storage (`PRAGMA synchronous = FULL`) keyed by git common dir (shared across linked worktrees) or canonical directory fallback.
+- **Cache-wipe safe:** Deleting `JEV_CACHE_DIR` never removes Memory shards or manual Anchor capsules.
+
+## 2. AST-v2 Fingerprinting & Anchor States
+
+- Native `UnifiedSymbolResolver` verifies structural `ast-v2` fingerprints across supported languages without Python runtime dependency (`VERIFICATION_UNAVAILABLE` on parse `ERROR`/`MISSING` subtrees).
+- Multi-anchor shards with partial deletion return `PARTIAL_ANCHOR_REMOVED`; complete loss returns `TARGET_REMOVED`; active conflicts preserve `[UNRESOLVED_CONFLICT]`.
+- `jev memory doctor --repo .` scans for `RELOCATION_CANDIDATE` targets on demand (never on the hook hot path).
+
+## 3. Native CLI Reference
+
+- `remember`, `distill`, `recall`, `list`, `status`, `forget`, `purge [--secure]`, `prune`, `export`, `import`, `doctor`, `upgrade-anchors [--allow-python-bridge]`

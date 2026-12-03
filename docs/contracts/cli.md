@@ -13,7 +13,7 @@
 | `python3 memory.py remember\|distill\|recall\|list\|status\|forget\|prune\|export\|import` | `jev memory ...` + `purge [--secure]` + `doctor` | `doctor` chạy relocation candidate check |
 | `python3 jev_client.py verify\|lint\|decide\|batch\|policy` | `jev verify\|lint\|decide\|batch\|policy` | `lint` chạy trên cả `jev-offline` |
 | *(Mới)* | `jev index build\|update\|status\|inspect` | Quản trị `jev-graph` & generation snapshots |
-| *(Mới)* | `jev doctor`, `jev migrate`, `jev benchmark`, `jev install\|uninstall` | Chẩn đoán, nâng cấp, benchmark, cài đặt |
+| *(Mới)* | `jev doctor`, `jev migrate`, `jev benchmark`, `jev install\|uninstall`, `jev key status\|set` | Chẩn đoán, nâng cấp, benchmark, cài đặt native (P4-I1), quản lý API key cục bộ |
 
 ## 2. Global Flags & Exit Codes
 
@@ -22,6 +22,10 @@
 - `--compact`: Xuất tóm tắt 1 dòng cho agent (vẫn giữ nguyên `REFUSAL`, confidence, audit failure, `UNRESOLVED_CONFLICT`).
 - **7 Exit Codes:** `0` (`OK`), `2` (`KEY_MISSING`), `10` (`KEY_UNAVAILABLE`), `11` (`RATE_LIMITED`), `12` (`BAD_REQUEST`), `13` (`TRANSIENT_ERROR`), `14` (`POLICY_BLOCKED`).
 
-## 3. Thin Python Shims (`shims/`)
+## 3. Native Install, Uninstall & Key Subcommands (P4-I1)
 
-Trong giai đoạn chuyển tiếp, `shims/{locate,anchor,memory,jev_client}.py` chỉ gọi `os.execvp("jev", ...)` để giữ tương thích cho workflow cũ.
+- `jev install (--global | --project <DIR>) [--bin-dir <DIR>] [--no-copy-bin] [--dry-run] [--json]`
+- `jev uninstall (--global | --project <DIR>) [--dry-run] [--json]`
+- `jev key status [--json]` (offline-only, không chạm mạng, không in secret)
+- `jev key set --stdin [--provider openrouter|typesafe] [--json]` (đọc key qua stdin, ghi `0600` không sửa `policy.json`)
+- Chi tiết kiến trúc sở hữu, phát hiện xung đột Python v1, và bảo toàn Graphify xem tại [installer.md](./installer.md).

@@ -1,0 +1,35 @@
+---
+trigger: always_on
+description: Always-on adaptive codebase search routing (SKIP/DIRECT/LOCATE/EXPAND), selective semantic judgment (/jev), and phase-boundary anchoring (/anchor + /memory).
+---
+
+## 1. Adaptive Codebase Search Routing (`SKIP` / `DIRECT` / `LOCATE` / `EXPAND`)
+
+Choose the right tool for the task; **do not require `jev locate` for every task**:
+
+- **`SKIP`:** Current context is sufficient (the needed behavior/constraints are already read or deterministically settled). Do not invoke search or `locate`.
+- **`DIRECT`:** An exact file path, symbol name, literal error/log string, config/env key, or route literal is known, OR an exhaustive occurrence search across the repository is required. Use direct `grep` / `glob` / `read`.
+- **`LOCATE`:** Structural discovery or semantic navigation across modules/callers/impact would materially improve the next action (or initial direct lookup failed/returned ambiguous noise). Run:
+  ```bash
+  {{JEV_CMD}} locate --repo . --goal "<observable behavior>" --terms "<seed1,seed2,...>"
+  ```
+  (Default `--detail compact` preserves Primary Files + Memory Advisories + `result_id`; pass `--detail impact` when planning edits, or `--no-jev` / `--offline` when offline or key-unavailable.)
+- **`EXPAND`:** Additional local context is necessary *after* `locate` returned a `result_id`. Run:
+  ```bash
+  {{JEV_CMD}} locate expand <result_id> --repo . --section impact
+  ```
+  (`--section` accepts `impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full`.)
+- **Verify Live Source:** Read sufficient current source and surrounding dependencies before making an edit; never edit blindly from excerpts alone.
+
+## 2. Selective Semantic Judgment (`/jev`)
+
+- **When to Consider:** Bulk semantic triage, or interactive decision-changing uncertainty (ranking genuinely competing probes, verified/provisionally plausible mechanisms, or targeted single-mechanism hazards/preconditions) **before** resolving that uncertainty—only when a plausible response would materially change your next probe, verification, or decision.
+- **When to Skip & Safety:** Skip deterministic checks, open-ended `EXPLORE`, or post-hoc confirmation (`SKIPPED_NO_DECISION_VALUE`). Load `{{SKILL_ROOT}}/jev/SKILL.md` for craft, check `{{JEV_CMD}} policy show` and `{{JEV_CMD}} key status` (never read `~/.config/jev/api_key`), confirm outbound authorization for proprietary context, and lint offline first via `{{JEV_CMD}} lint --input <file> --strict`.
+
+## 3. Plan-Bound Context Anchoring & Memory (`/anchor` + `/memory`)
+
+- **Context Firewall:** Redirect verbose multi-thousand-line test/build logs to `/tmp/*.log` and inspect summaries + failing tracebacks.
+- **Zero-Friction Checkpoint (`quick-save`):** `{{JEV_CMD}} anchor` writes outside the repository (`JEV_DATA_DIR/state.sqlite`, ephemeral meter/shadow in `JEV_CACHE_DIR/cache.sqlite`). Run `{{JEV_CMD}} anchor quick-save --compact --repo . --goal "<objective>" --pin "<file:L# — invariant>" --next "<next step>"` at phase transitions, after `git commit`/`merge`, or when `[Anchor Meter]` fires.
+- **Write Gate & Honest Recall (`/memory`):** When a milestone/commit uncovers a verified non-obvious `HIDDEN_INVARIANT`, `COSTLY_DEAD_END`, or `OWNER_PREFERENCE`, record 1–2 shards via `{{JEV_CMD}} memory remember --compact ...` or `{{JEV_CMD}} anchor clear --distill --evidence <sha>`. Always verify live source before relying on recalled shards, and check telemetry via `{{JEV_CMD}} anchor telemetry`.
+
+<!-- jev-suite-managed -->
