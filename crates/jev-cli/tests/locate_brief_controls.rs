@@ -348,6 +348,7 @@ fn brief_path_only_shortlist_parity_and_no_range_leakage_even_with_docstrings() 
         "cache_persisted",
         "detail",
         "status",
+        "retrieval_qualifications",
         "warnings",
         "candidates",
         "impact_counts",
@@ -394,6 +395,28 @@ fn brief_path_only_shortlist_parity_and_no_range_leakage_even_with_docstrings() 
         .iter()
         .any(|w| w.as_str().unwrap_or("").starts_with("PARTIAL_PARSE_OR_TOPOLOGY:")));
 
+    assert_eq!(
+        bv["retrieval_qualifications"]["vocabulary_scope"],
+        "indexed_path_symbol_and_bounded_stored_docstrings"
+    );
+    assert_eq!(
+        bv["retrieval_qualifications"]["exhaustive_repository_source_search"],
+        false
+    );
+    assert_eq!(bv["retrieval_qualifications"]["optional_metadata_unavailable"], true);
+    assert_eq!(bv["status"]["optional_metadata_trimmed"], false);
+    assert!(bv["retrieval_qualifications"]["unsupported_capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("unresolved_items")));
+    assert_eq!(
+        bv["retrieval_qualifications"]["empty_is_not_proof_of_source_absence"],
+        false
+    );
+    assert_eq!(bv["impact_counts"]["max_hops"], 1);
+    assert_eq!(bv["impact_counts"]["empty_is_not_proof_of_source_absence"], true);
+
     let brief_text_out = env.run(&[
         "locate",
         "--repo",
@@ -415,6 +438,66 @@ fn brief_path_only_shortlist_parity_and_no_range_leakage_even_with_docstrings() 
     assert!(txt.contains("range_mode=path_only_v1"));
     assert!(txt.contains("range=none"));
     assert!(txt.contains("expand: available=true retention_seconds=86400 "));
+    let rq_line = txt
+        .lines()
+        .find(|l| l.starts_with("  retrieval_qualifications: "))
+        .expect("missing retrieval_qualifications line in Brief text");
+    assert!(rq_line.contains("vocabulary_scope=indexed_path_symbol_and_bounded_stored_docstrings"));
+    assert!(rq_line.contains("exhaustive_source_search=false"));
+    assert!(rq_line.contains("optional_metadata_unavailable=true"));
+    assert!(rq_line.contains("\"unresolved_items\""));
+    assert!(rq_line.contains("empty_not_proof_of_source_absence=false"));
+    assert!(txt
+        .lines()
+        .find(|l| l.starts_with("  status: "))
+        .unwrap()
+        .contains("metadata_trimmed=false"));
+    let ic_line = txt
+        .lines()
+        .find(|l| l.starts_with("  impact_counts: "))
+        .unwrap();
+    assert!(ic_line.contains("max_hops=1"));
+    assert!(ic_line.contains("empty_not_proof_of_absence=true"));
+
+    // Empty retrieval query preserves non-exhaustive + empty_is_not_proof_of_source_absence in JSON and Text
+    for extra in [&["--json"][..], &[][..]] {
+        let mut argv = vec![
+            "locate",
+            "--repo",
+            &repo_s,
+            "--goal",
+            "qqqzxxyyzz_absent_qvzx",
+            "--terms",
+            "qqqzxxyyzz_absent_qvzx",
+            "--detail",
+            "brief",
+            "--no-jev",
+        ];
+        argv.extend_from_slice(extra);
+        let empty_out = env.run(&argv);
+        assert!(empty_out.status.success());
+        if extra.is_empty() {
+            let etxt = String::from_utf8_lossy(&empty_out.stdout);
+            assert!(etxt.lines().next().unwrap().contains("candidates=0"));
+            let erq = etxt
+                .lines()
+                .find(|l| l.starts_with("  retrieval_qualifications: "))
+                .unwrap();
+            assert!(erq.contains("exhaustive_source_search=false"));
+            assert!(erq.contains("empty_not_proof_of_source_absence=true"));
+        } else {
+            let ej: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+            assert_eq!(ej["candidates"], json!([]));
+            assert_eq!(
+                ej["retrieval_qualifications"]["exhaustive_repository_source_search"],
+                false
+            );
+            assert_eq!(
+                ej["retrieval_qualifications"]["empty_is_not_proof_of_source_absence"],
+                true
+            );
+        }
+    }
 }
 
 #[test]
@@ -850,7 +933,7 @@ fn brief_memory_projection_preserves_qualifications_expand_parity_nomemory_and_b
     assert_eq!(cnt_bp, 0);
     drop(cdb);
 
-    // 4. Intact text delivery preserves complete advisory fields & commits 2 receipts
+    // 4. Intact text delivery preserves complete advisory fields & commits exact per-shard receipts
     let text_out = env.run(&[
         "locate",
         "--repo",
@@ -869,8 +952,54 @@ fn brief_memory_projection_preserves_qualifications_expand_parity_nomemory_and_b
     ]);
     assert!(text_out.status.success());
     let text_s = String::from_utf8_lossy(&text_out.stdout);
-    assert!(text_s.contains(&id1) && text_s.contains(&id2));
-    assert!(text_s.contains("memory_advisory: {"));
+    let text_brief_id = text_s
+        .lines()
+        .next()
+        .and_then(|hdr| hdr.split(" | ").find_map(|p| p.strip_prefix("id=")))
+        .expect("missing Brief text result_id")
+        .to_string();
+    let text_advs: Vec<Value> = text_s
+        .lines()
+        .filter_map(|l| l.strip_prefix("  memory_advisory: "))
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .collect();
+    assert_eq!(text_advs.len(), 2);
+    let text_delivered_ids: BTreeSet<String> = text_advs
+        .iter()
+        .map(|a| a["shard_id"].as_str().unwrap().to_string())
+        .collect();
+    let expected_seeded_ids: BTreeSet<String> = [id1.clone(), id2.clone()].into_iter().collect();
+    assert_eq!(text_delivered_ids, expected_seeded_ids);
+    for a in &text_advs {
+        assert_eq!(a["store_key"].as_str().unwrap(), store_key);
+        assert_eq!(a["validation"]["binding_authority_granted"], false);
+        assert_eq!(a["validation"]["may_override_graph"], false);
+    }
+
+    let text_exp_full = env.run(&[
+        "locate",
+        "expand",
+        &text_brief_id,
+        "--repo",
+        &repo_s,
+        "--section",
+        "full",
+        "--json",
+    ]);
+    assert!(text_exp_full.status.success());
+    let text_full_v: Value = serde_json::from_slice(&text_exp_full.stdout).unwrap();
+    let mut text_expected_refs = std::collections::BTreeMap::new();
+    for dr in text_full_v["data"]["delivery_refs"].as_array().unwrap() {
+        text_expected_refs.insert(
+            dr["id"].as_str().unwrap().to_string(),
+            dr["state_sig"].as_str().unwrap().to_string(),
+        );
+    }
+    assert_eq!(
+        text_expected_refs.keys().cloned().collect::<BTreeSet<_>>(),
+        expected_seeded_ids
+    );
+
     let scope_txt = DeliveryScope {
         platform: Platform::parse_lossy("codex"),
         store_key,
@@ -881,15 +1010,21 @@ fn brief_memory_projection_preserves_qualifications_expand_parity_nomemory_and_b
         .storage
         .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
         .unwrap();
-    let cnt_txt: i64 = cdb
+    let mut stmt = cdb
         .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND channel = 'locate'",
-            params![&scope_txt],
-            |r| r.get(0),
-        )
+        .prepare("SELECT shard_id, state_sig FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND channel = 'locate'")
         .unwrap();
-    assert_eq!(cnt_txt, 2);
+    let mut actual_txt_receipts = std::collections::BTreeMap::new();
+    let rows = stmt
+        .query_map(params![&scope_txt], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .unwrap();
+    for row in rows {
+        let (sid, sig) = row.unwrap();
+        actual_txt_receipts.insert(sid, sig);
+    }
+    assert_eq!(actual_txt_receipts, text_expected_refs);
 }
 
 #[test]
@@ -969,6 +1104,10 @@ fn brief_docs_and_embedded_skill_consistency() {
     for doc in [&skill_md, &arch_md, &locate_contract, &cli_contract, &blueprint] {
         assert!(doc.contains("--detail brief") || doc.contains("brief|compact|impact|full"));
     }
+    assert!(skill_md.contains("--detail brief --json"));
+    assert!(skill_md.contains("larger than `--detail compact` text") || skill_md.contains("larger than Compact text"));
+    assert!(arch_md.contains("--detail brief --json"));
+    assert!(arch_md.contains("larger than `--detail compact` text") || arch_md.contains("larger than Compact text"));
     assert!(skill_md.contains("default `compact`") || skill_md.contains("--detail compact"));
     assert!(skill_md.contains("SKIP") && skill_md.contains("DIRECT") && skill_md.contains("LOCATE") && skill_md.contains("EXPAND"));
     assert!(locate_contract.contains("path-only"));

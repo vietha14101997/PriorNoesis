@@ -5,7 +5,8 @@ use jev_core::paths::{
 };
 use jev_core::{framed_blake3_hex, now_unix_secs, ExitCode};
 use jev_graph::{
-    CommunityPeerStatus, GraphPublisher, ImpactCompletenessStatus, PublishError, PublishOptions,
+    CommunityPeerStatus, DocstringScanStatus, GraphPublisher, ImpactCompletenessStatus,
+    PublishError, PublishOptions,
 };
 use jev_locate::{
     analyze_l4_verified, build_shortlist_verified_sealed, check_locate_result_applicability,
@@ -14,8 +15,9 @@ use jev_locate::{
     HarvestBudgets, HarvestL3Policy, HarvestRequest, IncompatibleReason, JudgmentPolicy,
     JudgmentStatus, L4Policy, L4Request, L4Result, LocateResultIdentityInputs,
     LocateResultOptionsBinding, MemoryContextDiagnostics, RankPolicy, RetrievalSummaryStatus,
-    ShortlistCandidate, ShortlistPolicy, SourceApplicabilitySnapshot, Stage0Session,
-    StoredApplicabilityBinding, UnavailableReason, ValidatedMemoryAdvisory, HARD_MAX_SHORTLIST,
+    RetrievalVocabularyScope, ShortlistCandidate, ShortlistPolicy, SourceApplicabilitySnapshot,
+    Stage0Session, StoredApplicabilityBinding, UnavailableReason, ValidatedMemoryAdvisory,
+    HARD_MAX_SHORTLIST,
 };
 #[cfg(feature = "online")]
 use jev_locate::{JudgmentConfig, ProductionLocateJevAdapter, HARD_MAX_JUDGE_CANDIDATES};
@@ -220,6 +222,21 @@ struct BriefStatus {
 }
 
 #[derive(Debug, Clone)]
+struct BriefRetrievalQualifications {
+    vocabulary_scope: RetrievalVocabularyScope,
+    exhaustive_repository_source_search: bool,
+    capability_unavailable: bool,
+    optional_metadata_unavailable: bool,
+    unsupported_capabilities: Vec<&'static str>,
+    docstring_scan_status: DocstringScanStatus,
+    scope_filter_applied_post_fetch: bool,
+    partition_floor_reduced_by_pinned_precedence: bool,
+    empty_is_not_proof_of_absence: bool,
+    empty_is_not_proof_of_source_absence: bool,
+    empty_is_not_proof_of_indexed_absence: bool,
+}
+
+#[derive(Debug, Clone)]
 struct BriefCandidate {
     index: usize,
     rel_path: String,
@@ -233,6 +250,7 @@ struct BriefCandidate {
 #[derive(Debug, Clone)]
 struct BriefImpactCounts {
     observed_only: bool,
+    max_hops: usize,
     seeds: usize,
     callers: usize,
     deps: usize,
@@ -273,6 +291,7 @@ struct BriefProjection {
     cache_persisted: bool,
     detail: &'static str,
     status: BriefStatus,
+    retrieval_qualifications: BriefRetrievalQualifications,
     warnings: Vec<String>,
     candidates: Vec<BriefCandidate>,
     impact_counts: BriefImpactCounts,
@@ -602,10 +621,25 @@ fn build_brief_projection(
             memory_status: mem_status_str,
             range_mode: "path_only_v1",
         },
+        retrieval_qualifications: BriefRetrievalQualifications {
+            vocabulary_scope: comp.vocabulary_scope,
+            exhaustive_repository_source_search: comp.exhaustive_repository_source_search,
+            capability_unavailable: comp.capability_unavailable,
+            optional_metadata_unavailable: comp.optional_metadata_unavailable,
+            unsupported_capabilities: comp.unsupported_capabilities.clone(),
+            docstring_scan_status: comp.docstring_coverage.status,
+            scope_filter_applied_post_fetch: comp.scope_filter_applied_post_fetch,
+            partition_floor_reduced_by_pinned_precedence: comp
+                .partition_floor_reduced_by_pinned_precedence,
+            empty_is_not_proof_of_absence: comp.empty_is_not_proof_of_absence,
+            empty_is_not_proof_of_source_absence: comp.empty_is_not_proof_of_source_absence,
+            empty_is_not_proof_of_indexed_absence: comp.empty_is_not_proof_of_indexed_absence,
+        },
         warnings,
         candidates,
         impact_counts: BriefImpactCounts {
             observed_only: true,
+            max_hops: l4_res.impact.diagnostics.recursive_traversal_hops_max,
             seeds: l4_res.impact.seeds.len(),
             callers: l4_res.impact.incoming_relations.len(),
             deps: l4_res.impact.outgoing_relations.len(),
@@ -687,10 +721,24 @@ impl BriefProjection {
                 "memory_status": self.status.memory_status,
                 "range_mode": self.status.range_mode,
             },
+            "retrieval_qualifications": {
+                "vocabulary_scope": self.retrieval_qualifications.vocabulary_scope,
+                "exhaustive_repository_source_search": self.retrieval_qualifications.exhaustive_repository_source_search,
+                "capability_unavailable": self.retrieval_qualifications.capability_unavailable,
+                "optional_metadata_unavailable": self.retrieval_qualifications.optional_metadata_unavailable,
+                "unsupported_capabilities": self.retrieval_qualifications.unsupported_capabilities,
+                "docstring_scan_status": self.retrieval_qualifications.docstring_scan_status,
+                "scope_filter_applied_post_fetch": self.retrieval_qualifications.scope_filter_applied_post_fetch,
+                "partition_floor_reduced_by_pinned_precedence": self.retrieval_qualifications.partition_floor_reduced_by_pinned_precedence,
+                "empty_is_not_proof_of_absence": self.retrieval_qualifications.empty_is_not_proof_of_absence,
+                "empty_is_not_proof_of_source_absence": self.retrieval_qualifications.empty_is_not_proof_of_source_absence,
+                "empty_is_not_proof_of_indexed_absence": self.retrieval_qualifications.empty_is_not_proof_of_indexed_absence,
+            },
             "warnings": self.warnings,
             "candidates": candidates_json,
             "impact_counts": {
                 "observed_only": self.impact_counts.observed_only,
+                "max_hops": self.impact_counts.max_hops,
                 "seeds": self.impact_counts.seeds,
                 "callers": self.impact_counts.callers,
                 "deps": self.impact_counts.deps,
@@ -760,6 +808,31 @@ fn render_brief_text(proj: &BriefProjection) -> String {
         proj.status.range_mode,
     ));
 
+    let vocab_s = serde_json::to_value(proj.retrieval_qualifications.vocabulary_scope)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", proj.retrieval_qualifications.vocabulary_scope));
+    let doc_scan_s = serde_json::to_value(proj.retrieval_qualifications.docstring_scan_status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", proj.retrieval_qualifications.docstring_scan_status));
+    let unsup_s = serde_json::to_string(&proj.retrieval_qualifications.unsupported_capabilities)
+        .unwrap_or_else(|_| "[]".to_string());
+    lines.push(format!(
+        "  retrieval_qualifications: vocabulary_scope={} exhaustive_source_search={} capability_unavailable={} optional_metadata_unavailable={} unsupported_capabilities={} docstring_scan={} post_fetch_scope_filter={} partition_floor_reduced={} empty_not_proof_of_absence={} empty_not_proof_of_source_absence={} empty_not_proof_of_indexed_absence={}",
+        vocab_s,
+        proj.retrieval_qualifications.exhaustive_repository_source_search,
+        proj.retrieval_qualifications.capability_unavailable,
+        proj.retrieval_qualifications.optional_metadata_unavailable,
+        unsup_s,
+        doc_scan_s,
+        proj.retrieval_qualifications.scope_filter_applied_post_fetch,
+        proj.retrieval_qualifications.partition_floor_reduced_by_pinned_precedence,
+        proj.retrieval_qualifications.empty_is_not_proof_of_absence,
+        proj.retrieval_qualifications.empty_is_not_proof_of_source_absence,
+        proj.retrieval_qualifications.empty_is_not_proof_of_indexed_absence,
+    ));
+
     for w in &proj.warnings {
         lines.push(format!(
             "  warning: {}",
@@ -804,8 +877,9 @@ fn render_brief_text(proj: &BriefProjection) -> String {
         .unwrap_or_else(|| format!("{:?}", proj.impact_counts.completeness_status));
 
     lines.push(format!(
-        "  impact_counts: observed_only={} seeds={} callers={} deps={} tests={} peers={} peer_status={} completeness={} truncated={} unresolved_incoming_possible={} empty_not_proof_of_absence={}",
+        "  impact_counts: observed_only={} max_hops={} seeds={} callers={} deps={} tests={} peers={} peer_status={} completeness={} truncated={} unresolved_incoming_possible={} empty_not_proof_of_absence={}",
         proj.impact_counts.observed_only,
+        proj.impact_counts.max_hops,
         proj.impact_counts.seeds,
         proj.impact_counts.callers,
         proj.impact_counts.deps,
@@ -2589,6 +2663,162 @@ mod tests {
     }
 
     #[test]
+    fn brief_retrieval_qualifications_distinguish_unavailable_trimmed_and_absence_semantics() {
+        use jev_graph::DocstringScanStatus;
+        use jev_locate::RetrievalVocabularyScope;
+
+        // Case 1: Unavailable optional capability + limited vocabulary + non-exhaustive + empty retrieval disclaimers (not trimmed)
+        let mut l4_unavail = test_brief_l4_fixture();
+        l4_unavail.shortlist.completeness.vocabulary_scope =
+            RetrievalVocabularyScope::IndexedPathAndSymbolTokensOnly;
+        l4_unavail.shortlist.completeness.exhaustive_repository_source_search = false;
+        l4_unavail.shortlist.completeness.core_capability_unavailable = false;
+        l4_unavail.shortlist.completeness.capability_unavailable = true;
+        l4_unavail.shortlist.completeness.optional_metadata_unavailable = true;
+        l4_unavail.shortlist.completeness.unsupported_capabilities =
+            vec!["unresolved_items", "stored_docstring_discovery"];
+        l4_unavail.shortlist.completeness.docstring_coverage.status =
+            DocstringScanStatus::UnsupportedCapability;
+        l4_unavail.shortlist.completeness.scope_filter_applied_post_fetch = true;
+        l4_unavail
+            .shortlist
+            .completeness
+            .partition_floor_reduced_by_pinned_precedence = true;
+        l4_unavail.shortlist.completeness.empty_is_not_proof_of_absence = true;
+        l4_unavail
+            .shortlist
+            .completeness
+            .empty_is_not_proof_of_source_absence = true;
+        l4_unavail
+            .shortlist
+            .completeness
+            .empty_is_not_proof_of_indexed_absence = true;
+        l4_unavail.shortlist.diagnostics.optional_metadata_trimmed = false;
+        l4_unavail.impact.diagnostics.empty_is_not_proof_of_source_absence = false;
+
+        let rid1 = format!("loc_{}", "f".repeat(64));
+        let proj1 = build_brief_projection(
+            Path::new("."),
+            &rid1,
+            true,
+            2_000_000_000.0,
+            FreshnessStateKind::UsableFresh,
+            false,
+            &[],
+            &l4_unavail,
+        );
+        let jv1 = proj1.to_json_value();
+        let txt1 = render_brief_text(&proj1);
+
+        assert_eq!(jv1["status"]["optional_metadata_trimmed"], false);
+        assert_eq!(jv1["status"]["core_capability_unavailable"], false);
+        assert_eq!(
+            jv1["retrieval_qualifications"]["vocabulary_scope"],
+            "indexed_path_and_symbol_tokens_only"
+        );
+        assert_eq!(
+            jv1["retrieval_qualifications"]["exhaustive_repository_source_search"],
+            false
+        );
+        assert_eq!(jv1["retrieval_qualifications"]["capability_unavailable"], true);
+        assert_eq!(jv1["retrieval_qualifications"]["optional_metadata_unavailable"], true);
+        assert_eq!(
+            jv1["retrieval_qualifications"]["unsupported_capabilities"],
+            json!(["unresolved_items", "stored_docstring_discovery"])
+        );
+        assert_eq!(
+            jv1["retrieval_qualifications"]["docstring_scan_status"],
+            "unsupported_capability"
+        );
+        assert_eq!(jv1["retrieval_qualifications"]["scope_filter_applied_post_fetch"], true);
+        assert_eq!(
+            jv1["retrieval_qualifications"]["partition_floor_reduced_by_pinned_precedence"],
+            true
+        );
+        assert_eq!(jv1["retrieval_qualifications"]["empty_is_not_proof_of_absence"], true);
+        assert_eq!(
+            jv1["retrieval_qualifications"]["empty_is_not_proof_of_source_absence"],
+            true
+        );
+        assert_eq!(
+            jv1["retrieval_qualifications"]["empty_is_not_proof_of_indexed_absence"],
+            true
+        );
+        assert_eq!(jv1["impact_counts"]["max_hops"], 1);
+        assert_eq!(jv1["impact_counts"]["empty_is_not_proof_of_source_absence"], false);
+
+        let rq_line1 = txt1
+            .lines()
+            .find(|l| l.starts_with("  retrieval_qualifications: "))
+            .expect("missing retrieval_qualifications line");
+        assert!(rq_line1.contains("vocabulary_scope=indexed_path_and_symbol_tokens_only"));
+        assert!(rq_line1.contains("exhaustive_source_search=false"));
+        assert!(rq_line1.contains("capability_unavailable=true"));
+        assert!(rq_line1.contains("optional_metadata_unavailable=true"));
+        assert!(
+            rq_line1.contains("unsupported_capabilities=[\"unresolved_items\",\"stored_docstring_discovery\"]")
+        );
+        assert!(rq_line1.contains("docstring_scan=unsupported_capability"));
+        assert!(rq_line1.contains("post_fetch_scope_filter=true"));
+        assert!(rq_line1.contains("partition_floor_reduced=true"));
+        assert!(rq_line1.contains("empty_not_proof_of_absence=true"));
+        assert!(rq_line1.contains("empty_not_proof_of_source_absence=true"));
+        assert!(rq_line1.contains("empty_not_proof_of_indexed_absence=true"));
+        let st_line1 = txt1.lines().find(|l| l.starts_with("  status: ")).unwrap();
+        assert!(st_line1.contains("metadata_trimmed=false"));
+        let ic_line1 = txt1.lines().find(|l| l.starts_with("  impact_counts: ")).unwrap();
+        assert!(ic_line1.contains("max_hops=1"));
+        assert!(ic_line1.contains("empty_not_proof_of_absence=false"));
+
+        // Case 2: Budget-trimmed optional metadata (not capability-unavailable); retrieval non-empty vs impact absence true
+        let mut l4_trim = test_brief_l4_fixture();
+        l4_trim.shortlist.completeness.optional_metadata_unavailable = false;
+        l4_trim.shortlist.completeness.unsupported_capabilities = Vec::new();
+        l4_trim.shortlist.completeness.capability_unavailable = false;
+        l4_trim.shortlist.diagnostics.optional_metadata_trimmed = true;
+        l4_trim.shortlist.completeness.empty_is_not_proof_of_absence = false;
+        l4_trim.shortlist.completeness.empty_is_not_proof_of_source_absence = false;
+        l4_trim.shortlist.completeness.empty_is_not_proof_of_indexed_absence = false;
+        l4_trim.impact.diagnostics.empty_is_not_proof_of_source_absence = true;
+
+        let rid2 = format!("loc_{}", "1".repeat(64));
+        let proj2 = build_brief_projection(
+            Path::new("."),
+            &rid2,
+            true,
+            2_000_000_000.0,
+            FreshnessStateKind::UsableFresh,
+            false,
+            &[],
+            &l4_trim,
+        );
+        let jv2 = proj2.to_json_value();
+        let txt2 = render_brief_text(&proj2);
+
+        assert_eq!(jv2["status"]["optional_metadata_trimmed"], true);
+        assert_eq!(jv2["retrieval_qualifications"]["optional_metadata_unavailable"], false);
+        assert_eq!(jv2["retrieval_qualifications"]["unsupported_capabilities"], json!([]));
+        assert_eq!(jv2["retrieval_qualifications"]["empty_is_not_proof_of_source_absence"], false);
+        assert_eq!(jv2["impact_counts"]["empty_is_not_proof_of_source_absence"], true);
+        assert!(jv2["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").starts_with("OPTIONAL_METADATA_TRIMMED:")));
+        let rq_line2 = txt2
+            .lines()
+            .find(|l| l.starts_with("  retrieval_qualifications: "))
+            .unwrap();
+        assert!(rq_line2.contains("optional_metadata_unavailable=false"));
+        assert!(rq_line2.contains("empty_not_proof_of_source_absence=false"));
+        let st_line2 = txt2.lines().find(|l| l.starts_with("  status: ")).unwrap();
+        assert!(st_line2.contains("metadata_trimmed=true"));
+        assert!(txt2.contains("OPTIONAL_METADATA_TRIMMED:"));
+        let ic_line2 = txt2.lines().find(|l| l.starts_with("  impact_counts: ")).unwrap();
+        assert!(ic_line2.contains("empty_not_proof_of_absence=true"));
+    }
+
+    #[test]
     fn brief_memory_projection_preserves_operative_fields_and_omits_forensic_hashes() {
         let l4 = test_brief_l4_fixture();
         let refs = build_delivery_refs(&l4.memory.advisories);
@@ -2609,27 +2839,135 @@ mod tests {
 
         assert_eq!(jv["memory"]["enabled"], true);
         assert_eq!(jv["memory"]["advisory_count"], refs.len());
-        assert_eq!(jv["memory"]["advisories"][0]["shard_id"], refs[0].id);
-        assert_eq!(jv["memory"]["advisories"][0]["store_key"], refs[0].store_key);
-        assert_eq!(jv["memory"]["advisories"][0]["statement"], l4.memory.advisories[0].statement);
-        assert_eq!(jv["memory"]["advisories"][0]["evidence_meta_json"], "{\"commit\":\"abcdef123456\"}");
-        assert_eq!(jv["memory"]["advisories"][0]["anchors"][0]["anchor_id"], "anc_1");
-        assert_eq!(
-            jv["memory"]["advisories"][0]["validation"]["anchor_state"],
-            "CODE_MODIFIED_SINCE_SAVED"
-        );
-        assert_eq!(
-            jv["memory"]["advisories"][0]["conflict_partners"][0]["partner_id"],
-            "mem_conflict_9"
-        );
-        assert_eq!(jv["memory"]["advisories"][0]["links"][0]["link_type"], "corroborates");
+        let expected_adv = &jv["memory"]["advisories"][0];
+        let txt_adv_line = txt
+            .lines()
+            .find_map(|l| l.strip_prefix("  memory_advisory: "))
+            .expect("missing memory_advisory line in Brief text");
+        let parsed_txt_adv: Value = serde_json::from_str(txt_adv_line).unwrap();
+
+        // Independently verify all operative fields against fixture constants in BOTH JSON and Text
+        for (mode, adv) in [("JSON", expected_adv), ("Text", &parsed_txt_adv)] {
+            assert_eq!(adv["shard_id"], "mem_test_1", "{mode}");
+            assert_eq!(adv["store_key"], "store_k_test", "{mode}");
+            assert_eq!(
+                adv["statement"],
+                "Keep retry backoff bounded | check \"line\" \nnextline",
+                "{mode}"
+            );
+            assert_eq!(adv["evidence_raw"], "commit:abcdef123456", "{mode}");
+            assert_eq!(adv["evidence_meta_json"], "{\"commit\":\"abcdef123456\"}", "{mode}");
+            assert_eq!(adv["anchors"][0]["anchor_id"], "anc_1", "{mode}");
+            assert_eq!(
+                adv["conflict_partners"],
+                json!([{
+                    "partner_id": "mem_conflict_9",
+                    "kind_raw": "COSTLY_DEAD_END",
+                    "trust_raw": "TENTATIVE",
+                    "status_raw": "active",
+                    "statement": "Conflicting assumption"
+                }]),
+                "{mode}"
+            );
+            assert_eq!(
+                adv["links"],
+                json!([{
+                    "src_shard_id": "mem_test_1",
+                    "dst_shard_id": "mem_test_2",
+                    "link_type": "corroborates"
+                }]),
+                "{mode}"
+            );
+            assert_eq!(adv["validation"]["store_access"], "available", "{mode}");
+            assert_eq!(
+                adv["validation"]["session_coherence"],
+                "CoherentWithStage0Capture",
+                "{mode}"
+            );
+            assert_eq!(
+                adv["validation"]["resolver_authority"],
+                "VerifiedNativeUnifiedResolver",
+                "{mode}"
+            );
+            assert_eq!(
+                adv["validation"]["anchor_verification_quality"],
+                "FullAstV2Mismatch",
+                "{mode}"
+            );
+            assert_eq!(
+                adv["validation"]["anchor_state"],
+                "CODE_MODIFIED_SINCE_SAVED",
+                "{mode}"
+            );
+            assert_eq!(
+                adv["validation"]["technical_evidence"],
+                "WeakCommitAssociation",
+                "{mode}"
+            );
+            assert_eq!(adv["validation"]["human_authority"], "None", "{mode}");
+            assert_eq!(adv["validation"]["binding_authority_granted"], false, "{mode}");
+            assert_eq!(
+                adv["validation"]["semantic_consistency"],
+                "NotEvaluatedFreeText",
+                "{mode}"
+            );
+            assert_eq!(
+                adv["validation"]["influence_state"],
+                "AdvisoryWithCaveat",
+                "{mode}"
+            );
+            assert_eq!(adv["validation"]["may_override_graph"], false, "{mode}");
+            assert_eq!(
+                adv["validation"]["reason_codes"],
+                json!(["FreeTextNotSemanticallyEvaluated", "ConflictGroupPreserved"]),
+                "{mode}"
+            );
+            assert_eq!(
+                adv["validation"]["caveats"],
+                json!(["Verify modified implementation directly."]),
+                "{mode}"
+            );
+            assert_eq!(adv["validation"]["decay"]["age_days"], 5.0, "{mode}");
+            assert_eq!(adv["validation"]["decay"]["rounded_weight"], 0.962222, "{mode}");
+            assert_eq!(adv["validation"]["decay"]["clamped_future_skew"], false, "{mode}");
+            assert_eq!(
+                adv["validation"]["decay"]["corroboration_refresh_suspect"],
+                false,
+                "{mode}"
+            );
+            assert_eq!(adv["validation"]["decay"]["below_threshold"], false, "{mode}");
+            assert_eq!(
+                adv["validation"]["decay"]["suppression_reason"],
+                "below_influence_threshold",
+                "{mode}"
+            );
+        }
+
+        // Material truncation & diagnostics verified in BOTH JSON and Text
         assert_eq!(jv["memory"]["diagnostics"]["status"], "partial_budget_or_row_skipped");
+        assert_eq!(jv["memory"]["diagnostics"]["status_reason"], "Row skipped by budget");
+        assert_eq!(jv["memory"]["diagnostics"]["truncated_by_dto_budget"], false);
+        assert_eq!(jv["memory"]["diagnostics"]["anchor_source_budget_rejections"], 1);
+        assert_eq!(jv["memory"]["diagnostics"]["load_truncated_or_skipped"], true);
         assert_eq!(
             jv["memory"]["diagnostics"]["load_truncations"],
             json!(["shard_rows_truncated", "truncated_by_budget_or_malformed"])
         );
+        assert_eq!(jv["memory"]["diagnostics"]["notes"], json!(["bounded note"]));
 
-        // Forensic hashes & pure internal counters omitted in both JSON & Text
+        let txt_mem_diag = txt.lines().find(|l| l.starts_with("  memory: ")).unwrap();
+        assert!(txt_mem_diag.contains("status=partial_budget_or_row_skipped"));
+        assert!(txt_mem_diag.contains("advisories=1"));
+        assert!(txt_mem_diag.contains("truncated_dto=false"));
+        assert!(txt_mem_diag.contains("budget_rejections=1"));
+        assert!(txt_mem_diag.contains("load_truncated=true"));
+        assert!(
+            txt_mem_diag.contains("load_truncations=[\"shard_rows_truncated\",\"truncated_by_budget_or_malformed\"]")
+        );
+        assert!(txt_mem_diag.contains("reason=\"Row skipped by budget\""));
+        assert!(txt.contains("  memory_note: \"bounded note\""));
+
+        // Forensic hashes, decay intermediates & pure internal counters omitted in both JSON & Text
         for omitted in [
             "fp_v1_legacy",
             "fp_v2_ast",
@@ -2639,12 +2977,15 @@ mod tests {
             "dto_logical_bytes",
             "intermediate_bytes_used",
             "regime_b_activated",
+            "effective_ts",
+            "raw_weight",
+            "half_life_days",
+            "corroboration_multiplier",
+            "skew_secs",
         ] {
             assert!(!json_s.contains(omitted), "JSON leaked omitted field {omitted}");
             assert!(!txt.contains(omitted), "Text leaked omitted field {omitted}");
         }
-        assert!(txt.contains("mem_test_1"));
-        assert!(txt.contains("CODE_MODIFIED_SINCE_SAVED"));
     }
 
     #[test]
