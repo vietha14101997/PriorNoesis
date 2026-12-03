@@ -500,7 +500,7 @@ stateDiagram-v2
 
 ### 6.2. `jev-locate`
 
-- **CLI Flags & Mặc định:** `--goal`, `--terms`, `--check` (repeatable), `--repo .`, `--scope`, `--top 6`, `--wide-limit 40`, `--deep-limit 10`, `--threshold 0.32`, `--workers 8`, `--include-docs`, `--sync-graph`, `--no-jev`, `--offline`, `--no-memory`, `--detail compact|impact|full`, `--json`, và `jev locate expand <result_id> --section impact|callers|deps|tests|peers|memory|full` (TTL 24h, `STALE_RESULT`).
+- **CLI Flags & Mặc định:** `--goal`, `--terms`, `--check` (repeatable), `--repo .`, `--scope`, `--top 6`, `--wide-limit 40`, `--deep-limit 10`, `--threshold 0.32`, `--workers 8`, `--include-docs`, `--sync-graph`, `--no-jev`, `--offline`, `--no-memory`, `--detail brief|compact|impact|full` (mặc định `compact`), `--json`, và `jev locate expand <result_id> --section impact|callers|deps|tests|peers|memory|full` (TTL 24h, `STALE_RESULT`).
 - **Pipeline Stage 0–3 trên `GraphIndexView`:** Inverted/BM25/IDF harvest + dirty merge -> JEV 2-pass rerank + Adaptive Shortlist Expansion khi `any_candidate_relevant < 0.15` -> 1-hop CSR impact $O(\text{deg})$ + SQLite Memory join. Công thức relevance:
 
 $$

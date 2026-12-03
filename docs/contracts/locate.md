@@ -4,7 +4,7 @@
 
 ## 1. CLI Defaults & Progressive Disclosure
 
-- Defaults: `--top 6`, `--wide-limit 40`, `--deep-limit 10`, `--threshold 0.32`, `--workers 8`, `--detail compact` (Memory bật mặc định từ L6-A; opt-out qua `--no-memory`, hỗ trợ `--detail impact` và `--no-build`).
+- Defaults: `--top 6`, `--wide-limit 40`, `--deep-limit 10`, `--threshold 0.32`, `--workers 8`, `--detail compact` (Memory bật mặc định từ L6-A; opt-out qua `--no-memory`, hỗ trợ `--detail brief|compact|impact|full` và `--no-build`).
 - `jev locate expand <result_id> --section impact|callers|deps|tests|peers|memory|full`: TTL `24h` trong `cache.sqlite`; mặc định fail-closed với `CORRUPT_ARTIFACT` (exit 12), `RESULT_EXPIRED` (exit 12, không ghi đè được), hoặc `STALE_RESULT` khi trôi repo/branch/HEAD/dirty/graph (exit 12 mặc định; `--allow-stale` trả dữ liệu lịch sử với `0` receipt).
 
 ## 2. Pipeline Stage 0–3 & Relevance Formula
@@ -45,7 +45,7 @@
 
 ## 7. Progressive Disclosure, Expand Freshness & Delivery Receipts (`#57`, `#58`, `#59`)
 
-- **Disclosure Modes (`--detail compact|impact|full`):** Compact mặc định luôn hiển thị Memory bounded (trừ khi truyền `--no-memory`) + tóm tắt đếm Impact + `result_id`; `--detail impact` bổ sung 1-hop relations, `linked_tests`, `community_peers`, `rationale_provenance`. Artifact L5 cũ giải mã bình thường với đánh dấu `LEGACY_FIELD_ABSENT`; khi WAL/Memory không sẵn sàng, ranking và impact vẫn trả về bình thường.
+- **Disclosure Modes (`--detail brief|compact|impact|full`):** `--detail compact` (mặc định) luôn hiển thị Memory bounded (trừ `--no-memory`) + tóm tắt đếm Impact + `result_id`; `--detail brief` là chế độ opt-in path-only v1 (`range: null` / `range=none`, không khẳng định vắng symbol) giữ phân loại candidate, qualified Memory advisories + chẩn đoán vận hành, đếm `impact_counts` quan sát được, status/warnings và gợi ý `expand`, đồng thời vẫn lưu artifact đầy đủ 24h; `--detail impact` bổ sung 1-hop relations, `linked_tests`, `community_peers`, `rationale_provenance`. Artifact L5 cũ giải mã bình thường với đánh dấu `LEGACY_FIELD_ABSENT`; khi WAL/Memory không sẵn sàng, ranking và impact vẫn trả về bình thường.
 - **Expand Precedence (`jev locate expand` — `0` network, `0` graph build):** Hỗ trợ 256-bit `result_id` hoặc prefix duy nhất (`AMBIGUOUS_PREFIX` / `NOT_FOUND`). Thứ tự kiểm tra: (1) `CORRUPT_ARTIFACT` -> exit `12` luôn; (2) `RESULT_EXPIRED` (`>= 24h` TTL) -> exit `12` luôn ngay cả khi có `--allow-stale`; (3) `STALE_RESULT` -> exit `12` mặc định hoặc exit `0` (`status="STALE_RESULT"`, `is_current=false`, `0` receipt) khi có `--allow-stale`; (4) hiện hành -> exit `0` `OK`.
 - **Atomic-After-Flush Receipts (`write_flush_and_maybe_commit`):** Ghi `memory_seen_deliveries` chỉ thực hiện sau khi stdout đã ghi và `flush()` thành công hoàn toàn. Lỗi write/flush (gồm broken pipe) trả exit `13` (`TransientError`) với `0` receipt; `--no-memory` và `expand --allow-stale` không-hiện-hành ghi `0` receipt; `cmd_expand` chỉ ghi receipt khi `is_current && section in {Memory, Full}`.
 

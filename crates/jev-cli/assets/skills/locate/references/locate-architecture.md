@@ -18,7 +18,7 @@ Technical reference for `{{JEV_CMD}} locate` and `{{JEV_CMD}} locate expand`.
   [--terms "term1,term2"] \
   [--scope "sub/path"] \
   [--top 6] [--wide-limit 40] [--deep-limit 10] [--threshold 0.32] \
-  [--detail compact|impact|full] \
+  [--detail brief|compact|impact|full] \
   [--json] [--no-jev] [--allow-build | --no-build] \
   [--include-memory | --no-memory] [--no-cache-result]
 
@@ -28,5 +28,6 @@ Technical reference for `{{JEV_CMD}} locate` and `{{JEV_CMD}} locate expand`.
   [--json] [--allow-stale]
 ```
 
+- **Progressive Disclosure (`brief|compact|impact|full`):** `--detail compact` remains the default. Opt-in `--detail brief` emits a compact ranked-path discovery envelope (path-only v1 with `range: null` / `range=none`, qualified operational Memory advisories, observed 1-hop `impact_counts`, status/warnings, and Expand hint) while still persisting the complete `24h` artifact for `locate expand`. Path-only delivery does not assert the absence of matching symbols.
 - **Expand Freshness:** Cached results expire hard at `24h` (`RESULT_EXPIRED`, exit `12`, non-overridable). Repository/branch/HEAD/dirty/graph drift within `24h` returns `STALE_RESULT` (exit `12`) unless `--allow-stale` is passed (returns historical data with `is_current=false` and `0` delivery receipts).
 - **Zero-Network Flag:** Pass `--offline` (global) or `--no-jev` for strictly local operation.

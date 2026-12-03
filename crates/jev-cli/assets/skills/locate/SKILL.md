@@ -31,8 +31,8 @@ Choose the lowest-overhead tool that answers the active question accurately; **d
 
 1. **`SKIP`:** Current context is sufficient (you have already inspected the relevant code or settled a deterministic question). Do not run `grep` or `jev locate`.
 2. **`DIRECT`:** The exact file path, symbol name, literal error/log string, config/env key, or route literal is known, OR an exhaustive line-by-line search across the repository is required (e.g., symbol rename). Use `grep` / `glob` / `read` directly.
-3. **`LOCATE`:** Structural discovery, cross-module behavioral search, architectural ownership, or blast-radius/impact navigation would materially improve the next action (or initial direct lookup missed or returned noisy unrelated hits). Run `{{JEV_CMD}} locate` once.
-4. **`EXPAND`:** Additional local context (`impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full`) is necessary *after* a `jev locate` run returned a `result_id`. Run `{{JEV_CMD}} locate expand <result_id> --section <sec>` rather than re-running full Locate.
+3. **`LOCATE`:** Structural discovery, cross-module behavioral search, architectural ownership, or blast-radius/impact navigation would materially improve the next action (or initial direct lookup missed or returned noisy unrelated hits). Run `{{JEV_CMD}} locate` once (`--detail compact` is default; choose `--detail brief` for a reduced ranked-path discovery envelope when selecting files to read directly, `--detail impact` for relationship/change-impact analysis, or `--detail full` when rich accounting/diagnostics are needed).
+4. **`EXPAND`:** Additional local context (`impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full`) is necessary *after* a `jev locate` run returned a `result_id`. Run `{{JEV_CMD}} locate expand <result_id> --section <sec>` to retrieve only the missing relationship or evidence needed for the next decision.
 
 ---
 
@@ -56,6 +56,9 @@ Choose the lowest-overhead tool that answers the active question accurately; **d
   --goal "Keychain credential lock acquisition, recovery state machine, and refresh backoff" \
   --terms "keychain,lock,recover,refresh,backoff"
 
+# Reduced ranked-path discovery envelope (path-only v1: no line ranges; full artifact still cached)
+{{JEV_CMD}} locate --repo . --goal "<observable behavior>" --terms "<csv>" --detail brief
+
 # Include 1-hop impact details immediately when planning edits
 {{JEV_CMD}} locate --repo . --goal "<observable behavior>" --terms "<csv>" --detail impact
 
@@ -66,7 +69,7 @@ Choose the lowest-overhead tool that answers the active question accurately; **d
 Verified native `jev locate` flags (full reference in [references/locate-architecture.md](./references/locate-architecture.md)):
 - `--repo <PATH>` (default `.`), `--goal <TEXT>` (required), `--terms <CSV>` (comma-separated)
 - `--scope <PREFIX>`, `--top <1..=64>` (default `6`), `--wide-limit <1..=200>` (default `40`), `--deep-limit <1..=64>` (default `10`), `--threshold <0.0..=1.0>` (default `0.32`)
-- `--detail <compact|impact|full>` (default `compact`), `--json`
+- `--detail <brief|compact|impact|full>` (default `compact`), `--json`
 - `--no-jev`, `--offline` (global), `--allow-build`, `--no-build`, `--include-memory`, `--no-memory`, `--no-cache-result`
 - `locate expand <RESULT_ID> --repo <PATH> --section <impact|callers|deps|tests|peers|memory|full> [--json] [--allow-stale]`
 

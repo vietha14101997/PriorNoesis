@@ -4,15 +4,18 @@ use jev_core::paths::{
     owner_private_temp_cache_dir, path_is_within_workspace_checked, resolve_path_fail_closed,
 };
 use jev_core::{framed_blake3_hex, now_unix_secs, ExitCode};
-use jev_graph::{GraphPublisher, PublishError, PublishOptions};
+use jev_graph::{
+    CommunityPeerStatus, GraphPublisher, ImpactCompletenessStatus, PublishError, PublishOptions,
+};
 use jev_locate::{
     analyze_l4_verified, build_shortlist_verified_sealed, check_locate_result_applicability,
     compute_locate_result_id, evaluate_freshness_and_open, harvest_verified_from_session,
-    judge_verified, rank_verified, FreshnessPolicy, GraphFreshnessState, HarvestBudgets,
-    HarvestL3Policy, HarvestRequest, IncompatibleReason, JudgmentPolicy, L4Policy, L4Request,
-    LocateResultIdentityInputs, LocateResultOptionsBinding, RankPolicy, ShortlistPolicy,
-    SourceApplicabilitySnapshot, Stage0Session, StoredApplicabilityBinding, UnavailableReason,
-    HARD_MAX_SHORTLIST,
+    judge_verified, rank_verified, FreshnessPolicy, FreshnessStateKind, GraphFreshnessState,
+    HarvestBudgets, HarvestL3Policy, HarvestRequest, IncompatibleReason, JudgmentPolicy,
+    JudgmentStatus, L4Policy, L4Request, L4Result, LocateResultIdentityInputs,
+    LocateResultOptionsBinding, MemoryContextDiagnostics, RankPolicy, RetrievalSummaryStatus,
+    ShortlistCandidate, ShortlistPolicy, SourceApplicabilitySnapshot, Stage0Session,
+    StoredApplicabilityBinding, UnavailableReason, ValidatedMemoryAdvisory, HARD_MAX_SHORTLIST,
 };
 #[cfg(feature = "online")]
 use jev_locate::{JudgmentConfig, ProductionLocateJevAdapter, HARD_MAX_JUDGE_CANDIDATES};
@@ -103,6 +106,7 @@ pub struct ExpandArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LocateDetail {
+    Brief,
     Compact,
     Impact,
     Full,
@@ -111,6 +115,7 @@ pub enum LocateDetail {
 impl LocateDetail {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Brief => "brief",
             Self::Compact => "compact",
             Self::Impact => "impact",
             Self::Full => "full",
@@ -190,6 +195,698 @@ fn write_flush_and_maybe_commit<W: Write, F: FnOnce()>(
     }
     commit_fn();
     ExitCode::Ok
+}
+
+const BRIEF_EXPAND_SECTIONS: [&str; 7] = [
+    "impact", "callers", "deps", "tests", "peers", "memory", "full",
+];
+
+#[derive(Debug, Clone)]
+struct BriefStatus {
+    provenance_verified: bool,
+    freshness: FreshnessStateKind,
+    retrieval_completeness: RetrievalSummaryStatus,
+    judgment_status: &'static str,
+    judgment_fallback_used: bool,
+    shortlist_truncated: bool,
+    anchors_may_be_omitted: bool,
+    retrieval_saturated_or_truncated: bool,
+    core_capability_unavailable: bool,
+    partial_parse_or_topology: bool,
+    optional_metadata_trimmed: bool,
+    unverified_external: bool,
+    memory_status: String,
+    range_mode: &'static str,
+}
+
+#[derive(Debug, Clone)]
+struct BriefCandidate {
+    index: usize,
+    rel_path: String,
+    tier: jev_locate::RankTier,
+    source: jev_locate::CandidateSource,
+    /// Brief v1 is strictly path-only (`None` / `null`); never claims absence of symbols.
+    range: Option<(u32, u32)>,
+    limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BriefImpactCounts {
+    observed_only: bool,
+    seeds: usize,
+    callers: usize,
+    deps: usize,
+    tests: usize,
+    peers: usize,
+    peer_status: Option<CommunityPeerStatus>,
+    completeness_status: ImpactCompletenessStatus,
+    truncated_by_budget: bool,
+    incoming_may_miss_unresolved_external_callers: bool,
+    empty_is_not_proof_of_source_absence: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BriefMemorySection {
+    enabled: bool,
+    status: String,
+    advisory_count: usize,
+    advisories: Vec<Value>,
+    diagnostics: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct BriefExpandSection {
+    available: bool,
+    result_id: Option<String>,
+    sections: Vec<&'static str>,
+    command_template: Option<String>,
+    retention_seconds: Option<u64>,
+    expires_at: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct BriefProjection {
+    ok: bool,
+    result_id: String,
+    short_id: String,
+    schema_version: u32,
+    cache_persisted: bool,
+    detail: &'static str,
+    status: BriefStatus,
+    warnings: Vec<String>,
+    candidates: Vec<BriefCandidate>,
+    impact_counts: BriefImpactCounts,
+    memory: BriefMemorySection,
+    expand: BriefExpandSection,
+}
+
+fn judgment_status_tag(status: &JudgmentStatus) -> &'static str {
+    match status {
+        JudgmentStatus::Applied { .. } => "applied",
+        JudgmentStatus::SkippedOfflinePolicy => "skipped_offline_policy",
+        JudgmentStatus::SkippedTrivialExactIdentity => "skipped_trivial_exact_identity",
+        JudgmentStatus::SkippedNoNonPinnedCandidates => "skipped_no_non_pinned_candidates",
+        JudgmentStatus::SkippedRequestBudgetExceeded => "skipped_request_budget_exceeded",
+        JudgmentStatus::SkippedNoBackend => "skipped_no_backend",
+        JudgmentStatus::FallbackBackendError { .. } => "fallback_backend_error",
+        JudgmentStatus::RejectedUnknownIds { .. } => "rejected_unknown_ids",
+        JudgmentStatus::RejectedInvalidPayload => "rejected_invalid_payload",
+        JudgmentStatus::FallbackRefusal { .. } => "fallback_refusal",
+    }
+}
+
+fn brief_candidate_limitations(c: &ShortlistCandidate) -> Vec<String> {
+    let mut lims = Vec::new();
+    if c.source == jev_locate::CandidateSource::UnverifiedExternal {
+        lims.push("unverified_external_source".to_string());
+    }
+    match &c.file_capability {
+        Some(fc) => {
+            if fc.parse_status != "ok" {
+                lims.push(format!("parse_status={}", fc.parse_status));
+            }
+            if fc.symbol_resolution == "unavailable" {
+                lims.push("symbol_resolution=unavailable".to_string());
+            }
+            if matches!(fc.call_graph.as_str(), "unavailable" | "pending_2a3") {
+                lims.push(format!("call_graph={}", fc.call_graph));
+            }
+            if fc.unresolved_references > 0 {
+                lims.push(format!("unresolved_references={}", fc.unresolved_references));
+            }
+        }
+        None => {
+            lims.push("file_capability_unavailable".to_string());
+        }
+    }
+    lims
+}
+
+fn brief_load_truncation_tags(d: &MemoryContextDiagnostics) -> Vec<&'static str> {
+    let ld = &d.load_diagnostics;
+    let mut tags = Vec::new();
+    if ld.candidates_truncated_pre_query {
+        tags.push("candidates_truncated_pre_query");
+    }
+    if ld.shard_rows_truncated {
+        tags.push("shard_rows_truncated");
+    }
+    if ld.relevant_rows_skipped_by_byte_or_malformed_filter {
+        tags.push("relevant_rows_skipped_by_byte_or_malformed_filter");
+    }
+    if ld.per_shard_anchors_truncated {
+        tags.push("per_shard_anchors_truncated");
+    }
+    if ld.total_anchors_truncated {
+        tags.push("total_anchors_truncated");
+    }
+    if ld.relevant_anchors_skipped_by_byte_or_malformed_filter {
+        tags.push("relevant_anchors_skipped_by_byte_or_malformed_filter");
+    }
+    if ld.per_shard_links_truncated {
+        tags.push("per_shard_links_truncated");
+    }
+    if ld.total_links_truncated {
+        tags.push("total_links_truncated");
+    }
+    if ld.relevant_links_skipped_by_byte_or_malformed_filter {
+        tags.push("relevant_links_skipped_by_byte_or_malformed_filter");
+    }
+    if ld.conflict_partners_truncated {
+        tags.push("conflict_partners_truncated");
+    }
+    if ld.truncated_by_budget_or_malformed {
+        tags.push("truncated_by_budget_or_malformed");
+    }
+    tags
+}
+
+fn project_brief_advisory(adv: &ValidatedMemoryAdvisory) -> Value {
+    let anchors: Vec<Value> = adv
+        .anchors
+        .iter()
+        .map(|anc| {
+            json!({
+                "anchor_id": anc.anchor_id,
+                "file_path": anc.file_path,
+                "symbol_name": anc.symbol_name,
+                "canonical_key": anc.canonical_key,
+                "last_state_in_db": anc.last_state_in_db,
+                "verified_state": anc.verified_state,
+                "session_coherence": anc.session_coherence,
+                "verification_quality": anc.verification_quality,
+            })
+        })
+        .collect();
+    let v = &adv.validation;
+    json!({
+        "store_key": adv.store_key,
+        "shard_id": adv.shard_id,
+        "kind_raw": adv.kind_raw,
+        "trust_raw": adv.trust_raw,
+        "status_raw": adv.status_raw,
+        "statement": adv.statement,
+        "evidence_raw": adv.evidence_raw,
+        "evidence_meta_json": adv.evidence_meta_json,
+        "anchor_display": adv.anchor_display,
+        "anchors": anchors,
+        "links": adv.links,
+        "conflict_partners": adv.conflict_partners,
+        "validation": {
+            "store_access": v.store_access,
+            "session_coherence": v.session_coherence,
+            "resolver_authority": v.resolver_authority,
+            "anchor_verification_quality": v.anchor_verification_quality,
+            "anchor_state": v.anchor_state,
+            "technical_evidence": v.technical_evidence,
+            "human_authority": v.human_authority,
+            "binding_authority_granted": v.binding_authority_granted,
+            "semantic_consistency": v.semantic_consistency,
+            "decay": {
+                "age_days": v.decay.age_days,
+                "rounded_weight": v.decay.rounded_weight,
+                "clamped_future_skew": v.decay.clamped_future_skew,
+                "corroboration_refresh_suspect": v.decay.corroboration_refresh_suspect,
+                "below_threshold": v.decay.below_threshold,
+                "suppression_reason": v.decay.suppression_reason,
+            },
+            "influence_state": v.influence_state,
+            "may_override_graph": v.may_override_graph,
+            "reason_codes": v.reason_codes,
+            "caveats": v.caveats,
+        },
+    })
+}
+
+fn project_brief_memory_diagnostics(d: &MemoryContextDiagnostics) -> Value {
+    json!({
+        "status": d.status,
+        "status_reason": d.status_reason,
+        "truncated_by_dto_budget": d.truncated_by_dto_budget,
+        "anchor_source_budget_rejections": d.anchor_source_budget_rejections,
+        "load_truncated_or_skipped": d.load_diagnostics.truncated_by_budget_or_malformed,
+        "load_truncations": brief_load_truncation_tags(d),
+        "notes": d.notes,
+    })
+}
+
+fn quote_brief_repo_arg(repo: &Path) -> String {
+    let raw = repo.to_string_lossy();
+    if raw.is_empty() {
+        return "''".to_string();
+    }
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'))
+    {
+        return raw.into_owned();
+    }
+    if raw.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        let mut out = String::from("$'");
+        for ch in raw.chars() {
+            match ch {
+                '\0' => out.push_str("\\0"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_brief_projection(
+    repo_arg: &Path,
+    result_id: &str,
+    cache_persisted: bool,
+    expires_at: f64,
+    freshness: FreshnessStateKind,
+    effective_memory: bool,
+    base_warnings: &[String],
+    l4_res: &L4Result,
+) -> BriefProjection {
+    let comp = &l4_res.shortlist.completeness;
+    let sl_diag = &l4_res.shortlist.diagnostics;
+    let mem_status_str = if effective_memory {
+        serde_json::to_value(l4_res.memory.diagnostics.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", l4_res.memory.diagnostics.status))
+    } else {
+        "disabled_by_flag".to_string()
+    };
+
+    let mut warnings = base_warnings.to_vec();
+    if sl_diag.optional_metadata_trimmed {
+        warnings.push(
+            "OPTIONAL_METADATA_TRIMMED: Stage-2 context byte budget trimmed optional candidate metadata; inspect candidate files directly."
+                .to_string(),
+        );
+    }
+    if comp.partial_parse_or_topology {
+        warnings.push(
+            "PARTIAL_PARSE_OR_TOPOLOGY: partial parse or incomplete topology observed within candidate scope."
+                .to_string(),
+        );
+    }
+    if sl_diag.shortlist_truncated_by_budget {
+        warnings.push(
+            "SHORTLIST_TRUNCATED_BY_BUDGET: non-pinned candidate list capped by Stage-2 context byte budget."
+                .to_string(),
+        );
+    }
+    if !l4_res.provenance_verified || comp.unverified_external {
+        warnings.push(
+            "UNVERIFIED_EXTERNAL_PROVENANCE: results originate from an unverified external graph view."
+                .to_string(),
+        );
+    }
+    if comp.upstream_saturated_or_truncated || comp.downstream_truncated {
+        warnings.push(
+            "RETRIEVAL_SATURATED_OR_TRUNCATED: candidate harvest hit upstream or downstream bounds; absence of candidates is not proof of absence."
+                .to_string(),
+        );
+    }
+
+    let candidates: Vec<BriefCandidate> = l4_res
+        .shortlist
+        .shortlist
+        .iter()
+        .enumerate()
+        .map(|(index, c)| BriefCandidate {
+            index,
+            rel_path: c.rel_path.clone(),
+            tier: c.tier,
+            source: c.source,
+            range: None,
+            limitations: brief_candidate_limitations(c),
+        })
+        .collect();
+
+    let advisories: Vec<Value> = if effective_memory {
+        l4_res
+            .memory
+            .advisories
+            .iter()
+            .map(project_brief_advisory)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let memory_diagnostics = if effective_memory {
+        Some(project_brief_memory_diagnostics(&l4_res.memory.diagnostics))
+    } else {
+        None
+    };
+
+    let expand = if cache_persisted {
+        BriefExpandSection {
+            available: true,
+            result_id: Some(result_id.to_string()),
+            sections: BRIEF_EXPAND_SECTIONS.to_vec(),
+            command_template: Some(format!(
+                "jev locate expand {result_id} --repo {} --section <SECTION>",
+                quote_brief_repo_arg(repo_arg)
+            )),
+            retention_seconds: Some(LOCATE_ARTIFACT_TTL_SECS as u64),
+            expires_at: Some(expires_at),
+        }
+    } else {
+        BriefExpandSection {
+            available: false,
+            result_id: None,
+            sections: Vec::new(),
+            command_template: None,
+            retention_seconds: None,
+            expires_at: None,
+        }
+    };
+
+    BriefProjection {
+        ok: true,
+        result_id: result_id.to_string(),
+        short_id: result_id[..12.min(result_id.len())].to_string(),
+        schema_version: jev_locate::LOCATE_RESULT_SCHEMA_VERSION,
+        cache_persisted,
+        detail: "brief",
+        status: BriefStatus {
+            provenance_verified: l4_res.provenance_verified,
+            freshness,
+            retrieval_completeness: comp.summary,
+            judgment_status: judgment_status_tag(&l4_res.shortlist.judgment.status),
+            judgment_fallback_used: l4_res.shortlist.judgment.fallback_used,
+            shortlist_truncated: sl_diag.shortlist_truncated_by_budget,
+            anchors_may_be_omitted: sl_diag.optional_metadata_trimmed || comp.partial_parse_or_topology,
+            retrieval_saturated_or_truncated: comp.upstream_saturated_or_truncated
+                || comp.downstream_truncated,
+            core_capability_unavailable: comp.core_capability_unavailable,
+            partial_parse_or_topology: comp.partial_parse_or_topology,
+            optional_metadata_trimmed: sl_diag.optional_metadata_trimmed,
+            unverified_external: comp.unverified_external,
+            memory_status: mem_status_str,
+            range_mode: "path_only_v1",
+        },
+        warnings,
+        candidates,
+        impact_counts: BriefImpactCounts {
+            observed_only: true,
+            seeds: l4_res.impact.seeds.len(),
+            callers: l4_res.impact.incoming_relations.len(),
+            deps: l4_res.impact.outgoing_relations.len(),
+            tests: l4_res.impact.linked_tests.len(),
+            peers: l4_res.impact.community_peers.len(),
+            peer_status: l4_res.impact.peer_status,
+            completeness_status: l4_res.impact.diagnostics.completeness_status,
+            truncated_by_budget: l4_res.impact.diagnostics.truncated_by_budget,
+            incoming_may_miss_unresolved_external_callers: l4_res
+                .impact
+                .diagnostics
+                .incoming_may_miss_unresolved_external_callers,
+            empty_is_not_proof_of_source_absence: l4_res
+                .impact
+                .diagnostics
+                .empty_is_not_proof_of_source_absence,
+        },
+        memory: BriefMemorySection {
+            enabled: effective_memory,
+            status: if effective_memory {
+                serde_json::to_value(l4_res.memory.diagnostics.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| format!("{:?}", l4_res.memory.diagnostics.status))
+            } else {
+                "disabled_by_flag".to_string()
+            },
+            advisory_count: advisories.len(),
+            advisories,
+            diagnostics: memory_diagnostics,
+        },
+        expand,
+    }
+}
+
+impl BriefProjection {
+    fn to_json_value(&self) -> Value {
+        let candidates_json: Vec<Value> = self
+            .candidates
+            .iter()
+            .map(|c| {
+                let range_val = match c.range {
+                    Some((start_line, end_line)) => {
+                        json!({ "start_line": start_line, "end_line": end_line })
+                    }
+                    None => Value::Null,
+                };
+                json!({
+                    "index": c.index,
+                    "rel_path": c.rel_path,
+                    "tier": c.tier,
+                    "source": c.source,
+                    "range": range_val,
+                    "limitations": c.limitations,
+                })
+            })
+            .collect();
+
+        json!({
+            "ok": self.ok,
+            "result_id": self.result_id,
+            "short_id": self.short_id,
+            "schema_version": self.schema_version,
+            "cache_persisted": self.cache_persisted,
+            "detail": self.detail,
+            "status": {
+                "provenance_verified": self.status.provenance_verified,
+                "freshness": self.status.freshness,
+                "retrieval_completeness": self.status.retrieval_completeness,
+                "judgment_status": self.status.judgment_status,
+                "judgment_fallback_used": self.status.judgment_fallback_used,
+                "shortlist_truncated": self.status.shortlist_truncated,
+                "anchors_may_be_omitted": self.status.anchors_may_be_omitted,
+                "retrieval_saturated_or_truncated": self.status.retrieval_saturated_or_truncated,
+                "core_capability_unavailable": self.status.core_capability_unavailable,
+                "partial_parse_or_topology": self.status.partial_parse_or_topology,
+                "optional_metadata_trimmed": self.status.optional_metadata_trimmed,
+                "unverified_external": self.status.unverified_external,
+                "memory_status": self.status.memory_status,
+                "range_mode": self.status.range_mode,
+            },
+            "warnings": self.warnings,
+            "candidates": candidates_json,
+            "impact_counts": {
+                "observed_only": self.impact_counts.observed_only,
+                "seeds": self.impact_counts.seeds,
+                "callers": self.impact_counts.callers,
+                "deps": self.impact_counts.deps,
+                "tests": self.impact_counts.tests,
+                "peers": self.impact_counts.peers,
+                "peer_status": self.impact_counts.peer_status,
+                "completeness_status": self.impact_counts.completeness_status,
+                "truncated_by_budget": self.impact_counts.truncated_by_budget,
+                "incoming_may_miss_unresolved_external_callers": self.impact_counts.incoming_may_miss_unresolved_external_callers,
+                "empty_is_not_proof_of_source_absence": self.impact_counts.empty_is_not_proof_of_source_absence,
+            },
+            "memory": {
+                "enabled": self.memory.enabled,
+                "status": self.memory.status,
+                "advisory_count": self.memory.advisory_count,
+                "advisories": self.memory.advisories,
+                "diagnostics": self.memory.diagnostics,
+            },
+            "expand": {
+                "available": self.expand.available,
+                "result_id": self.expand.result_id,
+                "sections": self.expand.sections,
+                "command_template": self.expand.command_template,
+                "retention_seconds": self.expand.retention_seconds,
+                "expires_at": self.expand.expires_at,
+            },
+        })
+    }
+}
+
+fn render_brief_text(proj: &BriefProjection) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "LOCATE_OK | id={} | short_id={} | cached={} | detail={} | candidates={} | advisories={}",
+        proj.result_id,
+        proj.short_id,
+        proj.cache_persisted,
+        proj.detail,
+        proj.candidates.len(),
+        proj.memory.advisory_count
+    ));
+
+    let freshness_s = serde_json::to_value(proj.status.freshness)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", proj.status.freshness));
+    let retrieval_s = serde_json::to_value(proj.status.retrieval_completeness)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", proj.status.retrieval_completeness));
+
+    lines.push(format!(
+        "  status: freshness={} provenance_verified={} retrieval={} judgment={} fallback={} shortlist_truncated={} anchors_may_be_omitted={} retrieval_saturated={} core_unavailable={} partial_parse={} metadata_trimmed={} unverified_external={} memory_status={} range_mode={}",
+        freshness_s,
+        proj.status.provenance_verified,
+        retrieval_s,
+        proj.status.judgment_status,
+        proj.status.judgment_fallback_used,
+        proj.status.shortlist_truncated,
+        proj.status.anchors_may_be_omitted,
+        proj.status.retrieval_saturated_or_truncated,
+        proj.status.core_capability_unavailable,
+        proj.status.partial_parse_or_topology,
+        proj.status.optional_metadata_trimmed,
+        proj.status.unverified_external,
+        proj.status.memory_status,
+        proj.status.range_mode,
+    ));
+
+    for w in &proj.warnings {
+        lines.push(format!(
+            "  warning: {}",
+            serde_json::to_string(w).unwrap_or_default()
+        ));
+    }
+
+    for c in &proj.candidates {
+        let src_s = serde_json::to_value(c.source)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", c.source));
+        let path_q = serde_json::to_string(&c.rel_path).unwrap_or_default();
+        let range_s = match c.range {
+            Some((s, e)) => format!("L{s}-L{e}"),
+            None => "none".to_string(),
+        };
+        if c.limitations.is_empty() {
+            lines.push(format!(
+                "  [{}] path={} tier={:?} source={} range={}",
+                c.index, path_q, c.tier, src_s, range_s
+            ));
+        } else {
+            let lim_q = serde_json::to_string(&c.limitations).unwrap_or_default();
+            lines.push(format!(
+                "  [{}] path={} tier={:?} source={} range={} limitations={}",
+                c.index, path_q, c.tier, src_s, range_s, lim_q
+            ));
+        }
+    }
+
+    let peer_status_s = match proj.impact_counts.peer_status {
+        Some(ps) => serde_json::to_value(ps)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{ps:?}")),
+        None => "null".to_string(),
+    };
+    let comp_s = serde_json::to_value(proj.impact_counts.completeness_status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", proj.impact_counts.completeness_status));
+
+    lines.push(format!(
+        "  impact_counts: observed_only={} seeds={} callers={} deps={} tests={} peers={} peer_status={} completeness={} truncated={} unresolved_incoming_possible={} empty_not_proof_of_absence={}",
+        proj.impact_counts.observed_only,
+        proj.impact_counts.seeds,
+        proj.impact_counts.callers,
+        proj.impact_counts.deps,
+        proj.impact_counts.tests,
+        proj.impact_counts.peers,
+        peer_status_s,
+        comp_s,
+        proj.impact_counts.truncated_by_budget,
+        proj.impact_counts.incoming_may_miss_unresolved_external_callers,
+        proj.impact_counts.empty_is_not_proof_of_source_absence,
+    ));
+
+    if !proj.memory.enabled {
+        lines.push("  memory: enabled=false status=disabled_by_flag advisories=0".to_string());
+    } else if let Some(ref diag) = proj.memory.diagnostics {
+        let reason_q = serde_json::to_string(
+            diag.get("status_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        )
+        .unwrap_or_default();
+        let truncs_q = diag
+            .get("load_truncations")
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
+            .unwrap_or_else(|| "[]".to_string());
+        lines.push(format!(
+            "  memory: enabled=true status={} advisories={} truncated_dto={} budget_rejections={} load_truncated={} load_truncations={} reason={}",
+            proj.memory.status,
+            proj.memory.advisory_count,
+            diag.get("truncated_by_dto_budget")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            diag.get("anchor_source_budget_rejections")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            diag.get("load_truncated_or_skipped")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            truncs_q,
+            reason_q,
+        ));
+        if let Some(notes) = diag.get("notes").and_then(|v| v.as_array()) {
+            for note in notes {
+                if let Some(ns) = note.as_str() {
+                    lines.push(format!(
+                        "  memory_note: {}",
+                        serde_json::to_string(ns).unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        for adv in &proj.memory.advisories {
+            lines.push(format!(
+                "  memory_advisory: {}",
+                serde_json::to_string(adv).unwrap_or_default()
+            ));
+        }
+    }
+
+    if proj.expand.available {
+        let cmd_q = serde_json::to_string(
+            proj.expand.command_template.as_deref().unwrap_or(""),
+        )
+        .unwrap_or_default();
+        let exp_s = proj
+            .expand
+            .expires_at
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "null".to_string());
+        lines.push(format!(
+            "  expand: available=true retention_seconds={} expires_at={} sections={} command={}",
+            proj.expand.retention_seconds.unwrap_or(0),
+            exp_s,
+            proj.expand.sections.join(","),
+            cmd_q,
+        ));
+    } else {
+        lines.push("  expand: available=false".to_string());
+    }
+
+    format!("{}\n", lines.join("\n"))
 }
 
 fn validate_locate_flags(args: &LocateArgs) -> Result<String, (&'static str, String)> {
@@ -969,10 +1666,30 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         "peer_status": l4_res.impact.peer_status,
     });
 
-    let rendered = if args.json {
+    let rendered = if args.detail == LocateDetail::Brief {
+        let proj = build_brief_projection(
+            &args.repo,
+            &result_id,
+            cache_persisted,
+            expires_at,
+            sess.state.kind(),
+            effective_memory,
+            &warnings,
+            &l4_res,
+        );
+        if args.json {
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&proj.to_json_value()).unwrap_or_default()
+            )
+        } else {
+            render_brief_text(&proj)
+        }
+    } else if args.json {
         let impact_val = match args.detail {
             LocateDetail::Compact => impact_summary.clone(),
             LocateDetail::Impact | LocateDetail::Full => json!(l4_res.impact),
+            LocateDetail::Brief => unreachable!(),
         };
         let out_obj = json!({
             "ok": true,
@@ -1419,6 +2136,7 @@ fn cmd_expand(args: ExpandArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jev_locate::MemoryValidationStatus;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1520,5 +2238,519 @@ mod tests {
             verify_private_cache_dir_stat(uid, false, uid, 0o700),
             Ok(())
         );
+    }
+
+    fn test_brief_l4_fixture() -> L4Result {
+        use jev_graph::{
+            DocstringScanStatus, FileCapability, FileId, LexicalPartition, NodeAstFp, NodeId,
+            OrderingScope,
+        };
+        use jev_locate::{
+            CandidateSource, DocstringCoverageRecord, HarvestChannel, ImpactDiagnostics,
+            JudgmentDiagnostics, L4ImpactResult, L4MemoryContext, L4ResourceAccounting,
+            MatchedSymbol, MemoryReasonCode, PartitionCoverageRecord, RankTier,
+            RetrievalCompleteness, RetrievalVocabularyScope, ShortlistCandidate,
+            ShortlistDiagnostics, ShortlistResult, ValidatedAnchorRecord,
+        };
+        use jev_memory::{
+            AnchorState, BoundedMemoryLoadDiagnostics, ConflictPartnerSummary,
+            HumanAuthorityStrength, L4ConservativeDecayResult, L4DecaySuppressionReason,
+            LoadedMemoryLink, TechnicalEvidenceStrength,
+        };
+
+        let partition_cov = |partition| PartitionCoverageRecord {
+            partition,
+            executed: true,
+            floor_requested: 0,
+            floor_satisfied: 0,
+            allocated_slots: 10,
+            raw_eligible_returned: 2,
+            exact_eligible_total: Some(2),
+            fetch_limit: 40,
+            proven_truncated_at_fetch: false,
+            hit_cap_possibly_saturated: false,
+            raw_fetch_limit_zero: false,
+            floor_limited_by_raw_fetch: false,
+            scope_filter_applied_post_fetch: false,
+            dropped_by_stage1_wide_limit: 0,
+        };
+
+        L4Result {
+            shortlist: ShortlistResult {
+                view_generation_id: "vg_test_1".to_string(),
+                shortlist: vec![
+                    ShortlistCandidate {
+                        rel_path: "src/alpha.rs".to_string(),
+                        file_id: Some(FileId(1)),
+                        view_generation_id: "vg_test_1".to_string(),
+                        source: CandidateSource::BaseSnapshot,
+                        tier: RankTier::ShortNameExact,
+                        identity_pinned: false,
+                        best_channel: HarvestChannel::ShortNameExact,
+                        channels: vec![HarvestChannel::ShortNameExact],
+                        partition_local_rank: Some(0),
+                        judge_score: None,
+                        matched_symbols: vec![MatchedSymbol {
+                            node_id: NodeId(7),
+                            canonical_key: "rust::src/alpha.rs::fn#alpha_fn".to_string(),
+                            name: "alpha_fn".to_string(),
+                            kind: "function".to_string(),
+                            start_line: 10,
+                            end_line: 25,
+                            ast_fp: NodeAstFp::Prefix64PreFilterOnly {
+                                prefix: [1, 2, 3, 4, 5, 6, 7, 8],
+                            },
+                        }],
+                        file_capability: Some(FileCapability {
+                            language: "rust".to_string(),
+                            analysis_tier: 1,
+                            parse_status: "ok".to_string(),
+                            symbol_resolution: "ast_v2_local".to_string(),
+                            call_graph: "rust_ast_v2_cross_file".to_string(),
+                            unresolved_references: 0,
+                        }),
+                        community: None,
+                        docstring_evidence: None,
+                    },
+                    ShortlistCandidate {
+                        rel_path: "src/broken.rs".to_string(),
+                        file_id: Some(FileId(2)),
+                        view_generation_id: "vg_test_1".to_string(),
+                        source: CandidateSource::DirtyDelta,
+                        tier: RankTier::VerifiedLexicalOnly,
+                        identity_pinned: false,
+                        best_channel: HarvestChannel::LexicalSearchDelta,
+                        channels: vec![HarvestChannel::LexicalSearchDelta],
+                        partition_local_rank: Some(0),
+                        judge_score: None,
+                        matched_symbols: Vec::new(),
+                        file_capability: Some(FileCapability {
+                            language: "rust".to_string(),
+                            analysis_tier: 1,
+                            parse_status: "partial_error".to_string(),
+                            symbol_resolution: "ast_v2_local".to_string(),
+                            call_graph: "unavailable".to_string(),
+                            unresolved_references: 3,
+                        }),
+                        community: None,
+                        docstring_evidence: None,
+                    },
+                ],
+                diagnostics: ShortlistDiagnostics {
+                    target_k_before_budget: 2,
+                    selected_indices_before_budget: vec![0, 1],
+                    shortlist_len: 2,
+                    estimated_context_bytes: 512,
+                    context_byte_budget: 32_768,
+                    tokenizer_model_independent_note: "byte-bounded",
+                    requested_pinned_identities: 0,
+                    resolved_pinned_identities: 0,
+                    retained_pinned_identities: 0,
+                    missing_absent_or_shadowed: 0,
+                    missing_out_of_scope: 0,
+                    trivially_short_circuited: false,
+                    reasons: Vec::new(),
+                    p1_expanded_short_names: Vec::new(),
+                    collision_group_truncated_by_max_shortlist: false,
+                    tie_group_truncated: false,
+                    budget_exhausted: false,
+                    shortlist_truncated_by_budget: false,
+                    optional_metadata_trimmed: false,
+                    shortlist_partition_representation_omitted: false,
+                    shortlist_partition_representation_lost_to_byte_budget: false,
+                    shortlist_partition_representation_omitted_reason: None,
+                    omitted_partitions: Vec::new(),
+                    synthetic_unverified: false,
+                },
+                judgment: JudgmentDiagnostics {
+                    status: JudgmentStatus::SkippedOfflinePolicy,
+                    backend_call_count: 0,
+                    fallback_used: false,
+                    judged_window_count: 2,
+                    excluded_oversized_path_candidates: 0,
+                    admitted_positions: vec![0, 1],
+                    unknown_qids: Vec::new(),
+                    refused_qids: Vec::new(),
+                    query_truncated: false,
+                    candidate_meta_trimmed: false,
+                    lint_ok: true,
+                },
+                completeness: RetrievalCompleteness {
+                    summary: RetrievalSummaryStatus::CompleteWithinObservedScope,
+                    vocabulary_scope: RetrievalVocabularyScope::IndexedPathSymbolAndBoundedStoredDocstrings,
+                    core_capability_unavailable: false,
+                    capability_unavailable: false,
+                    optional_metadata_unavailable: false,
+                    unsupported_capabilities: Vec::new(),
+                    unverified_external: false,
+                    upstream_saturated_or_truncated: false,
+                    hit_cap_possibly_saturated: false,
+                    proven_truncated: false,
+                    downstream_truncated: false,
+                    partial_parse_or_topology: false,
+                    partial_parse_observed_in_admitted_candidates: false,
+                    scope_filter_applied_post_fetch: false,
+                    partition_floor_reduced_by_pinned_precedence: false,
+                    exhaustive_repository_source_search: false,
+                    empty_is_not_proof_of_absence: false,
+                    empty_is_not_proof_of_source_absence: false,
+                    empty_is_not_proof_of_indexed_absence: false,
+                    channel_coverage: Vec::new(),
+                    delta_partition: partition_cov(LexicalPartition::Delta),
+                    base_partition: partition_cov(LexicalPartition::Base),
+                    docstring_coverage: DocstringCoverageRecord {
+                        status: DocstringScanStatus::CompleteScan,
+                        limit_hit: None,
+                        nodes_inspected: 4,
+                        non_empty_docstrings_inspected: 1,
+                        docstring_bytes_inspected: 64,
+                        per_node_truncations: 0,
+                        raw_matches_observed: 1,
+                        matching_files_observed: 1,
+                        truncated_file_candidates: 0,
+                    },
+                    documented_limitations: Vec::new(),
+                },
+            },
+            impact: L4ImpactResult {
+                seeds: Vec::new(),
+                outgoing_relations: Vec::new(),
+                incoming_relations: Vec::new(),
+                historical_base_reports: None,
+                diagnostics: ImpactDiagnostics {
+                    completeness_status: ImpactCompletenessStatus::ObservedRelationsCompleteInSupportedView,
+                    statuses_observed: vec![
+                        ImpactCompletenessStatus::ObservedRelationsCompleteInSupportedView,
+                    ],
+                    ordering_scope: OrderingScope::CompleteObservedOrder,
+                    incoming_may_miss_unresolved_external_callers: true,
+                    empty_is_not_proof_of_source_absence: true,
+                    aggregate_budget_reset_per_seed: false,
+                    raw_edge_records_inspected: 4,
+                    remaining_aggregate_raw_budget: 2044,
+                    peer_metadata_lookups: 2,
+                    shadowed_records_filtered: 0,
+                    truncated_by_budget: false,
+                    intermediate_logical_bytes_used: 128,
+                    dto_logical_bytes: 256,
+                    recursive_traversal_hops_max: 1,
+                    notes: Vec::new(),
+                },
+                seed_communities: Vec::new(),
+                community_peers: Vec::new(),
+                peer_status: Some(CommunityPeerStatus::Empty),
+                peer_file_records_inspected: 2,
+                linked_tests: Vec::new(),
+                rationale_provenance: Vec::new(),
+            },
+            memory: L4MemoryContext {
+                advisories: vec![ValidatedMemoryAdvisory {
+                    store_key: "store_k_test".to_string(),
+                    shard_id: "mem_test_1".to_string(),
+                    kind_raw: "HIDDEN_INVARIANT".to_string(),
+                    trust_raw: "REFERENCE_CONFIRMED".to_string(),
+                    status_raw: "active".to_string(),
+                    statement: "Keep retry backoff bounded | check \"line\" \nnextline".to_string(),
+                    evidence_raw: "commit:abcdef123456".to_string(),
+                    evidence_meta_json: "{\"commit\":\"abcdef123456\"}".to_string(),
+                    anchor_display: "src/alpha.rs::alpha_fn".to_string(),
+                    anchors: vec![ValidatedAnchorRecord {
+                        anchor_id: "anc_1".to_string(),
+                        file_path: "src/alpha.rs".to_string(),
+                        symbol_name: Some("alpha_fn".to_string()),
+                        canonical_key: Some("rust::src/alpha.rs::fn#alpha_fn".to_string()),
+                        signature_hash: Some("sig_secret_internal".to_string()),
+                        fp_v1_legacy: Some("v1_internal_hash".to_string()),
+                        fp_v2_ast: Some("v2_internal_ast_hash".to_string()),
+                        last_state_in_db: AnchorState::AnchorUnchanged,
+                        verified_state: AnchorState::CodeModifiedSinceSaved,
+                        session_coherence: jev_locate::SessionCoherenceState::CoherentWithStage0Capture,
+                        verification_quality: jev_locate::AnchorVerificationQuality::FullAstV2Mismatch,
+                    }],
+                    links: vec![LoadedMemoryLink {
+                        src_shard_id: "mem_test_1".to_string(),
+                        dst_shard_id: "mem_test_2".to_string(),
+                        link_type: "corroborates".to_string(),
+                    }],
+                    conflict_partners: vec![ConflictPartnerSummary {
+                        partner_id: "mem_conflict_9".to_string(),
+                        kind_raw: "COSTLY_DEAD_END".to_string(),
+                        trust_raw: "TENTATIVE".to_string(),
+                        status_raw: "active".to_string(),
+                        statement: "Conflicting assumption".to_string(),
+                    }],
+                    validation: jev_locate::MemoryValidationVector {
+                        store_access: MemoryValidationStatus::Available,
+                        session_coherence: jev_locate::SessionCoherenceState::CoherentWithStage0Capture,
+                        resolver_authority: jev_locate::ResolverAuthority::VerifiedNativeUnifiedResolver,
+                        anchor_verification_quality: jev_locate::AnchorVerificationQuality::FullAstV2Mismatch,
+                        anchor_state: AnchorState::CodeModifiedSinceSaved,
+                        technical_evidence: TechnicalEvidenceStrength::WeakCommitAssociation,
+                        human_authority: HumanAuthorityStrength::None,
+                        binding_authority_granted: false,
+                        semantic_consistency: jev_locate::SemanticConsistencyState::NotEvaluatedFreeText,
+                        decay: L4ConservativeDecayResult {
+                            effective_ts: 1700000000.0,
+                            age_days: 5.0,
+                            raw_weight: 0.962222,
+                            rounded_weight: 0.962222,
+                            half_life_days: 90.0,
+                            corroboration_multiplier: 1.0,
+                            clamped_future_skew: false,
+                            skew_secs: 0.0,
+                            corroboration_refresh_suspect: false,
+                            below_threshold: false,
+                            suppression_reason: Some(L4DecaySuppressionReason::BelowInfluenceThreshold),
+                        },
+                        influence_state: jev_locate::MemoryInfluenceState::AdvisoryWithCaveat,
+                        may_override_graph: false,
+                        reason_codes: vec![
+                            MemoryReasonCode::FreeTextNotSemanticallyEvaluated,
+                            MemoryReasonCode::ConflictGroupPreserved,
+                        ],
+                        caveats: vec!["Verify modified implementation directly.".to_string()],
+                    },
+                }],
+                diagnostics: MemoryContextDiagnostics {
+                    status: MemoryValidationStatus::PartialBudgetOrRowSkipped,
+                    status_reason: "Row skipped by budget".to_string(),
+                    live_wal_deferred_to_l5: true,
+                    regime_b_activated: false,
+                    production_memory_availability_completed_by_l4: false,
+                    load_diagnostics: BoundedMemoryLoadDiagnostics {
+                        shard_rows_truncated: true,
+                        truncated_by_budget_or_malformed: true,
+                        intermediate_bytes_used: 4096,
+                        ..BoundedMemoryLoadDiagnostics::default()
+                    },
+                    anchor_files_read: 3,
+                    clean_anchor_source_bytes_read: 1024,
+                    dirty_anchor_source_bytes_charged: 0,
+                    aggregate_anchor_source_bytes_read: 1024,
+                    anchor_source_budget_rejections: 1,
+                    git_ancestry_checks_run: 1,
+                    truncated_by_dto_budget: false,
+                    dto_logical_bytes: 2048,
+                    notes: vec!["bounded note".to_string()],
+                },
+            },
+            accounting: L4ResourceAccounting {
+                l4_envelope_fixed_bytes: 128,
+                shortlist_logical_bytes: 512,
+                impact_logical_bytes: 256,
+                memory_logical_bytes: 2048,
+                total_l4_dto_bytes: 2944,
+                max_total_l4_dto_bytes: 262_144,
+                shortlist_preserved_unmodified: true,
+                pre_clone_shortlist_gate_passed: true,
+                total_budget_trimmed_optional_l4: false,
+            },
+            provenance_verified: true,
+            l4_limitations: vec!["Bounded L4"],
+        }
+    }
+
+    #[test]
+    fn brief_projection_is_path_only_even_with_populated_upstream_symbols() {
+        let l4 = test_brief_l4_fixture();
+        let rid = format!("loc_{}", "a".repeat(64));
+        let proj = build_brief_projection(
+            Path::new("."),
+            &rid,
+            true,
+            2_000_000_000.0,
+            FreshnessStateKind::UsableFresh,
+            true,
+            &[],
+            &l4,
+        );
+        let jv = proj.to_json_value();
+        let txt = render_brief_text(&proj);
+
+        assert_eq!(jv["detail"], "brief");
+        assert_eq!(jv["status"]["range_mode"], "path_only_v1");
+        assert_eq!(jv["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(jv["candidates"][0]["index"], 0);
+        assert_eq!(jv["candidates"][0]["rel_path"], "src/alpha.rs");
+        assert!(jv["candidates"][0]["range"].is_null());
+        assert_eq!(jv["candidates"][0]["limitations"], json!([]));
+        assert_eq!(jv["candidates"][1]["rel_path"], "src/broken.rs");
+        assert!(jv["candidates"][1]["range"].is_null());
+        assert_eq!(
+            jv["candidates"][1]["limitations"],
+            json!([
+                "parse_status=partial_error",
+                "call_graph=unavailable",
+                "unresolved_references=3"
+            ])
+        );
+        assert!(txt.contains("range=none"));
+        assert!(!txt.contains("L10-L25"));
+    }
+
+    #[test]
+    fn brief_memory_projection_preserves_operative_fields_and_omits_forensic_hashes() {
+        let l4 = test_brief_l4_fixture();
+        let refs = build_delivery_refs(&l4.memory.advisories);
+        let rid = format!("loc_{}", "b".repeat(64));
+        let proj = build_brief_projection(
+            Path::new("."),
+            &rid,
+            true,
+            2_000_000_000.0,
+            FreshnessStateKind::UsableFresh,
+            true,
+            &[],
+            &l4,
+        );
+        let jv = proj.to_json_value();
+        let json_s = serde_json::to_string_pretty(&jv).unwrap();
+        let txt = render_brief_text(&proj);
+
+        assert_eq!(jv["memory"]["enabled"], true);
+        assert_eq!(jv["memory"]["advisory_count"], refs.len());
+        assert_eq!(jv["memory"]["advisories"][0]["shard_id"], refs[0].id);
+        assert_eq!(jv["memory"]["advisories"][0]["store_key"], refs[0].store_key);
+        assert_eq!(jv["memory"]["advisories"][0]["statement"], l4.memory.advisories[0].statement);
+        assert_eq!(jv["memory"]["advisories"][0]["evidence_meta_json"], "{\"commit\":\"abcdef123456\"}");
+        assert_eq!(jv["memory"]["advisories"][0]["anchors"][0]["anchor_id"], "anc_1");
+        assert_eq!(
+            jv["memory"]["advisories"][0]["validation"]["anchor_state"],
+            "CODE_MODIFIED_SINCE_SAVED"
+        );
+        assert_eq!(
+            jv["memory"]["advisories"][0]["conflict_partners"][0]["partner_id"],
+            "mem_conflict_9"
+        );
+        assert_eq!(jv["memory"]["advisories"][0]["links"][0]["link_type"], "corroborates");
+        assert_eq!(jv["memory"]["diagnostics"]["status"], "partial_budget_or_row_skipped");
+        assert_eq!(
+            jv["memory"]["diagnostics"]["load_truncations"],
+            json!(["shard_rows_truncated", "truncated_by_budget_or_malformed"])
+        );
+
+        // Forensic hashes & pure internal counters omitted in both JSON & Text
+        for omitted in [
+            "fp_v1_legacy",
+            "fp_v2_ast",
+            "signature_hash",
+            "anchor_files_read",
+            "clean_anchor_source_bytes_read",
+            "dto_logical_bytes",
+            "intermediate_bytes_used",
+            "regime_b_activated",
+        ] {
+            assert!(!json_s.contains(omitted), "JSON leaked omitted field {omitted}");
+            assert!(!txt.contains(omitted), "Text leaked omitted field {omitted}");
+        }
+        assert!(txt.contains("mem_test_1"));
+        assert!(txt.contains("CODE_MODIFIED_SINCE_SAVED"));
+    }
+
+    #[test]
+    fn brief_impact_counts_preserves_incomplete_and_unknown_states() {
+        let mut l4 = test_brief_l4_fixture();
+        l4.impact.peer_status = None;
+        l4.impact.diagnostics.completeness_status = ImpactCompletenessStatus::UnsupportedByView;
+        l4.impact.diagnostics.truncated_by_budget = true;
+        let rid = format!("loc_{}", "c".repeat(64));
+        let proj = build_brief_projection(
+            Path::new("."),
+            &rid,
+            true,
+            2_000_000_000.0,
+            FreshnessStateKind::UsableWithDirtyOverlay,
+            false,
+            &[],
+            &l4,
+        );
+        let jv = proj.to_json_value();
+        let txt = render_brief_text(&proj);
+
+        assert_eq!(jv["impact_counts"]["observed_only"], true);
+        assert!(jv["impact_counts"]["peer_status"].is_null());
+        assert_eq!(jv["impact_counts"]["completeness_status"], "unsupported_by_view");
+        assert_eq!(jv["impact_counts"]["truncated_by_budget"], true);
+        assert_eq!(jv["impact_counts"]["empty_is_not_proof_of_source_absence"], true);
+        assert_eq!(jv["memory"]["enabled"], false);
+        assert_eq!(jv["memory"]["status"], "disabled_by_flag");
+        assert!(jv["memory"]["diagnostics"].is_null());
+        assert!(txt.contains("completeness=unsupported_by_view"));
+        assert!(txt.contains("peer_status=null"));
+    }
+
+    #[test]
+    fn brief_expand_section_and_text_escaping_injection_safety() {
+        let l4 = test_brief_l4_fixture();
+        let rid = format!("loc_{}", "d".repeat(64));
+        let warnings = vec!["warn\nFAKE_LINE: inject | \"quoted\"".to_string()];
+
+        let proj_cached = build_brief_projection(
+            Path::new("/tmp/my repo's path"),
+            &rid,
+            true,
+            2_000_000_123.0,
+            FreshnessStateKind::UsableFresh,
+            true,
+            &warnings,
+            &l4,
+        );
+        let jv_c = proj_cached.to_json_value();
+        let txt_c = render_brief_text(&proj_cached);
+        assert_eq!(jv_c["expand"]["available"], true);
+        assert_eq!(jv_c["expand"]["retention_seconds"], 86_400);
+        assert!(jv_c["expand"]["command_template"]
+            .as_str()
+            .unwrap()
+            .contains("'/tmp/my repo'\\''s path'"));
+        assert!(!txt_c.contains("\nFAKE_LINE:"));
+
+        let proj_uncached = build_brief_projection(
+            Path::new("."),
+            &rid,
+            false,
+            2_000_000_123.0,
+            FreshnessStateKind::UsableFresh,
+            true,
+            &[],
+            &l4,
+        );
+        let jv_u = proj_uncached.to_json_value();
+        assert_eq!(jv_u["expand"]["available"], false);
+        assert!(jv_u["expand"]["result_id"].is_null());
+        assert_eq!(jv_u["expand"]["sections"], json!([]));
+        assert!(jv_u["expand"]["command_template"].is_null());
+        assert!(jv_u["expand"]["retention_seconds"].is_null());
+    }
+
+    #[test]
+    fn brief_write_flush_and_maybe_commit_broken_pipe_skips_receipts() {
+        let l4 = test_brief_l4_fixture();
+        let rid = format!("loc_{}", "e".repeat(64));
+        let proj = build_brief_projection(
+            Path::new("."),
+            &rid,
+            true,
+            2_000_000_000.0,
+            FreshnessStateKind::UsableFresh,
+            true,
+            &[],
+            &l4,
+        );
+        let txt = render_brief_text(&proj);
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut writer = TraceWriter {
+            fail_flush: true,
+            written: Vec::new(),
+            trace: Rc::clone(&trace),
+            write_logged: false,
+        };
+        let commit_trace = Rc::clone(&trace);
+        let code = write_flush_and_maybe_commit(&mut writer, txt.as_bytes(), || {
+            commit_trace.borrow_mut().push("commit_invoked");
+        });
+        assert_eq!(code, ExitCode::TransientError);
+        assert_eq!(code as i32, 13);
+        assert!(!trace.borrow().contains(&"commit_invoked"));
     }
 }

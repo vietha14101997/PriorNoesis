@@ -6,7 +6,7 @@
 
 | Lệnh v1.3.3 | Lệnh `jev` v2.0 | Ghi chú |
 |---|---|---|
-| `python3 locate.py ...` | `jev locate ...` | Mặc định `--detail compact`, `--top 6`, `--wide-limit 40`, `--deep-limit 10`, `--threshold 0.32`, `--workers 8` |
+| `python3 locate.py ...` | `jev locate ...` | Mặc định `--detail compact` (hỗ trợ `--detail brief\|compact\|impact\|full`), `--top 6`, `--wide-limit 40`, `--deep-limit 10`, `--threshold 0.32`, `--workers 8` |
 | `python3 locate.py expand <id>` | `jev locate expand <id> --section <sec>` | `<sec>`: `impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full` |
 | `python3 anchor.py save\|quick-save\|show\|status\|clear\|telemetry` | `jev anchor save\|quick-save\|show\|status\|clear\|telemetry` | Thêm `--verify-pins` (bật mặc định ở v2.0) |
 | `python3 anchor.py hook` | `jev hook` | Đọc stdin JSON, xuất stdout theo host adapter, luôn exit `0` |
