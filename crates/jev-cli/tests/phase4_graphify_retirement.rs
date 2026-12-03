@@ -1042,6 +1042,306 @@ fn p4_i2_dry_run_flags_malformed_and_backup_failure_before_mutation() {
     assert!(proj_rules_dir.join("graphify.md").is_file());
 }
 
+#[test]
+fn p4_i2_r01_existing_or_overlapping_backup_dir_fails_without_touching_files() {
+    let env = TestEnv::new();
+
+    let g_skill = env.home.join(".gemini/config/skills/graphify");
+    fs::create_dir_all(&g_skill).unwrap();
+    fs::write(g_skill.join(".graphify_version"), "0.9.112\n").unwrap();
+    fs::write(g_skill.join("SKILL.md"), "# Graphify\nRun `graphify query` on `graphify-out/`\n")
+        .unwrap();
+
+    // Pre-existing non-empty user backup dir with 0o755 must NEVER be overwritten, chmodded, or deleted.
+    let existing_bak = env._tmp.path().join("existing_user_bak");
+    fs::create_dir_all(&existing_bak).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&existing_bak, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(existing_bak.join("important.txt"), b"keep-safe").unwrap();
+
+    let pre_home = dir_snapshot(&env.home);
+    let pre_data = dir_snapshot(&env.data);
+
+    let out = env.run_with_extra_env(
+        &[
+            "install",
+            "--global",
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--retire-standalone-graphify",
+            "--json",
+        ],
+        &[("JEV_GRAPHIFY_BACKUP_DIR", &existing_bak.to_string_lossy())],
+    );
+    assert_eq!(out.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()["error_code"],
+        "BACKUP_FAILED"
+    );
+    assert_eq!(fs::read(existing_bak.join("important.txt")).unwrap(), b"keep-safe");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&existing_bak).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+    assert_eq!(dir_snapshot(&env.home), pre_home);
+    assert_eq!(dir_snapshot(&env.data), pre_data);
+
+    // Overlapping host tree, binary target path, custom --bin-dir root, data_dir, and graphify-out must all fail before mutation.
+    let fresh_bin = env._tmp.path().join("fresh_bin_dir");
+    for (bin_arg, overlap) in [
+        (env.bin.as_path(), env.home.join(".claude/nested_bak")),
+        (env.bin.as_path(), env.bin.join(expected_identity())),
+        (fresh_bin.as_path(), fresh_bin.clone()),
+        (env.bin.as_path(), env.data.join("custom_bak")),
+        (env.bin.as_path(), env.home.join("graphify-out/bak")),
+    ] {
+        let ov_out = env.run_with_extra_env(
+            &[
+                "install",
+                "--global",
+                "--bin-dir",
+                &bin_arg.to_string_lossy(),
+                "--retire-standalone-graphify",
+                "--json",
+            ],
+            &[("JEV_GRAPHIFY_BACKUP_DIR", &overlap.to_string_lossy())],
+        );
+        assert_eq!(ov_out.status.code(), Some(12), "overlap {} should fail", overlap.display());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&ov_out.stderr).unwrap()["error_code"],
+            "BACKUP_FAILED"
+        );
+        assert_eq!(dir_snapshot(&env.home), pre_home);
+        assert_eq!(dir_snapshot(&env.data), pre_data);
+        assert!(!fresh_bin.exists());
+    }
+}
+
+#[test]
+fn p4_i2_r03_empty_subdirs_modes_and_unix_backslash_or_corrupt_inventory() {
+    let env = TestEnv::new();
+    let skill = env.home.join(".claude/skills/graphify");
+    let empty_sub = skill.join("empty_tools");
+    fs::create_dir_all(&empty_sub).unwrap();
+    fs::write(skill.join(".graphify_version"), "0.9.112\n").unwrap();
+    fs::write(skill.join("SKILL.md"), "# Graphify\n").unwrap();
+    let script = skill.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&empty_sub, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Fresh backup dir retires cleanly, recording empty_tools dir & modes in restore_manifest.json.
+    let bak1 = env._tmp.path().join("bak_dir_integrity");
+    let ret = env.run_with_extra_env(
+        &[
+            "install",
+            "--global",
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--retire-standalone-graphify",
+            "--json",
+        ],
+        &[("JEV_GRAPHIFY_BACKUP_DIR", &bak1.to_string_lossy())],
+    );
+    assert!(ret.status.success(), "{}", String::from_utf8_lossy(&ret.stderr));
+    assert!(!skill.exists());
+    assert!(bak1.join(".claude__skills__graphify/empty_tools").is_dir());
+
+    let mf: Value =
+        serde_json::from_str(&fs::read_to_string(bak1.join("restore_manifest.json")).unwrap())
+            .unwrap();
+    let dir_entry = mf["restores"].as_array().unwrap()[0].clone();
+    assert!(dir_entry["original_dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["rel_path"] == "empty_tools" && d["mode"] == 0o750));
+
+    // Unmanifested extra file placed inside backup archive fails closed with BACKUP_CORRUPTED (bijection).
+    let rogue = bak1.join(".claude__skills__graphify/rogue.txt");
+    fs::write(&rogue, b"tampered").unwrap();
+    let bad_res = env.run(&[
+        "install",
+        "--restore-standalone-graphify",
+        &bak1.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(bad_res.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bad_res.stderr).unwrap()["error_code"],
+        "BACKUP_CORRUPTED"
+    );
+    assert!(!skill.exists());
+    fs::remove_file(&rogue).unwrap();
+
+    // Clean restore recreates empty_tools dir and exact modes.
+    let ok_res = env.run(&[
+        "install",
+        "--restore-standalone-graphify",
+        &bak1.to_string_lossy(),
+        "--json",
+    ]);
+    assert!(ok_res.status.success(), "{}", String::from_utf8_lossy(&ok_res.stderr));
+    assert!(empty_sub.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&empty_sub).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    // Literal backslash in filename inside Unix skill dir fails closed cleanly before deleting anything.
+    fs::write(skill.join("bad\\file.txt"), b"x").unwrap();
+    let bak2 = env._tmp.path().join("bak_backslash_fail");
+    let bs_ret = env.run_with_extra_env(
+        &[
+            "install",
+            "--global",
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--retire-standalone-graphify",
+            "--json",
+        ],
+        &[("JEV_GRAPHIFY_BACKUP_DIR", &bak2.to_string_lossy())],
+    );
+    assert_eq!(bs_ret.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bs_ret.stderr).unwrap()["error_code"],
+        "UNSAFE_TARGET_PATH"
+    );
+    assert!(!bak2.exists());
+    assert!(skill.join("bad\\file.txt").is_file());
+}
+
+#[test]
+fn p4_i2_r04_structural_mcp_command_toml_md_guards_and_rule_sync_safety() {
+    let env = TestEnv::new();
+
+    // 1. False-positive MCP entries (--note "graphify.serve", --comment "graphifyy", custom wrapper) vs real Graphify
+    let mcp_cfg = env.home.join(".gemini/antigravity/mcp_config.json");
+    fs::create_dir_all(mcp_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &mcp_cfg,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "false-note": {"command": "echo", "args": ["--note", "graphify.serve"]},
+                "false-comment": {"command": "uv", "args": ["run", "--comment", "graphifyy", "mytool"]},
+                "custom-graphify-helper": {"command": "node", "args": ["helper.js"]},
+                "real-graphify": {"command": "uv", "args": ["run", "-m", "graphify.serve"]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. False-positive hooks (grep graphify, echo "graphify.serve") vs real graphify hook
+    let claude_cfg = env.home.join(".claude/settings.json");
+    fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &claude_cfg,
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "grep graphify README.md"}]},
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo \"graphify.serve\""}]},
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "graphify hook pre-tool"}]}
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3. TOML multiline string mentioning [mcp_servers.graphify] + valid [mcp_servers.other] must stay untouched!
+    let codex_toml = env.home.join(".codex/config.toml");
+    fs::create_dir_all(codex_toml.parent().unwrap()).unwrap();
+    let orig_toml = "notes = \"\"\"\n[mcp_servers.graphify]\ncommand = \"uv\"\n\"\"\"\n\n[mcp_servers.other]\ncommand = \"npx\"\n";
+    fs::write(&codex_toml, orig_toml).unwrap();
+
+    // 4. Unmodified MD with trailing whitespace/blank lines must remain untouched byte-for-byte!
+    let gem_md = env.home.join(".gemini/GEMINI.md");
+    fs::create_dir_all(gem_md.parent().unwrap()).unwrap();
+    let orig_gem_md = "# Clean Notes\n\nNo graphify marker here.\n\n\n";
+    fs::write(&gem_md, orig_gem_md).unwrap();
+
+    // 5. Ambiguous Markdown (nested <!-- graphify -->) must be preserved untouched & reported in skipped!
+    let agents_md = env.home.join(".codex/AGENTS.md");
+    fs::create_dir_all(agents_md.parent().unwrap()).unwrap();
+    let orig_agents_md = "# Header\n<!-- graphify -->\n<!-- graphify -->\nnested\n<!-- /graphify -->\n";
+    fs::write(&agents_md, orig_agents_md).unwrap();
+
+    // 6. Real Graphify rule file so restore & rule sync run end-to-end
+    let g_rule = env.home.join(".claude/rules/graphify.md");
+    fs::create_dir_all(g_rule.parent().unwrap()).unwrap();
+    fs::write(&g_rule, "# Rule\nRun `graphify query` on `graphify-out/`\n").unwrap();
+
+    let bak = env._tmp.path().join("bak_r04");
+    let ret = env.run_with_extra_env(
+        &[
+            "install",
+            "--global",
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--retire-standalone-graphify",
+            "--json",
+        ],
+        &[("JEV_GRAPHIFY_BACKUP_DIR", &bak.to_string_lossy())],
+    );
+    assert!(ret.status.success(), "{}", String::from_utf8_lossy(&ret.stderr));
+    let ret_json: Value = serde_json::from_slice(&ret.stdout).unwrap();
+    assert!(ret_json["graphify_retirement"]["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["reason"].as_str().unwrap_or("").starts_with("ambiguous_markdown_preserved")));
+
+    let m_after: Value = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+    assert!(m_after["mcpServers"].get("false-note").is_some());
+    assert!(m_after["mcpServers"].get("false-comment").is_some());
+    assert!(m_after["mcpServers"].get("custom-graphify-helper").is_some());
+    assert!(m_after["mcpServers"].get("real-graphify").is_none());
+
+    let c_after: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+    let cmds: Vec<&str> = c_after["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["hooks"][0]["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(cmds, vec!["grep graphify README.md", "echo \"graphify.serve\""]);
+
+    assert_eq!(fs::read_to_string(&codex_toml).unwrap(), orig_toml);
+    assert_eq!(fs::read_to_string(&gem_md).unwrap(), orig_gem_md);
+    assert!(fs::read_to_string(&agents_md).unwrap().starts_with(orig_agents_md));
+
+    // User modifies JEV rule block in ~/.claude/CLAUDE.md -> restore MUST NOT overwrite user edit!
+    let claude_md = env.home.join(".claude/CLAUDE.md");
+    let user_modified = fs::read_to_string(&claude_md)
+        .unwrap()
+        .replace("<!-- jev-locate-routing:start -->", "<!-- jev-locate-routing:start -->\n# User Custom");
+    fs::write(&claude_md, &user_modified).unwrap();
+
+    let res = env.run(&[
+        "install",
+        "--restore-standalone-graphify",
+        &bak.to_string_lossy(),
+        "--json",
+    ]);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let res_json: Value = serde_json::from_slice(&res.stdout).unwrap();
+    let synced = res_json["rule_syncs_updated"].as_array().unwrap();
+    assert!(!synced.iter().any(|v| v.as_str().unwrap().contains("CLAUDE.md")));
+    assert_eq!(fs::read_to_string(&claude_md).unwrap(), user_modified);
+}
+
 trait ReadUtf8Ext {
     fn read_to_string_utf8(&self) -> String;
 }

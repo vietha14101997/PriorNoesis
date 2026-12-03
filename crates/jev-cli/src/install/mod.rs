@@ -526,7 +526,7 @@ fn validate_raw_manifest_path(raw: &str, field: &str) -> Result<PathBuf, Install
     Ok(p)
 }
 
-fn validate_sha256_hex(sha: &str, field: &str) -> Result<(), InstallError> {
+pub(super) fn validate_sha256_hex(sha: &str, field: &str) -> Result<(), InstallError> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(InstallError::new(
             "INVALID_MANIFEST",
@@ -646,7 +646,7 @@ pub(super) fn check_not_protected_path(
 
 /// Validates manifest scope, binary identity, and every owned file, hook, and rule record
 /// against the concrete allowlisted targets for `scope` before any disk mutations.
-fn validate_manifest_for_scope(
+pub(super) fn validate_manifest_for_scope(
     manifest: &NativeInstallManifest,
     manifest_path: &Path,
     scope: &InstallScope,
@@ -1314,6 +1314,14 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
         hook_mutations.push(hm);
     }
 
+    let extra_install_targets: Vec<PathBuf> = std::iter::once(binary_plan.target_path().to_path_buf())
+        .chain(std::iter::once(manifest_path.clone()))
+        .chain(file_actions.iter().map(|act| match act {
+            FileWriteAction::Write { path, .. } | FileWriteAction::Unchanged { path, .. } => {
+                path.clone()
+            }
+        }))
+        .collect();
     let run_stamp = format!("{}", now_unix_secs() as u64);
     let graphify_retirement = if args.retire_standalone_graphify {
         Some(graphify::plan_graphify_retirement(
@@ -1323,6 +1331,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
             &run_stamp,
             &rule_mutations,
             &hook_mutations,
+            &extra_install_targets,
         )?)
     } else {
         None
@@ -1593,7 +1602,7 @@ pub(super) fn write_pending_backups(
     Ok(created)
 }
 
-fn partial_apply_error(
+pub(super) fn partial_apply_error(
     code: &'static str,
     message: String,
     completed: &[String],
@@ -1794,18 +1803,40 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
             .collect()
     };
 
+    let attach_retire_recovery = |mut err: InstallError| -> InstallError {
+        if let Some(ref retire) = plan.graphify_retirement {
+            if retire.has_mutations() {
+                if let Some(Value::Object(ref mut map)) = err.details {
+                    map.insert(
+                        "graphify_backup_dir".to_string(),
+                        json!(retire.backup_dir.to_string_lossy().into_owned()),
+                    );
+                    map.insert(
+                        "restore_manifest_path".to_string(),
+                        json!(retire
+                            .backup_dir
+                            .join("restore_manifest.json")
+                            .to_string_lossy()
+                            .into_owned()),
+                    );
+                }
+            }
+        }
+        err
+    };
+
     // Phase C: Apply all mutations sequentially.
     if let BinaryPlan::Copy { dst, .. } = &plan.binary_plan {
         let bin_bytes = verified_bin_bytes.as_deref().unwrap_or(&[]);
         if let Err(e) = write_atomic_mode(dst, bin_bytes, Some(0o755)) {
-            return Err(partial_apply_error(
+            return Err(attach_retire_recovery(partial_apply_error(
                 "WRITE_FAILED",
                 format!("Failed placing binary '{}': {e}", dst.display()),
                 &completed,
                 &created_backups,
                 &remaining_after(&completed),
                 None,
-            ));
+            )));
         }
         completed.push(dst.to_string_lossy().into_owned());
     }
@@ -1829,14 +1860,14 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
                 ..
             } => {
                 if let Err(e) = write_atomic_mode(path, new_bytes, Some(*mode)) {
-                    return Err(partial_apply_error(
+                    return Err(attach_retire_recovery(partial_apply_error(
                         "WRITE_FAILED",
                         format!("Failed writing '{}': {e}", path.display()),
                         &completed,
                         &created_backups,
                         &remaining_after(&completed),
                         None,
-                    ));
+                    )));
                 }
                 completed.push(path.to_string_lossy().into_owned());
                 owned_files.push(OwnedFileRecord {
@@ -1860,14 +1891,14 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         {
             if let Some(ref bytes) = new_bytes {
                 if let Err(e) = write_atomic_mode(path, bytes, Some(*mode)) {
-                    return Err(partial_apply_error(
+                    return Err(attach_retire_recovery(partial_apply_error(
                         "WRITE_FAILED",
                         format!("Failed updating rule file '{}': {e}", path.display()),
                         &completed,
                         &created_backups,
                         &remaining_after(&completed),
                         None,
-                    ));
+                    )));
                 }
                 completed.push(path.to_string_lossy().into_owned());
             }
@@ -1882,7 +1913,7 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
     for hm in &plan.hook_mutations {
         if let Some(ref bytes) = hm.new_bytes {
             if let Err(e) = write_atomic_mode(&hm.config_path, bytes, Some(hm.mode)) {
-                return Err(partial_apply_error(
+                return Err(attach_retire_recovery(partial_apply_error(
                     "WRITE_FAILED",
                     format!(
                         "Failed updating hook config '{}': {e}",
@@ -1892,7 +1923,7 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
                     &created_backups,
                     &remaining_after(&completed),
                     None,
-                ));
+                )));
             }
             completed.push(hm.config_path.to_string_lossy().into_owned());
         }
@@ -1903,14 +1934,14 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
 
     if let Some(ref retire) = plan.graphify_retirement {
         if let Err(msg) = graphify::apply_retire_mutations(retire, &mut completed) {
-            return Err(partial_apply_error(
+            return Err(attach_retire_recovery(partial_apply_error(
                 "WRITE_FAILED",
                 msg,
                 &completed,
                 &created_backups,
                 &remaining_after(&completed),
                 None,
-            ));
+            )));
         }
     }
 
@@ -1939,14 +1970,14 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         backups: all_backups,
     };
     if let Err(msg) = save_manifest(&plan.manifest_path, &manifest) {
-        return Err(partial_apply_error(
+        return Err(attach_retire_recovery(partial_apply_error(
             "WRITE_FAILED",
             msg,
             &completed,
             &created_backups,
             &remaining_after(&completed),
             None,
-        ));
+        )));
     }
 
     Ok(created_backups)

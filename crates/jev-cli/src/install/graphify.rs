@@ -2,19 +2,19 @@ use crate::install::assets::{
     always_on_rule_block_variant, quote_cli_arg, render_project_locate_rule, BinaryIdentity,
 };
 use crate::install::hosts::{
-    ensure_no_duplicate_json_keys, find_unique_rule_block, global_rule_targets,
-    global_rule_uninstall_extra_targets, read_existing_regular_text, PlannedHookMutation,
-    RuleBlockPlan,
+    ensure_no_duplicate_json_keys, find_unique_rule_block, read_existing_regular_text,
+    render_upserted_rule_block_text, PlannedHookMutation, RuleBlockPlan,
 };
 use crate::install::manifest::{load_manifest, manifest_path_for, save_manifest, InstallScope};
 use crate::install::{
     check_not_protected_path, ensure_safe_directory_target, ensure_safe_file_target,
-    format_skill_root, revalidate_existing_with_sha, same_logical_path, write_pending_backups,
-    InstallError, PendingBackup, PendingBackupKind,
+    format_skill_root, partial_apply_error, revalidate_existing_with_sha, same_logical_path,
+    unique_private_backup_subdir, validate_manifest_for_scope, validate_sha256_hex,
+    write_pending_backups, InstallError, PendingBackup, PendingBackupKind,
 };
 use jev_core::paths::{
-    ensure_private_dir, expand_tilde, path_is_within_workspace_checked, resolve_home_dir,
-    resolve_path_fail_closed, sha256_hex, write_atomic_mode, write_private_atomic, ResolvedPaths,
+    current_euid, expand_tilde, resolve_home_dir, resolve_path_fail_closed, sha256_hex,
+    validate_existing_file_security, write_atomic_mode, write_private_atomic, ResolvedPaths,
 };
 use jev_core::{now_unix_secs, ExitCode};
 use serde_json::{json, Map, Value};
@@ -24,6 +24,12 @@ use std::path::{Component, Path, PathBuf};
 
 const RESTORE_MANIFEST_FILENAME: &str = "restore_manifest.json";
 const RESTORE_MANIFEST_VERSION: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedDirEntry {
+    pub rel_path: String,
+    pub mode: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct StagedDirFile {
@@ -37,6 +43,8 @@ pub struct StagedDirFile {
 pub struct DirArchivePlan {
     pub orig_path: PathBuf,
     pub backup_rel: String,
+    pub root_mode: u32,
+    pub dirs: Vec<StagedDirEntry>,
     pub files: Vec<StagedDirFile>,
 }
 
@@ -102,6 +110,7 @@ impl RetireGraphifyPlan {
             + self.copy_edits.len()
     }
 
+    /// Lists only live-target Phase C mutations; `restore_manifest.json` is written and verified in Phase B.
     pub fn planned_write_paths(&self) -> Vec<String> {
         let mut out = Vec::new();
         for ce in &self.copy_edits {
@@ -115,14 +124,6 @@ impl RetireGraphifyPlan {
         }
         for da in &self.dir_archives {
             out.push(da.orig_path.to_string_lossy().into_owned());
-        }
-        if self.has_mutations() {
-            out.push(
-                self.backup_dir
-                    .join(RESTORE_MANIFEST_FILENAME)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
         }
         out
     }
@@ -200,7 +201,7 @@ fn global_md_rel_targets() -> &'static [&'static str] {
 }
 
 fn project_md_rel_targets() -> &'static [&'static str] {
-    &[".claude/CLAUDE.md"]
+    &["GEMINI.md", "CLAUDE.md", "AGENTS.md"]
 }
 
 fn global_toml_rel_targets() -> &'static [&'static str] {
@@ -212,693 +213,916 @@ fn project_toml_rel_targets() -> &'static [&'static str] {
 }
 
 fn global_mcp_cache_parent_rels() -> &'static [&'static str] {
-    &[".gemini/antigravity/mcp", ".gemini/antigravity-cli/mcp"]
+    &[".gemini/antigravity/mcp", ".claude/mcp", ".codex/mcp"]
 }
 
 fn tag_for_rel(rel: &str) -> String {
     rel.replace('/', "__")
 }
 
-/// Match Graphify MCP server configurations strictly by `command`/`args`, never by server key name.
-pub fn is_graphify_mcp_server(cmd: &str, args: &[String]) -> bool {
-    let cmd_norm = cmd.trim().to_ascii_lowercase();
-    let args_norm: Vec<String> = args
-        .iter()
-        .map(|a| a.trim().to_ascii_lowercase())
-        .collect();
-    let mut tokens = Vec::with_capacity(1 + args_norm.len());
-    tokens.push(cmd_norm.clone());
-    tokens.extend(args_norm.iter().cloned());
-    let joined = tokens.join(" ");
+// ---------- Structural Positive Identification (I2-R04) ----------
 
-    if joined.contains("graphify.serve") || joined.contains("graphifyy") {
+fn split_shell_tokens(cmd: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => match c {
+                '"' => quote = None,
+                '\\' => match chars.peek().copied() {
+                    Some(n @ ('"' | '\\' | '$' | '`')) => {
+                        chars.next();
+                        cur.push(n);
+                    }
+                    _ => cur.push(c),
+                },
+                _ => cur.push(c),
+            },
+            Some(_) => return None,
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                '\\' => {
+                    let next = chars.next()?;
+                    cur.push(next);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                ';' | '|' | '&' => {
+                    return None;
+                }
+                _ => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+fn exe_basename(tok: &str) -> &str {
+    let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+fn is_python_exe(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    if matches!(lower.as_str(), "python" | "python3" | "pypy" | "pypy3") {
         return true;
     }
+    if let Some(rest) = lower.strip_prefix("python3.") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+    }
+    false
+}
 
-    let cmd_base = Path::new(&cmd_norm)
-        .file_name()
-        .and_then(|n| n.to_str())
+fn is_graphify_module(mod_name: &str) -> bool {
+    let lower = mod_name.to_ascii_lowercase();
+    lower == "graphify" || lower.starts_with("graphify.")
+}
+
+fn is_graphify_pkg_spec(spec: &str) -> bool {
+    let lower = spec.to_ascii_lowercase();
+    let head = lower
+        .split(['=', '<', '>', '!', '~', '[', '@'])
+        .next()
         .unwrap_or("");
-    let mentions_graphify =
-        matches!(cmd_base, "graphify" | "graphify.exe") || args_norm.iter().any(|a| a == "graphify");
-    mentions_graphify
-        && ["serve", "mcp", "graphify-out", "graph.json"]
-            .iter()
-            .any(|marker| joined.contains(marker))
+    matches!(head, "graphify" | "graphifyy" | "graphify-mcp")
 }
 
-fn is_graphify_mcp_json_value(val: &Value) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    let cmd = obj.get("command").and_then(Value::as_str).unwrap_or("");
-    let args: Vec<String> = obj
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Number(n) => Some(n.to_string()),
-                    Value::Bool(b) => Some(b.to_string()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    is_graphify_mcp_server(cmd, &args)
+fn is_graphify_bin_name(base: &str) -> bool {
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "graphify" | "graphify-mcp" | "graphify-server" | "graphify-hook" | "graphify-cli"
+    )
 }
 
-fn is_jev_owned_command_hint(cmd: &str) -> bool {
-    let lower = cmd.trim().replace('\\', "/").to_ascii_lowercase();
-    if lower.contains("jev/scripts/") {
-        return true;
-    }
-    let toks: Vec<&str> = lower.split_whitespace().collect();
-    for pair in toks.windows(2) {
-        let exe = pair[0].trim_matches(['"', '\'']);
-        let base = Path::new(exe)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if matches!(base, "jev" | "jev.exe" | "jev-offline" | "jev-offline.exe")
-            && pair[1].trim_matches(['"', '\'']) == "hook"
-        {
-            return true;
+fn python_tokens_invoke_graphify(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-m" {
+            return args.get(i + 1).is_some_and(|m| is_graphify_module(m));
+        }
+        if let Some(mod_part) = a.strip_prefix("-m") {
+            return !mod_part.is_empty() && is_graphify_module(mod_part);
+        }
+        if a == "--" || !a.starts_with('-') {
+            return args
+                .get(i)
+                .is_some_and(|script| is_graphify_bin_name(exe_basename(script)));
+        }
+        if matches!(a, "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+        } else {
+            i += 1;
         }
     }
     false
 }
 
-/// Match standalone Graphify hook commands using POSIX-style token boundaries while ignoring
-/// native JEV hooks and unrelated `custom-graphify-*` script paths.
-pub fn is_standalone_graphify_cmd(cmd: &str) -> bool {
-    if is_jev_owned_command_hint(cmd) {
-        return false;
+fn runner_tokens_invoke_graphify(args: &[String], skip_first_subcmd: Option<&str>) -> bool {
+    let mut idx = 0;
+    if let Some(sub) = skip_first_subcmd {
+        if args.first().map(String::as_str) != Some(sub) {
+            return false;
+        }
+        idx = 1;
     }
-    let lower = cmd.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let needle = b"graphify";
-    let mut idx = 0usize;
-    while idx + needle.len() <= bytes.len() {
-        if &bytes[idx..idx + needle.len()] == needle {
-            let prev_ok = idx == 0
-                || matches!(
-                    bytes[idx - 1],
-                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'\\' | b'"' | b'\''
-                );
-            let mut end = idx + needle.len();
-            if bytes.get(end) == Some(&b'y') {
-                end += 1;
+
+    let mut has_graphify_pkg = false;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a == "--" {
+            idx += 1;
+            break;
+        }
+        if let Some(pkg) = a.strip_prefix("--with=").or_else(|| a.strip_prefix("--from=")) {
+            if is_graphify_pkg_spec(pkg) {
+                has_graphify_pkg = true;
             }
-            let next_ok = end == bytes.len()
-                || matches!(
-                    bytes[end],
-                    b' ' | b'\t' | b'\r' | b'\n' | b'.' | b'"' | b'\''
-                );
-            if prev_ok && next_ok {
-                return true;
+            idx += 1;
+            continue;
+        }
+        if matches!(a, "--with" | "-w" | "--from") {
+            if let Some(pkg) = args.get(idx + 1) {
+                if is_graphify_pkg_spec(pkg) {
+                    has_graphify_pkg = true;
+                }
             }
-        }
-        idx += 1;
-    }
-    false
-}
-
-/// Match Devin `permissions.allow` Graphify execution permissions (`Exec(graphify...)` only).
-pub fn is_graphify_exec_permission(item: &str) -> bool {
-    let lower = item.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("exec") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let Some(inner) = rest.strip_prefix('(') else {
-        return false;
-    };
-    let inner = inner.trim_start();
-    if inner.contains("graphify-out/.graphify_python") {
-        return true;
-    }
-    if let Some(after) = inner.strip_prefix("graphify") {
-        let after = after.strip_prefix('y').unwrap_or(after);
-        return after
-            .bytes()
-            .next()
-            .is_some_and(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
-    }
-    false
-}
-
-fn clean_hooks_map(hooks_obj: &mut Map<String, Value>) -> bool {
-    let mut changed = false;
-    let keys: Vec<String> = hooks_obj.keys().cloned().collect();
-    for ev in keys {
-        if ev == "jev_anchor" {
+            idx += 2;
             continue;
         }
-        if ev.to_ascii_lowercase().contains("graphify") {
-            hooks_obj.remove(&ev);
-            changed = true;
+        if matches!(
+            a,
+            "-p" | "--python" | "--directory" | "--project" | "--index-url" | "--extra-index-url"
+                | "--find-links" | "--env-file" | "--spec"
+        ) {
+            idx += 2;
             continue;
         }
-        let Some(entries) = hooks_obj.get(&ev).and_then(Value::as_array).cloned() else {
-            continue;
-        };
-        let mut new_entries = Vec::with_capacity(entries.len());
-        let mut ev_changed = false;
-        for item in entries {
-            let Some(obj) = item.as_object() else {
-                new_entries.push(item);
+        if a == "-m" {
+            return args.get(idx + 1).is_some_and(|m| is_graphify_module(m));
+        }
+        if let Some(m) = a.strip_prefix("-m") {
+            return !m.is_empty() && is_graphify_module(m);
+        }
+        if a.starts_with('-') {
+            if a.contains('=') {
+                idx += 1;
                 continue;
-            };
-            if let Some(inner) = obj.get("hooks").and_then(Value::as_array) {
-                let kept: Vec<Value> = inner
-                    .iter()
-                    .filter(|h| {
-                        !h.get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(is_standalone_graphify_cmd)
-                    })
-                    .cloned()
-                    .collect();
-                if kept.len() != inner.len() {
-                    ev_changed = true;
-                }
-                if !kept.is_empty() {
-                    let mut cloned = obj.clone();
-                    cloned.insert("hooks".to_string(), Value::Array(kept));
-                    new_entries.push(Value::Object(cloned));
-                }
-            } else if obj
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(is_standalone_graphify_cmd)
-            {
-                ev_changed = true;
-            } else {
-                new_entries.push(item);
             }
+            // Unknown option taking values like `--note graphify.serve` stops package/runner matching.
+            return false;
         }
-        if ev_changed {
-            changed = true;
-            if new_entries.is_empty() {
-                hooks_obj.remove(&ev);
-            } else {
-                hooks_obj.insert(ev, Value::Array(new_entries));
-            }
-        }
+        break;
     }
-    changed
+
+    let Some(target) = args.get(idx) else {
+        return false;
+    };
+    let base = exe_basename(target);
+    if is_graphify_bin_name(base) || is_graphify_module(target) || is_graphify_pkg_spec(target) {
+        return true;
+    }
+    if is_python_exe(base) {
+        return python_tokens_invoke_graphify(&args[idx + 1..]);
+    }
+    let _ = has_graphify_pkg;
+    false
 }
 
-pub fn clean_graphify_json_value(
-    root: &mut Map<String, Value>,
-    file_name: &str,
-    retired_mcp_keys: &mut BTreeSet<String>,
-) -> Vec<String> {
-    let mut actions = Vec::new();
-
-    if let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) {
-        let rm_keys: Vec<String> = servers
-            .iter()
-            .filter(|(_, v)| is_graphify_mcp_json_value(v))
-            .map(|(k, _)| k.clone())
-            .collect();
-        if !rm_keys.is_empty() {
-            for k in &rm_keys {
-                servers.remove(k);
-                retired_mcp_keys.insert(k.clone());
-            }
-            actions.push(format!("removed_mcp:{}@{file_name}", rm_keys.join(",")));
+fn is_graphify_invocation_tokens(tokens: &[String]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() && exe_basename(&tokens[i]) == "env" {
+        i += 1;
+        while i < tokens.len() && (tokens[i].starts_with('-') || tokens[i].contains('=')) {
+            i += 1;
         }
     }
+    let Some(cmd) = tokens.get(i) else {
+        return false;
+    };
+    let rest = &tokens[i + 1..];
+    let base = exe_basename(cmd);
 
-    if let Some(projects) = root.get_mut("projects").and_then(Value::as_object_mut) {
-        for proj_val in projects.values_mut() {
-            if let Some(proj_obj) = proj_val.as_object_mut() {
-                if let Some(servers) = proj_obj.get_mut("mcpServers").and_then(Value::as_object_mut) {
-                    let rm_p: Vec<String> = servers
-                        .iter()
-                        .filter(|(_, v)| is_graphify_mcp_json_value(v))
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    if !rm_p.is_empty() {
-                        for k in &rm_p {
-                            servers.remove(k);
-                            retired_mcp_keys.insert(k.clone());
-                        }
-                        actions.push(format!("removed_project_mcp:{}@{file_name}", rm_p.join(",")));
+    if is_graphify_bin_name(base) || is_graphify_module(base) {
+        return true;
+    }
+    if is_python_exe(base) {
+        return python_tokens_invoke_graphify(rest);
+    }
+    match base {
+        "uv" => runner_tokens_invoke_graphify(rest, Some("run")),
+        "uvx" => runner_tokens_invoke_graphify(rest, None),
+        "pipx" => runner_tokens_invoke_graphify(rest, Some("run")),
+        "poetry" | "pdm" => runner_tokens_invoke_graphify(rest, Some("run")),
+        "sh" | "bash" | "zsh" => {
+            for (k, arg) in rest.iter().enumerate() {
+                if matches!(arg.as_str(), "-c" | "-lc") {
+                    if let Some(script) = rest.get(k + 1) {
+                        return split_shell_tokens(script)
+                            .is_some_and(|inner| is_graphify_invocation_tokens(&inner));
                     }
                 }
             }
+            false
         }
+        _ => false,
     }
-
-    if let Some(allow_arr) = root
-        .get_mut("permissions")
-        .and_then(Value::as_object_mut)
-        .and_then(|p| p.get_mut("allow"))
-        .and_then(Value::as_array_mut)
-    {
-        let before = allow_arr.len();
-        allow_arr.retain(|v| !v.as_str().is_some_and(is_graphify_exec_permission));
-        if allow_arr.len() != before {
-            actions.push(format!("cleaned_permissions@{file_name}"));
-        }
-    }
-
-    let hooks_changed = if let Some(hobj) = root.get_mut("hooks").and_then(Value::as_object_mut) {
-        clean_hooks_map(hobj)
-    } else if matches!(file_name, "hooks.json" | "hooks.v1.json") {
-        clean_hooks_map(root)
-    } else {
-        false
-    };
-    if hooks_changed {
-        actions.push(format!("removed_graphify_hooks@{file_name}"));
-    }
-
-    actions
 }
 
-fn parse_toml_string_literal(raw: &str) -> Option<String> {
-    let trimmed = strip_toml_inline_comment(raw).trim();
-    if trimmed.len() < 2 {
+pub fn is_graphify_mcp_server(_server_name: &str, cfg: &Value) -> bool {
+    let Some(obj) = cfg.as_object() else {
+        return false;
+    };
+    let Some(cmd) = obj.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(mut tokens) = split_shell_tokens(cmd) else {
+        return false;
+    };
+    if let Some(args) = obj.get("args") {
+        let Some(arr) = args.as_array() else {
+            return false;
+        };
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return false;
+            };
+            tokens.push(s.to_string());
+        }
+    }
+    is_graphify_invocation_tokens(&tokens)
+}
+
+pub fn is_standalone_graphify_cmd(cmd: &str) -> bool {
+    split_shell_tokens(cmd).is_some_and(|tokens| is_graphify_invocation_tokens(&tokens))
+}
+
+// ---------- JSON / Exec / TOML / Markdown Cleanup Helpers ----------
+
+fn is_standalone_graphify_exec(rule: &str) -> bool {
+    let inner = rule
+        .trim()
+        .strip_prefix("Exec(")
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim);
+    match inner {
+        Some(cmd) => is_standalone_graphify_cmd(cmd),
+        None => false,
+    }
+}
+
+fn filter_hook_value(v: Value) -> (Value, bool) {
+    match v {
+        Value::Object(mut map) => {
+            let mut changed = false;
+            if let Some(Value::Object(hooks_map)) = map.get_mut("hooks") {
+                for (_ev, arr_val) in hooks_map.iter_mut() {
+                    if let Value::Array(arr) = arr_val {
+                        let before = arr.len();
+                        arr.retain(|matcher_entry| {
+                            if let Some(cmd) = matcher_entry.get("command").and_then(Value::as_str) {
+                                return !is_standalone_graphify_cmd(cmd);
+                            }
+                            if let Some(inner_hooks) =
+                                matcher_entry.get("hooks").and_then(Value::as_array)
+                            {
+                                let has_graphify = inner_hooks.iter().any(|ih| {
+                                    ih.get("command")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(is_standalone_graphify_cmd)
+                                });
+                                if has_graphify && inner_hooks.len() == 1 {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        for matcher_entry in arr.iter_mut() {
+                            if let Some(Value::Array(inner_hooks)) = matcher_entry.get_mut("hooks") {
+                                let b = inner_hooks.len();
+                                inner_hooks.retain(|ih| {
+                                    !ih.get("command")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(is_standalone_graphify_cmd)
+                                });
+                                if inner_hooks.len() != b {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if arr.len() != before {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            (Value::Object(map), changed)
+        }
+        other => (other, false),
+    }
+}
+
+pub fn clean_graphify_json_value(
+    mut root: Value,
+    retired_mcp_keys: &mut BTreeSet<String>,
+) -> Option<(Value, Vec<String>)> {
+    let mut actions = Vec::new();
+    let obj = root.as_object_mut()?;
+
+    if let Some(Value::Object(mcp)) = obj.get_mut("mcpServers") {
+        let rm_keys: Vec<String> = mcp
+            .iter()
+            .filter(|(k, v)| is_graphify_mcp_server(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in rm_keys {
+            mcp.remove(&k);
+            retired_mcp_keys.insert(k.clone());
+            actions.push(format!("removed_mcp:{k}"));
+        }
+    }
+
+    if let Some(Value::Object(projects)) = obj.get_mut("projects") {
+        for (_proj_key, proj_val) in projects.iter_mut() {
+            if let Some(Value::Object(pmcp)) = proj_val.get_mut("mcpServers") {
+                let rm_keys: Vec<String> = pmcp
+                    .iter()
+                    .filter(|(k, v)| is_graphify_mcp_server(k, v))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in rm_keys {
+                    pmcp.remove(&k);
+                    retired_mcp_keys.insert(k.clone());
+                    actions.push(format!("removed_project_mcp:{k}"));
+                }
+            }
+        }
+    }
+
+    let (filtered_root, hooks_changed) = filter_hook_value(Value::Object(std::mem::take(obj)));
+    root = filtered_root;
+    if hooks_changed {
+        actions.push("removed_graphify_hooks".to_string());
+    }
+
+    if let Some(Value::Object(perms)) = root.get_mut("permissions") {
+        if let Some(Value::Array(allow)) = perms.get_mut("allow") {
+            let before = allow.len();
+            allow.retain(|item| !item.as_str().is_some_and(is_standalone_graphify_exec));
+            if allow.len() != before {
+                actions.push("removed_exec_graphify_allow".to_string());
+            }
+        }
+    }
+
+    if actions.is_empty() {
+        None
+    } else {
+        Some((root, actions))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlStringState {
+    None,
+    MultiBasic,
+    MultiLiteral,
+}
+
+fn scan_toml_line_state(
+    line: &str,
+    mut state: TomlStringState,
+    bracket_depth: &mut isize,
+) -> Result<TomlStringState, String> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut single_basic = false;
+    let mut single_literal = false;
+    while i < bytes.len() {
+        match state {
+            TomlStringState::MultiBasic => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = TomlStringState::None;
+                    i += 3;
+                } else if bytes[i] == b'\\' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            TomlStringState::MultiLiteral => {
+                if bytes[i..].starts_with(b"'''") {
+                    state = TomlStringState::None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            TomlStringState::None => {
+                if single_basic {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        single_basic = false;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                } else if single_literal {
+                    if bytes[i] == b'\'' {
+                        single_literal = false;
+                    }
+                    i += 1;
+                } else if bytes[i] == b'#' {
+                    break;
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    state = TomlStringState::MultiBasic;
+                    i += 3;
+                } else if bytes[i..].starts_with(b"'''") {
+                    state = TomlStringState::MultiLiteral;
+                    i += 3;
+                } else if bytes[i] == b'"' {
+                    single_basic = true;
+                    i += 1;
+                } else if bytes[i] == b'\'' {
+                    single_literal = true;
+                    i += 1;
+                } else {
+                    if bytes[i] == b'[' || bytes[i] == b'{' {
+                        *bracket_depth += 1;
+                    } else if bytes[i] == b']' || bytes[i] == b'}' {
+                        *bracket_depth -= 1;
+                        if *bracket_depth < 0 {
+                            return Err("unbalanced_toml_closing_delimiter".to_string());
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    if single_basic || single_literal {
+        return Err("unclosed_single_line_toml_string".to_string());
+    }
+    Ok(state)
+}
+
+fn parse_toml_header_at_top_level(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
         return None;
     }
-    if trimmed.starts_with('"') && trimmed.ends_with('"') {
-        serde_json::from_str::<String>(trimmed).ok()
-    } else if trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        Some(trimmed[1..trimmed.len() - 1].to_string())
-    } else {
-        None
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    let mut close_idx = None;
+    for (idx, c) in trimmed.char_indices().skip(1) {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_dq {
+            if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if c == '\'' {
+                in_sq = false;
+            }
+        } else if c == '"' {
+            in_dq = true;
+        } else if c == '\'' {
+            in_sq = true;
+        } else if c == ']' {
+            close_idx = Some(idx);
+            break;
+        }
     }
+    let end = close_idx?;
+    let after = trimmed[end + 1..].trim();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    Some(trimmed[1..end].trim().to_string())
+}
+
+fn parse_toml_kv_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = strip_toml_inline_comment(line).trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    let (k, v) = trimmed.split_once('=')?;
+    Some((k.trim(), v.trim()))
 }
 
 fn strip_toml_inline_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    for (i, c) in line.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_dq {
+            if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_dq = false;
             }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
+        } else if in_sq {
+            if c == '\'' {
+                in_sq = false;
             }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' => return &line[..i],
-                _ => {}
-            }
+        } else if c == '"' {
+            in_dq = true;
+        } else if c == '\'' {
+            in_sq = true;
+        } else if c == '#' {
+            return &line[..i];
         }
     }
     line
 }
 
-fn parse_toml_string_array(raw: &str) -> Vec<String> {
-    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) {
-        return arr
-            .into_iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
+fn parse_toml_string_atom(v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 && !v.starts_with("\"\"\"") {
+        return serde_json::from_str::<String>(v).ok();
     }
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
+    if v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2 && !v.starts_with("'''") {
+        return Some(v[1..v.len() - 1].to_string());
+    }
+    None
+}
+
+fn parse_toml_string_array(v: &str) -> Option<Vec<String>> {
+    let inner = v.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    let mut i = 0;
     let bytes = inner.as_bytes();
-    let mut i = 0usize;
     while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let start = i;
-                i += 1;
-                let mut esc = false;
-                while i < bytes.len() {
-                    if esc {
-                        esc = false;
-                    } else if bytes[i] == b'\\' {
-                        esc = true;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                if let Ok(s) = serde_json::from_str::<String>(&inner[start..i]) {
-                    items.push(s);
-                }
-            }
-            b'\'' => {
-                let start = i + 1;
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' {
-                    i += 1;
-                }
-                if i <= bytes.len() {
-                    items.push(inner[start..i].to_string());
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    items
-}
-
-fn parse_toml_mcp_header(line: &str) -> Option<(String, Option<String>)> {
-    let trimmed = strip_toml_inline_comment(line).trim();
-    if trimmed.starts_with("[[") || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
-        return None;
-    }
-    let inner = trimmed[1..trimmed.len() - 1].trim();
-    let lower = inner.to_ascii_lowercase();
-    if !lower.starts_with("mcp_servers.") {
-        return None;
-    }
-    let rest = &inner["mcp_servers.".len()..];
-    if rest.is_empty() {
-        return None;
-    }
-    if let Some((first, sub)) = rest.split_once('.') {
-        Some((
-            first.trim().trim_matches(['"', '\'']).to_string(),
-            Some(sub.trim().to_string()),
-        ))
-    } else {
-        Some((rest.trim().trim_matches(['"', '\'']).to_string(), None))
-    }
-}
-
-fn is_toml_section_header(line: &str) -> bool {
-    let trimmed = strip_toml_inline_comment(line).trim();
-    trimmed.starts_with('[') && trimmed.ends_with(']')
-}
-
-fn parse_toml_mcp_block(block_lines: &[&str]) -> (String, Vec<String>) {
-    let mut cmd = String::new();
-    let mut args = Vec::new();
-    let mut idx = 0usize;
-    while idx < block_lines.len() {
-        let stripped = strip_toml_inline_comment(block_lines[idx]).trim();
-        if let Some((k, v)) = stripped.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "command" {
-                if let Some(parsed) = parse_toml_string_literal(val) {
-                    cmd = parsed;
-                }
-            } else if key == "args" {
-                let mut combined = val.to_string();
-                let mut depth = bracket_delta(val);
-                while depth > 0 && idx + 1 < block_lines.len() {
-                    idx += 1;
-                    let next_part = strip_toml_inline_comment(block_lines[idx]).trim();
-                    depth += bracket_delta(next_part);
-                    combined.push(' ');
-                    combined.push_str(next_part);
-                }
-                args = parse_toml_string_array(&combined);
-            }
-        }
-        idx += 1;
-    }
-    (cmd, args)
-}
-
-fn bracket_delta(s: &str) -> isize {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut esc = false;
-    let mut d = 0isize;
-    for b in s.bytes() {
-        if in_double {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'[' => d += 1,
-                b']' => d -= 1,
-                _ => {}
-            }
-        }
-    }
-    d
-}
-
-/// Remove only verified Graphify `[mcp_servers.*]` tables from Codex `config.toml`, preserving
-/// unrelated tables, custom `*-graphify-*` servers, comments, and formatting.
-pub fn strip_graphify_toml_mcp(raw: &str) -> (String, bool) {
-    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
-    if lines.is_empty() {
-        return (raw.to_string(), false);
-    }
-
-    let mut out = String::with_capacity(raw.len());
-    let mut changed = false;
-    let mut retired_tables: HashSet<String> = HashSet::new();
-    let mut i = 0usize;
-
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((srv_key, subtable)) = parse_toml_mcp_header(line) {
-            let mut j = i + 1;
-            let mut arr_depth = 0isize;
-            while j < lines.len() {
-                if arr_depth <= 0 && is_toml_section_header(lines[j]) {
-                    break;
-                }
-                arr_depth += bracket_delta(strip_toml_inline_comment(lines[j]));
-                j += 1;
-            }
-
-            if subtable.is_none() {
-                let (cmd, args) = parse_toml_mcp_block(&lines[i + 1..j]);
-                if is_graphify_mcp_server(&cmd, &args) {
-                    retired_tables.insert(srv_key.to_ascii_lowercase());
-                    changed = true;
-                    i = j;
-                    continue;
-                }
-            } else if retired_tables.contains(&srv_key.to_ascii_lowercase()) {
-                changed = true;
-                i = j;
-                continue;
-            }
-
-            for seg in &lines[i..j] {
-                out.push_str(seg);
-            }
-            i = j;
-        } else {
-            out.push_str(line);
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
         }
-    }
-
-    if !changed {
-        return (raw.to_string(), false);
-    }
-    let normalized = if out.trim().is_empty() {
-        String::new()
-    } else {
-        out
-    };
-    (normalized, true)
-}
-
-fn md_fence_prefix(trimmed_start: &str) -> Option<(u8, usize)> {
-    let first = *trimmed_start.as_bytes().first()?;
-    if first != b'`' && first != b'~' {
-        return None;
-    }
-    let count = trimmed_start
-        .bytes()
-        .take_while(|&b| b == first)
-        .count();
-    (count >= 3).then_some((first, count))
-}
-
-fn is_graphify_marker_line(line: &str, closing: bool) -> bool {
-    let trimmed = line.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("<!--") || !lower.ends_with("-->") {
-        return false;
-    }
-    let inner = lower[4..lower.len() - 3].trim();
-    if closing {
-        let Some(rest) = inner.strip_prefix("/graphify") else {
-            return false;
-        };
-        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace())
-    } else {
-        let Some(rest) = inner.strip_prefix("graphify") else {
-            return false;
-        };
-        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace())
-    }
-}
-
-fn is_h2_graphify_heading(line: &str) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let Some(rest) = trimmed.strip_prefix("##") else {
-        return false;
-    };
-    if rest.is_empty() || !matches!(rest.as_bytes()[0], b' ' | b'\t') {
-        return false;
-    }
-    rest.trim().eq_ignore_ascii_case("graphify")
-}
-
-fn is_h1_or_h2_section_start(line: &str) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    if let Some(after1) = trimmed.strip_prefix("#") {
-        if let Some(b) = after1.as_bytes().first() {
-            if matches!(b, b' ' | b'\t') && !after1.trim().is_empty() {
-                return true;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
             }
-            if let Some(after2) = after1.strip_prefix('#') {
-                return after2
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b2| matches!(b2, b' ' | b'\t'))
-                    && !after2.trim().is_empty();
+            continue;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() {
+            if quote == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
             }
+            if bytes[i] == quote {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        let item = parse_toml_string_atom(&inner[start..i])?;
+        out.push(item);
+    }
+    Some(out)
+}
+
+fn eval_toml_mcp_table(server_name: &str, body: &[&str]) -> Result<bool, String> {
+    let combined = body.join(" ");
+    let mut cmd: Option<String> = None;
+    let mut args: Option<Vec<String>> = None;
+    let mut collecting_array = false;
+    let mut array_buf = String::new();
+
+    for line in body {
+        let stripped = strip_toml_inline_comment(line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if collecting_array {
+            array_buf.push(' ');
+            array_buf.push_str(stripped);
+            if let Some(parsed) = parse_toml_string_array(&array_buf) {
+                args = Some(parsed);
+                collecting_array = false;
+            }
+            continue;
+        }
+        if let Some((k, v)) = parse_toml_kv_line(stripped) {
+            if k == "command" {
+                cmd = Some(parse_toml_string_atom(v).ok_or("complex_toml_command")?);
+            } else if k == "args" {
+                if v.starts_with('[') && !v.ends_with(']') {
+                    collecting_array = true;
+                    array_buf = v.to_string();
+                } else {
+                    args = Some(parse_toml_string_array(v).ok_or("complex_toml_args")?);
+                }
+            }
+        } else if stripped.contains("mcp_servers") {
+            return Err("ambiguous_toml_syntax".to_string());
         }
     }
-    false
+    if collecting_array {
+        return Err("unclosed_toml_array".to_string());
+    }
+    if combined.contains("mcp_servers.") {
+        return Err("ambiguous_dotted_mcp_key".to_string());
+    }
+    let Some(c) = cmd else {
+        return Ok(false);
+    };
+    let cfg = match args {
+        Some(a) => json!({ "command": c, "args": a }),
+        None => json!({ "command": c }),
+    };
+    Ok(is_graphify_mcp_server(server_name, &cfg))
 }
 
-fn body_has_verified_graphify_ref(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    if lower.contains("graphify-out")
-        || lower.contains("graph_report.md")
-        || lower.contains("query_graph")
-    {
-        return true;
+/// Strips positively identified `[mcp_servers.<name>]` Graphify blocks from TOML.
+/// Returns `Err(reason)` if TOML structure around `mcp_servers` or strings/brackets is ambiguous.
+pub fn strip_graphify_toml_mcp(
+    src: &str,
+    retired_keys: &mut BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let mut blocks: Vec<(Option<String>, Vec<&str>)> = vec![(None, Vec::new())];
+    let mut seen_headers: HashSet<String> = HashSet::new();
+    let mut str_state = TomlStringState::None;
+    let mut depth: isize = 0;
+
+    for line in &lines {
+        if str_state == TomlStringState::None && depth == 0 {
+            if let Some(hdr) = parse_toml_header_at_top_level(line) {
+                if !seen_headers.insert(hdr.clone()) {
+                    return Err(format!("duplicate_toml_header:{hdr}"));
+                }
+                blocks.push((Some(hdr), vec![*line]));
+                continue;
+            }
+            if let Some((k, _)) = parse_toml_kv_line(line) {
+                if k == "mcp_servers" || k.starts_with("mcp_servers.") {
+                    return Err("unsupported_inline_or_dotted_mcp_servers".to_string());
+                }
+            }
+        }
+        str_state = scan_toml_line_state(line, str_state, &mut depth)?;
+        if let Some(last) = blocks.last_mut() {
+            last.1.push(*line);
+        }
     }
+    if str_state != TomlStringState::None {
+        return Err("unclosed_multiline_toml_string".to_string());
+    }
+    if depth != 0 {
+        return Err("unclosed_toml_bracket_or_brace".to_string());
+    }
+
+    let mut changed = false;
+    let mut out = String::with_capacity(src.len());
+    for (hdr_opt, blines) in blocks {
+        if let Some(ref hdr) = hdr_opt {
+            if let Some(srv_raw) = hdr.strip_prefix("mcp_servers.") {
+                let srv = srv_raw.trim_matches(|c| c == '"' || c == '\'' || c == ' ');
+                if !srv.is_empty() && !srv.contains('.') && eval_toml_mcp_table(srv, &blines[1..])? {
+                    retired_keys.insert(srv.to_string());
+                    changed = true;
+                    continue;
+                }
+            } else if hdr == "mcp_servers" && blines[1..].iter().any(|l| l.contains("graphify")) {
+                return Err("ambiguous_parent_mcp_servers_table".to_string());
+            }
+        }
+        for l in blines {
+            out.push_str(l);
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    while out.ends_with("\n\n\n") {
+        out.pop();
+    }
+    Ok(Some(out))
+}
+
+// ---------- Markdown Stripping & Safety (I2-R04) ----------
+
+fn has_standalone_graphify_word(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let needle = b"graphify";
-    let mut i = 0usize;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let end = i + needle.len();
-            let right_ok =
-                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-            if left_ok && right_ok {
-                return true;
-            }
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find("graphify") {
+        let idx = start + pos;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + needle.len();
+        let after_ok = after_idx >= bytes.len()
+            || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'-');
+        if before_ok && after_ok {
+            return true;
         }
-        i += 1;
+        start = idx + needle.len();
     }
     false
 }
 
-/// Remove verified standalone `<!-- graphify -->` blocks and `## graphify` H2 sections while
-/// preserving fenced examples, H1 headers, unrelated H2 sections, and JEV rule blocks.
-pub fn strip_graphify_md_section_safe(text: &str) -> String {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if lines.is_empty() {
-        return text.to_string();
+fn body_has_verified_graphify_ref(text: &str) -> bool {
+    text.contains("graphify-out")
+        || text.contains(".graphify_version")
+        || text.contains("graphify.serve")
+        || text.contains("graphifyy")
+        || text.lines().any(|line| {
+            let clean = line.trim().trim_matches('`');
+            split_shell_tokens(clean).is_some_and(|tokens| is_graphify_invocation_tokens(&tokens))
+                || clean.split(['`', '"', '\'']).any(|frag| {
+                    split_shell_tokens(frag.trim())
+                        .is_some_and(|tokens| is_graphify_invocation_tokens(&tokens))
+                })
+        })
+}
+
+pub fn file_contains_verified_graphify_doc(path: &Path) -> bool {
+    let Ok(Some((raw, _))) = read_existing_regular_text(path) else {
+        return false;
+    };
+    body_has_verified_graphify_ref(&raw)
+}
+
+fn dir_contains_verified_graphify_skill(dir: &Path) -> Result<bool, InstallError> {
+    if dir.join(".graphify_version").is_file() || dir.join(".graphify_installed").is_file() {
+        return Ok(true);
     }
-    let mut out = String::with_capacity(text.len());
-    let mut fence: Option<(u8, usize)> = None;
-    let mut i = 0usize;
+    let skill_md = dir.join("SKILL.md");
+    Ok(skill_md.is_file() && file_contains_verified_graphify_doc(&skill_md))
+}
+
+fn update_fence_state(line: &str, active: &mut Option<(char, usize)>) -> bool {
+    let trimmed = line.trim_start();
+    let ch = match trimmed.chars().next() {
+        Some(c @ ('`' | '~')) => c,
+        _ => return false,
+    };
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return false;
+    }
+    match active {
+        None => {
+            *active = Some((ch, count));
+            true
+        }
+        Some((fch, fmin)) if *fch == ch && count >= *fmin && trimmed[count..].trim().is_empty() => {
+            *active = None;
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+fn heading_graphify_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if !(1..=2).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].trim();
+    if hashes == 1 && !rest.eq_ignore_ascii_case("graphify") {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower == "graphify"
+        || lower.starts_with("graphify ")
+        || lower.starts_with("graphify:")
+        || lower.starts_with("graphify-")
+        || lower.starts_with("graphify(")
+    {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+fn heading_any_level_le(line: &str, max_level: usize) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    (1..=max_level).contains(&hashes)
+        && trimmed
+            .chars()
+            .nth(hashes)
+            .is_some_and(|c| c.is_whitespace())
+}
+
+pub fn strip_graphify_md_section_safe(src: &str) -> Result<Option<String>, String> {
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(src.len());
+    let mut removed_any = false;
+    let mut fence: Option<(char, usize)> = None;
+    let mut i = 0;
 
     while i < lines.len() {
         let line = lines[i];
-        let trimmed_start = line.trim_start();
-        if let Some((fch, flen)) = md_fence_prefix(trimmed_start) {
-            match fence {
-                None => fence = Some((fch, flen)),
-                Some((open_ch, open_len)) if fch == open_ch && flen >= open_len => {
-                    fence = None;
-                }
-                _ => {}
-            }
+        let trimmed = line.trim();
+        if update_fence_state(line, &mut fence) || fence.is_some() {
             out.push_str(line);
             i += 1;
             continue;
         }
 
-        if fence.is_none() && is_graphify_marker_line(line, false) {
+        if trimmed == "<!-- /graphify -->" {
+            return Err("stray_closing_graphify_marker".to_string());
+        }
+
+        if trimmed == "<!-- graphify -->" {
+            let mut inner_fence: Option<(char, usize)> = None;
             let mut j = i + 1;
-            let mut sub_fence: Option<(u8, usize)> = None;
-            let mut found_close = false;
+            let mut close_idx = None;
             while j < lines.len() {
                 let cand = lines[j];
-                if let Some((fch, flen)) = md_fence_prefix(cand.trim_start()) {
-                    match sub_fence {
-                        None => sub_fence = Some((fch, flen)),
-                        Some((open_ch, open_len)) if fch == open_ch && flen >= open_len => {
-                            sub_fence = None;
-                        }
-                        _ => {}
-                    }
+                if update_fence_state(cand, &mut inner_fence) || inner_fence.is_some() {
                     j += 1;
                     continue;
                 }
-                if sub_fence.is_none() && is_graphify_marker_line(cand, true) {
-                    found_close = true;
+                let ct = cand.trim();
+                if ct == "<!-- graphify -->" {
+                    return Err("nested_graphify_marker".to_string());
+                }
+                if ct == "<!-- /graphify -->" {
+                    close_idx = Some(j);
                     break;
                 }
                 j += 1;
             }
-            if found_close {
-                i = j + 1;
-                continue;
-            }
+            let Some(end_idx) = close_idx else {
+                return Err("unclosed_graphify_marker".to_string());
+            };
+            removed_any = true;
+            i = end_idx + 1;
+            continue;
         }
 
-        if fence.is_none() && is_h2_graphify_heading(line) {
+        if let Some(level) = heading_graphify_level(line) {
+            let mut sub_fence: Option<(char, usize)> = None;
             let mut j = i + 1;
-            let mut sub_fence: Option<(u8, usize)> = None;
             while j < lines.len() {
                 let cand = lines[j];
-                if let Some((fch, flen)) = md_fence_prefix(cand.trim_start()) {
-                    match sub_fence {
-                        None => sub_fence = Some((fch, flen)),
-                        Some((open_ch, open_len)) if fch == open_ch && flen >= open_len => {
-                            sub_fence = None;
-                        }
-                        _ => {}
-                    }
+                if update_fence_state(cand, &mut sub_fence) || sub_fence.is_some() {
                     j += 1;
                     continue;
                 }
-                if sub_fence.is_none()
-                    && (is_h1_or_h2_section_start(cand)
-                        || cand.trim_start().starts_with("<!-- jev-locate-routing:start -->"))
+                if heading_any_level_le(cand, level)
+                    || cand
+                        .trim_start()
+                        .starts_with("<!-- jev-locate-routing:start -->")
+                    || cand.trim() == "<!-- graphify -->"
                 {
                     break;
                 }
                 j += 1;
             }
             let body: String = lines[i + 1..j].concat();
-            if body_has_verified_graphify_ref(&body) {
+            if body_has_verified_graphify_ref(&body) || has_standalone_graphify_word(&body) {
+                removed_any = true;
                 i = j;
                 continue;
             }
@@ -908,13 +1132,18 @@ pub fn strip_graphify_md_section_safe(text: &str) -> String {
         i += 1;
     }
 
+    if !removed_any {
+        return Ok(None);
+    }
     let trimmed = out.trim();
     if trimmed.is_empty() {
-        String::new()
+        Ok(Some(String::new()))
     } else {
-        format!("{trimmed}\n")
+        Ok(Some(format!("{trimmed}\n")))
     }
 }
+
+// ---------- Host Security, Relative Path, & ACL/xattr Enforcement (I2-R03) ----------
 
 fn mode_or_default(md: &fs::Metadata, _default: u32) -> u32 {
     #[cfg(unix)]
@@ -925,137 +1154,363 @@ fn mode_or_default(md: &fs::Metadata, _default: u32) -> u32 {
     #[cfg(not(unix))]
     {
         let _ = md;
-        _default
+        default
     }
 }
 
-fn resolve_backup_dir(paths: &ResolvedPaths, home: &Path, scope: &InstallScope, run_stamp: &str) -> Result<PathBuf, InstallError> {
-    if let Ok(raw) = std::env::var("JEV_GRAPHIFY_BACKUP_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let expanded = expand_tilde(trimmed);
-            if expanded.to_string_lossy().contains('\0')
-                || expanded.components().any(|c| matches!(c, Component::ParentDir))
-            {
-                return Err(InstallError::new(
-                    "BACKUP_FAILED",
-                    format!("Unsafe JEV_GRAPHIFY_BACKUP_DIR path '{}'.", expanded.display()),
-                ));
-            }
-            let home_graphify = home.join("graphify-out");
-            let proj_graphify = scope.project_root().map(|pr| pr.join("graphify-out"));
-            if path_is_within_workspace_checked(&expanded, &paths.config_dir).unwrap_or(true)
-                || path_is_within_workspace_checked(&expanded, &paths.cache_dir).unwrap_or(true)
-                || path_is_within_workspace_checked(&expanded, &home_graphify).unwrap_or(true)
-                || proj_graphify.as_ref().is_some_and(|pg| {
-                    path_is_within_workspace_checked(&expanded, pg).unwrap_or(true)
-                })
-            {
+#[cfg(target_os = "macos")]
+fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+
+    const XATTR_NOFOLLOW: c_int = 0x0001;
+    const ACL_TYPE_EXTENDED: u32 = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+
+    extern "C" {
+        fn listxattr(
+            path: *const c_char,
+            namebuff: *mut c_char,
+            size: usize,
+            options: c_int,
+        ) -> isize;
+        fn acl_get_file(path_p: *const c_char, typ: u32) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
+        fn acl_free(obj_p: *mut c_void) -> c_int;
+    }
+
+    let s = path.to_str().ok_or_else(|| {
+        InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Non-UTF-8 path unsupported for metadata check: '{}'", path.display()),
+        )
+    })?;
+    let cpath = CString::new(s).map_err(|_| {
+        InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("NUL byte in path '{}'", path.display()),
+        )
+    })?;
+
+    unsafe {
+        let len = listxattr(cpath.as_ptr(), std::ptr::null_mut(), 0, XATTR_NOFOLLOW);
+        if len < 0 {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!(
+                    "Failed inspecting extended attributes at '{}': {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        if len > 0 {
+            let mut buf = vec![0u8; len as usize];
+            let got = listxattr(
+                cpath.as_ptr(),
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+                XATTR_NOFOLLOW,
+            );
+            if got < 0 {
                 return Err(InstallError::new(
                     "BACKUP_FAILED",
                     format!(
-                        "JEV_GRAPHIFY_BACKUP_DIR '{}' conflicts with protected directory.",
-                        expanded.display()
+                        "Failed reading extended attributes at '{}': {}",
+                        path.display(),
+                        std::io::Error::last_os_error()
                     ),
                 ));
             }
-            match fs::symlink_metadata(&expanded) {
-                Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            for raw_name in buf[..got as usize].split(|&b| b == 0) {
+                if raw_name.is_empty() {
+                    continue;
+                }
+                let name = String::from_utf8_lossy(raw_name);
+                // macOS attaches immutable OS provenance tags automatically; refuse all user/security xattrs.
+                if name != "com.apple.provenance" {
                     return Err(InstallError::new(
                         "BACKUP_FAILED",
                         format!(
-                            "JEV_GRAPHIFY_BACKUP_DIR '{}' is a symlink or non-directory.",
-                            expanded.display()
+                            "Refusing archive/delete of '{}' with extended attribute '{}' (unsupported metadata).",
+                            path.display(),
+                            name
                         ),
-                    ));
-                }
-                Ok(_) if expanded.join(RESTORE_MANIFEST_FILENAME).exists() => {
-                    return Err(InstallError::new(
-                        "BACKUP_FAILED",
-                        format!(
-                            "Backup directory '{}' already contains {}.",
-                            expanded.display(),
-                            RESTORE_MANIFEST_FILENAME
-                        ),
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(InstallError::new(
-                        "BACKUP_FAILED",
-                        format!("Failed inspecting JEV_GRAPHIFY_BACKUP_DIR '{}': {e}", expanded.display()),
                     ));
                 }
             }
-            ensure_safe_directory_target(&expanded)?;
-            return Ok(expanded);
+        }
+
+        let acl = acl_get_file(cpath.as_ptr(), ACL_TYPE_EXTENDED);
+        if !acl.is_null() {
+            let mut entry: *mut c_void = std::ptr::null_mut();
+            let has_entry = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) == 0;
+            acl_free(acl);
+            if has_entry {
+                return Err(InstallError::new(
+                    "BACKUP_FAILED",
+                    format!(
+                        "Refusing archive/delete of '{}' with POSIX/macOS ACL entries (unsupported metadata).",
+                        path.display()
+                    ),
+                ));
+            }
         }
     }
-    let subdir = crate::install::unique_private_backup_subdir(
-        &paths.data_dir,
-        "retired-standalone-graphify",
-        run_stamp,
-    );
-    Ok(paths.data_dir.join("backups").join(subdir))
+    Ok(())
 }
 
-fn collect_dir_files_checked(root: &Path) -> Result<Vec<StagedDirFile>, InstallError> {
-    fn walk(
-        cur: &Path,
-        root: &Path,
-        out: &mut Vec<StagedDirFile>,
-    ) -> Result<(), InstallError> {
-        let mut ents: Vec<fs::DirEntry> = fs::read_dir(cur)
+#[cfg(target_os = "linux")]
+fn check_no_unsupported_xattrs_or_acl(path: &Path) -> Result<(), InstallError> {
+    use std::ffi::{c_char, CString};
+    extern "C" {
+        fn llistxattr(path: *const c_char, list: *mut c_char, size: usize) -> isize;
+    }
+    let s = path.to_str().ok_or_else(|| {
+        InstallError::new("UNSAFE_TARGET_PATH", "Non-UTF-8 path unsupported for xattr check.")
+    })?;
+    let cpath = CString::new(s).map_err(|_| {
+        InstallError::new("UNSAFE_TARGET_PATH", "NUL byte in path.")
+    })?;
+    let len = unsafe { llistxattr(cpath.as_ptr(), std::ptr::null_mut(), 0) };
+    if len != 0 {
+        return Err(InstallError::new(
+            "BACKUP_FAILED",
+            format!(
+                "Refusing archive/delete of '{}' with extended attributes or ACLs (listxattr={len}).",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn check_no_unsupported_xattrs_or_acl(_path: &Path) -> Result<(), InstallError> {
+    Ok(())
+}
+
+fn validate_dir_entry_security(dir: &Path, md: &fs::Metadata) -> Result<(), InstallError> {
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Refusing non-regular or symlinked directory '{}'", dir.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if md.uid() != current_euid() {
+            return Err(InstallError::new(
+                "UNSAFE_TARGET_PATH",
+                format!(
+                    "Refusing directory owned by uid {} (expected {}) at '{}'",
+                    md.uid(),
+                    current_euid(),
+                    dir.display()
+                ),
+            ));
+        }
+        if (md.permissions().mode() & 0o7000) != 0 {
+            return Err(InstallError::new(
+                "UNSAFE_TARGET_PATH",
+                format!(
+                    "Refusing directory with setuid/setgid/sticky mode bits at '{}'",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as MacosMetadataExt;
+        const UF_IMMUTABLE: u32 = 0x0000_0002;
+        const SF_IMMUTABLE: u32 = 0x0002_0000;
+        if (md.st_flags() & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0 {
+            return Err(InstallError::new(
+                "UNSAFE_TARGET_PATH",
+                format!("Refusing immutable directory '{}'", dir.display()),
+            ));
+        }
+    }
+    check_no_unsupported_xattrs_or_acl(dir)
+}
+
+fn validate_move_file_security(file: &Path, md: &fs::Metadata) -> Result<(), InstallError> {
+    validate_existing_file_security(file, md).map_err(|e| {
+        InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Unsafe regular file '{}': {e}", file.display()),
+        )
+    })?;
+    check_no_unsupported_xattrs_or_acl(file)
+}
+
+fn validate_safe_rel_backup_path(raw: &str) -> Result<PathBuf, InstallError> {
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('\\')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains("//")
+    {
+        return Err(InstallError::new(
+            "INVALID_BACKUP_MANIFEST",
+            format!("Invalid relative backup path '{raw}'."),
+        ));
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return Err(InstallError::new(
+            "INVALID_BACKUP_MANIFEST",
+            format!("Backup entry path '{raw}' must be relative, not absolute."),
+        ));
+    }
+    let mut count = 0usize;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(s) => {
+                let st = s.to_str().ok_or_else(|| {
+                    InstallError::new(
+                        "INVALID_BACKUP_MANIFEST",
+                        format!("Non-UTF-8 segment in backup path '{raw}'."),
+                    )
+                })?;
+                if st.is_empty() || st.contains('\\') || st.contains('\0') || st.contains('/') {
+                    return Err(InstallError::new(
+                        "INVALID_BACKUP_MANIFEST",
+                        format!("Unsafe path segment '{st}' in '{raw}'."),
+                    ));
+                }
+                count += 1;
+            }
+            _ => {
+                return Err(InstallError::new(
+                    "INVALID_BACKUP_MANIFEST",
+                    format!("Backup entry path '{raw}' contains forbidden traversal."),
+                ));
+            }
+        }
+    }
+    if count == 0 {
+        return Err(InstallError::new(
+            "INVALID_BACKUP_MANIFEST",
+            format!("Backup entry path '{raw}' is empty."),
+        ));
+    }
+    Ok(p.to_path_buf())
+}
+
+fn normalize_checked_rel_string(base: &Path, child: &Path) -> Result<String, InstallError> {
+    let rel = child.strip_prefix(base).map_err(|e| {
+        InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Failed computing relative path under '{}': {e}", base.display()),
+        )
+    })?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os_seg) => {
+                let s = os_seg.to_str().ok_or_else(|| {
+                    InstallError::new(
+                        "UNSAFE_TARGET_PATH",
+                        format!("Non-UTF-8 entry inside '{}'", base.display()),
+                    )
+                })?;
+                if s.is_empty() || s.contains('\\') || s.contains('\0') || s.contains('/') {
+                    return Err(InstallError::new(
+                        "UNSAFE_TARGET_PATH",
+                        format!("Unsupported path character in '{}'", child.display()),
+                    ));
+                }
+                parts.push(s);
+            }
+            _ => {
+                return Err(InstallError::new(
+                    "UNSAFE_TARGET_PATH",
+                    format!("Unsupported path component in '{}'", child.display()),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Empty relative path for '{}'", child.display()),
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+#[derive(Debug)]
+struct CollectedDirTree {
+    root_mode: u32,
+    dirs: Vec<StagedDirEntry>,
+    files: Vec<StagedDirFile>,
+}
+
+fn collect_dir_tree_checked(base: &Path) -> Result<CollectedDirTree, InstallError> {
+    let root_md = fs::symlink_metadata(base).map_err(|e| {
+        InstallError::new(
+            "BACKUP_FAILED",
+            format!("Failed inspecting directory '{}': {e}", base.display()),
+        )
+    })?;
+    validate_dir_entry_security(base, &root_md)?;
+
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut stack = vec![base.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(&dir)
             .map_err(|e| {
                 InstallError::new(
-                    "UNSAFE_TARGET_PATH",
-                    format!("Failed reading directory '{}': {e}", cur.display()),
+                    "BACKUP_FAILED",
+                    format!("Failed scanning '{}': {e}", dir.display()),
                 )
             })?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| {
                 InstallError::new(
-                    "UNSAFE_TARGET_PATH",
-                    format!("Failed listing directory '{}': {e}", cur.display()),
+                    "BACKUP_FAILED",
+                    format!("Failed reading entry in '{}': {e}", dir.display()),
                 )
             })?;
-        ents.sort_by_key(|e| e.file_name());
-        for ent in ents {
-            let p = ent.path();
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let p = entry.path();
             let md = fs::symlink_metadata(&p).map_err(|e| {
                 InstallError::new(
                     "UNSAFE_TARGET_PATH",
                     format!("Failed inspecting '{}': {e}", p.display()),
                 )
             })?;
+            let rel_path = normalize_checked_rel_string(base, &p)?;
             if md.file_type().is_symlink() {
                 return Err(InstallError::new(
                     "UNSAFE_TARGET_PATH",
-                    format!("Refusing nested symlink '{}' inside Graphify directory.", p.display()),
+                    format!("Refusing symlink '{}' inside archived directory.", p.display()),
                 ));
             }
             if md.is_dir() {
-                walk(&p, root, out)?;
+                validate_dir_entry_security(&p, &md)?;
+                dirs.push(StagedDirEntry {
+                    rel_path,
+                    mode: mode_or_default(&md, 0o755),
+                });
+                stack.push(p);
             } else if md.is_file() {
+                validate_move_file_security(&p, &md)?;
                 let bytes = fs::read(&p).map_err(|e| {
                     InstallError::new(
                         "BACKUP_FAILED",
-                        format!("Failed reading '{}': {e}", p.display()),
+                        format!("Failed reading '{}' for backup: {e}", p.display()),
                     )
                 })?;
-                let rel = p
-                    .strip_prefix(root)
-                    .map_err(|_| {
-                        InstallError::new(
-                            "UNSAFE_TARGET_PATH",
-                            format!("Internal path prefix mismatch at '{}'", p.display()),
-                        )
-                    })?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.push(StagedDirFile {
-                    rel_path: rel,
+                files.push(StagedDirFile {
+                    rel_path,
                     sha256: sha256_hex(&bytes),
                     bytes,
                     mode: mode_or_default(&md, 0o644),
@@ -1063,63 +1518,193 @@ fn collect_dir_files_checked(root: &Path) -> Result<Vec<StagedDirFile>, InstallE
             } else {
                 return Err(InstallError::new(
                     "UNSAFE_TARGET_PATH",
-                    format!("Refusing non-regular entry at '{}'", p.display()),
+                    format!("Refusing special non-regular file '{}'", p.display()),
                 ));
             }
         }
-        Ok(())
     }
-    let mut files = Vec::new();
-    walk(root, root, &mut files)?;
-    Ok(files)
+
+    dirs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(CollectedDirTree {
+        root_mode: mode_or_default(&root_md, 0o755),
+        dirs,
+        files,
+    })
 }
 
-fn dir_contains_verified_graphify_skill(dir: &Path) -> Result<bool, InstallError> {
-    let ver = dir.join(".graphify_version");
-    if let Ok(md) = fs::symlink_metadata(&ver) {
-        if !md.file_type().is_symlink() && md.is_file() {
-            return Ok(true);
-        }
-    }
-    let sk = dir.join("SKILL.md");
-    if let Ok(md) = fs::symlink_metadata(&sk) {
-        if !md.file_type().is_symlink() && md.is_file() {
-            let txt = fs::read_to_string(&sk).unwrap_or_default().to_ascii_lowercase();
-            return Ok(txt.contains("graphify")
-                && ["graphify-out", "graphify query", "graphify.serve", "query_graph"]
-                    .iter()
-                    .any(|m| txt.contains(m)));
-        }
-    }
-    Ok(false)
+fn logical_paths_overlap(a: &Path, b: &Path) -> Result<bool, InstallError> {
+    let ra = resolve_path_fail_closed(a).map_err(|e| {
+        InstallError::new(
+            "BACKUP_FAILED",
+            format!("Failed resolving backup boundary path '{}': {e}", a.display()),
+        )
+    })?;
+    let rb = resolve_path_fail_closed(b).map_err(|e| {
+        InstallError::new(
+            "BACKUP_FAILED",
+            format!("Failed resolving protected path '{}': {e}", b.display()),
+        )
+    })?;
+    Ok(ra.starts_with(&rb) || rb.starts_with(&ra))
 }
 
-fn file_contains_verified_graphify_doc(file_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(file_path) else {
-        return false;
+fn resolve_fresh_backup_dir(
+    paths: &ResolvedPaths,
+    run_stamp: &str,
+) -> Result<(PathBuf, bool), InstallError> {
+    let (cand, is_override) = match std::env::var("JEV_GRAPHIFY_BACKUP_DIR") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if trimmed.contains('\0') {
+                return Err(InstallError::new(
+                    "BACKUP_FAILED",
+                    "JEV_GRAPHIFY_BACKUP_DIR contains NUL byte.",
+                ));
+            }
+            (expand_tilde(trimmed), true)
+        }
+        _ => (
+            paths
+                .data_dir
+                .join("backups")
+                .join(unique_private_backup_subdir(&paths.data_dir, "graphify", run_stamp)),
+            false,
+        ),
     };
-    let lower = raw.to_ascii_lowercase();
-    ["graphify-out", "graphify query", "query_graph", "graphify.serve"]
-        .iter()
-        .any(|m| lower.contains(m))
-}
 
-fn mcp_cache_dir_has_schema_markers(dir: &Path) -> bool {
-    const MARKERS: [&str; 4] = [
-        "query_graph.json",
-        "god_nodes.json",
-        "graph_stats.json",
-        "get_neighbors.json",
-    ];
-    let mut hits = 0usize;
-    for m in MARKERS {
-        let p = dir.join(m);
-        if fs::symlink_metadata(&p).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file()) {
-            hits += 1;
+    if cand.to_str().is_none() {
+        return Err(InstallError::new(
+            "BACKUP_FAILED",
+            "Backup directory path contains non-UTF-8 characters.",
+        ));
+    }
+
+    match fs::symlink_metadata(&cand) {
+        Ok(_) => {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!(
+                    "Graphify backup directory '{}' already exists; refusing to reuse, chmod, overwrite, or delete pre-existing directories. Specify a fresh non-existent path.",
+                    cand.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!("Failed inspecting backup path '{}': {e}", cand.display()),
+            ));
         }
     }
-    hits >= 2
+
+    ensure_safe_file_target(&cand)?;
+    let _ = resolve_path_fail_closed(&cand).map_err(|e| {
+        InstallError::new(
+            "BACKUP_FAILED",
+            format!("Unsafe backup directory path '{}': {e}", cand.display()),
+        )
+    })?;
+    Ok((cand, is_override))
 }
+
+fn validate_backup_plan_safety(
+    plan: &RetireGraphifyPlan,
+    is_override: bool,
+    home: &Path,
+    paths: &ResolvedPaths,
+    extra_install_targets: &[PathBuf],
+    rule_mutations: &[RuleBlockPlan],
+    hook_mutations: &[PlannedHookMutation],
+) -> Result<(), InstallError> {
+    let mut forbidden: Vec<PathBuf> = vec![
+        paths.config_dir.clone(),
+        paths.cache_dir.clone(),
+        paths.data_dir.join("manifests"),
+        home.join("graphify-out"),
+    ];
+    if is_override {
+        forbidden.push(paths.data_dir.clone());
+    }
+    if let InstallScope::Project(ref proj) = plan.scope {
+        forbidden.push(proj.join("graphify-out"));
+        for d in [".agents", ".claude", ".codex", ".devin", ".gemini", ".cursor"] {
+            forbidden.push(proj.join(d));
+        }
+    }
+    for d in [
+        ".agents",
+        ".claude",
+        ".codex",
+        ".devin",
+        ".gemini",
+        ".cursor",
+        ".config/devin",
+        ".claude.json",
+    ] {
+        forbidden.push(home.join(d));
+    }
+    forbidden.extend(extra_install_targets.iter().cloned());
+    for rm in rule_mutations {
+        if let RuleBlockPlan::Write { path, .. } = rm {
+            forbidden.push(path.clone());
+        }
+    }
+    for hm in hook_mutations {
+        if hm.new_bytes.is_some() {
+            forbidden.push(hm.config_path.clone());
+        }
+    }
+    for da in &plan.dir_archives {
+        forbidden.push(da.orig_path.clone());
+    }
+    for fa in &plan.file_archives {
+        forbidden.push(fa.orig_path.clone());
+    }
+    for sa in &plan.symlink_archives {
+        forbidden.push(sa.orig_path.clone());
+    }
+    for ce in &plan.copy_edits {
+        forbidden.push(ce.orig_path.clone());
+    }
+    for sk in &plan.skipped {
+        forbidden.push(PathBuf::from(&sk.path));
+    }
+
+    for f in &forbidden {
+        if logical_paths_overlap(&plan.backup_dir, f)? {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!(
+                    "Graphify backup directory '{}' overlaps protected or active target path '{}'.",
+                    plan.backup_dir.display(),
+                    f.display()
+                ),
+            ));
+        }
+    }
+
+    let mut seen_rel = HashSet::new();
+    for rel in plan
+        .symlink_archives
+        .iter()
+        .map(|s| s.backup_rel.as_str())
+        .chain(plan.file_archives.iter().map(|f| f.backup_rel.as_str()))
+        .chain(plan.dir_archives.iter().map(|d| d.backup_rel.as_str()))
+        .chain(plan.copy_edits.iter().map(|c| c.backup_rel.as_str()))
+    {
+        if !seen_rel.insert(rel.to_string()) {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!("Duplicate backup destination '{}' within retirement plan.", rel),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------- Retirement Planning (Phase A) ----------
 
 pub fn plan_graphify_retirement(
     scope: &InstallScope,
@@ -1128,12 +1713,13 @@ pub fn plan_graphify_retirement(
     run_stamp: &str,
     rule_mutations: &[RuleBlockPlan],
     hook_mutations: &[PlannedHookMutation],
+    extra_install_targets: &[PathBuf],
 ) -> Result<RetireGraphifyPlan, InstallError> {
     let target_root = match scope {
         InstallScope::Global => home.to_path_buf(),
         InstallScope::Project(p) => p.clone(),
     };
-    let backup_dir = resolve_backup_dir(paths, home, scope, run_stamp)?;
+    let (backup_dir, is_override) = resolve_fresh_backup_dir(paths, run_stamp)?;
 
     let mut native_overrides: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     for rm in rule_mutations {
@@ -1184,6 +1770,7 @@ pub fn plan_graphify_retirement(
                 ))
             }
         };
+        check_not_protected_path(&p, paths, home, scope)?;
         let tag = tag_for_rel(rel);
         if md.file_type().is_symlink() {
             let resolved = match resolve_path_fail_closed(&p) {
@@ -1223,17 +1810,28 @@ pub fn plan_graphify_retirement(
                     format!("Failed reading symlink '{}': {e}", p.display()),
                 )
             })?;
-            let link_str = raw_target.to_string_lossy().into_owned();
-            if link_str.is_empty() || link_str.contains('\0') || link_str.contains('\n') {
+            let link_str = raw_target
+                .to_str()
+                .ok_or_else(|| {
+                    InstallError::new(
+                        "UNSAFE_TARGET_PATH",
+                        format!("Non-UTF-8 symlink target at '{}'", p.display()),
+                    )
+                })?
+                .to_string();
+            if link_str.is_empty()
+                || link_str.contains('\0')
+                || link_str.contains('\n')
+                || link_str.contains('\r')
+            {
                 return Err(InstallError::new(
                     "UNSAFE_TARGET_PATH",
                     format!("Unsupported control characters in symlink '{}'", p.display()),
                 ));
             }
-            let bname = format!("{tag}.symlink.txt");
             plan.symlink_archives.push(SymlinkArchivePlan {
                 orig_path: p.clone(),
-                backup_rel: bname,
+                backup_rel: format!("{tag}.symlink.txt"),
                 sha256: sha256_hex(link_str.as_bytes()),
                 link_target: link_str,
             });
@@ -1246,11 +1844,13 @@ pub fn plan_graphify_retirement(
                 });
                 continue;
             }
-            let files = collect_dir_files_checked(&p)?;
+            let tree = collect_dir_tree_checked(&p)?;
             plan.dir_archives.push(DirArchivePlan {
                 orig_path: p.clone(),
                 backup_rel: tag,
-                files,
+                root_mode: tree.root_mode,
+                dirs: tree.dirs,
+                files: tree.files,
             });
             plan.actions.push(format!("retired:{}", p.display()));
         } else if md.is_file() {
@@ -1261,6 +1861,7 @@ pub fn plan_graphify_retirement(
                 });
                 continue;
             }
+            validate_move_file_security(&p, &md)?;
             let bytes = fs::read(&p).map_err(|e| {
                 InstallError::new("BACKUP_FAILED", format!("Failed reading '{}': {e}", p.display()))
             })?;
@@ -1268,80 +1869,63 @@ pub fn plan_graphify_retirement(
                 orig_path: p.clone(),
                 backup_rel: tag,
                 sha256: sha256_hex(&bytes),
-                bytes,
                 mode: mode_or_default(&md, 0o644),
+                bytes,
             });
             plan.actions.push(format!("retired:{}", p.display()));
         }
     }
 
-    // 2. JSON configs (MCP servers, Devin allow permissions, hooks)
+    // 2. Host JSON MCP / hook / permission entries
+    let mut retired_mcp_keys: BTreeSet<String> = BTreeSet::new();
     let json_rels = match scope {
         InstallScope::Global => global_json_rel_targets(),
         InstallScope::Project(_) => project_json_rel_targets(),
     };
-    let mut retired_mcp_keys = BTreeSet::new();
     for rel in json_rels {
-        let jcfg = target_root.join(rel);
-        ensure_safe_file_target(&jcfg)?;
-
-        let (pre_bytes, mode, comes_from_native) = if let Some(ov) = native_overrides.get(&jcfg) {
-            let live_mode = fs::symlink_metadata(&jcfg)
-                .ok()
-                .map(|m| mode_or_default(&m, 0o644))
-                .unwrap_or(0o644);
-            (ov.clone(), live_mode, true)
-        } else {
-            let Some((raw, mode_opt)) = read_existing_regular_text(&jcfg).map_err(|msg| {
-                InstallError::new("MALFORMED_HOST_CONFIG", msg)
-            })?
-            else {
-                continue;
-            };
-            (raw.into_bytes(), mode_opt.unwrap_or(0o644), false)
+        let cfg_path = target_root.join(rel);
+        ensure_safe_file_target(&cfg_path)?;
+        let Some((disk_raw, disk_mode_opt)) = read_existing_regular_text(&cfg_path)
+            .map_err(|msg| InstallError::new("UNSAFE_TARGET_PATH", msg))?
+        else {
+            continue;
         };
-
-        let pre_str = String::from_utf8(pre_bytes.clone()).map_err(|e| {
+        check_not_protected_path(&cfg_path, paths, home, scope)?;
+        ensure_no_duplicate_json_keys(&disk_raw, &cfg_path).map_err(|msg| {
             InstallError::new(
-                "MALFORMED_HOST_CONFIG",
-                format!("Invalid UTF-8 in '{}': {e}", jcfg.display()),
+                "AMBIGUOUS_HOST_CONFIG",
+                format!("Malformed JSON in '{}': {msg}", cfg_path.display()),
             )
         })?;
-        ensure_no_duplicate_json_keys(&pre_str, &jcfg)
-            .map_err(|msg| InstallError::new("AMBIGUOUS_HOST_CONFIG", msg))?;
-        let val: Value = serde_json::from_str(&pre_str).map_err(|e| {
+        let pre_bytes = disk_raw.as_bytes().to_vec();
+        let mode = disk_mode_opt.unwrap_or(0o644);
+        let (input_text, from_native) =
+            resolve_input_with_native_override(disk_raw, &cfg_path, &native_overrides)?;
+        let parsed: Value = serde_json::from_str(&input_text).map_err(|e| {
             InstallError::new(
-                "MALFORMED_HOST_CONFIG",
-                format!("Invalid JSON in '{}': {e}", jcfg.display()),
+                "AMBIGUOUS_HOST_CONFIG",
+                format!("Failed parsing '{}': {e}", cfg_path.display()),
             )
         })?;
-        let mut root = val.as_object().cloned().ok_or_else(|| {
-            InstallError::new(
-                "MALFORMED_HOST_CONFIG",
-                format!("Root JSON value in '{}' must be an object", jcfg.display()),
-            )
-        })?;
-
-        let file_name = jcfg.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let mut file_actions = clean_graphify_json_value(&mut root, file_name, &mut retired_mcp_keys);
-        if !file_actions.is_empty() {
-            let mut post_bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| {
+        if let Some((cleaned, mut file_actions)) =
+            clean_graphify_json_value(parsed, &mut retired_mcp_keys)
+        {
+            let mut out_bytes = serde_json::to_vec_pretty(&cleaned).map_err(|e| {
                 InstallError::new(
-                    "WRITE_FAILED",
-                    format!("Failed serializing '{}': {e}", jcfg.display()),
+                    "INTERNAL_ERROR",
+                    format!("Failed serializing '{}': {e}", cfg_path.display()),
                 )
             })?;
-            post_bytes.push(b'\n');
-            let bname = format!("{}.bak", tag_for_rel(rel));
+            out_bytes.push(b'\n');
             plan.copy_edits.push(CopyEditPlan {
-                orig_path: jcfg.clone(),
-                backup_rel: bname,
+                orig_path: cfg_path,
+                backup_rel: tag_for_rel(rel),
                 pre_retire_sha256: sha256_hex(&pre_bytes),
                 pre_retire_bytes: pre_bytes,
-                post_retire_sha256: sha256_hex(&post_bytes),
-                post_retire_bytes: post_bytes,
+                post_retire_sha256: sha256_hex(&out_bytes),
+                post_retire_bytes: out_bytes,
                 mode,
-                comes_from_native_write: comes_from_native,
+                comes_from_native_write: from_native,
             });
             plan.actions.append(&mut file_actions);
         }
@@ -1361,6 +1945,9 @@ pub fn plan_graphify_retirement(
                 }
                 _ => continue,
             }
+            ensure_safe_directory_target(&mcp_parent)?;
+            check_not_protected_path(&mcp_parent, paths, home, scope)?;
+
             let mut children: Vec<fs::DirEntry> = fs::read_dir(&mcp_parent)
                 .map_err(|e| {
                     InstallError::new(
@@ -1384,14 +1971,27 @@ pub fn plan_graphify_retirement(
                 if md.file_type().is_symlink() || !md.is_dir() {
                     continue;
                 }
-                let cname = child.file_name().to_string_lossy().into_owned();
-                if retired_mcp_keys.contains(&cname) || mcp_cache_dir_has_schema_markers(&p) {
+                let cname = child
+                    .file_name()
+                    .to_str()
+                    .ok_or_else(|| {
+                        InstallError::new(
+                            "UNSAFE_TARGET_PATH",
+                            format!("Non-UTF-8 MCP cache dir under '{}'", mcp_parent.display()),
+                        )
+                    })?
+                    .to_string();
+                let schema_match = mcp_cache_dir_has_schema_markers(&p);
+                if retired_mcp_keys.contains(&cname) || schema_match {
+                    check_not_protected_path(&p, paths, home, scope)?;
                     let rel = format!("{parent_rel}/{cname}");
-                    let files = collect_dir_files_checked(&p)?;
+                    let tree = collect_dir_tree_checked(&p)?;
                     plan.dir_archives.push(DirArchivePlan {
                         orig_path: p.clone(),
                         backup_rel: tag_for_rel(&rel),
-                        files,
+                        root_mode: tree.root_mode,
+                        dirs: tree.dirs,
+                        files: tree.files,
                     });
                     plan.actions.push(format!("retired:{}", p.display()));
                 }
@@ -1408,77 +2008,132 @@ pub fn plan_graphify_retirement(
         let cfg_path = target_root.join(rel);
         ensure_safe_file_target(&cfg_path)?;
         let Some((raw, mode_opt)) = read_existing_regular_text(&cfg_path)
-            .map_err(|msg| InstallError::new("MALFORMED_HOST_CONFIG", msg))?
+            .map_err(|msg| InstallError::new("UNSAFE_TARGET_PATH", msg))?
         else {
             continue;
         };
-        let (cleaned, changed) = strip_graphify_toml_mcp(&raw);
-        if changed {
-            let pre_bytes = raw.into_bytes();
-            let post_bytes = cleaned.into_bytes();
-            let bname = format!("{}.bak", tag_for_rel(rel));
-            plan.copy_edits.push(CopyEditPlan {
-                orig_path: cfg_path.clone(),
-                backup_rel: bname,
-                pre_retire_sha256: sha256_hex(&pre_bytes),
-                pre_retire_bytes: pre_bytes,
-                post_retire_sha256: sha256_hex(&post_bytes),
-                post_retire_bytes: post_bytes,
-                mode: mode_opt.unwrap_or(0o644),
-                comes_from_native_write: false,
-            });
-            plan.actions.push("removed_codex_mcp@config.toml".to_string());
+        check_not_protected_path(&cfg_path, paths, home, scope)?;
+        match strip_graphify_toml_mcp(&raw, &mut retired_mcp_keys) {
+            Ok(Some(cleaned)) if cleaned != raw => {
+                let pre_bytes = raw.as_bytes().to_vec();
+                let out_bytes = cleaned.into_bytes();
+                plan.copy_edits.push(CopyEditPlan {
+                    orig_path: cfg_path,
+                    backup_rel: tag_for_rel(rel),
+                    pre_retire_sha256: sha256_hex(&pre_bytes),
+                    pre_retire_bytes: pre_bytes,
+                    post_retire_sha256: sha256_hex(&out_bytes),
+                    post_retire_bytes: out_bytes,
+                    mode: mode_opt.unwrap_or(0o644),
+                    comes_from_native_write: false,
+                });
+                plan.actions.push(format!("cleaned_toml_mcp:{rel}"));
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                plan.skipped.push(RetireSkipped {
+                    path: cfg_path.to_string_lossy().into_owned(),
+                    reason: format!("ambiguous_toml_preserved:{reason}"),
+                });
+            }
         }
     }
 
-    // 4. Markdown rule files (fence-aware, H1/H2-aware)
+    // 4. Shared Markdown rules / agent prompts
     let md_rels = match scope {
         InstallScope::Global => global_md_rel_targets(),
         InstallScope::Project(_) => project_md_rel_targets(),
     };
     for rel in md_rels {
-        let mdf = target_root.join(rel);
-        ensure_safe_file_target(&mdf)?;
-        let (pre_bytes, mode, comes_from_native) = if let Some(ov) = native_overrides.get(&mdf) {
-            let live_mode = fs::symlink_metadata(&mdf)
-                .ok()
-                .map(|m| mode_or_default(&m, 0o644))
-                .unwrap_or(0o644);
-            (ov.clone(), live_mode, true)
-        } else {
-            let Some((raw, mode_opt)) = read_existing_regular_text(&mdf)
-                .map_err(|msg| InstallError::new("MALFORMED_HOST_CONFIG", msg))?
-            else {
-                continue;
-            };
-            (raw.into_bytes(), mode_opt.unwrap_or(0o644), false)
+        let cfg_path = target_root.join(rel);
+        ensure_safe_file_target(&cfg_path)?;
+        let Some((disk_raw, disk_mode_opt)) = read_existing_regular_text(&cfg_path)
+            .map_err(|msg| InstallError::new("UNSAFE_TARGET_PATH", msg))?
+        else {
+            continue;
         };
-        let pre_str = String::from_utf8(pre_bytes.clone()).map_err(|e| {
-            InstallError::new(
-                "MALFORMED_HOST_CONFIG",
-                format!("Invalid UTF-8 in '{}': {e}", mdf.display()),
-            )
-        })?;
-        let cleaned = strip_graphify_md_section_safe(&pre_str);
-        if cleaned != pre_str {
-            let post_bytes = cleaned.into_bytes();
-            let bname = format!("{}.bak", tag_for_rel(rel));
-            let fname = mdf.file_name().and_then(|n| n.to_str()).unwrap_or("md");
-            plan.copy_edits.push(CopyEditPlan {
-                orig_path: mdf.clone(),
-                backup_rel: bname,
-                pre_retire_sha256: sha256_hex(&pre_bytes),
-                pre_retire_bytes: pre_bytes,
-                post_retire_sha256: sha256_hex(&post_bytes),
-                post_retire_bytes: post_bytes,
-                mode,
-                comes_from_native_write: comes_from_native,
-            });
-            plan.actions.push(format!("stripped_graphify_section@{fname}"));
+        check_not_protected_path(&cfg_path, paths, home, scope)?;
+        let pre_bytes = disk_raw.as_bytes().to_vec();
+        let mode = disk_mode_opt.unwrap_or(0o644);
+        let (input_text, from_native) =
+            resolve_input_with_native_override(disk_raw, &cfg_path, &native_overrides)?;
+        match strip_graphify_md_section_safe(&input_text) {
+            Ok(Some(cleaned)) if cleaned != input_text => {
+                let out_bytes = cleaned.into_bytes();
+                plan.copy_edits.push(CopyEditPlan {
+                    orig_path: cfg_path,
+                    backup_rel: tag_for_rel(rel),
+                    pre_retire_sha256: sha256_hex(&pre_bytes),
+                    pre_retire_bytes: pre_bytes,
+                    post_retire_sha256: sha256_hex(&out_bytes),
+                    post_retire_bytes: out_bytes,
+                    mode,
+                    comes_from_native_write: from_native,
+                });
+                plan.actions.push(format!("cleaned_md_section:{rel}"));
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                plan.skipped.push(RetireSkipped {
+                    path: cfg_path.to_string_lossy().into_owned(),
+                    reason: format!("ambiguous_markdown_preserved:{reason}"),
+                });
+            }
         }
     }
 
+    validate_backup_plan_safety(
+        &plan,
+        is_override,
+        home,
+        paths,
+        extra_install_targets,
+        rule_mutations,
+        hook_mutations,
+    )?;
+
     Ok(plan)
+}
+
+fn resolve_input_with_native_override(
+    disk_raw: String,
+    cfg_path: &Path,
+    native_overrides: &HashMap<PathBuf, Vec<u8>>,
+) -> Result<(String, bool), InstallError> {
+    if let Some((_, nb)) = native_overrides
+        .iter()
+        .find(|(np, _)| same_logical_path(np, cfg_path))
+    {
+        let s = String::from_utf8(nb.clone()).map_err(|_| {
+            InstallError::new(
+                "INTERNAL_ERROR",
+                format!("Non-UTF-8 native write buffer for '{}'", cfg_path.display()),
+            )
+        })?;
+        return Ok((s, true));
+    }
+    Ok((disk_raw, false))
+}
+
+fn mcp_cache_dir_has_schema_markers(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let name = ent.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if p.is_file() && name_str.ends_with(".json") {
+            if let Ok(Some((raw, _))) = read_existing_regular_text(&p) {
+                if raw.contains("graphify.serve") || raw.contains("query_graph") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn revalidate_retire_targets(plan: &RetireGraphifyPlan) -> Result<(), InstallError> {
@@ -1493,6 +2148,13 @@ pub fn revalidate_retire_targets(plan: &RetireGraphifyPlan) -> Result<(), Instal
     }
     for fa in &plan.file_archives {
         revalidate_existing_with_sha(&fa.orig_path, &fa.sha256, "Graphify artifact file")?;
+        let md = fs::symlink_metadata(&fa.orig_path).map_err(|e| {
+            InstallError::new(
+                "UNSAFE_TARGET_PATH",
+                format!("Failed revalidating '{}': {e}", fa.orig_path.display()),
+            )
+        })?;
+        validate_move_file_security(&fa.orig_path, &md)?;
     }
     for sa in &plan.symlink_archives {
         let md = fs::symlink_metadata(&sa.orig_path).map_err(|e| {
@@ -1507,122 +2169,169 @@ pub fn revalidate_retire_targets(plan: &RetireGraphifyPlan) -> Result<(), Instal
                 format!("Target '{}' ceased to be a symlink.", sa.orig_path.display()),
             ));
         }
-    }
-    for da in &plan.dir_archives {
-        let md = fs::symlink_metadata(&da.orig_path).map_err(|e| {
+        let target = fs::read_link(&sa.orig_path).map_err(|e| {
             InstallError::new(
                 "UNSAFE_TARGET_PATH",
-                format!("Directory '{}' vanished during revalidation: {e}", da.orig_path.display()),
+                format!("Failed re-reading symlink '{}': {e}", sa.orig_path.display()),
             )
         })?;
-        if md.file_type().is_symlink() || !md.is_dir() {
+        let s = target.to_str().ok_or_else(|| {
+            InstallError::new(
+                "UNSAFE_TARGET_PATH",
+                format!("Non-UTF-8 symlink target '{}'", sa.orig_path.display()),
+            )
+        })?;
+        if sha256_hex(s.as_bytes()) != sa.sha256 {
             return Err(InstallError::new(
                 "UNSAFE_TARGET_PATH",
-                format!("Target '{}' is no longer a regular directory.", da.orig_path.display()),
+                format!("Symlink '{}' changed on disk before mutation.", sa.orig_path.display()),
+            ));
+        }
+    }
+    for da in &plan.dir_archives {
+        let live = collect_dir_tree_checked(&da.orig_path)?;
+        let expected_dirs: Vec<(&str, u32)> =
+            da.dirs.iter().map(|d| (d.rel_path.as_str(), d.mode)).collect();
+        let actual_dirs: Vec<(&str, u32)> =
+            live.dirs.iter().map(|d| (d.rel_path.as_str(), d.mode)).collect();
+        let expected_files: Vec<(&str, &str, u32)> = da
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f.sha256.as_str(), f.mode))
+            .collect();
+        let actual_files: Vec<(&str, &str, u32)> = live
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f.sha256.as_str(), f.mode))
+            .collect();
+        if live.root_mode != da.root_mode
+            || expected_dirs != actual_dirs
+            || expected_files != actual_files
+        {
+            return Err(InstallError::new(
+                "UNSAFE_TARGET_PATH",
+                format!("Directory '{}' changed on disk before mutation.", da.orig_path.display()),
             ));
         }
     }
     Ok(())
 }
 
-pub fn stage_retire_backups(plan: &RetireGraphifyPlan) -> Result<Vec<PathBuf>, InstallError> {
-    if !plan.has_mutations() {
-        return Ok(Vec::new());
-    }
-    ensure_private_dir(&plan.backup_dir).map_err(|e| {
-        InstallError::new(
-            "BACKUP_FAILED",
-            format!(
-                "Failed preparing Graphify backup directory '{}': {e}",
-                plan.backup_dir.display()
-            ),
-        )
-    })?;
+// ---------- Phase B Exclusive Backup & Restore Manifest Staging (I2-R01, I2-R02) ----------
 
-    let mut written_files: Vec<PathBuf> = Vec::new();
-    let cleanup = |files: &[PathBuf], bak_root: &Path| {
-        for f in files.iter().rev() {
-            let _ = fs::remove_file(f);
-        }
-        let _ = fs::remove_dir_all(bak_root);
-    };
-
-    for sa in &plan.symlink_archives {
-        let dst = plan.backup_dir.join(&sa.backup_rel);
-        if let Err(e) = write_private_atomic(&dst, format!("{}\n", sa.link_target).as_bytes()) {
-            cleanup(&written_files, &plan.backup_dir);
-            return Err(InstallError::new(
-                "BACKUP_FAILED",
-                format!("Failed writing Graphify symlink backup '{}': {e}", dst.display()),
-            ));
-        }
-        written_files.push(dst);
-    }
-
-    for fa in &plan.file_archives {
-        let dst = plan.backup_dir.join(&fa.backup_rel);
-        if let Err(e) = write_atomic_mode(&dst, &fa.bytes, Some(fa.mode)) {
-            cleanup(&written_files, &plan.backup_dir);
-            return Err(InstallError::new(
-                "BACKUP_FAILED",
-                format!("Failed writing Graphify file backup '{}': {e}", dst.display()),
-            ));
-        }
-        written_files.push(dst);
-    }
-
-    for da in &plan.dir_archives {
-        let dir_dst = plan.backup_dir.join(&da.backup_rel);
-        if let Err(e) = ensure_private_dir(&dir_dst) {
-            cleanup(&written_files, &plan.backup_dir);
-            return Err(InstallError::new(
-                "BACKUP_FAILED",
-                format!("Failed creating Graphify backup subdir '{}': {e}", dir_dst.display()),
-            ));
-        }
-        for f in &da.files {
-            let file_dst = dir_dst.join(&f.rel_path);
-            if let Err(e) = write_atomic_mode(&file_dst, &f.bytes, Some(f.mode)) {
-                cleanup(&written_files, &plan.backup_dir);
-                return Err(InstallError::new(
-                    "BACKUP_FAILED",
-                    format!("Failed writing Graphify dir backup '{}': {e}", file_dst.display()),
-                ));
-            }
-            written_files.push(file_dst);
-        }
-    }
-
-    for ce in &plan.copy_edits {
-        let dst = plan.backup_dir.join(&ce.backup_rel);
-        if let Err(e) = write_atomic_mode(&dst, &ce.pre_retire_bytes, Some(ce.mode)) {
-            cleanup(&written_files, &plan.backup_dir);
-            return Err(InstallError::new(
-                "BACKUP_FAILED",
-                format!("Failed writing Graphify config backup '{}': {e}", dst.display()),
-            ));
-        }
-        written_files.push(dst);
-    }
-
-    Ok(written_files)
+struct OwnedStaging {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
 }
 
-pub fn apply_retire_mutations(
-    plan: &RetireGraphifyPlan,
-    completed: &mut Vec<String>,
-) -> Result<Option<PathBuf>, String> {
-    if !plan.has_mutations() {
-        return Ok(None);
+impl OwnedStaging {
+    fn new() -> Self {
+        Self {
+            created_files: Vec::new(),
+            created_dirs: Vec::new(),
+        }
     }
 
-    let mut manifest_entries = Vec::new();
+    fn cleanup_owned_only(self) {
+        for f in self.created_files.iter().rev() {
+            let _ = fs::remove_file(f);
+        }
+        for d in self.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+    }
 
+    fn create_exclusive_dir(&mut self, dir: &Path, mode: u32) -> Result<(), InstallError> {
+        let mut missing = Vec::new();
+        let mut cur = dir.to_path_buf();
+        loop {
+            match fs::symlink_metadata(&cur) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() || !md.is_dir() {
+                        return Err(InstallError::new(
+                            "BACKUP_FAILED",
+                            format!(
+                                "Ancestor '{}' is not a regular directory.",
+                                cur.display()
+                            ),
+                        ));
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(cur.clone());
+                    let Some(parent) = cur.parent() else {
+                        return Err(InstallError::new(
+                            "BACKUP_FAILED",
+                            format!("Invalid backup directory path '{}'", dir.display()),
+                        ));
+                    };
+                    cur = parent.to_path_buf();
+                }
+                Err(e) => {
+                    return Err(InstallError::new(
+                        "BACKUP_FAILED",
+                        format!("Failed inspecting '{}': {e}", cur.display()),
+                    ));
+                }
+            }
+        }
+        for (idx, d) in missing.iter().rev().enumerate() {
+            fs::create_dir(d).map_err(|e| {
+                InstallError::new(
+                    "BACKUP_FAILED",
+                    format!("Failed exclusively creating backup dir '{}': {e}", d.display()),
+                )
+            })?;
+            self.created_dirs.push(d.clone());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let applied = if idx + 1 == missing.len() { mode } else { 0o700 };
+                let _ = fs::set_permissions(d, fs::Permissions::from_mode(applied));
+            }
+            #[cfg(not(unix))]
+            let _ = idx;
+        }
+        Ok(())
+    }
+
+    fn write_verified_file(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        expected_sha: Option<&str>,
+    ) -> Result<(), InstallError> {
+        write_atomic_mode(path, bytes, Some(mode)).map_err(|e| {
+            InstallError::new(
+                "BACKUP_FAILED",
+                format!("Failed writing backup payload '{}': {e}", path.display()),
+            )
+        })?;
+        self.created_files.push(path.to_path_buf());
+        if let Some(exp) = expected_sha {
+            let disk = fs::read(path).map_err(|e| {
+                InstallError::new(
+                    "BACKUP_FAILED",
+                    format!("Failed verifying backup payload '{}': {e}", path.display()),
+                )
+            })?;
+            if sha256_hex(&disk) != exp {
+                return Err(InstallError::new(
+                    "BACKUP_FAILED",
+                    format!("Backup payload SHA-256 verification failed at '{}'", path.display()),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_restore_manifest_bytes(plan: &RetireGraphifyPlan) -> Result<Vec<u8>, InstallError> {
+    let mut entries = Vec::new();
     for ce in &plan.copy_edits {
-        write_atomic_mode(&ce.orig_path, &ce.post_retire_bytes, Some(ce.mode))
-            .map_err(|e| format!("Failed updating '{}': {e}", ce.orig_path.display()))?;
-        completed.push(ce.orig_path.to_string_lossy().into_owned());
-        manifest_entries.push(json!({
+        entries.push(json!({
             "kind": "copy",
             "backup": ce.backup_rel,
             "original": ce.orig_path.to_string_lossy(),
@@ -1631,12 +2340,8 @@ pub fn apply_retire_mutations(
             "mode": ce.mode,
         }));
     }
-
     for sa in &plan.symlink_archives {
-        fs::remove_file(&sa.orig_path)
-            .map_err(|e| format!("Failed removing symlink '{}': {e}", sa.orig_path.display()))?;
-        completed.push(sa.orig_path.to_string_lossy().into_owned());
-        manifest_entries.push(json!({
+        entries.push(json!({
             "kind": "symlink",
             "backup": sa.backup_rel,
             "original": sa.orig_path.to_string_lossy(),
@@ -1644,12 +2349,8 @@ pub fn apply_retire_mutations(
             "post_retire_sha256": Value::Null,
         }));
     }
-
     for fa in &plan.file_archives {
-        fs::remove_file(&fa.orig_path)
-            .map_err(|e| format!("Failed removing '{}': {e}", fa.orig_path.display()))?;
-        completed.push(fa.orig_path.to_string_lossy().into_owned());
-        manifest_entries.push(json!({
+        entries.push(json!({
             "kind": "move",
             "backup": fa.backup_rel,
             "original": fa.orig_path.to_string_lossy(),
@@ -1658,12 +2359,13 @@ pub fn apply_retire_mutations(
             "mode": fa.mode,
         }));
     }
-
     for da in &plan.dir_archives {
-        fs::remove_dir_all(&da.orig_path)
-            .map_err(|e| format!("Failed removing '{}': {e}", da.orig_path.display()))?;
-        completed.push(da.orig_path.to_string_lossy().into_owned());
-        let file_hashes: Vec<Value> = da
+        let dir_entries: Vec<Value> = da
+            .dirs
+            .iter()
+            .map(|d| json!({ "rel_path": d.rel_path, "mode": d.mode }))
+            .collect();
+        let file_entries: Vec<Value> = da
             .files
             .iter()
             .map(|f| {
@@ -1674,11 +2376,13 @@ pub fn apply_retire_mutations(
                 })
             })
             .collect();
-        manifest_entries.push(json!({
+        entries.push(json!({
             "kind": "move",
             "backup": da.backup_rel,
             "original": da.orig_path.to_string_lossy(),
-            "original_files": file_hashes,
+            "mode": da.root_mode,
+            "original_dirs": dir_entries,
+            "original_files": file_entries,
             "post_retire_sha256": Value::Null,
         }));
     }
@@ -1688,22 +2392,252 @@ pub fn apply_retire_mutations(
         "scope": plan.scope.kind_str(),
         "target_root": plan.target_root.to_string_lossy(),
         "created_at": now_unix_secs(),
-        "restores": manifest_entries,
+        "restores": entries,
     });
-    let mut bytes = serde_json::to_vec_pretty(&manifest_val)
-        .map_err(|e| format!("Failed serializing {}: {e}", RESTORE_MANIFEST_FILENAME))?;
+    let mut bytes = serde_json::to_vec_pretty(&manifest_val).map_err(|e| {
+        InstallError::new(
+            "BACKUP_FAILED",
+            format!("Failed serializing {}: {e}", RESTORE_MANIFEST_FILENAME),
+        )
+    })?;
     bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn default_persist_manifest(mf_path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+    write_private_atomic(mf_path, bytes).map_err(|e| {
+        InstallError::new(
+            "BACKUP_FAILED",
+            format!("Failed writing '{}': {e}", mf_path.display()),
+        )
+    })
+}
+
+pub fn stage_retire_backups(plan: &RetireGraphifyPlan) -> Result<Vec<PathBuf>, InstallError> {
+    stage_retire_backups_with(plan, default_persist_manifest)
+}
+
+fn stage_retire_backups_with<F>(
+    plan: &RetireGraphifyPlan,
+    persist_manifest: F,
+) -> Result<Vec<PathBuf>, InstallError>
+where
+    F: FnOnce(&Path, &[u8]) -> Result<(), InstallError>,
+{
+    if !plan.has_mutations() {
+        return Ok(Vec::new());
+    }
+
+    match fs::symlink_metadata(&plan.backup_dir) {
+        Ok(_) => {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!(
+                    "Backup directory '{}' already exists before Phase B staging.",
+                    plan.backup_dir.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!("Failed checking backup directory '{}': {e}", plan.backup_dir.display()),
+            ));
+        }
+    }
+
+    let mut owned = OwnedStaging::new();
+    let stage_res = (|| -> Result<Vec<PathBuf>, InstallError> {
+        owned.create_exclusive_dir(&plan.backup_dir, 0o700)?;
+
+        for sa in &plan.symlink_archives {
+            let dst = plan.backup_dir.join(&sa.backup_rel);
+            let content = format!("{}\n", sa.link_target);
+            owned.write_verified_file(&dst, content.as_bytes(), 0o600, None)?;
+        }
+
+        for fa in &plan.file_archives {
+            let dst = plan.backup_dir.join(&fa.backup_rel);
+            owned.write_verified_file(&dst, &fa.bytes, fa.mode, Some(&fa.sha256))?;
+        }
+
+        for da in &plan.dir_archives {
+            let dir_dst = plan.backup_dir.join(&da.backup_rel);
+            owned.create_exclusive_dir(&dir_dst, 0o700)?;
+            for d in &da.dirs {
+                let sub_dst = dir_dst.join(&d.rel_path);
+                owned.create_exclusive_dir(&sub_dst, 0o700)?;
+            }
+            for f in &da.files {
+                let file_dst = dir_dst.join(&f.rel_path);
+                if let Some(par) = file_dst.parent() {
+                    if par != dir_dst && !par.exists() {
+                        owned.create_exclusive_dir(par, 0o700)?;
+                    }
+                }
+                owned.write_verified_file(&file_dst, &f.bytes, f.mode, Some(&f.sha256))?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for d in da.dirs.iter().rev() {
+                    let _ = fs::set_permissions(
+                        dir_dst.join(&d.rel_path),
+                        fs::Permissions::from_mode(d.mode),
+                    );
+                }
+                let _ = fs::set_permissions(&dir_dst, fs::Permissions::from_mode(da.root_mode));
+            }
+        }
+
+        for ce in &plan.copy_edits {
+            let dst = plan.backup_dir.join(&ce.backup_rel);
+            owned.write_verified_file(
+                &dst,
+                &ce.pre_retire_bytes,
+                ce.mode,
+                Some(&ce.pre_retire_sha256),
+            )?;
+        }
+
+        let mf_bytes = build_restore_manifest_bytes(plan)?;
+        let mf_sha = sha256_hex(&mf_bytes);
+        let mf_path = plan.backup_dir.join(RESTORE_MANIFEST_FILENAME);
+        persist_manifest(&mf_path, &mf_bytes)?;
+        owned.created_files.push(mf_path.clone());
+
+        let disk_mf = fs::read(&mf_path).map_err(|e| {
+            InstallError::new(
+                "BACKUP_FAILED",
+                format!("Failed reading persisted restore manifest '{}': {e}", mf_path.display()),
+            )
+        })?;
+        if sha256_hex(&disk_mf) != mf_sha {
+            return Err(InstallError::new(
+                "BACKUP_FAILED",
+                format!("Persisted restore manifest '{}' checksum mismatch.", mf_path.display()),
+            ));
+        }
+        serde_json::from_slice::<Value>(&disk_mf).map_err(|e| {
+            InstallError::new(
+                "BACKUP_FAILED",
+                format!("Persisted restore manifest '{}' is invalid JSON: {e}", mf_path.display()),
+            )
+        })?;
+
+        Ok(owned.created_files.clone())
+    })();
+
+    match stage_res {
+        Ok(files) => Ok(files),
+        Err(err) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for d in &owned.created_dirs {
+                    let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+                }
+            }
+            owned.cleanup_owned_only();
+            Err(err)
+        }
+    }
+}
+
+pub fn apply_retire_mutations(
+    plan: &RetireGraphifyPlan,
+    completed: &mut Vec<String>,
+) -> Result<Option<PathBuf>, String> {
+    apply_retire_mutations_with(
+        plan,
+        completed,
+        |p, bytes, mode| {
+            write_atomic_mode(p, bytes, Some(mode)).map_err(|e| std::io::Error::other(e.to_string()))
+        },
+        |p| fs::remove_file(p),
+        |p| fs::remove_dir_all(p),
+    )
+}
+
+fn apply_retire_mutations_with<FW, FF, FD>(
+    plan: &RetireGraphifyPlan,
+    completed: &mut Vec<String>,
+    mut write_fn: FW,
+    mut rm_file_fn: FF,
+    mut rm_dir_fn: FD,
+) -> Result<Option<PathBuf>, String>
+where
+    FW: FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+    FF: FnMut(&Path) -> std::io::Result<()>,
+    FD: FnMut(&Path) -> std::io::Result<()>,
+{
+    if !plan.has_mutations() {
+        return Ok(None);
+    }
     let mf_path = plan.backup_dir.join(RESTORE_MANIFEST_FILENAME);
-    write_private_atomic(&mf_path, &bytes)
-        .map_err(|e| format!("Failed writing '{}': {e}", mf_path.display()))?;
-    completed.push(mf_path.to_string_lossy().into_owned());
+    if !mf_path.is_file() {
+        return Err(format!(
+            "Restore manifest '{}' missing before Phase C mutation.",
+            mf_path.display()
+        ));
+    }
+
+    for ce in &plan.copy_edits {
+        write_fn(&ce.orig_path, &ce.post_retire_bytes, ce.mode).map_err(|e| {
+            format!(
+                "Failed updating '{}': {e} (verified backups preserved at '{}')",
+                ce.orig_path.display(),
+                plan.backup_dir.display()
+            )
+        })?;
+        completed.push(ce.orig_path.to_string_lossy().into_owned());
+    }
+
+    for sa in &plan.symlink_archives {
+        rm_file_fn(&sa.orig_path).map_err(|e| {
+            format!(
+                "Failed removing symlink '{}': {e} (verified backups preserved at '{}')",
+                sa.orig_path.display(),
+                plan.backup_dir.display()
+            )
+        })?;
+        completed.push(sa.orig_path.to_string_lossy().into_owned());
+    }
+
+    for fa in &plan.file_archives {
+        rm_file_fn(&fa.orig_path).map_err(|e| {
+            format!(
+                "Failed removing '{}': {e} (verified backups preserved at '{}')",
+                fa.orig_path.display(),
+                plan.backup_dir.display()
+            )
+        })?;
+        completed.push(fa.orig_path.to_string_lossy().into_owned());
+    }
+
+    for da in &plan.dir_archives {
+        rm_dir_fn(&da.orig_path).map_err(|e| {
+            format!(
+                "Failed removing '{}': {e} (verified backups preserved at '{}')",
+                da.orig_path.display(),
+                plan.backup_dir.display()
+            )
+        })?;
+        completed.push(da.orig_path.to_string_lossy().into_owned());
+    }
+
     Ok(Some(mf_path))
 }
+
+// ---------- Standalone Restore Verification & Application (I2-R03, I2-R04) ----------
 
 #[derive(Debug, Clone)]
 enum RestorePayload {
     Copy {
         backup_bytes: Vec<u8>,
+        expected_post_sha: Option<String>,
+        legacy_missing_post_sha: bool,
         mode: u32,
         overwrite_backup_orig_bytes: Option<Vec<u8>>,
     },
@@ -1712,6 +2646,8 @@ enum RestorePayload {
         mode: u32,
     },
     MoveDir {
+        root_mode: u32,
+        dirs: Vec<StagedDirEntry>,
         files: Vec<StagedDirFile>,
     },
     Symlink {
@@ -1739,60 +2675,26 @@ enum RuleSyncTarget {
     GlobalRule {
         path: PathBuf,
         original_bytes: Vec<u8>,
+        expected_sha: String,
         new_bytes: Vec<u8>,
         mode: u32,
-        old_block_sha256: String,
         new_block_sha256: String,
-        update_manifest_record: bool,
     },
     ProjectRule {
         path: PathBuf,
         original_bytes: Vec<u8>,
+        expected_sha: String,
         new_bytes: Vec<u8>,
         mode: u32,
         new_file_sha256: String,
     },
 }
 
+#[derive(Debug)]
 pub struct RestoreOutcome {
     pub restored_paths: Vec<String>,
     pub rule_paths_updated: Vec<String>,
     pub backup_records: Vec<String>,
-}
-
-fn validate_safe_rel_backup_path(raw: &str) -> Result<PathBuf, InstallError> {
-    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
-        return Err(InstallError::new(
-            "INVALID_BACKUP_MANIFEST",
-            format!("Invalid relative backup path '{raw}'."),
-        ));
-    }
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        return Err(InstallError::new(
-            "INVALID_BACKUP_MANIFEST",
-            format!("Backup entry path '{raw}' must be relative, not absolute."),
-        ));
-    }
-    let mut has_normal = false;
-    for comp in p.components() {
-        match comp {
-            Component::Normal(_) => has_normal = true,
-            _ => {
-                return Err(InstallError::new(
-                    "INVALID_BACKUP_MANIFEST",
-                    format!("Backup entry path '{raw}' contains forbidden path traversal."),
-                ));
-            }
-        }
-    }
-    if !has_normal {
-        return Err(InstallError::new(
-            "INVALID_BACKUP_MANIFEST",
-            format!("Backup entry path '{raw}' is empty."),
-        ));
-    }
-    Ok(p.to_path_buf())
 }
 
 fn ensure_no_symlink_under_root(root: &Path, rel: &Path) -> Result<fs::Metadata, InstallError> {
@@ -1801,10 +2703,7 @@ fn ensure_no_symlink_under_root(root: &Path, rel: &Path) -> Result<fs::Metadata,
         cur.push(comp);
         let md = fs::symlink_metadata(&cur).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                InstallError::new(
-                    "MISSING_BACKUP_FILE",
-                    format!("MISSING_BACKUP_FILE: '{}'", cur.display()),
-                )
+                InstallError::new("MISSING_BACKUP_FILE", format!("MISSING_BACKUP_FILE: '{}'", cur.display()))
             } else {
                 InstallError::new(
                     "INVALID_BACKUP_MANIFEST",
@@ -1835,7 +2734,6 @@ fn is_allowlisted_restore_target(
 ) -> bool {
     let exact_rels: Vec<PathBuf> = match kind {
         "copy" => {
-            let mut out = Vec::new();
             let (js, tm, mds) = match scope {
                 InstallScope::Global => (
                     global_json_rel_targets(),
@@ -1848,18 +2746,19 @@ fn is_allowlisted_restore_target(
                     project_md_rel_targets(),
                 ),
             };
-            for r in js.iter().chain(tm.iter()).chain(mds.iter()) {
-                out.push(root.join(r));
-            }
-            out
+            js.iter()
+                .chain(tm.iter())
+                .chain(mds.iter())
+                .map(|r| root.join(r))
+                .collect()
         }
-        "move" | "symlink" => {
-            let arts = match scope {
-                InstallScope::Global => global_artifact_rel_targets(),
-                InstallScope::Project(_) => project_artifact_rel_targets(),
-            };
-            arts.iter().map(|r| root.join(r)).collect()
+        "move" | "symlink" => match scope {
+            InstallScope::Global => global_artifact_rel_targets(),
+            InstallScope::Project(_) => project_artifact_rel_targets(),
         }
+        .iter()
+        .map(|r| root.join(r))
+        .collect(),
         _ => return false,
     };
 
@@ -1880,6 +2779,30 @@ fn is_allowlisted_restore_target(
     false
 }
 
+fn ensure_restore_target_absent(path: &Path) -> Result<(), InstallError> {
+    if let Some(par) = path.parent() {
+        ensure_safe_directory_target(par)?;
+    }
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(md) if md.file_type().is_symlink() => Err(InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Refusing symlink at restore destination '{}'.", path.display()),
+        )),
+        Ok(_) => Err(InstallError::new(
+            "RESTORE_CONFLICT",
+            format!(
+                "Restore target '{}' already exists on disk; refusing overwrite.",
+                path.display()
+            ),
+        )),
+        Err(e) => Err(InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Failed checking restore target '{}': {e}", path.display()),
+        )),
+    }
+}
+
 fn verify_sha_field_if_present(
     item_obj: &Map<String, Value>,
     field: &str,
@@ -1889,12 +2812,7 @@ fn verify_sha_field_if_present(
 ) -> Result<(), InstallError> {
     match item_obj.get(field) {
         Some(Value::String(expected)) => {
-            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(InstallError::new(
-                    "INVALID_BACKUP_MANIFEST",
-                    format!("Malformed '{field}' digest in restore manifest for '{}'.", context.display()),
-                ));
-            }
+            validate_sha256_hex(expected, field)?;
             if !expected.eq_ignore_ascii_case(actual_sha) {
                 return Err(InstallError::new(
                     "BACKUP_CORRUPTED",
@@ -1920,7 +2838,12 @@ fn verify_sha_field_if_present(
     }
 }
 
-pub fn handle_restore_graphify(bak_dir: &Path, force: bool, dry_run: bool, as_json: bool) -> ExitCode {
+pub fn handle_restore_graphify(
+    bak_dir: &Path,
+    force: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> ExitCode {
     let plan = match build_restore_plan(bak_dir, force) {
         Ok(p) => p,
         Err(e) => {
@@ -1946,350 +2869,239 @@ pub fn handle_restore_graphify(bak_dir: &Path, force: bool, dry_run: bool, as_js
     }
 }
 
-pub fn build_restore_plan(raw_bak_dir: &Path, force: bool) -> Result<RestorePlan, InstallError> {
-    let expanded = expand_tilde(&raw_bak_dir.to_string_lossy());
-    if expanded.to_string_lossy().is_empty()
-        || expanded.to_string_lossy().contains('\0')
-        || expanded
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(InstallError::new(
-            "INVALID_BACKUP_MANIFEST",
-            format!("Unsafe backup directory path '{}'.", expanded.display()),
-        ));
-    }
-    let abs_bak = if expanded.is_absolute() {
-        expanded
-    } else {
-        std::env::current_dir()
-            .map_err(|e| InstallError::new("BAD_REQUEST", format!("Failed getting cwd: {e}")))?
-            .join(expanded)
-    };
-    let root_md = fs::symlink_metadata(&abs_bak).map_err(|e| {
+fn build_restore_plan(bak_dir: &Path, force: bool) -> Result<RestorePlan, InstallError> {
+    let bak_md = fs::symlink_metadata(bak_dir).map_err(|e| {
         InstallError::new(
-            "BACKUP_NOT_FOUND",
-            format!("Backup directory not found '{}': {e}", abs_bak.display()),
+            "INVALID_BACKUP_MANIFEST",
+            format!("Backup directory '{}' unavailable: {e}", bak_dir.display()),
         )
     })?;
-    if root_md.file_type().is_symlink() || !root_md.is_dir() {
+    if bak_md.file_type().is_symlink() || !bak_md.is_dir() {
         return Err(InstallError::new(
             "UNSAFE_TARGET_PATH",
-            format!("Backup directory '{}' is a symlink or not a directory.", abs_bak.display()),
+            format!("Backup path '{}' must be a regular directory.", bak_dir.display()),
         ));
     }
-    ensure_safe_directory_target(&abs_bak)?;
 
-    let mf_path = abs_bak.join(RESTORE_MANIFEST_FILENAME);
+    let home = resolve_home_dir();
+    let mf_path = bak_dir.join(RESTORE_MANIFEST_FILENAME);
     let mf_md = fs::symlink_metadata(&mf_path).map_err(|e| {
         InstallError::new(
             "INVALID_BACKUP_MANIFEST",
-            format!(
-                "restore_manifest.json not found in '{}': {e}",
-                abs_bak.display()
-            ),
+            format!("Restore manifest '{}' missing or unreadable: {e}", mf_path.display()),
         )
     })?;
     if mf_md.file_type().is_symlink() || !mf_md.is_file() {
         return Err(InstallError::new(
-            "INVALID_BACKUP_MANIFEST",
-            format!("restore_manifest.json in '{}' must be a regular file.", abs_bak.display()),
+            "UNSAFE_TARGET_PATH",
+            format!("Restore manifest '{}' is a symlink or non-regular file.", mf_path.display()),
         ));
     }
-    let mf_raw = fs::read_to_string(&mf_path).map_err(|e| {
+
+    let raw_mf = fs::read_to_string(&mf_path).map_err(|e| {
         InstallError::new(
             "INVALID_BACKUP_MANIFEST",
-            format!("Failed reading '{}': {e}", mf_path.display()),
+            format!("Failed reading restore manifest '{}': {e}", mf_path.display()),
         )
     })?;
-    ensure_no_duplicate_json_keys(&mf_raw, &mf_path)
-        .map_err(|msg| InstallError::new("INVALID_BACKUP_MANIFEST", msg))?;
-    let mf_val: Value = serde_json::from_str(&mf_raw).map_err(|e| {
+    ensure_no_duplicate_json_keys(&raw_mf, &mf_path).map_err(|msg| {
         InstallError::new(
             "INVALID_BACKUP_MANIFEST",
-            format!("Invalid JSON in '{}': {e}", mf_path.display()),
+            format!("Duplicate JSON key in restore manifest: {msg}"),
         )
     })?;
+    let mf_val: Value = serde_json::from_str(&raw_mf).map_err(|e| {
+        InstallError::new(
+            "INVALID_BACKUP_MANIFEST",
+            format!("Invalid JSON in restore manifest '{}': {e}", mf_path.display()),
+        )
+    })?;
+
     let mf_obj = mf_val.as_object().ok_or_else(|| {
-        InstallError::new(
-            "INVALID_BACKUP_MANIFEST",
-            "restore_manifest.json root must be a JSON object.",
-        )
+        InstallError::new("INVALID_BACKUP_MANIFEST", "Restore manifest root must be a JSON object.")
     })?;
 
     let is_versioned = match mf_obj.get("version") {
         None => false,
-        Some(Value::Number(n)) if n.as_u64() == Some(RESTORE_MANIFEST_VERSION) => true,
-        Some(_) => {
+        Some(v) if v.as_u64() == Some(RESTORE_MANIFEST_VERSION) => true,
+        Some(v) => {
             return Err(InstallError::new(
                 "INVALID_BACKUP_MANIFEST",
-                "Unsupported restore_manifest.json version.",
-            ))
+                format!("Unsupported restore manifest version: {v}"),
+            ));
         }
     };
 
     let scope_str = mf_obj
         .get("scope")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            InstallError::new(
+        .ok_or_else(|| InstallError::new("INVALID_BACKUP_MANIFEST", "Restore manifest missing 'scope'."))?;
+    let target_root = match mf_obj.get("target_root").and_then(Value::as_str) {
+        Some(raw) => {
+            if raw.is_empty() || raw.contains('\0') {
+                return Err(InstallError::new(
+                    "INVALID_BACKUP_MANIFEST",
+                    "Restore manifest contains invalid 'target_root'.",
+                ));
+            }
+            let p = PathBuf::from(raw);
+            if !p.is_absolute() {
+                return Err(InstallError::new(
+                    "INVALID_BACKUP_MANIFEST",
+                    format!("Restore 'target_root' must be absolute: '{}'", p.display()),
+                ));
+            }
+            p
+        }
+        None if !is_versioned && scope_str == "global" => home.clone(),
+        None => {
+            return Err(InstallError::new(
                 "INVALID_BACKUP_MANIFEST",
-                "restore_manifest.json missing string 'scope'.",
-            )
-        })?;
-    let home = resolve_home_dir();
-    let home_canon = resolve_path_fail_closed(&home).map_err(|e| {
-        InstallError::new("UNSAFE_TARGET_PATH", format!("Failed resolving HOME: {e}"))
-    })?;
+                "Restore manifest missing 'target_root'.",
+            ));
+        }
+    };
 
     let scope = match scope_str {
         "global" => {
-            if let Some(tr_val) = mf_obj.get("target_root") {
-                let tr = tr_val.as_str().ok_or_else(|| {
-                    InstallError::new("INVALID_BACKUP_MANIFEST", "'target_root' must be a string.")
-                })?;
-                if !same_logical_path(Path::new(tr), &home) {
-                    return Err(InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        format!(
-                            "Global restore_manifest target_root '{}' does not match HOME '{}'.",
-                            tr,
-                            home.display()
-                        ),
-                    ));
-                }
+            if !same_logical_path(&target_root, &home) {
+                return Err(InstallError::new(
+                    "INVALID_BACKUP_MANIFEST",
+                    format!(
+                        "Global restore manifest 'target_root' ({}) does not match current HOME ({}).",
+                        target_root.display(),
+                        home.display()
+                    ),
+                ));
             }
             InstallScope::Global
         }
-        "project" => {
-            let tr = mf_obj
-                .get("target_root")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        "Project restore_manifest.json missing 'target_root'.",
-                    )
-                })?;
-            let tp = Path::new(tr);
-            if !tp.is_absolute()
-                || tr.contains('\0')
-                || tp
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-            {
-                return Err(InstallError::new(
-                    "INVALID_BACKUP_MANIFEST",
-                    format!("Unsafe project 'target_root' '{}'.", tr),
-                ));
-            }
-            let canon = resolve_path_fail_closed(tp).map_err(|e| {
-                InstallError::new("UNSAFE_TARGET_PATH", format!("Failed resolving target_root: {e}"))
-            })?;
-            if !canon.is_dir() {
-                return Err(InstallError::new(
-                    "INVALID_BACKUP_MANIFEST",
-                    format!("Project target_root '{}' does not exist.", tr),
-                ));
-            }
-            InstallScope::Project(canon)
-        }
+        "project" => InstallScope::Project(target_root.clone()),
         other => {
             return Err(InstallError::new(
                 "INVALID_BACKUP_MANIFEST",
-                format!("Invalid scope '{other}' in restore_manifest.json."),
-            ))
+                format!("Invalid restore manifest scope '{other}'."),
+            ));
         }
     };
-
-    let scope_root = match &scope {
-        InstallScope::Global => home_canon.clone(),
-        InstallScope::Project(p) => p.clone(),
-    };
     let paths = ResolvedPaths::resolve(scope.project_root());
-    check_not_protected_path(&scope_root, &paths, &home, &scope)?;
+    check_not_protected_path(bak_dir, &paths, &home, &scope)?;
+    if matches!(scope, InstallScope::Project(_)) {
+        ensure_safe_directory_target(&target_root)?;
+    }
 
     let restores_arr = mf_obj
         .get("restores")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            InstallError::new(
-                "INVALID_BACKUP_MANIFEST",
-                "restore_manifest.json missing 'restores' array.",
-            )
+            InstallError::new("INVALID_BACKUP_MANIFEST", "Restore manifest missing 'restores' array.")
         })?;
 
-    let mut seen_originals: Vec<PathBuf> = Vec::new();
     let mut items = Vec::with_capacity(restores_arr.len());
-    let mut conflicts: Vec<(&'static str, String)> = Vec::new();
+    let mut seen_originals: HashSet<String> = HashSet::new();
 
     for entry in restores_arr {
         let obj = entry.as_object().ok_or_else(|| {
-            InstallError::new(
-                "INVALID_BACKUP_MANIFEST",
-                "Each entry in 'restores' must be a JSON object.",
-            )
+            InstallError::new("INVALID_BACKUP_MANIFEST", "Restore entry must be a JSON object.")
         })?;
-        let kind = obj.get("kind").and_then(Value::as_str).ok_or_else(|| {
-            InstallError::new("INVALID_BACKUP_MANIFEST", "Restore entry missing string 'kind'.")
-        })?;
-        if !matches!(kind, "copy" | "move" | "symlink") {
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| InstallError::new("INVALID_BACKUP_MANIFEST", "Restore entry missing 'kind'."))?;
+        let backup_rel = obj
+            .get("backup")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                InstallError::new("INVALID_BACKUP_MANIFEST", "Restore entry missing 'backup'.")
+            })?;
+        let original_raw = obj
+            .get("original")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                InstallError::new("INVALID_BACKUP_MANIFEST", "Restore entry missing 'original'.")
+            })?;
+        if !seen_originals.insert(original_raw.to_string()) {
             return Err(InstallError::new(
                 "INVALID_BACKUP_MANIFEST",
-                format!("Unsupported restore entry kind '{kind}'."),
-            ));
-        }
-        let backup_raw = obj.get("backup").and_then(Value::as_str).ok_or_else(|| {
-            InstallError::new(
-                "INVALID_BACKUP_MANIFEST",
-                "Restore entry missing string 'backup'.",
-            )
-        })?;
-        let orig_raw = obj.get("original").and_then(Value::as_str).ok_or_else(|| {
-            InstallError::new(
-                "INVALID_BACKUP_MANIFEST",
-                "Restore entry missing string 'original'.",
-            )
-        })?;
-        if orig_raw.is_empty() || orig_raw.contains('\0') {
-            return Err(InstallError::new(
-                "INVALID_BACKUP_MANIFEST",
-                "Restore entry has empty or invalid 'original' path.",
+                format!("Duplicate original target '{}' in restore manifest.", original_raw),
             ));
         }
 
-        let orig = PathBuf::from(orig_raw);
-        if !orig.is_absolute()
-            || orig
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        {
-            return Err(InstallError::new(
-                "INVALID_BACKUP_MANIFEST",
-                format!("Unsafe restore 'original' path '{}'.", orig.display()),
-            ));
-        }
-        if seen_originals.iter().any(|p| same_logical_path(p, &orig)) {
-            return Err(InstallError::new(
-                "INVALID_BACKUP_MANIFEST",
-                format!("Duplicate restore target '{}' in manifest.", orig.display()),
-            ));
-        }
-        seen_originals.push(orig.clone());
+        let bak_rel_path = validate_safe_rel_backup_path(backup_rel)?;
+        let bak_item_md = ensure_no_symlink_under_root(bak_dir, &bak_rel_path)?;
+        let bak_item_path = bak_dir.join(&bak_rel_path);
 
-        check_not_protected_path(&orig, &paths, &home, &scope)?;
-        if let Some(par) = orig.parent() {
-            ensure_safe_directory_target(par)?;
+        if original_raw.contains('\0') {
+            return Err(InstallError::new("INVALID_BACKUP_MANIFEST", "NUL byte in restore target path."));
         }
-        if !is_allowlisted_restore_target(&orig, &scope, &scope_root, kind) {
+        let orig_path = PathBuf::from(original_raw);
+        if !orig_path.is_absolute() {
             return Err(InstallError::new(
                 "INVALID_BACKUP_MANIFEST",
+                format!("Restore target '{}' must be absolute.", orig_path.display()),
+            ));
+        }
+        if !is_allowlisted_restore_target(&orig_path, &scope, &target_root, kind) {
+            return Err(InstallError::new(
+                "UNSAFE_TARGET_PATH",
                 format!(
-                    "Restore target '{}' is outside allowlisted Graphify integration scope.",
-                    orig.display()
+                    "Restore target '{}' (kind '{}') is not within allowlisted scope targets.",
+                    orig_path.display(),
+                    kind
                 ),
             ));
         }
+        check_not_protected_path(&orig_path, &paths, &home, &scope)?;
+        if let Some(par) = orig_path.parent() {
+            ensure_safe_directory_target(par)?;
+        }
 
-        let rel_bak = validate_safe_rel_backup_path(backup_raw)?;
-        let bak_md = ensure_no_symlink_under_root(&abs_bak, &rel_bak)?;
-        let bak_path = abs_bak.join(&rel_bak);
-
-        let entry_mode = match obj.get("mode") {
-            None => None,
-            Some(Value::Number(n)) => {
-                let raw_mode = n.as_u64().ok_or_else(|| {
-                    InstallError::new("INVALID_BACKUP_MANIFEST", "Invalid negative mode.")
-                })?;
-                if raw_mode > 0o777 {
-                    return Err(InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        format!("Out-of-range POSIX mode {raw_mode:o} in restore manifest."),
-                    ));
-                }
-                Some(raw_mode as u32)
-            }
-            Some(_) => {
-                return Err(InstallError::new(
-                    "INVALID_BACKUP_MANIFEST",
-                    "Restore entry 'mode' must be an integer.",
-                ));
-            }
-        };
-
-        let payload = match kind {
+        match kind {
             "copy" => {
-                if !bak_md.is_file() {
+                if !bak_item_md.is_file() {
                     return Err(InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        format!("Copy backup '{}' must be a regular file.", bak_path.display()),
+                        "MISSING_BACKUP_FILE",
+                        format!("Backup payload '{}' is not a regular file.", bak_item_path.display()),
                     ));
                 }
-                let bytes = fs::read(&bak_path).map_err(|e| {
+                let backup_bytes = fs::read(&bak_item_path).map_err(|e| {
                     InstallError::new(
                         "BACKUP_CORRUPTED",
-                        format!("Failed reading backup '{}': {e}", bak_path.display()),
+                        format!("Failed reading backup '{}': {e}", bak_item_path.display()),
                     )
                 })?;
-                let actual_sha = sha256_hex(&bytes);
                 verify_sha_field_if_present(
                     obj,
                     "original_sha256",
-                    &actual_sha,
+                    &sha256_hex(&backup_bytes),
                     is_versioned,
-                    &bak_path,
+                    &orig_path,
                 )?;
 
-                ensure_safe_file_target(&orig)?;
-                let mut overwrite_orig_bytes = None;
-                let live_orig_bytes = match fs::symlink_metadata(&orig) {
-                    Ok(md) => {
-                        if md.file_type().is_symlink() || !md.is_file() {
-                            return Err(InstallError::new(
-                                "UNSAFE_TARGET_PATH",
-                                format!("Refusing non-regular file at '{}'.", orig.display()),
-                            ));
-                        }
-                        let raw = fs::read(&orig).map_err(|e| {
-                            InstallError::new(
-                                "UNSAFE_TARGET_PATH",
-                                format!("Failed reading '{}': {e}", orig.display()),
-                            )
-                        })?;
-                        Some(raw)
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => {
-                        return Err(InstallError::new(
-                            "UNSAFE_TARGET_PATH",
-                            format!("Failed inspecting '{}': {e}", orig.display()),
-                        ))
-                    }
-                };
-                let cur_sha = live_orig_bytes.as_deref().map(sha256_hex);
+                let mode = parse_manifest_mode(obj.get("mode"), false, &orig_path, 0o644)?;
+                ensure_safe_file_target(&orig_path)?;
+
+                let live_bytes = read_optional_regular_bytes(&orig_path)?;
+                let mut overwrite_backup_orig_bytes = None;
+                let mut expected_post_sha = None;
+                let mut legacy_missing_post_sha = false;
 
                 match obj.get("post_retire_sha256") {
-                    Some(Value::String(exp_sha)) => {
-                        if exp_sha.len() != 64 || !exp_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(InstallError::new(
-                                "INVALID_BACKUP_MANIFEST",
-                                format!("Malformed post_retire_sha256 for '{}'.", orig.display()),
-                            ));
-                        }
-                        if cur_sha
-                            .as_deref()
-                            .is_none_or(|c| !c.eq_ignore_ascii_case(exp_sha))
-                        {
-                            if !force {
-                                conflicts.push((
+                    Some(Value::String(post_sha)) => {
+                        validate_sha256_hex(post_sha, "post_retire_sha256")?;
+                        expected_post_sha = Some(post_sha.clone());
+                        if let Some(ref live) = live_bytes {
+                            let live_sha = sha256_hex(live);
+                            if !live_sha.eq_ignore_ascii_case(post_sha) {
+                                return Err(InstallError::new(
                                     "RESTORE_CONFLICT",
                                     format!(
-                                        "RESTORE_CONFLICT: '{}' was modified after retirement",
-                                        orig.display()
+                                        "Target '{}' was modified after retirement (expected {}, found {}).",
+                                        orig_path.display(),
+                                        post_sha,
+                                        live_sha
                                     ),
                                 ));
-                            } else {
-                                overwrite_orig_bytes = live_orig_bytes;
                             }
                         }
                     }
@@ -2297,71 +3109,58 @@ pub fn build_restore_plan(raw_bak_dir: &Path, force: bool) -> Result<RestorePlan
                         if is_versioned {
                             return Err(InstallError::new(
                                 "INVALID_BACKUP_MANIFEST",
+                                format!("Versioned copy item '{}' missing 'post_retire_sha256'.", orig_path.display()),
+                            ));
+                        }
+                        if !force {
+                            return Err(InstallError::new(
+                                "LEGACY_BACKUP_UNVERIFIED",
                                 format!(
-                                    "Versioned copy entry '{}' missing 'post_retire_sha256'.",
-                                    orig.display()
+                                    "LEGACY_BACKUP_UNVERIFIED: Legacy backup entry '{}' lacks 'post_retire_sha256'; pass --force to restore.",
+                                    orig_path.display()
                                 ),
                             ));
                         }
-                        if live_orig_bytes.is_some() {
-                            if !force {
-                                conflicts.push((
-                                    "LEGACY_BACKUP_UNVERIFIED",
-                                    format!(
-                                        "LEGACY_BACKUP_UNVERIFIED: '{}' has no post_retire_sha256 fingerprint (pass --force to overwrite)",
-                                        orig.display()
-                                    ),
-                                ));
-                            } else {
-                                overwrite_orig_bytes = live_orig_bytes;
-                            }
-                        }
+                        legacy_missing_post_sha = true;
+                        overwrite_backup_orig_bytes = live_bytes;
                     }
                     Some(_) => {
                         return Err(InstallError::new(
                             "INVALID_BACKUP_MANIFEST",
-                            format!(
-                                "Field 'post_retire_sha256' for '{}' must be a string or null.",
-                                orig.display()
-                            ),
+                            "Field 'post_retire_sha256' must be a string or null.",
                         ));
                     }
                 }
 
-                let live_mode = fs::symlink_metadata(&orig)
-                    .ok()
-                    .map(|m| mode_or_default(&m, 0o644))
-                    .unwrap_or(0o644);
-                RestorePayload::Copy {
-                    backup_bytes: bytes,
-                    mode: entry_mode.unwrap_or(live_mode),
-                    overwrite_backup_orig_bytes: overwrite_orig_bytes,
-                }
+                items.push(RestoreItemPlan {
+                    original: orig_path,
+                    payload: RestorePayload::Copy {
+                        backup_bytes,
+                        expected_post_sha,
+                        legacy_missing_post_sha,
+                        mode,
+                        overwrite_backup_orig_bytes,
+                    },
+                });
             }
             "symlink" => {
-                if matches!(obj.get("post_retire_sha256"), Some(v) if !v.is_null()) {
+                if !bak_item_md.is_file() {
                     return Err(InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        format!("Symlink entry '{}' cannot expect live post_retire_sha256.", orig.display()),
+                        "MISSING_BACKUP_FILE",
+                        format!("Symlink backup '{}' missing or not a file.", bak_item_path.display()),
                     ));
                 }
-                if !bak_md.is_file() {
-                    return Err(InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        format!("Symlink backup '{}' must be a regular file.", bak_path.display()),
-                    ));
-                }
-                let raw_link = fs::read_to_string(&bak_path).map_err(|e| {
+                let raw = fs::read_to_string(&bak_item_path).map_err(|e| {
                     InstallError::new(
                         "BACKUP_CORRUPTED",
-                        format!("Failed reading symlink backup '{}': {e}", bak_path.display()),
+                        format!("Failed reading symlink backup '{}': {e}", bak_item_path.display()),
                     )
                 })?;
-                let target_str = raw_link.trim().to_string();
-                if target_str.is_empty() || target_str.contains('\0') || target_str.contains('\n') {
+                let target_str = raw.trim_end_matches(&['\n', '\r'][..]).to_string();
+                if target_str.is_empty() || target_str.contains('\0') {
                     return Err(InstallError::new(
                         "BACKUP_CORRUPTED",
-                        format!("Invalid symlink target inside '{}'.", bak_path.display()),
+                        format!("Corrupted symlink target in '{}'.", bak_item_path.display()),
                     ));
                 }
                 verify_sha_field_if_present(
@@ -2369,557 +3168,772 @@ pub fn build_restore_plan(raw_bak_dir: &Path, force: bool) -> Result<RestorePlan
                     "original_sha256",
                     &sha256_hex(target_str.as_bytes()),
                     is_versioned,
-                    &bak_path,
+                    &orig_path,
                 )?;
-                let target_p = Path::new(&target_str);
-                let check_target = if target_p.is_absolute() {
-                    target_p.to_path_buf()
-                } else if let Some(par) = orig.parent() {
-                    par.join(target_p)
-                } else {
-                    target_p.to_path_buf()
-                };
-                check_not_protected_path(&check_target, &paths, &home, &scope)?;
-                if fs::symlink_metadata(&orig).is_ok() {
-                    conflicts.push((
-                        "RESTORE_CONFLICT",
-                        format!(
-                            "RESTORE_CONFLICT: '{}' already exists (recreated after retirement)",
-                            orig.display()
-                        ),
-                    ));
-                }
-                RestorePayload::Symlink {
-                    link_target: target_str,
-                }
+                ensure_restore_target_absent(&orig_path)?;
+                items.push(RestoreItemPlan {
+                    original: orig_path,
+                    payload: RestorePayload::Symlink { link_target: target_str },
+                });
             }
             "move" => {
-                if matches!(obj.get("post_retire_sha256"), Some(v) if !v.is_null()) {
-                    return Err(InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        format!("Move entry '{}' cannot expect live post_retire_sha256.", orig.display()),
-                    ));
-                }
-                if fs::symlink_metadata(&orig).is_ok() {
-                    conflicts.push((
-                        "RESTORE_CONFLICT",
-                        format!(
-                            "RESTORE_CONFLICT: '{}' already exists (recreated after retirement)",
-                            orig.display()
-                        ),
-                    ));
-                }
-                if bak_md.is_dir() {
-                    let files = collect_dir_files_checked(&bak_path)?;
-                    if let Some(expected_val) = obj.get("original_files") {
-                        let expected_arr = expected_val.as_array().ok_or_else(|| {
-                            InstallError::new(
-                                "INVALID_BACKUP_MANIFEST",
-                                "'original_files' must be an array.",
-                            )
-                        })?;
-                        if expected_arr.len() != files.len() {
-                            return Err(InstallError::new(
-                                "BACKUP_CORRUPTED",
-                                format!(
-                                    "Backup directory '{}' file count mismatch ({} vs expected {}).",
-                                    bak_path.display(),
-                                    files.len(),
-                                    expected_arr.len()
-                                ),
-                            ));
-                        }
-                        let actual_map: HashMap<&str, &StagedDirFile> = files
-                            .iter()
-                            .map(|f| (f.rel_path.as_str(), f))
-                            .collect();
-                        for exp in expected_arr {
-                            let eobj = exp.as_object().ok_or_else(|| {
-                                InstallError::new(
-                                    "INVALID_BACKUP_MANIFEST",
-                                    "Invalid entry in 'original_files'.",
-                                )
-                            })?;
-                            let rp = eobj
-                                .get("rel_path")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    InstallError::new(
-                                        "INVALID_BACKUP_MANIFEST",
-                                        "Missing 'rel_path' in 'original_files'.",
-                                    )
-                                })?;
-                            let esha = eobj
-                                .get("sha256")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    InstallError::new(
-                                        "INVALID_BACKUP_MANIFEST",
-                                        "Missing 'sha256' in 'original_files'.",
-                                    )
-                                })?;
-                            let Some(actual) = actual_map.get(rp) else {
-                                return Err(InstallError::new(
-                                    "BACKUP_CORRUPTED",
-                                    format!("Missing file '{rp}' in backup dir '{}'.", bak_path.display()),
-                                ));
-                            };
-                            if !actual.sha256.eq_ignore_ascii_case(esha) {
-                                return Err(InstallError::new(
-                                    "BACKUP_CORRUPTED",
-                                    format!(
-                                        "Checksum mismatch for '{rp}' in backup dir '{}'.",
-                                        bak_path.display()
-                                    ),
-                                ));
-                            }
-                        }
-                    } else if is_versioned {
-                        return Err(InstallError::new(
-                            "INVALID_BACKUP_MANIFEST",
-                            format!(
-                                "Versioned move directory '{}' missing 'original_files'.",
-                                bak_path.display()
-                            ),
-                        ));
-                    }
-                    RestorePayload::MoveDir { files }
-                } else if bak_md.is_file() {
-                    let bytes = fs::read(&bak_path).map_err(|e| {
+                ensure_restore_target_absent(&orig_path)?;
+                if bak_item_md.is_file() {
+                    let backup_bytes = fs::read(&bak_item_path).map_err(|e| {
                         InstallError::new(
                             "BACKUP_CORRUPTED",
-                            format!("Failed reading '{}': {e}", bak_path.display()),
+                            format!("Failed reading backup '{}': {e}", bak_item_path.display()),
                         )
                     })?;
                     verify_sha_field_if_present(
                         obj,
                         "original_sha256",
-                        &sha256_hex(&bytes),
+                        &sha256_hex(&backup_bytes),
                         is_versioned,
-                        &bak_path,
+                        &orig_path,
                     )?;
-                    RestorePayload::MoveFile {
-                        backup_bytes: bytes,
-                        mode: entry_mode.unwrap_or_else(|| mode_or_default(&bak_md, 0o644)),
+                    let mode = parse_manifest_mode(obj.get("mode"), false, &orig_path, 0o644)?;
+                    items.push(RestoreItemPlan {
+                        original: orig_path,
+                        payload: RestorePayload::MoveFile { backup_bytes, mode },
+                    });
+                } else if bak_item_md.is_dir() {
+                    let disk_tree = collect_dir_tree_checked(&bak_item_path)?;
+                    let root_mode = parse_manifest_mode(
+                        obj.get("mode"),
+                        is_versioned,
+                        &orig_path,
+                        disk_tree.root_mode,
+                    )?;
+                    let expected_files = parse_dir_file_manifest(obj, &orig_path)?;
+                    let expected_dirs = parse_dir_subdir_manifest(obj, is_versioned, &orig_path)?;
+
+                    // Enforce 1-to-1 bijection between backup directory contents and manifest inventory.
+                    let disk_file_map: HashMap<&str, &StagedDirFile> = disk_tree
+                        .files
+                        .iter()
+                        .map(|f| (f.rel_path.as_str(), f))
+                        .collect();
+                    let mut staged_files = Vec::with_capacity(expected_files.len());
+                    for (rel, exp_sha, exp_mode_opt) in &expected_files {
+                        let Some(df) = disk_file_map.get(rel.as_str()) else {
+                            return Err(InstallError::new(
+                                "MISSING_BACKUP_FILE",
+                                format!("MISSING_BACKUP_FILE: '{}/{}'", bak_item_path.display(), rel),
+                            ));
+                        };
+                        if !exp_sha.eq_ignore_ascii_case(&df.sha256) {
+                            return Err(InstallError::new(
+                                "BACKUP_CORRUPTED",
+                                format!(
+                                    "Backup file SHA-256 mismatch at '{}/{}' (expected {}, actual {}).",
+                                    bak_item_path.display(),
+                                    rel,
+                                    exp_sha,
+                                    df.sha256
+                                ),
+                            ));
+                        }
+                        staged_files.push(StagedDirFile {
+                            rel_path: rel.clone(),
+                            bytes: df.bytes.clone(),
+                            sha256: df.sha256.clone(),
+                            mode: exp_mode_opt.unwrap_or(df.mode),
+                        });
                     }
+                    let exp_file_set: HashSet<&str> =
+                        expected_files.iter().map(|(r, _, _)| r.as_str()).collect();
+                    for df in &disk_tree.files {
+                        if !exp_file_set.contains(df.rel_path.as_str()) {
+                            return Err(InstallError::new(
+                                "BACKUP_CORRUPTED",
+                                format!(
+                                    "Unmanifested extra file '{}/{}' found inside backup directory.",
+                                    bak_item_path.display(),
+                                    df.rel_path
+                                ),
+                            ));
+                        }
+                    }
+
+                    let final_dirs = if let Some(edirs) = expected_dirs {
+                        let disk_dir_set: HashSet<&str> =
+                            disk_tree.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+                        let exp_dir_set: HashSet<&str> =
+                            edirs.iter().map(|d| d.rel_path.as_str()).collect();
+                        if disk_dir_set != exp_dir_set {
+                            return Err(InstallError::new(
+                                "BACKUP_CORRUPTED",
+                                format!(
+                                    "Directory structure mismatch between manifest and backup archive '{}'.",
+                                    bak_item_path.display()
+                                ),
+                            ));
+                        }
+                        edirs
+                    } else {
+                        disk_tree.dirs
+                    };
+
+                    items.push(RestoreItemPlan {
+                        original: orig_path,
+                        payload: RestorePayload::MoveDir {
+                            root_mode,
+                            dirs: final_dirs,
+                            files: staged_files,
+                        },
+                    });
                 } else {
                     return Err(InstallError::new(
-                        "INVALID_BACKUP_MANIFEST",
-                        format!("Unsupported backup filesystem entry at '{}'.", bak_path.display()),
+                        "UNSAFE_TARGET_PATH",
+                        format!("Unsupported backup payload type at '{}'.", bak_item_path.display()),
                     ));
                 }
             }
-            _ => unreachable!(),
-        };
-
-        items.push(RestoreItemPlan {
-            original: orig,
-            payload,
-        });
+            other => {
+                return Err(InstallError::new(
+                    "INVALID_BACKUP_MANIFEST",
+                    format!("Unknown restore entry kind '{other}'."),
+                ));
+            }
+        }
     }
 
-    if !conflicts.is_empty() {
-        let primary_code = if conflicts
-            .iter()
-            .any(|(c, _)| *c == "LEGACY_BACKUP_UNVERIFIED")
-        {
-            "LEGACY_BACKUP_UNVERIFIED"
-        } else {
-            "RESTORE_CONFLICT"
-        };
-        let msgs: Vec<&str> = conflicts.iter().map(|(_, m)| m.as_str()).collect();
-        let conflict_details: Vec<Value> = conflicts
-            .iter()
-            .map(|(c, m)| json!({ "code": c, "message": m }))
-            .collect();
-        return Err(InstallError::new(
-            primary_code,
-            format!(
-                "{} Aborting restore with zero files modified.",
-                msgs.join("; ")
-            ),
-        )
-        .with_details(json!({ "conflicts": conflict_details })));
-    }
-
-    let copy_final_contents: HashMap<PathBuf, Vec<u8>> = items
-        .iter()
-        .filter_map(|it| match &it.payload {
-            RestorePayload::Copy { backup_bytes, .. } => Some((it.original.clone(), backup_bytes.clone())),
-            _ => None,
-        })
-        .collect();
-    let rule_syncs = plan_post_restore_rule_sync(&scope, &home, &paths, &copy_final_contents)?;
+    let rule_syncs = plan_post_restore_rule_sync(&scope, &home, &paths, &items)?;
+    let run_stamp = format!("{}", now_unix_secs() as u64);
 
     Ok(RestorePlan {
-        backup_dir: abs_bak,
+        backup_dir: bak_dir.to_path_buf(),
         scope,
         data_dir: paths.data_dir,
-        run_stamp: format!("{}", now_unix_secs() as u64),
+        run_stamp,
         items,
         rule_syncs,
     })
+}
+
+fn parse_manifest_mode(
+    val: Option<&Value>,
+    required: bool,
+    context: &Path,
+    default: u32,
+) -> Result<u32, InstallError> {
+    match val {
+        Some(v) => {
+            let m = v.as_u64().ok_or_else(|| {
+                InstallError::new(
+                    "INVALID_BACKUP_MANIFEST",
+                    format!("Field 'mode' must be an integer for '{}'.", context.display()),
+                )
+            })?;
+            if m > 0o777 {
+                return Err(InstallError::new(
+                    "INVALID_BACKUP_MANIFEST",
+                    format!("Field 'mode' out of range (0..=0777) for '{}'.", context.display()),
+                ));
+            }
+            Ok(m as u32)
+        }
+        None if required => Err(InstallError::new(
+            "INVALID_BACKUP_MANIFEST",
+            format!("Versioned restore item '{}' missing 'mode'.", context.display()),
+        )),
+        None => Ok(default),
+    }
+}
+
+fn parse_dir_file_manifest(
+    obj: &Map<String, Value>,
+    orig_path: &Path,
+) -> Result<Vec<(String, String, Option<u32>)>, InstallError> {
+    let arr = obj
+        .get("original_files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            InstallError::new(
+                "INVALID_BACKUP_MANIFEST",
+                format!("Move directory '{}' missing valid 'original_files' array.", orig_path.display()),
+            )
+        })?;
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::new();
+    for entry in arr {
+        let eo = entry.as_object().ok_or_else(|| {
+            InstallError::new("INVALID_BACKUP_MANIFEST", "Invalid entry in 'original_files'.")
+        })?;
+        let rel = eo
+            .get("rel_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                InstallError::new("INVALID_BACKUP_MANIFEST", "Missing 'rel_path' in 'original_files'.")
+            })?;
+        let _ = validate_safe_rel_backup_path(rel)?;
+        if !seen.insert(rel.to_string()) {
+            return Err(InstallError::new(
+                "INVALID_BACKUP_MANIFEST",
+                format!("Duplicate 'rel_path' entry '{rel}' in 'original_files'."),
+            ));
+        }
+        let sha = eo
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                InstallError::new("INVALID_BACKUP_MANIFEST", "Missing 'sha256' in 'original_files'.")
+            })?;
+        validate_sha256_hex(sha, "original_files.sha256")?;
+        let mode_opt = match eo.get("mode") {
+            Some(v) => Some(parse_manifest_mode(Some(v), true, orig_path, 0o644)?),
+            None => None,
+        };
+        out.push((rel.to_string(), sha.to_string(), mode_opt));
+    }
+    Ok(out)
+}
+
+fn parse_dir_subdir_manifest(
+    obj: &Map<String, Value>,
+    is_versioned: bool,
+    orig_path: &Path,
+) -> Result<Option<Vec<StagedDirEntry>>, InstallError> {
+    let Some(val) = obj.get("original_dirs") else {
+        if is_versioned {
+            return Err(InstallError::new(
+                "INVALID_BACKUP_MANIFEST",
+                format!("Versioned move directory '{}' missing 'original_dirs'.", orig_path.display()),
+            ));
+        }
+        return Ok(None);
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        InstallError::new(
+            "INVALID_BACKUP_MANIFEST",
+            format!("Field 'original_dirs' must be an array for '{}'.", orig_path.display()),
+        )
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::new();
+    for entry in arr {
+        let eo = entry.as_object().ok_or_else(|| {
+            InstallError::new("INVALID_BACKUP_MANIFEST", "Invalid entry in 'original_dirs'.")
+        })?;
+        let rel = eo
+            .get("rel_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                InstallError::new("INVALID_BACKUP_MANIFEST", "Missing 'rel_path' in 'original_dirs'.")
+            })?;
+        let _ = validate_safe_rel_backup_path(rel)?;
+        if !seen.insert(rel.to_string()) {
+            return Err(InstallError::new(
+                "INVALID_BACKUP_MANIFEST",
+                format!("Duplicate 'rel_path' entry '{rel}' in 'original_dirs'."),
+            ));
+        }
+        let mode = parse_manifest_mode(eo.get("mode"), is_versioned, orig_path, 0o755)?;
+        out.push(StagedDirEntry {
+            rel_path: rel.to_string(),
+            mode,
+        });
+    }
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(Some(out))
+}
+
+fn read_optional_regular_bytes(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(md) => {
+            validate_existing_file_security(path, &md).map_err(|e| {
+                InstallError::new(
+                    "UNSAFE_TARGET_PATH",
+                    format!("Refusing unsafe live file '{}': {e}", path.display()),
+                )
+            })?;
+            fs::read(path).map(Some).map_err(|e| {
+                InstallError::new(
+                    "RESTORE_CONFLICT",
+                    format!("Failed reading existing target '{}': {e}", path.display()),
+                )
+            })
+        }
+        Err(e) => Err(InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Failed checking target '{}': {e}", path.display()),
+        )),
+    }
 }
 
 fn plan_post_restore_rule_sync(
     scope: &InstallScope,
     home: &Path,
     paths: &ResolvedPaths,
-    restored_copy_bytes: &HashMap<PathBuf, Vec<u8>>,
+    items: &[RestoreItemPlan],
 ) -> Result<Vec<RuleSyncTarget>, InstallError> {
-    let manifest_path = manifest_path_for(&paths.data_dir, scope);
-    let manifest_opt = load_manifest(&manifest_path)
-        .map_err(|msg| InstallError::new("INVALID_MANIFEST", msg))?;
-
-    let bin_cmd = match &manifest_opt {
-        Some(m) => quote_cli_arg(Path::new(&m.binary.path))
-            .map_err(|msg| InstallError::new("INVALID_MANIFEST", msg))?,
-        None => BinaryIdentity::current().as_str().to_string(),
+    let mf_path = manifest_path_for(&paths.data_dir, scope);
+    let Some(manifest) = load_manifest(&mf_path)
+        .map_err(|msg| InstallError::new("INVALID_MANIFEST", msg))?
+    else {
+        return Ok(Vec::new());
     };
-    let skill_root = format_skill_root(scope);
-    let mut out = Vec::new();
 
+    let identity = BinaryIdentity::current();
+    validate_manifest_for_scope(&manifest, &mf_path, scope, identity, home, paths)?;
+    let cli_arg = quote_cli_arg(Path::new(&manifest.binary.path))
+        .map_err(|msg| InstallError::new("INVALID_MANIFEST", msg))?;
+    let skill_root = format_skill_root(scope);
+
+    let mut targets = Vec::new();
     match scope {
         InstallScope::Global => {
-            let unretired_block = always_on_rule_block_variant(&bin_cmd, &skill_root, false);
-            let new_block_sha = sha256_hex(unretired_block.as_bytes());
-
-            let owned_rule_map: HashMap<String, String> = manifest_opt
-                .as_ref()
-                .map(|m| {
-                    m.owned_rule_blocks
-                        .iter()
-                        .map(|r| (r.path.clone(), r.block_sha256.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let mut targets = global_rule_targets(home);
-            for extra in global_rule_uninstall_extra_targets(home) {
-                if !targets.contains(&extra) {
-                    targets.push(extra);
-                }
-            }
-
-            for rf in targets {
-                ensure_safe_file_target(&rf)?;
-                let (text, mode) = if let Some(b) = restored_copy_bytes
-                    .iter()
-                    .find(|(p, _)| same_logical_path(p, &rf))
-                    .map(|(_, b)| b)
-                {
-                    let s = String::from_utf8(b.clone()).map_err(|e| {
-                        InstallError::new(
-                            "MALFORMED_HOST_CONFIG",
-                            format!("Invalid UTF-8 in restored rule '{}': {e}", rf.display()),
-                        )
-                    })?;
-                    let live_mode = fs::symlink_metadata(&rf)
-                        .ok()
-                        .map(|m| mode_or_default(&m, 0o644))
-                        .unwrap_or(0o644);
-                    (s, live_mode)
-                } else {
-                    let Some((s, mode_opt)) = read_existing_regular_text(&rf)
-                        .map_err(|msg| InstallError::new("AMBIGUOUS_HOST_CONFIG", msg))?
-                    else {
-                        continue;
-                    };
-                    (s, mode_opt.unwrap_or(0o644))
-                };
-
-                let Some((s_idx, e_idx)) = find_unique_rule_block(&text, &rf)
-                    .map_err(|msg| InstallError::new("AMBIGUOUS_HOST_CONFIG", msg))?
+            let block = always_on_rule_block_variant(&cli_arg, &skill_root, false);
+            let new_block_sha256 = sha256_hex(block.as_bytes());
+            for rr in &manifest.owned_rule_blocks {
+                let p = PathBuf::from(&rr.path);
+                ensure_safe_file_target(&p)?;
+                check_not_protected_path(&p, paths, home, scope)?;
+                let Some((raw, mode_opt)) = read_existing_regular_text(&p)
+                    .map_err(|msg| InstallError::new("UNSAFE_TARGET_PATH", msg))?
                 else {
                     continue;
                 };
-                let cur_block = &text[s_idx..e_idx];
-                let cur_sha = sha256_hex(cur_block.as_bytes());
-                let manifest_rec = owned_rule_map
-                    .iter()
-                    .find(|(k, _)| same_logical_path(Path::new(k), &rf));
-                let is_owned_match = manifest_rec.is_some_and(|(_, sha)| sha == &cur_sha);
-                let is_unmodified_retired_fallback = manifest_rec.is_none()
-                    && cur_block.contains("Always-On Suite")
-                    && cur_block.contains("NEVER invoke standalone");
-                if !is_owned_match && !is_unmodified_retired_fallback {
+                let Ok(Some((s, e))) = find_unique_rule_block(&raw, &p) else {
+                    continue;
+                };
+                if sha256_hex(&raw.as_bytes()[s..e]) != rr.block_sha256 {
                     continue;
                 }
-                if cur_sha == new_block_sha {
-                    continue;
-                }
-
-                let mut updated = String::with_capacity(text.len() + unretired_block.len());
-                updated.push_str(&text[..s_idx]);
-                updated.push_str(&unretired_block);
-                updated.push_str(&text[e_idx..]);
-                let orig_bytes = text.into_bytes();
-                let new_bytes = updated.into_bytes();
-                if orig_bytes != new_bytes {
-                    out.push(RuleSyncTarget::GlobalRule {
-                        path: rf,
-                        original_bytes: orig_bytes,
+                let base_text = match items.iter().find(|it| same_logical_path(&it.original, &p)) {
+                    Some(RestoreItemPlan {
+                        payload: RestorePayload::Copy { backup_bytes, .. },
+                        ..
+                    }) => String::from_utf8(backup_bytes.clone()).map_err(|_| {
+                        InstallError::new(
+                            "INVALID_BACKUP_MANIFEST",
+                            format!("Restored rule file '{}' is non-UTF-8.", p.display()),
+                        )
+                    })?,
+                    _ => raw.clone(),
+                };
+                let new_bytes = render_upserted_rule_block_text(&base_text, &block, &p)
+                    .map_err(|msg| InstallError::new("AMBIGUOUS_HOST_CONFIG", msg))?;
+                if new_bytes != base_text.as_bytes() {
+                    let original_bytes = raw.into_bytes();
+                    targets.push(RuleSyncTarget::GlobalRule {
+                        path: p,
+                        expected_sha: sha256_hex(&original_bytes),
+                        original_bytes,
                         new_bytes,
-                        mode,
-                        old_block_sha256: cur_sha,
-                        new_block_sha256: new_block_sha.clone(),
-                        update_manifest_record: is_owned_match,
+                        mode: mode_opt.unwrap_or(0o644),
+                        new_block_sha256: new_block_sha256.clone(),
                     });
                 }
             }
         }
-        InstallScope::Project(proj) => {
-            let Some(ref manifest) = manifest_opt else {
-                return Ok(Vec::new());
-            };
-            let retired_rule = render_project_locate_rule(&bin_cmd, &skill_root, true);
-            let retired_sha = sha256_hex(retired_rule.as_bytes());
-            let default_rule = render_project_locate_rule(&bin_cmd, &skill_root, false);
-            let default_sha = sha256_hex(default_rule.as_bytes());
-
-            for agent in [".agents", ".devin", ".claude"] {
-                let rp = proj.join(agent).join("rules").join("locate.md");
-                ensure_safe_file_target(&rp)?;
-                let Some(owned) = manifest
-                    .owned_files
-                    .iter()
-                    .find(|f| same_logical_path(Path::new(&f.path), &rp))
+        InstallScope::Project(_) => {
+            let rendered = render_project_locate_rule(&cli_arg, &skill_root, false);
+            let new_bytes = rendered.into_bytes();
+            let new_sha = sha256_hex(&new_bytes);
+            for rec in &manifest.owned_files {
+                if rec.kind != "rule" {
+                    continue;
+                }
+                let p = PathBuf::from(&rec.path);
+                ensure_safe_file_target(&p)?;
+                check_not_protected_path(&p, paths, home, scope)?;
+                let Some((raw, mode_opt)) = read_existing_regular_text(&p)
+                    .map_err(|msg| InstallError::new("UNSAFE_TARGET_PATH", msg))?
                 else {
                     continue;
                 };
-                if owned.sha256 != retired_sha {
+                let orig_bytes = raw.into_bytes();
+                let orig_sha = sha256_hex(&orig_bytes);
+                if orig_sha != rec.sha256 {
                     continue;
                 }
-                let Some((live_text, mode_opt)) = read_existing_regular_text(&rp)
-                    .map_err(|msg| InstallError::new("MALFORMED_HOST_CONFIG", msg))?
-                else {
-                    continue;
-                };
-                let orig_bytes = live_text.into_bytes();
-                if sha256_hex(&orig_bytes) != retired_sha {
-                    continue;
+                if new_bytes != orig_bytes {
+                    targets.push(RuleSyncTarget::ProjectRule {
+                        path: p,
+                        original_bytes: orig_bytes,
+                        expected_sha: orig_sha,
+                        new_bytes: new_bytes.clone(),
+                        mode: mode_opt.unwrap_or(0o644),
+                        new_file_sha256: new_sha.clone(),
+                    });
                 }
-                out.push(RuleSyncTarget::ProjectRule {
-                    path: rp,
-                    original_bytes: orig_bytes,
-                    new_bytes: default_rule.as_bytes().to_vec(),
-                    mode: mode_opt.unwrap_or(0o644),
-                    new_file_sha256: default_sha.clone(),
-                });
             }
         }
     }
-
-    Ok(out)
+    Ok(targets)
 }
 
-pub fn apply_restore_plan(plan: &RestorePlan) -> Result<RestoreOutcome, InstallError> {
-    // Phase B: Create backups of overwritten target files & updated rules BEFORE any write.
-    let mut pending_backups = Vec::new();
-    let mut need_subdir = false;
-    for item in &plan.items {
-        if let RestorePayload::Copy {
-            overwrite_backup_orig_bytes: Some(orig_bytes),
-            ..
-        } = &item.payload
-        {
-            need_subdir = true;
-            pending_backups.push((item.original.clone(), orig_bytes.clone()));
-        }
-    }
-    for rs in &plan.rule_syncs {
-        need_subdir = true;
-        match rs {
-            RuleSyncTarget::GlobalRule {
-                path,
-                original_bytes,
-                ..
-            }
-            | RuleSyncTarget::ProjectRule {
-                path,
-                original_bytes,
-                ..
-            } => pending_backups.push((path.clone(), original_bytes.clone())),
-        }
-    }
+fn apply_restore_plan(plan: &RestorePlan) -> Result<RestoreOutcome, InstallError> {
+    apply_restore_plan_with(
+        plan,
+        |p, bytes, mode| {
+            write_atomic_mode(p, bytes, Some(mode)).map_err(|e| std::io::Error::other(e.to_string()))
+        },
+        create_symlink,
+    )
+}
 
-    let created_backups = if need_subdir {
-        let subdir =
-            crate::install::unique_private_backup_subdir(&plan.data_dir, "restore", &plan.run_stamp);
-        let mapped: Vec<PendingBackup> = pending_backups
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (orig_path, orig_bytes))| {
-                let base = orig_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file");
-                PendingBackup {
-                    kind: PendingBackupKind::PrivateSubdir {
-                        subdir: subdir.clone(),
-                        file_name: format!("{idx:03}_{base}"),
-                        orig_path,
-                    },
-                    orig_bytes,
-                }
-            })
-            .collect();
-        write_pending_backups(&plan.data_dir, &plan.run_stamp, mapped)?
-    } else {
-        Vec::new()
-    };
-
-    // Phase C: Apply validated restore writes atomically.
-    let mut restored_paths = Vec::with_capacity(plan.items.len());
+fn apply_restore_plan_with<FW, FS>(
+    plan: &RestorePlan,
+    mut write_fn: FW,
+    mut symlink_fn: FS,
+) -> Result<RestoreOutcome, InstallError>
+where
+    FW: FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+    FS: FnMut(&str, &Path) -> std::io::Result<()>,
+{
+    // Phase A: Revalidate every target state right before staging backups and applying.
+    let mut pending = Vec::new();
     for item in &plan.items {
         if let Some(par) = item.original.parent() {
             ensure_safe_directory_target(par)?;
         }
         match &item.payload {
             RestorePayload::Copy {
-                backup_bytes,
-                mode,
+                expected_post_sha,
+                legacy_missing_post_sha,
+                overwrite_backup_orig_bytes,
                 ..
             } => {
-                write_atomic_mode(&item.original, backup_bytes, Some(*mode)).map_err(|e| {
-                    InstallError::new(
-                        "WRITE_FAILED",
-                        format!("Failed restoring '{}': {e}", item.original.display()),
-                    )
-                })?;
-            }
-            RestorePayload::MoveFile { backup_bytes, mode } => {
-                write_atomic_mode(&item.original, backup_bytes, Some(*mode)).map_err(|e| {
-                    InstallError::new(
-                        "WRITE_FAILED",
-                        format!("Failed restoring '{}': {e}", item.original.display()),
-                    )
-                })?;
-            }
-            RestorePayload::MoveDir { files } => {
-                fs::create_dir_all(&item.original).map_err(|e| {
-                    InstallError::new(
-                        "WRITE_FAILED",
-                        format!("Failed creating directory '{}': {e}", item.original.display()),
-                    )
-                })?;
-                for f in files {
-                    let dst = item.original.join(&f.rel_path);
-                    write_atomic_mode(&dst, &f.bytes, Some(f.mode)).map_err(|e| {
-                        InstallError::new(
-                            "WRITE_FAILED",
-                            format!("Failed restoring '{}': {e}", dst.display()),
-                        )
-                    })?;
+                ensure_safe_file_target(&item.original)?;
+                match (expected_post_sha, *legacy_missing_post_sha) {
+                    (Some(exp), _) => match read_optional_regular_bytes(&item.original)? {
+                        Some(live) => {
+                            let lsha = sha256_hex(&live);
+                            if !lsha.eq_ignore_ascii_case(exp) {
+                                match overwrite_backup_orig_bytes {
+                                    Some(orig) if sha256_hex(orig) == lsha => {}
+                                    _ => {
+                                        return Err(InstallError::new(
+                                            "RESTORE_CONFLICT",
+                                            format!(
+                                                "Target '{}' changed on disk before restore.",
+                                                item.original.display()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        None if overwrite_backup_orig_bytes.is_some() => {
+                            return Err(InstallError::new(
+                                "RESTORE_CONFLICT",
+                                format!(
+                                    "Target '{}' vanished on disk before restore.",
+                                    item.original.display()
+                                ),
+                            ));
+                        }
+                        None => {}
+                    },
+                    (None, true) => {
+                        if let Some(orig) = overwrite_backup_orig_bytes {
+                            let live = read_optional_regular_bytes(&item.original)?.ok_or_else(|| {
+                                InstallError::new(
+                                    "RESTORE_CONFLICT",
+                                    format!(
+                                        "Target '{}' vanished before legacy --force overwrite.",
+                                        item.original.display()
+                                    ),
+                                )
+                            })?;
+                            if sha256_hex(&live) != sha256_hex(orig) {
+                                return Err(InstallError::new(
+                                    "RESTORE_CONFLICT",
+                                    format!(
+                                        "Target '{}' changed before legacy --force overwrite.",
+                                        item.original.display()
+                                    ),
+                                ));
+                            }
+                        } else {
+                            ensure_restore_target_absent(&item.original)?;
+                        }
+                    }
+                    (None, false) => ensure_restore_target_absent(&item.original)?,
+                }
+                if let Some(ref orig_bytes) = overwrite_backup_orig_bytes {
+                    pending.push(PendingBackup {
+                        kind: PendingBackupKind::Adjacent {
+                            orig_path: item.original.clone(),
+                        },
+                        orig_bytes: orig_bytes.clone(),
+                    });
                 }
             }
-            RestorePayload::Symlink { link_target } => {
-                if let Some(par) = item.original.parent() {
-                    fs::create_dir_all(par).map_err(|e| {
-                        InstallError::new(
-                            "WRITE_FAILED",
-                            format!("Failed creating parent '{}': {e}", par.display()),
-                        )
-                    })?;
-                }
-                create_symlink(&item.original, Path::new(link_target)).map_err(|e| {
-                    InstallError::new(
-                        "WRITE_FAILED",
-                        format!("Failed restoring symlink '{}': {e}", item.original.display()),
-                    )
-                })?;
+            RestorePayload::MoveFile { .. }
+            | RestorePayload::MoveDir { .. }
+            | RestorePayload::Symlink { .. } => {
+                ensure_restore_target_absent(&item.original)?;
             }
         }
-        restored_paths.push(item.original.to_string_lossy().into_owned());
     }
-
-    let mut rule_paths_updated = Vec::new();
-    let mf_path = manifest_path_for(&plan.data_dir, &plan.scope);
-    let mut updated_manifest = load_manifest(&mf_path)
-        .map_err(|msg| InstallError::new("INVALID_MANIFEST", msg))?;
-    let mut manifest_dirty = false;
 
     for rs in &plan.rule_syncs {
         match rs {
             RuleSyncTarget::GlobalRule {
                 path,
-                new_bytes,
-                mode,
-                old_block_sha256,
-                new_block_sha256,
-                update_manifest_record,
+                expected_sha,
+                original_bytes,
                 ..
-            } => {
-                write_atomic_mode(path, new_bytes, Some(*mode)).map_err(|e| {
-                    InstallError::new(
-                        "WRITE_FAILED",
-                        format!("Failed syncing rule '{}': {e}", path.display()),
-                    )
-                })?;
-                rule_paths_updated.push(path.to_string_lossy().into_owned());
-                if *update_manifest_record {
-                    if let Some(ref mut m) = updated_manifest {
-                        for rec in &mut m.owned_rule_blocks {
-                            if same_logical_path(Path::new(&rec.path), path)
-                                && rec.block_sha256 == *old_block_sha256
-                            {
-                                rec.block_sha256 = new_block_sha256.clone();
-                                manifest_dirty = true;
-                            }
-                        }
-                    }
-                }
             }
-            RuleSyncTarget::ProjectRule {
+            | RuleSyncTarget::ProjectRule {
                 path,
-                new_bytes,
-                mode,
-                new_file_sha256,
+                expected_sha,
+                original_bytes,
                 ..
             } => {
-                write_atomic_mode(path, new_bytes, Some(*mode)).map_err(|e| {
-                    InstallError::new(
-                        "WRITE_FAILED",
-                        format!("Failed syncing rule '{}': {e}", path.display()),
-                    )
-                })?;
-                rule_paths_updated.push(path.to_string_lossy().into_owned());
-                if let Some(ref mut m) = updated_manifest {
-                    for rec in &mut m.owned_files {
-                        if same_logical_path(Path::new(&rec.path), path) {
-                            rec.sha256 = new_file_sha256.clone();
-                            manifest_dirty = true;
-                        }
-                    }
-                }
+                let _ = revalidate_existing_with_sha(path, expected_sha, "rule sync target")?;
+                pending.push(PendingBackup {
+                    kind: PendingBackupKind::Adjacent {
+                        orig_path: path.clone(),
+                    },
+                    orig_bytes: original_bytes.clone(),
+                });
             }
         }
     }
 
-    if manifest_dirty {
-        if let Some(ref m) = updated_manifest {
-            save_manifest(&mf_path, m).map_err(|msg| InstallError::new("WRITE_FAILED", msg))?;
+    // Phase B: Stage adjacent overwrite backups before the first Phase C mutation.
+    let created_backups = write_pending_backups(&plan.data_dir, &plan.run_stamp, pending)?;
+    let backup_records: Vec<String> = created_backups
+        .iter()
+        .map(|b| format!("{} -> {}", b.original_path, b.backup_path))
+        .collect();
+
+    let mf_path = manifest_path_for(&plan.data_dir, &plan.scope);
+    let mut planned_targets: Vec<String> = plan
+        .items
+        .iter()
+        .map(|i| i.original.to_string_lossy().into_owned())
+        .collect();
+    for rs in &plan.rule_syncs {
+        let p = match rs {
+            RuleSyncTarget::GlobalRule { path, .. } | RuleSyncTarget::ProjectRule { path, .. } => {
+                path
+            }
+        };
+        let ps = p.to_string_lossy().into_owned();
+        if !planned_targets.contains(&ps) {
+            planned_targets.push(ps);
+        }
+    }
+    if !plan.rule_syncs.is_empty() {
+        planned_targets.push(mf_path.to_string_lossy().into_owned());
+    }
+
+    let mut completed = Vec::new();
+    let remaining_after = |done: &[String]| -> Vec<String> {
+        planned_targets
+            .iter()
+            .filter(|t| !done.contains(t))
+            .cloned()
+            .collect()
+    };
+
+    // Phase C: Restore items sequentially with honest partial-apply reporting.
+    let mut restored_paths = Vec::new();
+    for item in &plan.items {
+        let res: Result<(), String> = match &item.payload {
+            RestorePayload::Copy {
+                backup_bytes, mode, ..
+            }
+            | RestorePayload::MoveFile {
+                backup_bytes, mode, ..
+            } => write_fn(&item.original, backup_bytes, *mode)
+                .map_err(|e| format!("Failed restoring '{}': {e}", item.original.display())),
+            RestorePayload::MoveDir {
+                root_mode,
+                dirs,
+                files,
+            } => restore_dir_archive(&item.original, *root_mode, dirs, files, &mut write_fn),
+            RestorePayload::Symlink { link_target } => symlink_fn(link_target, &item.original)
+                .map_err(|e| format!("Failed restoring symlink '{}': {e}", item.original.display())),
+        };
+        if let Err(msg) = res {
+            return Err(partial_apply_error(
+                "WRITE_FAILED",
+                msg,
+                &completed,
+                &created_backups,
+                &remaining_after(&completed),
+                Some(true),
+            ));
+        }
+        let s = item.original.to_string_lossy().into_owned();
+        completed.push(s.clone());
+        restored_paths.push(s);
+    }
+
+    let mut rule_paths_updated = Vec::new();
+    if !plan.rule_syncs.is_empty() {
+        let loaded = load_manifest(&mf_path);
+        let mut manifest_opt = match loaded {
+            Ok(m) => m,
+            Err(msg) => {
+                return Err(partial_apply_error(
+                    "INVALID_MANIFEST",
+                    msg,
+                    &completed,
+                    &created_backups,
+                    &remaining_after(&completed),
+                    Some(true),
+                ));
+            }
+        };
+        for rs in &plan.rule_syncs {
+            match rs {
+                RuleSyncTarget::GlobalRule {
+                    path,
+                    new_bytes,
+                    mode,
+                    new_block_sha256,
+                    ..
+                } => {
+                    if let Err(e) = write_fn(path, new_bytes, *mode) {
+                        return Err(partial_apply_error(
+                            "WRITE_FAILED",
+                            format!("Failed syncing global rule '{}': {e}", path.display()),
+                            &completed,
+                            &created_backups,
+                            &remaining_after(&completed),
+                            Some(true),
+                        ));
+                    }
+                    let ps = path.to_string_lossy().into_owned();
+                    if let Some(ref mut mf) = manifest_opt {
+                        if let Some(rec) = mf
+                            .owned_rule_blocks
+                            .iter_mut()
+                            .find(|r| same_logical_path(Path::new(&r.path), path))
+                        {
+                            rec.block_sha256 = new_block_sha256.clone();
+                        }
+                    }
+                    completed.push(ps.clone());
+                    rule_paths_updated.push(ps);
+                }
+                RuleSyncTarget::ProjectRule {
+                    path,
+                    new_bytes,
+                    mode,
+                    new_file_sha256,
+                    ..
+                } => {
+                    if let Err(e) = write_fn(path, new_bytes, *mode) {
+                        return Err(partial_apply_error(
+                            "WRITE_FAILED",
+                            format!("Failed syncing project rule '{}': {e}", path.display()),
+                            &completed,
+                            &created_backups,
+                            &remaining_after(&completed),
+                            Some(true),
+                        ));
+                    }
+                    let ps = path.to_string_lossy().into_owned();
+                    if let Some(ref mut mf) = manifest_opt {
+                        if let Some(rec) = mf
+                            .owned_files
+                            .iter_mut()
+                            .find(|r| same_logical_path(Path::new(&r.path), path))
+                        {
+                            rec.sha256 = new_file_sha256.clone();
+                        }
+                    }
+                    completed.push(ps.clone());
+                    rule_paths_updated.push(ps);
+                }
+            }
+        }
+        if let Some(mut mf) = manifest_opt {
+            mf.backups.extend(created_backups.clone());
+            if let Err(msg) = save_manifest(&mf_path, &mf) {
+                return Err(partial_apply_error(
+                    "WRITE_FAILED",
+                    msg,
+                    &completed,
+                    &created_backups,
+                    &remaining_after(&completed),
+                    Some(false),
+                ));
+            }
         }
     }
 
     Ok(RestoreOutcome {
         restored_paths,
         rule_paths_updated,
-        backup_records: created_backups.into_iter().map(|b| b.backup_path).collect(),
+        backup_records,
     })
 }
 
-#[cfg(unix)]
-fn create_symlink(link_path: &Path, target: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link_path)
+fn restore_dir_archive<FW>(
+    dest: &Path,
+    root_mode: u32,
+    dirs: &[StagedDirEntry],
+    files: &[StagedDirFile],
+    write_fn: &mut FW,
+) -> Result<(), String>
+where
+    FW: FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+{
+    if let Some(par) = dest.parent() {
+        fs::create_dir_all(par)
+            .map_err(|e| format!("Failed creating parent '{}': {e}", par.display()))?;
+    }
+    fs::create_dir(dest).map_err(|e| format!("Failed creating dir '{}': {e}", dest.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o700));
+    }
+
+    for d in dirs {
+        let p = dest.join(&d.rel_path);
+        fs::create_dir_all(&p)
+            .map_err(|e| format!("Failed creating subdir '{}': {e}", p.display()))?;
+    }
+    for f in files {
+        let dst = dest.join(&f.rel_path);
+        write_fn(&dst, &f.bytes, f.mode)
+            .map_err(|e| format!("Failed restoring '{}': {e}", dst.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in dirs.iter().rev() {
+            fs::set_permissions(dest.join(&d.rel_path), fs::Permissions::from_mode(d.mode))
+                .map_err(|e| {
+                    format!(
+                        "Failed restoring directory mode on '{}/{}': {e}",
+                        dest.display(),
+                        d.rel_path
+                    )
+                })?;
+        }
+        fs::set_permissions(dest, fs::Permissions::from_mode(root_mode))
+            .map_err(|e| format!("Failed restoring directory mode on '{}': {e}", dest.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = root_mode;
+    Ok(())
 }
 
-#[cfg(not(unix))]
-fn create_symlink(link_path: &Path, target: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link_path)
-    } else {
-        std::os::windows::fs::symlink_file(target, link_path)
+fn create_symlink(target: &str, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Symlink restore requires Unix.",
+        ))
     }
 }
 
@@ -2929,224 +3943,530 @@ fn print_restore_report(
     dry_run: bool,
     as_json: bool,
 ) {
-    let restored: Vec<String> = outcome
-        .map(|o| o.restored_paths.clone())
-        .unwrap_or_else(|| {
-            plan.items
-                .iter()
-                .map(|i| i.original.to_string_lossy().into_owned())
-                .collect()
-        });
-    let rule_paths: Vec<String> = outcome
-        .map(|o| o.rule_paths_updated.clone())
-        .unwrap_or_else(|| {
-            plan.rule_syncs
-                .iter()
-                .map(|r| match r {
-                    RuleSyncTarget::GlobalRule { path, .. }
-                    | RuleSyncTarget::ProjectRule { path, .. } => {
-                        path.to_string_lossy().into_owned()
-                    }
-                })
-                .collect()
-        });
-    let backups: Vec<String> = outcome
-        .map(|o| o.backup_records.clone())
-        .unwrap_or_default();
+    let items_list: Vec<String> = plan
+        .items
+        .iter()
+        .map(|i| i.original.to_string_lossy().into_owned())
+        .collect();
+    let rule_syncs: Vec<String> = plan
+        .rule_syncs
+        .iter()
+        .map(|r| match r {
+            RuleSyncTarget::GlobalRule { path, .. } | RuleSyncTarget::ProjectRule { path, .. } => {
+                path.to_string_lossy().into_owned()
+            }
+        })
+        .collect();
 
     if as_json {
         let out = json!({
             "ok": true,
-            "mode": "restore_standalone_graphify",
             "dry_run": dry_run,
-            "backup_dir": plan.backup_dir,
             "scope": plan.scope.kind_str(),
-            "project_root": plan.scope.project_root(),
-            "restored_count": restored.len(),
-            "restored": restored,
-            "rule_blocks_updated": rule_paths,
-            "backups": backups,
+            "backup_dir": plan.backup_dir.to_string_lossy(),
+            "restored_count": items_list.len(),
+            "restored_paths": outcome.map(|o| &o.restored_paths).unwrap_or(&items_list),
+            "rule_syncs_updated": outcome.map(|o| &o.rule_paths_updated).unwrap_or(&rule_syncs),
+            "backups": outcome.map(|o| &o.backup_records).cloned().unwrap_or_default(),
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;
     }
 
-    let prefix = if dry_run { "[dry-run:restore-graphify] " } else { "[restore-graphify] " };
+    let prefix = if dry_run { "[dry-run] " } else { "" };
     println!(
-        "{prefix}Restored {} item(s) from {} (scope={})",
-        restored.len(),
-        plan.backup_dir.display(),
-        plan.scope.kind_str()
+        "{prefix}RESTORE_GRAPHIFY_OK | scope={} | restored={} | rule_syncs={} | backup_dir={}",
+        plan.scope.kind_str(),
+        items_list.len(),
+        rule_syncs.len(),
+        plan.backup_dir.display()
     );
-    for r in &restored {
-        println!("{prefix}restored: {r}");
+    for p in &items_list {
+        println!("{prefix}[restored] {p}");
     }
-    for rp in &rule_paths {
-        println!("{prefix}rule_updated: {rp}");
+    for r in &rule_syncs {
+        println!("{prefix}[rule-synced] {r}");
     }
 }
+
+// ---------- Deterministic Unit Controls (I2-R01 .. I2-R04) ----------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::manifest::{ManifestBinary, NativeInstallManifest, OwnedRuleBlockRecord};
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!(
+                "jev_graphify_ut_{}_{}_{}",
+                name,
+                std::process::id(),
+                n
+            ));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).unwrap();
+            Self(base)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_paths(root: &Path) -> ResolvedPaths {
+        ResolvedPaths {
+            config_dir: root.join("cfg"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+            api_key_file: root.join("cfg/api_key"),
+            policy_file: root.join("cfg/policy.toml"),
+            state_db_file: root.join("data/state.db"),
+            cache_db_file: root.join("cache/cache.db"),
+            backups_dir: root.join("data/backups"),
+            migrations_dir: root.join("data/migrations"),
+            graphs_dir: root.join("data/graphs"),
+        }
+    }
 
     #[test]
-    fn standalone_graphify_cmd_and_mcp_detectors_are_strictly_bounded() {
+    fn mcp_and_cmd_identification_distinguish_real_from_false_positives() {
+        // Real invocations
+        assert!(is_graphify_mcp_server(
+            "graphify-cctg",
+            &json!({"command": "uv", "args": ["run", "--with", "graphifyy", "-m", "graphify.serve", "/tmp/g.json"]})
+        ));
+        assert!(is_graphify_mcp_server(
+            "graphify",
+            &json!({"command": "uv", "args": ["run", "graphify.serve"]})
+        ));
+        assert!(is_graphify_mcp_server(
+            "g",
+            &json!({"command": "python3", "args": ["-m", "graphify.serve"]})
+        ));
+        assert!(is_graphify_mcp_server(
+            "g2",
+            &json!({"command": "/usr/local/bin/uvx", "args": ["graphifyy==1.0.2"]})
+        ));
         assert!(is_standalone_graphify_cmd("graphify hook pre-tool"));
-        assert!(is_standalone_graphify_cmd("/usr/local/bin/graphify hook"));
-        assert!(is_standalone_graphify_cmd("uv run --with graphifyy -m graphify.serve"));
-        assert!(!is_standalone_graphify_cmd("python3 /usr/local/bin/my_guard.py"));
+        assert!(is_standalone_graphify_cmd("bash -lc \"graphify hook\""));
+
+        // False positives that MUST be preserved
+        assert!(!is_graphify_mcp_server(
+            "custom-graphify-note",
+            &json!({"command": "echo", "args": ["--note", "graphify.serve"]})
+        ));
+        assert!(!is_graphify_mcp_server(
+            "custom-graphify-comment",
+            &json!({"command": "uv", "args": ["run", "--comment", "graphifyy", "mytool"]})
+        ));
+        assert!(!is_graphify_mcp_server(
+            "custom-graphify-py",
+            &json!({"command": "python3", "args": ["tool.py", "--note", "graphify.serve"]})
+        ));
+        assert!(!is_graphify_mcp_server(
+            "custom-graphify-wrapper",
+            &json!({"command": "/usr/local/bin/custom-graphify-analytics", "args": ["--serve"]})
+        ));
         assert!(!is_standalone_graphify_cmd("/usr/local/bin/custom-graphify-hook.sh"));
-        assert!(!is_standalone_graphify_cmd("/Users/alice/graphify/app/my_hook.sh"));
-        assert!(!is_standalone_graphify_cmd("~/.agents/skills/jev/scripts/anchor.py hook"));
-        assert!(!is_standalone_graphify_cmd("\"/tmp/graphify test/bin/jev\" hook"));
-        assert!(!is_standalone_graphify_cmd("jev hook"));
-        assert!(!is_standalone_graphify_cmd("jev-offline hook"));
-
-        assert!(is_graphify_mcp_server(
-            "uv",
-            &["run".into(), "-m".into(), "graphify.serve".into()]
-        ));
-        assert!(is_graphify_mcp_server(
-            "uv",
-            &["run".into(), "--with".into(), "graphifyy".into()]
-        ));
-        assert!(is_graphify_mcp_server(
-            "/opt/bin/graphify",
-            &["serve".into()]
-        ));
-        assert!(!is_graphify_mcp_server(
-            "custom-analytics",
-            &["--port".into(), "9000".into()]
-        ));
-        assert!(!is_graphify_mcp_server(
-            "custom-graphify-analytics",
-            &["--port".into(), "9000".into()]
-        ));
-
-        assert!(is_graphify_exec_permission("Exec(graphify)"));
-        assert!(is_graphify_exec_permission("  exec ( graphifyy )"));
-        assert!(is_graphify_exec_permission(
-            "Exec(/repo/graphify-out/.graphify_python -m foo)"
-        ));
-        assert!(!is_graphify_exec_permission("Exec(pytest)"));
-        assert!(!is_graphify_exec_permission("Exec(my-graphify)"));
-        assert!(!is_graphify_exec_permission("Exec(graphify_custom)"));
+        assert!(!is_standalone_graphify_cmd("grep graphify README.md"));
+        assert!(!is_standalone_graphify_cmd("bash -lc \"echo graphify.serve\""));
     }
 
     #[test]
-    fn md_section_and_toml_stripping_preserve_fences_h1_comments_and_custom_servers() {
-        let md = "\
-# Project\n\n\
-```md\n\
-<!-- graphify -->\n\
-example only\n\
-<!-- /graphify -->\n\
-```\n\n\
-```md\n\
-## graphify\n\
-fenced example\n\
-```\n\n\
-<!-- graphify -->\n\
-Remove this real block\n\
-<!-- /graphify -->\n\n\
-## graphify\n\
-Use graphify query on graphify-out/.\n\n\
-# Unrelated heading\n\
-Preserve this rule.\n\n\
-## Custom Section\n\
-Keep me too.\n";
-        let cleaned = strip_graphify_md_section_safe(md);
-        assert!(cleaned.contains("example only"));
-        assert!(cleaned.contains("fenced example"));
-        assert!(cleaned.contains("# Project"));
-        assert!(cleaned.contains("# Unrelated heading"));
-        assert!(cleaned.contains("Preserve this rule."));
-        assert!(cleaned.contains("## Custom Section"));
-        assert!(cleaned.contains("Keep me too."));
-        assert!(!cleaned.contains("Remove this real block"));
-        assert!(!cleaned.contains("Use graphify query"));
-
-        let unclosed_md = "# Keep\n<!-- graphify -->\nUnclosed must be preserved\n";
-        assert_eq!(strip_graphify_md_section_safe(unclosed_md), unclosed_md);
-
-        let toml = "\
-# Codex config\n\
+    fn toml_and_md_strippers_preserve_unrelated_and_refuse_ambiguous_syntax() {
+        let mut keys = BTreeSet::new();
+        let valid_toml = "\
 model = \"gpt-5\"\n\n\
-[mcp_servers.my-graphify-analytics]\n\
-command = \"custom-graphify-analytics\"\n\
-args = [\"--port\", \"9000\"]\n\n\
-[mcp_servers.graphify_real]\n\
-command = \"uv\"\n\
-args = [\n\
-  \"run\",\n\
-  \"-m\",\n\
-  \"graphify.serve\"\n\
-]\n\n\
 [mcp_servers.other]\n\
-command = \"other\"\n";
-        let (toml_cleaned, changed) = strip_graphify_toml_mcp(toml);
-        assert!(changed);
-        assert!(toml_cleaned.contains("# Codex config"));
-        assert!(toml_cleaned.contains("[mcp_servers.my-graphify-analytics]"));
-        assert!(toml_cleaned.contains("[mcp_servers.other]"));
-        assert!(!toml_cleaned.contains("[mcp_servers.graphify_real]"));
-    }
+command = \"echo\"\n\
+args = [\"--note\", \"graphify.serve\"]\n\n\
+[mcp_servers.graphify-cctg]\n\
+command = \"uv\"\n\
+args = [\"run\", \"--with\", \"graphifyy\", \"-m\", \"graphify.serve\"]\n";
+        let cleaned = strip_graphify_toml_mcp(valid_toml, &mut keys)
+            .unwrap()
+            .unwrap();
+        assert!(keys.contains("graphify-cctg"));
+        assert!(!cleaned.contains("[mcp_servers.graphify-cctg]"));
+        assert!(cleaned.contains("[mcp_servers.other]"));
 
-    #[test]
-    fn restore_safety_rejects_traversal_symlink_tamper_and_protected_even_with_force() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bak = tmp.path().join("bak");
-        fs::create_dir_all(&bak).unwrap();
-        let home = tmp.path().join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = tmp.path().join("cfg");
-        let data = tmp.path().join("data");
-        let cache = tmp.path().join("cache");
-        fs::create_dir_all(&cfg).unwrap();
-        fs::create_dir_all(&data).unwrap();
-        fs::create_dir_all(&cache).unwrap();
+        // Multiline string mentioning [mcp_servers.graphify] must not be treated as header.
+        let mut keys2 = BTreeSet::new();
+        let multi_doc = "notes = \"\"\"\n[mcp_servers.graphify]\ncommand = \"uv\"\n\"\"\"\n";
+        assert!(strip_graphify_toml_mcp(multi_doc, &mut keys2)
+            .unwrap()
+            .is_none());
 
-        // Test relative backup path validation directly
-        assert!(validate_safe_rel_backup_path("../escape").is_err());
-        assert!(validate_safe_rel_backup_path("/abs/escape").is_err());
-        assert!(validate_safe_rel_backup_path("ok_entry.bak").is_ok());
-
-        // Symlink inside backup dir must fail closed
-        #[cfg(unix)]
-        {
-            fs::write(tmp.path().join("secret.txt"), b"top-secret").unwrap();
-            std::os::unix::fs::symlink(tmp.path().join("secret.txt"), bak.join("evil.bak")).unwrap();
-            let err = ensure_no_symlink_under_root(&bak, Path::new("evil.bak")).unwrap_err();
-            assert_eq!(err.code, "UNSAFE_TARGET_PATH");
+        // Ambiguous TOML constructs return Err and preserve source.
+        for bad in [
+            "s = \"\"\"\nunclosed\n",
+            "args = [\n  \"unclosed\"\n",
+            "mcp_servers.graphify.command = \"graphify-mcp\"\n",
+            "[mcp_servers.graphify]\ncommand = \"graphify-mcp\"\n[mcp_servers.graphify]\ncommand = \"graphify-mcp\"\n",
+        ] {
+            let mut k = BTreeSet::new();
+            assert!(strip_graphify_toml_mcp(bad, &mut k).is_err(), "expected err for: {bad}");
         }
 
-        // Tampered original_sha256 must fail even when force=true
-        let mut obj = Map::new();
-        obj.insert("original_sha256".into(), json!("0".repeat(64)));
-        let err = verify_sha_field_if_present(
-            &obj,
-            "original_sha256",
-            &sha256_hex(b"modified"),
+        // Unmodified Markdown must not rewrite trailing newlines.
+        let untouched_md = "# Title\n\nSome prose with blank end\n\n";
+        assert!(strip_graphify_md_section_safe(untouched_md)
+            .unwrap()
+            .is_none());
+
+        // Ambiguous nested or unclosed markers return Err.
+        assert!(strip_graphify_md_section_safe(
+            "<!-- graphify -->\n<!-- graphify -->\n<!-- /graphify -->\n"
+        )
+        .is_err());
+        assert!(strip_graphify_md_section_safe("<!-- graphify -->\n# open\n").is_err());
+
+        // Nested fenced blocks & actual Graphify block removal still work.
+        let mixed_md = "# Keep\n\n````markdown\n## graphify\n<!-- graphify -->\n````\n\n<!-- graphify -->\nRun `graphify query` on `graphify-out/`\n<!-- /graphify -->\n";
+        let md_cleaned = strip_graphify_md_section_safe(mixed_md).unwrap().unwrap();
+        assert!(md_cleaned.contains("````markdown"));
+        assert!(!md_cleaned.contains("graphify-out/"));
+    }
+
+    #[test]
+    fn i2_r01_backup_ownership_rejects_preexisting_or_overlapping_and_preserves_unrelated_files() {
+        let td = TestDir::new("bak_owner");
+        let home = td.0.join("home");
+        let paths = test_paths(&td.0);
+        let bak_dir = td.0.join("user_bak");
+        fs::create_dir_all(&bak_dir).unwrap();
+        fs::write(bak_dir.join("keep.txt"), b"user-data").unwrap();
+
+        let skill = home.join(".claude/skills/graphify");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join(".graphify_version"), "1.0\n").unwrap();
+        fs::write(skill.join("SKILL.md"), "# Graphify\n").unwrap();
+
+        // Simulate explicit fresh vs pre-existing dir check directly.
+        let mut owned = OwnedStaging::new();
+        let err = owned.create_exclusive_dir(&bak_dir, 0o700);
+        // Existing dir cannot pass resolve_fresh_backup_dir check:
+        assert!(err.is_ok()); // missing list is empty for existing, so check stage_retire_backups rejects!
+        let plan = RetireGraphifyPlan {
+            scope: InstallScope::Global,
+            target_root: home.clone(),
+            backup_dir: bak_dir.clone(),
+            actions: vec!["retired:skill".to_string()],
+            dir_archives: vec![DirArchivePlan {
+                orig_path: skill.clone(),
+                backup_rel: ".claude__skills__graphify".to_string(),
+                root_mode: 0o755,
+                dirs: Vec::new(),
+                files: vec![StagedDirFile {
+                    rel_path: "SKILL.md".to_string(),
+                    bytes: b"# Graphify\n".to_vec(),
+                    sha256: sha256_hex(b"# Graphify\n"),
+                    mode: 0o644,
+                }],
+            }],
+            file_archives: Vec::new(),
+            symlink_archives: Vec::new(),
+            copy_edits: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let res = stage_retire_backups(&plan);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().code, "BACKUP_FAILED");
+        // User's pre-existing directory & file MUST remain intact!
+        assert_eq!(fs::read(bak_dir.join("keep.txt")).unwrap(), b"user-data");
+        // Live Graphify skill untouched.
+        assert!(skill.join("SKILL.md").is_file());
+
+        // Overlap validation rejects backup inside host dir or install target.
+        let overlap_plan = RetireGraphifyPlan {
+            backup_dir: home.join(".claude/bak"),
+            ..plan
+        };
+        let ov_err = validate_backup_plan_safety(
+            &overlap_plan,
             true,
-            Path::new("/tmp/bak/x"),
+            &home,
+            &paths,
+            &[],
+            &[],
+            &[],
         )
         .unwrap_err();
-        assert_eq!(err.code, "BACKUP_CORRUPTED");
+        assert_eq!(ov_err.code, "BACKUP_FAILED");
+    }
 
-        // Protected & non-allowlisted destinations must fail allowlist check
+    #[test]
+    fn i2_r02_manifest_write_failure_cleans_phase_b_only_and_partial_phase_c_preserves_recovery() {
+        let td = TestDir::new("phase_bc");
+        let home = td.0.join("home");
+        let parent_dir = td.0.join("parent_with_unrelated");
+        fs::create_dir_all(&parent_dir).unwrap();
+        fs::write(parent_dir.join("unrelated.txt"), b"must-survive").unwrap();
+
+        let skill = home.join(".agents/skills/graphify");
+        fs::create_dir_all(skill.join("empty_sub")).unwrap();
+        fs::write(skill.join(".graphify_version"), "1.0\n").unwrap();
+        fs::write(skill.join("SKILL.md"), "# Graphify\n").unwrap();
+        let mcp_file = home.join(".mcp.json");
+        let pre_mcp = br#"{"mcpServers":{"graphify":{"command":"uv","args":["run","-m","graphify.serve"]}}}"#;
+        fs::write(&mcp_file, pre_mcp).unwrap();
+
+        let bak_fail = parent_dir.join("fresh_bak_fail");
+        let plan_fail = RetireGraphifyPlan {
+            scope: InstallScope::Global,
+            target_root: home.clone(),
+            backup_dir: bak_fail.clone(),
+            actions: vec!["a".into(), "b".into()],
+            dir_archives: vec![DirArchivePlan {
+                orig_path: skill.clone(),
+                backup_rel: ".agents__skills__graphify".to_string(),
+                root_mode: 0o755,
+                dirs: vec![StagedDirEntry {
+                    rel_path: "empty_sub".to_string(),
+                    mode: 0o750,
+                }],
+                files: vec![StagedDirFile {
+                    rel_path: "SKILL.md".to_string(),
+                    bytes: b"# Graphify\n".to_vec(),
+                    sha256: sha256_hex(b"# Graphify\n"),
+                    mode: 0o644,
+                }],
+            }],
+            file_archives: Vec::new(),
+            symlink_archives: Vec::new(),
+            copy_edits: vec![CopyEditPlan {
+                orig_path: mcp_file.clone(),
+                backup_rel: ".mcp.json".to_string(),
+                pre_retire_bytes: pre_mcp.to_vec(),
+                pre_retire_sha256: sha256_hex(pre_mcp),
+                post_retire_bytes: b"{}\n".to_vec(),
+                post_retire_sha256: sha256_hex(b"{}\n"),
+                mode: 0o644,
+                comes_from_native_write: false,
+            }],
+            skipped: Vec::new(),
+        };
+
+        // (a) Manifest write failure before Phase C removes ONLY Phase B files/dirs and preserves unrelated & live files.
+        let mf_err = stage_retire_backups_with(&plan_fail, |_, _| {
+            Err(InstallError::new("BACKUP_FAILED", "simulated manifest write error"))
+        })
+        .unwrap_err();
+        assert_eq!(mf_err.code, "BACKUP_FAILED");
+        assert!(!bak_fail.exists(), "Phase B owned dir must be cleaned up");
+        assert_eq!(fs::read(parent_dir.join("unrelated.txt")).unwrap(), b"must-survive");
+        assert!(skill.join("SKILL.md").is_file());
+        assert_eq!(fs::read(&mcp_file).unwrap(), pre_mcp);
+
+        // (b) Stage succeeds -> partial Phase C failure preserves backups + manifest!
+        let bak_partial = td.0.join("partial_bak");
+        let plan_partial = RetireGraphifyPlan {
+            backup_dir: bak_partial.clone(),
+            ..plan_fail
+        };
+        stage_retire_backups(&plan_partial).unwrap();
+        assert!(bak_partial.join(RESTORE_MANIFEST_FILENAME).is_file());
+
+        let mut completed = Vec::new();
+        let err_msg = apply_retire_mutations_with(
+            &plan_partial,
+            &mut completed,
+            |p, bytes, mode| {
+            write_atomic_mode(p, bytes, Some(mode)).map_err(|e| std::io::Error::other(e.to_string()))
+        },
+            |p| fs::remove_file(p),
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected dir remove fail")),
+        )
+        .unwrap_err();
+        assert!(err_msg.contains(&bak_partial.to_string_lossy().into_owned()));
+        assert_eq!(completed, vec![mcp_file.to_string_lossy().into_owned()]);
+        // Staged payloads and manifest remain intact & usable after partial failure!
+        assert!(bak_partial.join(RESTORE_MANIFEST_FILENAME).is_file());
+        assert!(bak_partial.join(".mcp.json").is_file());
+        assert!(bak_partial.join(".agents__skills__graphify/empty_sub").is_dir());
+    }
+
+    #[test]
+    fn i2_r03_directory_integrity_backslash_empty_dirs_duplicates_and_xattr_refusal() {
+        let td = TestDir::new("dir_int");
+        let home = td.0.join("home");
+        let skill = home.join(".claude/skills/graphify");
+        fs::create_dir_all(skill.join("empty_sub")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(skill.join("empty_sub"), fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        fs::write(skill.join(".graphify_version"), "1.0\n").unwrap();
+        fs::write(skill.join("SKILL.md"), "# Graphify\n").unwrap();
+
+        // Empty subdir & its mode recorded by collect_dir_tree_checked.
+        let tree = collect_dir_tree_checked(&skill).unwrap();
+        assert_eq!(tree.dirs, vec![StagedDirEntry { rel_path: "empty_sub".into(), mode: 0o750 }]);
+
+        // Backslash filename rejected on Unix.
+        let bad_skill = td.0.join("bad_backslash");
+        fs::create_dir_all(&bad_skill).unwrap();
+        fs::write(bad_skill.join("a\\b.txt"), b"x").unwrap();
+        assert_eq!(collect_dir_tree_checked(&bad_skill).unwrap_err().code, "UNSAFE_TARGET_PATH");
+
+        // Relative path validation rejects backslash and empty segment.
+        assert!(validate_safe_rel_backup_path("a\\b.txt").is_err());
+        assert!(validate_safe_rel_backup_path("a//b.txt").is_err());
+
+        // Duplicate entries in original_files / original_dirs rejected in restore manifest parser.
+        let dup_obj = serde_json::from_str::<Map<String, Value>>(
+            r#"{"original_files":[{"rel_path":"a.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000"},{"rel_path":"a.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_dir_file_manifest(&dup_obj, Path::new("/tmp/x")).unwrap_err().code,
+            "INVALID_BACKUP_MANIFEST"
+        );
+
+        let dup_dirs = serde_json::from_str::<Map<String, Value>>(
+            r#"{"original_dirs":[{"rel_path":"d","mode":448},{"rel_path":"d","mode":448}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_dir_subdir_manifest(&dup_dirs, true, Path::new("/tmp/x")).unwrap_err().code,
+            "INVALID_BACKUP_MANIFEST"
+        );
+
+        // macOS user extended attribute causes refusal before any archive deletion.
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{c_char, c_int, c_void, CString};
+            extern "C" {
+                fn setxattr(
+                    path: *const c_char,
+                    name: *const c_char,
+                    value: *const c_void,
+                    size: usize,
+                    position: u32,
+                    options: c_int,
+                ) -> c_int;
+            }
+            let xskill = td.0.join("xattr_skill");
+            fs::create_dir_all(&xskill).unwrap();
+            let xf = xskill.join("SKILL.md");
+            fs::write(&xf, "# Graphify\n").unwrap();
+            let cp = CString::new(xf.to_str().unwrap()).unwrap();
+            let cn = CString::new("user.custom_meta").unwrap();
+            let rc = unsafe {
+                setxattr(cp.as_ptr(), cn.as_ptr(), b"val".as_ptr() as *const c_void, 3, 0, 0)
+            };
+            assert_eq!(rc, 0, "setxattr failed in test setup");
+            let err = collect_dir_tree_checked(&xskill).unwrap_err();
+            assert_eq!(err.code, "BACKUP_FAILED");
+            assert!(xf.is_file());
+
+            // macOS extended ACL on archived file or dir also causes fail-closed refusal.
+            let acl_skill = td.0.join("acl_skill");
+            fs::create_dir_all(&acl_skill).unwrap();
+            let af = acl_skill.join("SKILL.md");
+            fs::write(&af, "# Graphify\n").unwrap();
+            let st = std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone deny writeattr", af.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(st.success(), "chmod +a setup failed");
+            let acl_err = collect_dir_tree_checked(&acl_skill).unwrap_err();
+            assert_eq!(acl_err.code, "BACKUP_FAILED");
+            assert!(af.is_file());
+            let _ = std::process::Command::new("/bin/chmod")
+                .args(["-N", af.to_str().unwrap()])
+                .status();
+        }
+    }
+
+    #[test]
+    fn i2_r04_rule_sync_requires_valid_manifest_and_restore_reports_partial_apply() {
+        let td = TestDir::new("restore_r04");
+        let home = td.0.join("home");
+        let paths = test_paths(&td.0);
         let scope = InstallScope::Global;
-        assert!(!is_allowlisted_restore_target(
-            &home.join(".bashrc"),
-            &scope,
-            &home,
-            "copy"
-        ));
-        assert!(is_allowlisted_restore_target(
-            &home.join(".gemini/antigravity/mcp_config.json"),
-            &scope,
-            &home,
-            "copy"
-        ));
+
+        let claude_md = home.join(".claude/CLAUDE.md");
+        fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+        fs::write(&claude_md, "# User Modified\nNo valid jev block\n").unwrap();
+
+        // Invalid binary path in manifest must be rejected by validate_manifest_for_scope.
+        let bad_mf = NativeInstallManifest {
+            manifest_version: crate::install::manifest::MANIFEST_VERSION,
+            suite_version: "0.1.0".into(),
+            install_id: "inst_1".into(),
+            scope_kind: "global".into(),
+            project_root: None,
+            installed_at: 1.0,
+            binary: ManifestBinary {
+                identity: BinaryIdentity::current().as_str().into(),
+                path: "/nonexistent/relative_or_bad/../jev".into(),
+                sha256: "a".repeat(64),
+                copied_by_installer: false,
+            },
+            owned_files: Vec::new(),
+            owned_hooks: Vec::new(),
+            owned_rule_blocks: vec![OwnedRuleBlockRecord {
+                path: claude_md.to_string_lossy().into_owned(),
+                block_sha256: "b".repeat(64),
+            }],
+            backups: Vec::new(),
+        };
+        let mf_path = manifest_path_for(&paths.data_dir, &scope);
+        save_manifest(&mf_path, &bad_mf).unwrap();
+        let err = plan_post_restore_rule_sync(&scope, &home, &paths, &[]).unwrap_err();
+        assert_eq!(err.code, "INVALID_MANIFEST");
+
+        // Partial restore failure reports structured completed & remaining targets.
+        let t1 = home.join("t1.json");
+        let t2 = home.join("t2.json");
+        fs::create_dir_all(&home).unwrap();
+        let rplan = RestorePlan {
+            backup_dir: td.0.join("bak"),
+            scope: InstallScope::Project(home.clone()),
+            data_dir: paths.data_dir,
+            run_stamp: "123".into(),
+            items: vec![
+                RestoreItemPlan {
+                    original: t1.clone(),
+                    payload: RestorePayload::MoveFile {
+                        backup_bytes: b"one".to_vec(),
+                        mode: 0o644,
+                    },
+                },
+                RestoreItemPlan {
+                    original: t2.clone(),
+                    payload: RestorePayload::MoveFile {
+                        backup_bytes: b"two".to_vec(),
+                        mode: 0o644,
+                    },
+                },
+            ],
+            rule_syncs: Vec::new(),
+        };
+        let err = apply_restore_plan_with(
+            &rplan,
+            |p, b, m| {
+                if p == t2 {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "inject fail"))
+                } else {
+                    write_atomic_mode(p, b, Some(m))
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                }
+            },
+            create_symlink,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "WRITE_FAILED");
+        let d = err.details.unwrap();
+        assert_eq!(d["partial_execution"], true);
+        assert_eq!(d["completed_mutations"], json!([t1.to_string_lossy()]));
+        assert_eq!(d["remaining_targets"], json!([t2.to_string_lossy()]));
     }
 }

@@ -800,37 +800,48 @@ pub fn plan_rule_block_upsert(
                 });
             }
         }
-        let mut updated = String::with_capacity(existing_text.len() + new_block.len());
-        updated.push_str(&existing_text[..s]);
-        updated.push_str(new_block);
-        updated.push_str(&existing_text[e..]);
-        let new_bytes = updated.into_bytes();
-        let changed = original_bytes.as_deref() != Some(new_bytes.as_slice());
+        let updated_bytes = render_upserted_rule_block_text(&existing_text, new_block, path)?;
+        let changed = original_bytes.as_deref() != Some(updated_bytes.as_slice());
         return Ok(RuleBlockPlan::Write {
             path: path.to_path_buf(),
             original_bytes,
-            new_bytes: changed.then_some(new_bytes),
+            new_bytes: changed.then_some(updated_bytes),
             delete_if_empty: false,
             mode,
             block_sha256,
         });
     }
 
+    let updated_bytes = render_upserted_rule_block_text(&existing_text, new_block, path)?;
+    let changed = original_bytes.as_deref() != Some(updated_bytes.as_slice());
+    Ok(RuleBlockPlan::Write {
+        path: path.to_path_buf(),
+        original_bytes,
+        new_bytes: changed.then_some(updated_bytes),
+        delete_if_empty: false,
+        mode,
+        block_sha256,
+    })
+}
+
+pub(super) fn render_upserted_rule_block_text(
+    existing_text: &str,
+    new_block: &str,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    if let Some((s, e)) = find_unique_rule_block(existing_text, path)? {
+        let mut updated = String::with_capacity(existing_text.len() + new_block.len());
+        updated.push_str(&existing_text[..s]);
+        updated.push_str(new_block);
+        updated.push_str(&existing_text[e..]);
+        return Ok(updated.into_bytes());
+    }
     let updated = if existing_text.trim().is_empty() {
         format!("{new_block}\n")
     } else {
         format!("{}\n\n{new_block}\n", existing_text.trim_end_matches('\n'))
     };
-    let new_bytes = updated.into_bytes();
-    let changed = original_bytes.as_deref() != Some(new_bytes.as_slice());
-    Ok(RuleBlockPlan::Write {
-        path: path.to_path_buf(),
-        original_bytes,
-        new_bytes: changed.then_some(new_bytes),
-        delete_if_empty: false,
-        mode,
-        block_sha256,
-    })
+    Ok(updated.into_bytes())
 }
 
 pub fn plan_rule_block_remove(
