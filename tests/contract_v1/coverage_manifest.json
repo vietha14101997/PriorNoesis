@@ -845,7 +845,7 @@
       "uses_mock": true,
       "v2_strategy": "integration_doubles",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08; approved structural equivalence (L6-DEC-05): New L6 control (V42) + source-level (native compiled jev-graph with zero runtime graphify/python3/uv/pip probes). Standalone Graphify retirement deferred to separate post-parity Owner decision.",
+      "intentional_note": "Check IBC-01/08; approved structural equivalence & scoped Graphify runtime retirement (L6-DEC-05 / L6-B-DEC-03): V42 control (l6_a2_52_trap_path_without_python_uv_pip_graphify_spawns_zero_external_probes) + source-level proof confirm 0 active Graphify runtime/packaging dependencies in JEV-Suite (native jev-graph + external cache; defensive graphify-out exclusion, opt-in ADR-004 non-Graphify python3 v1 bridge, NOTICE, and 0.9.112 fixtures preserved; sibling installer & Phase 4 install out of scope).",
       "status": "passed",
       "v2_rust_tests": [
         "l6_a2_52_trap_path_without_python_uv_pip_graphify_spawns_zero_external_probes"
