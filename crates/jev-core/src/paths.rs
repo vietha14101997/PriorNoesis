@@ -2,9 +2,11 @@ use directories::{BaseDirs, ProjectDirs};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -348,47 +350,227 @@ pub fn resolve_bin_dir(explicit: Option<&Path>) -> PathBuf {
     env_path("JEV_BIN_DIR").unwrap_or_else(default_bin_dir)
 }
 
-/// Ensure a directory exists with private 0700 permissions on Unix.
-pub fn ensure_private_dir(path: &Path) -> Result<(), PathError> {
-    fs::create_dir_all(path).map_err(|source| PathError::CreateDir {
-        path: path.to_path_buf(),
+static TMP_ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_safe_dir_ancestors(dir: &Path, private_leaf: bool) -> Result<(), PathError> {
+    for anc in dir.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    let is_macos_root_alias = cfg!(target_os = "macos")
+                        && anc.parent() == Some(Path::new("/"))
+                        && matches!(anc.file_name().and_then(|n| n.to_str()), Some("tmp" | "var" | "etc"));
+                    if !is_macos_root_alias {
+                        return Err(PathError::AtomicWrite {
+                            path: dir.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("unsafe symlink ancestor '{}'", anc.display()),
+                            ),
+                        });
+                    }
+                } else if !md.is_dir() {
+                    return Err(PathError::AtomicWrite {
+                        path: dir.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("unsafe non-directory ancestor '{}'", anc.display()),
+                        ),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(PathError::AtomicWrite {
+                    path: dir.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    fs::create_dir_all(dir).map_err(|source| PathError::CreateDir {
+        path: dir.to_path_buf(),
         source,
     })?;
     #[cfg(unix)]
-    {
+    if private_leaf {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+            PathError::CreateDir {
+                path: dir.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = private_leaf;
+    Ok(())
+}
+
+/// Ensure a directory exists with safe ancestry and private 0700 permissions on Unix.
+pub fn ensure_private_dir(path: &Path) -> Result<(), PathError> {
+    ensure_safe_dir_ancestors(path, true)
+}
+
+/// Validate that an existing file's security metadata can be safely replaced under a quiet host.
+pub fn validate_existing_file_security(path: &Path, md: &fs::Metadata) -> std::io::Result<()> {
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-regular file at '{}'", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if md.nlink() > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to replace file with {} hardlinks at '{}'",
+                    md.nlink(),
+                    path.display()
+                ),
+            ));
+        }
+        if md.uid() != current_euid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to replace file owned by uid {} (expected {}) at '{}'",
+                    md.uid(),
+                    current_euid(),
+                    path.display()
+                ),
+            ));
+        }
+        if (md.permissions().mode() & 0o7000) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to replace file with setuid/setgid/sticky mode bits at '{}'",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as MacosMetadataExt;
+        const UF_IMMUTABLE: u32 = 0x0000_0002;
+        const SF_IMMUTABLE: u32 = 0x0002_0000;
+        if (md.st_flags() & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to replace immutable file at '{}'", path.display()),
+            ));
+        }
     }
     Ok(())
 }
 
-fn write_atomic_temp_rename(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), PathError> {
-    let pid = std::process::id();
-    let tid = format!("{:?}", std::thread::current().id());
-    let clean_tid: String = tid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{clean_tid}"));
+#[cfg(target_os = "macos")]
+fn copy_macos_security_metadata(src_fd: &fs::File, dst_fd: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const COPYFILE_ACL: u32 = 1 << 0;
+    const COPYFILE_XATTR: u32 = 1 << 2;
+    extern "C" {
+        fn fcopyfile(
+            from_fd: i32,
+            to_fd: i32,
+            state: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> i32;
+    }
+    // SAFETY: Both file descriptors are open regular files owned by the current process;
+    // `state` is null per <copyfile.h> documented contract.
+    let rc = unsafe {
+        fcopyfile(
+            src_fd.as_raw_fd(),
+            dst_fd.as_raw_fd(),
+            std::ptr::null_mut(),
+            COPYFILE_ACL | COPYFILE_XATTR,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
+fn open_existing_source_checked(path: &Path) -> std::io::Result<Option<fs::File>> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            validate_existing_file_security(path, &md)?;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                const O_NOFOLLOW: i32 = 0x0000_0100;
+                opts.custom_flags(O_NOFOLLOW);
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0);
+            }
+            let file = opts.open(path)?;
+            let fd_md = file.metadata()?;
+            validate_existing_file_security(path, &fd_md)?;
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_atomic_with_temp_path(
+    path: &Path,
+    tmp_path: &Path,
+    bytes: &[u8],
+    effective_mode: u32,
+    existing_src: Option<fs::File>,
+) -> Result<(), PathError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Restrictive mode at inode creation time before writing any payload bytes.
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(tmp_path).map_err(|source| PathError::AtomicWrite {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    // Only unlink `tmp_path` on failure because this call exclusively created it above.
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         #[cfg(unix)]
-        if let Some(m) = mode {
+        {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(m))?;
+            f.set_permissions(fs::Permissions::from_mode(effective_mode))?;
         }
         #[cfg(not(unix))]
-        let _ = mode;
-        fs::rename(&tmp_path, path)?;
+        let _ = effective_mode;
+        #[cfg(target_os = "macos")]
+        if let Some(ref src_fd) = existing_src {
+            copy_macos_security_metadata(src_fd, &f)?;
+        }
+        drop(existing_src);
+        drop(f);
+        fs::rename(tmp_path, path)?;
         Ok(())
     })();
 
     if let Err(source) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
         return Err(PathError::AtomicWrite {
             path: path.to_path_buf(),
             source,
@@ -397,7 +579,54 @@ fn write_atomic_temp_rename(path: &Path, bytes: &[u8], mode: Option<u32>) -> Res
     Ok(())
 }
 
-/// Atomically write a file in the same parent directory with 0600 permissions on Unix.
+fn write_atomic_temp_rename(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), PathError> {
+    let existing_src = open_existing_source_checked(path).map_err(|source| PathError::AtomicWrite {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let effective_mode = match mode {
+        Some(m) => m,
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Some(ref f) = existing_src {
+                    f.metadata()
+                        .map_err(|source| PathError::AtomicWrite {
+                            path: path.to_path_buf(),
+                            source,
+                        })?
+                        .permissions()
+                        .mode()
+                        & 0o777
+                } else {
+                    0o644
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                0o644
+            }
+        }
+    };
+
+    let pid = std::process::id();
+    let seq = TMP_ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}.{nanos}"));
+
+    write_atomic_with_temp_path(path, &tmp_path, bytes, effective_mode, existing_src)
+}
+
+/// Atomically write a file in the same parent directory with 0600 permissions from creation on Unix.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathError> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
@@ -406,58 +635,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathError> 
 }
 
 /// Atomically write a regular file without modifying existing parent directory permissions.
-/// Refuses symlink or directory targets fail-closed and preserves existing Unix file mode when `mode` is `None`.
+/// Refuses symlink, hardlink, foreign-owner, special-mode, or unpreservable metadata targets fail-closed.
 pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), PathError> {
     if let Some(parent) = path.parent() {
-        if let Ok(md) = fs::symlink_metadata(parent) {
-            if md.file_type().is_symlink() || !md.is_dir() {
-                return Err(PathError::AtomicWrite {
-                    path: path.to_path_buf(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("unsafe non-directory or symlink parent '{}'", parent.display()),
-                    ),
-                });
-            }
-        }
-        fs::create_dir_all(parent).map_err(|source| PathError::CreateDir {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+        ensure_safe_dir_ancestors(parent, false)?;
     }
-
-    let mut effective_mode = mode;
-    match fs::symlink_metadata(path) {
-        Ok(md) => {
-            if md.file_type().is_symlink() || md.is_dir() {
-                return Err(PathError::AtomicWrite {
-                    path: path.to_path_buf(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("refusing to overwrite symlink or directory at '{}'", path.display()),
-                    ),
-                });
-            }
-            #[cfg(unix)]
-            if effective_mode.is_none() {
-                use std::os::unix::fs::PermissionsExt;
-                effective_mode = Some(md.permissions().mode() & 0o777);
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if effective_mode.is_none() {
-                effective_mode = Some(0o644);
-            }
-        }
-        Err(source) => {
-            return Err(PathError::AtomicWrite {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    }
-
-    write_atomic_temp_rename(path, bytes, effective_mode)
+    write_atomic_temp_rename(path, bytes, mode)
 }
 
 #[cfg(test)]
@@ -503,6 +686,144 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             assert!(write_atomic_mode(&link, b"bad", Some(0o644)).is_err());
             assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn exclusive_temp_path_never_truncates_follows_or_removes_preexisting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("target.txt");
+        let existing_tmp = tmp.path().join(".target.txt.tmp.preexisting");
+        fs::write(&existing_tmp, b"keep-tmp").unwrap();
+
+        let err = write_atomic_with_temp_path(&target, &existing_tmp, b"new", 0o600, None).unwrap_err();
+        assert!(err.to_string().contains("failed atomic write"));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&existing_tmp).unwrap(), b"keep-tmp");
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.txt");
+            fs::write(&outside, b"outside-keep").unwrap();
+            let link_tmp = tmp.path().join(".target.txt.tmp.link");
+            std::os::unix::fs::symlink(&outside, &link_tmp).unwrap();
+            assert!(write_atomic_with_temp_path(&target, &link_tmp, b"new", 0o600, None).is_err());
+            assert!(fs::symlink_metadata(&link_tmp).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(&outside).unwrap(), b"outside-keep");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hardlinks_special_bits_and_writes_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let priv_file = tmp.path().join("priv_dir/secret.key");
+        write_private_atomic(&priv_file, b"top-secret").unwrap();
+        assert_eq!(fs::metadata(&priv_file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(priv_file.parent().unwrap()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let hard_a = tmp.path().join("hard_a.json");
+        let hard_b = tmp.path().join("hard_b.json");
+        fs::write(&hard_a, b"orig").unwrap();
+        fs::hard_link(&hard_a, &hard_b).unwrap();
+        assert!(write_atomic_mode(&hard_a, b"mutated", None).is_err());
+        assert_eq!(fs::read(&hard_a).unwrap(), b"orig");
+        assert_eq!(fs::read(&hard_b).unwrap(), b"orig");
+
+        let sgid_file = tmp.path().join("sgid.json");
+        fs::write(&sgid_file, b"sgid-orig").unwrap();
+        fs::set_permissions(&sgid_file, fs::Permissions::from_mode(0o2640)).unwrap();
+        if (fs::metadata(&sgid_file).unwrap().permissions().mode() & 0o7000) != 0 {
+            assert!(write_atomic_mode(&sgid_file, b"overwrite", None).is_err());
+            assert_eq!(fs::read(&sgid_file).unwrap(), b"sgid-orig");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preserves_xattr_and_acl_across_atomic_replace() {
+        use std::ffi::CString;
+        extern "C" {
+            fn setxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *const std::ffi::c_void,
+                size: usize,
+                position: u32,
+                options: i32,
+            ) -> i32;
+            fn getxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *mut std::ffi::c_void,
+                size: usize,
+                position: u32,
+                options: i32,
+            ) -> isize;
+            fn acl_get_file(path: *const std::ffi::c_char, acl_type: i32) -> *mut std::ffi::c_void;
+            fn acl_free(obj: *mut std::ffi::c_void) -> i32;
+        }
+        const ACL_TYPE_EXTENDED: i32 = 0x0000_0100;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("meta.json");
+        fs::write(&target, b"v1").unwrap();
+
+        let c_path = CString::new(target.to_string_lossy().as_bytes()).unwrap();
+        let c_name = CString::new("user.jev_meta").unwrap();
+        let val = b"keep-xattr-v1";
+        let set_rc = unsafe {
+            setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                val.as_ptr().cast(),
+                val.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(set_rc, 0);
+
+        let chmod_acl = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read", target.to_str().unwrap()])
+            .status()
+            .unwrap();
+        let had_acl = if chmod_acl.success() {
+            let acl = unsafe { acl_get_file(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
+            let non_null = !acl.is_null();
+            if non_null {
+                unsafe { acl_free(acl) };
+            }
+            non_null
+        } else {
+            false
+        };
+
+        write_atomic_mode(&target, b"v2", Some(0o640)).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2");
+
+        let mut buf = [0u8; 64];
+        let got_len = unsafe {
+            getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(got_len, val.len() as isize);
+        assert_eq!(&buf[..val.len()], val);
+
+        if had_acl {
+            let acl_after = unsafe { acl_get_file(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
+            assert!(!acl_after.is_null(), "extended ACL must be preserved across replacement");
+            unsafe { acl_free(acl_after) };
         }
     }
 }

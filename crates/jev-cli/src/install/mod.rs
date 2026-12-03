@@ -11,18 +11,19 @@ use crate::install::assets::{
 use crate::install::hosts::{
     global_hook_targets, global_rule_targets, global_rule_uninstall_extra_targets,
     plan_hook_remove, plan_hook_upsert, plan_rule_block_remove, plan_rule_block_upsert,
-    project_hook_targets, PlannedHookMutation, RuleBlockPlan,
+    project_hook_targets, HookFlavor, PlannedHookMutation, RuleBlockPlan,
 };
 use crate::install::legacy::detect_legacy_conflicts;
 use crate::install::manifest::{
     detect_opposite_scope_manifests, load_manifest, manifest_dir, manifest_path_for, save_manifest,
     BackupRecord, InstallScope, ManifestBinary, NativeInstallManifest, OwnedFileRecord,
-    OwnedRuleBlockRecord, MANIFEST_VERSION,
+    OwnedHookRecord, OwnedRuleBlockRecord, MANIFEST_VERSION,
 };
 use clap::Args;
 use jev_core::paths::{
-    path_is_within_workspace_checked, resolve_bin_dir, resolve_home_dir, sha256_hex,
-    write_atomic_mode, ResolvedPaths,
+    path_is_within_workspace_checked, resolve_bin_dir, resolve_home_dir,
+    resolve_path_fail_closed, sha256_hex, validate_existing_file_security, write_atomic_mode,
+    write_private_atomic, ResolvedPaths,
 };
 use jev_core::{now_unix_secs, ExitCode};
 use serde_json::{json, Value};
@@ -161,16 +162,27 @@ struct InstallPlan {
     advisories: Vec<String>,
 }
 
+struct RemoveFileTarget {
+    path: PathBuf,
+    expected_sha256: String,
+    kind: String,
+}
+
 struct UninstallPlan {
     scope: InstallScope,
     identity: BinaryIdentity,
     manifest_path: PathBuf,
+    data_dir: PathBuf,
     run_stamp: String,
     manifest_present: bool,
-    remove_files: Vec<PathBuf>,
+    prior_manifest: Option<NativeInstallManifest>,
+    remove_files: Vec<RemoveFileTarget>,
     prune_dirs: Vec<PathBuf>,
     hook_mutations: Vec<PlannedHookMutation>,
     rule_mutations: Vec<RuleBlockPlan>,
+    preserved_files: Vec<OwnedFileRecord>,
+    preserved_hooks: Vec<OwnedHookRecord>,
+    preserved_rule_blocks: Vec<OwnedRuleBlockRecord>,
     skipped: Vec<SkippedItem>,
 }
 
@@ -214,13 +226,19 @@ pub fn handle_uninstall(args: UninstallArgs) -> ExitCode {
     };
 
     if dry_run {
-        print_uninstall_report(&plan, &[], true, as_json);
+        print_uninstall_report(&plan, &[], plan.manifest_present, true, as_json);
         return ExitCode::Ok;
     }
 
     match apply_uninstall_plan(&plan) {
-        Ok(created_backups) => {
-            print_uninstall_report(&plan, &created_backups, false, as_json);
+        Ok(outcome) => {
+            print_uninstall_report(
+                &plan,
+                &outcome.created_backups,
+                outcome.manifest_preserved,
+                false,
+                as_json,
+            );
             ExitCode::Ok
         }
         Err(e) => {
@@ -337,21 +355,12 @@ fn ensure_safe_file_target(file_path: &Path) -> Result<(), InstallError> {
     };
     ensure_safe_directory_target(parent)?;
     match fs::symlink_metadata(file_path) {
-        Ok(md) => {
-            if md.file_type().is_symlink() {
-                return Err(InstallError::new(
-                    "UNSAFE_TARGET_PATH",
-                    format!("Refusing symlink file target '{}'", file_path.display()),
-                ));
-            }
-            if !md.is_file() {
-                return Err(InstallError::new(
-                    "UNSAFE_TARGET_PATH",
-                    format!("Expected regular file at '{}'", file_path.display()),
-                ));
-            }
-            Ok(())
-        }
+        Ok(md) => validate_existing_file_security(file_path, &md).map_err(|e| {
+            InstallError::new(
+                "UNSAFE_TARGET_PATH",
+                format!("Unsafe file target '{}': {e}", file_path.display()),
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(InstallError::new(
             "UNSAFE_TARGET_PATH",
@@ -399,6 +408,35 @@ fn same_target_path(a: &Path, b: &Path) -> bool {
     )
 }
 
+/// Checks whether two file paths refer to the exact same directory+filename destination
+/// (allowing OS root symlink aliases such as macOS `/var` -> `/private/var`), without
+/// conflating distinct leaf symlinks or unrelated copies of identical bytes.
+fn same_exact_destination_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.file_name() != b.file_name() {
+        return false;
+    }
+    match (a.parent(), b.parent()) {
+        (Some(pa), Some(pb)) => matches!(
+            (fs::canonicalize(pa), fs::canonicalize(pb)),
+            (Ok(ca), Ok(cb)) if ca == cb
+        ),
+        _ => false,
+    }
+}
+
+fn same_logical_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (resolve_path_fail_closed(a), resolve_path_fail_closed(b)),
+        (Ok(ra), Ok(rb)) if ra == rb
+    )
+}
+
 fn manifest_matches_scope(manifest: &NativeInstallManifest, scope: &InstallScope) -> bool {
     match scope {
         InstallScope::Global => {
@@ -414,8 +452,310 @@ fn manifest_matches_scope(manifest: &NativeInstallManifest, scope: &InstallScope
     }
 }
 
-/// Validates durable manifest ownership before overwriting an existing differing binary.
-fn manifest_matches_binary_upgrade(
+fn validate_raw_manifest_path(raw: &str, field: &str) -> Result<PathBuf, InstallError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(InstallError::new(
+            "INVALID_MANIFEST",
+            format!("Install manifest field '{field}' is empty or contains invalid NUL bytes."),
+        ));
+    }
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        return Err(InstallError::new(
+            "INVALID_MANIFEST",
+            format!("Install manifest path '{raw}' in '{field}' must be absolute."),
+        ));
+    }
+    if p.components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(InstallError::new(
+            "INVALID_MANIFEST",
+            format!(
+                "Install manifest path '{raw}' in '{field}' contains forbidden '.' or '..' traversal."
+            ),
+        ));
+    }
+    Ok(p)
+}
+
+fn validate_sha256_hex(sha: &str, field: &str) -> Result<(), InstallError> {
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(InstallError::new(
+            "INVALID_MANIFEST",
+            format!("Install manifest field '{field}' has invalid SHA-256 digest '{sha}'."),
+        ));
+    }
+    Ok(())
+}
+
+fn allowed_skill_bases(
+    home: &Path,
+    scope: &InstallScope,
+    include_all_global_roots: bool,
+) -> Vec<PathBuf> {
+    match scope {
+        InstallScope::Global => {
+            let mut v = vec![
+                home.join(".agents").join("skills"),
+                home.join(".gemini").join("config").join("skills"),
+                home.join(".config").join("devin").join("skills"),
+                home.join(".claude").join("skills"),
+                home.join(".codex").join("skills"),
+            ];
+            let gem_skills = home.join(".gemini").join("skills");
+            if include_all_global_roots || gem_skills.is_dir() {
+                v.push(gem_skills);
+            }
+            v
+        }
+        InstallScope::Project(proj) => vec![
+            proj.join(".agents").join("skills"),
+            proj.join(".devin").join("skills"),
+            proj.join(".claude").join("skills"),
+            proj.join(".codex").join("skills"),
+        ],
+    }
+}
+
+fn allowed_owned_files(home: &Path, scope: &InstallScope) -> Vec<(PathBuf, &'static str)> {
+    let mut out = Vec::new();
+    for base in allowed_skill_bases(home, scope, true) {
+        for sk in SKILL_NAMES {
+            let sk_dir = base.join(sk);
+            for (rel, _) in skill_templates(sk) {
+                out.push((sk_dir.join(rel), "skill_file"));
+            }
+            out.push((sk_dir.join(MANAGED_DIR_MARKER_FILE), "marker"));
+        }
+    }
+    if let InstallScope::Project(proj) = scope {
+        for (wf_name, _) in workflow_templates() {
+            out.push((
+                proj.join(".agents").join("workflows").join(wf_name),
+                "workflow",
+            ));
+        }
+        for agent in [".agents", ".devin", ".claude"] {
+            out.push((
+                proj.join(agent).join("rules").join("locate.md"),
+                "rule",
+            ));
+        }
+    }
+    out
+}
+
+fn allowed_prune_dirs(home: &Path, scope: &InstallScope) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for base in allowed_skill_bases(home, scope, true) {
+        for sk in SKILL_NAMES {
+            let sk_dir = base.join(sk);
+            out.push(sk_dir.join("agents"));
+            out.push(sk_dir.join("references"));
+            out.push(sk_dir);
+        }
+    }
+    if let InstallScope::Project(proj) = scope {
+        out.push(proj.join(".agents").join("workflows"));
+        for agent in [".agents", ".devin", ".claude"] {
+            out.push(proj.join(agent).join("rules"));
+        }
+    }
+    out
+}
+
+fn check_not_protected_path(
+    p: &Path,
+    paths: &ResolvedPaths,
+    home: &Path,
+    scope: &InstallScope,
+) -> Result<(), InstallError> {
+    let mut protected = vec![
+        paths.config_dir.as_path(),
+        paths.data_dir.as_path(),
+        paths.cache_dir.as_path(),
+    ];
+    let home_graphify = home.join("graphify-out");
+    let proj_graphify = scope.project_root().map(|pr| pr.join("graphify-out"));
+    protected.push(&home_graphify);
+    if let Some(ref pg) = proj_graphify {
+        protected.push(pg);
+    }
+    for prot in protected {
+        if path_is_within_workspace_checked(p, prot).unwrap_or(true) {
+            return Err(InstallError::new(
+                "INVALID_MANIFEST",
+                format!(
+                    "Install manifest path '{}' conflicts with protected directory '{}'.",
+                    p.display(),
+                    prot.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates manifest scope, binary identity, and every owned file, hook, and rule record
+/// against the concrete allowlisted targets for `scope` before any disk mutations.
+fn validate_manifest_for_scope(
+    manifest: &NativeInstallManifest,
+    manifest_path: &Path,
+    scope: &InstallScope,
+    identity: BinaryIdentity,
+    home: &Path,
+    paths: &ResolvedPaths,
+) -> Result<(), InstallError> {
+    if !manifest_matches_scope(manifest, scope) {
+        return Err(InstallError::new(
+            "INVALID_MANIFEST",
+            format!(
+                "Install manifest '{}' scope binding does not match requested scope '{}'.",
+                manifest_path.display(),
+                scope.kind_str()
+            ),
+        ));
+    }
+    if manifest.binary.identity != identity.as_str() {
+        return Err(InstallError::new(
+            "BINARY_IDENTITY_MISMATCH",
+            format!(
+                "Scope already has an active '{}' installation; run `{}` or uninstall it before '{}'.",
+                manifest.binary.identity,
+                manifest.binary.identity,
+                identity.as_str()
+            ),
+        ));
+    }
+    let _ = validate_raw_manifest_path(&manifest.binary.path, "binary.path")?;
+    validate_sha256_hex(&manifest.binary.sha256, "binary.sha256")?;
+
+    let allowed_files = allowed_owned_files(home, scope);
+    let mut allowed_resolved = Vec::with_capacity(allowed_files.len());
+    for (ap, akind) in &allowed_files {
+        if let Ok(rp) = resolve_path_fail_closed(ap) {
+            allowed_resolved.push((rp, *akind));
+        }
+    }
+
+    for rec in &manifest.owned_files {
+        let p = validate_raw_manifest_path(&rec.path, "owned_files.path")?;
+        validate_sha256_hex(&rec.sha256, "owned_files.sha256")?;
+        check_not_protected_path(&p, paths, home, scope)?;
+        let resolved = resolve_path_fail_closed(&p).map_err(|e| {
+            InstallError::new(
+                "INVALID_MANIFEST",
+                format!("Manifest path '{}' failed resolution: {e}", p.display()),
+            )
+        })?;
+        let matches_allowed = allowed_resolved
+            .iter()
+            .any(|(ap, akind)| *ap == resolved && *akind == rec.kind);
+        if !matches_allowed {
+            return Err(InstallError::new(
+                "INVALID_MANIFEST",
+                format!(
+                    "Manifest contains out-of-scope or unauthorized file record '{}' (kind '{}').",
+                    rec.path, rec.kind
+                ),
+            ));
+        }
+    }
+
+    let allowed_hooks = match scope {
+        InstallScope::Global => global_hook_targets(home),
+        InstallScope::Project(proj) => project_hook_targets(proj),
+    };
+    for hr in &manifest.owned_hooks {
+        let hp = validate_raw_manifest_path(&hr.config_path, "owned_hooks.config_path")?;
+        if hr.command.trim().is_empty() || hr.events.is_empty() {
+            return Err(InstallError::new(
+                "INVALID_MANIFEST",
+                format!(
+                    "Manifest hook record for '{}' has empty command or events.",
+                    hr.config_path
+                ),
+            ));
+        }
+        let matching_flavor = allowed_hooks.iter().find_map(|(ahp, flavor, _)| {
+            if same_logical_path(&hp, ahp) && hr.flavor == flavor.as_str() {
+                Some(*flavor)
+            } else {
+                None
+            }
+        });
+        let Some(flavor) = matching_flavor else {
+            return Err(InstallError::new(
+                "INVALID_MANIFEST",
+                format!(
+                    "Manifest contains out-of-scope hook record '{}' (flavor '{}').",
+                    hr.config_path, hr.flavor
+                ),
+            ));
+        };
+        for ev in &hr.events {
+            if !flavor.events().contains(&ev.as_str()) {
+                return Err(InstallError::new(
+                    "INVALID_MANIFEST",
+                    format!(
+                        "Manifest hook record '{}' contains invalid event '{}' for flavor '{}'.",
+                        hr.config_path, ev, hr.flavor
+                    ),
+                ));
+            }
+        }
+    }
+
+    match scope {
+        InstallScope::Project(_) => {
+            if !manifest.owned_rule_blocks.is_empty() {
+                return Err(InstallError::new(
+                    "INVALID_MANIFEST",
+                    "Project install manifest must not contain global 'owned_rule_blocks' records.",
+                ));
+            }
+        }
+        InstallScope::Global => {
+            let mut allowed_rules = global_rule_targets(home);
+            for extra in global_rule_uninstall_extra_targets(home) {
+                if !allowed_rules.contains(&extra) {
+                    allowed_rules.push(extra);
+                }
+            }
+            for rr in &manifest.owned_rule_blocks {
+                let rp = validate_raw_manifest_path(&rr.path, "owned_rule_blocks.path")?;
+                validate_sha256_hex(&rr.block_sha256, "owned_rule_blocks.block_sha256")?;
+                check_not_protected_path(&rp, paths, home, scope)?;
+                if !allowed_rules.iter().any(|ar| same_logical_path(&rp, ar)) {
+                    return Err(InstallError::new(
+                        "INVALID_MANIFEST",
+                        format!(
+                            "Manifest contains out-of-scope rule block path '{}'.",
+                            rr.path
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn find_owned_hook<'a>(
+    manifest: Option<&'a NativeInstallManifest>,
+    path: &Path,
+    flavor: HookFlavor,
+) -> Option<&'a OwnedHookRecord> {
+    manifest?.owned_hooks.iter().find(|rec| {
+        rec.flavor == flavor.as_str() && same_logical_path(Path::new(&rec.config_path), path)
+    })
+}
+
+/// Validates durable manifest ownership of the exact executable destination, scope, content hash,
+/// and binary flavor before permitting replacement or preserving `copied_by_installer` continuity.
+fn manifest_establishes_binary_ownership(
     manifest: &NativeInstallManifest,
     scope: &InstallScope,
     dst: &Path,
@@ -425,7 +765,7 @@ fn manifest_matches_binary_upgrade(
     manifest_matches_scope(manifest, scope)
         && manifest.binary.copied_by_installer
         && manifest.binary.identity == identity.as_str()
-        && same_target_path(Path::new(&manifest.binary.path), dst)
+        && same_exact_destination_path(Path::new(&manifest.binary.path), dst)
         && manifest.binary.sha256 == dst_sha
 }
 
@@ -615,10 +955,14 @@ fn plan_binary(
                 ),
             ));
         }
+        let preserved_copied = existing_manifest.is_some_and(|m| {
+            manifest_establishes_binary_ownership(m, scope, &resolved, &target_sha, identity)
+                && same_exact_destination_path(Path::new(&m.binary.path), &candidate)
+        });
         return Ok(BinaryPlan::UseExisting {
             path: candidate,
             sha256: target_sha,
-            copied_by_installer: false,
+            copied_by_installer: preserved_copied,
         });
     }
 
@@ -665,11 +1009,9 @@ fn plan_binary(
                         ),
                     ));
                 }
-                let preserved_copied = existing_manifest
-                    .filter(|m| {
-                        manifest_matches_scope(m, scope) && m.binary.identity == identity.as_str()
-                    })
-                    .is_some_and(|m| m.binary.copied_by_installer);
+                let preserved_copied = existing_manifest.is_some_and(|m| {
+                    manifest_establishes_binary_ownership(m, scope, &dst, &dst_sha, identity)
+                });
                 return Ok(BinaryPlan::UseExisting {
                     path: dst,
                     sha256: dst_sha,
@@ -677,8 +1019,9 @@ fn plan_binary(
                 });
             }
 
-            let managed_upgrade = existing_manifest
-                .is_some_and(|m| manifest_matches_binary_upgrade(m, scope, &dst, &dst_sha, identity));
+            let managed_upgrade = existing_manifest.is_some_and(|m| {
+                manifest_establishes_binary_ownership(m, scope, &dst, &dst_sha, identity)
+            });
             if !managed_upgrade {
                 return Err(InstallError::new(
                     "UNMANAGED_BINARY_CONFLICT",
@@ -727,26 +1070,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
         .map_err(|msg| InstallError::new("INVALID_MANIFEST", msg))?;
 
     if let Some(ref m) = existing_manifest {
-        if !manifest_matches_scope(m, &scope) {
-            return Err(InstallError::new(
-                "INVALID_MANIFEST",
-                format!(
-                    "Install manifest '{}' scope binding does not match requested scope '{}'.",
-                    manifest_path.display(),
-                    scope.kind_str()
-                ),
-            ));
-        }
-        if m.binary.identity != identity.as_str() {
-            return Err(InstallError::new(
-                "BINARY_IDENTITY_MISMATCH",
-                format!(
-                    "Scope already has an active '{}' installation; uninstall it before installing '{}'.",
-                    m.binary.identity,
-                    identity.as_str()
-                ),
-            ));
-        }
+        validate_manifest_for_scope(m, &manifest_path, &scope, identity, &home, &paths)?;
     }
 
     let legacy_report = detect_legacy_conflicts(&home, &scope);
@@ -793,38 +1117,13 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
                 .collect()
         })
         .unwrap_or_default();
-    let manifest_hook_cmds: Vec<String> = existing_manifest
-        .as_ref()
-        .map(|m| m.owned_hooks.iter().map(|h| h.command.clone()).collect())
-        .unwrap_or_default();
 
     let mut file_actions = Vec::new();
     let mut preserved_owned_files = Vec::new();
     let mut preserved_owned_rule_blocks = Vec::new();
     let mut skipped = Vec::new();
 
-    let skill_bases: Vec<PathBuf> = match &scope {
-        InstallScope::Global => {
-            let mut v = vec![
-                home.join(".agents").join("skills"),
-                home.join(".gemini").join("config").join("skills"),
-                home.join(".config").join("devin").join("skills"),
-                home.join(".claude").join("skills"),
-                home.join(".codex").join("skills"),
-            ];
-            let gem_skills = home.join(".gemini").join("skills");
-            if gem_skills.is_dir() {
-                v.push(gem_skills);
-            }
-            v
-        }
-        InstallScope::Project(proj) => vec![
-            proj.join(".agents").join("skills"),
-            proj.join(".devin").join("skills"),
-            proj.join(".claude").join("skills"),
-            proj.join(".codex").join("skills"),
-        ],
-    };
+    let skill_bases = allowed_skill_bases(&home, &scope, false);
 
     for base in &skill_bases {
         ensure_safe_directory_target(base)?;
@@ -939,22 +1238,24 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
     let mut hook_mutations = Vec::new();
     for (hp, flavor, default_mode) in hook_targets {
         ensure_safe_file_target(&hp)?;
-        let hm = plan_hook_upsert(
-            &hp,
-            flavor,
-            default_mode,
-            &hook_cmd,
-            identity,
-            &manifest_hook_cmds,
-        )
-        .map_err(|msg| {
-            let code = if msg.starts_with("AMBIGUOUS_HOST_CONFIG") {
-                "AMBIGUOUS_HOST_CONFIG"
-            } else {
-                "MALFORMED_HOST_CONFIG"
-            };
-            InstallError::new(code, msg)
-        })?;
+        let owned_hook = find_owned_hook(existing_manifest.as_ref(), &hp, flavor);
+        let hm = plan_hook_upsert(&hp, flavor, default_mode, &hook_cmd, owned_hook).map_err(
+            |msg| {
+                let code = if msg.starts_with("AMBIGUOUS_HOST_CONFIG") {
+                    "AMBIGUOUS_HOST_CONFIG"
+                } else {
+                    "MALFORMED_HOST_CONFIG"
+                };
+                InstallError::new(code, msg)
+            },
+        )?;
+        for sk in &hm.skipped_items {
+            skipped.push(SkippedItem {
+                path: format!("{}#{}", hm.config_path.display(), sk.event_or_group),
+                kind: "hook_event".to_string(),
+                reason: sk.reason.clone(),
+            });
+        }
         hook_mutations.push(hm);
     }
 
@@ -1069,11 +1370,70 @@ fn plan_managed_file(
     Ok(())
 }
 
+enum PendingBackupKind {
+    Adjacent { orig_path: PathBuf },
+    PrivateSubdir { subdir: String, file_name: String, orig_path: PathBuf },
+}
+
+struct PendingBackup {
+    kind: PendingBackupKind,
+    orig_bytes: Vec<u8>,
+}
+
+struct UninstallOutcome {
+    created_backups: Vec<BackupRecord>,
+    manifest_preserved: bool,
+}
+
+fn revalidate_existing_with_sha(
+    path: &Path,
+    expected_sha: &str,
+    context: &str,
+) -> Result<Vec<u8>, InstallError> {
+    ensure_safe_file_target(path)?;
+    let live_bytes = fs::read(path).map_err(|e| {
+        InstallError::new(
+            "BACKUP_FAILED",
+            format!("Failed reading {context} '{}' before backup: {e}", path.display()),
+        )
+    })?;
+    let live_sha = sha256_hex(&live_bytes);
+    if live_sha != expected_sha {
+        return Err(InstallError::new(
+            "BACKUP_FAILED",
+            format!(
+                "Target {context} '{}' changed on disk before mutation (expected {}, found {}).",
+                path.display(),
+                &expected_sha[..12.min(expected_sha.len())],
+                &live_sha[..12.min(live_sha.len())],
+            ),
+        ));
+    }
+    Ok(live_bytes)
+}
+
+fn revalidate_target_absent(path: &Path) -> Result<(), InstallError> {
+    ensure_safe_file_target(path)?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!(
+                "Target '{}' appeared unexpectedly before mutation; refusing overwrite.",
+                path.display()
+            ),
+        )),
+        Err(e) => Err(InstallError::new(
+            "UNSAFE_TARGET_PATH",
+            format!("Failed checking target '{}': {e}", path.display()),
+        )),
+    }
+}
+
 fn create_timestamped_backup(
     orig_path: &Path,
     orig_bytes: &[u8],
     run_stamp: &str,
-    mode: u32,
 ) -> Result<BackupRecord, InstallError> {
     let base_name = orig_path
         .file_name()
@@ -1085,7 +1445,7 @@ fn create_timestamped_backup(
         bak_path = orig_path.with_file_name(format!("{base_name}.jev-bak.{run_stamp}.{seq}"));
         seq += 1;
     }
-    write_atomic_mode(&bak_path, orig_bytes, Some(mode)).map_err(|e| {
+    write_atomic_mode(&bak_path, orig_bytes, Some(0o600)).map_err(|e| {
         InstallError::new(
             "BACKUP_FAILED",
             format!("Failed creating backup '{}': {e}", bak_path.display()),
@@ -1099,40 +1459,108 @@ fn create_timestamped_backup(
     })
 }
 
+fn unique_private_backup_subdir(data_dir: &Path, prefix: &str, run_stamp: &str) -> String {
+    let base = format!("{prefix}-{run_stamp}");
+    let backups_root = data_dir.join("backups");
+    let mut cand = base.clone();
+    let mut seq = 1usize;
+    while backups_root.join(&cand).exists() {
+        cand = format!("{base}-{seq}");
+        seq += 1;
+    }
+    cand
+}
+
+fn write_pending_backups(
+    data_dir: &Path,
+    run_stamp: &str,
+    pending: Vec<PendingBackup>,
+) -> Result<Vec<BackupRecord>, InstallError> {
+    let mut created = Vec::with_capacity(pending.len());
+    for item in pending {
+        let res = match item.kind {
+            PendingBackupKind::Adjacent { orig_path } => {
+                create_timestamped_backup(&orig_path, &item.orig_bytes, run_stamp)
+            }
+            PendingBackupKind::PrivateSubdir {
+                subdir,
+                file_name,
+                orig_path,
+            } => {
+                let bak_path = data_dir.join("backups").join(&subdir).join(&file_name);
+                write_private_atomic(&bak_path, &item.orig_bytes)
+                    .map_err(|e| {
+                        InstallError::new(
+                            "BACKUP_FAILED",
+                            format!("Failed creating private backup '{}': {e}", bak_path.display()),
+                        )
+                    })
+                    .map(|()| BackupRecord {
+                        run_stamp: run_stamp.to_string(),
+                        original_path: orig_path.to_string_lossy().into_owned(),
+                        backup_path: bak_path.to_string_lossy().into_owned(),
+                        sha256: sha256_hex(&item.orig_bytes),
+                    })
+            }
+        };
+        match res {
+            Ok(rec) => created.push(rec),
+            Err(err) => {
+                // Clean up only backups written in this aborted pre-mutation phase.
+                for b in &created {
+                    let bp = Path::new(&b.backup_path);
+                    let _ = fs::remove_file(bp);
+                    if let Some(p) = bp.parent() {
+                        if p.starts_with(data_dir.join("backups")) {
+                            let _ = fs::remove_dir(p);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(created)
+}
+
+fn partial_apply_error(
+    code: &'static str,
+    message: String,
+    completed: &[String],
+    backups: &[BackupRecord],
+    remaining: &[String],
+    manifest_preserved: Option<bool>,
+) -> InstallError {
+    let mut details = json!({
+        "partial_execution": !completed.is_empty(),
+        "completed_mutations": completed,
+        "created_backups": backups.iter().map(|b| json!({
+            "original_path": b.original_path,
+            "backup_path": b.backup_path,
+            "sha256": b.sha256,
+        })).collect::<Vec<_>>(),
+        "remaining_targets": remaining,
+    });
+    if let Some(mp) = manifest_preserved {
+        details["manifest_preserved"] = json!(mp);
+    }
+    InstallError::new(code, message).with_details(details)
+}
+
 fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallError> {
-    let mut created_backups = Vec::new();
+    // Phase A: Revalidate all planned targets & read exact backup payloads BEFORE any mutation.
+    let mut pending_backups = Vec::new();
+    let mut verified_bin_bytes: Option<Vec<u8>> = None;
 
     if let BinaryPlan::Copy {
         src,
         dst,
+        src_sha256,
         replacing_old_sha,
-        ..
     } = &plan.binary_plan
     {
-        if replacing_old_sha.is_some() {
-            if let Ok(old_bytes) = fs::read(dst) {
-                let bak_dir = plan
-                    .data_dir
-                    .join("backups")
-                    .join(format!("bin-{}", plan.run_stamp));
-                let bak_path = bak_dir.join(
-                    dst.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("jev"),
-                );
-                write_atomic_mode(&bak_path, &old_bytes, Some(0o600)).map_err(|e| {
-                    InstallError::new(
-                        "BACKUP_FAILED",
-                        format!("Failed backing up previous binary '{}': {e}", bak_path.display()),
-                    )
-                })?;
-                created_backups.push(BackupRecord {
-                    run_stamp: plan.run_stamp.clone(),
-                    original_path: dst.to_string_lossy().into_owned(),
-                    backup_path: bak_path.to_string_lossy().into_owned(),
-                    sha256: sha256_hex(&old_bytes),
-                });
-            }
+        if let Some(parent) = dst.parent() {
+            ensure_safe_directory_target(parent)?;
         }
         let bin_bytes = fs::read(src).map_err(|e| {
             InstallError::new(
@@ -1140,12 +1568,155 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
                 format!("Failed reading source binary '{}': {e}", src.display()),
             )
         })?;
-        write_atomic_mode(dst, &bin_bytes, Some(0o755)).map_err(|e| {
-            InstallError::new(
+        if sha256_hex(&bin_bytes) != *src_sha256 {
+            return Err(InstallError::new(
+                "WRITE_FAILED",
+                format!("Source executable '{}' changed on disk before install apply.", src.display()),
+            ));
+        }
+        verified_bin_bytes = Some(bin_bytes);
+
+        match replacing_old_sha {
+            Some(old_sha) => {
+                let old_bytes = revalidate_existing_with_sha(dst, old_sha, "existing binary")?;
+                let subdir = unique_private_backup_subdir(&plan.data_dir, "bin", &plan.run_stamp);
+                let fname = dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("jev")
+                    .to_string();
+                pending_backups.push(PendingBackup {
+                    kind: PendingBackupKind::PrivateSubdir {
+                        subdir,
+                        file_name: fname,
+                        orig_path: dst.clone(),
+                    },
+                    orig_bytes: old_bytes,
+                });
+            }
+            None => revalidate_target_absent(dst)?,
+        }
+    }
+
+    for act in &plan.file_actions {
+        if let FileWriteAction::Write {
+            path,
+            original_bytes,
+            ..
+        } = act
+        {
+            match original_bytes {
+                Some(orig) => {
+                    let expected_sha = sha256_hex(orig);
+                    let live = revalidate_existing_with_sha(path, &expected_sha, "managed file")?;
+                    pending_backups.push(PendingBackup {
+                        kind: PendingBackupKind::Adjacent {
+                            orig_path: path.clone(),
+                        },
+                        orig_bytes: live,
+                    });
+                }
+                None => revalidate_target_absent(path)?,
+            }
+        }
+    }
+
+    for rm in &plan.rule_mutations {
+        if let RuleBlockPlan::Write {
+            path,
+            original_bytes,
+            new_bytes: Some(_),
+            ..
+        } = rm
+        {
+            match original_bytes {
+                Some(orig) => {
+                    let expected_sha = sha256_hex(orig);
+                    let live = revalidate_existing_with_sha(path, &expected_sha, "rule file")?;
+                    pending_backups.push(PendingBackup {
+                        kind: PendingBackupKind::Adjacent {
+                            orig_path: path.clone(),
+                        },
+                        orig_bytes: live,
+                    });
+                }
+                None => revalidate_target_absent(path)?,
+            }
+        }
+    }
+
+    for hm in &plan.hook_mutations {
+        if hm.new_bytes.is_some() {
+            match &hm.original_bytes {
+                Some(orig) => {
+                    let expected_sha = sha256_hex(orig);
+                    let live =
+                        revalidate_existing_with_sha(&hm.config_path, &expected_sha, "hook config")?;
+                    pending_backups.push(PendingBackup {
+                        kind: PendingBackupKind::Adjacent {
+                            orig_path: hm.config_path.clone(),
+                        },
+                        orig_bytes: live,
+                    });
+                }
+                None => revalidate_target_absent(&hm.config_path)?,
+            }
+        }
+    }
+
+    // Phase B: Create ALL required backups BEFORE the first installation mutation.
+    let created_backups = write_pending_backups(&plan.data_dir, &plan.run_stamp, pending_backups)?;
+
+    // Build remaining target description list for honest partial-execution reporting.
+    let mut planned_writes: Vec<String> = Vec::new();
+    if let BinaryPlan::Copy { dst, .. } = &plan.binary_plan {
+        planned_writes.push(dst.to_string_lossy().into_owned());
+    }
+    for act in &plan.file_actions {
+        if let FileWriteAction::Write { path, .. } = act {
+            planned_writes.push(path.to_string_lossy().into_owned());
+        }
+    }
+    for rm in &plan.rule_mutations {
+        if let RuleBlockPlan::Write {
+            path,
+            new_bytes: Some(_),
+            ..
+        } = rm
+        {
+            planned_writes.push(path.to_string_lossy().into_owned());
+        }
+    }
+    for hm in &plan.hook_mutations {
+        if hm.new_bytes.is_some() {
+            planned_writes.push(hm.config_path.to_string_lossy().into_owned());
+        }
+    }
+    planned_writes.push(plan.manifest_path.to_string_lossy().into_owned());
+
+    let mut completed = Vec::new();
+    let remaining_after = |done: &Vec<String>| -> Vec<String> {
+        planned_writes
+            .iter()
+            .filter(|t| !done.contains(t))
+            .cloned()
+            .collect()
+    };
+
+    // Phase C: Apply all mutations sequentially.
+    if let BinaryPlan::Copy { dst, .. } = &plan.binary_plan {
+        let bin_bytes = verified_bin_bytes.as_deref().unwrap_or(&[]);
+        if let Err(e) = write_atomic_mode(dst, bin_bytes, Some(0o755)) {
+            return Err(partial_apply_error(
                 "WRITE_FAILED",
                 format!("Failed placing binary '{}': {e}", dst.display()),
-            )
-        })?;
+                &completed,
+                &created_backups,
+                &remaining_after(&completed),
+                None,
+            ));
+        }
+        completed.push(dst.to_string_lossy().into_owned());
     }
 
     let mut owned_files = plan.preserved_owned_files.clone();
@@ -1161,26 +1732,22 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
             FileWriteAction::Write {
                 path,
                 kind,
-                original_bytes,
                 new_bytes,
                 sha256,
                 mode,
                 ..
             } => {
-                if let Some(ref orig) = original_bytes {
-                    created_backups.push(create_timestamped_backup(
-                        path,
-                        orig,
-                        &plan.run_stamp,
-                        *mode,
-                    )?);
-                }
-                write_atomic_mode(path, new_bytes, Some(*mode)).map_err(|e| {
-                    InstallError::new(
+                if let Err(e) = write_atomic_mode(path, new_bytes, Some(*mode)) {
+                    return Err(partial_apply_error(
                         "WRITE_FAILED",
                         format!("Failed writing '{}': {e}", path.display()),
-                    )
-                })?;
+                        &completed,
+                        &created_backups,
+                        &remaining_after(&completed),
+                        None,
+                    ));
+                }
+                completed.push(path.to_string_lossy().into_owned());
                 owned_files.push(OwnedFileRecord {
                     path: path.to_string_lossy().into_owned(),
                     sha256: sha256.clone(),
@@ -1194,7 +1761,6 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
     for rm in &plan.rule_mutations {
         if let RuleBlockPlan::Write {
             path,
-            original_bytes,
             new_bytes,
             mode,
             block_sha256,
@@ -1202,20 +1768,17 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         } = rm
         {
             if let Some(ref bytes) = new_bytes {
-                if let Some(ref orig) = original_bytes {
-                    created_backups.push(create_timestamped_backup(
-                        path,
-                        orig,
-                        &plan.run_stamp,
-                        *mode,
-                    )?);
-                }
-                write_atomic_mode(path, bytes, Some(*mode)).map_err(|e| {
-                    InstallError::new(
+                if let Err(e) = write_atomic_mode(path, bytes, Some(*mode)) {
+                    return Err(partial_apply_error(
                         "WRITE_FAILED",
                         format!("Failed updating rule file '{}': {e}", path.display()),
-                    )
-                })?;
+                        &completed,
+                        &created_backups,
+                        &remaining_after(&completed),
+                        None,
+                    ));
+                }
+                completed.push(path.to_string_lossy().into_owned());
             }
             owned_rule_blocks.push(OwnedRuleBlockRecord {
                 path: path.to_string_lossy().into_owned(),
@@ -1227,22 +1790,24 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
     let mut owned_hooks = Vec::new();
     for hm in &plan.hook_mutations {
         if let Some(ref bytes) = hm.new_bytes {
-            if let Some(ref orig) = hm.original_bytes {
-                created_backups.push(create_timestamped_backup(
-                    &hm.config_path,
-                    orig,
-                    &plan.run_stamp,
-                    hm.mode,
-                )?);
-            }
-            write_atomic_mode(&hm.config_path, bytes, Some(hm.mode)).map_err(|e| {
-                InstallError::new(
+            if let Err(e) = write_atomic_mode(&hm.config_path, bytes, Some(hm.mode)) {
+                return Err(partial_apply_error(
                     "WRITE_FAILED",
-                    format!("Failed updating hook config '{}': {e}", hm.config_path.display()),
-                )
-            })?;
+                    format!(
+                        "Failed updating hook config '{}': {e}",
+                        hm.config_path.display()
+                    ),
+                    &completed,
+                    &created_backups,
+                    &remaining_after(&completed),
+                    None,
+                ));
+            }
+            completed.push(hm.config_path.to_string_lossy().into_owned());
         }
-        owned_hooks.push(hm.record.clone());
+        if let Some(ref rec) = hm.record {
+            owned_hooks.push(rec.clone());
+        }
     }
 
     let mut all_backups = plan.prior_backups.clone();
@@ -1269,8 +1834,16 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         owned_rule_blocks,
         backups: all_backups,
     };
-    save_manifest(&plan.manifest_path, &manifest)
-        .map_err(|msg| InstallError::new("WRITE_FAILED", msg))?;
+    if let Err(msg) = save_manifest(&plan.manifest_path, &manifest) {
+        return Err(partial_apply_error(
+            "WRITE_FAILED",
+            msg,
+            &completed,
+            &created_backups,
+            &remaining_after(&completed),
+            None,
+        ));
+    }
 
     Ok(created_backups)
 }
@@ -1289,27 +1862,26 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
             scope,
             identity,
             manifest_path,
+            data_dir: paths.data_dir,
             run_stamp: format!("{}", now_unix_secs() as u64),
             manifest_present: false,
+            prior_manifest: None,
             remove_files: Vec::new(),
             prune_dirs: Vec::new(),
             hook_mutations: Vec::new(),
             rule_mutations: Vec::new(),
+            preserved_files: Vec::new(),
+            preserved_hooks: Vec::new(),
+            preserved_rule_blocks: Vec::new(),
             skipped: Vec::new(),
         });
     };
 
-    if manifest.binary.identity != identity.as_str() {
-        return Err(InstallError::new(
-            "BINARY_IDENTITY_MISMATCH",
-            format!(
-                "Installed manifest belongs to '{}'; run `{} uninstall` to remove it.",
-                manifest.binary.identity, manifest.binary.identity
-            ),
-        ));
-    }
+    validate_manifest_for_scope(&manifest, &manifest_path, &scope, identity, &home, &paths)?;
 
+    let allowed_prune = allowed_prune_dirs(&home, &scope);
     let mut remove_files = Vec::new();
+    let mut preserved_files = Vec::new();
     let mut skipped = Vec::new();
     let mut candidate_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -1320,12 +1892,13 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
         }
         match fs::symlink_metadata(&p) {
             Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_file() {
+                if validate_existing_file_security(&p, &md).is_err() {
                     skipped.push(SkippedItem {
                         path: rec.path.clone(),
                         kind: rec.kind.clone(),
                         reason: "unsafe_non_regular_preserved".to_string(),
                     });
+                    preserved_files.push(rec.clone());
                     continue;
                 }
                 let bytes = fs::read(&p).map_err(|e| {
@@ -1340,14 +1913,23 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
                         kind: rec.kind.clone(),
                         reason: "modified_managed_preserved".to_string(),
                     });
+                    preserved_files.push(rec.clone());
                     continue;
                 }
-                remove_files.push(p.clone());
+                remove_files.push(RemoveFileTarget {
+                    path: p.clone(),
+                    expected_sha256: rec.sha256.clone(),
+                    kind: rec.kind.clone(),
+                });
                 if let Some(par) = p.parent() {
-                    candidate_dirs.insert(par.to_path_buf());
+                    if allowed_prune.iter().any(|ap| same_logical_path(par, ap)) {
+                        candidate_dirs.insert(par.to_path_buf());
+                    }
                     if matches!(rec.kind.as_str(), "skill_file" | "marker") {
                         if let Some(grand) = par.parent() {
-                            candidate_dirs.insert(grand.to_path_buf());
+                            if allowed_prune.iter().any(|ap| same_logical_path(grand, ap)) {
+                                candidate_dirs.insert(grand.to_path_buf());
+                            }
                         }
                     }
                 }
@@ -1366,12 +1948,8 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
     prune_dirs.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
 
     let mut rule_mutations = Vec::new();
+    let mut preserved_rule_blocks = Vec::new();
     if scope == InstallScope::Global {
-        let rule_map: HashMap<String, String> = manifest
-            .owned_rule_blocks
-            .iter()
-            .map(|r| (r.path.clone(), r.block_sha256.clone()))
-            .collect();
         let mut all_rule_paths = global_rule_targets(&home);
         for extra in global_rule_uninstall_extra_targets(&home) {
             if !all_rule_paths.contains(&extra) {
@@ -1380,8 +1958,12 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
         }
         for rf in all_rule_paths {
             ensure_safe_file_target(&rf)?;
-            let key = rf.to_string_lossy().into_owned();
-            if let Some(rplan) = plan_rule_block_remove(&rf, rule_map.get(&key).map(|s| s.as_str()))
+            let matched_rule_sha = manifest
+                .owned_rule_blocks
+                .iter()
+                .find(|r| same_logical_path(Path::new(&r.path), &rf))
+                .map(|r| r.block_sha256.as_str());
+            if let Some(rplan) = plan_rule_block_remove(&rf, matched_rule_sha)
                 .map_err(|msg| InstallError::new("AMBIGUOUS_HOST_CONFIG", msg))?
             {
                 if let RuleBlockPlan::Skip { ref path, ref reason } = rplan {
@@ -1390,25 +1972,28 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
                         kind: "rule_block".to_string(),
                         reason: reason.clone(),
                     });
+                    if let Some(prev_sha) = matched_rule_sha {
+                        preserved_rule_blocks.push(OwnedRuleBlockRecord {
+                            path: path.to_string_lossy().into_owned(),
+                            block_sha256: prev_sha.to_string(),
+                        });
+                    }
                 }
                 rule_mutations.push(rplan);
             }
         }
     }
 
-    let manifest_cmds: Vec<String> = manifest
-        .owned_hooks
-        .iter()
-        .map(|h| h.command.clone())
-        .collect();
     let hook_targets = match &scope {
         InstallScope::Global => global_hook_targets(&home),
         InstallScope::Project(proj) => project_hook_targets(proj),
     };
     let mut hook_mutations = Vec::new();
+    let mut preserved_hooks = Vec::new();
     for (hp, flavor, _) in hook_targets {
         ensure_safe_file_target(&hp)?;
-        if let Some(hm) = plan_hook_remove(&hp, flavor, identity, &manifest_cmds).map_err(|msg| {
+        let owned_hook = find_owned_hook(Some(&manifest), &hp, flavor);
+        if let Some(hm) = plan_hook_remove(&hp, flavor, owned_hook).map_err(|msg| {
             let code = if msg.starts_with("AMBIGUOUS_HOST_CONFIG") {
                 "AMBIGUOUS_HOST_CONFIG"
             } else {
@@ -1416,6 +2001,16 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
             };
             InstallError::new(code, msg)
         })? {
+            for sk in &hm.skipped_items {
+                skipped.push(SkippedItem {
+                    path: format!("{}#{}", hm.config_path.display(), sk.event_or_group),
+                    kind: "hook_event".to_string(),
+                    reason: sk.reason.clone(),
+                });
+            }
+            if let Some(ref rem) = hm.record {
+                preserved_hooks.push(rem.clone());
+            }
             hook_mutations.push(hm);
         }
     }
@@ -1424,31 +2019,181 @@ fn build_uninstall_plan(args: &UninstallArgs) -> Result<UninstallPlan, InstallEr
         scope,
         identity,
         manifest_path,
+        data_dir: paths.data_dir,
         run_stamp: format!("{}", now_unix_secs() as u64),
         manifest_present: true,
+        prior_manifest: Some(manifest),
         remove_files,
         prune_dirs,
         hook_mutations,
         rule_mutations,
+        preserved_files,
+        preserved_hooks,
+        preserved_rule_blocks,
         skipped,
     })
 }
 
-fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<Vec<BackupRecord>, InstallError> {
+fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<UninstallOutcome, InstallError> {
     if !plan.manifest_present {
-        return Ok(Vec::new());
+        return Ok(UninstallOutcome {
+            created_backups: Vec::new(),
+            manifest_preserved: false,
+        });
     }
 
-    let mut created_backups = Vec::new();
+    // Phase A: Revalidate ALL affected targets & read originals BEFORE first removal or mutation.
+    let mut pending_backups = Vec::new();
+    if !plan.remove_files.is_empty() {
+        let subdir = unique_private_backup_subdir(&plan.data_dir, "uninstall", &plan.run_stamp);
+        for (idx, rf) in plan.remove_files.iter().enumerate() {
+            let live = revalidate_existing_with_sha(&rf.path, &rf.expected_sha256, "owned file")?;
+            let base = rf
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            pending_backups.push(PendingBackup {
+                kind: PendingBackupKind::PrivateSubdir {
+                    subdir: subdir.clone(),
+                    file_name: format!("{idx:03}_{base}"),
+                    orig_path: rf.path.clone(),
+                },
+                orig_bytes: live,
+            });
+        }
+    }
 
-    for f in &plan.remove_files {
-        if f.exists() {
-            fs::remove_file(f).map_err(|e| {
-                InstallError::new(
-                    "UNINSTALL_FAILED",
-                    format!("Failed removing '{}': {e}", f.display()),
-                )
-            })?;
+    for rm in &plan.rule_mutations {
+        if let RuleBlockPlan::Write {
+            path,
+            original_bytes,
+            new_bytes,
+            delete_if_empty,
+            ..
+        } = rm
+        {
+            if *delete_if_empty || new_bytes.is_some() {
+                let Some(orig) = original_bytes else {
+                    return Err(InstallError::new(
+                        "BACKUP_FAILED",
+                        format!("Missing original rule bytes for '{}'.", path.display()),
+                    ));
+                };
+                let expected_sha = sha256_hex(orig);
+                let live = revalidate_existing_with_sha(path, &expected_sha, "rule file")?;
+                pending_backups.push(PendingBackup {
+                    kind: PendingBackupKind::Adjacent {
+                        orig_path: path.clone(),
+                    },
+                    orig_bytes: live,
+                });
+            }
+        }
+    }
+
+    for hm in &plan.hook_mutations {
+        if hm.delete_if_empty || hm.new_bytes.is_some() {
+            let Some(ref orig) = hm.original_bytes else {
+                return Err(InstallError::new(
+                    "BACKUP_FAILED",
+                    format!(
+                        "Missing original hook config bytes for '{}'.",
+                        hm.config_path.display()
+                    ),
+                ));
+            };
+            let expected_sha = sha256_hex(orig);
+            let live =
+                revalidate_existing_with_sha(&hm.config_path, &expected_sha, "hook config")?;
+            pending_backups.push(PendingBackup {
+                kind: PendingBackupKind::Adjacent {
+                    orig_path: hm.config_path.clone(),
+                },
+                orig_bytes: live,
+            });
+        }
+    }
+
+    // Phase B: Complete ALL backups before first deletion or mutation.
+    let created_backups = write_pending_backups(&plan.data_dir, &plan.run_stamp, pending_backups)?;
+
+    // Build remaining list for honest partial-execution reporting.
+    let mut planned_ops: Vec<String> = plan
+        .remove_files
+        .iter()
+        .map(|rf| rf.path.to_string_lossy().into_owned())
+        .collect();
+    for rm in &plan.rule_mutations {
+        if let RuleBlockPlan::Write {
+            path,
+            new_bytes,
+            delete_if_empty,
+            ..
+        } = rm
+        {
+            if *delete_if_empty || new_bytes.is_some() {
+                planned_ops.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for hm in &plan.hook_mutations {
+        if hm.delete_if_empty || hm.new_bytes.is_some() {
+            planned_ops.push(hm.config_path.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut completed = Vec::new();
+    let preserve_manifest_with_backups = |remaining_file_recs: Vec<OwnedFileRecord>| {
+        if let Some(ref prior) = plan.prior_manifest {
+            let mut all_backups = prior.backups.clone();
+            all_backups.extend(created_backups.clone());
+            let mut updated = prior.clone();
+            updated.owned_files = remaining_file_recs;
+            updated.owned_hooks = plan.preserved_hooks.clone();
+            updated.owned_rule_blocks = plan.preserved_rule_blocks.clone();
+            updated.backups = all_backups;
+            let _ = save_manifest(&plan.manifest_path, &updated);
+        }
+    };
+    let on_partial_err = |msg: String, done: &Vec<String>, next_idx: usize| -> InstallError {
+        let mut remaining_files = plan.preserved_files.clone();
+        for rf in plan.remove_files.iter().skip(next_idx) {
+            if rf.path.exists() {
+                remaining_files.push(OwnedFileRecord {
+                    path: rf.path.to_string_lossy().into_owned(),
+                    sha256: rf.expected_sha256.clone(),
+                    kind: rf.kind.clone(),
+                });
+            }
+        }
+        preserve_manifest_with_backups(remaining_files);
+        let remaining: Vec<String> = planned_ops
+            .iter()
+            .filter(|t| !done.contains(t))
+            .cloned()
+            .collect();
+        partial_apply_error(
+            "UNINSTALL_FAILED",
+            msg,
+            done,
+            &created_backups,
+            &remaining,
+            Some(true),
+        )
+    };
+
+    // Phase C: Perform removals, restricted directory prunes, and host cleanups.
+    for (idx, rf) in plan.remove_files.iter().enumerate() {
+        if rf.path.exists() {
+            if let Err(e) = fs::remove_file(&rf.path) {
+                return Err(on_partial_err(
+                    format!("Failed removing '{}': {e}", rf.path.display()),
+                    &completed,
+                    idx,
+                ));
+            }
+            completed.push(rf.path.to_string_lossy().into_owned());
         }
     }
     for d in &plan.prune_dirs {
@@ -1461,88 +2206,103 @@ fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<Vec<BackupRecord>, Insta
     for rm in &plan.rule_mutations {
         if let RuleBlockPlan::Write {
             path,
-            original_bytes,
             new_bytes,
             delete_if_empty,
             mode,
             ..
         } = rm
         {
-            if let Some(ref orig) = original_bytes {
-                created_backups.push(create_timestamped_backup(
-                    path,
-                    orig,
-                    &plan.run_stamp,
-                    *mode,
-                )?);
-            }
             if *delete_if_empty {
                 if path.is_file() {
-                    fs::remove_file(path).map_err(|e| {
-                        InstallError::new(
-                            "UNINSTALL_FAILED",
+                    if let Err(e) = fs::remove_file(path) {
+                        return Err(on_partial_err(
                             format!("Failed removing empty rule file '{}': {e}", path.display()),
-                        )
-                    })?;
+                            &completed,
+                            plan.remove_files.len(),
+                        ));
+                    }
+                    completed.push(path.to_string_lossy().into_owned());
                 }
             } else if let Some(ref bytes) = new_bytes {
-                write_atomic_mode(path, bytes, Some(*mode)).map_err(|e| {
-                    InstallError::new(
-                        "UNINSTALL_FAILED",
+                if let Err(e) = write_atomic_mode(path, bytes, Some(*mode)) {
+                    return Err(on_partial_err(
                         format!("Failed cleaning rule file '{}': {e}", path.display()),
-                    )
-                })?;
+                        &completed,
+                        plan.remove_files.len(),
+                    ));
+                }
+                completed.push(path.to_string_lossy().into_owned());
             }
         }
     }
 
     for hm in &plan.hook_mutations {
-        if let Some(ref orig) = hm.original_bytes {
-            created_backups.push(create_timestamped_backup(
-                &hm.config_path,
-                orig,
-                &plan.run_stamp,
-                hm.mode,
-            )?);
-        }
         if hm.delete_if_empty {
             if hm.config_path.is_file() {
-                fs::remove_file(&hm.config_path).map_err(|e| {
-                    InstallError::new(
-                        "UNINSTALL_FAILED",
+                if let Err(e) = fs::remove_file(&hm.config_path) {
+                    return Err(on_partial_err(
                         format!(
                             "Failed removing empty hook file '{}': {e}",
                             hm.config_path.display()
                         ),
-                    )
-                })?;
+                        &completed,
+                        plan.remove_files.len(),
+                    ));
+                }
+                completed.push(hm.config_path.to_string_lossy().into_owned());
             }
         } else if let Some(ref bytes) = hm.new_bytes {
-            write_atomic_mode(&hm.config_path, bytes, Some(hm.mode)).map_err(|e| {
-                InstallError::new(
-                    "UNINSTALL_FAILED",
+            if let Err(e) = write_atomic_mode(&hm.config_path, bytes, Some(hm.mode)) {
+                return Err(on_partial_err(
                     format!(
                         "Failed cleaning hook file '{}': {e}",
                         hm.config_path.display()
                     ),
-                )
-            })?;
+                    &completed,
+                    plan.remove_files.len(),
+                ));
+            }
+            completed.push(hm.config_path.to_string_lossy().into_owned());
         }
     }
 
-    if plan.manifest_path.is_file() {
-        fs::remove_file(&plan.manifest_path).map_err(|e| {
-            InstallError::new(
-                "UNINSTALL_FAILED",
-                format!(
-                    "Failed removing install manifest '{}': {e}",
-                    plan.manifest_path.display()
-                ),
-            )
-        })?;
-    }
+    let has_unresolved = !plan.preserved_files.is_empty()
+        || !plan.preserved_hooks.is_empty()
+        || !plan.preserved_rule_blocks.is_empty();
+    let manifest_preserved = if has_unresolved {
+        if let Some(ref prior) = plan.prior_manifest {
+            let mut all_backups = prior.backups.clone();
+            all_backups.extend(created_backups.clone());
+            let mut updated = prior.clone();
+            updated.owned_files = plan.preserved_files.clone();
+            updated.owned_hooks = plan.preserved_hooks.clone();
+            updated.owned_rule_blocks = plan.preserved_rule_blocks.clone();
+            updated.backups = all_backups;
+            save_manifest(&plan.manifest_path, &updated).map_err(|msg| {
+                on_partial_err(msg, &completed, plan.remove_files.len())
+            })?;
+        }
+        true
+    } else {
+        if plan.manifest_path.is_file() {
+            fs::remove_file(&plan.manifest_path).map_err(|e| {
+                on_partial_err(
+                    format!(
+                        "Failed removing install manifest '{}': {e}",
+                        plan.manifest_path.display()
+                    ),
+                    &completed,
+                    plan.remove_files.len(),
+                )
+            })?;
+        }
+        false
+    };
 
-    Ok(created_backups)
+    Ok(UninstallOutcome {
+        created_backups,
+        manifest_preserved,
+    })
 }
 
 fn print_install_report(
@@ -1660,24 +2420,31 @@ fn print_install_report(
 fn print_uninstall_report(
     plan: &UninstallPlan,
     backups: &[BackupRecord],
+    manifest_preserved: bool,
     dry_run: bool,
     as_json: bool,
 ) {
     let removed: Vec<String> = plan
         .remove_files
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|rf| rf.path.to_string_lossy().into_owned())
         .collect();
     let hooks_cleaned: Vec<String> = plan
         .hook_mutations
         .iter()
+        .filter(|h| h.delete_if_empty || h.new_bytes.is_some())
         .map(|h| h.config_path.to_string_lossy().into_owned())
         .collect();
     let rules_cleaned: Vec<String> = plan
         .rule_mutations
         .iter()
         .filter_map(|r| match r {
-            RuleBlockPlan::Write { path, .. } => Some(path.to_string_lossy().into_owned()),
+            RuleBlockPlan::Write {
+                path,
+                new_bytes,
+                delete_if_empty,
+                ..
+            } if *delete_if_empty || new_bytes.is_some() => Some(path.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
@@ -1690,6 +2457,7 @@ fn print_uninstall_report(
             "project_root": plan.scope.project_root(),
             "binary_identity": plan.identity.as_str(),
             "manifest_present": plan.manifest_present,
+            "manifest_preserved": manifest_preserved,
             "removed_files": removed,
             "hooks_cleaned": hooks_cleaned,
             "rules_cleaned": rules_cleaned,
@@ -1710,10 +2478,11 @@ fn print_uninstall_report(
 
     let prefix = if dry_run { "[dry-run] " } else { "" };
     println!(
-        "{prefix}UNINSTALL_OK | scope={} | identity={} | manifest_present={}",
+        "{prefix}UNINSTALL_OK | scope={} | identity={} | manifest_present={} | manifest_preserved={}",
         plan.scope.kind_str(),
         plan.identity.as_str(),
-        plan.manifest_present
+        plan.manifest_present,
+        manifest_preserved
     );
     println!(
         "{prefix}removed_files={} hooks_cleaned={} rules_cleaned={} skipped={}",
@@ -1749,26 +2518,41 @@ fn emit_install_err(as_json: bool, err: InstallError) {
 #[cfg(test)]
 mod tests {
     use super::assets::quote_cli_arg;
-    use super::hosts::{is_our_native_hook_cmd, HookFlavor};
+    use super::hosts::{is_manifest_owned_hook_entry, HookFlavor};
     use super::*;
 
     #[test]
-    fn quote_and_hook_matcher_handle_spaces_and_quotes_idempotently() {
+    fn quote_and_hook_matcher_bind_exact_manifest_entry_without_basename_inference() {
         let p = Path::new("/tmp/proj with spaces/bin/jev");
         let q = quote_cli_arg(p).unwrap();
         assert!(!q.contains("\"\""));
         let cmd = format!("{q} hook");
-        assert!(is_our_native_hook_cmd(&cmd, BinaryIdentity::Jev, &[]));
-        assert!(!is_our_native_hook_cmd(&cmd, BinaryIdentity::JevOffline, &[]));
-        assert!(!is_our_native_hook_cmd(
-            "python3 /tmp/my_anchor.py",
-            BinaryIdentity::Jev,
-            &[]
+        let entry = json!({"type": "command", "command": cmd, "timeout": 5});
+
+        // Without manifest ownership, even exact command or `jev`/`jev-offline` basename is NOT owned
+        assert!(!is_manifest_owned_hook_entry(&entry, None, "PostToolUse"));
+
+        let rec = OwnedHookRecord {
+            config_path: "/tmp/proj/.claude/settings.local.json".to_string(),
+            flavor: "claude".to_string(),
+            command: cmd.clone(),
+            events: vec!["SessionStart".to_string(), "PostToolUse".to_string()],
+        };
+        assert!(is_manifest_owned_hook_entry(&entry, Some(&rec), "PostToolUse"));
+        assert!(!is_manifest_owned_hook_entry(&entry, Some(&rec), "PreCompact"));
+
+        let same_basename = json!({"type": "command", "command": "/custom/bin/jev hook", "timeout": 5});
+        assert!(!is_manifest_owned_hook_entry(
+            &same_basename,
+            Some(&rec),
+            "PostToolUse"
         ));
-        assert!(!is_our_native_hook_cmd(
-            "python3 /tmp/jev/scripts/anchor.py hook",
-            BinaryIdentity::Jev,
-            &[]
+
+        let modified_timeout = json!({"type": "command", "command": cmd, "timeout": 30});
+        assert!(!is_manifest_owned_hook_entry(
+            &modified_timeout,
+            Some(&rec),
+            "PostToolUse"
         ));
 
         #[cfg(unix)]
@@ -1777,7 +2561,14 @@ mod tests {
             let qq = quote_cli_arg(pq).unwrap();
             assert!(!qq.contains("\"\""));
             let cmd2 = format!("{qq} hook");
-            assert!(is_our_native_hook_cmd(&cmd2, BinaryIdentity::Jev, &[]));
+            let rec2 = OwnedHookRecord {
+                config_path: "/tmp/proj/.claude/settings.local.json".to_string(),
+                flavor: "claude".to_string(),
+                command: cmd2.clone(),
+                events: vec!["SessionStart".to_string()],
+            };
+            let e2 = json!({"type": "command", "command": cmd2, "timeout": 5});
+            assert!(is_manifest_owned_hook_entry(&e2, Some(&rec2), "SessionStart"));
         }
     }
 
@@ -1931,7 +2722,7 @@ mod tests {
         };
 
         let global_m = make_manifest(&InstallScope::Global, id.as_str(), &dst, &old_sha, true);
-        assert!(manifest_matches_binary_upgrade(
+        assert!(manifest_establishes_binary_ownership(
             &global_m,
             &InstallScope::Global,
             &dst,
@@ -1941,7 +2732,7 @@ mod tests {
 
         // Canonical vs /var alias path matches same target
         let dst_canon = fs::canonicalize(&dst).unwrap();
-        assert!(manifest_matches_binary_upgrade(
+        assert!(manifest_establishes_binary_ownership(
             &global_m,
             &InstallScope::Global,
             &dst_canon,
@@ -1949,8 +2740,27 @@ mod tests {
             id
         ));
 
+        // Symlinked duplicate destination or separate identical binary must not receive transferred ownership
+        let other_bin_dir = tmp.path().join("other_bin_dir");
+        fs::create_dir_all(&other_bin_dir).unwrap();
+        let copy_dst = other_bin_dir.join(id.exe_filename());
+        fs::write(&copy_dst, b"old-binary-bytes").unwrap();
+        assert!(!manifest_establishes_binary_ownership(
+            &global_m,
+            &InstallScope::Global,
+            &copy_dst,
+            &old_sha,
+            id
+        ));
+        #[cfg(unix)]
+        {
+            let link_dst = other_bin_dir.join(format!("{}_link", id.exe_filename()));
+            std::os::unix::fs::symlink(&dst, &link_dst).unwrap();
+            assert!(!same_exact_destination_path(&dst, &link_dst));
+        }
+
         // Wrong scope rejected
-        assert!(!manifest_matches_binary_upgrade(
+        assert!(!manifest_establishes_binary_ownership(
             &global_m,
             &InstallScope::Project(proj_a.clone()),
             &dst,
@@ -1966,7 +2776,7 @@ mod tests {
             &old_sha,
             true,
         );
-        assert!(!manifest_matches_binary_upgrade(
+        assert!(!manifest_establishes_binary_ownership(
             &proj_a_m,
             &InstallScope::Project(proj_b.clone()),
             &dst,
@@ -1976,7 +2786,7 @@ mod tests {
 
         // Copied_by_installer=false (--no-copy-bin) must not grant overwrite permission
         let nocopy_m = make_manifest(&InstallScope::Global, id.as_str(), &dst, &old_sha, false);
-        assert!(!manifest_matches_binary_upgrade(
+        assert!(!manifest_establishes_binary_ownership(
             &nocopy_m,
             &InstallScope::Global,
             &dst,
@@ -1985,7 +2795,7 @@ mod tests {
         ));
 
         // Hash mismatch rejected
-        assert!(!manifest_matches_binary_upgrade(
+        assert!(!manifest_establishes_binary_ownership(
             &global_m,
             &InstallScope::Global,
             &dst,
@@ -1995,7 +2805,7 @@ mod tests {
 
         // Path mismatch rejected
         let other_dst = bin_dir.join("other_bin");
-        assert!(!manifest_matches_binary_upgrade(
+        assert!(!manifest_establishes_binary_ownership(
             &global_m,
             &InstallScope::Global,
             &other_dst,
@@ -2005,7 +2815,7 @@ mod tests {
 
         // Flavor mismatch rejected and flagged by cross-flavor scanner
         let cross_m = make_manifest(&InstallScope::Global, other, &dst, &old_sha, true);
-        assert!(!manifest_matches_binary_upgrade(
+        assert!(!manifest_establishes_binary_ownership(
             &cross_m,
             &InstallScope::Global,
             &dst,
@@ -2024,6 +2834,27 @@ mod tests {
                 id
             ),
             Some(other.to_string())
+        );
+
+        // Scope/path authority rejects traversal, relative, out-of-scope, and protected paths
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let mut rpaths = ResolvedPaths::resolve(Some(&proj_a));
+        rpaths.config_dir = tmp.path().join("cfg");
+        rpaths.data_dir = data_dir.clone();
+        rpaths.cache_dir = tmp.path().join("cache");
+        let valid_scope = InstallScope::Project(fs::canonicalize(&proj_a).unwrap());
+        let mut bad_m = make_manifest(&valid_scope, id.as_str(), &dst, &old_sha, true);
+        bad_m.owned_files.push(OwnedFileRecord {
+            path: home.join("unrelated/outside.txt").to_string_lossy().into_owned(),
+            sha256: old_sha.clone(),
+            kind: "skill_file".to_string(),
+        });
+        assert_eq!(
+            validate_manifest_for_scope(&bad_m, &cross_path, &valid_scope, id, &home, &rpaths)
+                .unwrap_err()
+                .code,
+            "INVALID_MANIFEST"
         );
     }
 }

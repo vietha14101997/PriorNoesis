@@ -1148,3 +1148,416 @@ fn p4_binary_identity_hash_and_manifest_trust_controls() {
     assert_eq!(cf_p_err["error_code"], "BINARY_IDENTITY_MISMATCH");
     assert_eq!(fs::read(&bin3).unwrap(), cross_bytes);
 }
+
+#[test]
+fn p4_safety_manifest_scope_authority_and_binary_continuity() {
+    // 1. Out-of-scope, protected-path, traversal, and wrong-scope manifest records refused with 0 mutations
+    let env = TestEnv::new();
+    let proj_a = env._tmp.path().join("proj_auth_a");
+    let proj_b = env._tmp.path().join("proj_auth_b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    assert!(env
+        .run(&[
+            "install",
+            "--project",
+            &proj_a.to_string_lossy(),
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--json",
+        ])
+        .status
+        .success());
+
+    let mf_dir = env.data.join("install_manifests");
+    let mf_a_path = fs::read_dir(&mf_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("project_"))
+        .unwrap();
+    let orig_mf = fs::read(&mf_a_path).unwrap();
+
+    let victim = env._tmp.path().join("outside_victim.txt");
+    fs::write(&victim, b"victim-bytes").unwrap();
+    let victim_sha = jev_core::paths::sha256_hex(b"victim-bytes");
+
+    let protected_secret = env.cfg.join("api_key");
+    fs::write(&protected_secret, b"sk-protected-secret").unwrap();
+    let secret_sha = jev_core::paths::sha256_hex(b"sk-protected-secret");
+
+    for bad_path in [
+        victim.to_string_lossy().into_owned(),
+        protected_secret.to_string_lossy().into_owned(),
+        proj_a.join("../escape.txt").to_string_lossy().into_owned(),
+        "relative/file.md".to_string(),
+    ] {
+        let mut mv: Value = serde_json::from_slice(&orig_mf).unwrap();
+        mv["owned_files"].as_array_mut().unwrap().push(json!({
+            "path": bad_path,
+            "sha256": if bad_path.contains("api_key") { secret_sha.clone() } else { victim_sha.clone() },
+            "kind": "skill_file"
+        }));
+        fs::write(&mf_a_path, serde_json::to_vec_pretty(&mv).unwrap()).unwrap();
+
+        let bad_un = env.run(&["uninstall", "--project", &proj_a.to_string_lossy(), "--json"]);
+        assert_eq!(bad_un.status.code(), Some(12), "path={bad_path}");
+        let err_v: Value = serde_json::from_slice(&bad_un.stderr).unwrap();
+        assert_eq!(err_v["error_code"], "INVALID_MANIFEST");
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-bytes");
+        assert_eq!(fs::read(&protected_secret).unwrap(), b"sk-protected-secret");
+        assert!(proj_a.join(".agents/workflows/jev.md").is_file());
+    }
+
+    // Wrong-scope manifest (`global` or different `project_root`) refused cleanly
+    {
+        let mut wrong_scope: Value = serde_json::from_slice(&orig_mf).unwrap();
+        wrong_scope["scope_kind"] = json!("global");
+        wrong_scope["project_root"] = Value::Null;
+        fs::write(&mf_a_path, serde_json::to_vec_pretty(&wrong_scope).unwrap()).unwrap();
+        let ws_un = env.run(&["uninstall", "--project", &proj_a.to_string_lossy(), "--json"]);
+        assert_eq!(ws_un.status.code(), Some(12));
+        let err_v: Value = serde_json::from_slice(&ws_un.stderr).unwrap();
+        assert_eq!(err_v["error_code"], "INVALID_MANIFEST");
+        assert!(proj_a.join(".agents/workflows/jev.md").is_file());
+    }
+    {
+        let mut wrong_root: Value = serde_json::from_slice(&orig_mf).unwrap();
+        wrong_root["project_root"] = json!(proj_b.to_string_lossy().into_owned());
+        fs::write(&mf_a_path, serde_json::to_vec_pretty(&wrong_root).unwrap()).unwrap();
+        let wr_in = env.run(&[
+            "install",
+            "--project",
+            &proj_a.to_string_lossy(),
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--json",
+        ]);
+        assert_eq!(wr_in.status.code(), Some(12));
+        let err_v: Value = serde_json::from_slice(&wr_in.stderr).unwrap();
+        assert_eq!(err_v["error_code"], "INVALID_MANIFEST");
+    }
+
+    // 2. Binary ownership continuity across --no-copy-bin & non-transfer across different destinations (I1-R05)
+    let env2 = TestEnv::new();
+    let bin_a = env2._tmp.path().join("bin_a");
+    let bin_b = env2._tmp.path().join("bin_b");
+    fs::create_dir_all(&bin_a).unwrap();
+    fs::create_dir_all(&bin_b).unwrap();
+
+    assert!(env2
+        .run(&[
+            "install",
+            "--global",
+            "--bin-dir",
+            &bin_a.to_string_lossy(),
+            "--json",
+        ])
+        .status
+        .success());
+    let gm_path = env2.data.join("install_manifests/global.json");
+    let gm1: Value = serde_json::from_slice(&fs::read(&gm_path).unwrap()).unwrap();
+    assert_eq!(gm1["binary"]["copied_by_installer"], true);
+
+    // Re-running with --no-copy-bin at same owned bin_a MUST retain copied_by_installer=true
+    assert!(env2
+        .run(&[
+            "install",
+            "--global",
+            "--bin-dir",
+            &bin_a.to_string_lossy(),
+            "--no-copy-bin",
+            "--json",
+        ])
+        .status
+        .success());
+    let gm2: Value = serde_json::from_slice(&fs::read(&gm_path).unwrap()).unwrap();
+    assert_eq!(gm2["binary"]["copied_by_installer"], true);
+
+    // Identical bytes placed independently in bin_b must NOT inherit copied_by_installer=true
+    let bin_b_exe = bin_b.join(expected_exe_name());
+    fs::write(&bin_b_exe, fs::read(jev_bin()).unwrap()).unwrap();
+    make_executable_if_unix(&bin_b_exe);
+    assert!(env2
+        .run(&[
+            "install",
+            "--global",
+            "--bin-dir",
+            &bin_b.to_string_lossy(),
+            "--json",
+        ])
+        .status
+        .success());
+    let gm3: Value = serde_json::from_slice(&fs::read(&gm_path).unwrap()).unwrap();
+    assert_eq!(gm3["binary"]["copied_by_installer"], false);
+}
+
+#[test]
+fn p4_safety_exact_hook_ownership_and_duplicate_json_guards() {
+    let env = TestEnv::new();
+    let proj = env._tmp.path().join("hook_proj");
+    fs::create_dir_all(proj.join(".claude")).unwrap();
+    fs::create_dir_all(proj.join(".codex")).unwrap();
+
+    // Seed: (1) unrelated same-basename hook with custom matcher & (2) pre-existing identical command on PreCompact
+    let bin_exe = env.bin.join(expected_exe_name());
+    fs::write(&bin_exe, fs::read(jev_bin()).unwrap()).unwrap();
+    make_executable_if_unix(&bin_exe);
+    let quoted_exe = format!("'{}' hook", bin_exe.display());
+    let unquoted_exe = format!("{} hook", bin_exe.display());
+    let identical_cmd = if bin_exe.to_string_lossy().contains(' ') {
+        quoted_exe
+    } else {
+        unquoted_exe
+    };
+
+    let custom_basename_cmd = "/custom/user/bin/jev hook";
+    let custom_offline_cmd = "/custom/user/bin/jev-offline hook";
+    let claude_cfg = proj.join(".claude/settings.local.json");
+    fs::write(
+        &claude_cfg,
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "PostToolUse": [
+                    {"matcher": "*.rs", "hooks": [{"type": "command", "command": custom_basename_cmd, "timeout": 12}]}
+                ],
+                "PreCompact": [
+                    {"matcher": "", "hooks": [{"type": "command", "command": identical_cmd, "timeout": 5}]}
+                ],
+                "SessionStart": [
+                    {"matcher": "", "hooks": [{"type": "command", "command": custom_offline_cmd, "timeout": 5}]}
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Duplicate-key JSON fails closed with zero mutations
+    let codex_cfg = proj.join(".codex/hooks.json");
+    let dup_raw = "{\"hooks\":{\"PostToolUse\":[],\"PostToolUse\":[]}}\n";
+    fs::write(&codex_cfg, dup_raw).unwrap();
+    let dup_res = env.run(&[
+        "install",
+        "--project",
+        &proj.to_string_lossy(),
+        "--bin-dir",
+        &env.bin.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(dup_res.status.code(), Some(12));
+    let dup_err: Value = serde_json::from_slice(&dup_res.stderr).unwrap();
+    assert_eq!(dup_err["error_code"], "AMBIGUOUS_HOST_CONFIG");
+    assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), dup_raw);
+    assert!(!proj.join(".agents").exists());
+
+    // Remove malformed codex file & verify install preserves custom same-basename + skips PreCompact identical user hook
+    fs::remove_file(&codex_cfg).unwrap();
+    let ok = env.run(&[
+        "install",
+        "--project",
+        &proj.to_string_lossy(),
+        "--bin-dir",
+        &env.bin.to_string_lossy(),
+        "--json",
+    ]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    let ok_v: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert!(ok_v["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["reason"] == "unverified_hook_preserved"));
+
+    // Modify our installed Claude PostToolUse entry timeout 5 -> 30, then uninstall:
+    // modified PostToolUse preserved, custom same-basename preserved, PreCompact unverified hook preserved,
+    // manifest preserved (`manifest_preserved=true`) with backup reference!
+    let mut cv: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+    let post_arr = cv["hooks"]["PostToolUse"].as_array_mut().unwrap();
+    assert_eq!(post_arr.len(), 2);
+    post_arr[1]["hooks"][0]["timeout"] = json!(30);
+    fs::write(&claude_cfg, serde_json::to_string_pretty(&cv).unwrap()).unwrap();
+
+    let un = env.run(&["uninstall", "--project", &proj.to_string_lossy(), "--json"]);
+    assert!(un.status.success(), "{}", String::from_utf8_lossy(&un.stderr));
+    let un_v: Value = serde_json::from_slice(&un.stdout).unwrap();
+    assert_eq!(un_v["manifest_preserved"], true);
+    assert!(un_v["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["reason"] == "modified_managed_preserved"));
+
+    let after_cv: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+    // Custom same-basename preserved with matcher *.rs
+    assert_eq!(after_cv["hooks"]["PostToolUse"][0]["matcher"], "*.rs");
+    assert_eq!(
+        after_cv["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+        custom_basename_cmd
+    );
+    // Modified managed hook preserved with timeout 30
+    assert_eq!(after_cv["hooks"]["PostToolUse"][1]["hooks"][0]["timeout"], 30);
+    // Unowned pre-existing identical PreCompact hook was NOT adopted or deleted
+    assert_eq!(
+        after_cv["hooks"]["PreCompact"][0]["hooks"][0]["command"],
+        identical_cmd
+    );
+    // Custom same-basename jev-offline command in SessionStart preserved while our SessionStart removed
+    assert_eq!(
+        after_cv["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        custom_offline_cmd
+    );
+}
+
+#[test]
+fn p4_safety_backup_before_mutation_and_safe_replacement() {
+    let env = TestEnv::new();
+
+    // 1. Pre-existing hardlink rejected cleanly before any writes (I1-R04)
+    #[cfg(unix)]
+    {
+        let hard_proj = env._tmp.path().join("hard_proj");
+        fs::create_dir_all(hard_proj.join(".claude")).unwrap();
+        let cfg = hard_proj.join(".claude/settings.local.json");
+        let extra_link = env._tmp.path().join("extra_hardlink.json");
+        fs::write(&cfg, "{}\n").unwrap();
+        fs::hard_link(&cfg, &extra_link).unwrap();
+
+        let h_out = env.run(&[
+            "install",
+            "--project",
+            &hard_proj.to_string_lossy(),
+            "--bin-dir",
+            &env.bin.to_string_lossy(),
+            "--json",
+        ]);
+        assert_eq!(h_out.status.code(), Some(12));
+        let h_err: Value = serde_json::from_slice(&h_out.stderr).unwrap();
+        assert_eq!(h_err["error_code"], "UNSAFE_TARGET_PATH");
+        assert!(!hard_proj.join(".agents").exists());
+        assert_eq!(fs::read(&extra_link).unwrap(), b"{}\n");
+    }
+
+    // 2. macOS xattr preserved on host config replacement (I1-R04)
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        extern "C" {
+            fn setxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *const std::ffi::c_void,
+                size: usize,
+                position: u32,
+                options: i32,
+            ) -> i32;
+            fn getxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *mut std::ffi::c_void,
+                size: usize,
+                position: u32,
+                options: i32,
+            ) -> isize;
+        }
+        let mac_proj = env._tmp.path().join("mac_xattr_proj");
+        fs::create_dir_all(mac_proj.join(".claude")).unwrap();
+        let cfg = mac_proj.join(".claude/settings.local.json");
+        fs::write(&cfg, "{}\n").unwrap();
+
+        let c_p = CString::new(cfg.to_string_lossy().as_bytes()).unwrap();
+        let c_k = CString::new("user.jev_host_cfg").unwrap();
+        let val = b"keep-host-xattr";
+        assert_eq!(
+            unsafe { setxattr(c_p.as_ptr(), c_k.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) },
+            0
+        );
+
+        assert!(env
+            .run(&[
+                "install",
+                "--project",
+                &mac_proj.to_string_lossy(),
+                "--bin-dir",
+                &env.bin.to_string_lossy(),
+                "--json",
+            ])
+            .status
+            .success());
+
+        let mut buf = [0u8; 64];
+        let got = unsafe {
+            getxattr(
+                c_p.as_ptr(),
+                c_k.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(got, val.len() as isize);
+        assert_eq!(&buf[..val.len()], val);
+    }
+
+    // 3. Backup failure on install/uninstall halts BEFORE ANY mutation (I1-R03)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let env_bak = TestEnv::new();
+        let bak_proj = env_bak._tmp.path().join("bak_fail_proj");
+        let claude_dir = bak_proj.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let cfg = claude_dir.join("settings.local.json");
+        fs::write(&cfg, "{\"orig\":1}\n").unwrap();
+        assert!(!env_bak.bin.join(expected_exe_name()).exists());
+
+        // Make .claude read-only 0o555 so settings.local.json is readable for preflight
+        // but backup creation fails EACCES before .agents/.codex/.devin/bin/manifest are touched
+        fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let bf_in = env_bak.run(&[
+            "install",
+            "--project",
+            &bak_proj.to_string_lossy(),
+            "--bin-dir",
+            &env_bak.bin.to_string_lossy(),
+            "--json",
+        ]);
+        fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(bf_in.status.code(), Some(12));
+        let bf_err: Value = serde_json::from_slice(&bf_in.stderr).unwrap();
+        assert_eq!(bf_err["error_code"], "BACKUP_FAILED");
+        assert!(!bak_proj.join(".agents").exists());
+        assert!(!bak_proj.join(".codex").exists());
+        assert!(!env_bak.bin.join(expected_exe_name()).exists());
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "{\"orig\":1}\n");
+
+        // Now install cleanly, then block uninstall private backup dir with a regular file ->
+        // uninstall fails BACKUP_FAILED BEFORE deleting any managed file!
+        assert!(env_bak
+            .run(&[
+                "install",
+                "--project",
+                &bak_proj.to_string_lossy(),
+                "--bin-dir",
+                &env_bak.bin.to_string_lossy(),
+                "--json",
+            ])
+            .status
+            .success());
+        let backups_blocker = env_bak.data.join("backups");
+        if backups_blocker.is_dir() {
+            fs::remove_dir_all(&backups_blocker).unwrap();
+        }
+        fs::write(&backups_blocker, b"not-a-dir").unwrap();
+        let bf_un = env_bak.run(&["uninstall", "--project", &bak_proj.to_string_lossy(), "--json"]);
+        assert_eq!(bf_un.status.code(), Some(12));
+        let u_err: Value = serde_json::from_slice(&bf_un.stderr).unwrap();
+        assert_eq!(u_err["error_code"], "BACKUP_FAILED");
+        assert!(bak_proj.join(".agents/workflows/jev.md").is_file());
+        assert!(bak_proj.join(".claude/rules/locate.md").is_file());
+        fs::remove_file(&backups_blocker).unwrap();
+    }
+}
