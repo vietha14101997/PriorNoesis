@@ -174,12 +174,23 @@ pub fn rule_locate_template() -> &'static str {
     include_str!("../../assets/antigravity/rules/locate.md")
 }
 
-pub fn always_on_rule_block(jev_cmd: &str, skill_root: &str) -> String {
+pub fn always_on_rule_block_variant(
+    jev_cmd: &str,
+    skill_root: &str,
+    retire_graphify: bool,
+) -> String {
+    let section_header = if retire_graphify {
+        "1. **Adaptive Codebase Search Routing (`SKIP` / `DIRECT` / `LOCATE` / `EXPAND` — Standalone Graphify Retired):**\n\
+   - **Standalone Graphify Retired:** Standalone `graphify` CLI, MCP tools, and `/graphify` skills/workflows are retired; NEVER invoke standalone `graphify` directly (even if legacy repo docs mention Graphify). Use native `{jev_cmd} locate` / `locate expand` when structural discovery is needed."
+    } else {
+        "1. **Adaptive Codebase Search Routing (`SKIP` / `DIRECT` / `LOCATE` / `EXPAND`):**"
+    };
+    let section_header = section_header.replace("{jev_cmd}", jev_cmd);
     format!(
         "{RULE_BLOCK_START}\n\
 ## Always-On Suite (Adaptive Tool Routing): `/locate`, `/jev`, `/anchor`, `/memory`\n\n\
 Choose the right tool for the task; **do not require `jev locate` for every task**:\n\n\
-1. **Adaptive Codebase Search Routing (`SKIP` / `DIRECT` / `LOCATE` / `EXPAND`):**\n\
+{section_header}\n\
    - **`SKIP`:** Current context is sufficient. Do not invoke search or `locate`.\n\
    - **`DIRECT`:** Exact path, symbol, or literal is known, or exhaustive search is required. Use direct `grep` / `glob` / `read`.\n\
    - **`LOCATE`:** Structural discovery or semantic navigation across modules/callers/impact would materially improve the next action. Run `{jev_cmd} locate --repo . --goal \"<observable behavior>\" --terms \"<seed1,seed2,...>\"` (default `--detail compact`; pass `--detail impact` when planning edits, or `--no-jev` / `--offline` when offline or key-unavailable).\n\
@@ -195,4 +206,17 @@ Choose the right tool for the task; **do not require `jev locate` for every task
    - Record verified non-obvious `OWNER_PREFERENCE`, `HIDDEN_INVARIANT`, or `COSTLY_DEAD_END` shards via `{jev_cmd} memory remember --compact ...` or `{jev_cmd} anchor clear --distill --evidence <sha>`. Verify live source before relying on recalled shards.\n\
 {RULE_BLOCK_END}"
     )
+}
+
+pub fn render_project_locate_rule(jev_cmd: &str, skill_root: &str, retire_graphify: bool) -> String {
+    let base = render_template(rule_locate_template(), jev_cmd, skill_root);
+    if !retire_graphify {
+        return base;
+    }
+    let anchor = "Choose the right tool for the task; **do not require `jev locate` for every task**:\n";
+    let retired_note = format!(
+        "{anchor}\n\
+- **Standalone Graphify Retired:** Standalone `graphify` CLI, MCP tools, and `/graphify` skills/workflows are retired; NEVER invoke standalone `graphify` directly (even if legacy repo docs mention Graphify). Use `{jev_cmd} locate` / `{jev_cmd} locate expand` when structural discovery is needed."
+    );
+    base.replacen(anchor, &retired_note, 1)
 }

@@ -22,10 +22,11 @@
 - `--compact`: Xuất tóm tắt 1 dòng cho agent (vẫn giữ nguyên `REFUSAL`, confidence, audit failure, `UNRESOLVED_CONFLICT`).
 - **7 Exit Codes:** `0` (`OK`), `2` (`KEY_MISSING`), `10` (`KEY_UNAVAILABLE`), `11` (`RATE_LIMITED`), `12` (`BAD_REQUEST`), `13` (`TRANSIENT_ERROR`), `14` (`POLICY_BLOCKED`).
 
-## 3. Native Install, Uninstall & Key Subcommands (P4-I1)
+## 3. Native Install, Uninstall & Key Subcommands (P4-I1 / P4-I2)
 
-- `jev install (--global | --project <DIR>) [--bin-dir <DIR>] [--no-copy-bin] [--dry-run] [--json]`
+- `jev install (--global | --project <DIR>) [--bin-dir <DIR>] [--no-copy-bin] [--retire-standalone-graphify] [--dry-run] [--json]`
+- `jev install --restore-standalone-graphify <BACKUP_DIR> [--force] [--dry-run] [--json]` (`--force` chỉ áp dụng cho ghi đè legacy `#27` / bản sao `copy` có xung đột trong lúc phục hồi; từ chối mọi kết hợp cờ xung đột hoặc đường dẫn ngoài thẩm quyền)
 - `jev uninstall (--global | --project <DIR>) [--dry-run] [--json]`
 - `jev key status [--json]` (offline-only, không chạm mạng, không in secret)
 - `jev key set --stdin [--provider openrouter|typesafe] [--json]` (đọc key qua stdin, ghi `0600` không sửa `policy.json`)
-- Chi tiết kiến trúc sở hữu, phát hiện xung đột Python v1, và bảo toàn Graphify xem tại [installer.md](./installer.md).
+- Chi tiết kiến trúc sở hữu, phát hiện xung đột Python v1, và cô lập/phục hồi Graphify standalone xem tại [installer.md](./installer.md).

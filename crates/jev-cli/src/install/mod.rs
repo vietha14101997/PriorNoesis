@@ -1,12 +1,13 @@
 pub mod assets;
+pub mod graphify;
 pub mod hosts;
 pub mod legacy;
 pub mod manifest;
 
 use crate::install::assets::{
-    always_on_rule_block, quote_cli_arg, render_template, rule_locate_template, skill_templates,
-    workflow_templates, BinaryIdentity, MANAGED_DIR_MARKER_CONTENT, MANAGED_DIR_MARKER_FILE,
-    SKILL_NAMES,
+    always_on_rule_block_variant, quote_cli_arg, render_project_locate_rule, render_template,
+    skill_templates, workflow_templates, BinaryIdentity, MANAGED_DIR_MARKER_CONTENT,
+    MANAGED_DIR_MARKER_FILE, SKILL_NAMES,
 };
 use crate::install::hosts::{
     global_hook_targets, global_rule_targets, global_rule_uninstall_extra_targets,
@@ -41,6 +42,12 @@ pub struct InstallArgs {
     pub bin_dir: Option<PathBuf>,
     #[arg(long = "no-copy-bin", help = "Reference an existing verified binary instead of copying")]
     pub no_copy_bin: bool,
+    #[arg(long = "retire-standalone-graphify", help = "Opt-in retirement (with backup) of positively identified standalone Graphify integrations")]
+    pub retire_standalone_graphify: bool,
+    #[arg(long = "restore-standalone-graphify", value_name = "BACKUP_DIR", help = "Restore previously retired standalone Graphify integrations from a verified backup directory")]
+    pub restore_standalone_graphify: Option<PathBuf>,
+    #[arg(long, help = "Authorize overwriting existing files for legacy backups missing post_retire_sha256 during --restore-standalone-graphify")]
+    pub force: bool,
     #[arg(long = "dry-run", help = "Plan operations without modifying disk")]
     pub dry_run: bool,
     #[arg(long, help = "Emit structured JSON output")]
@@ -60,14 +67,14 @@ pub struct UninstallArgs {
 }
 
 #[derive(Debug)]
-struct InstallError {
-    code: &'static str,
-    message: String,
-    details: Option<Value>,
+pub(super) struct InstallError {
+    pub(super) code: &'static str,
+    pub(super) message: String,
+    pub(super) details: Option<Value>,
 }
 
 impl InstallError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -75,7 +82,7 @@ impl InstallError {
         }
     }
 
-    fn with_details(mut self, details: Value) -> Self {
+    pub(super) fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
     }
@@ -160,6 +167,7 @@ struct InstallPlan {
     prior_backups: Vec<BackupRecord>,
     skipped: Vec<SkippedItem>,
     advisories: Vec<String>,
+    graphify_retirement: Option<graphify::RetireGraphifyPlan>,
 }
 
 struct RemoveFileTarget {
@@ -185,9 +193,49 @@ struct UninstallPlan {
     skipped: Vec<SkippedItem>,
 }
 
+fn validate_install_flag_combinations(args: &InstallArgs) -> Result<(), InstallError> {
+    if let Some(ref bak_dir) = args.restore_standalone_graphify {
+        if args.retire_standalone_graphify {
+            return Err(InstallError::new(
+                "INVALID_FLAG_COMBINATION",
+                "--restore-standalone-graphify cannot be combined with --retire-standalone-graphify.",
+            ));
+        }
+        if args.global || args.project.is_some() || args.bin_dir.is_some() || args.no_copy_bin {
+            return Err(InstallError::new(
+                "INVALID_FLAG_COMBINATION",
+                "--restore-standalone-graphify reads scope from restore_manifest.json and cannot be combined with --global, --project, --bin-dir, or --no-copy-bin.",
+            ));
+        }
+        if bak_dir.as_os_str().is_empty() {
+            return Err(InstallError::new(
+                "BAD_REQUEST",
+                "--restore-standalone-graphify requires a non-empty backup directory path.",
+            ));
+        }
+        return Ok(());
+    }
+
+    if args.force {
+        return Err(InstallError::new(
+            "INVALID_FLAG_COMBINATION",
+            "--force is only valid with --restore-standalone-graphify.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn handle_install(args: InstallArgs) -> ExitCode {
     let as_json = args.json;
     let dry_run = args.dry_run;
+    if let Err(e) = validate_install_flag_combinations(&args) {
+        emit_install_err(as_json, e);
+        return ExitCode::BadRequest;
+    }
+    if let Some(ref bak_dir) = args.restore_standalone_graphify {
+        return graphify::handle_restore_graphify(bak_dir, args.force, dry_run, as_json);
+    }
+
     let plan = match build_install_plan(&args) {
         Ok(p) => p,
         Err(e) => {
@@ -308,7 +356,7 @@ fn is_cargo_build_path(path: &Path) -> bool {
     false
 }
 
-fn ensure_safe_directory_target(dir: &Path) -> Result<(), InstallError> {
+pub(super) fn ensure_safe_directory_target(dir: &Path) -> Result<(), InstallError> {
     for anc in dir.ancestors() {
         if anc.as_os_str().is_empty() {
             break;
@@ -345,7 +393,7 @@ fn ensure_safe_directory_target(dir: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn ensure_safe_file_target(file_path: &Path) -> Result<(), InstallError> {
+pub(super) fn ensure_safe_file_target(file_path: &Path) -> Result<(), InstallError> {
     let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err(InstallError::new(
             "UNSAFE_TARGET_PATH",
@@ -426,7 +474,7 @@ fn same_exact_destination_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn same_logical_path(a: &Path, b: &Path) -> bool {
+pub(super) fn same_logical_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -564,7 +612,7 @@ fn allowed_prune_dirs(home: &Path, scope: &InstallScope) -> Vec<PathBuf> {
     out
 }
 
-fn check_not_protected_path(
+pub(super) fn check_not_protected_path(
     p: &Path,
     paths: &ResolvedPaths,
     home: &Path,
@@ -1051,7 +1099,7 @@ fn plan_binary(
     }
 }
 
-fn format_skill_root(scope: &InstallScope) -> String {
+pub(super) fn format_skill_root(scope: &InstallScope) -> String {
     match scope {
         InstallScope::Global => "~/.agents/skills".to_string(),
         InstallScope::Project(proj) => proj.join(".agents").join("skills").to_string_lossy().into_owned(),
@@ -1174,7 +1222,11 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
     let mut rule_mutations = Vec::new();
     match &scope {
         InstallScope::Global => {
-            let block = always_on_rule_block(&quoted_bin, &skill_root_str);
+            let block = always_on_rule_block_variant(
+                &quoted_bin,
+                &skill_root_str,
+                args.retire_standalone_graphify,
+            );
             for rf in global_rule_targets(&home) {
                 ensure_safe_file_target(&rf)?;
                 let rf_key = rf.to_string_lossy().into_owned();
@@ -1212,7 +1264,11 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
                     &mut skipped,
                 )?;
             }
-            let rule_tmpl = render_template(rule_locate_template(), &quoted_bin, &skill_root_str);
+            let rule_tmpl = render_project_locate_rule(
+                &quoted_bin,
+                &skill_root_str,
+                args.retire_standalone_graphify,
+            );
             for agent in [".agents", ".devin", ".claude"] {
                 let rp = proj.join(agent).join("rules").join("locate.md");
                 ensure_safe_file_target(&rp)?;
@@ -1258,6 +1314,20 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
         hook_mutations.push(hm);
     }
 
+    let run_stamp = format!("{}", now_unix_secs() as u64);
+    let graphify_retirement = if args.retire_standalone_graphify {
+        Some(graphify::plan_graphify_retirement(
+            &scope,
+            &home,
+            &paths,
+            &run_stamp,
+            &rule_mutations,
+            &hook_mutations,
+        )?)
+    } else {
+        None
+    };
+
     let mut advisories = legacy_report.v1_data_advisories;
     advisories.extend(detect_opposite_scope_manifests(&paths.data_dir, &scope));
 
@@ -1266,7 +1336,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
         identity,
         manifest_path,
         data_dir: paths.data_dir,
-        run_stamp: format!("{}", now_unix_secs() as u64),
+        run_stamp,
         binary_plan,
         file_actions,
         hook_mutations,
@@ -1276,6 +1346,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
         prior_backups: existing_manifest.map(|m| m.backups).unwrap_or_default(),
         skipped,
         advisories,
+        graphify_retirement,
     })
 }
 
@@ -1369,14 +1440,14 @@ fn plan_managed_file(
     Ok(())
 }
 
-enum PendingBackupKind {
+pub(super) enum PendingBackupKind {
     Adjacent { orig_path: PathBuf },
     PrivateSubdir { subdir: String, file_name: String, orig_path: PathBuf },
 }
 
-struct PendingBackup {
-    kind: PendingBackupKind,
-    orig_bytes: Vec<u8>,
+pub(super) struct PendingBackup {
+    pub(super) kind: PendingBackupKind,
+    pub(super) orig_bytes: Vec<u8>,
 }
 
 struct UninstallOutcome {
@@ -1384,7 +1455,7 @@ struct UninstallOutcome {
     manifest_preserved: bool,
 }
 
-fn revalidate_existing_with_sha(
+pub(super) fn revalidate_existing_with_sha(
     path: &Path,
     expected_sha: &str,
     context: &str,
@@ -1458,7 +1529,7 @@ fn create_timestamped_backup(
     })
 }
 
-fn unique_private_backup_subdir(data_dir: &Path, prefix: &str, run_stamp: &str) -> String {
+pub(super) fn unique_private_backup_subdir(data_dir: &Path, prefix: &str, run_stamp: &str) -> String {
     let base = format!("{prefix}-{run_stamp}");
     let backups_root = data_dir.join("backups");
     let mut cand = base.clone();
@@ -1470,7 +1541,7 @@ fn unique_private_backup_subdir(data_dir: &Path, prefix: &str, run_stamp: &str) 
     cand
 }
 
-fn write_pending_backups(
+pub(super) fn write_pending_backups(
     data_dir: &Path,
     run_stamp: &str,
     pending: Vec<PendingBackup>,
@@ -1663,8 +1734,26 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         }
     }
 
+    if let Some(ref retire) = plan.graphify_retirement {
+        graphify::revalidate_retire_targets(retire)?;
+    }
+
     // Phase B: Create ALL required backups BEFORE the first installation mutation.
     let created_backups = write_pending_backups(&plan.data_dir, &plan.run_stamp, pending_backups)?;
+    if let Some(ref retire) = plan.graphify_retirement {
+        if let Err(err) = graphify::stage_retire_backups(retire) {
+            for b in &created_backups {
+                let bp = Path::new(&b.backup_path);
+                let _ = fs::remove_file(bp);
+                if let Some(p) = bp.parent() {
+                    if p.starts_with(plan.data_dir.join("backups")) {
+                        let _ = fs::remove_dir(p);
+                    }
+                }
+            }
+            return Err(err);
+        }
+    }
 
     // Build remaining target description list for honest partial-execution reporting.
     let mut planned_writes: Vec<String> = Vec::new();
@@ -1690,6 +1779,9 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         if hm.new_bytes.is_some() {
             planned_writes.push(hm.config_path.to_string_lossy().into_owned());
         }
+    }
+    if let Some(ref retire) = plan.graphify_retirement {
+        planned_writes.extend(retire.planned_write_paths());
     }
     planned_writes.push(plan.manifest_path.to_string_lossy().into_owned());
 
@@ -1806,6 +1898,19 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
         }
         if let Some(ref rec) = hm.record {
             owned_hooks.push(rec.clone());
+        }
+    }
+
+    if let Some(ref retire) = plan.graphify_retirement {
+        if let Err(msg) = graphify::apply_retire_mutations(retire, &mut completed) {
+            return Err(partial_apply_error(
+                "WRITE_FAILED",
+                msg,
+                &completed,
+                &created_backups,
+                &remaining_after(&completed),
+                None,
+            ));
         }
     }
 
@@ -2386,7 +2491,7 @@ fn print_install_report(
         .collect();
 
     if as_json {
-        let out = json!({
+        let mut out = json!({
             "ok": true,
             "dry_run": dry_run,
             "scope": plan.scope.kind_str(),
@@ -2413,6 +2518,21 @@ fn print_install_report(
             })).collect::<Vec<_>>(),
             "advisories": plan.advisories,
         });
+        if let Some(ref retire) = plan.graphify_retirement {
+            out["graphify_retirement"] = json!({
+                "retired_count": retire.retired_count(),
+                "backup_dir": if retire.has_mutations() {
+                    Some(&retire.backup_dir)
+                } else {
+                    None
+                },
+                "actions": retire.actions,
+                "skipped": retire.skipped.iter().map(|s| json!({
+                    "path": s.path,
+                    "reason": s.reason,
+                })).collect::<Vec<_>>(),
+            });
+        }
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;
     }
@@ -2442,6 +2562,25 @@ fn print_install_report(
     }
     for b in backups {
         println!("{prefix}[backup] {} -> {}", b.original_path, b.backup_path);
+    }
+    if let Some(ref retire) = plan.graphify_retirement {
+        if retire.has_mutations() {
+            println!(
+                "{prefix}[retire-graphify:{}] {} -> {} ({})",
+                plan.scope.kind_str(),
+                retire.retired_count(),
+                retire.backup_dir.display(),
+                retire.actions.join("; ")
+            );
+        } else {
+            println!(
+                "{prefix}[retire-graphify:{}] Verified zero standalone Graphify exposure.",
+                plan.scope.kind_str()
+            );
+        }
+        for sk in &retire.skipped {
+            println!("{prefix}[retire-graphify:skip:{}] {}", sk.reason, sk.path);
+        }
     }
     for adv in &plan.advisories {
         println!("{prefix}[advisory] {adv}");
@@ -2527,7 +2666,7 @@ fn print_uninstall_report(
     }
 }
 
-fn emit_install_err(as_json: bool, err: InstallError) {
+pub(super) fn emit_install_err(as_json: bool, err: InstallError) {
     if as_json {
         let mut obj = json!({
             "ok": false,

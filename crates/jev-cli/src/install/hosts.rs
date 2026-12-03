@@ -157,7 +157,7 @@ fn array_mentions_command(entries: &[Value], target_cmd: &str) -> bool {
 }
 
 /// Checks JSON strictly for duplicate object keys at any nesting level so ambiguous configs fail closed.
-fn ensure_no_duplicate_json_keys(raw: &str, path: &Path) -> Result<(), String> {
+pub(super) fn ensure_no_duplicate_json_keys(raw: &str, path: &Path) -> Result<(), String> {
     struct Scanner<'a> {
         src: &'a str,
         bytes: &'a [u8],
@@ -340,7 +340,9 @@ pub fn is_manifest_owned_hook_entry(
     entry == &expected_inner_hook(&rec.command) || entry == &expected_hook_block(&rec.command)
 }
 
-fn read_existing_regular_text(path: &Path) -> Result<Option<(String, Option<u32>)>, String> {
+pub(super) fn read_existing_regular_text(
+    path: &Path,
+) -> Result<Option<(String, Option<u32>)>, String> {
     match fs::symlink_metadata(path) {
         Ok(md) => {
             if md.file_type().is_symlink() || md.is_dir() {
@@ -749,7 +751,10 @@ pub enum RuleBlockPlan {
     },
 }
 
-fn find_unique_rule_block(text: &str, path: &Path) -> Result<Option<(usize, usize)>, String> {
+pub(super) fn find_unique_rule_block(
+    text: &str,
+    path: &Path,
+) -> Result<Option<(usize, usize)>, String> {
     let starts: Vec<usize> = text.match_indices(RULE_BLOCK_START).map(|(i, _)| i).collect();
     let ends: Vec<usize> = text.match_indices(RULE_BLOCK_END).map(|(i, _)| i).collect();
     match (starts.len(), ends.len()) {

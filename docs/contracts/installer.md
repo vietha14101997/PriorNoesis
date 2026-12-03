@@ -1,7 +1,7 @@
-# Contract: Native Installer, Uninstaller & Key Setup (`P4-I1`)
+# Contract: Native Installer, Uninstaller & Key Setup (`P4-I1` / `P4-I2`)
 
 - **Tham chiếu:** `crates/jev-cli/src/install/`, `crates/jev-cli/src/key_cmd.rs`, `docs/contracts/hooks/*.md`, IBC-01, IBC-08.
-- **Trạng thái phạm vi P4-I1:** Triển khai nghĩa vụ `#4`, `#8`, `#11`. Các nghĩa vụ `#18`, `#19`, `#27` (retire/restore Graphify độc lập) giữ nguyên hoãn sang P4-I2.
+- **Trạng thái phạm vi:** Đã chấp nhận nghĩa vụ `#4`, `#8`, `#11` (`P4-I1`, 76/79); đang triển khai nghĩa vụ `#18`, `#19`, `#27` (`P4-I2`: retire/restore Graphify standalone theo cơ chế opt-in).
 
 ## 1. CLI Contract
 
@@ -9,6 +9,12 @@
 jev install (--global | --project <DIR>)
             [--bin-dir <DIR>]
             [--no-copy-bin]
+            [--retire-standalone-graphify]
+            [--dry-run]
+            [--json]
+
+jev install --restore-standalone-graphify <BACKUP_DIR>
+            [--force]
             [--dry-run]
             [--json]
 
@@ -20,8 +26,8 @@ jev key status [--json]
 jev key set --stdin [--provider openrouter|typesafe] [--json]
 ```
 
-- **Yêu cầu phạm vi tường minh:** Bắt buộc chọn đúng một trong `--global` hoặc `--project <DIR>` (thiếu hoặc truyền cả hai trả exit `12` `BAD_REQUEST`).
-- **`--dry-run`:** Chạy đầy đủ preflight và lập kế hoạch nhưng thực hiện `0` thao tác ghi hệ thống tệp.
+- **Yêu cầu phạm vi tường minh:** Bắt buộc chọn đúng một trong `--global` hoặc `--project <DIR>` khi install/uninstall (thiếu hoặc truyền cả hai trả exit `12` `BAD_REQUEST`). `--restore-standalone-graphify <BACKUP_DIR>` lấy phạm vi từ `restore_manifest.json` và từ chối mọi kết hợp với `--global`, `--project`, `--bin-dir`, `--no-copy-bin`, hoặc `--retire-standalone-graphify` (`INVALID_FLAG_COMBINATION`). `--force` chỉ hợp lệ cùng `--restore-standalone-graphify`.
+- **`--dry-run`:** Chạy đầy đủ preflight (bao gồm kiểm tra an toàn/xung đột restore) và lập kế hoạch nhưng thực hiện `0` thao tác ghi hệ thống tệp.
 
 ## 2. Binary Placement & Identity Separation
 
@@ -47,5 +53,5 @@ jev key set --stdin [--provider openrouter|typesafe] [--json]
 ## 5. Legacy Conflict, Graphify Boundary & Adaptive Routing
 
 - **Legacy Python conflict (`CONFLICTING_LEGACY_INSTALL`):** Phát hiện thư mục skill v1 (`scripts/*.py`, `jev-suite-v1`), hook `anchor.py`, rule/workflow chứa `.py`, hoặc legacy `install_manifest.json` v1 -> fail closed với `0` thay đổi (không tự xóa Python, không tự migrate; dữ liệu lịch sử `~/.cache/jev-{memory,anchor}` chỉ nhận cảnh báo hướng dẫn dùng `jev migrate --from-v1`).
-- **Graphify boundary (P4-I1):** Giữ nguyên toàn bộ tài sản Graphify độc lập và `graphify-out/`; không thêm câu cấm Graphify độc lập vào rule mặc định; không thêm `--skip-graphify` hoặc `--auto-install-graphify`.
+- **Graphify boundary (`IBC-08` / `P4-I2`):** `jev install` mặc định giữ nguyên toàn bộ Graphify standalone và `graphify-out/` (không tự retire, không tự cài Graphify, không có cờ cài Graphify legacy). Khi truyền tường minh `--retire-standalone-graphify`, installer chỉ sao lưu và gỡ các tích hợp Graphify standalone đã xác minh dương tính (skill/workflow/rule/command, MCP JSON/TOML theo `command`/`args`, hook, `Exec(graphify)` trong Devin `permissions.allow` mà vẫn giữ `deny`/`ask`, các section `## graphify` / `<!-- graphify -->` ngoài code fence mà giữ H1/mục khác) kèm `restore_manifest.json` (`version: 1`). `--restore-standalone-graphify <BACKUP_DIR>` kiểm tra toàn bộ preflight an toàn (không traversal/symlink/đường dẫn bảo vệ, xác minh hash) trước đột biến, từ chối xung đột sửa/tái tạo sau khi retire (`RESTORE_CONFLICT`) hoặc bản sao legacy thiếu `post_retire_sha256` (`LEGACY_BACKUP_UNVERIFIED`) trừ khi có `--force` hợp lệ cho ghi đè tập tin `copy`, và khôi phục biến thể rule điều hướng thích ứng tương ứng. `graphify-out/`, `api_key`, `policy.json`, `state.sqlite`, `cache.sqlite`, và `graphs/` luôn được bảo toàn tuyệt đối.
 - **Adaptive Skill Routing:** Phân biệt rõ 4 chế độ `SKIP` / `DIRECT` / `LOCATE` / `EXPAND`; đọc đủ mã nguồn và phụ thuộc xung quanh trước khi sửa; không bắt buộc đọc toàn tệp, không bắt buộc `locate` cho mọi tác vụ, không dùng ngưỡng số tệp tùy tiện, và giữ nguyên 100% ngữ nghĩa `Locate`, `Judgment`, `Anchor`, và `Memory`.
