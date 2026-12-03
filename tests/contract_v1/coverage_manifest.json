@@ -303,9 +303,15 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08",
-      "status": "deferred_phase_4",
-      "v2_rust_tests": []
+      "intentional_note": "P4-I2 accepted with documented scope (commit 6511fe35fb82b1dbe9f0a628e0475c160506f5f8, tree 9506a5a40d53ef32cf5f3a2cf23d863d67e39607; Grants P4-I2-SAFETY-CLOSURE-01 & P4-I2-SAFETY-FINAL-01): Explicit opt-in Graphify retirement with exclusive fresh JEV_GRAPHIFY_BACKUP_DIR, Phase B payload verification + restore_manifest.json (version: 1) before Phase C mutation, and preserved backups/manifest on Phase C partial failure; macOS APFS/quiet-host verification only.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "p4_18_default_preserves_while_explicit_global_and_project_retire_with_backups",
+        "p4_i2_dry_run_flags_malformed_and_backup_failure_before_mutation",
+        "p4_i2_r01_existing_or_overlapping_backup_dir_fails_without_touching_files",
+        "i2_r01_backup_ownership_rejects_preexisting_or_overlapping_and_preserves_unrelated_files",
+        "i2_r02_manifest_write_failure_cleans_phase_b_only_and_partial_phase_c_preserves_recovery"
+      ]
     },
     {
       "idx": 19,
@@ -317,9 +323,16 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08",
-      "status": "deferred_phase_4",
-      "v2_rust_tests": []
+      "intentional_note": "P4-I2 accepted with documented scope (commit 6511fe35fb82b1dbe9f0a628e0475c160506f5f8, tree 9506a5a40d53ef32cf5f3a2cf23d863d67e39607; Grants P4-I2-SAFETY-CLOSURE-01 & P4-I2-SAFETY-FINAL-01): Structural MCP/command positive identification, fenced/ambiguous TOML/MD preservation, empty subdir + mode preservation without mixed-GID claims, unsupported xattr/ACL/backslash/non-UTF-8 fail-closed refusal, and manifest bijection on restore.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "p4_19_safe_retirement_preserves_custom_fences_h1_deny_and_restores_cleanly",
+        "p4_i2_r03_empty_subdirs_modes_and_unix_backslash_or_corrupt_inventory",
+        "p4_i2_r04_structural_mcp_command_toml_md_guards_and_rule_sync_safety",
+        "mcp_and_cmd_identification_distinguish_real_from_false_positives",
+        "toml_and_md_strippers_preserve_unrelated_and_refuse_ambiguous_syntax",
+        "i2_r03_directory_integrity_backslash_empty_dirs_duplicates_and_xattr_refusal"
+      ]
     },
     {
       "idx": 20,
@@ -448,9 +461,12 @@
       "uses_mock": false,
       "v2_strategy": "blackbox_cli",
       "target_crate": "jev-cli (install/migrate)",
-      "intentional_note": "Check IBC-01/08",
-      "status": "deferred_phase_4",
-      "v2_rust_tests": []
+      "intentional_note": "P4-I2 accepted with documented scope (commit 6511fe35fb82b1dbe9f0a628e0475c160506f5f8, tree 9506a5a40d53ef32cf5f3a2cf23d863d67e39607; Grants P4-I2-SAFETY-CLOSURE-01 & P4-I2-SAFETY-FINAL-01): Strict legacy --force scope limited to legacy backups lacking post_retire_sha256, Phase A revalidation, validate_manifest_for_scope rule sync (no loose fallback), and structured partial_apply_error reporting on restore failure.",
+      "status": "passed",
+      "v2_rust_tests": [
+        "p4_27_legacy_backup_unverified_and_force_safety_boundaries",
+        "i2_r04_rule_sync_requires_valid_manifest_and_restore_reports_partial_apply"
+      ]
     },
     {
       "idx": 28,
@@ -1337,8 +1353,8 @@
     }
   ],
   "status_summary": {
-    "passed": 76,
-    "deferred_phase_4": 3,
+    "passed": 79,
+    "deferred_phase_4": 0,
     "deferred_phase_3": 0
   }
 }

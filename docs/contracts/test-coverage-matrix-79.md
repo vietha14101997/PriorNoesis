@@ -5,7 +5,17 @@ Tổng hợp trực tiếp từ `jev-suite-installer/tests/` (**79 tests**). Ph�
 - `rust_unit`: **13** tests (unit test thuần trong các crate Rust)
 - `integration_doubles`: **44** tests (dùng fake HTTP transport / golden fixtures thay thế `mock.patch`)
 
-> **Trạng thái chấp nhận hiện tại (P4-I1 Accepted — 76/79):** Nghĩa vụ `#4`, `#8`, `#11` đã được nghiệm thu tại commit `fbe07c3b16271718d30611096cf29f8172f5aa5e` (`tree 6a75f081c9249620572e7c9870e86f8adb77e087`, Grant `P4-I1-RESIDUAL-FINAL-01`: `12/12 jev-core`, `6/6 install::tests`, `16/16 phase4_native_installer` trên cả hồ sơ default và offline feature, clippy strict sạch, `docs_snapshot_manifest.sha256` khớp `61cba3aa717f3cb954cc6a67e6f4ec4d2dc9c97433e1b80b4a6b52bab3eed67a4`). Ba nghĩa vụ `#18`, `#19`, `#27` thuộc phạm vi P4-I2 (`deferred_phase_4`).
+> **Trạng thái chấp nhận hiện tại (P4-I1 + P4-I2 Accepted With Documented Scope — 79/79):**
+> - **P4-I1 Accepted (76/79):** Nghĩa vụ `#4`, `#8`, `#11` đã nghiệm thu tại commit `fbe07c3b16271718d30611096cf29f8172f5aa5e` (`tree 6a75f081c9249620572e7c9870e86f8adb77e087`, Grant `P4-I1-RESIDUAL-FINAL-01`: `12/12 jev-core`, `6/6 install::tests`, `16/16 phase4_native_installer` trên default và offline feature, clippy strict sạch).
+> - **P4-I2 Accepted With Documented Scope (79/79):** Nghĩa vụ `#18`, `#19`, `#27` đã nghiệm thu trong phạm vi tài liệu hóa tại commit `6511fe35fb82b1dbe9f0a628e0475c160506f5f8` (`tree 9506a5a40d53ef32cf5f3a2cf23d863d67e39607`, nhánh `phase4/p4-i2-graphify-retirement-restore`, Grants `P4-I2-SAFETY-CLOSURE-01` & `P4-I2-SAFETY-FINAL-01`; gói review `p4_i2_safety_closure_review.zip` SHA-256 `8f6f6cc3c23eed124da3b713749cb058bad8d235a064b686b33c0548854aae0c`):
+>   - **Bằng chứng xác minh:** Duy trì `G1`–`G7` sạch cho mã nguồn không đổi (`0` cảnh báo clippy default/offline, `15/15` unit tests default & offline, `16/16` `phase4_native_installer` default & offline, `12/12 jev-core`, `ADR004_BOUNDARIES_CLEAN`), cùng cổng cuối `F1`–`F4` (`0` cảnh báo clippy test-target default/offline, `7/7` `phase4_graphify_retirement` default & offline), `G9` offline release build, `G10` `OFFLINE_TREE_CLEAN`, `G11` (`27/27` docs checksum), và `G12` (`PROTECTED_BASELINE_AND_CORE_INVARIANT`).
+>   - **Giới hạn nền tảng & vận hành được tài liệu hóa (không khẳng định tương thích hệ thống tệp không giới hạn):**
+>     1. Xác minh runtime thực hiện trên macOS (không tuyên bố kiểm thử đa hệ điều hành).
+>     2. Cài đặt và di chuyển trong điều kiện quiet-host (môi trường tổng hợp cô lập không có phiên IDE trực tiếp chạy đồng thời).
+>     3. Bảo toàn `mode` của thư mục lưu trữ (`original_dirs` và root `mode`) **không** thiết lập khả năng khôi phục `GID` hỗn hợp tùy ý.
+>     4. Tài nguyên có metadata không hỗ trợ (extended attributes ngoài `com.apple.provenance`, POSIX/macOS ACLs, tệp không phải UTF-8 hoặc chứa ký tự `\` trên Unix) hoặc quyền sở hữu mơ hồ bị từ chối fail-closed và **không** được đưa vào retire sống có kiểm soát trước khi kiểm tra thủ công.
+>     5. Tùy chọn `--force` cho `--restore-standalone-graphify` là tường minh và giới hạn hẹp chỉ cho bản sao lưu legacy thiếu `post_retire_sha256` (không vượt qua kiểm tra bảo toàn, traversal, hay xung đột có kiểm chứng `version: 1`).
+>   - **Ghi nhận nguyên nhân mã thoát `1` ở bước đóng gói trước đó (tách biệt hoàn toàn khỏi xác minh hình thức):** Mọi cổng hình thức (`F1`–`F4`, `G9`–`G12`) đều đã vượt qua trước khi đóng gói. Ở lần tạo `ZIP_SHA256SUMS.txt` đầu tiên, lệnh `find . -type f` chạy trong khi chuyển hướng shell `> ZIP_SHA256SUMS.txt` đang tạo tệp rỗng trong cùng thư mục nên ghi tự tham chiếu rỗng của chính `ZIP_SHA256SUMS.txt` vào bảng tổng kiểm; khi chạy `shasum -a 256 -c ZIP_SHA256SUMS.txt`, 28/28 tệp nội dung đều `OK` và riêng dòng tự kiểm `ZIP_SHA256SUMS.txt` báo `FAILED` (mã thoát `1`). Tạo lại bảng kiểm với `! -name ZIP_SHA256SUMS.txt` khắc phục hoàn toàn và vượt qua `unzip -tq` cùng `shasum -a 256 -c` (`0` lỗi).
 
 | # | File | Method | Line | Strategy v2.0 | Target Crate | Lưu ý |
 |---:|---|---|---:|---|---|---|
@@ -26,8 +36,8 @@ Tổng hợp trực tiếp từ `jev-suite-installer/tests/` (**79 tests**). Ph�
 | 15 | `test_anchor_and_hooks.py` | `test_v12_no_meter_ping_pong_between_post_tool_use_and_pre_invocation` | 629 | `blackbox_cli` | `jev-anchor + jev-hooks` | - |
 | 16 | `test_anchor_and_hooks.py` | `test_v12_memory_gate_fires_once_on_milestone_steps_and_git_commit` | 671 | `blackbox_cli` | `jev-anchor + jev-hooks` | - |
 | 17 | `test_anchor_and_hooks.py` | `test_v12_telemetry_counts_subprocess_and_direct_calls_without_secrets` | 728 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
-| 18 | `test_anchor_and_hooks.py` | `test_v12_installer_retire_standalone_graphify_with_backup` | 762 | `blackbox_cli` | `jev-cli (install/migrate)` | Check IBC-01/08 |
-| 19 | `test_anchor_and_hooks.py` | `test_a04_a05_a06_safe_graphify_retirement_preserves_deny_h1_and_custom_mcp_and_restores` | 860 | `blackbox_cli` | `jev-cli (install/migrate)` | Check IBC-01/08 |
+| 18 | `test_anchor_and_hooks.py` | `test_v12_installer_retire_standalone_graphify_with_backup` | 762 | `blackbox_cli` | `jev-cli (install/migrate)` | P4-I2 accepted (`6511fe35`, scoped) |
+| 19 | `test_anchor_and_hooks.py` | `test_a04_a05_a06_safe_graphify_retirement_preserves_deny_h1_and_custom_mcp_and_restores` | 860 | `blackbox_cli` | `jev-cli (install/migrate)` | P4-I2 accepted (`6511fe35`, scoped) |
 | 20 | `test_anchor_and_hooks.py` | `test_v123_parent_workspace_hook_restores_child_worktree_manual_capsule` | 958 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 21 | `test_anchor_and_hooks.py` | `test_a01_universal_auto_shadow_isolation_across_repos_branches_tasks_roles` | 996 | `blackbox_cli` | `jev-anchor + jev-hooks` | - |
 | 22 | `test_anchor_and_hooks.py` | `test_a02_universal_telemetry_captures_python_api_cross_skill_and_subrepo_filter` | 1029 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
@@ -35,7 +45,7 @@ Tổng hợp trực tiếp từ `jev-suite-installer/tests/` (**79 tests**). Ph�
 | 24 | `test_anchor_and_hooks.py` | `test_v13_quick_save_compact_receipt_and_silent_hook_counters` | 1195 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 25 | `test_anchor_and_hooks.py` | `test_v13_a01b_multirepo_shadow_isolates_switched_subrepo_keeps_sibling` | 1234 | `blackbox_cli` | `jev-anchor + jev-hooks` | - |
 | 26 | `test_anchor_and_hooks.py` | `test_v13_a01c_session_scoped_child_restore_and_ambiguity_guard` | 1268 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
-| 27 | `test_anchor_and_hooks.py` | `test_v13_a07b_legacy_backup_without_post_retire_sha_requires_force` | 1312 | `blackbox_cli` | `jev-cli (install/migrate)` | Check IBC-01/08 |
+| 27 | `test_anchor_and_hooks.py` | `test_v13_a07b_legacy_backup_without_post_retire_sha_requires_force` | 1312 | `blackbox_cli` | `jev-cli (install/migrate)` | P4-I2 accepted (`6511fe35`, scoped) |
 | 28 | `test_anchor_and_hooks.py` | `test_v131_ce07a_ce09a_pending_dropped_expired_and_emit_failure_vs_success` | 1345 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 29 | `test_anchor_and_hooks.py` | `test_v131_a01c2_ambiguous_child_capsules_never_guess_or_fallback` | 1449 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
 | 30 | `test_anchor_and_hooks.py` | `test_v132_ce08b_post_tool_use_without_transcript_stays_fail_open` | 1492 | `integration_doubles` | `jev-anchor + jev-hooks` | - |
