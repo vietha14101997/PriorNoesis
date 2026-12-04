@@ -302,6 +302,8 @@ fn case02_explicit_cli_to_host_handoff_vs_unbound_silent() {
     assert!(targeted_out.status.success(), "{}", String::from_utf8_lossy(&targeted_out.stderr));
     let targeted_v: Value = serde_json::from_slice(&targeted_out.stdout).unwrap();
     let handoff_id = targeted_v["checkpoint_id"].as_str().unwrap().to_string();
+    let handoff_rev = targeted_v["revision"].as_i64().unwrap().to_string();
+    let handoff_nonce = targeted_v["save_nonce"].as_str().unwrap().to_string();
 
     let claim_out = cli_cmd(&iso)
         .env("CLAUDECODE", "1")
@@ -314,6 +316,10 @@ fn case02_explicit_cli_to_host_handoff_vs_unbound_silent() {
             &repo.to_string_lossy(),
             "--session",
             "sess-B",
+            "--source-revision",
+            &handoff_rev,
+            "--source-nonce",
+            &handoff_nonce,
         ])
         .output()
         .unwrap();
@@ -1584,7 +1590,7 @@ fn c1_claim_authorization_and_boundary_rejections() {
             "sess-other",
             None,
             None,
-            &ClaimOptions::default(),
+            &ClaimOptions::for_source_generation(priv_handoff.revision, &priv_handoff.save_nonce),
         ),
         Err(AnchorError::Unauthorized(_))
     ));
@@ -1615,7 +1621,7 @@ fn c1_claim_authorization_and_boundary_rejections() {
             "sess-codex",
             None,
             None,
-            &ClaimOptions::default(),
+            &ClaimOptions::for_source_generation(unbound.revision, &unbound.save_nonce),
         ),
         Err(AnchorError::Unauthorized(_))
     ));
@@ -1644,16 +1650,16 @@ fn c1_claim_authorization_and_boundary_rejections() {
     .unwrap();
 
     for err_res in [
-        // Wrong target platform
-        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Claude, "sess-rx", Some("T1"), Some("R1"), &ClaimOptions::default()),
+        // Wrong target platform (even with valid source generation)
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Claude, "sess-rx", Some("T1"), Some("R1"), &ClaimOptions::for_source_generation(targeted.revision, &targeted.save_nonce)),
         // Wrong target session
-        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-wrong", Some("T1"), Some("R1"), &ClaimOptions::default()),
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-wrong", Some("T1"), Some("R1"), &ClaimOptions::for_source_generation(targeted.revision, &targeted.save_nonce)),
         // Wrong task
-        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-rx", Some("T2"), Some("R1"), &ClaimOptions::default()),
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-rx", Some("T2"), Some("R1"), &ClaimOptions::for_source_generation(targeted.revision, &targeted.save_nonce)),
         // Wrong role
-        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-rx", Some("T1"), Some("R2"), &ClaimOptions::default()),
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-rx", Some("T1"), Some("R2"), &ClaimOptions::for_source_generation(targeted.revision, &targeted.save_nonce)),
         // Wrong repo/worktree
-        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap2, Platform::Codex, "sess-rx", Some("T1"), Some("R1"), &ClaimOptions::default()),
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap2, Platform::Codex, "sess-rx", Some("T1"), Some("R1"), &ClaimOptions::for_source_generation(targeted.revision, &targeted.save_nonce)),
     ] {
         assert!(matches!(err_res, Err(AnchorError::Unauthorized(_))));
     }
@@ -1688,7 +1694,7 @@ fn c1_claim_authorization_and_boundary_rejections() {
         "dev-rx",
         None,
         None,
-        &ClaimOptions::default(),
+        &ClaimOptions::for_source_generation(solo_handoff.revision, &solo_handoff.save_nonce),
     )
     .unwrap();
     assert_eq!(ok.outcome, ClaimOutcome::Created);
@@ -1756,7 +1762,7 @@ fn c1_claim_authorization_and_boundary_rejections() {
             "dev-rx",
             None,
             None,
-            &ClaimOptions::default(),
+            &ClaimOptions::for_source_generation(legacy_row.revision, &legacy_row.save_nonce),
         ),
         Err(AnchorError::Unauthorized(_))
     ));
@@ -1769,7 +1775,7 @@ fn c1_claim_authorization_and_boundary_rejections() {
             "dev-rx",
             None,
             None,
-            &ClaimOptions::default(),
+            &ClaimOptions::for_source_generation(exp_handoff.revision, &exp_handoff.save_nonce),
         ),
         Err(AnchorError::Unauthorized(_))
     ));
@@ -1835,7 +1841,7 @@ fn c2_destination_preservation_idempotence_and_clear_anti_zombie() {
         "sess-dest",
         None,
         None,
-        &ClaimOptions::default(),
+        &ClaimOptions::for_source_generation(src_v1.revision, &src_v1.save_nonce),
     );
     assert!(matches!(blocked, Err(AnchorError::DestinationExists(_))));
 
@@ -1856,6 +1862,8 @@ fn c2_destination_preservation_idempotence_and_clear_anti_zombie() {
         None,
         None,
         &ClaimOptions {
+            expected_source_revision: Some(src_v1.revision),
+            expected_source_save_nonce: Some(src_v1.save_nonce.clone()),
             replace_existing: true,
             ..Default::default()
         },
@@ -1874,7 +1882,7 @@ fn c2_destination_preservation_idempotence_and_clear_anti_zombie() {
         "sess-dest",
         None,
         None,
-        &ClaimOptions::default(),
+        &ClaimOptions::for_source_generation(src_v1.revision, &src_v1.save_nonce),
     )
     .unwrap();
     assert_eq!(idemp.outcome, ClaimOutcome::AlreadyClaimedSameGeneration);
@@ -1955,10 +1963,7 @@ fn c2_destination_preservation_idempotence_and_clear_anti_zombie() {
             "sess-dest",
             None,
             None,
-            &ClaimOptions {
-                expected_source_revision: Some(1),
-                ..Default::default()
-            },
+            &ClaimOptions::for_source_generation(1, &src_v2.save_nonce),
         ),
         Err(AnchorError::GenerationMismatch(_))
     ));
@@ -1971,7 +1976,7 @@ fn c2_destination_preservation_idempotence_and_clear_anti_zombie() {
             "sess-dest",
             None,
             None,
-            &ClaimOptions::default(),
+            &ClaimOptions::for_source_generation(src_v2.revision, &src_v2.save_nonce),
         ),
         Err(AnchorError::DestinationExists(_))
     ));
@@ -2365,5 +2370,576 @@ fn c5_memory_recall_preserved_when_anchor_session_missing_default_or_conflicting
     assert_eq!(def_meters, 0);
     assert_eq!(pq_cnt, 0);
     assert_eq!(sh_cnt, 0);
+    scrub_host_env();
+}
+
+#[test]
+fn q1_mandatory_generation_binding_and_native_receipts() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    let repo = tmp.path().join("repo_q1");
+    init_repo(&repo);
+    let snap = git_snapshot(&repo, true);
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+
+    // K. Ordinary standalone non-handoff quick-save works cleanly without target flags or roles
+    let priv_save = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args([
+            "--offline",
+            "anchor",
+            "quick-save",
+            "--compact",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--session",
+            "sess-standalone",
+            "--goal",
+            "Ordinary non-handoff save",
+            "--pin",
+            "main.rs:L1",
+        ])
+        .output()
+        .unwrap();
+    assert!(priv_save.status.success(), "{}", String::from_utf8_lossy(&priv_save.stderr));
+    let priv_txt = String::from_utf8_lossy(&priv_save.stdout);
+    assert!(priv_txt.contains("ANCHOR_SAVED | id=chk_"));
+    assert!(priv_txt.contains("| session_private | r1 |"));
+    assert!(!priv_txt.contains("nonce="));
+
+    // J1. Targeted handoff `--compact` save prints usable (id, revision, nonce)
+    let compact_handoff = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "quick-save",
+            "--compact",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--handoff",
+            "--target-platform",
+            "claude",
+            "--target-session",
+            "sess-rx-compact",
+            "--goal",
+            "Compact handoff gen 1",
+            "--pin",
+            "main.rs:L1",
+        ])
+        .output()
+        .unwrap();
+    assert!(compact_handoff.status.success());
+    let compact_s = String::from_utf8_lossy(&compact_handoff.stdout);
+    assert!(compact_s.contains("| targeted_handoff | r1 |"));
+    assert!(compact_s.contains("| nonce="));
+    assert!(compact_s.contains("| target=claude:sess-rx-compact"));
+    let parts: Vec<&str> = compact_s.trim().split('|').map(str::trim).collect();
+    let cid_compact = parts.iter().find_map(|p| p.strip_prefix("id=")).unwrap().to_string();
+    let rev_compact: i64 = parts.iter().find_map(|p| p.strip_prefix("r")).unwrap().parse().unwrap();
+    let nonce_compact = parts.iter().find_map(|p| p.strip_prefix("nonce=")).unwrap().to_string();
+    assert_eq!(nonce_compact.len(), 32);
+
+    // B & C via CLI: missing both or missing either or malformed nonce rejected cleanly
+    for bad_args in [
+        vec!["--offline", "anchor", "claim", &cid_compact, "--repo", repo.to_str().unwrap(), "--platform", "claude", "--session", "sess-rx-compact"],
+        vec!["--offline", "anchor", "claim", &cid_compact, "--repo", repo.to_str().unwrap(), "--platform", "claude", "--session", "sess-rx-compact", "--source-revision", "1"],
+        vec!["--offline", "anchor", "claim", &cid_compact, "--repo", repo.to_str().unwrap(), "--platform", "claude", "--session", "sess-rx-compact", "--source-nonce", &nonce_compact],
+        vec!["--offline", "anchor", "claim", &cid_compact, "--repo", repo.to_str().unwrap(), "--platform", "claude", "--session", "sess-rx-compact", "--source-revision", "1", "--source-nonce", "short_bad_nonce"],
+    ] {
+        let fail = cli_cmd(&iso).args(&bad_args).output().unwrap();
+        assert!(!fail.status.success());
+        let err_s = String::from_utf8_lossy(&fail.stderr);
+        assert!(err_s.contains("ANCHOR_GENERATION_MISMATCH"), "unexpected stderr: {err_s}");
+    }
+
+    // J1 claim using compact receipt fields succeeds!
+    let claim_compact = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "claim",
+            &cid_compact,
+            "--repo",
+            &repo.to_string_lossy(),
+            "--platform",
+            "claude",
+            "--session",
+            "sess-rx-compact",
+            "--source-revision",
+            &rev_compact.to_string(),
+            "--source-nonce",
+            &nonce_compact,
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(claim_compact.status.success(), "{}", String::from_utf8_lossy(&claim_compact.stderr));
+    assert!(String::from_utf8_lossy(&claim_compact.stdout).contains("claim=created"));
+
+    // A–I store & CLI tests on JSON handoff lifecycle (r1 -> r2 -> clear & recreate r1)
+    let json_handoff_1 = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "quick-save",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--handoff",
+            "--target-platform",
+            "codex",
+            "--target-session",
+            "sess-q1-rx",
+            "--goal",
+            "JSON handoff gen 1",
+            "--pin",
+            "main.rs:L1",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_handoff_1.status.success());
+    let j1: Value = serde_json::from_slice(&json_handoff_1.stdout).unwrap();
+    let chk_id = j1["checkpoint_id"].as_str().unwrap().to_string();
+    let rev1 = j1["revision"].as_i64().unwrap();
+    let nonce1 = j1["save_nonce"].as_str().unwrap().to_string();
+    assert_eq!(rev1, 1);
+    assert_eq!(nonce1.len(), 32);
+
+    // B/C/E at store boundary: missing both, missing rev, missing nonce, rev=0, bad hex, wrong nonce
+    for bad_opts in [
+        ClaimOptions::default(),
+        ClaimOptions { expected_source_revision: Some(1), ..Default::default() },
+        ClaimOptions { expected_source_save_nonce: Some(nonce1.clone()), ..Default::default() },
+        ClaimOptions::for_source_generation(0, &nonce1),
+        ClaimOptions::for_source_generation(1, "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"),
+        ClaimOptions::for_source_generation(1, "a".repeat(32)),
+    ] {
+        let res = claim_capsule_into_scope_v2(
+            &iso.storage,
+            &chk_id,
+            &snap,
+            Platform::Codex,
+            "sess-q1-rx",
+            None,
+            None,
+            &bad_opts,
+        );
+        assert!(matches!(res, Err(AnchorError::GenerationMismatch(_))));
+    }
+
+    // D & F: Source advances in place to r2 (SAME checkpoint_id!) before receiver claims r1
+    let src_r2 = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Superseding handoff gen 2", "pinned_locations": ["main.rs:L1"], "next_steps": ["Only r2"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Codex),
+            target_session_id: Some("sess-q1-rx".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+    assert_eq!(src_r2.checkpoint_id_or_key(), chk_id);
+    assert_eq!(src_r2.revision, 2);
+    assert_ne!(src_r2.save_nonce, nonce1);
+
+    // Stale r1 receipt MUST be rejected against r2; error MUST NOT echo r2's live save_nonce!
+    let stale_err = claim_capsule_into_scope_v2(
+        &iso.storage,
+        &chk_id,
+        &snap,
+        Platform::Codex,
+        "sess-q1-rx",
+        None,
+        None,
+        &ClaimOptions::for_source_generation(1, &nonce1),
+    )
+    .unwrap_err();
+    assert!(matches!(stale_err, AnchorError::GenerationMismatch(_)));
+    assert!(!stale_err.to_string().contains(&src_r2.save_nonce));
+
+    // Wrong nonce matching r2 revision MUST be rejected
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            &chk_id,
+            &snap,
+            Platform::Codex,
+            "sess-q1-rx",
+            None,
+            None,
+            &ClaimOptions::for_source_generation(2, &nonce1),
+        ),
+        Err(AnchorError::GenerationMismatch(_))
+    ));
+
+    // I: Verify zero destination created and zero anchor_handoff_claims rows written on failures
+    {
+        let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let rx_scope = AnchorScopeV2::session_private(Platform::Codex, &snap.repo_root, &snap.state_key, Some(&snap.branch), "sess-q1-rx", None, None).unwrap();
+        assert!(load_capsule_by_scope_checked(&sdb, &rx_scope.scope_hash(), Some(&rx_scope)).unwrap().is_none());
+        let claims_cnt: i64 = sdb
+            .conn()
+            .query_row("SELECT COUNT(*) FROM anchor_handoff_claims WHERE target_scope_key = ?1", params![rx_scope.scope_hash()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(claims_cnt, 0);
+    }
+
+    // A & H: Valid r2 claim succeeds and repeating exact r2 claim is idempotent
+    let ok_r2 = claim_capsule_into_scope_v2(
+        &iso.storage,
+        &chk_id,
+        &snap,
+        Platform::Codex,
+        "sess-q1-rx",
+        None,
+        None,
+        &ClaimOptions::for_source_generation(src_r2.revision, &src_r2.save_nonce),
+    )
+    .unwrap();
+    assert_eq!(ok_r2.outcome, ClaimOutcome::Created);
+    assert_eq!(ok_r2.record.capsule.goal, "Superseding handoff gen 2");
+
+    let repeat_r2 = claim_capsule_into_scope_v2(
+        &iso.storage,
+        &chk_id,
+        &snap,
+        Platform::Codex,
+        "sess-q1-rx",
+        None,
+        None,
+        &ClaimOptions::for_source_generation(src_r2.revision, &src_r2.save_nonce),
+    )
+    .unwrap();
+    assert_eq!(repeat_r2.outcome, ClaimOutcome::AlreadyClaimedSameGeneration);
+
+    // G: Clear/remove BOTH source targeted scope AND destination -> recreate source at reused revision=1 ->
+    // stale r1 receipt `(rev=1, nonce1)` MUST NOT claim recreated r1 (`nonce_recreated != nonce1`)!
+    {
+        let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute("DELETE FROM anchor_capsules WHERE scope_key = ?1", params![src_r2.scope_key])
+            .unwrap();
+        sdb.conn()
+            .execute("DELETE FROM anchor_handoff_claims WHERE source_scope_key = ?1", params![src_r2.scope_key])
+            .unwrap();
+        sdb.conn()
+            .execute("DELETE FROM anchor_capsules WHERE scope_key = ?1", params![ok_r2.record.scope_key])
+            .unwrap();
+    }
+    let recreated_r1 = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Recreated r1 after clear", "pinned_locations": ["main.rs:L1"], "next_steps": ["Fresh nonce"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Codex),
+            target_session_id: Some("sess-q1-rx".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+    assert_eq!(recreated_r1.revision, 1);
+    assert_ne!(recreated_r1.save_nonce, nonce1);
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            recreated_r1.checkpoint_id_or_key(),
+            &snap,
+            Platform::Codex,
+            "sess-q1-rx",
+            None,
+            None,
+            &ClaimOptions::for_source_generation(1, &nonce1),
+        ),
+        Err(AnchorError::GenerationMismatch(_))
+    ));
+    scrub_host_env();
+}
+
+#[test]
+fn q2_explicit_list_disclosure_boundaries_and_acls() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    let repo1 = tmp.path().join("repo_q2_main");
+    let repo2 = tmp.path().join("repo_q2_other");
+    let wt_dir = tmp.path().join("repo_q2_worktree");
+    init_repo(&repo1);
+    init_repo(&repo2);
+
+    let snap_r1_main = git_snapshot(&repo1, true);
+    let snap_r2_main = git_snapshot(&repo2, true);
+
+    // Create a linked git worktree at wt_dir (branch feat/wt) with checked status
+    run_git_checked(&repo1, &["worktree", "add", "-b", "feat/wt", wt_dir.to_str().unwrap()]);
+    let snap_r1_wt = git_snapshot(&wt_dir, true);
+
+    // Seed SessionPrivate on repo1/main, repo1/wt, and repo2/main with IDENTICAL (Claude, sess-shared)
+    let cap_r1_main = persist_validated_capsule(
+        &iso.storage,
+        &repo1,
+        &snap_r1_main,
+        &json!({"goal": "SECRET_REPO1_MAIN", "pinned_locations": ["main.rs:L1"], "next_steps": ["Step"]}),
+        Platform::Claude,
+        None,
+        Some("sess-shared"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    let cap_r1_wt = persist_validated_capsule(
+        &iso.storage,
+        &wt_dir,
+        &snap_r1_wt,
+        &json!({"goal": "SECRET_REPO1_WORKTREE", "pinned_locations": ["main.rs:L1"], "next_steps": ["Step"]}),
+        Platform::Claude,
+        None,
+        Some("sess-shared"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    let cap_r2_main = persist_validated_capsule(
+        &iso.storage,
+        &repo2,
+        &snap_r2_main,
+        &json!({"goal": "SECRET_REPO2_MAIN", "pinned_locations": ["main.rs:L1"], "next_steps": ["Step"]}),
+        Platform::Claude,
+        None,
+        Some("sess-shared"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    let cap_unbound_r2 = persist_validated_capsule(
+        &iso.storage,
+        &repo2,
+        &snap_r2_main,
+        &json!({"goal": "SECRET_UNBOUND_REPO2", "pinned_locations": ["main.rs:L1"], "next_steps": ["Step"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+
+    // Switch repo1 to another branch feat/b (checked) -> save SessionPrivate + ManualUnbound on feat/b
+    run_git_checked(&repo1, &["checkout", "-b", "feat/b"]);
+    let snap_r1_b = git_snapshot(&repo1, true);
+    let cap_r1_b = persist_validated_capsule(
+        &iso.storage,
+        &repo1,
+        &snap_r1_b,
+        &json!({"goal": "SECRET_REPO1_BRANCH_B", "pinned_locations": ["main.rs:L1"], "next_steps": ["Step"]}),
+        Platform::Claude,
+        None,
+        Some("sess-shared"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    let cap_unbound_r1_b = persist_validated_capsule(
+        &iso.storage,
+        &repo1,
+        &snap_r1_b,
+        &json!({"goal": "SECRET_UNBOUND_BRANCH_B", "pinned_locations": ["main.rs:L1"], "next_steps": ["Step"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+
+    // Switch repo1 back to main & seed authorized TargetedHandoff + ManualUnbound on main
+    run_git_checked(&repo1, &["checkout", "main"]);
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+    let cap_handoff_r1_main = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo1,
+        &snap_r1_main,
+        &json!({"goal": "HANDOFF_REPO1_MAIN", "pinned_locations": ["main.rs:L1"], "next_steps": ["Claim"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Claude),
+            target_session_id: Some("sess-shared".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+    let cap_unbound_r1_main = persist_validated_capsule(
+        &iso.storage,
+        &repo1,
+        &snap_r1_main,
+        &json!({"goal": "VISIBLE_UNBOUND_REPO1_MAIN", "pinned_locations": ["main.rs:L1"], "next_steps": ["Own"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+
+    // A & G & I: Caller in (repo1, main, Claude, sess-shared, no task/role) sees ONLY own private + eligible handoff
+    for extra in [&[][..], &["--all"][..]] {
+        let mut args = vec!["--offline", "anchor", "list", "--repo", repo1.to_str().unwrap(), "--session", "sess-shared", "--json"];
+        args.extend_from_slice(extra);
+        let out = cli_cmd(&iso).env("CLAUDECODE", "1").args(&args).output().unwrap();
+        assert!(out.status.success());
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(v["count"], 2, "unexpected items for {extra:?}: {txt}");
+        assert!(txt.contains("SECRET_REPO1_MAIN"));
+        assert!(txt.contains("HANDOFF_REPO1_MAIN"));
+        assert!(txt.contains(&cap_handoff_r1_main.save_nonce));
+        // B/C/D/E/F: ZERO cross-repo, cross-worktree, cross-branch, or foreign ManualUnbound disclosure!
+        for secret in [
+            "SECRET_REPO1_WORKTREE",
+            "SECRET_REPO2_MAIN",
+            "SECRET_REPO1_BRANCH_B",
+            "SECRET_UNBOUND_REPO2",
+            "SECRET_UNBOUND_BRANCH_B",
+            "VISIBLE_UNBOUND_REPO1_MAIN",
+        ] {
+            assert!(!txt.contains(secret), "leaked {secret} in {txt}");
+        }
+    }
+    // Plain text list with `--all` also enforces same full boundaries and shows handoff rev/nonce
+    let text_list = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args(["--offline", "anchor", "list", "--repo", &repo1.to_string_lossy(), "--session", "sess-shared", "--all"])
+        .output()
+        .unwrap();
+    assert!(text_list.status.success());
+    let text_s = String::from_utf8_lossy(&text_list.stdout);
+    assert!(text_s.contains("SECRET_REPO1_MAIN"));
+    assert!(text_s.contains("HANDOFF_REPO1_MAIN"));
+    assert!(text_s.contains(&cap_handoff_r1_main.save_nonce));
+    assert!(!text_s.contains("SECRET_REPO2_MAIN"));
+    assert!(!text_s.contains("SECRET_REPO1_WORKTREE"));
+    assert!(!text_s.contains("SECRET_REPO1_BRANCH_B"));
+
+    // Verify exact show --id symmetry for (repo1, main, Claude, sess-shared)
+    assert!(cli_cmd(&iso).env("CLAUDECODE", "1").args(["--offline", "anchor", "show", "--id", cap_r1_main.checkpoint_id_or_key(), "--repo", &repo1.to_string_lossy(), "--session", "sess-shared"]).output().unwrap().status.success());
+    for denied in [&cap_r1_wt, &cap_r2_main, &cap_r1_b, &cap_unbound_r1_b, &cap_unbound_r2] {
+        let out = cli_cmd(&iso)
+            .env("CLAUDECODE", "1")
+            .args(["--offline", "anchor", "show", "--id", denied.checkpoint_id_or_key(), "--repo", &repo1.to_string_lossy(), "--session", "sess-shared"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ACCESS_DENIED"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(&denied.capsule.goal));
+    }
+
+    // F: Unbound CLI list / list --all on (repo1, main) sees ONLY ManualUnbound(repo1, main) + Cli->Claude handoff it authored, NEVER repo2 or feat/b!
+    let cli_all = cli_cmd(&iso)
+        .args(["--offline", "anchor", "list", "--repo", &repo1.to_string_lossy(), "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(cli_all.status.success());
+    let cli_s = String::from_utf8_lossy(&cli_all.stdout);
+    assert!(cli_s.contains(&cap_unbound_r1_main.capsule.goal));
+    assert!(cli_s.contains("HANDOFF_REPO1_MAIN"));
+    for forbidden in ["SECRET_REPO1_MAIN", "SECRET_REPO1_BRANCH_B", "SECRET_REPO2_MAIN", "SECRET_UNBOUND_BRANCH_B", "SECRET_UNBOUND_REPO2"] {
+        assert!(!cli_s.contains(forbidden), "unbound CLI leaked {forbidden}");
+    }
+
+    // H: LegacyUnresolved in repo1 usable ONLY via unbound CLI with --include-legacy on repo1, never on repo2
+    {
+        let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO anchor_capsules
+                 (scope_key, platform, repo_root, worktree_id, branch, handoff, revision, source_kind,
+                  capsule_json, rendered_markdown, git_snapshot_json, saved_at, scope_kind, render_version, save_nonce)
+                 VALUES ('q2_legacy_key', 'cli', ?1, ?2, 'main', 0, 1, 'migrated_v1', ?3, 'raw', ?4, ?5, 'legacy_unresolved', 1, '0123456789abcdef0123456789abcdef')",
+                params![
+                    &snap_r1_main.repo_root,
+                    &snap_r1_main.state_key,
+                    json!({
+                        "goal": "LEGACY_REPO1_GOAL",
+                        "user_constraints": ["Recover safely"],
+                        "pinned_locations": ["main.rs:L1"],
+                        "dead_ends": [],
+                        "completed_evicted": [],
+                        "next_steps": ["Recover"]
+                    }).to_string(),
+                    serde_json::to_string(&snap_r1_main).unwrap(),
+                    jev_core::now_unix_secs(),
+                ],
+            )
+            .unwrap();
+    }
+    let leg_r1 = cli_cmd(&iso)
+        .args(["--offline", "anchor", "list", "--repo", &repo1.to_string_lossy(), "--include-legacy", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(leg_r1.status.success());
+    assert!(String::from_utf8_lossy(&leg_r1.stdout).contains("LEGACY_REPO1_GOAL"));
+
+    let leg_r2 = cli_cmd(&iso)
+        .args(["--offline", "anchor", "list", "--repo", &repo2.to_string_lossy(), "--include-legacy", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(leg_r2.status.success());
+    assert!(!String::from_utf8_lossy(&leg_r2.stdout).contains("LEGACY_REPO1_GOAL"));
     scrub_host_env();
 }

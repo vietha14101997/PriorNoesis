@@ -231,6 +231,23 @@ pub struct ClaimOptions {
     pub expected_dest_save_nonce: Option<String>,
 }
 
+/// Validates the canonical 32-lowercase-hex format emitted by `generate_unique_token`.
+pub fn is_valid_save_nonce(nonce: &str) -> bool {
+    let trimmed = nonce.trim();
+    trimmed.len() == 32 && trimmed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl ClaimOptions {
+    /// Construct generation-bound claim options matching a specific targeted handoff receipt.
+    pub fn for_source_generation(revision: i64, save_nonce: impl Into<String>) -> Self {
+        Self {
+            expected_source_revision: Some(revision),
+            expected_source_save_nonce: Some(save_nonce.into()),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimOutcome {
@@ -482,7 +499,7 @@ pub fn authorize_record_read(
                 "legacy recovery (--include-legacy) requires an unbound standalone CLI caller without host/session/task/role context".to_string(),
             ));
         }
-        if require_same_repo && !caller.repo_root.is_empty() && rec.repo_root != caller.repo_root {
+        if require_same_repo && (caller.repo_root.is_empty() || rec.repo_root != caller.repo_root) {
             return Err(AnchorError::Unauthorized(format!(
                 "checkpoint '{}' belongs to repository '{}', not '{}'",
                 rec.checkpoint_id_or_key(),
@@ -747,11 +764,13 @@ pub fn list_capsules_authorized(
             "legacy recovery (--include-legacy) requires an unbound standalone CLI caller without host/session/task/role context".to_string(),
         ));
     }
+    // `--all` is a selection option, never a cross-repo/cross-worktree/cross-branch authorization grant.
+    // Enforce identical full boundary ACLs as `load_capsule_by_id_authorized` (`show --id`).
     let repo_filter = (!all_repos && !caller.repo_root.is_empty()).then_some(caller.repo_root.as_str());
     let all_rows = list_capsules(state_db, repo_filter)?;
     Ok(all_rows
         .into_iter()
-        .filter(|rec| authorize_record_read(rec, caller, !all_repos, false, include_legacy).is_ok())
+        .filter(|rec| authorize_record_read(rec, caller, true, true, include_legacy).is_ok())
         .collect())
 }
 
@@ -2250,6 +2269,29 @@ pub fn claim_capsule_into_scope_v2(
     if trimmed_id.is_empty() {
         return Err(AnchorError::NotFound(id_or_key.to_string()));
     }
+    // Q1: Require exact, well-formed source generation binding BEFORE any store lookup,
+    // disclosure, destination inspection/mutation, or claim bookkeeping.
+    let exp_rev = opts
+        .expected_source_revision
+        .filter(|rev| *rev >= 1)
+        .ok_or_else(|| {
+            AnchorError::GenerationMismatch(
+                "anchor claim requires exact positive --source-revision and 32-hex --source-nonce"
+                    .to_string(),
+            )
+        })?;
+    let exp_nonce = opts
+        .expected_source_save_nonce
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| is_valid_save_nonce(n))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            AnchorError::GenerationMismatch(
+                "anchor claim requires exact positive --source-revision and 32-hex --source-nonce"
+                    .to_string(),
+            )
+        })?;
     let clean_task = clean_scope_token(task_id);
     let clean_role = clean_scope_token(role);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
@@ -2311,24 +2353,13 @@ pub fn claim_capsule_into_scope_v2(
             source.checkpoint_id_or_key()
         )));
     }
-    if let Some(exp_rev) = opts.expected_source_revision {
-        if source.revision != exp_rev {
-            return Err(AnchorError::GenerationMismatch(format!(
-                "source revision mismatch for '{}': actual r{}, expected r{}",
-                source.checkpoint_id_or_key(),
-                source.revision,
-                exp_rev
-            )));
-        }
-    }
-    if let Some(ref exp_nonce) = opts.expected_source_save_nonce {
-        let exp_trim = exp_nonce.trim();
-        if !exp_trim.is_empty() && source.save_nonce != exp_trim {
-            return Err(AnchorError::GenerationMismatch(format!(
-                "source save_nonce mismatch for '{}'",
-                source.checkpoint_id_or_key()
-            )));
-        }
+    // Q1: Validate exact source revision and save_nonce inside the atomic transaction
+    // without echoing stored values on mismatch, before touching destination or claims ledger.
+    if source.revision != exp_rev || source.save_nonce != exp_nonce {
+        return Err(AnchorError::GenerationMismatch(format!(
+            "source generation binding mismatch for '{}': provided revision/nonce does not match current handoff generation",
+            source.checkpoint_id_or_key()
+        )));
     }
 
     let target_scope = AnchorScopeV2::session_private(
@@ -2559,7 +2590,7 @@ pub fn claim_capsule_into_scope_v2(
     })
 }
 
-/// Wrapper preserving the previous signature using default safe claim options (rejects existing destination unless replaced).
+/// Generation-bound convenience wrapper enforcing mandatory source revision and save_nonce.
 #[allow(clippy::too_many_arguments)]
 pub fn claim_capsule_into_scope(
     storage: &StorageManager,
@@ -2569,6 +2600,8 @@ pub fn claim_capsule_into_scope(
     session_id: &str,
     task_id: Option<&str>,
     role: Option<&str>,
+    expected_source_revision: i64,
+    expected_source_save_nonce: &str,
 ) -> Result<StoredCapsuleRecord, AnchorError> {
     claim_capsule_into_scope_v2(
         storage,
@@ -2578,7 +2611,7 @@ pub fn claim_capsule_into_scope(
         session_id,
         task_id,
         role,
-        &ClaimOptions::default(),
+        &ClaimOptions::for_source_generation(expected_source_revision, expected_source_save_nonce),
     )
     .map(|r| r.record)
 }
@@ -2822,6 +2855,8 @@ mod tests {
             "sess-b",
             None,
             None,
+            rev2.revision,
+            &rev2.save_nonce,
         )
         .unwrap_err();
         assert!(matches!(priv_err, AnchorError::Unauthorized(_)));
@@ -2861,7 +2896,7 @@ mod tests {
             "sess-b",
             None,
             None,
-            &ClaimOptions::default(),
+            &ClaimOptions::for_source_generation(targeted.revision, &targeted.save_nonce),
         )
         .unwrap();
         assert_eq!(claimed_res.outcome, ClaimOutcome::Created);
@@ -2884,7 +2919,7 @@ mod tests {
             "sess-b",
             None,
             None,
-            &ClaimOptions::default(),
+            &ClaimOptions::for_source_generation(targeted.revision, &targeted.save_nonce),
         )
         .unwrap();
         assert_eq!(repeat.outcome, ClaimOutcome::AlreadyClaimedSameGeneration);

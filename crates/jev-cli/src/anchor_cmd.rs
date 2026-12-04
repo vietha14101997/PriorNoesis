@@ -607,10 +607,11 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                         sanitized_record.rendered_markdown = safe_md.clone();
                         sanitized_record.render_version = CURRENT_RENDER_VERSION;
                         if legacy_unresolved {
-                            // Do not fabricate provenance fields or expose raw legacy markdown via nested JSON.
+                            // Do not fabricate provenance fields or expose raw legacy markdown/nonces via nested JSON.
                             sanitized_record.session_id = None;
                             sanitized_record.task_id = None;
                             sanitized_record.role = None;
+                            sanitized_record.save_nonce = String::new();
                         }
                         println!(
                             "{}",
@@ -687,6 +688,8 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                             .map(|r| {
                                 let age_min = ((now - r.saved_at) / 60.0 * 10.0).round() / 10.0;
                                 let is_leg = r.scope_kind == AnchorScopeKind::LegacyUnresolved;
+                                let handoff_nonce = (!is_leg && r.scope_kind == AnchorScopeKind::TargetedHandoff)
+                                    .then_some(r.save_nonce.as_str());
                                 json!({
                                     "checkpoint_id": r.checkpoint_id_or_key(),
                                     "scope_key": r.scope_key,
@@ -702,6 +705,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                                     "target_session_id": r.target_session_id,
                                     "claimed_from": r.claimed_from,
                                     "revision": r.revision,
+                                    "save_nonce": handoff_nonce,
                                     "expired": !r.is_fresh_at(now),
                                     "age_min": age_min,
                                     "goal": r.capsule.goal,
@@ -732,14 +736,20 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                                     r.session_id.as_deref().unwrap_or("unbound")
                                 )
                             };
+                            let gen_note = if !is_leg && r.scope_kind == AnchorScopeKind::TargetedHandoff {
+                                format!(" | r{} | nonce={}", r.revision, r.save_nonce)
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "{} | {} | {} | br={} | task={} | role={} | expired={} ({}m) | {}",
+                                "{} | {} | {} | br={} | task={} | role={}{} | expired={} ({}m) | {}",
                                 r.checkpoint_id_or_key(),
                                 r.scope_kind.as_str(),
                                 orig,
                                 r.branch.as_deref().unwrap_or("-"),
                                 if is_leg { "-" } else { r.task_id.as_deref().unwrap_or("-") },
                                 if is_leg { "-" } else { r.role.as_deref().unwrap_or("-") },
+                                gen_note,
                                 !r.is_fresh_at(now),
                                 age_min,
                                 r.capsule.goal
@@ -1170,14 +1180,22 @@ fn print_receipt_inner(
             Some(ClaimOutcome::AlreadyClaimedSameGeneration) => " | claim=already_claimed",
             None => "",
         };
+        let gen_tag = if claim_outcome.is_none() && rec.scope_kind == AnchorScopeKind::TargetedHandoff {
+            let tgt_p = rec.target_platform.map(|p| p.as_str()).unwrap_or("none");
+            let tgt_s = rec.target_session_id.as_deref().unwrap_or("none");
+            format!(" | nonce={} | target={}:{}", rec.save_nonce, tgt_p, tgt_s)
+        } else {
+            String::new()
+        };
         println!(
-            "ANCHOR_SAVED | id={} | {} | r{} | ~{} tokens | {}@{}{}",
+            "ANCHOR_SAVED | id={} | {} | r{} | ~{} tokens | {}@{}{}{}",
             rec.checkpoint_id_or_key(),
             rec.scope_kind.as_str(),
             rec.revision,
             tok_est,
             rec.git_snapshot.branch,
             sha,
+            gen_tag,
             outcome_tag
         );
         if !rec.jev_audit.ok {

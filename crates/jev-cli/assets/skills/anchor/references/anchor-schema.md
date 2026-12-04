@@ -21,7 +21,7 @@ Manual checkpoints persist in durable `JEV_DATA_DIR/state.sqlite` (`anchor_capsu
 - `{{JEV_CMD}} anchor quick-save [--repo .] --goal <TEXT> [--constraint <TEXT>...] [--pin <TEXT>...] [--dead-end <TEXT>...] [--done <TEXT>...] [--next <TEXT>...] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--handoff] [--target-platform <P> --target-session <S>] [--audit] [--no-verify-pins] [--force] [--compact]`
 - `{{JEV_CMD}} anchor show [--repo .] [--id <ID>] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--include-legacy] [--json]`
 - `{{JEV_CMD}} anchor list [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] [--include-legacy] [--all] [--json]`
-- `{{JEV_CMD}} anchor claim <ID> [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] [--source-revision <REV>] [--source-nonce <NONCE>] [--replace] [--compact]`
+- `{{JEV_CMD}} anchor claim <ID> [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] --source-revision <REV> --source-nonce <NONCE> [--replace] [--compact]`
 - `{{JEV_CMD}} anchor status [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>]`
 - `{{JEV_CMD}} anchor clear [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--distill] [--evidence <STR>] [--no-jev]`
 - `{{JEV_CMD}} anchor telemetry [--repo .] [--since-hours 0] [--json]`

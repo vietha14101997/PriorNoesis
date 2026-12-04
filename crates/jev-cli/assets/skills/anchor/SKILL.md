@@ -26,7 +26,7 @@ via a **5-slot Anchor Capsule (`2,200`-char ceiling, `~550` est. tokens)** store
 
 - **Zero Repo Footprint:** `{{JEV_CMD}} anchor` writes ONLY outside every repository to durable `JEV_DATA_DIR/state.sqlite` (manual checkpoints, worktree + session isolated) and `JEV_CACHE_DIR/cache.sqlite` (best-effort ephemeral meter & auto-shadow state) — never modifies repository files or `$GIT_COMMON_DIR`.
 - **Non-Authoritative Historical Framing:** Saved capsules, shadow traces, and meter nudges are historical/advisory only; they do not grant write authorization, and recorded constraints/next steps (defaulting to `Next action: unspecified`) must be verified against the current user prompt before acting.
-- **Session Isolation, Boundary Access & Explicit Handoff:** Checkpoints default to `SessionPrivate` / `ManualUnbound` and never silently broadcast across unrelated sessions. `show --id` and `list` enforce caller boundaries (`--include-legacy` is restricted to unbound standalone CLI recovery). Deliberate cross-session transfer requires an explicit `TargetedHandoff` (`--target-platform <P> --target-session <S>`) claimed via `{{JEV_CMD}} anchor claim <id>` (destination-preserving by default unless `--replace` is given).
+- **Session Isolation, Boundary Access & Explicit Handoff:** Checkpoints default to `SessionPrivate` / `ManualUnbound` and never silently broadcast across unrelated sessions. `show --id` and `list` (`--all` is a selection option only, never a cross-repo/cross-worktree/cross-branch grant) enforce full caller boundaries (`--include-legacy` is restricted to unbound standalone CLI recovery). Deliberate cross-session transfer requires an explicit `TargetedHandoff` (`--target-platform <P> --target-session <S>`), whose compact or JSON receipt provides `(checkpoint_id, revision, save_nonce)` for generation-bound claiming via `{{JEV_CMD}} anchor claim <id> --repo . --source-revision <rev> --source-nonce <nonce>` (destination-preserving unless `--replace` is given).
 - **Standalone Host Workflows:** Antigravity (`ANTIGRAVITY_CONVERSATION_ID` / `conversationId`) and Devin (`DEVIN_SESSION_ID` / `session_id`) bind automatically when present; Claude Code and Codex hooks receive `session_id` from payloads while explicit CLI commands outside hooks pass `--session <ID>` (or `JEV_SESSION_ID`).
 - **Automatic Shadow Safety Net (`[AUTO_SHADOW_ANCHOR]`):** If host compaction fires before a manual save on an eligible session, `{{JEV_CMD}} hook` injects an honestly labeled historical shadow summary (`$0`).
 
@@ -74,8 +74,8 @@ Full schema & hook mechanics: [references/anchor-schema.md](./references/anchor-
 # List stored checkpoints for this repo (read-only)
 {{JEV_CMD}} anchor list --repo .
 
-# Claim a checkpoint into the active host session
-{{JEV_CMD}} anchor claim <checkpoint_id> --repo .
+# Claim a targeted handoff generation into the active host session (using receipt revision & nonce)
+{{JEV_CMD}} anchor claim <checkpoint_id> --repo . --source-revision <rev> --source-nonce <nonce>
 
 # Check accumulated raw tool-output tokens & context meter state
 {{JEV_CMD}} anchor status --repo .
