@@ -5,19 +5,25 @@ pub mod store;
 pub mod transcript;
 
 pub use capsule::{
-    audit_capsule, format_drift_banner, infer_default_pins, validate_and_render_capsule,
-    verify_pins, AnchorCapsule, AuditResult,
+    audit_capsule, format_drift_banner, format_drift_banner_checked, infer_default_pins,
+    render_capsule_markdown, validate_and_render_capsule, verify_pins, AnchorCapsule, AuditResult,
+    RenderProvenance, CURRENT_RENDER_VERSION,
 };
 pub use meter::{
     evaluate_pre_invocation_nudge, next_nudge_delta, AdaptiveMeterState, NudgeDecision,
 };
 pub use shadow::{
     extract_accessed_file_paths, extract_tool_name_and_args, extract_tool_output_chars,
-    has_shadow_state, render_shadow_capsule, update_shadow_and_check_milestone, ShadowState,
+    has_shadow_state, has_shadow_state_for_scope, render_shadow_capsule,
+    render_shadow_capsule_checked, update_shadow_and_check_milestone, ShadowState,
 };
 pub use store::{
-    clear_capsule_and_shadow, load_meter, persist_validated_capsule, resolve_effective_capsule,
-    save_meter, save_shadow_state, load_shadow_state, StoredCapsuleRecord,
+    claim_capsule_into_scope, clear_capsule_and_shadow, commit_capsule_emitted_cas, list_capsules,
+    load_capsule_by_id_or_key, load_capsule_by_scope_checked, load_meter, load_shadow_state,
+    mark_capsule_needs_reinject, persist_validated_capsule, persist_validated_capsule_v2,
+    persist_validated_capsule_with_resolver, resolve_anchor_lookup, resolve_effective_capsule,
+    save_meter, save_shadow_state, AnchorLoadError, AnchorLookupResult, PersistOptions,
+    ResolveMeta, StoredCapsuleRecord,
 };
 pub use transcript::{detect_live_transcript_bytes, scan_antigravity_transcript, TranscriptScanResult};
 
@@ -39,6 +45,14 @@ pub enum AnchorError {
     PinVerificationFailed(String),
     #[error("{0}")]
     QualityRejected(String),
+    #[error("anchor scope collision: {0}")]
+    ScopeCollision(String),
+    #[error("anchor checkpoint not found: {0}")]
+    NotFound(String),
+    #[error("anchor lookup ambiguous: {0}")]
+    Ambiguous(String),
+    #[error("anchor storage unavailable: {0}")]
+    Unavailable(String),
     #[error("storage error: {0}")]
     Storage(#[from] jev_storage::StorageError),
     #[error("sqlite error: {0}")]

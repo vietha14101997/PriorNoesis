@@ -98,7 +98,200 @@ impl HostSessionKey {
     }
 }
 
-/// Scopes `anchor_capsules` and `anchor_shadow_state` to a specific worktree/branch/task/role.
+/// Normalize an optional identity scope token (trimming whitespace and dropping empty / case-insensitive `"default"`).
+pub fn clean_scope_token(val: Option<&str>) -> Option<String> {
+    let s = val?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn clean_opt_nonempty(val: Option<&str>) -> Option<String> {
+    let s = val?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// Classification of an Anchor capsule's disclosure and continuity boundary (`ANCHOR-02A/B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorScopeKind {
+    SessionPrivate,
+    ManualUnbound,
+    TargetedHandoff,
+    LegacyUnresolved,
+}
+
+impl AnchorScopeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionPrivate => "session_private",
+            Self::ManualUnbound => "manual_unbound",
+            Self::TargetedHandoff => "targeted_handoff",
+            Self::LegacyUnresolved => "legacy_unresolved",
+        }
+    }
+
+    pub fn parse_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "session_private" => Self::SessionPrivate,
+            "manual_unbound" => Self::ManualUnbound,
+            "targeted_handoff" => Self::TargetedHandoff,
+            _ => Self::LegacyUnresolved,
+        }
+    }
+}
+
+/// Collision-safe canonical scope for `anchor_capsules` and `anchor_shadow_state` using framed BLAKE3-256.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AnchorScopeV2 {
+    pub scope_kind: AnchorScopeKind,
+    pub platform: Platform,
+    pub repo_root: String,
+    pub worktree_id: String,
+    pub branch: Option<String>,
+    pub session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub role: Option<String>,
+    pub target_platform: Option<Platform>,
+    pub target_session_id: Option<String>,
+}
+
+impl AnchorScopeV2 {
+    /// Construct a `SessionPrivate` scope. Returns `None` if `session_id` is empty or `"default"`.
+    pub fn session_private(
+        platform: Platform,
+        repo_root: impl Into<String>,
+        worktree_id: impl Into<String>,
+        branch: Option<&str>,
+        session_id: &str,
+        task_id: Option<&str>,
+        role: Option<&str>,
+    ) -> Option<Self> {
+        let clean_sid = clean_scope_token(Some(session_id))?;
+        Some(Self {
+            scope_kind: AnchorScopeKind::SessionPrivate,
+            platform,
+            repo_root: repo_root.into(),
+            worktree_id: worktree_id.into(),
+            branch: clean_opt_nonempty(branch),
+            session_id: Some(clean_sid),
+            task_id: clean_scope_token(task_id),
+            role: clean_scope_token(role),
+            target_platform: None,
+            target_session_id: None,
+        })
+    }
+
+    /// Construct a `ManualUnbound` scope for explicit sessionless CLI checkpoints (never auto-restored by hooks).
+    pub fn manual_unbound(
+        platform: Platform,
+        repo_root: impl Into<String>,
+        worktree_id: impl Into<String>,
+        branch: Option<&str>,
+        task_id: Option<&str>,
+        role: Option<&str>,
+    ) -> Self {
+        Self {
+            scope_kind: AnchorScopeKind::ManualUnbound,
+            platform,
+            repo_root: repo_root.into(),
+            worktree_id: worktree_id.into(),
+            branch: clean_opt_nonempty(branch),
+            session_id: None,
+            task_id: clean_scope_token(task_id),
+            role: clean_scope_token(role),
+            target_platform: None,
+            target_session_id: None,
+        }
+    }
+
+    /// Construct a `TargetedHandoff` scope. Returns `None` if `target_session_id` is empty or `"default"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn targeted_handoff(
+        platform: Platform,
+        repo_root: impl Into<String>,
+        worktree_id: impl Into<String>,
+        branch: Option<&str>,
+        sender_session_id: Option<&str>,
+        task_id: Option<&str>,
+        role: Option<&str>,
+        target_platform: Platform,
+        target_session_id: &str,
+    ) -> Option<Self> {
+        let clean_target_sid = clean_scope_token(Some(target_session_id))?;
+        Some(Self {
+            scope_kind: AnchorScopeKind::TargetedHandoff,
+            platform,
+            repo_root: repo_root.into(),
+            worktree_id: worktree_id.into(),
+            branch: clean_opt_nonempty(branch),
+            session_id: clean_scope_token(sender_session_id),
+            task_id: clean_scope_token(task_id),
+            role: clean_scope_token(role),
+            target_platform: Some(target_platform),
+            target_session_id: Some(clean_target_sid),
+        })
+    }
+
+    /// Unambiguous 64-hex BLAKE3-256 scope key encoding presence/absence tags for all optional fields.
+    pub fn scope_hash(&self) -> String {
+        let br = self.branch.as_deref();
+        let sess = self.session_id.as_deref();
+        let task = self.task_id.as_deref();
+        let role = self.role.as_deref();
+        let tplat = self.target_platform.map(|p| p.as_str());
+        let tsess = self.target_session_id.as_deref();
+        framed_blake3_hex(&[
+            (b"DOMAIN", b"ANCHOR_SCOPE_V2"),
+            (b"KIND", self.scope_kind.as_str().as_bytes()),
+            (b"PLAT", self.platform.as_str().as_bytes()),
+            (b"REPO", self.repo_root.as_bytes()),
+            (b"WT", self.worktree_id.as_bytes()),
+            (b"BR_P", if br.is_some() { b"1" } else { b"0" }),
+            (b"BR", br.unwrap_or("").as_bytes()),
+            (b"SESS_P", if sess.is_some() { b"1" } else { b"0" }),
+            (b"SESS", sess.unwrap_or("").as_bytes()),
+            (b"TASK_P", if task.is_some() { b"1" } else { b"0" }),
+            (b"TASK", task.unwrap_or("").as_bytes()),
+            (b"ROLE_P", if role.is_some() { b"1" } else { b"0" }),
+            (b"ROLE", role.unwrap_or("").as_bytes()),
+            (b"TPLAT_P", if tplat.is_some() { b"1" } else { b"0" }),
+            (b"TPLAT", tplat.unwrap_or("").as_bytes()),
+            (b"TSESS_P", if tsess.is_some() { b"1" } else { b"0" }),
+            (b"TSESS", tsess.unwrap_or("").as_bytes()),
+        ])
+    }
+
+    /// Unambiguous 64-hex BLAKE3-256 execution boundary digest for `hook_pending_queue` scoping.
+    pub fn boundary_digest(&self) -> String {
+        let br = self.branch.as_deref();
+        let sess = self.session_id.as_deref();
+        let task = self.task_id.as_deref();
+        let role = self.role.as_deref();
+        framed_blake3_hex(&[
+            (b"DOMAIN", b"ANCHOR_BOUNDARY_V2"),
+            (b"PLAT", self.platform.as_str().as_bytes()),
+            (b"SESS_P", if sess.is_some() { b"1" } else { b"0" }),
+            (b"SESS", sess.unwrap_or("").as_bytes()),
+            (b"REPO", self.repo_root.as_bytes()),
+            (b"WT", self.worktree_id.as_bytes()),
+            (b"BR_P", if br.is_some() { b"1" } else { b"0" }),
+            (b"BR", br.unwrap_or("").as_bytes()),
+            (b"TASK_P", if task.is_some() { b"1" } else { b"0" }),
+            (b"TASK", task.unwrap_or("").as_bytes()),
+            (b"ROLE_P", if role.is_some() { b"1" } else { b"0" }),
+            (b"ROLE", role.unwrap_or("").as_bytes()),
+        ])
+    }
+}
+
+/// Legacy v1/v2.0 compatibility scope helper (preserved for legacy compatibility tests).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorktreeSessionScope {
     pub platform: Platform,

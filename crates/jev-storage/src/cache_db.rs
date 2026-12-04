@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS hook_pending_queue (
     host_session_key    TEXT NOT NULL,
     text_hash           TEXT NOT NULL,
     item_json           TEXT NOT NULL,
+    boundary_digest     TEXT NOT NULL DEFAULT '',
     created_at          REAL NOT NULL,
     expires_at          REAL NOT NULL,
     UNIQUE(host_session_key, text_hash)
@@ -151,8 +152,42 @@ pub struct CacheDb {
     budget_ms: u64,
 }
 
+#[cfg(unix)]
+fn enforce_owner_private_cache_and_sidecars(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let p = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if md.file_type().is_file() && (md.permissions().mode() & 0o077) != 0 {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
 impl CacheDb {
     pub fn open(path: &Path, budget: LockWaitBudget) -> Result<Self, StorageError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(md) = std::fs::symlink_metadata(path) {
+                if md.file_type().is_file() {
+                    enforce_owner_private_cache_and_sidecars(path);
+                }
+            } else {
+                let _ = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path);
+            }
+        }
         let budget_ms = budget.millis();
         let conn = Connection::open(path).map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         conn.busy_timeout(Duration::from_millis(budget_ms))
@@ -167,10 +202,7 @@ impl CacheDb {
         let mut db = Self { conn, budget_ms };
         db.migrate()?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        enforce_owner_private_cache_and_sidecars(path);
         Ok(db)
     }
 
@@ -179,7 +211,7 @@ impl CacheDb {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if user_ver >= 2 {
+        if user_ver >= 3 {
             return Ok(());
         }
         if user_ver == 0 {
@@ -188,6 +220,7 @@ impl CacheDb {
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
         self.ensure_locate_artifacts_v2_columns()?;
+        self.ensure_hook_pending_queue_v3_columns()?;
         let current_ver: i64 = self
             .conn
             .query_row(
@@ -196,17 +229,39 @@ impl CacheDb {
                 |row| row.get(0),
             )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if current_ver < 2 {
+        if current_ver < 3 {
             self.conn
                 .execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
                     params![now_unix_secs()],
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
         self.conn
-            .execute_batch("PRAGMA user_version = 2;")
+            .execute_batch("PRAGMA user_version = 3;")
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        Ok(())
+    }
+
+    fn ensure_hook_pending_queue_v3_columns(&self) -> Result<(), StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(hook_pending_queue)")
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        if !cols.contains("boundary_digest") {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE hook_pending_queue ADD COLUMN boundary_digest TEXT NOT NULL DEFAULT ''",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        }
         Ok(())
     }
 

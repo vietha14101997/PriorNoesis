@@ -1,6 +1,6 @@
 use crate::{AUTO_EXPIRE_SECONDS, MAX_CAPSULE_CHARS};
 use jev_core::git::GitSnapshot;
-use jev_core::now_unix_secs;
+use jev_core::{now_unix_secs, AnchorScopeKind, AnchorScopeV2, Platform};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,6 +55,56 @@ pub struct ShadowState {
     pub last_memory_gate_plan_sig: String,
     pub last_memory_gate_sha: String,
     pub memory_gate_shown: bool,
+    #[serde(default)]
+    pub scope_platform: Option<Platform>,
+    #[serde(default)]
+    pub scope_repo_root: Option<String>,
+    #[serde(default)]
+    pub scope_worktree_id: Option<String>,
+    #[serde(default)]
+    pub scope_branch: Option<String>,
+    #[serde(default)]
+    pub scope_session_id: Option<String>,
+    #[serde(default)]
+    pub scope_task_id: Option<String>,
+    #[serde(default)]
+    pub scope_role: Option<String>,
+    #[serde(default)]
+    pub task_completed: bool,
+}
+
+impl ShadowState {
+    pub fn bind_scope(&mut self, scope: &AnchorScopeV2) {
+        self.scope_platform = Some(scope.platform);
+        self.scope_repo_root = Some(scope.repo_root.clone());
+        self.scope_worktree_id = Some(scope.worktree_id.clone());
+        self.scope_branch = scope.branch.clone();
+        self.scope_session_id = scope.session_id.clone();
+        self.scope_task_id = scope.task_id.clone();
+        self.scope_role = scope.role.clone();
+    }
+
+    pub fn matches_scope(&self, expected: &AnchorScopeV2) -> bool {
+        if expected.scope_kind != AnchorScopeKind::SessionPrivate || expected.session_id.is_none() {
+            return false;
+        }
+        let Some(p) = self.scope_platform else {
+            return false;
+        };
+        let Some(ref rr) = self.scope_repo_root else {
+            return false;
+        };
+        let Some(ref wt) = self.scope_worktree_id else {
+            return false;
+        };
+        p == expected.platform
+            && rr == &expected.repo_root
+            && wt == &expected.worktree_id
+            && self.scope_branch == expected.branch
+            && self.scope_session_id == expected.session_id
+            && self.scope_task_id == expected.task_id
+            && self.scope_role == expected.role
+    }
 }
 
 pub fn extract_tool_name_and_args(payload: &Value) -> (String, Value) {
@@ -211,6 +261,9 @@ fn active_shadow_files(raw: &[String], shadow: &ShadowState, snap: Option<&GitSn
 }
 
 pub fn has_shadow_state(shadow: &ShadowState, snap: Option<&GitSnapshot>) -> bool {
+    if shadow.task_completed {
+        return false;
+    }
     if let Some(sn) = snap {
         if !shadow.git_state_key.is_empty() && shadow.git_state_key != sn.state_key {
             return false;
@@ -230,18 +283,36 @@ pub fn has_shadow_state(shadow: &ShadowState, snap: Option<&GitSnapshot>) -> boo
         || !shadow.shadow_goal.is_empty()
 }
 
+pub fn has_shadow_state_for_scope(
+    shadow: &ShadowState,
+    snap: Option<&GitSnapshot>,
+    expected: &AnchorScopeV2,
+) -> bool {
+    shadow.matches_scope(expected) && has_shadow_state(shadow, snap)
+}
+
 pub fn render_shadow_capsule(shadow: &ShadowState, git_snap: &GitSnapshot) -> String {
+    render_shadow_capsule_checked(shadow, git_snap, true)
+}
+
+pub fn render_shadow_capsule_checked(
+    shadow: &ShadowState,
+    git_snap: &GitSnapshot,
+    dirty_known: bool,
+) -> String {
     let sha = if git_snap.head_sha.is_empty() {
         "uncommitted"
     } else {
         &git_snap.head_sha
     };
+    let dirty_disp = if dirty_known {
+        git_snap.dirty_count.to_string()
+    } else {
+        "unmeasured".to_string()
+    };
     let mut lines = vec![
-        "[AUTO_SHADOW_ANCHOR — Unverified Fallback]".to_string(),
-        format!(
-            "Git: `{}` @ `{sha}` (dirty={})",
-            git_snap.branch, git_snap.dirty_count
-        ),
+        "[AUTO_SHADOW_ANCHOR — Unverified Historical Fallback (Non-Authoritative)]".to_string(),
+        format!("Git: `{}` @ `{sha}` (dirty={dirty_disp})", git_snap.branch),
     ];
     let goal = if !shadow.shadow_goal.trim().is_empty() {
         shadow.shadow_goal.trim()
@@ -422,6 +493,7 @@ pub fn update_shadow_and_check_milestone(
         }
         if changed {
             list.truncate(cap);
+            shadow.task_completed = false;
             shadow.shadow_updated_at = now;
         }
     }
@@ -439,6 +511,7 @@ pub fn update_shadow_and_check_milestone(
                 let clean = line.trim_start_matches('#').trim();
                 if clean.chars().count() >= 8 {
                     shadow.shadow_goal = clean.chars().take(200).collect();
+                    shadow.task_completed = false;
                     shadow.shadow_updated_at = now;
                     break;
                 }
@@ -499,8 +572,19 @@ pub fn update_shadow_and_check_milestone(
             if !all_titles.is_empty() {
                 let done_len = done_list.len();
                 let open_len = open_list.len();
-                shadow.shadow_done_steps = done_list.into_iter().rev().take(5).rev().collect();
-                shadow.shadow_open_steps = open_list.into_iter().take(5).collect();
+                if pending_count == 0 && open_len == 0 {
+                    // 100% completed plan must not leak as an Active Objective across task boundaries.
+                    shadow.task_completed = true;
+                    shadow.shadow_goal.clear();
+                    shadow.shadow_focus.clear();
+                    shadow.shadow_done_steps.clear();
+                    shadow.shadow_open_steps.clear();
+                    shadow.shadow_needs_reinject = false;
+                } else {
+                    shadow.task_completed = false;
+                    shadow.shadow_done_steps = done_list.into_iter().rev().take(5).rev().collect();
+                    shadow.shadow_open_steps = open_list.into_iter().take(5).collect();
+                }
                 shadow.shadow_updated_at = now;
                 if all_titles.len() >= 4 && done_len >= 3 && pending_count == 0 && open_len <= 1 {
                     let plan_sig = hex::encode(&Sha1::digest(all_titles.join("|").as_bytes())[..6]);

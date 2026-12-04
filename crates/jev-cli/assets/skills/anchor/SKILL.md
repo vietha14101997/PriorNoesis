@@ -5,7 +5,7 @@ description: >-
   Checkpoints a <=2,200-char (~550-token) 5-slot Anchor Capsule (constraints, pinned locations,
   dead-ends, 1-line completed outcomes, next steps) in durable `state.sqlite` outside the repo and
   re-injects it automatically via `jev hook` after compaction or resume.
-argument-hint: "[quick-save|save|show|status|clear|telemetry]"
+argument-hint: "[quick-save|save|show|list|claim|status|clear|telemetry]"
 allowed-tools:
   - read
   - exec
@@ -24,8 +24,10 @@ via a **5-slot Anchor Capsule (`2,200`-char ceiling, `~550` est. tokens)** store
 
 ## 1. Storage & Hook Guarantees
 
-- **Zero Repo Footprint:** `{{JEV_CMD}} anchor` writes ONLY to `JEV_DATA_DIR/state.sqlite` (manual capsules) and `JEV_CACHE_DIR/cache.sqlite` (best-effort ephemeral meter & auto-shadow state) — never modifies repository files or `$GIT_COMMON_DIR`.
-- **Automatic Shadow Safety Net (`[AUTO_SHADOW_ANCHOR]`):** If host compaction fires before a manual save, `{{JEV_CMD}} hook` injects an honestly labeled shadow summary from tracked session edits and steps (`$0`).
+- **Zero Repo Footprint:** `{{JEV_CMD}} anchor` writes ONLY outside every repository to durable `JEV_DATA_DIR/state.sqlite` (manual checkpoints, worktree + session isolated) and `JEV_CACHE_DIR/cache.sqlite` (best-effort ephemeral meter & auto-shadow state) — never modifies repository files or `$GIT_COMMON_DIR`.
+- **Non-Authoritative Historical Framing:** Saved capsules and shadow traces provide historical context only; always verify recorded constraints and next steps against the current user prompt before acting.
+- **Session Isolation & Explicit Handoff:** Checkpoints default to session-private (`SessionPrivate` / `ManualUnbound`) and never silently broadcast across unrelated sessions. Move checkpoints intentionally with `{{JEV_CMD}} anchor claim <id>` or `--target-platform <P> --target-session <S>`.
+- **Automatic Shadow Safety Net (`[AUTO_SHADOW_ANCHOR]`):** If host compaction fires before a manual save on an eligible session, `{{JEV_CMD}} hook` injects an honestly labeled historical shadow summary (`$0`).
 
 ---
 
@@ -64,8 +66,15 @@ Full schema & hook mechanics: [references/anchor-schema.md](./references/anchor-
 ## 3. Inspecting, Resuming & Clearing
 
 ```bash
-# View active Anchor Capsule (+ git drift check)
+# View active Anchor Capsule (+ git drift check) or inspect a checkpoint by ID
 {{JEV_CMD}} anchor show --repo .
+{{JEV_CMD}} anchor show --id <checkpoint_id>
+
+# List stored checkpoints for this repo (read-only)
+{{JEV_CMD}} anchor list --repo .
+
+# Claim a checkpoint into the active host session
+{{JEV_CMD}} anchor claim <checkpoint_id> --repo .
 
 # Check accumulated raw tool-output tokens & context meter state
 {{JEV_CMD}} anchor status --repo .

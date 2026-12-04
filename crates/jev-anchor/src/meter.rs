@@ -112,7 +112,7 @@ pub fn evaluate_pre_invocation_nudge(
             let pct = ((usage as f64 / win as f64) * 100.0).round() as i64;
             return NudgeDecision::HighWater {
                 text: format!(
-                    "[Anchor Meter — High Context ~{}k/{}k tokens ({pct}%)] Approaching auto-compact ceiling. Safe in Plan Mode (cache-only): run `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` now to preserve exact working memory.",
+                    "[Anchor Meter — High Context ~{}k/{}k tokens ({pct}%)] Approaching auto-compact ceiling. Writes outside repo to durable state.sqlite + cache.sqlite (zero repo edits): run `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` now to preserve working memory.",
                     usage / 1000,
                     win / 1000
                 ),
@@ -187,11 +187,55 @@ pub fn evaluate_pre_invocation_nudge(
 pub fn format_anchor_meter_nudge(usage_prefix: &str, is_first: bool) -> String {
     if is_first {
         format!(
-            "[Anchor Meter] {usage_prefix} Run `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` (cache-only) at a safe boundary, then `/compact`."
+            "[Anchor Meter] {usage_prefix} Writes outside repo to durable `state.sqlite` + `cache.sqlite`: run `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` at a safe boundary, then `/compact`."
         )
     } else {
         format!(
             "[Anchor Meter] {usage_prefix} Consider `jev anchor quick-save --compact` at a safe boundary, then `/compact`."
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d2_nudges_truthfully_describe_external_sqlite_without_cache_only_or_plan_mode_claims() {
+        let mut hw_meter = AdaptiveMeterState {
+            provider_usage_tokens: Some(85_000),
+            context_window_tokens: Some(100_000),
+            ..Default::default()
+        };
+        match evaluate_pre_invocation_nudge(&mut hw_meter, 0, true, 1000.0) {
+            NudgeDecision::HighWater { text, .. } => {
+                assert!(!text.contains("cache-only"));
+                assert!(!text.contains("Safe in Plan Mode"));
+                assert!(text.contains("state.sqlite"));
+                assert!(text.contains("cache.sqlite"));
+            }
+            other => panic!("expected HighWater, got {other:?}"),
+        }
+
+        let mut early_meter = AdaptiveMeterState {
+            provider_usage_tokens: Some(73_000),
+            context_window_tokens: Some(100_000),
+            ..Default::default()
+        };
+        match evaluate_pre_invocation_nudge(&mut early_meter, 0, true, 1000.0) {
+            NudgeDecision::Meter { text, .. } => {
+                assert!(!text.contains("cache-only"));
+                assert!(!text.contains("Safe in Plan Mode"));
+                assert!(text.contains("state.sqlite"));
+                assert!(text.contains("cache.sqlite"));
+            }
+            other => panic!("expected Meter, got {other:?}"),
+        }
+
+        // Cooldown (90s) remains intact for regular nudges
+        assert!(matches!(
+            evaluate_pre_invocation_nudge(&mut early_meter, 120_000, true, 1030.0),
+            NudgeDecision::None
+        ));
     }
 }

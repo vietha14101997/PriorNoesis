@@ -7,13 +7,14 @@ description: Save, inspect, or clear the phase-boundary Context Anchor Capsule v
 
 Follow the `anchor` skill (`{{SKILL_ROOT}}/anchor/SKILL.md`):
 
-1. Inspect current bloat meter, active capsule, and suite telemetry:
+1. Inspect current bloat meter, active capsule, stored checkpoints, and suite telemetry:
    ```bash
    {{JEV_CMD}} anchor status --repo .
    {{JEV_CMD}} anchor show --repo .
+   {{JEV_CMD}} anchor list --repo .
    {{JEV_CMD}} anchor telemetry
    ```
-2. At a clean phase boundary (stored outside the repo in `JEV_DATA_DIR/state.sqlite`), save a fast checkpoint via `{{JEV_CMD}} anchor quick-save --compact --repo . --goal "<objective>" --pin "<file:L# — invariant>" --next "<next step>"` (or full JSON via `{{JEV_CMD}} anchor save --compact`), then compact context safely.
+2. At a clean phase boundary (stored outside the repo in durable `JEV_DATA_DIR/state.sqlite` + `JEV_CACHE_DIR/cache.sqlite`), save a fast checkpoint via `{{JEV_CMD}} anchor quick-save --compact --repo . --goal "<objective>" --pin "<file:L# — invariant>" --next "<next step>"` (or full JSON via `{{JEV_CMD}} anchor save --compact`), then compact context safely. Use `{{JEV_CMD}} anchor claim <checkpoint_id>` or `--target-platform <P> --target-session <S>` for explicit handoffs.
 3. Run `{{JEV_CMD}} anchor clear --repo .` (or `--distill --evidence <commit_sha>` to promote verified invariants into `/memory`) when the task is complete.
 
 <!-- jev-suite-managed -->

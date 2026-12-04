@@ -1,22 +1,41 @@
 use crate::{AnchorError, AUDIT_THRESHOLDS, MAX_CAPSULE_CHARS, MAX_EVICTED_ITEM_CHARS};
-use jev_core::estimate_tokens;
 use jev_core::git::{list_dirty_files, GitSnapshot};
+use jev_core::{estimate_tokens, AnchorScopeKind, Platform};
 use jev_judgment::{read_noul, DecisionBackend, DecisionRequest};
+use jev_storage::open_contained_regular_file_nofollow;
 use jev_symbol::{clean_symbol_name, AnchorResolver, LegacyV1Resolver, ResolveError};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
+
+pub const CURRENT_RENDER_VERSION: i64 = 2;
 
 static PIN_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,8})(?::L?(\d+)(?:-L?\d+)?)?(?:\s|$|—|--|::)")
         .expect("valid regex")
 });
+static PIN_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r":L?(\d+)(?:-L?\d+)?(?:\s|$|—|--|::)").expect("valid regex"));
 static PIN_SYM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"::([A-Za-z_][A-Za-z0-9_.]*)").expect("valid regex"));
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderProvenance {
+    pub checkpoint_id: Option<String>,
+    pub scope_kind: Option<AnchorScopeKind>,
+    pub platform: Option<Platform>,
+    pub session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub role: Option<String>,
+    pub target_platform: Option<Platform>,
+    pub target_session_id: Option<String>,
+    pub claimed_from: Option<String>,
+    pub legacy_unresolved: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnchorCapsule {
@@ -88,6 +107,93 @@ fn clean_str_list(
     Ok(cleaned)
 }
 
+/// Render a structured `AnchorCapsule` with non-authority historical framing and optional provenance.
+pub fn render_capsule_markdown(
+    capsule: &AnchorCapsule,
+    git_snap: &GitSnapshot,
+    provenance: Option<&RenderProvenance>,
+) -> String {
+    let sha_disp = if git_snap.head_sha.is_empty() {
+        "uncommitted"
+    } else {
+        &git_snap.head_sha
+    };
+    let mut md_lines = vec![
+        "[ANCHOR CAPSULE — Historical Working Memory (Non-Authoritative)]".to_string(),
+        "Authority: Historical context only; verify against the current user prompt before acting."
+            .to_string(),
+    ];
+    if let Some(prov) = provenance {
+        let mut p_parts = Vec::new();
+        if let Some(ref cid) = prov.checkpoint_id {
+            if !cid.is_empty() {
+                p_parts.push(format!("id={cid}"));
+            }
+        }
+        if let Some(kind) = prov.scope_kind {
+            p_parts.push(format!("scope={}", kind.as_str()));
+        }
+        if let Some(plat) = prov.platform {
+            let sid = prov.session_id.as_deref().unwrap_or("unbound");
+            p_parts.push(format!("origin={plat}:{sid}"));
+        }
+        if let Some(ref tid) = prov.task_id {
+            p_parts.push(format!("task={tid}"));
+        }
+        if let Some(ref r) = prov.role {
+            p_parts.push(format!("role={r}"));
+        }
+        if let (Some(tp), Some(ref ts)) = (prov.target_platform, &prov.target_session_id) {
+            p_parts.push(format!("target={tp}:{ts}"));
+        }
+        if let Some(ref cf) = prov.claimed_from {
+            if !cf.is_empty() {
+                p_parts.push(format!("claimed_from={cf}"));
+            }
+        }
+        if !p_parts.is_empty() {
+            md_lines.push(format!("Provenance: {}", p_parts.join(" | ")));
+        }
+        if prov.legacy_unresolved {
+            md_lines.push(
+                "Notice: Legacy record with unverified origin (read-only inspection).".to_string(),
+            );
+        }
+    }
+    md_lines.push(format!(
+        "Git: `{}` @ `{sha_disp}` (dirty={})",
+        git_snap.branch, git_snap.dirty_count
+    ));
+    md_lines.push(format!("Goal: {}", capsule.goal));
+    if !capsule.user_constraints.is_empty() {
+        md_lines.push("Recorded Constraints (verify against current prompt):".to_string());
+        for c in &capsule.user_constraints {
+            md_lines.push(format!("- {c}"));
+        }
+    }
+    md_lines.push("Pinned Locations & Invariants:".to_string());
+    for loc in &capsule.pinned_locations {
+        md_lines.push(format!("- {loc}"));
+    }
+    if !capsule.dead_ends.is_empty() {
+        md_lines.push("Dead-Ends (previously ruled out):".to_string());
+        for de in &capsule.dead_ends {
+            md_lines.push(format!("- {de}"));
+        }
+    }
+    if !capsule.completed_evicted.is_empty() {
+        md_lines.push("Completed (details evicted):".to_string());
+        for ev in &capsule.completed_evicted {
+            md_lines.push(format!("- {ev}"));
+        }
+    }
+    md_lines.push("Recorded Next Steps (historical):".to_string());
+    for ns in &capsule.next_steps {
+        md_lines.push(format!("- {ns}"));
+    }
+    md_lines.join("\n")
+}
+
 pub fn validate_and_render_capsule(
     raw: &Value,
     git_snap: &GitSnapshot,
@@ -125,55 +231,15 @@ pub fn validate_and_render_capsule(
     let next_steps = clean_str_list(obj.get("next_steps"), "next_steps", 1, 6, 240)?;
 
     let capsule = AnchorCapsule {
-        goal: goal.clone(),
-        user_constraints: constraints.clone(),
-        pinned_locations: locations.clone(),
-        dead_ends: dead_ends.clone(),
-        completed_evicted: evicted.clone(),
-        next_steps: next_steps.clone(),
+        goal,
+        user_constraints: constraints,
+        pinned_locations: locations,
+        dead_ends,
+        completed_evicted: evicted,
+        next_steps,
     };
 
-    let sha_disp = if git_snap.head_sha.is_empty() {
-        "uncommitted"
-    } else {
-        &git_snap.head_sha
-    };
-    let mut md_lines = vec![
-        "[ANCHOR CAPSULE — Authoritative Working Memory]".to_string(),
-        format!(
-            "Git: `{}` @ `{}` (dirty={})",
-            git_snap.branch, sha_disp, git_snap.dirty_count
-        ),
-        format!("Goal: {goal}"),
-    ];
-    if !constraints.is_empty() {
-        md_lines.push("User Constraints (MUST obey):".to_string());
-        for c in &constraints {
-            md_lines.push(format!("- {c}"));
-        }
-    }
-    md_lines.push("Pinned Locations & Invariants:".to_string());
-    for loc in &locations {
-        md_lines.push(format!("- {loc}"));
-    }
-    if !dead_ends.is_empty() {
-        md_lines.push("Dead-Ends (DO NOT retry):".to_string());
-        for de in &dead_ends {
-            md_lines.push(format!("- {de}"));
-        }
-    }
-    if !evicted.is_empty() {
-        md_lines.push("Completed (details evicted):".to_string());
-        for ev in &evicted {
-            md_lines.push(format!("- {ev}"));
-        }
-    }
-    md_lines.push("Next Atomic Steps:".to_string());
-    for ns in &next_steps {
-        md_lines.push(format!("- {ns}"));
-    }
-
-    let rendered = md_lines.join("\n");
+    let rendered = render_capsule_markdown(&capsule, git_snap, None);
     let r_len = rendered.chars().count();
     if r_len > MAX_CAPSULE_CHARS {
         return Err(AnchorError::InvalidSchema(format!(
@@ -182,6 +248,63 @@ pub fn validate_and_render_capsule(
         )));
     }
     Ok((capsule, rendered))
+}
+
+fn extract_pin_path_candidate(pin: &str) -> Option<(String, Option<usize>)> {
+    let trimmed = pin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(cap) = PIN_FILE_RE.captures(trimmed) {
+        let rel = cap.get(1).map(|m| m.as_str().to_string())?;
+        let line = cap.get(2).and_then(|m| m.as_str().parse::<usize>().ok());
+        return Some((rel, line));
+    }
+    let head_sep = trimmed
+        .find(|c: char| c.is_whitespace())
+        .into_iter()
+        .chain(trimmed.find("—"))
+        .chain(trimmed.find("--"))
+        .chain(trimmed.find("::"))
+        .min()
+        .unwrap_or(trimmed.len());
+    let head = &trimmed[..head_sep];
+    if head.is_empty() || head.contains("://") {
+        return None;
+    }
+    let line = PIN_LINE_RE
+        .captures(trimmed)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<usize>().ok());
+    let stripped = if let Some(idx) = head.find(':') {
+        let suffix = &head[idx + 1..];
+        let digits_only = suffix.strip_prefix('L').unwrap_or(suffix);
+        if !digits_only.is_empty()
+            && digits_only
+                .split(['-', 'L'])
+                .all(|p| p.is_empty() || p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            &head[..idx]
+        } else {
+            head
+        }
+    } else {
+        head
+    };
+    let has_sym = PIN_SYM_RE.is_match(trimmed);
+    let looks_like_path = stripped.starts_with('/')
+        || stripped.starts_with('\\')
+        || stripped.contains('/')
+        || stripped.contains('\\')
+        || stripped == ".."
+        || stripped == "."
+        || line.is_some()
+        || has_sym;
+    if looks_like_path {
+        Some((stripped.to_string(), line))
+    } else {
+        None
+    }
 }
 
 /// Deterministic pre-save pin verification (`--verify-pins`, default ON in v2.0).
@@ -196,54 +319,52 @@ pub fn verify_pins_with_resolver(
     resolver: &dyn AnchorResolver,
 ) -> Result<(), AnchorError> {
     for pin in pins {
-        if let Some(cap) = PIN_FILE_RE.captures(pin.trim()) {
-            let rel = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-            if rel.is_empty() {
-                continue;
-            }
-            let full = repo_root.join(rel);
-            if !full.is_file() {
+        let Some((rel, line_opt)) = extract_pin_path_candidate(pin) else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let mut file = open_contained_regular_file_nofollow(repo_root, &rel).map_err(|e| {
+            AnchorError::PinVerificationFailed(format!(
+                "Pinned file '{rel}' failed containment or regular-file check under {}: {e}",
+                repo_root.display()
+            ))
+        })?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| {
+            AnchorError::PinVerificationFailed(format!("Cannot read pinned file '{rel}': {e}"))
+        })?;
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(ln) = line_opt {
+            let total_lines = text.lines().count().max(1);
+            if ln == 0 || ln > total_lines {
                 return Err(AnchorError::PinVerificationFailed(format!(
-                    "Pinned file '{rel}' does not exist under {}",
-                    repo_root.display()
+                    "Pinned line {ln} out of bounds for '{rel}' ({total_lines} lines)"
                 )));
             }
-            let bytes = fs::read(&full).map_err(|e| {
-                AnchorError::PinVerificationFailed(format!("Cannot read pinned file '{rel}': {e}"))
-            })?;
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(ln_m) = cap.get(2) {
-                if let Ok(ln) = ln_m.as_str().parse::<usize>() {
-                    let total_lines = text.lines().count().max(1);
-                    if ln == 0 || ln > total_lines {
-                        return Err(AnchorError::PinVerificationFailed(format!(
-                            "Pinned line {ln} out of bounds for '{rel}' ({total_lines} lines)"
-                        )));
-                    }
-                }
-            }
-            if let Some(sym_cap) = PIN_SYM_RE.captures(pin) {
-                let raw_sym = sym_cap.get(1).map(|m| m.as_str()).unwrap_or("");
-                let sym = clean_symbol_name(Some(raw_sym));
-                if !sym.is_empty() {
-                    if let Err(err) = resolver.build_anchor_from_bytes(rel, &bytes, Some(&sym)) {
-                        match err {
-                            ResolveError::NotFound(_) => {
-                                return Err(AnchorError::PinVerificationFailed(format!(
-                                    "Pinned symbol '{sym}' not found in '{rel}'"
-                                )));
-                            }
-                            ResolveError::Ambiguous { candidates, .. } => {
-                                return Err(AnchorError::PinVerificationFailed(format!(
-                                    "Pinned symbol '{sym}' in '{rel}' is ambiguous ({} candidates)",
-                                    candidates.len()
-                                )));
-                            }
-                            ResolveError::Unavailable(msg) => {
-                                return Err(AnchorError::PinVerificationFailed(format!(
-                                    "Pinned symbol '{sym}' in '{rel}' unavailable: {msg}"
-                                )));
-                            }
+        }
+        if let Some(sym_cap) = PIN_SYM_RE.captures(pin) {
+            let raw_sym = sym_cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let sym = clean_symbol_name(Some(raw_sym));
+            if !sym.is_empty() {
+                if let Err(err) = resolver.build_anchor_from_bytes(&rel, &bytes, Some(&sym)) {
+                    match err {
+                        ResolveError::NotFound(_) => {
+                            return Err(AnchorError::PinVerificationFailed(format!(
+                                "Pinned symbol '{sym}' not found in '{rel}'"
+                            )));
+                        }
+                        ResolveError::Ambiguous { candidates, .. } => {
+                            return Err(AnchorError::PinVerificationFailed(format!(
+                                "Pinned symbol '{sym}' in '{rel}' is ambiguous ({} candidates)",
+                                candidates.len()
+                            )));
+                        }
+                        ResolveError::Unavailable(msg) => {
+                            return Err(AnchorError::PinVerificationFailed(format!(
+                                "Pinned symbol '{sym}' in '{rel}' unavailable: {msg}"
+                            )));
                         }
                     }
                 }
@@ -429,6 +550,14 @@ pub fn audit_capsule(
 }
 
 pub fn format_drift_banner(saved_snap: &GitSnapshot, live_snap: &GitSnapshot) -> String {
+    format_drift_banner_checked(saved_snap, live_snap, true)
+}
+
+pub fn format_drift_banner_checked(
+    saved_snap: &GitSnapshot,
+    live_snap: &GitSnapshot,
+    live_dirty_known: bool,
+) -> String {
     let mut notes = Vec::new();
     if saved_snap.head_sha != live_snap.head_sha {
         notes.push(format!(
@@ -436,7 +565,7 @@ pub fn format_drift_banner(saved_snap: &GitSnapshot, live_snap: &GitSnapshot) ->
             saved_snap.head_sha, live_snap.head_sha
         ));
     }
-    if saved_snap.dirty_count != live_snap.dirty_count {
+    if live_dirty_known && saved_snap.dirty_count != live_snap.dirty_count {
         notes.push(format!(
             "dirty files {} -> {}",
             saved_snap.dirty_count, live_snap.dirty_count
@@ -446,5 +575,115 @@ pub fn format_drift_banner(saved_snap: &GitSnapshot, live_snap: &GitSnapshot) ->
         String::new()
     } else {
         format!("Note: Since anchor save, {}.", notes.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn sample_snap(dirty: usize) -> GitSnapshot {
+        GitSnapshot {
+            repo_root: "/tmp/repo".to_string(),
+            state_key: "/tmp/repo::main".to_string(),
+            branch: "main".to_string(),
+            head_sha: "abc1234".to_string(),
+            head_full_sha: String::new(),
+            dirty_count: dirty,
+            sub_repos: Vec::new(),
+            is_direct_git: true,
+        }
+    }
+
+    #[test]
+    fn d1_non_authority_rendering_preserves_constraints_without_directive_banner() {
+        let payload = json!({
+            "goal": "GO — PROCEED DIRECTLY with historical task handoff",
+            "user_constraints": ["Never touch tracked .gitignore"],
+            "pinned_locations": ["src/lib.rs:L10 — verify invariant"],
+            "dead_ends": ["Tried polling loop"],
+            "completed_evicted": ["Step A done"],
+            "next_steps": ["Verify against user prompt"]
+        });
+        let (cap, md) = validate_and_render_capsule(&payload, &sample_snap(1)).unwrap();
+        assert!(md.contains("Historical Working Memory (Non-Authoritative)"));
+        assert!(md.contains("Authority: Historical context only"));
+        assert!(!md.contains("Authoritative Working Memory"));
+        assert!(!md.contains("MUST obey"));
+        assert!(!md.contains("DO NOT retry"));
+        assert!(md.contains("Never touch tracked .gitignore"));
+        assert!(md.len() <= MAX_CAPSULE_CHARS);
+
+        let prov = RenderProvenance {
+            checkpoint_id: Some("chk_01".to_string()),
+            scope_kind: Some(AnchorScopeKind::LegacyUnresolved),
+            platform: Some(Platform::Cli),
+            legacy_unresolved: true,
+            ..Default::default()
+        };
+        let re_md = render_capsule_markdown(&cap, &sample_snap(1), Some(&prov));
+        assert!(re_md.contains("Provenance: id=chk_01 | scope=legacy_unresolved | origin=cli:unbound"));
+        assert!(re_md.contains("Legacy record with unverified origin"));
+    }
+
+    #[test]
+    fn d3_drift_banner_suppresses_dirty_comparison_when_unmeasured() {
+        let saved = sample_snap(3);
+        let live_unmeasured = sample_snap(0);
+        assert_eq!(
+            format_drift_banner_checked(&saved, &live_unmeasured, false),
+            ""
+        );
+        assert!(
+            format_drift_banner_checked(&saved, &live_unmeasured, true)
+                .contains("dirty files 3 -> 0")
+        );
+    }
+
+    #[test]
+    fn d6_verify_pins_enforces_containment_and_nofollow() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(&outside, "secret outside\n").unwrap();
+        fs::write(repo.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+
+        assert!(verify_pins(&repo, &["src/ok.rs:L1::ok".to_string()]).is_ok());
+
+        for bad in [
+            "../outside.txt:L1".to_string(),
+            outside.to_string_lossy().into_owned(),
+            "src:L1".to_string(),
+        ] {
+            assert!(
+                verify_pins(&repo, std::slice::from_ref(&bad)).is_err(),
+                "expected pin rejection for {bad}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let leaf_sym = repo.join("src/sym.txt");
+            std::os::unix::fs::symlink(&outside, &leaf_sym).unwrap();
+            assert!(verify_pins(&repo, &["src/sym.txt:L1".to_string()]).is_err());
+
+            let out_dir = tmp.path().join("out_dir");
+            fs::create_dir_all(&out_dir).unwrap();
+            fs::write(out_dir.join("target.txt"), "hello\n").unwrap();
+            let dir_sym = repo.join("sym_dir");
+            std::os::unix::fs::symlink(&out_dir, &dir_sym).unwrap();
+            assert!(verify_pins(&repo, &["sym_dir/target.txt:L1".to_string()]).is_err());
+
+            let fifo_path = repo.join("src/pipe.txt");
+            let mk_status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(mk_status.success());
+            assert!(verify_pins(&repo, &["src/pipe.txt:L1".to_string()]).is_err());
+        }
     }
 }

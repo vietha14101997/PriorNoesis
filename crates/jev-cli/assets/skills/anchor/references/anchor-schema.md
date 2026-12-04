@@ -13,15 +13,17 @@ Technical reference for `{{JEV_CMD}} anchor` and `{{JEV_CMD}} hook`.
 | `completed_evicted` | `string[]` | `<= 160` chars/item | 1-line completed outcomes |
 | `next_steps` | `string[]` | bounded list | Immediate next actions |
 
-Manual capsules persist in durable `JEV_DATA_DIR/state.sqlite` (`anchor_capsules`, `AUTO_EXPIRE_SECONDS = 18h`). Shadow tracking and adaptive context meters persist in `JEV_CACHE_DIR/cache.sqlite` as best-effort ephemeral session state.
+Manual checkpoints persist in durable `JEV_DATA_DIR/state.sqlite` (`anchor_capsules`, `AUTO_EXPIRE_SECONDS = 18h`) with non-authority historical framing and domain-separated BLAKE3-256 identity scoping (`SessionPrivate`, `ManualUnbound`, `TargetedHandoff`, `LegacyUnresolved`). Shadow tracking and adaptive context meters persist outside every repository in `JEV_CACHE_DIR/cache.sqlite` as best-effort ephemeral session state.
 
 ## 2. Native CLI Flags
 
-- `{{JEV_CMD}} anchor save [--input <FILE>] [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>] [--handoff] [--no-jev] [--no-verify-pins] [--force] [--compact]`
-- `{{JEV_CMD}} anchor quick-save [--repo .] --goal <TEXT> [--constraint <TEXT>...] [--pin <TEXT>...] [--dead-end <TEXT>...] [--done <TEXT>...] [--next <TEXT>...] [--handoff] [--audit] [--no-verify-pins] [--force] [--compact]`
-- `{{JEV_CMD}} anchor show [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>] [--json]`
-- `{{JEV_CMD}} anchor status [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>]`
-- `{{JEV_CMD}} anchor clear [--repo .] [--task <ID>] [--session <ID>] [--role <ROLE>] [--distill] [--evidence <STR>] [--no-jev]`
+- `{{JEV_CMD}} anchor save [--input <FILE>] [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--handoff] [--target-platform <P> --target-session <S>] [--no-jev] [--no-verify-pins] [--force] [--compact]`
+- `{{JEV_CMD}} anchor quick-save [--repo .] --goal <TEXT> [--constraint <TEXT>...] [--pin <TEXT>...] [--dead-end <TEXT>...] [--done <TEXT>...] [--next <TEXT>...] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--handoff] [--target-platform <P> --target-session <S>] [--audit] [--no-verify-pins] [--force] [--compact]`
+- `{{JEV_CMD}} anchor show [--repo .] [--id <ID>] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--json]`
+- `{{JEV_CMD}} anchor list [--repo .] [--all] [--json]`
+- `{{JEV_CMD}} anchor claim <ID> [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] [--compact]`
+- `{{JEV_CMD}} anchor status [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>]`
+- `{{JEV_CMD}} anchor clear [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--distill] [--evidence <STR>] [--no-jev]`
 - `{{JEV_CMD}} anchor telemetry [--repo .] [--since-hours 0] [--json]`
 
 ## 3. Multi-Host Lifecycle Hook (`{{JEV_CMD}} hook`)

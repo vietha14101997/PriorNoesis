@@ -84,8 +84,17 @@ CREATE TABLE IF NOT EXISTS anchor_capsules (
     git_snapshot_json   TEXT NOT NULL,
     jev_audit_json      TEXT NOT NULL DEFAULT '{}',
     injected_sessions   TEXT NOT NULL DEFAULT '[]',
-    saved_at            REAL NOT NULL
+    saved_at            REAL NOT NULL,
+    checkpoint_id       TEXT NOT NULL DEFAULT '',
+    scope_kind          TEXT NOT NULL DEFAULT 'legacy_unresolved',
+    save_nonce          TEXT NOT NULL DEFAULT '',
+    target_platform     TEXT,
+    target_session_id   TEXT,
+    claimed_from        TEXT,
+    render_version      INTEGER NOT NULL DEFAULT 1
 );
+CREATE INDEX IF NOT EXISTS idx_anchor_checkpoint_id ON anchor_capsules(checkpoint_id);
+CREATE INDEX IF NOT EXISTS idx_anchor_target ON anchor_capsules(scope_kind, target_platform, target_session_id);
 
 CREATE TABLE IF NOT EXISTS jev_budget_ledger (
     task_session_key    TEXT PRIMARY KEY,
@@ -220,7 +229,7 @@ impl StateDb {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if user_ver >= 3 {
+        if user_ver >= 4 {
             return Ok(());
         }
         if user_ver == 0 {
@@ -265,6 +274,9 @@ impl StateDb {
                     )
                     .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
             }
+            if user_ver < 4 {
+                self.ensure_anchor_capsules_v4_columns()?;
+            }
         }
         let current_ver: i64 = self
             .conn
@@ -274,16 +286,74 @@ impl StateDb {
                 |row| row.get(0),
             )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if current_ver < 3 {
+        if current_ver < 4 {
             self.conn
                 .execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
                     params![now_unix_secs()],
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
         self.conn
-            .execute_batch("PRAGMA user_version = 3;")
+            .execute_batch("PRAGMA user_version = 4;")
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        Ok(())
+    }
+
+    fn ensure_anchor_capsules_v4_columns(&self) -> Result<(), StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(anchor_capsules)")
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        let cols: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let alters = [
+            (
+                "checkpoint_id",
+                "ALTER TABLE anchor_capsules ADD COLUMN checkpoint_id TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "scope_kind",
+                "ALTER TABLE anchor_capsules ADD COLUMN scope_kind TEXT NOT NULL DEFAULT 'legacy_unresolved'",
+            ),
+            (
+                "save_nonce",
+                "ALTER TABLE anchor_capsules ADD COLUMN save_nonce TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "target_platform",
+                "ALTER TABLE anchor_capsules ADD COLUMN target_platform TEXT",
+            ),
+            (
+                "target_session_id",
+                "ALTER TABLE anchor_capsules ADD COLUMN target_session_id TEXT",
+            ),
+            (
+                "claimed_from",
+                "ALTER TABLE anchor_capsules ADD COLUMN claimed_from TEXT",
+            ),
+            (
+                "render_version",
+                "ALTER TABLE anchor_capsules ADD COLUMN render_version INTEGER NOT NULL DEFAULT 1",
+            ),
+        ];
+        for (col, ddl) in alters {
+            if !cols.contains(col) {
+                self.conn
+                    .execute_batch(ddl)
+                    .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            }
+        }
+        self.conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_anchor_checkpoint_id ON anchor_capsules(checkpoint_id);
+                 CREATE INDEX IF NOT EXISTS idx_anchor_target ON anchor_capsules(scope_kind, target_platform, target_session_id);",
+            )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         Ok(())
     }
@@ -1048,10 +1118,10 @@ fn open_readonly_impl(path: &Path, budget: LockWaitBudget, allow_wal: bool) -> R
         Ok(v) => v,
         Err(e) => return map_sqlite_open_err(e, budget_ms, allow_wal && header_is_wal),
     };
-    if user_ver != 3 {
+    if !matches!(user_ver, 3 | 4) {
         return unavailable(
             ReadOnlyUnavailableReason::UnsupportedSchema,
-            format!("PRAGMA user_version = {user_ver} != 3"),
+            format!("PRAGMA user_version = {user_ver} != 3 or 4"),
         );
     }
 
@@ -1156,9 +1226,9 @@ fn open_for_budget_ledger_impl(path: &Path, budget: LockWaitBudget) -> Result<St
     let user_ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
-    if user_ver != 3 {
+    if !matches!(user_ver, 3 | 4) {
         return Err(StorageError::InvalidInput(format!(
-            "unsupported state.sqlite user_version={user_ver} (expected 3); refusing migration during budget access"
+            "unsupported state.sqlite user_version={user_ver} (expected 3 or 4); refusing migration during budget access"
         )));
     }
     for tbl in ["jev_budget_ledger", "jev_budget_reservations"] {
@@ -1622,5 +1692,78 @@ mod tests {
         assert!(guard.is_expired());
         assert_eq!(guard.check_deadline(), Err(QueryWorkError::DeadlineExceeded));
         drop(guard);
+    }
+
+    #[test]
+    fn v3_to_v4_additive_upgrade_preserves_legacy_anchor_rows_and_readonly_accepts_v3_and_v4() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("legacy_v3.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL);
+                 INSERT INTO schema_migrations (version, applied_at) VALUES (3, 100.0);
+                 CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key TEXT NOT NULL, kind TEXT NOT NULL, statement TEXT NOT NULL, scope TEXT NOT NULL, trust TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+                 CREATE TABLE memory_anchors (anchor_id TEXT PRIMARY KEY, shard_id TEXT NOT NULL, anchor_idx INTEGER NOT NULL, file_path TEXT NOT NULL);
+                 CREATE TABLE memory_links (src_shard_id TEXT NOT NULL, dst_shard_id TEXT NOT NULL, link_type TEXT NOT NULL);
+                 CREATE TABLE anchor_capsules (
+                     scope_key TEXT PRIMARY KEY,
+                     platform TEXT NOT NULL,
+                     repo_root TEXT NOT NULL,
+                     worktree_id TEXT NOT NULL,
+                     branch TEXT,
+                     task_id TEXT,
+                     session_id TEXT,
+                     role TEXT,
+                     handoff INTEGER NOT NULL DEFAULT 0,
+                     needs_reinject INTEGER NOT NULL DEFAULT 0,
+                     revision INTEGER NOT NULL DEFAULT 1,
+                     source_kind TEXT NOT NULL DEFAULT 'manual',
+                     capsule_json TEXT NOT NULL,
+                     rendered_markdown TEXT NOT NULL,
+                     git_snapshot_json TEXT NOT NULL,
+                     jev_audit_json TEXT NOT NULL DEFAULT '{}',
+                     injected_sessions TEXT NOT NULL DEFAULT '[]',
+                     saved_at REAL NOT NULL
+                 );
+                 INSERT INTO anchor_capsules (scope_key, platform, repo_root, worktree_id, branch, handoff, revision, capsule_json, rendered_markdown, git_snapshot_json, saved_at)
+                 VALUES ('legacy_key_1', 'cli', '/tmp/r', '/tmp/r::main', 'main', 1, 2, '{}', 'old md', '{}', 1234.0);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(matches!(
+            StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL),
+            ReadOnlyStateOpen::Opened(_)
+        ));
+
+        let sdb = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let ver: i64 = sdb.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 4);
+        let (sk_kind, rev, rver, md): (String, i64, i64, String) = sdb
+            .conn()
+            .query_row(
+                "SELECT scope_kind, revision, render_version, rendered_markdown FROM anchor_capsules WHERE scope_key = 'legacy_key_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(sk_kind, "legacy_unresolved");
+        assert_eq!(rev, 2);
+        assert_eq!(rver, 1);
+        assert_eq!(md, "old md");
+
+        sdb.conn().execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+        drop(sdb);
+        assert!(matches!(
+            StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL),
+            ReadOnlyStateOpen::Opened(_)
+        ));
     }
 }
