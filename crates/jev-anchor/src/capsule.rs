@@ -23,6 +23,25 @@ static PIN_LINE_RE: LazyLock<Regex> =
 static PIN_SYM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"::([A-Za-z_][A-Za-z0-9_.]*)").expect("valid regex"));
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFieldKnowledge {
+    pub branch_known: bool,
+    pub head_sha_known: bool,
+    pub head_full_sha_known: bool,
+    pub dirty_count_known: bool,
+}
+
+impl Default for SnapshotFieldKnowledge {
+    fn default() -> Self {
+        Self {
+            branch_known: true,
+            head_sha_known: true,
+            head_full_sha_known: true,
+            dirty_count_known: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderProvenance {
     pub checkpoint_id: Option<String>,
@@ -52,8 +71,11 @@ pub struct AuditResult {
     pub status: String,
     pub ok: bool,
     pub verified: bool,
+    #[serde(default)]
     pub failures: Vec<String>,
+    #[serde(default)]
     pub scores: BTreeMap<String, Option<f64>>,
+    #[serde(default)]
     pub cost_usd: f64,
 }
 
@@ -113,10 +135,37 @@ pub fn render_capsule_markdown(
     git_snap: &GitSnapshot,
     provenance: Option<&RenderProvenance>,
 ) -> String {
-    let sha_disp = if git_snap.head_sha.is_empty() {
+    render_capsule_markdown_with_knowledge(
+        capsule,
+        git_snap,
+        SnapshotFieldKnowledge::default(),
+        provenance,
+    )
+}
+
+/// Render a structured `AnchorCapsule` while explicitly preserving unknown historical git metadata.
+pub fn render_capsule_markdown_with_knowledge(
+    capsule: &AnchorCapsule,
+    git_snap: &GitSnapshot,
+    knowledge: SnapshotFieldKnowledge,
+    provenance: Option<&RenderProvenance>,
+) -> String {
+    let branch_disp = if !knowledge.branch_known {
+        "unknown"
+    } else {
+        git_snap.branch.as_str()
+    };
+    let sha_disp = if !knowledge.head_sha_known {
+        "unknown"
+    } else if git_snap.head_sha.is_empty() {
         "uncommitted"
     } else {
         &git_snap.head_sha
+    };
+    let dirty_disp = if knowledge.dirty_count_known {
+        git_snap.dirty_count.to_string()
+    } else {
+        "unknown".to_string()
     };
     let mut md_lines = vec![
         "[ANCHOR CAPSULE — Historical Working Memory (Non-Authoritative)]".to_string(),
@@ -165,8 +214,7 @@ pub fn render_capsule_markdown(
         }
     }
     md_lines.push(format!(
-        "Git: `{}` @ `{sha_disp}` (dirty={})",
-        git_snap.branch, git_snap.dirty_count
+        "Git: `{branch_disp}` @ `{sha_disp}` (dirty={dirty_disp})"
     ));
     md_lines.push(format!("Goal: {}", capsule.goal));
     if !capsule.user_constraints.is_empty() {
@@ -562,18 +610,50 @@ pub fn format_drift_banner_checked(
     live_snap: &GitSnapshot,
     live_dirty_known: bool,
 ) -> String {
+    format_drift_banner_with_knowledge(
+        saved_snap,
+        SnapshotFieldKnowledge::default(),
+        live_snap,
+        live_dirty_known,
+    )
+}
+
+pub fn format_drift_banner_with_knowledge(
+    saved_snap: &GitSnapshot,
+    saved_knowledge: SnapshotFieldKnowledge,
+    live_snap: &GitSnapshot,
+    live_dirty_known: bool,
+) -> String {
     let mut notes = Vec::new();
-    if saved_snap.head_sha != live_snap.head_sha {
-        notes.push(format!(
-            "HEAD moved `{}` -> `{}`",
-            saved_snap.head_sha, live_snap.head_sha
-        ));
+    if saved_knowledge.head_sha_known {
+        if saved_snap.head_sha != live_snap.head_sha {
+            notes.push(format!(
+                "HEAD moved `{}` -> `{}`",
+                saved_snap.head_sha, live_snap.head_sha
+            ));
+        }
+    } else {
+        let live_head = if live_snap.head_sha.is_empty() {
+            "uncommitted"
+        } else {
+            &live_snap.head_sha
+        };
+        notes.push(format!("saved HEAD unknown (live `{live_head}`)"));
     }
-    if live_dirty_known && saved_snap.dirty_count != live_snap.dirty_count {
+    if saved_knowledge.dirty_count_known {
+        if live_dirty_known && saved_snap.dirty_count != live_snap.dirty_count {
+            notes.push(format!(
+                "dirty files {} -> {}",
+                saved_snap.dirty_count, live_snap.dirty_count
+            ));
+        }
+    } else if live_dirty_known {
         notes.push(format!(
-            "dirty files {} -> {}",
-            saved_snap.dirty_count, live_snap.dirty_count
+            "saved dirty count unknown (live dirty={})",
+            live_snap.dirty_count
         ));
+    } else {
+        notes.push("saved dirty count unknown".to_string());
     }
     if notes.is_empty() {
         String::new()
@@ -690,5 +770,71 @@ mod tests {
             assert!(mk_status.success());
             assert!(verify_pins(&repo, &["src/pipe.txt:L1".to_string()]).is_err());
         }
+    }
+
+    #[test]
+    fn d7_legacy_audit_result_defaults_missing_optional_fields() {
+        let minimal = r#"{"status": "PASS", "ok": true, "verified": true}"#;
+        let parsed: AuditResult = serde_json::from_str(minimal).unwrap();
+        assert_eq!(parsed.status, "PASS");
+        assert!(parsed.ok);
+        assert!(parsed.verified);
+        assert!(parsed.failures.is_empty());
+        assert!(parsed.scores.is_empty());
+        assert_eq!(parsed.cost_usd, 0.0);
+
+        let partial = r#"{"status": "WARN", "ok": true, "verified": false, "scores": {"concrete_anchors": 0.9, "resumable_handoff": null}}"#;
+        let parsed_partial: AuditResult = serde_json::from_str(partial).unwrap();
+        assert_eq!(parsed_partial.scores.get("concrete_anchors"), Some(&Some(0.9)));
+        assert_eq!(parsed_partial.scores.get("resumable_handoff"), Some(&None));
+        assert!(parsed_partial.failures.is_empty());
+    }
+
+    #[test]
+    fn d7_knowledge_render_and_drift_preserve_unknown_historical_metadata() {
+        let cap = AnchorCapsule {
+            goal: "Recover unknown metadata honestly".to_string(),
+            user_constraints: vec![],
+            pinned_locations: vec!["src/lib.rs:L1".to_string()],
+            dead_ends: vec![],
+            completed_evicted: vec![],
+            next_steps: vec!["Verify git state".to_string()],
+        };
+        let saved_snap = GitSnapshot {
+            repo_root: "/tmp/repo".to_string(),
+            state_key: "sk".to_string(),
+            branch: String::new(),
+            head_sha: String::new(),
+            head_full_sha: String::new(),
+            dirty_count: 0,
+            sub_repos: Vec::new(),
+            is_direct_git: false,
+        };
+        let unknown = SnapshotFieldKnowledge {
+            branch_known: false,
+            head_sha_known: false,
+            head_full_sha_known: false,
+            dirty_count_known: false,
+        };
+        let md = render_capsule_markdown_with_knowledge(&cap, &saved_snap, unknown, None);
+        assert!(md.contains("Git: `unknown` @ `unknown` (dirty=unknown)"), "got:\n{md}");
+        assert!(!md.contains("uncommitted"));
+        assert!(!md.contains("dirty=0"));
+
+        let live_snap = GitSnapshot {
+            repo_root: "/tmp/repo".to_string(),
+            state_key: "sk".to_string(),
+            branch: "main".to_string(),
+            head_sha: "abc1234".to_string(),
+            head_full_sha: "abc12340000".to_string(),
+            dirty_count: 3,
+            sub_repos: Vec::new(),
+            is_direct_git: true,
+        };
+        let drift = format_drift_banner_with_knowledge(&saved_snap, unknown, &live_snap, true);
+        assert!(drift.contains("saved HEAD unknown (live `abc1234`)"), "got: {drift}");
+        assert!(drift.contains("saved dirty count unknown (live dirty=3)"), "got: {drift}");
+        assert!(!drift.contains("HEAD moved ``"));
+        assert!(!drift.contains("dirty files 0 ->"));
     }
 }

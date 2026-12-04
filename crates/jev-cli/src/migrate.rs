@@ -1,6 +1,6 @@
 use clap::Args;
 use directories::BaseDirs;
-use jev_core::git::{discover_child_git_repos, resolve_store_context, GitSnapshot, StoreContext};
+use jev_core::git::{discover_child_git_repos, resolve_store_context, StoreContext};
 use jev_core::{now_unix_secs, ExitCode, Platform};
 use jev_memory::store::bump_revision;
 use jev_memory::{MemoryAnchor, ShardKind, ShardScope, ShardStatus, TrustTier};
@@ -299,6 +299,7 @@ fn run_migrate_inner(
     let mut shards_rebound = 0usize;
     let mut anchors_unavailable = 0usize;
     let mut capsules_migrated = 0usize;
+    let mut capsules_skipped = 0usize;
     let mut unmapped_stores: BTreeSet<String> = BTreeSet::new();
     let mut affected_store_keys: BTreeSet<String> = BTreeSet::new();
     let mut migrated_shard_ids: Vec<String> = Vec::new();
@@ -704,9 +705,13 @@ fn run_migrate_inner(
     if v1_anc_dir.is_dir() {
         let entries = fs::read_dir(v1_anc_dir)
             .map_err(|e| format!("Failed reading v1 anchor dir {}: {e}", v1_anc_dir.display()))?;
+        let mut paths = Vec::new();
         for ent in entries {
             let ent = ent.map_err(|e| format!("Failed reading v1 anchor entry: {e}"))?;
-            let p = ent.path();
+            paths.push(ent.path());
+        }
+        paths.sort();
+        for p in paths {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.starts_with("anchor_") || !name.ends_with(".json") {
                 continue;
@@ -716,8 +721,64 @@ fn run_migrate_inner(
             let obj = serde_json::from_str::<Value>(&raw)
                 .map_err(|e| format!("Malformed JSON in {}: {e}", p.display()))?;
             let scope_key = name.trim_end_matches(".json");
-            let already: bool = sdb
-                .conn()
+            if dry_run {
+                let already: bool = sdb
+                    .conn()
+                    .query_row(
+                        "SELECT 1 FROM anchor_capsules WHERE scope_key = ?1",
+                        params![scope_key],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if already {
+                    capsules_skipped += 1;
+                } else {
+                    capsules_migrated += 1;
+                }
+                continue;
+            }
+            let (repo_root, state_key, branch_val, git_snapshot_json) = match obj.get("git_snapshot") {
+                None | Some(Value::Null) => (
+                    String::new(),
+                    scope_key.to_string(),
+                    None::<String>,
+                    "{}".to_string(),
+                ),
+                Some(Value::Object(map)) => {
+                    let rr = map
+                        .get("repo_root")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let sk = map
+                        .get("state_key")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(scope_key)
+                        .to_string();
+                    let br = map
+                        .get("branch")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let snap_json = serde_json::to_string(map).map_err(|e| {
+                        format!("Failed serializing git_snapshot for {scope_key}: {e}")
+                    })?;
+                    (rr, sk, br, snap_json)
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid git_snapshot type in {}: expected JSON object or null, got {other}",
+                        p.display()
+                    ));
+                }
+            };
+            let tx = sdb
+                .conn_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| format!("Failed starting capsule migration tx for {scope_key}: {e}"))?;
+            let already: bool = tx
                 .query_row(
                     "SELECT 1 FROM anchor_capsules WHERE scope_key = ?1",
                     params![scope_key],
@@ -725,46 +786,24 @@ fn run_migrate_inner(
                 )
                 .unwrap_or(false);
             if already {
+                tx.commit()
+                    .map_err(|e| format!("Failed closing duplicate check tx for {scope_key}: {e}"))?;
+                capsules_skipped += 1;
                 continue;
             }
-            if dry_run {
-                capsules_migrated += 1;
-                continue;
-            }
-            let snap = obj.get("git_snapshot").cloned().unwrap_or_else(|| {
-                serde_json::to_value(GitSnapshot {
-                    repo_root: String::new(),
-                    state_key: String::new(),
-                    branch: "main".to_string(),
-                    head_sha: String::new(),
-                    head_full_sha: String::new(),
-                    dirty_count: 0,
-                    sub_repos: Vec::new(),
-                    is_direct_git: true,
-                })
-                .unwrap_or_default()
-            });
-            let repo_root = snap.get("repo_root").and_then(|v| v.as_str()).unwrap_or("");
-            let state_key = snap
-                .get("state_key")
-                .and_then(|v| v.as_str())
-                .unwrap_or(scope_key);
-            let tx = sdb
-                .conn_mut()
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| format!("Failed starting capsule migration tx for {scope_key}: {e}"))?;
             tx.execute(
                 "INSERT INTO anchor_capsules
                  (scope_key, platform, repo_root, worktree_id, branch, task_id, session_id, role,
                   handoff, needs_reinject, revision, source_kind, capsule_json, rendered_markdown,
-                  git_snapshot_json, jev_audit_json, injected_sessions, saved_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                  git_snapshot_json, jev_audit_json, injected_sessions, saved_at,
+                  scope_kind, render_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'legacy_unresolved', 1)",
                 params![
                     scope_key,
                     Platform::Cli.as_str(),
                     repo_root,
                     state_key,
-                    snap.get("branch").and_then(|v| v.as_str()),
+                    branch_val,
                     obj.get("task_id").and_then(|v| v.as_str()),
                     obj.get("session_id").and_then(|v| v.as_str()),
                     obj.get("agent_role").and_then(|v| v.as_str()),
@@ -788,7 +827,7 @@ fn run_migrate_inner(
                     obj.get("rendered_markdown")
                         .and_then(|v| v.as_str())
                         .unwrap_or(""),
-                    snap.to_string(),
+                    git_snapshot_json,
                     obj.get("jev_audit")
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "{}".to_string()),
@@ -819,6 +858,7 @@ fn run_migrate_inner(
         "shards_rebound": shards_rebound,
         "anchors_unavailable": anchors_unavailable,
         "capsules_migrated": capsules_migrated,
+        "capsules_skipped": capsules_skipped,
         "unmapped_stores": unmapped_stores.into_iter().collect::<Vec<_>>(),
         "affected_store_keys": affected_store_keys.into_iter().collect::<Vec<_>>(),
         "migrated_shard_ids": migrated_shard_ids,

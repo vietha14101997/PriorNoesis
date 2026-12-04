@@ -2943,3 +2943,325 @@ fn q2_explicit_list_disclosure_boundaries_and_acls() {
     assert!(!String::from_utf8_lossy(&leg_r2.stdout).contains("LEGACY_REPO1_GOAL"));
     scrub_host_env();
 }
+
+#[test]
+fn d7_end_to_end_v1_3_3_migration_show_list_isolation_claim_and_hook_refusal() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    let repo1 = tmp.path().join("d7_repo1");
+    let repo2 = tmp.path().join("d7_repo2");
+    init_repo(&repo1);
+    init_repo(&repo2);
+    let snap1 = git_snapshot(&repo1, true);
+    let snap2 = git_snapshot(&repo2, true);
+
+    let v1_mem = tmp.path().join("v1_mem_d7");
+    let v1_anc = tmp.path().join("v1_anc_d7");
+    fs::create_dir_all(&v1_mem).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+
+    // Exact v1.3.3 anchor.py JSON shape: 7-field git_snapshot (no head_full_sha),
+    // jev_audit without failures/scores/cost_usd, Authoritative markdown banner.
+    let v1_scope_key = "anchor_d7v133abcdef01";
+    let v1_raw_md = "[ANCHOR CAPSULE — Authoritative Working Memory]\nAuthority: v1 claim\nGoal: Migrated v1.3.3 D7 objective\n";
+    let v1_payload = json!({
+        "scope_key": v1_scope_key,
+        "git_snapshot": {
+            "repo_root": snap1.repo_root,
+            "state_key": snap1.state_key,
+            "branch": snap1.branch,
+            "head_sha": snap1.head_sha,
+            "dirty_count": 2,
+            "sub_repos": [],
+            "is_direct_git": true
+        },
+        "task_id": "T_LEGACY",
+        "session_id": "sess-v1",
+        "agent_role": "legacy-role",
+        "handoff_ready": false,
+        "revision": 3,
+        "source_kind": "manual",
+        "capsule": {
+            "goal": "Migrated v1.3.3 D7 objective",
+            "user_constraints": ["Preserve D7 compatibility"],
+            "pinned_locations": ["main.rs:L1"],
+            "dead_ends": ["Do not fabricate head_full_sha"],
+            "completed_evicted": ["Verified legacy format"],
+            "next_steps": ["Inspect safely via show --include-legacy"]
+        },
+        "rendered_markdown": v1_raw_md,
+        "jev_audit": {
+            "status": "PASS",
+            "ok": true,
+            "verified": true
+        },
+        "saved_at": jev_core::now_unix_secs(),
+        "needs_reinject": true,
+        "injected_sessions": ["old-sess"],
+        "save_count": 1
+    });
+    fs::write(
+        v1_anc.join(format!("{v1_scope_key}.json")),
+        serde_json::to_string_pretty(&v1_payload).unwrap(),
+    )
+    .unwrap();
+
+    let mig_out = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(mig_out.status.success(), "migrate failed: {}", String::from_utf8_lossy(&mig_out.stderr));
+
+    // Save a native ManualUnbound capsule in repo1 + inject corrupted empty-goal LegacyUnresolved rows in repo1 & repo2.
+    let save_native = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "quick-save",
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--goal",
+            "Native D7 manual checkpoint",
+            "--pin",
+            "main.rs:L1",
+            "--next",
+            "Continue",
+        ])
+        .output()
+        .unwrap();
+    assert!(save_native.status.success(), "{}", String::from_utf8_lossy(&save_native.stderr));
+
+    {
+        let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO anchor_capsules
+                 (scope_key, platform, repo_root, worktree_id, branch, handoff, revision, source_kind,
+                  capsule_json, rendered_markdown, git_snapshot_json, saved_at, scope_kind, render_version, save_nonce)
+                 VALUES ('anchor_d7_corrupt_r1', 'cli', ?1, ?2, ?3, 0, 1, 'migrated_v1', '{}', '', '{}', ?4, 'legacy_unresolved', 1, '0123456789abcdef0123456789abcdef')",
+                params![snap1.repo_root, snap1.state_key, snap1.branch, jev_core::now_unix_secs()],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO anchor_capsules
+                 (scope_key, platform, repo_root, worktree_id, branch, handoff, revision, source_kind,
+                  capsule_json, rendered_markdown, git_snapshot_json, saved_at, scope_kind, render_version, save_nonce)
+                 VALUES ('anchor_d7_corrupt_r2', 'cli', ?1, ?2, ?3, 0, 1, 'migrated_v1', '{}', '', '{}', ?4, 'legacy_unresolved', 1, 'fedcba9876543210fedcba9876543210')",
+                params![snap2.repo_root, snap2.state_key, snap2.branch, jev_core::now_unix_secs()],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO anchor_capsules
+                 (scope_key, platform, repo_root, worktree_id, branch, handoff, revision, source_kind,
+                  capsule_json, rendered_markdown, git_snapshot_json, saved_at, scope_kind, render_version, save_nonce)
+                 VALUES ('anchor_d7_unknown_snap', 'cli', ?1, ?2, NULL, 0, 1, 'migrated_v1', ?3, 'raw', '{}', ?4, 'legacy_unresolved', 1, '11111111111111112222222222222222')",
+                params![
+                    snap1.repo_root,
+                    snap1.state_key,
+                    json!({
+                        "goal": "Legacy record without snapshot",
+                        "user_constraints": [],
+                        "pinned_locations": ["main.rs:L1"],
+                        "dead_ends": [],
+                        "completed_evicted": [],
+                        "next_steps": ["Verify unknown snapshot rendering"]
+                    })
+                    .to_string(),
+                    jev_core::now_unix_secs(),
+                ],
+            )
+            .unwrap();
+    }
+
+    // 1) Hook must never inject LegacyUnresolved records.
+    std::env::set_var("JEV_ANCHOR_SESSION_ID", "d7-hook-sess");
+    let hook_out = prepare_hook_response(
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "d7-hook-sess",
+            "workspacePaths": [repo1]
+        })
+        .to_string(),
+        &iso.storage,
+    );
+    assert!(!hook_out.stdout_json.contains("Migrated v1.3.3 D7 objective"));
+    assert!(!hook_out.stdout_json.contains("Legacy record without snapshot"));
+    assert!(!hook_out.stdout_json.contains("Authoritative Working Memory"));
+    scrub_host_env();
+
+    // 2) Claim must refuse LegacyUnresolved source.
+    let claim_out = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "claim",
+            v1_scope_key,
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--platform",
+            "codex",
+            "--session",
+            "dest-sess",
+            "--source-revision",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim_out.status.success());
+
+    // 3) `list` without `--include-legacy` hides all legacy rows and reports zero unreadable rows.
+    let list_plain = cli_cmd(&iso)
+        .args(["--offline", "anchor", "list", "--repo", &repo1.to_string_lossy(), "--json"])
+        .output()
+        .unwrap();
+    assert!(list_plain.status.success());
+    let lp_v: Value = serde_json::from_slice(&list_plain.stdout).unwrap();
+    assert_eq!(lp_v["count"], 1);
+    assert_eq!(lp_v["unreadable_count"], 0);
+
+    // 4) `list --include-legacy` returns valid native + valid legacy rows AND isolates repo1's corrupt row (never repo2's).
+    let list_leg = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "list",
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--include-legacy",
+            "--all",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(list_leg.status.success(), "{}", String::from_utf8_lossy(&list_leg.stderr));
+    let ll_v: Value = serde_json::from_slice(&list_leg.stdout).unwrap();
+    assert_eq!(ll_v["count"], 3);
+    assert_eq!(ll_v["unreadable_count"], 1);
+    assert_eq!(ll_v["unreadable"][0]["scope_key"], "anchor_d7_corrupt_r1");
+
+    // 5) `show --id` on migrated v1.3.3 row preserves knowledge & sanitizes output without modifying DB.
+    let show_v1 = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "show",
+            "--id",
+            v1_scope_key,
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--include-legacy",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_v1.status.success(), "{}", String::from_utf8_lossy(&show_v1.stderr));
+    let sv1: Value = serde_json::from_slice(&show_v1.stdout).unwrap();
+    assert_eq!(sv1["platform"], "unverified");
+    assert_eq!(sv1["scope_kind"], "legacy_unresolved");
+    assert_eq!(sv1["stored_render_version"], 1);
+    assert_eq!(sv1["snapshot_knowledge"]["branch_known"], true);
+    assert_eq!(sv1["snapshot_knowledge"]["head_sha_known"], true);
+    assert_eq!(sv1["snapshot_knowledge"]["head_full_sha_known"], false);
+    assert_eq!(sv1["snapshot_knowledge"]["dirty_count_known"], true);
+    assert!(sv1["historical_head_full_sha"].is_null());
+    let md1 = sv1["rendered_markdown"].as_str().unwrap();
+    assert!(md1.contains("Historical Working Memory (Non-Authoritative)"));
+    assert!(md1.contains("origin=unverified"));
+    assert!(!md1.contains("Authoritative Working Memory"));
+
+    // 6) `show --id` on unknown-snapshot legacy row renders `unknown` honestly.
+    let show_unk = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "show",
+            "--id",
+            "anchor_d7_unknown_snap",
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--include-legacy",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_unk.status.success(), "{}", String::from_utf8_lossy(&show_unk.stderr));
+    let sunk: Value = serde_json::from_slice(&show_unk.stdout).unwrap();
+    let unk_md = sunk["rendered_markdown"].as_str().unwrap();
+    assert!(unk_md.contains("Git: `unknown` @ `unknown` (dirty=unknown)"), "got:\n{unk_md}");
+    assert!(sunk["drift"].as_str().unwrap().contains("saved HEAD unknown"));
+    assert!(sunk["drift"].as_str().unwrap().contains("saved dirty count unknown"));
+
+    // 7) `show --id` on corrupt repo1 row returns Unavailable only when authorized (--include-legacy);
+    // cross-repo corrupt row or omitting --include-legacy returns ACCESS_DENIED.
+    let show_corrupt_auth = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "show",
+            "--id",
+            "anchor_d7_corrupt_r1",
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--include-legacy",
+        ])
+        .output()
+        .unwrap();
+    assert!(!show_corrupt_auth.status.success());
+    assert!(String::from_utf8_lossy(&show_corrupt_auth.stderr).contains("STATE_DB_UNAVAILABLE"));
+
+    let show_corrupt_no_flag = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "show",
+            "--id",
+            "anchor_d7_corrupt_r1",
+            "--repo",
+            &repo1.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!show_corrupt_no_flag.status.success());
+    assert!(String::from_utf8_lossy(&show_corrupt_no_flag.stderr).contains("ACCESS_DENIED"));
+
+    let show_corrupt_r2 = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "show",
+            "--id",
+            "anchor_d7_corrupt_r2",
+            "--repo",
+            &repo1.to_string_lossy(),
+            "--include-legacy",
+        ])
+        .output()
+        .unwrap();
+    assert!(!show_corrupt_r2.status.success());
+    assert!(String::from_utf8_lossy(&show_corrupt_r2.stderr).contains("ACCESS_DENIED"));
+
+    // Original DB row for migrated v1.3.3 capsule remained untouched by read/show.
+    let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let stored_md: String = sdb
+        .conn()
+        .query_row(
+            "SELECT rendered_markdown FROM anchor_capsules WHERE scope_key = ?1",
+            params![v1_scope_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_md, v1_raw_md);
+}

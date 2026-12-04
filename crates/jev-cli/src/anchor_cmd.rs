@@ -1,7 +1,9 @@
 use clap::{Args, Subcommand};
-use jev_anchor::capsule::{format_drift_banner_checked, infer_default_pins, CURRENT_RENDER_VERSION};
+use jev_anchor::capsule::{
+    format_drift_banner_with_knowledge, infer_default_pins, CURRENT_RENDER_VERSION,
+};
 use jev_anchor::store::{
-    claim_capsule_into_scope_v2, clear_capsule_and_shadow, list_capsules_authorized,
+    claim_capsule_into_scope_v2, clear_capsule_and_shadow, list_capsules_authorized_with_diagnostics,
     load_capsule_by_id_authorized, load_meter, persist_validated_capsule_v2,
     resolve_anchor_lookup, AnchorLookupResult, CallerBoundary, ClaimOptions, ClaimOutcome,
     PersistOptions, StoredCapsuleRecord,
@@ -596,8 +598,9 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     let expired = !record.is_fresh_at(now_unix_secs());
                     let legacy_unresolved = record.scope_kind == AnchorScopeKind::LegacyUnresolved;
                     let safe_md = record.render_safe_markdown();
-                    let drift = format_drift_banner_checked(
+                    let drift = format_drift_banner_with_knowledge(
                         &record.git_snapshot,
+                        record.snapshot_knowledge,
                         &compare_snap,
                         compare_dirty_known,
                     );
@@ -621,9 +624,15 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                                 "authority": "historical_non_authoritative",
                                 "expired": expired,
                                 "legacy_unresolved": legacy_unresolved,
+                                "platform": if legacy_unresolved { "unverified" } else { record.platform.as_str() },
                                 "stored_render_version": stored_render_version,
                                 "checkpoint_id": record.checkpoint_id_or_key(),
                                 "scope_kind": record.scope_kind.as_str(),
+                                "snapshot_knowledge": record.snapshot_knowledge,
+                                "historical_head_full_sha": record
+                                    .snapshot_knowledge
+                                    .head_full_sha_known
+                                    .then_some(record.git_snapshot.head_full_sha.as_str()),
                                 "drift": drift,
                                 "rendered_markdown": safe_md,
                                 "record": sanitized_record,
@@ -679,8 +688,10 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     return ExitCode::BadRequest;
                 }
             };
-            match list_capsules_authorized(&sdb, &caller, all, include_legacy) {
-                Ok(recs) => {
+            match list_capsules_authorized_with_diagnostics(&sdb, &caller, all, include_legacy) {
+                Ok(list_res) => {
+                    let recs = list_res.records;
+                    let unreadable = list_res.unreadable;
                     let now = now_unix_secs();
                     if as_json {
                         let items: Vec<_> = recs
@@ -717,11 +728,13 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "count": items.len(),
+                                "unreadable_count": unreadable.len(),
                                 "capsules": items,
+                                "unreadable": unreadable,
                             }))
                             .unwrap_or_default()
                         );
-                    } else if recs.is_empty() {
+                    } else if recs.is_empty() && unreadable.is_empty() {
                         println!("No accessible Anchor Capsules found for caller boundary.");
                     } else {
                         for r in &recs {
@@ -753,6 +766,15 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                                 !r.is_fresh_at(now),
                                 age_min,
                                 r.capsule.goal
+                            );
+                        }
+                        for u in &unreadable {
+                            println!(
+                                "UNREADABLE | {} | {} | saved_at={:.0} | {}",
+                                u.checkpoint_id,
+                                u.scope_kind.as_str(),
+                                u.saved_at,
+                                u.reason
                             );
                         }
                     }
@@ -991,7 +1013,14 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             let has_cap = lookup_outcome == "FOUND_ELIGIBLE";
             let drift = rec_opt
                 .as_ref()
-                .map(|r| format_drift_banner_checked(&r.git_snapshot, &cmp_snap, cmp_dirty_known))
+                .map(|r| {
+                    format_drift_banner_with_knowledge(
+                        &r.git_snapshot,
+                        r.snapshot_knowledge,
+                        &cmp_snap,
+                        cmp_dirty_known,
+                    )
+                })
                 .unwrap_or_default();
             let age_min = rec_opt
                 .as_ref()

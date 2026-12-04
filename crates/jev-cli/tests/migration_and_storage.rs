@@ -660,3 +660,179 @@ fn partial_migration_failure_and_rebind_rollback_via_durable_journal() {
         .unwrap();
     assert_eq!(reverted_sk, "unmapped::v1::repo_deadbeef12345678");
 }
+
+#[test]
+fn d7_v1_3_3_anchor_migration_exact_format_and_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let (storage, data_dir, cache_dir) = setup_dirs(&tmp);
+    let repo = tmp.path().join("repo_v133");
+    fs::create_dir_all(&repo).unwrap();
+    let _ = Command::new("git").args(["init"]).current_dir(&repo).output();
+    let _ = Command::new("git").args(["config", "user.email", "test@example.com"]).current_dir(&repo).output();
+    let _ = Command::new("git").args(["config", "user.name", "Test"]).current_dir(&repo).output();
+    fs::write(repo.join("lib.rs"), "pub fn v133() {}\n").unwrap();
+    let _ = Command::new("git").args(["add", "."]).current_dir(&repo).output();
+    let _ = Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).output();
+    let snap = git_snapshot(&repo, true);
+
+    let v1_mem = tmp.path().join("v1_mem_d7");
+    let v1_anc = tmp.path().join("v1_anc_d7");
+    fs::create_dir_all(&v1_mem).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+
+    // Fixture 1: Exact v1.3.3 anchor.py JSON shape (7-field git_snapshot without head_full_sha, no failures/cost_usd)
+    let k1 = "anchor_0123456789abcdef";
+    fs::write(
+        v1_anc.join(format!("{k1}.json")),
+        serde_json::to_string_pretty(&json!({
+            "scope_key": k1,
+            "git_snapshot": {
+                "repo_root": snap.repo_root,
+                "state_key": snap.state_key,
+                "branch": snap.branch,
+                "head_sha": snap.head_sha,
+                "dirty_count": 1,
+                "sub_repos": [],
+                "is_direct_git": true
+            },
+            "task_id": null,
+            "session_id": "v1-sess",
+            "agent_role": null,
+            "handoff_ready": false,
+            "revision": 2,
+            "source_kind": "manual",
+            "capsule": {
+                "goal": "Exact v1.3.3 anchor.py fixture",
+                "user_constraints": [],
+                "pinned_locations": ["lib.rs:L1"],
+                "dead_ends": [],
+                "completed_evicted": [],
+                "next_steps": ["Verify compatibility"]
+            },
+            "rendered_markdown": "[ANCHOR CAPSULE — Authoritative Working Memory]\nGoal: Exact v1.3.3 anchor.py fixture\n",
+            "jev_audit": {
+                "status": "PASS",
+                "ok": true,
+                "verified": true
+            },
+            "saved_at": 1700000000.0,
+            "needs_reinject": false,
+            "injected_sessions": [],
+            "save_count": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Fixture 2: Historical JSON missing git_snapshot (must NOT synthesize branch="main" or dirty_count=0)
+    let k2 = "anchor_fedcba9876543210";
+    fs::write(
+        v1_anc.join(format!("{k2}.json")),
+        serde_json::to_string_pretty(&json!({
+            "capsule": {
+                "goal": "Legacy fixture without git_snapshot",
+                "user_constraints": [],
+                "pinned_locations": ["lib.rs:L1"],
+                "dead_ends": [],
+                "completed_evicted": [],
+                "next_steps": ["Check unknown snapshot"]
+            },
+            "jev_audit": {"status": "WARN", "ok": true, "verified": false},
+            "saved_at": 1700000001.0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_jev");
+    let cfg_dir = tmp.path().join("cfg");
+    let out1 = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "migrate",
+            "--from-v1",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["summary"]["capsules_migrated"], 2);
+    assert_eq!(j1["summary"]["capsules_skipped"], 0);
+    let run_id = j1["run_id"].as_str().unwrap().to_string();
+
+    // Verify DB rows directly: explicit legacy_unresolved + render_version=1 + no fabricated branch/snapshot for k2
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let (skind1, rv1): (String, i64) = sdb
+        .conn()
+        .query_row(
+            "SELECT scope_kind, render_version FROM anchor_capsules WHERE scope_key = ?1",
+            [k1],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(skind1, "legacy_unresolved");
+    assert_eq!(rv1, 1);
+
+    let (rr2, br2, snap2_json, skind2, rv2): (String, Option<String>, String, String, i64) = sdb
+        .conn()
+        .query_row(
+            "SELECT repo_root, branch, git_snapshot_json, scope_kind, render_version FROM anchor_capsules WHERE scope_key = ?1",
+            [k2],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(rr2, "");
+    assert_eq!(br2, None);
+    assert_eq!(snap2_json, "{}");
+    assert_eq!(skind2, "legacy_unresolved");
+    assert_eq!(rv2, 1);
+
+    // Repeat migration is idempotent (capsules_migrated=0, capsules_skipped=2)
+    let out2 = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "migrate",
+            "--from-v1",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["summary"]["capsules_migrated"], 0);
+    assert_eq!(j2["summary"]["capsules_skipped"], 2);
+
+    // Rollback cleans up migrated capsules
+    let rb = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args(["migrate", "--rollback", &run_id])
+        .output()
+        .unwrap();
+    assert!(rb.status.success(), "{}", String::from_utf8_lossy(&rb.stderr));
+    let cnt: i64 = sdb
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM anchor_capsules WHERE scope_key IN (?1, ?2)",
+            [k1, k2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cnt, 0);
+}

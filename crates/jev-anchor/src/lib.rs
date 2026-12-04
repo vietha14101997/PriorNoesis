@@ -5,9 +5,10 @@ pub mod store;
 pub mod transcript;
 
 pub use capsule::{
-    audit_capsule, format_drift_banner, format_drift_banner_checked, infer_default_pins,
-    render_capsule_markdown, validate_and_render_capsule, verify_pins, AnchorCapsule, AuditResult,
-    RenderProvenance, CURRENT_RENDER_VERSION,
+    audit_capsule, format_drift_banner, format_drift_banner_checked,
+    format_drift_banner_with_knowledge, infer_default_pins, render_capsule_markdown,
+    render_capsule_markdown_with_knowledge, validate_and_render_capsule, verify_pins,
+    AnchorCapsule, AuditResult, RenderProvenance, SnapshotFieldKnowledge, CURRENT_RENDER_VERSION,
 };
 pub use meter::{
     evaluate_pre_invocation_nudge, next_nudge_delta, AdaptiveMeterState, NudgeDecision,
@@ -20,13 +21,15 @@ pub use shadow::{
 pub use store::{
     authorize_record_read, claim_capsule_into_scope, claim_capsule_into_scope_v2,
     clear_capsule_and_shadow, commit_capsule_emitted_cas, commit_shadow_emitted_cas,
-    list_capsules, list_capsules_authorized, load_capsule_by_id_authorized,
+    decode_git_snapshot_compat, list_capsules, list_capsules_authorized,
+    list_capsules_authorized_with_diagnostics, load_capsule_by_id_authorized,
     load_capsule_by_id_or_key, load_capsule_by_scope_checked, load_meter, load_shadow_state,
     mark_capsule_needs_reinject, mark_shadow_needs_reinject_atomic, persist_validated_capsule,
     persist_validated_capsule_v2, persist_validated_capsule_with_resolver, resolve_anchor_lookup,
     resolve_effective_capsule, save_meter, save_shadow_state, update_meter_atomic,
     update_shadow_observations_atomic, AnchorLoadError, AnchorLookupResult, CallerBoundary,
-    ClaimOptions, ClaimOutcome, ClaimResult, PersistOptions, ResolveMeta, StoredCapsuleRecord,
+    CapsuleListResult, ClaimOptions, ClaimOutcome, ClaimResult, PersistOptions, ResolveMeta,
+    StoredCapsuleRecord, UnreadableCapsuleEntry,
 };
 pub use transcript::{detect_live_transcript_bytes, scan_antigravity_transcript, TranscriptScanResult};
 
