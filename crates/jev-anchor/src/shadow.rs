@@ -71,6 +71,10 @@ pub struct ShadowState {
     pub scope_role: Option<String>,
     #[serde(default)]
     pub task_completed: bool,
+    #[serde(default)]
+    pub shadow_gen: i64,
+    #[serde(default)]
+    pub reinject_epoch: i64,
 }
 
 impl ShadowState {

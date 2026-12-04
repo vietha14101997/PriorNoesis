@@ -82,6 +82,8 @@ pub struct StoredCapsuleRecord {
     pub claimed_from: Option<String>,
     #[serde(default = "default_render_version")]
     pub render_version: i64,
+    #[serde(default)]
+    pub reinject_epoch: i64,
 }
 
 fn default_legacy_scope_kind() -> AnchorScopeKind {
@@ -117,6 +119,14 @@ impl StoredCapsuleRecord {
     }
 
     pub fn render_provenance(&self) -> RenderProvenance {
+        if self.scope_kind == AnchorScopeKind::LegacyUnresolved {
+            return RenderProvenance {
+                checkpoint_id: Some(self.checkpoint_id_or_key().to_string()),
+                scope_kind: Some(AnchorScopeKind::LegacyUnresolved),
+                legacy_unresolved: true,
+                ..Default::default()
+            };
+        }
         RenderProvenance {
             checkpoint_id: Some(self.checkpoint_id_or_key().to_string()),
             scope_kind: Some(self.scope_kind),
@@ -127,7 +137,7 @@ impl StoredCapsuleRecord {
             target_platform: self.target_platform,
             target_session_id: clean_scope_token(self.target_session_id.as_deref()),
             claimed_from: clean_opt_nonempty(self.claimed_from.as_deref()),
-            legacy_unresolved: self.scope_kind == AnchorScopeKind::LegacyUnresolved,
+            legacy_unresolved: false,
         }
     }
 
@@ -171,6 +181,7 @@ pub enum AnchorLookupResult {
     FoundEligible {
         record: StoredCapsuleRecord,
         compare_snap: GitSnapshot,
+        compare_dirty_known: bool,
     },
     ConfirmedAbsent,
     UnavailableOrUnreadable {
@@ -185,6 +196,7 @@ pub enum AnchorLookupResult {
         expired_record: Option<StoredCapsuleRecord>,
         record: Option<StoredCapsuleRecord>,
         compare_snap: GitSnapshot,
+        compare_dirty_known: bool,
     },
 }
 
@@ -198,10 +210,45 @@ pub struct PersistOptions {
     pub source_kind: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CallerBoundary {
+    pub platform: Platform,
+    pub repo_root: String,
+    pub worktree_id: String,
+    pub branch: Option<String>,
+    pub session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub role: Option<String>,
+    pub identity_conflict: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClaimOptions {
+    pub expected_source_revision: Option<i64>,
+    pub expected_source_save_nonce: Option<String>,
+    pub replace_existing: bool,
+    pub expected_dest_revision: Option<i64>,
+    pub expected_dest_save_nonce: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimOutcome {
+    Created,
+    Replaced,
+    AlreadyClaimedSameGeneration,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimResult {
+    pub record: StoredCapsuleRecord,
+    pub outcome: ClaimOutcome,
+}
+
 const SELECT_CAPSULE_COLUMNS: &str = "scope_key, platform, repo_root, worktree_id, branch, task_id, session_id, role,
     handoff, needs_reinject, revision, source_kind, capsule_json, rendered_markdown,
     git_snapshot_json, jev_audit_json, injected_sessions, saved_at,
-    checkpoint_id, scope_kind, save_nonce, target_platform, target_session_id, claimed_from, render_version";
+    checkpoint_id, scope_kind, save_nonce, target_platform, target_session_id, claimed_from, render_version, reinject_epoch";
 
 fn decode_capsule_row(r: &Row<'_>) -> rusqlite::Result<Result<StoredCapsuleRecord, AnchorLoadError>> {
     let scope_key: String = r.get(0)?;
@@ -229,6 +276,7 @@ fn decode_capsule_row(r: &Row<'_>) -> rusqlite::Result<Result<StoredCapsuleRecor
     let target_session_id: Option<String> = r.get(22)?;
     let claimed_from: Option<String> = r.get(23)?;
     let render_version: i64 = r.get(24)?;
+    let reinject_epoch: i64 = r.get(25)?;
 
     let capsule: AnchorCapsule = match serde_json::from_str(&capsule_json) {
         Ok(v) => v,
@@ -295,6 +343,7 @@ fn decode_capsule_row(r: &Row<'_>) -> rusqlite::Result<Result<StoredCapsuleRecor
         target_session_id: clean_scope_token(target_session_id.as_deref()),
         claimed_from: clean_opt_nonempty(claimed_from.as_deref()),
         render_version,
+        reinject_epoch,
     }))
 }
 
@@ -397,58 +446,160 @@ pub fn load_capsule_by_scope(state_db: &StateDb, scope_key: &str) -> Option<Stor
         .flatten()
 }
 
-pub fn load_capsule_by_id_or_key(state_db: &StateDb, id_or_key: &str) -> AnchorLookupResult {
-    let trimmed = id_or_key.trim();
-    if trimmed.is_empty() {
-        return AnchorLookupResult::ConfirmedAbsent;
+fn is_cli_unbound_legacy_recovery(caller: &CallerBoundary) -> bool {
+    caller.platform == Platform::Cli
+        && clean_scope_token(caller.session_id.as_deref()).is_none()
+        && clean_scope_token(caller.task_id.as_deref()).is_none()
+        && clean_scope_token(caller.role.as_deref()).is_none()
+        && !caller.identity_conflict
+}
+
+pub fn authorize_record_read(
+    rec: &StoredCapsuleRecord,
+    caller: &CallerBoundary,
+    require_same_repo: bool,
+    require_same_worktree: bool,
+    include_legacy: bool,
+) -> Result<(), AnchorError> {
+    if caller.identity_conflict {
+        return Err(AnchorError::Ambiguous(
+            "conflicting session identifiers in caller context".to_string(),
+        ));
     }
+    let clean_caller_sid = clean_scope_token(caller.session_id.as_deref());
+    let clean_caller_task = clean_scope_token(caller.task_id.as_deref());
+    let clean_caller_role = clean_scope_token(caller.role.as_deref());
+
+    if rec.scope_kind == AnchorScopeKind::LegacyUnresolved {
+        if !include_legacy {
+            return Err(AnchorError::Unauthorized(format!(
+                "legacy_unresolved checkpoint '{}' requires explicit --include-legacy recovery",
+                rec.checkpoint_id_or_key()
+            )));
+        }
+        if !is_cli_unbound_legacy_recovery(caller) {
+            return Err(AnchorError::LegacyRecoveryRestricted(
+                "legacy recovery (--include-legacy) requires an unbound standalone CLI caller without host/session/task/role context".to_string(),
+            ));
+        }
+        if require_same_repo && !caller.repo_root.is_empty() && rec.repo_root != caller.repo_root {
+            return Err(AnchorError::Unauthorized(format!(
+                "checkpoint '{}' belongs to repository '{}', not '{}'",
+                rec.checkpoint_id_or_key(),
+                rec.repo_root,
+                caller.repo_root
+            )));
+        }
+        return Ok(());
+    }
+
+    if require_same_repo && rec.repo_root != caller.repo_root {
+        return Err(AnchorError::Unauthorized(format!(
+            "checkpoint '{}' belongs to another repository boundary",
+            rec.checkpoint_id_or_key()
+        )));
+    }
+    if require_same_worktree
+        && (rec.worktree_id != caller.worktree_id
+            || clean_opt_nonempty(rec.branch.as_deref()) != clean_opt_nonempty(caller.branch.as_deref()))
+    {
+        return Err(AnchorError::Unauthorized(format!(
+            "checkpoint '{}' belongs to another worktree/branch boundary",
+            rec.checkpoint_id_or_key()
+        )));
+    }
+
+    let rec_sid = clean_scope_token(rec.session_id.as_deref());
+    let rec_task = clean_scope_token(rec.task_id.as_deref());
+    let rec_role = clean_scope_token(rec.role.as_deref());
+
+    match rec.scope_kind {
+        AnchorScopeKind::SessionPrivate => {
+            if rec.platform == caller.platform
+                && clean_caller_sid.is_some()
+                && rec_sid == clean_caller_sid
+                && rec_task == clean_caller_task
+                && rec_role == clean_caller_role
+            {
+                Ok(())
+            } else {
+                Err(AnchorError::Unauthorized(format!(
+                    "checkpoint '{}' is private to a different session/platform/task/role scope",
+                    rec.checkpoint_id_or_key()
+                )))
+            }
+        }
+        AnchorScopeKind::TargetedHandoff => {
+            let rec_t_sid = clean_scope_token(rec.target_session_id.as_deref());
+            let is_recipient = rec.handoff
+                && rec.target_platform == Some(caller.platform)
+                && clean_caller_sid.is_some()
+                && rec_t_sid == clean_caller_sid
+                && rec_task == clean_caller_task
+                && rec_role == clean_caller_role;
+            let is_sender = rec.platform == caller.platform
+                && rec_task == clean_caller_task
+                && rec_role == clean_caller_role
+                && match (&rec_sid, &clean_caller_sid) {
+                    (Some(rs), Some(cs)) => rs == cs,
+                    (None, None) => true,
+                    _ => false,
+                };
+            if is_recipient || is_sender {
+                Ok(())
+            } else {
+                Err(AnchorError::Unauthorized(format!(
+                    "targeted handoff checkpoint '{}' is restricted to its sender or designated recipient",
+                    rec.checkpoint_id_or_key()
+                )))
+            }
+        }
+        AnchorScopeKind::ManualUnbound => {
+            if clean_caller_sid.is_none()
+                && rec.platform == caller.platform
+                && rec_task == clean_caller_task
+                && rec_role == clean_caller_role
+            {
+                Ok(())
+            } else {
+                Err(AnchorError::Unauthorized(format!(
+                    "manual_unbound checkpoint '{}' is not accessible from this caller boundary",
+                    rec.checkpoint_id_or_key()
+                )))
+            }
+        }
+        AnchorScopeKind::LegacyUnresolved => unreachable!(),
+    }
+}
+
+fn fetch_records_by_id_or_key(
+    conn: &rusqlite::Connection,
+    trimmed: &str,
+) -> Result<Vec<StoredCapsuleRecord>, AnchorLoadError> {
     let sql = format!(
         "SELECT {SELECT_CAPSULE_COLUMNS} FROM anchor_capsules WHERE checkpoint_id = ?1 OR scope_key = ?1 ORDER BY saved_at DESC"
     );
-    let mut stmt = match state_db.conn().prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => {
-            return AnchorLookupResult::UnavailableOrUnreadable {
-                reason: e.to_string(),
-            }
-        }
-    };
-    let rows = match stmt.query_map(params![trimmed], decode_capsule_row) {
-        Ok(r) => r,
-        Err(e) => {
-            return AnchorLookupResult::UnavailableOrUnreadable {
-                reason: e.to_string(),
-            }
-        }
-    };
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| AnchorLoadError::Sqlite(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![trimmed], decode_capsule_row)
+        .map_err(|e| AnchorLoadError::Sqlite(e.to_string()))?;
     let mut recs = Vec::new();
     for item in rows {
         match item {
             Ok(Ok(rec)) => recs.push(rec),
-            Ok(Err(e)) => {
-                return AnchorLookupResult::UnavailableOrUnreadable {
-                    reason: e.to_string(),
-                }
-            }
-            Err(e) => {
-                return AnchorLookupResult::UnavailableOrUnreadable {
-                    reason: e.to_string(),
-                }
-            }
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(AnchorLoadError::Sqlite(e.to_string())),
         }
     }
-    if recs.is_empty() {
-        return AnchorLookupResult::ConfirmedAbsent;
-    }
-    if recs.len() > 1 {
-        return AnchorLookupResult::Ambiguous {
-            ambiguous_repos: recs.iter().map(|r| r.repo_root.clone()).collect(),
-            reason: format!("multiple checkpoints matched '{trimmed}'"),
-        };
-    }
-    let rec = recs.remove(0);
-    let cmp_snap = if !rec.repo_root.is_empty() && Path::new(&rec.repo_root).is_dir() {
-        git_snapshot(Path::new(&rec.repo_root), false)
+    Ok(recs)
+}
+
+fn lookup_result_for_single_record(rec: StoredCapsuleRecord) -> AnchorLookupResult {
+    let dirty_known = !rec.repo_root.is_empty() && Path::new(&rec.repo_root).is_dir();
+    let cmp_snap = if dirty_known {
+        git_snapshot(Path::new(&rec.repo_root), true)
     } else {
         rec.git_snapshot.clone()
     };
@@ -459,6 +610,7 @@ pub fn load_capsule_by_id_or_key(state_db: &StateDb, id_or_key: &str) -> AnchorL
             expired_record: (!rec.is_fresh_at(now)).then(|| rec.clone()),
             record: Some(rec),
             compare_snap: cmp_snap,
+            compare_dirty_known: dirty_known,
         };
     }
     if !rec.is_fresh_at(now) {
@@ -467,12 +619,91 @@ pub fn load_capsule_by_id_or_key(state_db: &StateDb, id_or_key: &str) -> AnchorL
             expired_record: Some(rec.clone()),
             record: Some(rec),
             compare_snap: cmp_snap,
+            compare_dirty_known: dirty_known,
         };
     }
     AnchorLookupResult::FoundEligible {
         record: rec,
         compare_snap: cmp_snap,
+        compare_dirty_known: dirty_known,
     }
+}
+
+pub fn load_capsule_by_id_or_key(state_db: &StateDb, id_or_key: &str) -> AnchorLookupResult {
+    let trimmed = id_or_key.trim();
+    if trimmed.is_empty() {
+        return AnchorLookupResult::ConfirmedAbsent;
+    }
+    let mut recs = match fetch_records_by_id_or_key(state_db.conn(), trimmed) {
+        Ok(r) => r,
+        Err(e) => {
+            return AnchorLookupResult::UnavailableOrUnreadable {
+                reason: e.to_string(),
+            }
+        }
+    };
+    if recs.is_empty() {
+        return AnchorLookupResult::ConfirmedAbsent;
+    }
+    if recs.len() > 1 {
+        return AnchorLookupResult::Ambiguous {
+            ambiguous_repos: recs.iter().map(|r| r.repo_root.clone()).collect(),
+            reason: format!("multiple checkpoints matched '{trimmed}'"),
+        };
+    }
+    lookup_result_for_single_record(recs.remove(0))
+}
+
+pub fn load_capsule_by_id_authorized(
+    state_db: &StateDb,
+    id_or_key: &str,
+    caller: &CallerBoundary,
+    include_legacy: bool,
+) -> Result<AnchorLookupResult, AnchorError> {
+    if caller.identity_conflict {
+        return Ok(AnchorLookupResult::Ambiguous {
+            ambiguous_repos: Vec::new(),
+            reason: "conflicting session identifiers in caller context".to_string(),
+        });
+    }
+    if include_legacy && !is_cli_unbound_legacy_recovery(caller) {
+        return Err(AnchorError::LegacyRecoveryRestricted(
+            "legacy recovery (--include-legacy) requires an unbound standalone CLI caller without host/session/task/role context".to_string(),
+        ));
+    }
+    let trimmed = id_or_key.trim();
+    if trimmed.is_empty() {
+        return Ok(AnchorLookupResult::ConfirmedAbsent);
+    }
+    let mut recs = match fetch_records_by_id_or_key(state_db.conn(), trimmed) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(AnchorLookupResult::UnavailableOrUnreadable {
+                reason: e.to_string(),
+            })
+        }
+    };
+    if recs.is_empty() {
+        return Ok(AnchorLookupResult::ConfirmedAbsent);
+    }
+    if recs.len() > 1 {
+        let auth_count = recs
+            .iter()
+            .filter(|r| authorize_record_read(r, caller, true, true, include_legacy).is_ok())
+            .count();
+        if auth_count == 0 {
+            return Err(AnchorError::Unauthorized(format!(
+                "checkpoint '{trimmed}' is not accessible from this caller boundary"
+            )));
+        }
+        return Ok(AnchorLookupResult::Ambiguous {
+            ambiguous_repos: Vec::new(),
+            reason: format!("multiple checkpoints matched '{trimmed}'"),
+        });
+    }
+    let rec = recs.remove(0);
+    authorize_record_read(&rec, caller, true, true, include_legacy)?;
+    Ok(lookup_result_for_single_record(rec))
 }
 
 pub fn list_capsules(
@@ -498,6 +729,30 @@ pub fn list_capsules(
         }
     }
     Ok(out)
+}
+
+pub fn list_capsules_authorized(
+    state_db: &StateDb,
+    caller: &CallerBoundary,
+    all_repos: bool,
+    include_legacy: bool,
+) -> Result<Vec<StoredCapsuleRecord>, AnchorError> {
+    if caller.identity_conflict {
+        return Err(AnchorError::Ambiguous(
+            "conflicting session identifiers in caller context".to_string(),
+        ));
+    }
+    if include_legacy && !is_cli_unbound_legacy_recovery(caller) {
+        return Err(AnchorError::LegacyRecoveryRestricted(
+            "legacy recovery (--include-legacy) requires an unbound standalone CLI caller without host/session/task/role context".to_string(),
+        ));
+    }
+    let repo_filter = (!all_repos && !caller.repo_root.is_empty()).then_some(caller.repo_root.as_str());
+    let all_rows = list_capsules(state_db, repo_filter)?;
+    Ok(all_rows
+        .into_iter()
+        .filter(|rec| authorize_record_read(rec, caller, !all_repos, false, include_legacy).is_ok())
+        .collect())
 }
 
 /// Collision-safe atomic capsule write inside `BEGIN IMMEDIATE` (`D4`).
@@ -548,6 +803,7 @@ pub fn save_capsule_atomic(
     rec.render_version = CURRENT_RENDER_VERSION;
     if !preserve_reinject_flags {
         rec.needs_reinject = false;
+        rec.reinject_epoch = 0;
         rec.injected_sessions.clear();
     }
 
@@ -557,8 +813,8 @@ pub fn save_capsule_atomic(
           handoff, needs_reinject, revision, source_kind, capsule_json, rendered_markdown,
           git_snapshot_json, jev_audit_json, injected_sessions, saved_at,
           checkpoint_id, scope_kind, save_nonce, target_platform, target_session_id,
-          claimed_from, render_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+          claimed_from, render_version, reinject_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
          ON CONFLICT(scope_key) DO UPDATE SET
            handoff = excluded.handoff,
            needs_reinject = excluded.needs_reinject,
@@ -576,7 +832,8 @@ pub fn save_capsule_atomic(
            target_platform = excluded.target_platform,
            target_session_id = excluded.target_session_id,
            claimed_from = excluded.claimed_from,
-           render_version = excluded.render_version",
+           render_version = excluded.render_version,
+           reinject_epoch = excluded.reinject_epoch",
         params![
             &rec.scope_key,
             rec.platform.as_str(),
@@ -603,6 +860,7 @@ pub fn save_capsule_atomic(
             &rec.target_session_id,
             &rec.claimed_from,
             rec.render_version,
+            rec.reinject_epoch,
         ],
     )?;
     tx.commit()?;
@@ -685,8 +943,8 @@ pub fn upsert_capsule_record(state_db: &StateDb, rec: &StoredCapsuleRecord) -> R
           handoff, needs_reinject, revision, source_kind, capsule_json, rendered_markdown,
           git_snapshot_json, jev_audit_json, injected_sessions, saved_at,
           checkpoint_id, scope_kind, save_nonce, target_platform, target_session_id,
-          claimed_from, render_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+          claimed_from, render_version, reinject_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
          ON CONFLICT(scope_key) DO UPDATE SET
            handoff = excluded.handoff,
            needs_reinject = excluded.needs_reinject,
@@ -704,7 +962,8 @@ pub fn upsert_capsule_record(state_db: &StateDb, rec: &StoredCapsuleRecord) -> R
            target_platform = excluded.target_platform,
            target_session_id = excluded.target_session_id,
            claimed_from = excluded.claimed_from,
-           render_version = excluded.render_version",
+           render_version = excluded.render_version,
+           reinject_epoch = excluded.reinject_epoch",
         params![
             &rec.scope_key,
             rec.platform.as_str(),
@@ -731,65 +990,121 @@ pub fn upsert_capsule_record(state_db: &StateDb, rec: &StoredCapsuleRecord) -> R
             &rec.target_session_id,
             &rec.claimed_from,
             rec.render_version,
+            rec.reinject_epoch,
         ],
     )?;
     Ok(())
 }
 
-/// CAS helper: mark `needs_reinject = 1` on exact `(scope_key, revision, save_nonce)` during `CompactBefore`/`CompactAfter`.
+/// CAS helper: mark `needs_reinject = 1` and record monotonic `reinject_epoch` on exact `(scope_key, revision, save_nonce)`.
 pub fn mark_capsule_needs_reinject(
     state_db: &StateDb,
     scope_key: &str,
     expected_revision: i64,
     expected_save_nonce: &str,
+    reinject_epoch: i64,
 ) -> Result<bool, AnchorError> {
     let changed = state_db.conn().execute(
-        "UPDATE anchor_capsules SET needs_reinject = 1
+        "UPDATE anchor_capsules
+         SET needs_reinject = 1, reinject_epoch = MAX(reinject_epoch, ?4)
          WHERE scope_key = ?1 AND revision = ?2 AND save_nonce = ?3",
-        params![scope_key, expected_revision, expected_save_nonce],
+        params![scope_key, expected_revision, expected_save_nonce, reinject_epoch],
     )?;
     Ok(changed > 0)
 }
 
-/// Post-emit CAS helper (`D5`): clear `needs_reinject` and record `recipient_session_id`
-/// ONLY if `(scope_key, revision, save_nonce)` still matches what `prepare_hook_response` read.
+/// Post-emit CAS helper (`C4`/`D5`): clear `needs_reinject` and record `recipient_session_id`
+/// ONLY if `(scope_key, revision, save_nonce, reinject_epoch)` matches AND receiver is authorized.
 pub fn commit_capsule_emitted_cas(
     state_db: &mut StateDb,
     scope_key: &str,
     expected_revision: i64,
     expected_save_nonce: &str,
+    expected_reinject_epoch: i64,
+    recipient_platform: Platform,
     recipient_session_id: &str,
 ) -> Result<bool, AnchorError> {
+    let Some(clean_sid) = clean_scope_token(Some(recipient_session_id)) else {
+        return Ok(false);
+    };
     let tx = state_db
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing: Option<String> = match tx.query_row(
-        "SELECT injected_sessions FROM anchor_capsules WHERE scope_key = ?1 AND revision = ?2 AND save_nonce = ?3",
+    type CasRow = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+    );
+    let existing: Option<CasRow> = match tx.query_row(
+        "SELECT scope_kind, platform, session_id, target_platform, target_session_id, reinject_epoch, injected_sessions
+         FROM anchor_capsules
+         WHERE scope_key = ?1 AND revision = ?2 AND save_nonce = ?3",
         params![scope_key, expected_revision, expected_save_nonce],
-        |r| r.get(0),
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
     ) {
-        Ok(s) => Some(s),
+        Ok(row) => Some(row),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(e) => return Err(AnchorError::Sqlite(e)),
     };
-    let Some(inj_raw) = existing else {
+    let Some((sk_s, plat_s, sid_opt, tplat_opt, tsid_opt, live_re_ep, inj_raw)) = existing else {
         return Ok(false);
     };
+    if live_re_ep != expected_reinject_epoch {
+        return Ok(false);
+    }
+    let sk = AnchorScopeKind::parse_lossy(&sk_s);
+    let rec_plat = Platform::parse_lossy(&plat_s);
+    let rec_tplat = tplat_opt
+        .as_deref()
+        .and_then(|s| (!s.trim().is_empty()).then(|| Platform::parse_lossy(s)));
+    let recipient_ok = match sk {
+        AnchorScopeKind::SessionPrivate => {
+            rec_plat == recipient_platform
+                && clean_scope_token(sid_opt.as_deref()).as_deref() == Some(clean_sid.as_str())
+        }
+        AnchorScopeKind::TargetedHandoff => {
+            rec_tplat == Some(recipient_platform)
+                && clean_scope_token(tsid_opt.as_deref()).as_deref() == Some(clean_sid.as_str())
+        }
+        AnchorScopeKind::ManualUnbound | AnchorScopeKind::LegacyUnresolved => false,
+    };
+    if !recipient_ok {
+        return Ok(false);
+    }
+
     let mut injected: Vec<String> = serde_json::from_str(&inj_raw).unwrap_or_default();
-    if let Some(clean_sid) = clean_scope_token(Some(recipient_session_id)) {
-        if !injected.contains(&clean_sid) {
-            injected.push(clean_sid);
-            if injected.len() > 8 {
-                let d = injected.len() - 8;
-                injected.drain(..d);
-            }
+    if !injected.contains(&clean_sid) {
+        injected.push(clean_sid);
+        if injected.len() > 8 {
+            let d = injected.len() - 8;
+            injected.drain(..d);
         }
     }
     let inj_json = serde_json::to_string(&injected)?;
     let changed = tx.execute(
         "UPDATE anchor_capsules SET needs_reinject = 0, injected_sessions = ?1
-         WHERE scope_key = ?2 AND revision = ?3 AND save_nonce = ?4",
-        params![inj_json, scope_key, expected_revision, expected_save_nonce],
+         WHERE scope_key = ?2 AND revision = ?3 AND save_nonce = ?4 AND reinject_epoch = ?5",
+        params![
+            inj_json,
+            scope_key,
+            expected_revision,
+            expected_save_nonce,
+            expected_reinject_epoch
+        ],
     )?;
     tx.commit()?;
     Ok(changed > 0)
@@ -850,19 +1165,81 @@ pub fn save_meter(
     Ok(())
 }
 
+pub fn update_meter_atomic<F, R>(
+    cache_db: &mut CacheDb,
+    platform: Platform,
+    session_id: &str,
+    f: F,
+) -> Result<(R, AdaptiveMeterState), AnchorError>
+where
+    F: FnOnce(&mut AdaptiveMeterState) -> R,
+{
+    let hkey = HostSessionKey::new(platform, session_id).storage_key();
+    let tx = cache_db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(i64, i64, f64, String)> = match tx.query_row(
+        "SELECT compact_epoch, lifecycle_tracked, last_compact_ts, meter_json
+         FROM anchor_meters WHERE host_session_key = ?1",
+        params![&hkey],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(AnchorError::Sqlite(e)),
+    };
+    let mut meter = match row {
+        Some((ep, lt, lct, mj)) => {
+            let mut m: AdaptiveMeterState = serde_json::from_str(&mj).unwrap_or_default();
+            m.compact_epoch = ep;
+            m.lifecycle_tracked = lt != 0;
+            m.last_compact_epoch_ts = lct;
+            m
+        }
+        None => AdaptiveMeterState::default(),
+    };
+    let out = f(&mut meter);
+    let mj = serde_json::to_string(&meter)?;
+    tx.execute(
+        "INSERT INTO anchor_meters
+         (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(host_session_key) DO UPDATE SET
+           compact_epoch = excluded.compact_epoch,
+           lifecycle_tracked = excluded.lifecycle_tracked,
+           last_compact_ts = excluded.last_compact_ts,
+           meter_json = excluded.meter_json,
+           updated_at = excluded.updated_at",
+        params![
+            &hkey,
+            platform.as_str(),
+            session_id,
+            meter.compact_epoch,
+            if meter.lifecycle_tracked { 1 } else { 0 },
+            meter.last_compact_epoch_ts,
+            mj,
+            now_unix_secs(),
+        ],
+    )?;
+    tx.commit()?;
+    Ok((out, meter))
+}
+
 pub fn load_shadow_state(cache_db: &CacheDb, scope_key: &str) -> ShadowState {
-    let row: Option<(String, i64)> = cache_db
+    let row: Option<(String, i64, i64, i64)> = cache_db
         .conn()
         .query_row(
-            "SELECT shadow_json, needs_reinject FROM anchor_shadow_state WHERE scope_key = ?1",
+            "SELECT shadow_json, needs_reinject, shadow_gen, reinject_epoch FROM anchor_shadow_state WHERE scope_key = ?1",
             params![scope_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
     match row {
-        Some((sj, nr)) => {
+        Some((sj, nr, sg, re)) => {
             let mut st: ShadowState = serde_json::from_str(&sj).unwrap_or_default();
             st.shadow_needs_reinject = nr != 0;
+            st.shadow_gen = sg;
+            st.reinject_epoch = re;
             st
         }
         None => ShadowState::default(),
@@ -875,24 +1252,170 @@ pub fn save_shadow_state(
     shadow: &ShadowState,
 ) -> Result<(), AnchorError> {
     let sj = serde_json::to_string(shadow)?;
+    let init_gen = shadow.shadow_gen.max(1);
     cache_db.conn().execute(
         "INSERT INTO anchor_shadow_state
-         (scope_key, git_state_key, shadow_json, needs_reinject, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+         (scope_key, git_state_key, shadow_json, needs_reinject, updated_at, shadow_gen, reinject_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(scope_key) DO UPDATE SET
            git_state_key = excluded.git_state_key,
            shadow_json = excluded.shadow_json,
            needs_reinject = excluded.needs_reinject,
-           updated_at = excluded.updated_at",
+           updated_at = excluded.updated_at,
+           shadow_gen = anchor_shadow_state.shadow_gen + 1,
+           reinject_epoch = excluded.reinject_epoch",
         params![
             scope_key,
             &shadow.git_state_key,
             sj,
             if shadow.shadow_needs_reinject { 1 } else { 0 },
             now_unix_secs(),
+            init_gen,
+            shadow.reinject_epoch,
         ],
     )?;
     Ok(())
+}
+
+/// Atomically mutate shadow observations inside `BEGIN IMMEDIATE`, advancing `shadow_gen`
+/// without overwriting concurrent `needs_reinject`/`reinject_epoch` unless task completed.
+pub fn update_shadow_observations_atomic<F, R>(
+    cache_db: &mut CacheDb,
+    scope_key: &str,
+    f: F,
+) -> Result<(R, ShadowState), AnchorError>
+where
+    F: FnOnce(&mut ShadowState) -> R,
+{
+    let tx = cache_db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, i64, i64, i64)> = match tx.query_row(
+        "SELECT shadow_json, needs_reinject, shadow_gen, reinject_epoch
+         FROM anchor_shadow_state WHERE scope_key = ?1",
+        params![scope_key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(AnchorError::Sqlite(e)),
+    };
+    let mut sh = match row {
+        Some((sj, nr, sg, re)) => {
+            let mut st: ShadowState = serde_json::from_str(&sj).unwrap_or_default();
+            st.shadow_needs_reinject = nr != 0;
+            st.shadow_gen = sg;
+            st.reinject_epoch = re;
+            st
+        }
+        None => ShadowState::default(),
+    };
+    let out = f(&mut sh);
+    sh.shadow_gen = sh.shadow_gen.saturating_add(1).max(1);
+    let sj = serde_json::to_string(&sh)?;
+    tx.execute(
+        "INSERT INTO anchor_shadow_state
+         (scope_key, git_state_key, shadow_json, needs_reinject, updated_at, shadow_gen, reinject_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(scope_key) DO UPDATE SET
+           git_state_key = excluded.git_state_key,
+           shadow_json = excluded.shadow_json,
+           needs_reinject = excluded.needs_reinject,
+           updated_at = excluded.updated_at,
+           shadow_gen = anchor_shadow_state.shadow_gen + 1,
+           reinject_epoch = excluded.reinject_epoch",
+        params![
+            scope_key,
+            &sh.git_state_key,
+            sj,
+            if sh.shadow_needs_reinject { 1 } else { 0 },
+            now_unix_secs(),
+            sh.shadow_gen,
+            sh.reinject_epoch,
+        ],
+    )?;
+    tx.commit()?;
+    Ok((out, sh))
+}
+
+/// Atomically latch `needs_reinject = 1` and bump `shadow_gen` + `reinject_epoch` without rewriting `shadow_json` (`C4`).
+pub fn mark_shadow_needs_reinject_atomic(
+    cache_db: &mut CacheDb,
+    scope_key: &str,
+    compact_epoch: i64,
+) -> Result<Option<(i64, i64)>, AnchorError> {
+    let tx = cache_db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE anchor_shadow_state
+         SET needs_reinject = 1,
+             reinject_epoch = MAX(reinject_epoch, ?2),
+             shadow_gen = shadow_gen + 1,
+             updated_at = ?3
+         WHERE scope_key = ?1",
+        params![scope_key, compact_epoch, now_unix_secs()],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let res: (i64, i64) = tx.query_row(
+        "SELECT shadow_gen, reinject_epoch FROM anchor_shadow_state WHERE scope_key = ?1",
+        params![scope_key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    tx.commit()?;
+    Ok(Some(res))
+}
+
+/// Post-emit generation-safe conditional update on `anchor_shadow_state` (`C4`):
+/// never reads old `shadow_json` and writes it back over concurrent `PostToolUse` updates,
+/// and aborts if `shadow_gen`, `reinject_epoch`, or live `anchor_meters.compact_epoch` advanced.
+pub fn commit_shadow_emitted_cas(
+    cache_db: &mut CacheDb,
+    scope_key: &str,
+    expected_shadow_gen: i64,
+    expected_reinject_epoch: i64,
+    expected_compact_epoch: i64,
+    platform: Platform,
+    session_id: &str,
+) -> Result<bool, AnchorError> {
+    let hkey = HostSessionKey::new(platform, session_id).storage_key();
+    let tx = cache_db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let live_epoch: Option<i64> = match tx.query_row(
+        "SELECT compact_epoch FROM anchor_meters WHERE host_session_key = ?1",
+        params![&hkey],
+        |r| r.get(0),
+    ) {
+        Ok(ep) => Some(ep),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(AnchorError::Sqlite(e)),
+    };
+    if let Some(ep) = live_epoch {
+        if ep != expected_compact_epoch {
+            return Ok(false);
+        }
+    }
+    let changed = tx.execute(
+        "UPDATE anchor_shadow_state
+         SET needs_reinject = 0,
+             shadow_gen = shadow_gen + 1,
+             updated_at = ?4
+         WHERE scope_key = ?1
+           AND needs_reinject = 1
+           AND shadow_gen = ?2
+           AND reinject_epoch = ?3",
+        params![
+            scope_key,
+            expected_shadow_gen,
+            expected_reinject_epoch,
+            now_unix_secs()
+        ],
+    )?;
+    tx.commit()?;
+    Ok(changed > 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1094,34 +1617,33 @@ pub fn persist_validated_capsule_v2(
         target_session_id: scope.target_session_id.clone(),
         claimed_from: None,
         render_version: CURRENT_RENDER_VERSION,
+        reinject_epoch: 0,
     };
     save_capsule_atomic(&mut sdb, &mut rec, &scope, false)?;
 
     // Reset meter epoch counters & clear shadow reinject ONLY for clean same-session private saves.
     if !is_targeted {
         if let Some(ref sid) = clean_session {
-            if let Ok(cdb) = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
-                let mut meter = load_meter(&cdb, platform, sid);
-                meter.reset_epoch_counters();
+            if let Ok(mut cdb) = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
                 let (t_path, t_bytes) = detect_live_transcript_bytes(None, Some(sid.as_str()), true);
-                meter.transcript_path = t_path.clone();
-                meter.baseline_transcript_bytes = t_bytes;
-                meter.last_seen_transcript_bytes = t_bytes;
-                meter.epoch_start_offset = t_bytes;
-                meter.last_seen_head_sha = snap.head_sha.clone();
-                if let Some(ref tp) = t_path {
-                    if tp.ends_with(".jsonl") {
-                        scan_antigravity_transcript(Path::new(tp), &mut meter);
-                        meter.epoch_start_offset = meter.read_offset;
+                let _ = update_meter_atomic(&mut cdb, platform, sid, |meter| {
+                    meter.reset_epoch_counters();
+                    meter.transcript_path = t_path.clone();
+                    meter.baseline_transcript_bytes = t_bytes;
+                    meter.last_seen_transcript_bytes = t_bytes;
+                    meter.epoch_start_offset = t_bytes;
+                    meter.last_seen_head_sha = snap.head_sha.clone();
+                    if let Some(ref tp) = t_path {
+                        if tp.ends_with(".jsonl") {
+                            scan_antigravity_transcript(Path::new(tp), meter);
+                            meter.epoch_start_offset = meter.read_offset;
+                        }
                     }
-                }
-                let _ = save_meter(&cdb, platform, sid, &meter);
+                });
 
-                let mut shadow = load_shadow_state(&cdb, &scope_key);
-                if shadow.shadow_needs_reinject {
+                let _ = update_shadow_observations_atomic(&mut cdb, &scope_key, |shadow| {
                     shadow.shadow_needs_reinject = false;
-                    let _ = save_shadow_state(&cdb, &scope_key, &shadow);
-                }
+                });
             }
         }
     }
@@ -1174,14 +1696,43 @@ fn find_targeted_handoff_candidates(
             Ok(Err(e)) => return Err(e),
             Err(e) => return Err(AnchorLoadError::Sqlite(e.to_string())),
         };
-        if clean_opt_nonempty(rec.branch.as_deref()) != expected_branch
+        if !rec.handoff
+            || clean_opt_nonempty(rec.branch.as_deref()) != expected_branch
             || clean_scope_token(rec.task_id.as_deref()) != expected_task
             || clean_scope_token(rec.role.as_deref()) != expected_role
         {
             continue;
         }
-        if for_hook_restore && rec.injected_sessions.iter().any(|s| s == target_session_id) {
-            continue;
+        if for_hook_restore {
+            if rec.injected_sessions.iter().any(|s| s == target_session_id) {
+                continue;
+            }
+            if let Some(dest_scope) = AnchorScopeV2::session_private(
+                target_platform,
+                &snap.repo_root,
+                &snap.state_key,
+                expected_branch.as_deref(),
+                target_session_id,
+                expected_task.as_deref(),
+                expected_role.as_deref(),
+            ) {
+                let dest_key = dest_scope.scope_hash();
+                let already_claimed: i64 = state_db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM anchor_handoff_claims
+                         WHERE source_scope_key = ?1
+                           AND source_revision = ?2
+                           AND source_save_nonce = ?3
+                           AND target_scope_key = ?4",
+                        params![&rec.scope_key, rec.revision, &rec.save_nonce, &dest_key],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if already_claimed > 0 {
+                    continue;
+                }
+            }
         }
         out.push(rec);
     }
@@ -1229,10 +1780,9 @@ pub fn resolve_anchor_lookup(
                 expired_record: None,
                 record: None,
                 compare_snap: snap.clone(),
+                compare_dirty_known: false,
             };
         };
-
-        let mut expired_manual: Option<(StoredCapsuleRecord, GitSnapshot)> = None;
 
         // 1. Primary exact `SessionPrivate` scope at root
         let primary_scope = AnchorScopeV2::session_private(
@@ -1254,15 +1804,24 @@ pub fn resolve_anchor_lookup(
                         expired_record: None,
                         record: Some(rec),
                         compare_snap: snap.clone(),
+                        compare_dirty_known: false,
                     };
                 }
                 if rec.is_fresh_at(now) {
                     return AnchorLookupResult::FoundEligible {
                         record: rec,
                         compare_snap: snap.clone(),
+                        compare_dirty_known: false,
                     };
                 }
-                expired_manual = Some((rec, snap.clone()));
+                // C6/D3: Do not broaden lookup to Step 2/3 once exact-scope primary candidate is Ineligible.
+                return AnchorLookupResult::Ineligible {
+                    reason: "expired_manual_capsule".to_string(),
+                    expired_record: Some(rec.clone()),
+                    record: Some(rec),
+                    compare_snap: snap.clone(),
+                    compare_dirty_known: false,
+                };
             }
             Ok(None) => {}
             Err(AnchorLoadError::ScopeMismatch(msg)) => {
@@ -1275,6 +1834,8 @@ pub fn resolve_anchor_lookup(
                 return AnchorLookupResult::UnavailableOrUnreadable { reason: msg }
             }
         }
+
+        let mut expired_manual: Option<(StoredCapsuleRecord, GitSnapshot)> = None;
 
         // 2. Explicit `TargetedHandoff` targeting `(platform, sid)` at root
         match find_targeted_handoff_candidates(
@@ -1298,12 +1859,17 @@ pub fn resolve_anchor_lookup(
                     return AnchorLookupResult::FoundEligible {
                         record: rec,
                         compare_snap: snap.clone(),
+                        compare_dirty_known: false,
                     };
                 }
-                if expired_manual.is_none() {
-                    if let Some(exp) = cands.into_iter().next() {
-                        expired_manual = Some((exp, snap.clone()));
-                    }
+                if let Some(exp) = cands.into_iter().next() {
+                    return AnchorLookupResult::Ineligible {
+                        reason: "expired_manual_capsule".to_string(),
+                        expired_record: Some(exp.clone()),
+                        record: Some(exp),
+                        compare_snap: snap.clone(),
+                        compare_dirty_known: false,
+                    };
                 }
             }
             Err(AnchorLoadError::ScopeMismatch(msg)) => {
@@ -1412,6 +1978,7 @@ pub fn resolve_anchor_lookup(
                 return AnchorLookupResult::FoundEligible {
                     record: best_r,
                     compare_snap: cmp_snap,
+                    compare_dirty_known: false,
                 };
             }
             if hits.len() > 1 {
@@ -1428,6 +1995,7 @@ pub fn resolve_anchor_lookup(
                     return AnchorLookupResult::FoundEligible {
                         record: best_r,
                         compare_snap: cmp_snap,
+                        compare_dirty_known: false,
                     };
                 }
                 return AnchorLookupResult::Ambiguous {
@@ -1446,6 +2014,7 @@ pub fn resolve_anchor_lookup(
                 expired_record: Some(exp.clone()),
                 record: Some(exp),
                 compare_snap: cmp,
+                compare_dirty_known: false,
             };
         }
 
@@ -1466,6 +2035,7 @@ pub fn resolve_anchor_lookup(
                 return AnchorLookupResult::FoundEligible {
                     record: rec,
                     compare_snap: snap.clone(),
+                    compare_dirty_known: true,
                 };
             }
             return AnchorLookupResult::Ineligible {
@@ -1473,6 +2043,7 @@ pub fn resolve_anchor_lookup(
                 expired_record: Some(rec.clone()),
                 record: Some(rec),
                 compare_snap: snap.clone(),
+                compare_dirty_known: true,
             };
         }
         Ok(None) => {}
@@ -1503,6 +2074,7 @@ pub fn resolve_anchor_lookup(
                     return AnchorLookupResult::FoundEligible {
                         record: rec,
                         compare_snap: snap.clone(),
+                        compare_dirty_known: true,
                     };
                 }
                 return AnchorLookupResult::Ineligible {
@@ -1510,6 +2082,7 @@ pub fn resolve_anchor_lookup(
                     expired_record: Some(rec.clone()),
                     record: Some(rec),
                     compare_snap: snap.clone(),
+                    compare_dirty_known: true,
                 };
             }
             Ok(cands) if cands.len() > 1 => {
@@ -1575,7 +2148,7 @@ pub fn resolve_anchor_lookup(
             let (rec, best_snap, _) = hits.remove(0);
             let cmp_snap =
                 if Path::new(&rec.repo_root).is_dir() && rec.repo_root != snap.repo_root {
-                    git_snapshot(Path::new(&rec.repo_root), false)
+                    git_snapshot(Path::new(&rec.repo_root), true)
                 } else {
                     best_snap
                 };
@@ -1583,6 +2156,7 @@ pub fn resolve_anchor_lookup(
                 return AnchorLookupResult::FoundEligible {
                     record: rec,
                     compare_snap: cmp_snap,
+                    compare_dirty_known: true,
                 };
             }
             return AnchorLookupResult::Ineligible {
@@ -1590,6 +2164,7 @@ pub fn resolve_anchor_lookup(
                 expired_record: Some(rec.clone()),
                 record: Some(rec),
                 compare_snap: cmp_snap,
+                compare_dirty_known: true,
             };
         }
         if hits.len() > 1 {
@@ -1630,6 +2205,7 @@ pub fn resolve_effective_capsule(
         AnchorLookupResult::FoundEligible {
             record,
             compare_snap,
+            ..
         } => (Some(record), compare_snap, ResolveMeta::default()),
         AnchorLookupResult::Ineligible {
             record: Some(rec),
@@ -1650,9 +2226,11 @@ pub fn resolve_effective_capsule(
     }
 }
 
-/// Explicitly claim an existing checkpoint (by `checkpoint_id` or `scope_key`) into the receiving session's `SessionPrivate` scope.
+/// Authorized, atomic, destination-preserving claim (`C1` + `C2`):
+/// only an explicit, fresh, boundary-matching `TargetedHandoff` targeting `(platform, session_id)`
+/// may be claimed into the receiving session's `SessionPrivate` scope inside one `BEGIN IMMEDIATE` tx.
 #[allow(clippy::too_many_arguments)]
-pub fn claim_capsule_into_scope(
+pub fn claim_capsule_into_scope_v2(
     storage: &StorageManager,
     id_or_key: &str,
     snap: &GitSnapshot,
@@ -1660,31 +2238,98 @@ pub fn claim_capsule_into_scope(
     session_id: &str,
     task_id: Option<&str>,
     role: Option<&str>,
-) -> Result<StoredCapsuleRecord, AnchorError> {
+    opts: &ClaimOptions,
+) -> Result<ClaimResult, AnchorError> {
     let clean_sid = clean_scope_token(Some(session_id)).ok_or_else(|| {
         AnchorError::InvalidSchema(
             "anchor claim requires a valid non-empty, non-default session_id (--session or host session env)."
                 .to_string(),
         )
     })?;
+    let trimmed_id = id_or_key.trim();
+    if trimmed_id.is_empty() {
+        return Err(AnchorError::NotFound(id_or_key.to_string()));
+    }
     let clean_task = clean_scope_token(task_id);
     let clean_role = clean_scope_token(role);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
-    let source = match load_capsule_by_id_or_key(&sdb, id_or_key) {
-        AnchorLookupResult::FoundEligible { record, .. }
-        | AnchorLookupResult::Ineligible {
-            record: Some(record),
-            ..
-        } => record,
-        AnchorLookupResult::ConfirmedAbsent => {
-            return Err(AnchorError::NotFound(id_or_key.to_string()))
+    let tx = sdb
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let mut source_recs = fetch_records_by_id_or_key(&tx, trimmed_id)
+        .map_err(|e| AnchorError::Unavailable(e.to_string()))?;
+    if source_recs.is_empty() {
+        return Err(AnchorError::NotFound(trimmed_id.to_string()));
+    }
+    if source_recs.len() > 1 {
+        return Err(AnchorError::Ambiguous(format!(
+            "multiple checkpoints matched '{trimmed_id}'"
+        )));
+    }
+    let source = source_recs.remove(0);
+
+    // C1: Source-side handoff permission & receiver boundary eligibility BEFORE destination read/mutation.
+    if source.scope_kind != AnchorScopeKind::TargetedHandoff || !source.handoff {
+        return Err(AnchorError::Unauthorized(format!(
+            "checkpoint '{}' (scope={}) is not an authorized targeted handoff",
+            source.checkpoint_id_or_key(),
+            source.scope_kind.as_str()
+        )));
+    }
+    if source.target_platform != Some(platform)
+        || clean_scope_token(source.target_session_id.as_deref()).as_deref()
+            != Some(clean_sid.as_str())
+    {
+        return Err(AnchorError::Unauthorized(format!(
+            "checkpoint '{}' targets {}:{}, not {}:{}",
+            source.checkpoint_id_or_key(),
+            source
+                .target_platform
+                .map(|p| p.as_str())
+                .unwrap_or("none"),
+            source.target_session_id.as_deref().unwrap_or("none"),
+            platform,
+            clean_sid
+        )));
+    }
+    if source.repo_root != snap.repo_root
+        || source.worktree_id != snap.state_key
+        || clean_opt_nonempty(source.branch.as_deref()) != clean_opt_nonempty(Some(&snap.branch))
+        || clean_scope_token(source.task_id.as_deref()) != clean_task
+        || clean_scope_token(source.role.as_deref()) != clean_role
+    {
+        return Err(AnchorError::Unauthorized(format!(
+            "receiving boundary does not match source repository/worktree/branch/task/role for checkpoint '{}'",
+            source.checkpoint_id_or_key()
+        )));
+    }
+    let now = now_unix_secs();
+    if !source.is_fresh_at(now) {
+        return Err(AnchorError::Unauthorized(format!(
+            "targeted handoff checkpoint '{}' has expired",
+            source.checkpoint_id_or_key()
+        )));
+    }
+    if let Some(exp_rev) = opts.expected_source_revision {
+        if source.revision != exp_rev {
+            return Err(AnchorError::GenerationMismatch(format!(
+                "source revision mismatch for '{}': actual r{}, expected r{}",
+                source.checkpoint_id_or_key(),
+                source.revision,
+                exp_rev
+            )));
         }
-        AnchorLookupResult::Ambiguous { reason, .. } => return Err(AnchorError::Ambiguous(reason)),
-        AnchorLookupResult::UnavailableOrUnreadable { reason } => {
-            return Err(AnchorError::Unavailable(reason))
+    }
+    if let Some(ref exp_nonce) = opts.expected_source_save_nonce {
+        let exp_trim = exp_nonce.trim();
+        if !exp_trim.is_empty() && source.save_nonce != exp_trim {
+            return Err(AnchorError::GenerationMismatch(format!(
+                "source save_nonce mismatch for '{}'",
+                source.checkpoint_id_or_key()
+            )));
         }
-        AnchorLookupResult::Ineligible { reason, .. } => return Err(AnchorError::NotFound(reason)),
-    };
+    }
 
     let target_scope = AnchorScopeV2::session_private(
         platform,
@@ -1696,59 +2341,246 @@ pub fn claim_capsule_into_scope(
         clean_role.as_deref(),
     )
     .expect("clean non-empty session_id");
-
     let target_scope_key = target_scope.scope_hash();
     let provenance_origin = format!(
-        "{}:{}:{}",
+        "id={}|scope={}|origin={}:{}|rev={}|nonce={}",
         source.checkpoint_id_or_key(),
+        source.scope_key,
         source.platform,
-        source.session_id.as_deref().unwrap_or("unbound")
+        source.session_id.as_deref().unwrap_or("unbound"),
+        source.revision,
+        source.save_nonce
     );
-    let mut claimed = StoredCapsuleRecord {
-        scope_key: target_scope_key.clone(),
-        platform: target_scope.platform,
-        repo_root: target_scope.repo_root.clone(),
-        worktree_id: target_scope.worktree_id.clone(),
-        branch: target_scope.branch.clone(),
-        task_id: target_scope.task_id.clone(),
-        session_id: target_scope.session_id.clone(),
-        role: target_scope.role.clone(),
-        handoff: false,
-        needs_reinject: true,
-        revision: 1,
-        source_kind: "claimed_handoff".to_string(),
-        capsule: source.capsule.clone(),
-        rendered_markdown: String::new(),
-        git_snapshot: source.git_snapshot.clone(),
-        jev_audit: source.jev_audit.clone(),
-        injected_sessions: Vec::new(),
-        saved_at: now_unix_secs(),
-        checkpoint_id: String::new(),
-        scope_kind: AnchorScopeKind::SessionPrivate,
-        save_nonce: String::new(),
-        target_platform: None,
-        target_session_id: None,
-        claimed_from: Some(provenance_origin),
-        render_version: CURRENT_RENDER_VERSION,
-    };
-    claimed.rendered_markdown = claimed.render_safe_markdown();
-    save_capsule_atomic(&mut sdb, &mut claimed, &target_scope, true)?;
 
-    // If source was an explicit TargetedHandoff for this exact receiver, consume it so it doesn't double-inject.
-    if source.scope_kind == AnchorScopeKind::TargetedHandoff
-        && source.target_platform == Some(platform)
-        && source.target_session_id.as_deref() == Some(clean_sid.as_str())
-    {
-        let _ = commit_capsule_emitted_cas(
-            &mut sdb,
+    let already_claimed_gen: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM anchor_handoff_claims
+         WHERE source_scope_key = ?1 AND source_revision = ?2 AND source_save_nonce = ?3 AND target_scope_key = ?4",
+        params![
             &source.scope_key,
             source.revision,
             &source.save_nonce,
-            &clean_sid,
-        );
-    }
+            &target_scope_key
+        ],
+        |r| r.get(0),
+    )?;
 
-    Ok(claimed)
+    let sql_dest =
+        format!("SELECT {SELECT_CAPSULE_COLUMNS} FROM anchor_capsules WHERE scope_key = ?1");
+    let existing_dest = tx.query_row(&sql_dest, params![&target_scope_key], decode_capsule_row);
+    let (mut claimed, outcome) = match existing_dest {
+        Ok(Ok(old)) => {
+            if let Err(msg) = verify_identity_columns_match(&old, &target_scope) {
+                return Err(AnchorError::ScopeCollision(msg));
+            }
+            if old.source_kind == "claimed_handoff"
+                && old.claimed_from.as_deref() == Some(provenance_origin.as_str())
+                && already_claimed_gen > 0
+            {
+                tx.commit()?;
+                return Ok(ClaimResult {
+                    record: old,
+                    outcome: ClaimOutcome::AlreadyClaimedSameGeneration,
+                });
+            }
+            if !opts.replace_existing {
+                return Err(AnchorError::DestinationExists(format!(
+                    "destination scope already has checkpoint '{}' (r{}); pass --replace to overwrite explicitly",
+                    old.checkpoint_id_or_key(),
+                    old.revision
+                )));
+            }
+            if let Some(ed_rev) = opts.expected_dest_revision {
+                if old.revision != ed_rev {
+                    return Err(AnchorError::GenerationMismatch(format!(
+                        "destination revision mismatch: actual r{}, expected r{}",
+                        old.revision, ed_rev
+                    )));
+                }
+            }
+            if let Some(ref ed_nonce) = opts.expected_dest_save_nonce {
+                let trim_n = ed_nonce.trim();
+                if !trim_n.is_empty() && old.save_nonce != trim_n {
+                    return Err(AnchorError::GenerationMismatch(
+                        "destination save_nonce mismatch".to_string(),
+                    ));
+                }
+            }
+            let chk_id = if old.checkpoint_id.trim().is_empty() {
+                format!("chk_{}", &generate_unique_token(b"CHK", &target_scope_key)[..16])
+            } else {
+                old.checkpoint_id
+            };
+            let rec = StoredCapsuleRecord {
+                scope_key: target_scope_key.clone(),
+                platform: target_scope.platform,
+                repo_root: target_scope.repo_root.clone(),
+                worktree_id: target_scope.worktree_id.clone(),
+                branch: target_scope.branch.clone(),
+                task_id: target_scope.task_id.clone(),
+                session_id: target_scope.session_id.clone(),
+                role: target_scope.role.clone(),
+                handoff: false,
+                needs_reinject: true,
+                revision: old.revision + 1,
+                source_kind: "claimed_handoff".to_string(),
+                capsule: source.capsule.clone(),
+                rendered_markdown: String::new(),
+                git_snapshot: source.git_snapshot.clone(),
+                jev_audit: source.jev_audit.clone(),
+                injected_sessions: Vec::new(),
+                saved_at: source.saved_at,
+                checkpoint_id: chk_id,
+                scope_kind: AnchorScopeKind::SessionPrivate,
+                save_nonce: generate_unique_token(b"NONCE", &target_scope_key)[..32].to_string(),
+                target_platform: None,
+                target_session_id: None,
+                claimed_from: Some(provenance_origin.clone()),
+                render_version: CURRENT_RENDER_VERSION,
+                reinject_epoch: 0,
+            };
+            (rec, ClaimOutcome::Replaced)
+        }
+        Ok(Err(e)) => {
+            return Err(AnchorError::ScopeCollision(format!(
+                "existing destination at scope_key '{}' cannot be verified: {e}",
+                target_scope_key
+            )));
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            let chk_id = format!("chk_{}", &generate_unique_token(b"CHK", &target_scope_key)[..16]);
+            let rec = StoredCapsuleRecord {
+                scope_key: target_scope_key.clone(),
+                platform: target_scope.platform,
+                repo_root: target_scope.repo_root.clone(),
+                worktree_id: target_scope.worktree_id.clone(),
+                branch: target_scope.branch.clone(),
+                task_id: target_scope.task_id.clone(),
+                session_id: target_scope.session_id.clone(),
+                role: target_scope.role.clone(),
+                handoff: false,
+                needs_reinject: true,
+                revision: 1,
+                source_kind: "claimed_handoff".to_string(),
+                capsule: source.capsule.clone(),
+                rendered_markdown: String::new(),
+                git_snapshot: source.git_snapshot.clone(),
+                jev_audit: source.jev_audit.clone(),
+                injected_sessions: Vec::new(),
+                saved_at: source.saved_at,
+                checkpoint_id: chk_id,
+                scope_kind: AnchorScopeKind::SessionPrivate,
+                save_nonce: generate_unique_token(b"NONCE", &target_scope_key)[..32].to_string(),
+                target_platform: None,
+                target_session_id: None,
+                claimed_from: Some(provenance_origin.clone()),
+                render_version: CURRENT_RENDER_VERSION,
+                reinject_epoch: 0,
+            };
+            (rec, ClaimOutcome::Created)
+        }
+        Err(e) => return Err(AnchorError::Sqlite(e)),
+    };
+
+    claimed.rendered_markdown = claimed.render_safe_markdown();
+    tx.execute(
+        "INSERT INTO anchor_capsules
+         (scope_key, platform, repo_root, worktree_id, branch, task_id, session_id, role,
+          handoff, needs_reinject, revision, source_kind, capsule_json, rendered_markdown,
+          git_snapshot_json, jev_audit_json, injected_sessions, saved_at,
+          checkpoint_id, scope_kind, save_nonce, target_platform, target_session_id,
+          claimed_from, render_version, reinject_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+         ON CONFLICT(scope_key) DO UPDATE SET
+           handoff = excluded.handoff,
+           needs_reinject = excluded.needs_reinject,
+           revision = excluded.revision,
+           source_kind = excluded.source_kind,
+           capsule_json = excluded.capsule_json,
+           rendered_markdown = excluded.rendered_markdown,
+           git_snapshot_json = excluded.git_snapshot_json,
+           jev_audit_json = excluded.jev_audit_json,
+           injected_sessions = excluded.injected_sessions,
+           saved_at = excluded.saved_at,
+           checkpoint_id = excluded.checkpoint_id,
+           scope_kind = excluded.scope_kind,
+           save_nonce = excluded.save_nonce,
+           target_platform = excluded.target_platform,
+           target_session_id = excluded.target_session_id,
+           claimed_from = excluded.claimed_from,
+           render_version = excluded.render_version,
+           reinject_epoch = excluded.reinject_epoch",
+        params![
+            &claimed.scope_key,
+            claimed.platform.as_str(),
+            &claimed.repo_root,
+            &claimed.worktree_id,
+            &claimed.branch,
+            &claimed.task_id,
+            &claimed.session_id,
+            &claimed.role,
+            0i64,
+            1i64,
+            claimed.revision,
+            &claimed.source_kind,
+            serde_json::to_string(&claimed.capsule)?,
+            &claimed.rendered_markdown,
+            serde_json::to_string(&claimed.git_snapshot)?,
+            serde_json::to_string(&claimed.jev_audit)?,
+            serde_json::to_string(&claimed.injected_sessions)?,
+            claimed.saved_at,
+            &claimed.checkpoint_id,
+            claimed.scope_kind.as_str(),
+            &claimed.save_nonce,
+            Option::<String>::None,
+            Option::<String>::None,
+            &claimed.claimed_from,
+            claimed.render_version,
+            claimed.reinject_epoch,
+        ],
+    )?;
+
+    // Record claim bookkeeping atomically WITHOUT mutating source.injected_sessions (claiming != host delivery).
+    tx.execute(
+        "INSERT OR IGNORE INTO anchor_handoff_claims
+         (source_scope_key, source_revision, source_save_nonce, target_scope_key, claimed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            &source.scope_key,
+            source.revision,
+            &source.save_nonce,
+            &target_scope_key,
+            now
+        ],
+    )?;
+    tx.commit()?;
+    Ok(ClaimResult {
+        record: claimed,
+        outcome,
+    })
+}
+
+/// Wrapper preserving the previous signature using default safe claim options (rejects existing destination unless replaced).
+#[allow(clippy::too_many_arguments)]
+pub fn claim_capsule_into_scope(
+    storage: &StorageManager,
+    id_or_key: &str,
+    snap: &GitSnapshot,
+    platform: Platform,
+    session_id: &str,
+    task_id: Option<&str>,
+    role: Option<&str>,
+) -> Result<StoredCapsuleRecord, AnchorError> {
+    claim_capsule_into_scope_v2(
+        storage,
+        id_or_key,
+        snap,
+        platform,
+        session_id,
+        task_id,
+        role,
+        &ClaimOptions::default(),
+    )
+    .map(|r| r.record)
 }
 
 pub fn clear_capsule_and_shadow(
@@ -1761,12 +2593,23 @@ pub fn clear_capsule_and_shadow(
 ) -> Result<(bool, Option<StoredCapsuleRecord>), AnchorError> {
     let scope = make_scope(platform, snap, task_id, session_id, role);
     let scope_key = scope.scope_hash();
-    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
-    let prev = load_capsule_by_scope_checked(&sdb, &scope_key, Some(&scope))
-        .map_err(|e| AnchorError::Unavailable(e.to_string()))?;
-    let deleted = sdb
-        .conn()
-        .execute("DELETE FROM anchor_capsules WHERE scope_key = ?1", params![&scope_key])?;
+    let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    let tx = sdb
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sql_select =
+        format!("SELECT {SELECT_CAPSULE_COLUMNS} FROM anchor_capsules WHERE scope_key = ?1");
+    let prev = match tx.query_row(&sql_select, params![&scope_key], decode_capsule_row) {
+        Ok(Ok(rec)) => {
+            verify_identity_columns_match(&rec, &scope).map_err(AnchorError::ScopeCollision)?;
+            Some(rec)
+        }
+        Ok(Err(e)) => return Err(AnchorError::Unavailable(e.to_string())),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(AnchorError::Sqlite(e)),
+    };
+    let deleted = tx.execute("DELETE FROM anchor_capsules WHERE scope_key = ?1", params![&scope_key])?;
+    tx.commit()?;
     if let Ok(cdb) = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
         let _ = cdb
             .conn()
@@ -1912,7 +2755,7 @@ mod tests {
         )
         .unwrap();
         let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
-        assert!(mark_capsule_needs_reinject(&sdb, &rev1.scope_key, rev1.revision, &rev1.save_nonce).unwrap());
+        assert!(mark_capsule_needs_reinject(&sdb, &rev1.scope_key, rev1.revision, &rev1.save_nonce, 1).unwrap());
 
         let rev2 = persist_validated_capsule(
             &storage,
@@ -1937,16 +2780,31 @@ mod tests {
         assert_eq!(rev2.revision, 2);
         assert_ne!(rev2.save_nonce, rev1.save_nonce);
 
-        assert!(mark_capsule_needs_reinject(&sdb, &rev2.scope_key, rev2.revision, &rev2.save_nonce).unwrap());
+        assert!(mark_capsule_needs_reinject(&sdb, &rev2.scope_key, rev2.revision, &rev2.save_nonce, 1).unwrap());
         let stale_ok = commit_capsule_emitted_cas(
             &mut sdb,
             &rev1.scope_key,
             rev1.revision,
             &rev1.save_nonce,
+            1,
+            Platform::Claude,
             "sess-a",
         )
         .unwrap();
         assert!(!stale_ok, "late commit for rev1 must not mutate rev2");
+
+        // Stale reinject_epoch must also not consume newer epoch
+        let stale_ep = commit_capsule_emitted_cas(
+            &mut sdb,
+            &rev2.scope_key,
+            rev2.revision,
+            &rev2.save_nonce,
+            0,
+            Platform::Claude,
+            "sess-a",
+        )
+        .unwrap();
+        assert!(!stale_ep, "stale reinject_epoch must not mutate rev2");
 
         let still_rev2 = load_capsule_by_scope_checked(&sdb, &rev2.scope_key, None)
             .unwrap()
@@ -1954,9 +2812,9 @@ mod tests {
         assert!(still_rev2.needs_reinject);
         assert!(still_rev2.injected_sessions.is_empty());
 
-        // Claim into sess-b
+        // C1: Unauthorized claim of SessionPrivate checkpoint (even with checkpoint ID) MUST fail!
         drop(sdb);
-        let claimed = claim_capsule_into_scope(
+        let priv_err = claim_capsule_into_scope(
             &storage,
             rev2.checkpoint_id_or_key(),
             &snap,
@@ -1965,10 +2823,71 @@ mod tests {
             None,
             None,
         )
+        .unwrap_err();
+        assert!(matches!(priv_err, AnchorError::Unauthorized(_)));
+
+        // TargetedHandoff claim into Codex `sess-b` succeeds atomically, preserves source, and idempotently repeats
+        let targeted = persist_validated_capsule_v2(
+            &storage,
+            &repo,
+            &snap,
+            &json!({
+                "goal": "Authorized targeted handoff to Codex sess-b",
+                "pinned_locations": ["lib.rs:L1"],
+                "next_steps": ["Continue in Codex"]
+            }),
+            Platform::Claude,
+            None,
+            Some("sess-a"),
+            None,
+            PersistOptions {
+                verify_pins: true,
+                force: false,
+                handoff: true,
+                target_platform: Some(Platform::Codex),
+                target_session_id: Some("sess-b".to_string()),
+                source_kind: "manual_quick".to_string(),
+            },
+            None,
+            &jev_symbol::LegacyV1Resolver::new(),
+        )
         .unwrap();
-        assert_eq!(claimed.platform, Platform::Codex);
-        assert_eq!(claimed.session_id.as_deref(), Some("sess-b"));
-        assert!(claimed.needs_reinject);
-        assert!(claimed.claimed_from.is_some());
+
+        let claimed_res = claim_capsule_into_scope_v2(
+            &storage,
+            targeted.checkpoint_id_or_key(),
+            &snap,
+            Platform::Codex,
+            "sess-b",
+            None,
+            None,
+            &ClaimOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(claimed_res.outcome, ClaimOutcome::Created);
+        assert_eq!(claimed_res.record.platform, Platform::Codex);
+        assert_eq!(claimed_res.record.session_id.as_deref(), Some("sess-b"));
+        assert!(claimed_res.record.needs_reinject);
+        assert!(claimed_res.record.claimed_from.is_some());
+
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let src_after = load_capsule_by_scope_checked(&sdb, &targeted.scope_key, None)
+            .unwrap()
+            .unwrap();
+        assert!(src_after.injected_sessions.is_empty(), "claim must not fake delivery on source");
+
+        let repeat = claim_capsule_into_scope_v2(
+            &storage,
+            targeted.checkpoint_id_or_key(),
+            &snap,
+            Platform::Codex,
+            "sess-b",
+            None,
+            None,
+            &ClaimOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(repeat.outcome, ClaimOutcome::AlreadyClaimedSameGeneration);
+        assert_eq!(repeat.record.revision, 1);
     }
 }

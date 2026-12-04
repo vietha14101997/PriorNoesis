@@ -133,18 +133,22 @@ pub fn render_capsule_markdown(
         if let Some(kind) = prov.scope_kind {
             p_parts.push(format!("scope={}", kind.as_str()));
         }
-        if let Some(plat) = prov.platform {
-            let sid = prov.session_id.as_deref().unwrap_or("unbound");
-            p_parts.push(format!("origin={plat}:{sid}"));
-        }
-        if let Some(ref tid) = prov.task_id {
-            p_parts.push(format!("task={tid}"));
-        }
-        if let Some(ref r) = prov.role {
-            p_parts.push(format!("role={r}"));
-        }
-        if let (Some(tp), Some(ref ts)) = (prov.target_platform, &prov.target_session_id) {
-            p_parts.push(format!("target={tp}:{ts}"));
+        if prov.legacy_unresolved {
+            p_parts.push("origin=unverified".to_string());
+        } else {
+            if let Some(plat) = prov.platform {
+                let sid = prov.session_id.as_deref().unwrap_or("unbound");
+                p_parts.push(format!("origin={plat}:{sid}"));
+            }
+            if let Some(ref tid) = prov.task_id {
+                p_parts.push(format!("task={tid}"));
+            }
+            if let Some(ref r) = prov.role {
+                p_parts.push(format!("role={r}"));
+            }
+            if let (Some(tp), Some(ref ts)) = (prov.target_platform, &prov.target_session_id) {
+                p_parts.push(format!("target={tp}:{ts}"));
+            }
         }
         if let Some(ref cf) = prov.claimed_from {
             if !cf.is_empty() {
@@ -624,7 +628,8 @@ mod tests {
             ..Default::default()
         };
         let re_md = render_capsule_markdown(&cap, &sample_snap(1), Some(&prov));
-        assert!(re_md.contains("Provenance: id=chk_01 | scope=legacy_unresolved | origin=cli:unbound"));
+        assert!(re_md.contains("Provenance: id=chk_01 | scope=legacy_unresolved | origin=unverified"));
+        assert!(!re_md.contains("origin=cli:"));
         assert!(re_md.contains("Legacy record with unverified origin"));
     }
 

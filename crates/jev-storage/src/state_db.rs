@@ -91,10 +91,20 @@ CREATE TABLE IF NOT EXISTS anchor_capsules (
     target_platform     TEXT,
     target_session_id   TEXT,
     claimed_from        TEXT,
-    render_version      INTEGER NOT NULL DEFAULT 1
+    render_version      INTEGER NOT NULL DEFAULT 1,
+    reinject_epoch      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_anchor_checkpoint_id ON anchor_capsules(checkpoint_id);
 CREATE INDEX IF NOT EXISTS idx_anchor_target ON anchor_capsules(scope_kind, target_platform, target_session_id);
+
+CREATE TABLE IF NOT EXISTS anchor_handoff_claims (
+    source_scope_key    TEXT NOT NULL,
+    source_revision     INTEGER NOT NULL,
+    source_save_nonce   TEXT NOT NULL,
+    target_scope_key    TEXT NOT NULL,
+    claimed_at          REAL NOT NULL,
+    PRIMARY KEY (source_scope_key, source_revision, source_save_nonce, target_scope_key)
+);
 
 CREATE TABLE IF NOT EXISTS jev_budget_ledger (
     task_session_key    TEXT PRIMARY KEY,
@@ -229,7 +239,7 @@ impl StateDb {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if user_ver >= 4 {
+        if user_ver >= 5 {
             return Ok(());
         }
         if user_ver == 0 {
@@ -277,6 +287,9 @@ impl StateDb {
             if user_ver < 4 {
                 self.ensure_anchor_capsules_v4_columns()?;
             }
+            if user_ver < 5 {
+                self.ensure_anchor_capsules_v5_schema()?;
+            }
         }
         let current_ver: i64 = self
             .conn
@@ -286,16 +299,16 @@ impl StateDb {
                 |row| row.get(0),
             )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if current_ver < 4 {
+        if current_ver < 5 {
             self.conn
                 .execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
                     params![now_unix_secs()],
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
         self.conn
-            .execute_batch("PRAGMA user_version = 4;")
+            .execute_batch("PRAGMA user_version = 5;")
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         Ok(())
     }
@@ -353,6 +366,40 @@ impl StateDb {
             .execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_anchor_checkpoint_id ON anchor_capsules(checkpoint_id);
                  CREATE INDEX IF NOT EXISTS idx_anchor_target ON anchor_capsules(scope_kind, target_platform, target_session_id);",
+            )
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        Ok(())
+    }
+
+    fn ensure_anchor_capsules_v5_schema(&self) -> Result<(), StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(anchor_capsules)")
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        let cols: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        if !cols.contains("reinject_epoch") {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE anchor_capsules ADD COLUMN reinject_epoch INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        }
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS anchor_handoff_claims (
+                     source_scope_key    TEXT NOT NULL,
+                     source_revision     INTEGER NOT NULL,
+                     source_save_nonce   TEXT NOT NULL,
+                     target_scope_key    TEXT NOT NULL,
+                     claimed_at          REAL NOT NULL,
+                     PRIMARY KEY (source_scope_key, source_revision, source_save_nonce, target_scope_key)
+                 );",
             )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         Ok(())
@@ -1118,10 +1165,10 @@ fn open_readonly_impl(path: &Path, budget: LockWaitBudget, allow_wal: bool) -> R
         Ok(v) => v,
         Err(e) => return map_sqlite_open_err(e, budget_ms, allow_wal && header_is_wal),
     };
-    if !matches!(user_ver, 3 | 4) {
+    if !matches!(user_ver, 3..=5) {
         return unavailable(
             ReadOnlyUnavailableReason::UnsupportedSchema,
-            format!("PRAGMA user_version = {user_ver} != 3 or 4"),
+            format!("PRAGMA user_version = {user_ver} not in (3, 4, 5)"),
         );
     }
 
@@ -1226,9 +1273,9 @@ fn open_for_budget_ledger_impl(path: &Path, budget: LockWaitBudget) -> Result<St
     let user_ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
-    if !matches!(user_ver, 3 | 4) {
+    if !matches!(user_ver, 3..=5) {
         return Err(StorageError::InvalidInput(format!(
-            "unsupported state.sqlite user_version={user_ver} (expected 3 or 4); refusing migration during budget access"
+            "unsupported state.sqlite user_version={user_ver} (expected 3, 4, or 5); refusing migration during budget access"
         )));
     }
     for tbl in ["jev_budget_ledger", "jev_budget_reservations"] {
@@ -1745,19 +1792,30 @@ mod tests {
 
         let sdb = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
         let ver: i64 = sdb.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 4);
-        let (sk_kind, rev, rver, md): (String, i64, i64, String) = sdb
+        assert_eq!(ver, 5);
+        let (sk_kind, rev, rver, re_ep, md): (String, i64, i64, i64, String) = sdb
             .conn()
             .query_row(
-                "SELECT scope_kind, revision, render_version, rendered_markdown FROM anchor_capsules WHERE scope_key = 'legacy_key_1'",
+                "SELECT scope_kind, revision, render_version, reinject_epoch, rendered_markdown FROM anchor_capsules WHERE scope_key = 'legacy_key_1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
         assert_eq!(sk_kind, "legacy_unresolved");
         assert_eq!(rev, 2);
         assert_eq!(rver, 1);
+        assert_eq!(re_ep, 0);
         assert_eq!(md, "old md");
+
+        let claims_tbl: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'anchor_handoff_claims'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claims_tbl, 1);
 
         sdb.conn().execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
         drop(sdb);

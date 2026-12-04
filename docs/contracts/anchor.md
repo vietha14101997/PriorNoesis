@@ -5,7 +5,7 @@
 ## 1. Anchor Capsule Contract
 
 - **5 Slots:** `user_constraints`, `pinned_locations` (hỗ trợ Symbol-Anchored Pins), `dead_ends`, `completed_evicted` (<= 160 chars/mục), `next_atomic_steps`.
-- **Non-Authoritative Framing & Isolation (`ANCHOR-02A/B`):** Render tiêu đề lịch sử non-authoritative từ `AnchorCapsule` có cấu trúc; scope khóa theo `AnchorScopeV2` (`framed_blake3_hex`: `SessionPrivate`, `ManualUnbound`, `TargetedHandoff`, `LegacyUnresolved`), kiểm tra đầy đủ cột danh tính trước khi ghi (`ScopeCollision` fail-closed), tắt auto-broadcast mặc định, hỗ trợ chuyển giao chủ động qua `anchor claim <id>` và `--target-platform`/`--target-session`.
+- **Non-Authoritative Framing, Boundary Access & Atomic Handoff (`ANCHOR-02A/B-R1`):** Render tiêu đề lịch sử non-authoritative từ `AnchorCapsule` có cấu trúc (mặc định `--next` bỏ trống là `Next action: unspecified`); scope khóa theo `AnchorScopeV2` (`framed_blake3_hex`: `SessionPrivate`, `ManualUnbound`, `TargetedHandoff`, `LegacyUnresolved`), kiểm tra đầy đủ cột danh tính trước khi ghi (`ScopeCollision` fail-closed), tắt auto-broadcast mặc định. `list` và `show --id` kiểm tra ranh giới người gọi (`--include-legacy` chỉ cho CLI standalone không gắn session); `anchor claim <id>` chỉ chấp nhận `TargetedHandoff` hợp lệ cho đúng người nhận/ranh giới, bảo toàn đích trừ khi có `--replace`, và không coi `claim` là đã giao tới ngữ cảnh host. Mô hình trusted-installation: tham số CLI định danh ranh giới nội bộ cùng OS user, không xác thực thực thể thù địch có quyền truy cập trực tiếp tệp SQLite.
 - **Giới hạn & Hết hạn:** Tổng capsule rendered <= `2,200` ký tự (~550 token ước lượng); `AUTO_EXPIRE_SECONDS = 18 * 3600`.
 - **Deterministic Pre-Save Pin Check:** Kiểm tra file nằm trong repo (`O_NOFOLLOW`, không symlink escape / special file), symbol hợp lệ, line hợp lệ trước khi lưu `save`/`quick-save`.
 - **JEV Quality-Audit Thresholds (`anchor save`):** `concrete_anchors >= 0.35`, `resumable_handoff >= 0.35`, `concise_eviction >= 0.30`. Refusal hoặc response thiếu -> fail-closed (trừ khi `--force`).
@@ -15,7 +15,7 @@
 1. Host-reported usage + context window (`PLANNER_RESPONSE` / payload).
 2. Configured model/host context window.
 3. Transcript delta bytes với nhãn độ tin cậy.
-4. Khi không rõ window: **không fallback đoán mò 200k–500k**; nhắc theo milestone / số tool call / tiến độ (nêu trung thực ghi ra `state.sqlite` + `cache.sqlite` ngoài repo).
+4. Khi không rõ window: **không fallback đoán mò 200k–500k**; nhắc mang tính tham khảo (không cấp quyền ghi file/repo), nêu trung thực việc ghi checkpoint ra `state.sqlite` + `cache.sqlite` ngoài repo.
 
 - Early nudge ~72% window; High-water nudge ~84% window; cooldown `90s` chống bắn đúp `PreInvocation` + `PostToolUse`.
 - **Auto-Shadow (`Best-Effort Ephemeral` trong `cache.sqlite`):** Gắn chặt phạm vi `SessionPrivate`, chỉ kích hoạt khi `state.sqlite` xác nhận `CONFIRMED_ABSENT` (hoặc expired manual với shadow mới hơn `shadow_updated_at > saved_at` và chưa hoàn tất plan); không bao giờ fallback khi DB bận/lỗi/mơ hồ (`AMBIGUOUS` / `UNAVAILABLE_OR_UNREADABLE`) và không báo giả `dirty=0` khi chưa đo.

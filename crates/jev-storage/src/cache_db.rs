@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS hook_pending_queue (
     text_hash           TEXT NOT NULL,
     item_json           TEXT NOT NULL,
     boundary_digest     TEXT NOT NULL DEFAULT '',
+    item_nonce          TEXT NOT NULL DEFAULT '',
     created_at          REAL NOT NULL,
     expires_at          REAL NOT NULL,
     UNIQUE(host_session_key, text_hash)
@@ -50,7 +51,9 @@ CREATE TABLE IF NOT EXISTS anchor_shadow_state (
     git_state_key       TEXT NOT NULL,
     shadow_json         TEXT NOT NULL,
     needs_reinject      INTEGER NOT NULL DEFAULT 0,
-    updated_at          REAL NOT NULL
+    updated_at          REAL NOT NULL,
+    shadow_gen          INTEGER NOT NULL DEFAULT 1,
+    reinject_epoch      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS memory_seen_deliveries (
@@ -211,7 +214,7 @@ impl CacheDb {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if user_ver >= 3 {
+        if user_ver >= 4 {
             return Ok(());
         }
         if user_ver == 0 {
@@ -221,6 +224,7 @@ impl CacheDb {
         }
         self.ensure_locate_artifacts_v2_columns()?;
         self.ensure_hook_pending_queue_v3_columns()?;
+        self.ensure_cache_v4_columns()?;
         let current_ver: i64 = self
             .conn
             .query_row(
@@ -229,17 +233,58 @@ impl CacheDb {
                 |row| row.get(0),
             )
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        if current_ver < 3 {
+        if current_ver < 4 {
             self.conn
                 .execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
                     params![now_unix_secs()],
                 )
                 .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
         }
         self.conn
-            .execute_batch("PRAGMA user_version = 3;")
+            .execute_batch("PRAGMA user_version = 4;")
             .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        Ok(())
+    }
+
+    fn ensure_cache_v4_columns(&self) -> Result<(), StorageError> {
+        let table_cols = |table: &str| -> Result<HashSet<String>, StorageError> {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            let cols: HashSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?
+                .filter_map(Result::ok)
+                .collect();
+            Ok(cols)
+        };
+
+        let hpq_cols = table_cols("hook_pending_queue")?;
+        if !hpq_cols.contains("item_nonce") {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE hook_pending_queue ADD COLUMN item_nonce TEXT NOT NULL DEFAULT ''",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        }
+
+        let sh_cols = table_cols("anchor_shadow_state")?;
+        if !sh_cols.contains("shadow_gen") {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE anchor_shadow_state ADD COLUMN shadow_gen INTEGER NOT NULL DEFAULT 1",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        }
+        if !sh_cols.contains("reinject_epoch") {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE anchor_shadow_state ADD COLUMN reinject_epoch INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        }
         Ok(())
     }
 
@@ -1056,5 +1101,50 @@ mod tests {
             ),
             "expected IntegralValueOutOfRange(1, i64::MIN), got {err_min:?}"
         );
+    }
+
+    #[test]
+    fn v3_to_v4_additive_upgrade_preserves_queue_and_shadow_rows() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_cache_v3.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL);
+                 INSERT INTO schema_migrations (version, applied_at) VALUES (3, 100.0);
+                 CREATE TABLE anchor_meters (host_session_key TEXT PRIMARY KEY, platform TEXT NOT NULL, session_id TEXT NOT NULL, compact_epoch INTEGER NOT NULL DEFAULT 0, lifecycle_tracked INTEGER NOT NULL DEFAULT 0, last_compact_ts REAL NOT NULL DEFAULT 0.0, meter_json TEXT NOT NULL, updated_at REAL NOT NULL);
+                 CREATE TABLE hook_pending_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, host_session_key TEXT NOT NULL, text_hash TEXT NOT NULL, item_json TEXT NOT NULL, boundary_digest TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, expires_at REAL NOT NULL, UNIQUE(host_session_key, text_hash));
+                 CREATE TABLE anchor_shadow_state (scope_key TEXT PRIMARY KEY, git_state_key TEXT NOT NULL, shadow_json TEXT NOT NULL, needs_reinject INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+                 CREATE TABLE memory_seen_deliveries (delivery_scope_hash TEXT NOT NULL, shard_id TEXT NOT NULL, compact_epoch INTEGER NOT NULL, state_sig TEXT NOT NULL, channel TEXT NOT NULL, delivered_at REAL NOT NULL, PRIMARY KEY (delivery_scope_hash, shard_id));
+                 CREATE TABLE hook_dedup (sig_hash TEXT PRIMARY KEY, created_at REAL NOT NULL);
+                 CREATE TABLE locate_artifacts (result_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, payload_json TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL);
+                 CREATE TABLE jev_response_cache (cache_key TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, policy_scope TEXT NOT NULL, response_json TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL);
+                 CREATE TABLE jev_circuit_breaker (breaker_key TEXT PRIMARY KEY, tripped_at REAL NOT NULL, http_status INTEGER, message TEXT NOT NULL);
+                 CREATE TABLE telemetry_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, skill TEXT NOT NULL, action TEXT NOT NULL, ok INTEGER NOT NULL, platform TEXT NOT NULL, caller TEXT NOT NULL, repo TEXT, meta_json TEXT NOT NULL DEFAULT '{}');
+                 CREATE TABLE silent_hook_hourly_buckets (hour_key TEXT PRIMARY KEY, ts_start INTEGER NOT NULL, total INTEGER NOT NULL DEFAULT 0, by_platform_json TEXT NOT NULL DEFAULT '{}', by_repo_json TEXT NOT NULL DEFAULT '{}');
+                 INSERT INTO hook_pending_queue (host_session_key, text_hash, item_json, boundary_digest, created_at, expires_at) VALUES ('claude|s1', 'h1', '{}', 'b1', 10.0, 9999.0);
+                 INSERT INTO anchor_shadow_state (scope_key, git_state_key, shadow_json, needs_reinject, updated_at) VALUES ('sk1', 'gk1', '{}', 1, 20.0);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let cdb = CacheDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let ver: i64 = cdb.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 4);
+        let nonce: String = cdb
+            .conn()
+            .query_row("SELECT item_nonce FROM hook_pending_queue WHERE text_hash = 'h1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nonce, "");
+        let (sgen, rep): (i64, i64) = cdb
+            .conn()
+            .query_row(
+                "SELECT shadow_gen, reinject_epoch FROM anchor_shadow_state WHERE scope_key = 'sk1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sgen, 1);
+        assert_eq!(rep, 0);
     }
 }

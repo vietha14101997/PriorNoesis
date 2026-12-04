@@ -1,16 +1,17 @@
 use clap::{Args, Subcommand};
-use jev_anchor::capsule::{format_drift_banner, infer_default_pins};
+use jev_anchor::capsule::{format_drift_banner_checked, infer_default_pins, CURRENT_RENDER_VERSION};
 use jev_anchor::store::{
-    claim_capsule_into_scope, clear_capsule_and_shadow, list_capsules, load_capsule_by_id_or_key,
-    load_meter, persist_validated_capsule_v2, resolve_anchor_lookup, AnchorLookupResult,
+    claim_capsule_into_scope_v2, clear_capsule_and_shadow, list_capsules_authorized,
+    load_capsule_by_id_authorized, load_meter, persist_validated_capsule_v2,
+    resolve_anchor_lookup, AnchorLookupResult, CallerBoundary, ClaimOptions, ClaimOutcome,
     PersistOptions, StoredCapsuleRecord,
 };
 use jev_anchor::transcript::{
     detect_live_transcript_bytes, scan_antigravity_transcript, transcript_delta_tokens,
 };
-use jev_anchor::{MAX_EVICTED_ITEM_CHARS, SOFT_BLOAT_TOKEN_BUDGET};
-use jev_core::git::git_snapshot;
-use jev_core::session::resolve_session_identity;
+use jev_anchor::{AnchorError, MAX_EVICTED_ITEM_CHARS, SOFT_BLOAT_TOKEN_BUDGET};
+use jev_core::git::{git_snapshot, GitSnapshot};
+use jev_core::session::{resolve_session_identity, SessionIdentity};
 use jev_core::{estimate_tokens, now_unix_secs, AnchorScopeKind, ExitCode, Platform};
 use jev_graph::UnifiedSymbolResolver;
 use jev_judgment::DecisionBackend;
@@ -110,19 +111,31 @@ pub enum AnchorCommands {
         session: Option<String>,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long = "include-legacy")]
+        include_legacy: bool,
         #[arg(long)]
         json: bool,
     },
-    /// List saved Anchor Capsules in durable state.sqlite (read-only)
+    /// List saved Anchor Capsules accessible to caller boundary in durable state.sqlite (read-only)
     List {
         #[arg(short = 'r', long = "repo")]
         repo: Option<PathBuf>,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long = "include-legacy")]
+        include_legacy: bool,
         #[arg(long)]
         all: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Explicitly claim a saved checkpoint into the current session's private scope
+    /// Explicitly claim a targeted handoff checkpoint into the current session's private scope
     Claim {
         id: String,
         #[arg(short = 'r', long = "repo")]
@@ -135,6 +148,12 @@ pub enum AnchorCommands {
         task: Option<String>,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long = "source-revision")]
+        source_revision: Option<i64>,
+        #[arg(long = "source-nonce")]
+        source_nonce: Option<String>,
+        #[arg(long)]
+        replace: bool,
         #[arg(long)]
         compact: bool,
     },
@@ -211,6 +230,36 @@ fn parse_strict_platform(raw: Option<&str>) -> Result<Option<Platform>, String> 
         _ => Err(format!(
             "Unsupported platform '{val}'. Expected one of: antigravity, claude, codex, devin, cli."
         )),
+    }
+}
+
+fn build_caller_boundary(snap: &GitSnapshot, ident: &SessionIdentity) -> CallerBoundary {
+    CallerBoundary {
+        platform: ident.platform,
+        repo_root: snap.repo_root.clone(),
+        worktree_id: snap.state_key.clone(),
+        branch: (!snap.branch.is_empty()).then(|| snap.branch.clone()),
+        session_id: ident.session_id.clone(),
+        task_id: ident.task_id.clone(),
+        role: ident.role.clone(),
+        identity_conflict: ident.identity_conflict,
+    }
+}
+
+fn anchor_err_code(err: &AnchorError, default_code: &str) -> &'static str {
+    match err {
+        AnchorError::Unauthorized(_) => "ACCESS_DENIED",
+        AnchorError::LegacyRecoveryRestricted(_) => "LEGACY_RECOVERY_CLI_ONLY",
+        AnchorError::DestinationExists(_) => "ANCHOR_DESTINATION_EXISTS",
+        AnchorError::GenerationMismatch(_) => "ANCHOR_GENERATION_MISMATCH",
+        AnchorError::NotFound(_) => "ANCHOR_NOT_FOUND",
+        AnchorError::Ambiguous(_) => "AMBIGUOUS_ANCHOR",
+        AnchorError::Unavailable(_) => "STATE_DB_UNAVAILABLE",
+        AnchorError::ScopeCollision(_) => "ANCHOR_SCOPE_COLLISION",
+        _ => match default_code {
+            "ANCHOR_CLAIM_ERROR" => "ANCHOR_CLAIM_ERROR",
+            _ => "ANCHOR_ERROR",
+        },
     }
 }
 
@@ -350,11 +399,11 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     p
                 }
             };
-            // D1: Do not invent an affirmative imperative next action when `--next` is omitted.
+            // C6/D1: Use strictly neutral omitted-next-action text without invented waiting directives.
             let next_steps: Vec<String> = {
                 let n: Vec<String> = next.into_iter().filter(|s| !s.trim().is_empty()).collect();
                 if n.is_empty() {
-                    vec!["Next action: unspecified (await current user direction)".to_string()]
+                    vec!["Next action: unspecified".to_string()]
                 } else {
                     n
                 }
@@ -413,6 +462,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             task,
             session,
             role,
+            include_legacy,
             json: as_json,
         } => {
             if let Err(msg) = parse_strict_platform(platform.as_deref()) {
@@ -429,6 +479,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 None,
                 Some(&root),
             );
+            let caller = build_caller_boundary(&snap, &ident);
             let storage = StorageManager::new(Some(&root));
             let sdb = match storage.open_state_db(LockWaitBudget::DEFAULT_RECALL) {
                 Ok(db) => db,
@@ -445,7 +496,17 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 }
             };
             let lookup = if let Some(ref cid) = id {
-                load_capsule_by_id_or_key(&sdb, cid)
+                match load_capsule_by_id_authorized(&sdb, cid, &caller, include_legacy) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let code = anchor_err_code(&e, "ANCHOR_ERROR");
+                        eprintln!(
+                            "{}",
+                            json!({"ok": false, "error_code": code, "message": e.to_string()})
+                        );
+                        return ExitCode::BadRequest;
+                    }
+                }
             } else {
                 resolve_anchor_lookup(
                     Ok(&sdb),
@@ -524,29 +585,47 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 AnchorLookupResult::FoundEligible {
                     record,
                     compare_snap,
+                    compare_dirty_known,
                 }
                 | AnchorLookupResult::Ineligible {
                     record: Some(record),
                     compare_snap,
+                    compare_dirty_known,
                     ..
                 } => {
                     let expired = !record.is_fresh_at(now_unix_secs());
                     let legacy_unresolved = record.scope_kind == AnchorScopeKind::LegacyUnresolved;
                     let safe_md = record.render_safe_markdown();
-                    let drift = format_drift_banner(&record.git_snapshot, &compare_snap);
+                    let drift = format_drift_banner_checked(
+                        &record.git_snapshot,
+                        &compare_snap,
+                        compare_dirty_known,
+                    );
                     if as_json {
+                        let stored_render_version = record.render_version;
+                        let mut sanitized_record = record.clone();
+                        sanitized_record.rendered_markdown = safe_md.clone();
+                        sanitized_record.render_version = CURRENT_RENDER_VERSION;
+                        if legacy_unresolved {
+                            // Do not fabricate provenance fields or expose raw legacy markdown via nested JSON.
+                            sanitized_record.session_id = None;
+                            sanitized_record.task_id = None;
+                            sanitized_record.role = None;
+                        }
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "active": !expired && !legacy_unresolved,
+                                "authority": "historical_non_authoritative",
                                 "expired": expired,
                                 "legacy_unresolved": legacy_unresolved,
+                                "stored_render_version": stored_render_version,
                                 "checkpoint_id": record.checkpoint_id_or_key(),
                                 "scope_kind": record.scope_kind.as_str(),
                                 "drift": drift,
                                 "rendered_markdown": safe_md,
-                                "record": record,
+                                "record": sanitized_record,
                             }))
                             .unwrap_or_default()
                         );
@@ -565,10 +644,29 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
         }
         AnchorCommands::List {
             repo,
+            platform,
+            session,
+            task,
+            role,
+            include_legacy,
             all,
             json: as_json,
         } => {
+            if let Err(msg) = parse_strict_platform(platform.as_deref()) {
+                eprintln!("{}", json!({"ok": false, "error_code": "INVALID_PLATFORM", "message": msg}));
+                return ExitCode::BadRequest;
+            }
             let root = resolve_ws(repo.as_ref());
+            let snap = git_snapshot(&root, false);
+            let ident = resolve_session_identity(
+                session.as_deref(),
+                task.as_deref(),
+                role.as_deref(),
+                platform.as_deref(),
+                None,
+                Some(&root),
+            );
+            let caller = build_caller_boundary(&snap, &ident);
             let storage = StorageManager::new(Some(&root));
             let sdb = match storage.open_state_db(LockWaitBudget::DEFAULT_RECALL) {
                 Ok(db) => db,
@@ -580,8 +678,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     return ExitCode::BadRequest;
                 }
             };
-            let filter_str = (!all).then(|| root.to_string_lossy().into_owned());
-            match list_capsules(&sdb, filter_str.as_deref()) {
+            match list_capsules_authorized(&sdb, &caller, all, include_legacy) {
                 Ok(recs) => {
                     let now = now_unix_secs();
                     if as_json {
@@ -589,16 +686,18 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                             .iter()
                             .map(|r| {
                                 let age_min = ((now - r.saved_at) / 60.0 * 10.0).round() / 10.0;
+                                let is_leg = r.scope_kind == AnchorScopeKind::LegacyUnresolved;
                                 json!({
                                     "checkpoint_id": r.checkpoint_id_or_key(),
                                     "scope_key": r.scope_key,
                                     "scope_kind": r.scope_kind.as_str(),
-                                    "platform": r.platform.as_str(),
-                                    "session_id": r.session_id,
+                                    "authority": "historical_non_authoritative",
+                                    "platform": if is_leg { "unverified" } else { r.platform.as_str() },
+                                    "session_id": if is_leg { None } else { r.session_id.as_deref() },
                                     "repo_root": r.repo_root,
                                     "branch": r.branch,
-                                    "task_id": r.task_id,
-                                    "role": r.role,
+                                    "task_id": if is_leg { None } else { r.task_id.as_deref() },
+                                    "role": if is_leg { None } else { r.role.as_deref() },
                                     "target_platform": r.target_platform.map(|p| p.as_str()),
                                     "target_session_id": r.target_session_id,
                                     "claimed_from": r.claimed_from,
@@ -619,19 +718,28 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                             .unwrap_or_default()
                         );
                     } else if recs.is_empty() {
-                        println!("No saved Anchor Capsules found.");
+                        println!("No accessible Anchor Capsules found for caller boundary.");
                     } else {
                         for r in &recs {
                             let age_min = ((now - r.saved_at) / 60.0 * 10.0).round() / 10.0;
+                            let is_leg = r.scope_kind == AnchorScopeKind::LegacyUnresolved;
+                            let orig = if is_leg {
+                                "unverified".to_string()
+                            } else {
+                                format!(
+                                    "{}:{}",
+                                    r.platform,
+                                    r.session_id.as_deref().unwrap_or("unbound")
+                                )
+                            };
                             println!(
-                                "{} | {} | {}:{} | br={} | task={} | role={} | expired={} ({}m) | {}",
+                                "{} | {} | {} | br={} | task={} | role={} | expired={} ({}m) | {}",
                                 r.checkpoint_id_or_key(),
                                 r.scope_kind.as_str(),
-                                r.platform,
-                                r.session_id.as_deref().unwrap_or("unbound"),
+                                orig,
                                 r.branch.as_deref().unwrap_or("-"),
-                                r.task_id.as_deref().unwrap_or("-"),
-                                r.role.as_deref().unwrap_or("-"),
+                                if is_leg { "-" } else { r.task_id.as_deref().unwrap_or("-") },
+                                if is_leg { "-" } else { r.role.as_deref().unwrap_or("-") },
                                 !r.is_fresh_at(now),
                                 age_min,
                                 r.capsule.goal
@@ -641,9 +749,10 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     ExitCode::Ok
                 }
                 Err(e) => {
+                    let code = anchor_err_code(&e, "STATE_DB_UNAVAILABLE");
                     eprintln!(
                         "{}",
-                        json!({"ok": false, "error_code": "STATE_DB_UNAVAILABLE", "message": e.to_string()})
+                        json!({"ok": false, "error_code": code, "message": e.to_string()})
                     );
                     ExitCode::BadRequest
                 }
@@ -656,6 +765,9 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             session,
             task,
             role,
+            source_revision,
+            source_nonce,
+            replace,
             compact,
         } => {
             if let Err(msg) = parse_strict_platform(platform.as_deref()) {
@@ -684,7 +796,14 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 return ExitCode::BadRequest;
             };
             let storage = StorageManager::new(Some(&root));
-            match claim_capsule_into_scope(
+            let claim_opts = ClaimOptions {
+                expected_source_revision: source_revision,
+                expected_source_save_nonce: source_nonce,
+                replace_existing: replace,
+                expected_dest_revision: None,
+                expected_dest_save_nonce: None,
+            };
+            match claim_capsule_into_scope_v2(
                 &storage,
                 &id,
                 &snap,
@@ -692,18 +811,20 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 sid,
                 ident.task_id.as_deref(),
                 ident.role.as_deref(),
+                &claim_opts,
             ) {
-                Ok(rec) => {
-                    print_saved_receipt(&rec, compact);
+                Ok(res) => {
+                    print_claimed_receipt(&res.record, res.outcome, compact);
                     if !compact {
-                        println!("\n{}", rec.render_safe_markdown());
+                        println!("\n{}", res.record.render_safe_markdown());
                     }
                     ExitCode::Ok
                 }
                 Err(e) => {
+                    let code = anchor_err_code(&e, "ANCHOR_CLAIM_ERROR");
                     eprintln!(
                         "{}",
-                        json!({"ok": false, "error_code": "ANCHOR_CLAIM_ERROR", "message": e.to_string()})
+                        json!({"ok": false, "error_code": code, "message": e.to_string()})
                     );
                     ExitCode::BadRequest
                 }
@@ -750,56 +871,85 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 None,
             );
 
-            let (lookup_outcome, rec_opt, cmp_snap, meta_ambig, meta_repos, expired) = match lookup {
-                AnchorLookupResult::FoundEligible {
-                    record,
-                    compare_snap,
-                } => (
-                    "FOUND_ELIGIBLE",
-                    Some(record),
-                    compare_snap,
-                    false,
-                    Vec::new(),
-                    false,
-                ),
-                AnchorLookupResult::ConfirmedAbsent => {
-                    ("CONFIRMED_ABSENT", None, snap.clone(), false, Vec::new(), false)
-                }
-                AnchorLookupResult::UnavailableOrUnreadable { ref reason } => {
-                    // Preserve explicit DB/decode error visibility on status.
-                    (
-                        "UNAVAILABLE_OR_UNREADABLE",
+            let (lookup_outcome, rec_opt, cmp_snap, cmp_dirty_known, meta_ambig, meta_repos, expired) =
+                match lookup {
+                    AnchorLookupResult::FoundEligible {
+                        record,
+                        compare_snap,
+                        compare_dirty_known,
+                    } => (
+                        "FOUND_ELIGIBLE",
+                        Some(record),
+                        compare_snap,
+                        compare_dirty_known,
+                        false,
+                        Vec::new(),
+                        false,
+                    ),
+                    AnchorLookupResult::ConfirmedAbsent => (
+                        "CONFIRMED_ABSENT",
                         None,
                         snap.clone(),
+                        true,
                         false,
-                        vec![reason.clone()],
+                        Vec::new(),
                         false,
-                    )
-                }
-                AnchorLookupResult::Ambiguous {
-                    ambiguous_repos, ..
-                } => ("AMBIGUOUS", None, snap.clone(), true, ambiguous_repos, false),
-                AnchorLookupResult::Ineligible {
-                    record,
-                    compare_snap,
-                    ..
-                } => {
-                    let is_exp = record
-                        .as_ref()
-                        .map(|r| !r.is_fresh_at(now_unix_secs()))
-                        .unwrap_or(false);
-                    ("INELIGIBLE", record, compare_snap, false, Vec::new(), is_exp)
-                }
+                    ),
+                    AnchorLookupResult::UnavailableOrUnreadable { ref reason } => {
+                        // Preserve explicit DB/decode error visibility on status.
+                        (
+                            "UNAVAILABLE_OR_UNREADABLE",
+                            None,
+                            snap.clone(),
+                            true,
+                            false,
+                            vec![reason.clone()],
+                            false,
+                        )
+                    }
+                    AnchorLookupResult::Ambiguous {
+                        ambiguous_repos, ..
+                    } => (
+                        "AMBIGUOUS",
+                        None,
+                        snap.clone(),
+                        true,
+                        true,
+                        ambiguous_repos,
+                        false,
+                    ),
+                    AnchorLookupResult::Ineligible {
+                        record,
+                        compare_snap,
+                        compare_dirty_known,
+                        ..
+                    } => {
+                        let is_exp = record
+                            .as_ref()
+                            .map(|r| !r.is_fresh_at(now_unix_secs()))
+                            .unwrap_or(false);
+                        (
+                            "INELIGIBLE",
+                            record,
+                            compare_snap,
+                            compare_dirty_known,
+                            false,
+                            Vec::new(),
+                            is_exp,
+                        )
+                    }
+                };
+
+            let mut meter = match ident.session_id.as_deref() {
+                Some(sid) => storage
+                    .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+                    .map(|cdb| load_meter(&cdb, ident.platform, sid))
+                    .unwrap_or_default(),
+                None => Default::default(),
             };
 
-            let sid = ident.session_id.as_deref().unwrap_or("default");
-            let mut meter = storage
-                .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
-                .map(|cdb| load_meter(&cdb, ident.platform, sid))
-                .unwrap_or_default();
-
             let (t_path, t_bytes) =
-                detect_live_transcript_bytes(None, ident.session_id.as_deref(), true);
+                detect_live_transcript_bytes(None, ident.session_id.as_deref(), false);
             let (compact_mode, metric_source, provider_usage, growth_bytes, t_toks) =
                 if let Some(ref tp) = t_path {
                     if tp.ends_with(".jsonl") && Path::new(tp).is_file() {
@@ -831,7 +981,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             let has_cap = lookup_outcome == "FOUND_ELIGIBLE";
             let drift = rec_opt
                 .as_ref()
-                .map(|r| format_drift_banner(&r.git_snapshot, &cmp_snap))
+                .map(|r| format_drift_banner_checked(&r.git_snapshot, &cmp_snap, cmp_dirty_known))
                 .unwrap_or_default();
             let age_min = rec_opt
                 .as_ref()
@@ -995,6 +1145,18 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
 }
 
 fn print_saved_receipt(rec: &StoredCapsuleRecord, compact: bool) {
+    print_receipt_inner(rec, None, compact);
+}
+
+fn print_claimed_receipt(rec: &StoredCapsuleRecord, outcome: ClaimOutcome, compact: bool) {
+    print_receipt_inner(rec, Some(outcome), compact);
+}
+
+fn print_receipt_inner(
+    rec: &StoredCapsuleRecord,
+    claim_outcome: Option<ClaimOutcome>,
+    compact: bool,
+) {
     let tok_est = estimate_tokens(&rec.render_safe_markdown());
     let sha = if rec.git_snapshot.head_sha.is_empty() {
         "uncommitted"
@@ -1002,14 +1164,21 @@ fn print_saved_receipt(rec: &StoredCapsuleRecord, compact: bool) {
         &rec.git_snapshot.head_sha
     };
     if compact {
+        let outcome_tag = match claim_outcome {
+            Some(ClaimOutcome::Created) => " | claim=created",
+            Some(ClaimOutcome::Replaced) => " | claim=replaced",
+            Some(ClaimOutcome::AlreadyClaimedSameGeneration) => " | claim=already_claimed",
+            None => "",
+        };
         println!(
-            "ANCHOR_SAVED | id={} | {} | r{} | ~{} tokens | {}@{}",
+            "ANCHOR_SAVED | id={} | {} | r{} | ~{} tokens | {}@{}{}",
             rec.checkpoint_id_or_key(),
             rec.scope_kind.as_str(),
             rec.revision,
             tok_est,
             rec.git_snapshot.branch,
-            sha
+            sha,
+            outcome_tag
         );
         if !rec.jev_audit.ok {
             let fails: Vec<&str> = rec
@@ -1022,29 +1191,30 @@ fn print_saved_receipt(rec: &StoredCapsuleRecord, compact: bool) {
             println!("WARN: audit_failed ({})", fails.join("; "));
         }
     } else {
-        println!(
-            "{}",
-            json!({
-                "ok": true,
-                "checkpoint_id": rec.checkpoint_id_or_key(),
-                "scope_key": rec.scope_key,
-                "scope_kind": rec.scope_kind.as_str(),
-                "platform": rec.platform.as_str(),
-                "save_nonce": rec.save_nonce,
-                "source_kind": rec.source_kind,
-                "revision": rec.revision,
-                "task_id": rec.task_id,
-                "session_id": rec.session_id,
-                "role": rec.role,
-                "target_platform": rec.target_platform.map(|p| p.as_str()),
-                "target_session_id": rec.target_session_id,
-                "claimed_from": rec.claimed_from,
-                "handoff_ready": rec.handoff,
-                "tokens_est": tok_est,
-                "branch": rec.git_snapshot.branch,
-                "head_sha": rec.git_snapshot.head_sha,
-                "jev_audit": rec.jev_audit,
-            })
-        );
+        let mut obj = json!({
+            "ok": true,
+            "checkpoint_id": rec.checkpoint_id_or_key(),
+            "scope_key": rec.scope_key,
+            "scope_kind": rec.scope_kind.as_str(),
+            "platform": rec.platform.as_str(),
+            "save_nonce": rec.save_nonce,
+            "source_kind": rec.source_kind,
+            "revision": rec.revision,
+            "task_id": rec.task_id,
+            "session_id": rec.session_id,
+            "role": rec.role,
+            "target_platform": rec.target_platform.map(|p| p.as_str()),
+            "target_session_id": rec.target_session_id,
+            "claimed_from": rec.claimed_from,
+            "handoff_ready": rec.handoff,
+            "tokens_est": tok_est,
+            "branch": rec.git_snapshot.branch,
+            "head_sha": rec.git_snapshot.head_sha,
+            "jev_audit": rec.jev_audit,
+        });
+        if let Some(co) = claim_outcome {
+            obj["claim_outcome"] = json!(co);
+        }
+        println!("{obj}");
     }
 }

@@ -13,15 +13,15 @@ Technical reference for `{{JEV_CMD}} anchor` and `{{JEV_CMD}} hook`.
 | `completed_evicted` | `string[]` | `<= 160` chars/item | 1-line completed outcomes |
 | `next_steps` | `string[]` | bounded list | Immediate next actions |
 
-Manual checkpoints persist in durable `JEV_DATA_DIR/state.sqlite` (`anchor_capsules`, `AUTO_EXPIRE_SECONDS = 18h`) with non-authority historical framing and domain-separated BLAKE3-256 identity scoping (`SessionPrivate`, `ManualUnbound`, `TargetedHandoff`, `LegacyUnresolved`). Shadow tracking and adaptive context meters persist outside every repository in `JEV_CACHE_DIR/cache.sqlite` as best-effort ephemeral session state.
+Manual checkpoints persist in durable `JEV_DATA_DIR/state.sqlite` (`anchor_capsules` + `anchor_handoff_claims`, `AUTO_EXPIRE_SECONDS = 18h`) with non-authority historical framing and domain-separated BLAKE3-256 identity scoping (`SessionPrivate`, `ManualUnbound`, `TargetedHandoff`, `LegacyUnresolved`). Shadow tracking and adaptive context meters persist outside every repository in `JEV_CACHE_DIR/cache.sqlite` as best-effort ephemeral session state. Under the local trusted-installation model, caller-supplied CLI flags identify local boundaries for the same OS user and do not authenticate hostile principals with direct SQLite file access.
 
 ## 2. Native CLI Flags
 
 - `{{JEV_CMD}} anchor save [--input <FILE>] [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--handoff] [--target-platform <P> --target-session <S>] [--no-jev] [--no-verify-pins] [--force] [--compact]`
 - `{{JEV_CMD}} anchor quick-save [--repo .] --goal <TEXT> [--constraint <TEXT>...] [--pin <TEXT>...] [--dead-end <TEXT>...] [--done <TEXT>...] [--next <TEXT>...] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--handoff] [--target-platform <P> --target-session <S>] [--audit] [--no-verify-pins] [--force] [--compact]`
-- `{{JEV_CMD}} anchor show [--repo .] [--id <ID>] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--json]`
-- `{{JEV_CMD}} anchor list [--repo .] [--all] [--json]`
-- `{{JEV_CMD}} anchor claim <ID> [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] [--compact]`
+- `{{JEV_CMD}} anchor show [--repo .] [--id <ID>] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--include-legacy] [--json]`
+- `{{JEV_CMD}} anchor list [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] [--include-legacy] [--all] [--json]`
+- `{{JEV_CMD}} anchor claim <ID> [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] [--source-revision <REV>] [--source-nonce <NONCE>] [--replace] [--compact]`
 - `{{JEV_CMD}} anchor status [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>]`
 - `{{JEV_CMD}} anchor clear [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--distill] [--evidence <STR>] [--no-jev]`
 - `{{JEV_CMD}} anchor telemetry [--repo .] [--since-hours 0] [--json]`

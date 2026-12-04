@@ -3,8 +3,9 @@ pub mod dispatcher;
 
 pub use adapters::{detect_hook_host, format_hook_response, normalize_lifecycle_event, HookHost};
 pub use dispatcher::{
-    commit_emitted, prepare_hook_response, prepare_hook_response_with_resolver, HookCommitPlan,
-    HookPreparedOutput,
+    commit_emitted, dispatch_hook_to_writer, prepare_hook_response,
+    prepare_hook_response_with_resolver, HookCommitPlan, HookEmitOutcome, HookPreparedOutput,
+    PoppedPendingRef,
 };
 
 use serde::{Deserialize, Serialize};

@@ -367,7 +367,7 @@ fn dispatch_batch(
 }
 
 fn cmd_hook() -> ExitCode {
-    use std::io::Write;
+    use std::io::Read;
     let mut raw_stdin = String::new();
     if std::io::stdin().read_to_string(&mut raw_stdin).is_err() {
         println!("{{}}");
@@ -375,13 +375,8 @@ fn cmd_hook() -> ExitCode {
     }
     let storage = jev_storage::StorageManager::new(None);
     let resolver = jev_graph::UnifiedSymbolResolver::new();
-    let prepared = jev_hooks::prepare_hook_response_with_resolver(&raw_stdin, &storage, &resolver);
     let mut out = std::io::stdout().lock();
-    if writeln!(out, "{}", prepared.stdout_json).is_ok() && out.flush().is_ok() {
-        if let Some(plan) = prepared.commit_plan {
-            jev_hooks::commit_emitted(&storage, &plan);
-        }
-    }
+    let _ = jev_hooks::dispatch_hook_to_writer(&raw_stdin, &storage, &resolver, &mut out);
     ExitCode::Ok
 }
 

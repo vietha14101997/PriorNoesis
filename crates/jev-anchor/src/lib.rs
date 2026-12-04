@@ -18,12 +18,15 @@ pub use shadow::{
     render_shadow_capsule_checked, update_shadow_and_check_milestone, ShadowState,
 };
 pub use store::{
-    claim_capsule_into_scope, clear_capsule_and_shadow, commit_capsule_emitted_cas, list_capsules,
+    authorize_record_read, claim_capsule_into_scope, claim_capsule_into_scope_v2,
+    clear_capsule_and_shadow, commit_capsule_emitted_cas, commit_shadow_emitted_cas,
+    list_capsules, list_capsules_authorized, load_capsule_by_id_authorized,
     load_capsule_by_id_or_key, load_capsule_by_scope_checked, load_meter, load_shadow_state,
-    mark_capsule_needs_reinject, persist_validated_capsule, persist_validated_capsule_v2,
-    persist_validated_capsule_with_resolver, resolve_anchor_lookup, resolve_effective_capsule,
-    save_meter, save_shadow_state, AnchorLoadError, AnchorLookupResult, PersistOptions,
-    ResolveMeta, StoredCapsuleRecord,
+    mark_capsule_needs_reinject, mark_shadow_needs_reinject_atomic, persist_validated_capsule,
+    persist_validated_capsule_v2, persist_validated_capsule_with_resolver, resolve_anchor_lookup,
+    resolve_effective_capsule, save_meter, save_shadow_state, update_meter_atomic,
+    update_shadow_observations_atomic, AnchorLoadError, AnchorLookupResult, CallerBoundary,
+    ClaimOptions, ClaimOutcome, ClaimResult, PersistOptions, ResolveMeta, StoredCapsuleRecord,
 };
 pub use transcript::{detect_live_transcript_bytes, scan_antigravity_transcript, TranscriptScanResult};
 
@@ -53,6 +56,14 @@ pub enum AnchorError {
     Ambiguous(String),
     #[error("anchor storage unavailable: {0}")]
     Unavailable(String),
+    #[error("anchor access denied: {0}")]
+    Unauthorized(String),
+    #[error("anchor destination already exists: {0}")]
+    DestinationExists(String),
+    #[error("anchor generation mismatch: {0}")]
+    GenerationMismatch(String),
+    #[error("legacy recovery restricted to unbound CLI inspection: {0}")]
+    LegacyRecoveryRestricted(String),
     #[error("storage error: {0}")]
     Storage(#[from] jev_storage::StorageError),
     #[error("sqlite error: {0}")]

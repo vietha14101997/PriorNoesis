@@ -1,16 +1,21 @@
 use jev_anchor::meter::{evaluate_pre_invocation_nudge, AdaptiveMeterState, NudgeDecision};
 use jev_anchor::store::{
-    load_capsule_by_scope_checked, load_meter, mark_capsule_needs_reinject,
-    persist_validated_capsule, persist_validated_capsule_v2, PersistOptions,
+    claim_capsule_into_scope_v2, load_capsule_by_scope_checked, load_meter, load_shadow_state,
+    mark_capsule_needs_reinject, persist_validated_capsule, persist_validated_capsule_v2,
+    ClaimOptions, ClaimOutcome, PersistOptions,
 };
+use jev_anchor::AnchorError;
 use jev_core::git::git_snapshot;
 use jev_core::{AnchorScopeV2, HostSessionKey, Platform};
-use jev_hooks::{commit_emitted, prepare_hook_response};
+use jev_graph::UnifiedSymbolResolver;
+use jev_hooks::{commit_emitted, dispatch_hook_to_writer, prepare_hook_response, HookEmitOutcome};
+use jev_memory::store::{upsert_memory_shard, UpsertRequest};
+use jev_memory::{ShardKind, ShardScope};
 use jev_storage::{LockWaitBudget, StorageManager, StoragePaths};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -66,6 +71,9 @@ fn setup_isolated(tmp: &TempDir) -> IsolatedEnv {
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&cache).unwrap();
     std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", &cfg);
+    std::env::set_var("XDG_DATA_HOME", &data);
+    std::env::set_var("XDG_CACHE_HOME", &cache);
     std::env::set_var("JEV_CONFIG_DIR", &cfg);
     std::env::set_var("JEV_DATA_DIR", &data);
     std::env::set_var("JEV_CACHE_DIR", &cache);
@@ -99,6 +107,9 @@ fn cli_cmd(iso: &IsolatedEnv) -> Command {
         cmd.env("TMPDIR", tmp);
     }
     cmd.env("HOME", &iso.home)
+        .env("XDG_CONFIG_HOME", &iso.cfg)
+        .env("XDG_DATA_HOME", &iso.data)
+        .env("XDG_CACHE_HOME", &iso.cache)
         .env("JEV_CONFIG_DIR", &iso.cfg)
         .env("JEV_DATA_DIR", &iso.data)
         .env("JEV_CACHE_DIR", &iso.cache);
@@ -129,29 +140,32 @@ fn run_hook_bin(iso: &IsolatedEnv, extra_env: &[(&str, &str)], payload: &Value) 
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+fn run_git_checked(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git -C {} {:?} failed: {}",
+        dir.display(),
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn init_repo(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
-    Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "init", "-b", "main"])
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "config", "user.email", "t@e.com"])
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "config", "user.name", "T"])
-        .output()
-        .unwrap();
+    run_git_checked(dir, &["init", "-b", "main"]);
+    run_git_checked(dir, &["config", "user.email", "t@e.com"]);
+    run_git_checked(dir, &["config", "user.name", "T"]);
     fs::write(dir.join("main.rs"), "pub fn entry() {}\n").unwrap();
-    Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "add", "."])
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "commit", "-m", "init"])
-        .output()
-        .unwrap();
+    run_git_checked(dir, &["add", "."]);
+    run_git_checked(dir, &["commit", "-m", "init"]);
+    let snap = git_snapshot(dir, true);
+    assert!(snap.is_direct_git && !snap.head_sha.is_empty());
 }
 
 #[test]
@@ -249,8 +263,9 @@ fn case02_explicit_cli_to_host_handoff_vs_unbound_silent() {
     );
     assert_eq!(hook_c, json!({}));
 
-    // 2. Pull handoff via `anchor claim <id>` into Claude `sess-B`
-    let claim_out = cli_cmd(&iso)
+    // 2. Claiming an untargeted ManualUnbound checkpoint MUST be rejected;
+    // an explicit TargetedHandoff staged for (claude, sess-B) CAN be claimed into Claude `sess-B`
+    let unauth_claim = cli_cmd(&iso)
         .env("CLAUDECODE", "1")
         .args([
             "--offline",
@@ -264,7 +279,49 @@ fn case02_explicit_cli_to_host_handoff_vs_unbound_silent() {
         ])
         .output()
         .unwrap();
+    assert!(!unauth_claim.status.success());
+
+    let targeted_out = cli_cmd(&iso)
+        .args([
+            "--offline",
+            "anchor",
+            "quick-save",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--target-platform",
+            "claude",
+            "--target-session",
+            "sess-B",
+            "--goal",
+            "Targeted CLI handoff staged for sess-B",
+            "--pin",
+            "main.rs:L1",
+        ])
+        .output()
+        .unwrap();
+    assert!(targeted_out.status.success(), "{}", String::from_utf8_lossy(&targeted_out.stderr));
+    let targeted_v: Value = serde_json::from_slice(&targeted_out.stdout).unwrap();
+    let handoff_id = targeted_v["checkpoint_id"].as_str().unwrap().to_string();
+
+    let claim_out = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args([
+            "--offline",
+            "anchor",
+            "claim",
+            &handoff_id,
+            "--repo",
+            &repo.to_string_lossy(),
+            "--session",
+            "sess-B",
+        ])
+        .output()
+        .unwrap();
     assert!(claim_out.status.success(), "{}", String::from_utf8_lossy(&claim_out.stderr));
+    let claim_stdout = String::from_utf8_lossy(&claim_out.stdout);
+    let claim_first_line = claim_stdout.lines().next().unwrap();
+    let claim_v: Value = serde_json::from_str(claim_first_line).unwrap();
+    assert_eq!(claim_v["claim_outcome"], "created");
 
     let hook_b = run_hook_bin(
         &iso,
@@ -274,7 +331,7 @@ fn case02_explicit_cli_to_host_handoff_vs_unbound_silent() {
     let ctx_b = hook_b["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(ctx_b.contains("Unbound CLI checkpoint for explicit claim"));
+    assert!(ctx_b.contains("Targeted CLI handoff staged for sess-B"));
     assert!(ctx_b.contains("claimed_from="));
 
     // `sess-C` still receives `{}`
@@ -492,7 +549,10 @@ fn case05_missing_default_and_conflicting_identity_remain_silent() {
     ] {
         let res = prepare_hook_response(&payload.to_string(), &iso.storage);
         assert_eq!(res.stdout_json, "{}");
-        assert!(res.commit_plan.is_none());
+        assert!(res
+            .commit_plan
+            .as_ref()
+            .is_none_or(|p| p.is_silent && p.items.is_empty()));
     }
 
     let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
@@ -510,6 +570,11 @@ fn case05_missing_default_and_conflicting_identity_remain_silent() {
         )
         .unwrap();
     assert_eq!(def_meters, 0);
+    let sh_cnt: i64 = cdb
+        .conn()
+        .query_row("SELECT COUNT(*) FROM anchor_shadow_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sh_cnt, 0);
     scrub_host_env();
 }
 
@@ -853,27 +918,89 @@ fn case08_legacy_unresolved_row_blocked_from_hooks_and_safe_in_cli_show() {
     );
     assert_eq!(hook_out, json!({}));
 
-    // CLI list + show --id inspect read-only WITHOUT replaying Authoritative / MUST obey banner
-    let list_out = cli_cmd(&iso)
+    // Default list / show --id MUST NOT expose legacy_unresolved without --include-legacy
+    let list_default = cli_cmd(&iso)
         .args(["--offline", "anchor", "list", "--repo", &repo.to_string_lossy(), "--json"])
+        .output()
+        .unwrap();
+    assert!(list_default.status.success());
+    let list_def_v: Value = serde_json::from_slice(&list_default.stdout).unwrap();
+    assert_eq!(list_def_v["count"], 0);
+
+    let show_default = cli_cmd(&iso)
+        .args(["--offline", "anchor", "show", "--id", "anchor_legacy_01", "--repo", &repo.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(!show_default.status.success());
+
+    // Host session calling --include-legacy MUST be rejected
+    let show_host_leg = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args([
+            "--offline",
+            "anchor",
+            "show",
+            "--id",
+            "anchor_legacy_01",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--session",
+            "sess-legacy",
+            "--include-legacy",
+        ])
+        .output()
+        .unwrap();
+    assert!(!show_host_leg.status.success());
+    assert!(String::from_utf8_lossy(&show_host_leg.stderr).contains("LEGACY_RECOVERY_CLI_ONLY"));
+
+    // Unbound CLI list + show --id with --include-legacy inspect read-only WITHOUT replaying Authoritative / MUST obey banner
+    let list_out = cli_cmd(&iso)
+        .args(["--offline", "anchor", "list", "--repo", &repo.to_string_lossy(), "--include-legacy", "--json"])
         .output()
         .unwrap();
     assert!(list_out.status.success());
     let list_v: Value = serde_json::from_slice(&list_out.stdout).unwrap();
     assert_eq!(list_v["count"], 1);
     assert_eq!(list_v["capsules"][0]["scope_kind"], "legacy_unresolved");
+    assert_eq!(list_v["capsules"][0]["platform"], "unverified");
 
     let show_out = cli_cmd(&iso)
-        .args(["--offline", "anchor", "show", "--id", "anchor_legacy_01", "--repo", &repo.to_string_lossy()])
+        .args(["--offline", "anchor", "show", "--id", "anchor_legacy_01", "--repo", &repo.to_string_lossy(), "--include-legacy"])
         .output()
         .unwrap();
     assert!(show_out.status.success());
     let stdout = String::from_utf8_lossy(&show_out.stdout);
     assert!(stdout.contains("Historical Working Memory (Non-Authoritative)"));
+    assert!(stdout.contains("origin=unverified"));
     assert!(stdout.contains("Legacy record with unverified origin"));
     assert!(stdout.contains("Preserve exact API types"));
     assert!(!stdout.contains("Authoritative Working Memory"));
     assert!(!stdout.contains("MUST obey"));
+
+    // `show --json` MUST sanitize nested `record.rendered_markdown` while preserving DB row untouched!
+    let show_json = cli_cmd(&iso)
+        .args(["--offline", "anchor", "show", "--id", "anchor_legacy_01", "--repo", &repo.to_string_lossy(), "--include-legacy", "--json"])
+        .output()
+        .unwrap();
+    assert!(show_json.status.success());
+    let sj_v: Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(sj_v["authority"], "historical_non_authoritative");
+    assert_eq!(sj_v["stored_render_version"], 1);
+    let nested_md = sj_v["record"]["rendered_markdown"].as_str().unwrap();
+    assert!(nested_md.contains("Historical Working Memory (Non-Authoritative)"));
+    assert!(!nested_md.contains("Authoritative Working Memory"));
+    assert!(!nested_md.contains("MUST obey"));
+
+    let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let stored_raw_md: String = sdb
+        .conn()
+        .query_row(
+            "SELECT rendered_markdown FROM anchor_capsules WHERE scope_key = 'anchor_legacy_01'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_raw_md, legacy_md, "original SQLite legacy row must remain unmodified");
     scrub_host_env();
 }
 
@@ -1065,7 +1192,7 @@ fn case10_prepare_without_commit_emitted_preserves_retry_and_concurrent_save_cas
     .unwrap();
     {
         let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
-        mark_capsule_needs_reinject(&sdb, &r1.scope_key, r1.revision, &r1.save_nonce).unwrap();
+        mark_capsule_needs_reinject(&sdb, &r1.scope_key, r1.revision, &r1.save_nonce, 0).unwrap();
     }
     let stale_prep = prepare_hook_response(
         &json!({"hook_event_name": "UserPromptSubmit", "session_id": "sess-race", "cwd": repo}).to_string(),
@@ -1091,7 +1218,7 @@ fn case10_prepare_without_commit_emitted_preserves_retry_and_concurrent_save_cas
     .unwrap();
     {
         let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
-        mark_capsule_needs_reinject(&sdb, &r2.scope_key, r2.revision, &r2.save_nonce).unwrap();
+        mark_capsule_needs_reinject(&sdb, &r2.scope_key, r2.revision, &r2.save_nonce, 0).unwrap();
     }
 
     // Late commit for rev 1 MUST NOT clear rev 2's needs_reinject!
@@ -1118,12 +1245,15 @@ fn case12_13_and_standalone_s1_to_s8_end_to_end() {
     init_repo(&other_repo);
     fs::write(&outside, "secret\n").unwrap();
 
-    // Case 12 + S1 (minimal PATH, zero Bridge) + S4: quick-save WITHOUT --next uses neutral wording
+    // Case 12 + S1 (standalone minimal PATH) + S4: quick-save WITHOUT --next uses neutral wording
     let bin = env!("CARGO_BIN_EXE_jev");
     let qs = Command::new(bin)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &iso.home)
+        .env("XDG_CONFIG_HOME", &iso.cfg)
+        .env("XDG_DATA_HOME", &iso.data)
+        .env("XDG_CACHE_HOME", &iso.cache)
         .env("JEV_CONFIG_DIR", &iso.cfg)
         .env("JEV_DATA_DIR", &iso.data)
         .env("JEV_CACHE_DIR", &iso.cache)
@@ -1154,7 +1284,8 @@ fn case12_13_and_standalone_s1_to_s8_end_to_end() {
     let show_txt = String::from_utf8_lossy(&show_s4.stdout);
     assert!(show_txt.contains("[ANCHOR CAPSULE — Historical Working Memory (Non-Authoritative)]"));
     assert!(show_txt.contains("Keep schema standalone"));
-    assert!(show_txt.contains("Next action: unspecified"));
+    assert!(show_txt.contains("- Next action: unspecified\n") || show_txt.ends_with("- Next action: unspecified"));
+    assert!(!show_txt.contains("await current user direction"));
     assert!(!show_txt.contains("Authoritative Working Memory"));
     assert!(!show_txt.contains("MUST obey"));
     assert!(!show_txt.contains("Continue active implementation and run verification tests"));
@@ -1383,5 +1514,856 @@ fn case12_13_and_standalone_s1_to_s8_end_to_end() {
     assert!(clear_out.status.success(), "{}", String::from_utf8_lossy(&clear_out.stderr));
     let clear_v: Value = serde_json::from_slice(&clear_out.stdout).unwrap();
     assert_eq!(clear_v["cleared"], true);
+    scrub_host_env();
+}
+
+struct FailOnWriteWriter;
+impl Write for FailOnWriteWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated write failure"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FailOnFlushWriter {
+    written: Vec<u8>,
+}
+impl FailOnFlushWriter {
+    fn new() -> Self {
+        Self { written: Vec::new() }
+    }
+}
+impl Write for FailOnFlushWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated flush failure"))
+    }
+}
+
+#[test]
+fn c1_claim_authorization_and_boundary_rejections() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    let repo1 = tmp.path().join("repo_c1_a");
+    let repo2 = tmp.path().join("repo_c1_b");
+    init_repo(&repo1);
+    init_repo(&repo2);
+    let snap1 = git_snapshot(&repo1, true);
+    let snap2 = git_snapshot(&repo2, true);
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+
+    // 1. SessionPrivate (even with handoff=true!) MUST NOT be claimable by another session
+    let priv_handoff = persist_validated_capsule(
+        &iso.storage,
+        &repo1,
+        &snap1,
+        &json!({"goal": "Private capsule with bare handoff flag", "pinned_locations": ["main.rs:L1"], "next_steps": ["Protect"]}),
+        Platform::Claude,
+        None,
+        Some("sess-owner"),
+        None,
+        true,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            priv_handoff.checkpoint_id_or_key(),
+            &snap1,
+            Platform::Claude,
+            "sess-other",
+            None,
+            None,
+            &ClaimOptions::default(),
+        ),
+        Err(AnchorError::Unauthorized(_))
+    ));
+
+    // 2. ManualUnbound (with handoff=true) MUST NOT be claimable across sessions
+    let unbound = persist_validated_capsule(
+        &iso.storage,
+        &repo1,
+        &snap1,
+        &json!({"goal": "Unbound capsule with handoff flag", "pinned_locations": ["main.rs:L1"], "next_steps": ["Deny"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        true,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            unbound.checkpoint_id_or_key(),
+            &snap1,
+            Platform::Codex,
+            "sess-codex",
+            None,
+            None,
+            &ClaimOptions::default(),
+        ),
+        Err(AnchorError::Unauthorized(_))
+    ));
+
+    // 3. TargetedHandoff staged for (codex, sess-rx, task=T1, role=R1)
+    let targeted = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo1,
+        &snap1,
+        &json!({"goal": "Targeted handoff strictly for codex sess-rx", "pinned_locations": ["main.rs:L1"], "next_steps": ["Claim"]}),
+        Platform::Claude,
+        Some("T1"),
+        Some("sess-tx"),
+        Some("R1"),
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Codex),
+            target_session_id: Some("sess-rx".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+
+    for err_res in [
+        // Wrong target platform
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Claude, "sess-rx", Some("T1"), Some("R1"), &ClaimOptions::default()),
+        // Wrong target session
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-wrong", Some("T1"), Some("R1"), &ClaimOptions::default()),
+        // Wrong task
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-rx", Some("T2"), Some("R1"), &ClaimOptions::default()),
+        // Wrong role
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap1, Platform::Codex, "sess-rx", Some("T1"), Some("R2"), &ClaimOptions::default()),
+        // Wrong repo/worktree
+        claim_capsule_into_scope_v2(&iso.storage, targeted.checkpoint_id_or_key(), &snap2, Platform::Codex, "sess-rx", Some("T1"), Some("R1"), &ClaimOptions::default()),
+    ] {
+        assert!(matches!(err_res, Err(AnchorError::Unauthorized(_))));
+    }
+
+    // Exact match succeeds without org roles if standalone targeted handoff omits task/role
+    let solo_handoff = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo1,
+        &snap1,
+        &json!({"goal": "Standalone targeted handoff without roles", "pinned_locations": ["main.rs:L1"], "next_steps": ["Resume"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Devin),
+            target_session_id: Some("dev-rx".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+    let ok = claim_capsule_into_scope_v2(
+        &iso.storage,
+        solo_handoff.checkpoint_id_or_key(),
+        &snap1,
+        Platform::Devin,
+        "dev-rx",
+        None,
+        None,
+        &ClaimOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(ok.outcome, ClaimOutcome::Created);
+    assert!(ok.record.claimed_from.as_deref().unwrap().contains("rev=1|nonce="));
+
+    // 4. LegacyUnresolved row (even if handoff=1 and target matches) MUST be rejected as Unauthorized
+    let legacy_row = persist_validated_capsule(
+        &iso.storage,
+        &repo1,
+        &snap1,
+        &json!({"goal": "Legacy unresolved claim rejection", "pinned_locations": ["main.rs:L1"], "next_steps": ["Deny"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        true,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    let exp_handoff = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo1,
+        &snap1,
+        &json!({"goal": "Expired targeted handoff", "pinned_locations": ["main.rs:L1"], "next_steps": ["Deny"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Devin),
+            target_session_id: Some("dev-rx".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+    {
+        let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE anchor_capsules SET scope_kind = 'legacy_unresolved', target_platform = 'devin', target_session_id = 'dev-rx' WHERE scope_key = ?1",
+                params![legacy_row.scope_key],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE anchor_capsules SET saved_at = 1.0 WHERE scope_key = ?1",
+                params![exp_handoff.scope_key],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            legacy_row.checkpoint_id_or_key(),
+            &snap1,
+            Platform::Devin,
+            "dev-rx",
+            None,
+            None,
+            &ClaimOptions::default(),
+        ),
+        Err(AnchorError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            exp_handoff.checkpoint_id_or_key(),
+            &snap1,
+            Platform::Devin,
+            "dev-rx",
+            None,
+            None,
+            &ClaimOptions::default(),
+        ),
+        Err(AnchorError::Unauthorized(_))
+    ));
+    scrub_host_env();
+}
+
+#[test]
+fn c2_destination_preservation_idempotence_and_clear_anti_zombie() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    let repo = tmp.path().join("repo_c2_atomic");
+    init_repo(&repo);
+    let snap = git_snapshot(&repo, true);
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+
+    // Pre-existing destination capsule in Claude sess-dest
+    let existing_dest = persist_validated_capsule(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Pre-existing destination working memory", "pinned_locations": ["main.rs:L1"], "next_steps": ["Keep existing"]}),
+        Platform::Claude,
+        None,
+        Some("sess-dest"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+
+    // Stage TargetedHandoff v1 -> claim WITHOUT --replace MUST preserve existing destination
+    let src_v1 = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Incoming targeted handoff r1", "pinned_locations": ["main.rs:L1"], "next_steps": ["Replace only explicitly"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Claude),
+            target_session_id: Some("sess-dest".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+
+    let blocked = claim_capsule_into_scope_v2(
+        &iso.storage,
+        src_v1.checkpoint_id_or_key(),
+        &snap,
+        Platform::Claude,
+        "sess-dest",
+        None,
+        None,
+        &ClaimOptions::default(),
+    );
+    assert!(matches!(blocked, Err(AnchorError::DestinationExists(_))));
+
+    let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let dest_after_block = load_capsule_by_scope_checked(&sdb, &existing_dest.scope_key, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dest_after_block.capsule.goal, "Pre-existing destination working memory");
+    drop(sdb);
+
+    // Explicit --replace replaces destination atomically and records provenance without mutating source.injected_sessions
+    let replaced = claim_capsule_into_scope_v2(
+        &iso.storage,
+        src_v1.checkpoint_id_or_key(),
+        &snap,
+        Platform::Claude,
+        "sess-dest",
+        None,
+        None,
+        &ClaimOptions {
+            replace_existing: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(replaced.outcome, ClaimOutcome::Replaced);
+    assert_eq!(replaced.record.revision, 2);
+    assert_eq!(replaced.record.capsule.goal, "Incoming targeted handoff r1");
+
+    // Repeated claim of exact same source generation is idempotent non-destructive
+    let idemp = claim_capsule_into_scope_v2(
+        &iso.storage,
+        src_v1.checkpoint_id_or_key(),
+        &snap,
+        Platform::Claude,
+        "sess-dest",
+        None,
+        None,
+        &ClaimOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(idemp.outcome, ClaimOutcome::AlreadyClaimedSameGeneration);
+    assert_eq!(idemp.record.revision, 2);
+
+    // Clear claimed destination -> claimed source r1 must NOT zombie-reinject on SessionStart or SessionStart(compact)!
+    let clear_out = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args(["--offline", "anchor", "clear", "--repo", &repo.to_string_lossy(), "--session", "sess-dest"])
+        .output()
+        .unwrap();
+    assert!(clear_out.status.success());
+    let hook_after_clear = run_hook_bin(
+        &iso,
+        &[("CLAUDECODE", "1")],
+        &json!({"hook_event_name": "SessionStart", "session_id": "sess-dest", "cwd": repo}),
+    );
+    assert_eq!(hook_after_clear, json!({}), "claimed-then-cleared handoff must not zombie-reinject");
+    let _ = run_hook_bin(
+        &iso,
+        &[("CLAUDECODE", "1")],
+        &json!({"hook_event_name": "PreCompact", "session_id": "sess-dest", "cwd": repo}),
+    );
+    let compact_after_clear = run_hook_bin(
+        &iso,
+        &[("CLAUDECODE", "1")],
+        &json!({"hook_event_name": "SessionStart", "source": "compact", "session_id": "sess-dest", "cwd": repo}),
+    );
+    assert_eq!(compact_after_clear, json!({}), "cleared scope must stay clear on compact SessionStart");
+
+    // Re-seed destination in sess-dest, advance source targeted handoff to r2 ->
+    // wrong expected_source_revision returns GenerationMismatch,
+    // and claiming r2 without --replace returns DestinationExists while preserving destination
+    let _reseeded = persist_validated_capsule(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Reseeded destination working memory", "pinned_locations": ["main.rs:L1"], "next_steps": ["Keep reseeded"]}),
+        Platform::Claude,
+        None,
+        Some("sess-dest"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    let src_v2 = persist_validated_capsule_v2(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Incoming targeted handoff r2", "pinned_locations": ["main.rs:L1"], "next_steps": ["Verify CAS"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        PersistOptions {
+            verify_pins: true,
+            force: false,
+            handoff: true,
+            target_platform: Some(Platform::Claude),
+            target_session_id: Some("sess-dest".to_string()),
+            source_kind: "manual_quick".to_string(),
+        },
+        None,
+        &resolver,
+    )
+    .unwrap();
+    assert_eq!(src_v2.revision, 2);
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            src_v2.checkpoint_id_or_key(),
+            &snap,
+            Platform::Claude,
+            "sess-dest",
+            None,
+            None,
+            &ClaimOptions {
+                expected_source_revision: Some(1),
+                ..Default::default()
+            },
+        ),
+        Err(AnchorError::GenerationMismatch(_))
+    ));
+    assert!(matches!(
+        claim_capsule_into_scope_v2(
+            &iso.storage,
+            src_v2.checkpoint_id_or_key(),
+            &snap,
+            Platform::Claude,
+            "sess-dest",
+            None,
+            None,
+            &ClaimOptions::default(),
+        ),
+        Err(AnchorError::DestinationExists(_))
+    ));
+    {
+        let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let dest_kept = load_capsule_by_scope_checked(&sdb, &existing_dest.scope_key, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dest_kept.capsule.goal, "Reseeded destination working memory");
+    }
+    scrub_host_env();
+}
+
+#[test]
+fn c3_explicit_list_show_id_and_status_respect_disclosure_boundaries() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    let repo = tmp.path().join("repo_c3_acl");
+    init_repo(&repo);
+    let snap = git_snapshot(&repo, true);
+
+    let priv_a = persist_validated_capsule(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Confidential plan for session A", "pinned_locations": ["main.rs:L1"], "next_steps": ["Only A"]}),
+        Platform::Claude,
+        None,
+        Some("sess-A"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    persist_validated_capsule(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Standalone unbound checkpoint", "pinned_locations": ["main.rs:L1"], "next_steps": ["CLI only"]}),
+        Platform::Cli,
+        None,
+        None,
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+
+    // Unbound CLI list --all must see ONLY ManualUnbound, NOT sess-A's private checkpoint
+    let list_cli = cli_cmd(&iso)
+        .args(["--offline", "anchor", "list", "--repo", &repo.to_string_lossy(), "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_cli.status.success());
+    let cli_v: Value = serde_json::from_slice(&list_cli.stdout).unwrap();
+    assert_eq!(cli_v["count"], 1);
+    assert_eq!(cli_v["capsules"][0]["scope_kind"], "manual_unbound");
+
+    // sess-B list --all must see ZERO of sess-A's private checkpoints
+    let list_b = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args(["--offline", "anchor", "list", "--repo", &repo.to_string_lossy(), "--session", "sess-B", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_b.status.success());
+    let b_v: Value = serde_json::from_slice(&list_b.stdout).unwrap();
+    assert_eq!(b_v["count"], 0);
+
+    // `show --id <priv_a>` from sess-B or unbound CLI MUST fail closed without leaking payload
+    for args in [
+        vec!["--offline", "anchor", "show", "--id", priv_a.checkpoint_id_or_key(), "--repo", repo.to_str().unwrap()],
+        vec!["--offline", "anchor", "show", "--id", priv_a.checkpoint_id_or_key(), "--repo", repo.to_str().unwrap(), "--platform", "claude", "--session", "sess-B"],
+    ] {
+        let out = cli_cmd(&iso).args(&args).output().unwrap();
+        assert!(!out.status.success());
+        let err_s = String::from_utf8_lossy(&out.stderr);
+        assert!(err_s.contains("ACCESS_DENIED"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Confidential plan for session A"));
+    }
+
+    // `show --id <priv_a>` from matching caller (claude, sess-A) succeeds
+    let show_ok = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args(["--offline", "anchor", "show", "--id", priv_a.checkpoint_id_or_key(), "--repo", &repo.to_string_lossy(), "--session", "sess-A"])
+        .output()
+        .unwrap();
+    assert!(show_ok.status.success());
+    assert!(String::from_utf8_lossy(&show_ok.stdout).contains("Confidential plan for session A"));
+
+    // Unbound `status` creates/reads zero "default" meter rows
+    let st_out = cli_cmd(&iso)
+        .args(["--offline", "anchor", "status", "--repo", &repo.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let def_m: i64 = cdb
+        .conn()
+        .query_row("SELECT COUNT(*) FROM anchor_meters WHERE session_id = 'default'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(def_m, 0);
+    scrub_host_env();
+}
+
+#[test]
+fn c4_actual_emission_failures_and_generation_safe_retry() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    std::env::set_var("CLAUDECODE", "1");
+    let repo = tmp.path().join("repo_c4");
+    init_repo(&repo);
+    let snap = git_snapshot(&repo, true);
+    let resolver = UnifiedSymbolResolver::new();
+
+    // 1. Antigravity transcript compaction + pending queue + FailOnWriteWriter & FailOnFlushWriter
+    let tpath = tmp.path().join("agy_c4.jsonl");
+    fs::write(&tpath, format!("{}\n", json!({"type": "PLANNER_RESPONSE", "input_tokens": 2000}))).unwrap();
+
+    persist_validated_capsule(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "C4 lossless retry across write/flush errors", "pinned_locations": ["main.rs:L1"], "next_steps": ["Retry safely"]}),
+        Platform::Antigravity,
+        None,
+        Some("agy-c4"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+
+    let mut q_buf = Vec::new();
+    let q_res = dispatch_hook_to_writer(
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "agy-c4",
+            "workspacePaths": [repo],
+            "toolCall": {"name": "run_command"},
+            "tool_response": {"stdout": "w".repeat(40_000)}
+        })
+        .to_string(),
+        &iso.storage,
+        &resolver,
+        &mut q_buf,
+    );
+    assert_eq!(q_res, HookEmitOutcome::EmittedAndCommitted);
+
+    // Append compaction checkpoint before PreInvocation
+    let mut t_content = fs::read_to_string(&tpath).unwrap();
+    t_content.push_str(&format!(
+        "{}\n",
+        json!({"source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "step_index": 3, "content": "# Resuming from a compaction\nSummary"})
+    ));
+    fs::write(&tpath, t_content).unwrap();
+
+    let pre_payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "agy-c4",
+        "workspacePaths": [repo],
+        "transcriptPath": tpath
+    })
+    .to_string();
+
+    // Write failure MUST NOT consume pending queue, capsule, or dedup
+    let mut w_fail = FailOnWriteWriter;
+    let wf_res = dispatch_hook_to_writer(&pre_payload, &iso.storage, &resolver, &mut w_fail);
+    assert!(matches!(wf_res, HookEmitOutcome::WriteFailed(_)));
+
+    // Flush failure with identical stdin immediately after write failure MUST NOT be deduped OR consume state
+    let mut f_fail = FailOnFlushWriter::new();
+    let ff_res = dispatch_hook_to_writer(&pre_payload, &iso.storage, &resolver, &mut f_fail);
+    assert!(matches!(ff_res, HookEmitOutcome::FlushFailed(_)));
+    assert!(!f_fail.written.is_empty());
+
+    {
+        let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let q_cnt: i64 = cdb.conn().query_row("SELECT COUNT(*) FROM hook_pending_queue", [], |r| r.get(0)).unwrap();
+        assert_eq!(q_cnt, 1);
+        assert_eq!(load_meter(&cdb, Platform::Antigravity, "agy-c4").compact_epoch, 1);
+    }
+
+    // Immediate clean retry with identical stdin succeeds, delivers both, and consumes pending queue without double epoch bump
+    let mut ok_buf = Vec::new();
+    let ok_res = dispatch_hook_to_writer(&pre_payload, &iso.storage, &resolver, &mut ok_buf);
+    assert_eq!(ok_res, HookEmitOutcome::EmittedAndCommitted);
+    let ok_str = String::from_utf8(ok_buf).unwrap();
+    assert!(ok_str.contains("C4 lossless retry across write/flush errors"));
+    assert!(ok_str.contains("[Anchor Firewall]"));
+    {
+        let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let q_cnt: i64 = cdb.conn().query_row("SELECT COUNT(*) FROM hook_pending_queue", [], |r| r.get(0)).unwrap();
+        assert_eq!(q_cnt, 0);
+        assert_eq!(load_meter(&cdb, Platform::Antigravity, "agy-c4").compact_epoch, 1);
+    }
+
+    // 2. Shadow concurrency safety: prepare -> concurrent PostToolUse advances shadow_gen -> stale commit preserves new shadow
+    let _ = prepare_hook_response(
+        &json!({"hook_event_name": "PostToolUse", "session_id": "sess-sh-race", "cwd": repo, "tool_name": "read_file", "tool_input": {"Path": "main.rs"}, "tool_response": {"stdout": "ok"}}).to_string(),
+        &iso.storage,
+    );
+    let _ = prepare_hook_response(
+        &json!({"hook_event_name": "PreCompact", "session_id": "sess-sh-race", "cwd": repo}).to_string(),
+        &iso.storage,
+    );
+    let stale_sh_prep = prepare_hook_response(
+        &json!({"hook_event_name": "SessionStart", "source": "compact", "session_id": "sess-sh-race", "cwd": repo}).to_string(),
+        &iso.storage,
+    );
+    assert!(stale_sh_prep.stdout_json.contains("[AUTO_SHADOW_ANCHOR"));
+    // Concurrent PostToolUse updates shadow_gen while stale_sh_prep hasn't committed yet
+    let _ = prepare_hook_response(
+        &json!({"hook_event_name": "PostToolUse", "session_id": "sess-sh-race", "cwd": repo, "tool_name": "update_focus", "tool_input": {"focus": "Fresh concurrent focus"}, "tool_response": {"stdout": "ok"}}).to_string(),
+        &iso.storage,
+    );
+    commit_emitted(&iso.storage, stale_sh_prep.commit_plan.as_ref().unwrap());
+    let sc = AnchorScopeV2::session_private(Platform::Claude, &snap.repo_root, &snap.state_key, Some(&snap.branch), "sess-sh-race", None, None).unwrap();
+    {
+        let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let sh_after = load_shadow_state(&cdb, &sc.scope_hash());
+        assert_eq!(sh_after.shadow_focus, "Fresh concurrent focus");
+        assert!(sh_after.shadow_needs_reinject, "stale shadow commit must not clear needs_reinject across shadow_gen change");
+    }
+
+    // 3. Pending queue row-ID reuse safety: stale commit referencing id=1 with old item_nonce must NOT delete new item reusing id=1
+    let _ = prepare_hook_response(
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "agy-rowid",
+            "workspacePaths": [repo],
+            "toolCall": {"name": "run_command"},
+            "tool_response": {"stdout": "x".repeat(40_000)}
+        })
+        .to_string(),
+        &iso.storage,
+    );
+    let stale_q_prep = prepare_hook_response(
+        &json!({"hookEventName": "PreInvocation", "conversationId": "agy-rowid", "workspacePaths": [repo]}).to_string(),
+        &iso.storage,
+    );
+    {
+        let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn().execute("DELETE FROM hook_pending_queue", []).unwrap();
+        cdb.conn().execute("DELETE FROM sqlite_sequence WHERE name = 'hook_pending_queue'", []).unwrap();
+        let hkey = HostSessionKey::new(Platform::Antigravity, "agy-rowid").storage_key();
+        cdb.conn()
+            .execute(
+                "INSERT INTO hook_pending_queue (id, host_session_key, text_hash, item_json, boundary_digest, item_nonce, created_at, expires_at)
+                 VALUES (1, ?1, 'new_th', ?2, 'new_bnd', 'fresh_nonce_01', 100.0, 9999999999.0)",
+                params![hkey, json!({"text": "Fresh item reusing rowid 1", "action": "hook_anchor_nudge", "skill": "anchor", "repo": repo, "platform": "antigravity", "session_id": "agy-rowid", "compact_epoch": 0, "delivered_shards": [], "channel": "hook_nudge"}).to_string()],
+            )
+            .unwrap();
+    }
+    commit_emitted(&iso.storage, stale_q_prep.commit_plan.as_ref().unwrap());
+    {
+        let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let rem: i64 = cdb.conn().query_row("SELECT COUNT(*) FROM hook_pending_queue WHERE item_nonce = 'fresh_nonce_01'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rem, 1, "reused row_id with fresh item_nonce must survive stale commit");
+    }
+
+    // 4. Stale meter and capsule commit across compaction epoch must not erase newer epoch or observations
+    let cap_meter = persist_validated_capsule(
+        &iso.storage,
+        &repo,
+        &snap,
+        &json!({"goal": "Meter epoch CAS test", "pinned_locations": ["main.rs:L1"], "next_steps": ["Verify"]}),
+        Platform::Claude,
+        None,
+        Some("sess-meter-ep"),
+        None,
+        false,
+        true,
+        false,
+        "manual_quick",
+        None,
+    )
+    .unwrap();
+    let _ = prepare_hook_response(&json!({"hook_event_name": "PreCompact", "session_id": "sess-meter-ep", "cwd": repo}).to_string(), &iso.storage);
+    let prep_ep1 = prepare_hook_response(&json!({"hook_event_name": "SessionStart", "source": "compact", "session_id": "sess-meter-ep", "cwd": repo}).to_string(), &iso.storage);
+    // Concurrent second PreCompact + tool observation advances compact_epoch to 2 and tool_calls to 1
+    let _ = prepare_hook_response(&json!({"hook_event_name": "PreCompact", "session_id": "sess-meter-ep", "cwd": repo}).to_string(), &iso.storage);
+    let _ = prepare_hook_response(&json!({"hook_event_name": "PostToolUse", "session_id": "sess-meter-ep", "cwd": repo, "tool_name": "read_file", "tool_input": {"Path": "main.rs"}, "tool_response": {"stdout": "ok"}}).to_string(), &iso.storage);
+    commit_emitted(&iso.storage, prep_ep1.commit_plan.as_ref().unwrap());
+    let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let m_after = load_meter(&cdb, Platform::Claude, "sess-meter-ep");
+    assert_eq!(m_after.compact_epoch, 2);
+    assert_eq!(m_after.tool_calls, 1, "stale ResetAfterInject from epoch 1 must not erase epoch 2 tool_calls");
+    let sdb = iso.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let cap_after = load_capsule_by_scope_checked(&sdb, &cap_meter.scope_key, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        cap_after.needs_reinject,
+        "stale CapsuleCommitOp from epoch 1 must not clear epoch-2 needs_reinject"
+    );
+    scrub_host_env();
+}
+
+#[test]
+fn c5_memory_recall_preserved_when_anchor_session_missing_default_or_conflicting() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let iso = setup_isolated(&tmp);
+    let repo = tmp.path().join("repo_c5");
+    init_repo(&repo);
+    let resolver = UnifiedSymbolResolver::new();
+
+    upsert_memory_shard(
+        &iso.storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Always keep Memory recall isolated from Anchor restrictions".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: true,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    upsert_memory_shard(
+        &iso.storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "entry must stay accessible without session".to_string(),
+            anchors_raw: vec![("main.rs".to_string(), Some("entry".to_string()))],
+            evidence: Some("main.rs:L1".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: true,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Missing, "default", and conflicting session identities STILL receive Memory recall cleanly
+    for payload in [
+        json!({"hook_event_name": "SessionStart", "cwd": repo}),
+        json!({"hook_event_name": "SessionStart", "session_id": "default", "cwd": repo}),
+        json!({"hookEventName": "PreInvocation", "conversationId": "c1", "session_id": "s2", "workspacePaths": [repo]}),
+    ] {
+        let mut buf = Vec::new();
+        let res = dispatch_hook_to_writer(&payload.to_string(), &iso.storage, &resolver, &mut buf);
+        assert_eq!(res, HookEmitOutcome::EmittedAndCommitted);
+        let out_s = String::from_utf8(buf).unwrap();
+        assert!(out_s.contains("Always keep Memory recall isolated from Anchor restrictions"));
+        assert!(!out_s.contains("[ANCHOR CAPSULE"));
+    }
+
+    // StandardHook PostToolUse (read_file) without session_id STILL receives file-anchored Memory recall
+    let mut file_buf = Vec::new();
+    let f_res = dispatch_hook_to_writer(
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "default",
+            "cwd": repo,
+            "tool_name": "read_file",
+            "tool_input": {"Path": "main.rs"},
+            "tool_response": {"stdout": "ok"}
+        })
+        .to_string(),
+        &iso.storage,
+        &resolver,
+        &mut file_buf,
+    );
+    assert_eq!(f_res, HookEmitOutcome::EmittedAndCommitted);
+    assert!(String::from_utf8(file_buf).unwrap().contains("entry must stay accessible without session"));
+
+    let cdb = iso.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let def_meters: i64 = cdb.conn().query_row("SELECT COUNT(*) FROM anchor_meters WHERE session_id = 'default'", [], |r| r.get(0)).unwrap();
+    let pq_cnt: i64 = cdb.conn().query_row("SELECT COUNT(*) FROM hook_pending_queue", [], |r| r.get(0)).unwrap();
+    let sh_cnt: i64 = cdb.conn().query_row("SELECT COUNT(*) FROM anchor_shadow_state", [], |r| r.get(0)).unwrap();
+    assert_eq!(def_meters, 0);
+    assert_eq!(pq_cnt, 0);
+    assert_eq!(sh_cnt, 0);
     scrub_host_env();
 }

@@ -39,12 +39,22 @@ fn setup_storage(tmp: &TempDir) -> StorageManager {
 
 fn init_git(dir: &PathBuf) {
     fs::create_dir_all(dir).unwrap();
-    Command::new("git").args(["-C", &dir.to_string_lossy(), "init", "-b", "main"]).output().unwrap();
-    Command::new("git").args(["-C", &dir.to_string_lossy(), "config", "user.email", "t@e.com"]).output().unwrap();
-    Command::new("git").args(["-C", &dir.to_string_lossy(), "config", "user.name", "T"]).output().unwrap();
+    for args in [
+        vec!["-C", &dir.to_string_lossy(), "init", "-b", "main"],
+        vec!["-C", &dir.to_string_lossy(), "config", "user.email", "t@e.com"],
+        vec!["-C", &dir.to_string_lossy(), "config", "user.name", "T"],
+    ] {
+        let out = Command::new("git").args(&args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
     fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
-    Command::new("git").args(["-C", &dir.to_string_lossy(), "add", "."]).output().unwrap();
-    Command::new("git").args(["-C", &dir.to_string_lossy(), "commit", "-m", "init"]).output().unwrap();
+    for args in [
+        vec!["-C", &dir.to_string_lossy(), "add", "."],
+        vec!["-C", &dir.to_string_lossy(), "commit", "-m", "init"],
+    ] {
+        let out = Command::new("git").args(&args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
 }
 
 struct RefusalBackend;
@@ -171,6 +181,7 @@ fn devin_2_5s_dedup_and_codex_5s_compact_dedup() {
         .as_str()
         .unwrap()
         .contains("[Anchor Firewall]"));
+    commit_emitted(&storage, first.commit_plan.as_ref().unwrap());
     let second = prepare_hook_response(&hook_in, &storage);
     assert_eq!(second.stdout_json, "{}");
 
